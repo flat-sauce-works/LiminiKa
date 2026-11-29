@@ -4,7 +4,7 @@
 //! Domain-agnostic host substrate built strictly over [`liminika_core`] and Rust `std`.
 //!
 //! Modules under `host/` enforce mechanical vocabulary and import isolation from concrete
-//! language-model adapters so working-set paging, container persistence, and future equilibrium
+//! language-model adapters so working-set paging, container persistence, and equilibrium
 //! reconciliation remain reusable across arbitrary host runtimes.
 
 pub mod equilibrium;

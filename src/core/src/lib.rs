@@ -545,11 +545,7 @@ pub const fn version() -> &'static str {
 #[inline(always)]
 #[must_use]
 pub const fn abi_version() -> (u32, u32, u32) {
-    (
-        LMNK_ABI_VERSION_MAJOR,
-        LMNK_ABI_VERSION_MINOR,
-        LMNK_ABI_VERSION_PATCH,
-    )
+    runtime::context::abi_version()
 }
 
 /// Returns the hexadecimal ABI version identifier ([`LMNK_ABI_VERSION_HEX`]).

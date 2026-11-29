@@ -431,7 +431,7 @@ impl<'a, T> FfiHandleMut<'a, T> {
     /// Borrows the validated handle as a mutable reference `&mut T`.
     #[inline(always)]
     #[must_use]
-    // Inherent accessor on the handle wrapper; an `AsMut` impl would widen the public trait surface.
+    // Inherent shorthand kept alongside `AsMut<T>` so FFI call sites need no trait import.
     #[allow(clippy::should_implement_trait)]
     pub fn as_mut(&mut self) -> &mut T {
         // SAFETY: Validity, alignment, and unique borrow guaranteed at construction.
@@ -500,6 +500,4 @@ pub struct LmnkContextOpaque {
 pub type LmnkContextHandle = *mut LmnkContextOpaque;
 
 /// Opaque LiminiKa runtime context handle (`lmnk_context_handle_t`).
-// C-ABI typedef alias keeps its `lmnk_*_t` spelling to mirror `include/liminika/lmnk_types.h`.
-#[allow(non_camel_case_types)]
 pub type lmnk_context_handle_t = LmnkContextHandle;

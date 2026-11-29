@@ -38,7 +38,7 @@ pub const LMNK_DAG_FLAG_NO_STD_CORE: u16 = 1 << 3;
 /// DAG invariant bit `4`: all 3 Lv.3 driver siblings (`spine`, `ego`, `envelope`) are mutually isolated (6 pairs).
 pub const LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED: u16 = 1 << 4;
 
-/// Canonical composite DAG invariant flags for `LiminiKa` `v0.4.0`.
+/// Canonical composite DAG invariant flags for `LiminiKa` `v0.5.0`.
 pub const LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL: u16 = LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS
     | LMNK_DAG_FLAG_SPINE_EGO_ISOLATED
     | LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL

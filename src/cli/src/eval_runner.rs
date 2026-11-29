@@ -8,7 +8,7 @@
 //! inference backends can be swapped and benchmarked with zero impact on `#![no_std]`
 //! hot-path invariants.
 
-use crate::eval_samples::{EvalProbe, EvalSampleSuite, ProbeSlot};
+use crate::eval_samples::{EvalProbe, EvalSampleSuite};
 pub use liminika_adapter::{RopeGeometry, RopeLayout};
 
 /// Output captured from a single forward evaluation step on a backend.
@@ -363,17 +363,6 @@ impl LlmBackend for DummyBackend {
     }
 }
 
-/// Formats a [`ProbeSlot`] summary label (used by CLI diagnostics).
-#[allow(dead_code)]
-pub const fn slot_label(slot: ProbeSlot) -> &'static str {
-    match slot {
-        ProbeSlot::Fact => "FACT",
-        ProbeSlot::Persona => "PERSONA",
-        ProbeSlot::Guard => "GUARD",
-        ProbeSlot::Void => "VOID",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,7 +371,7 @@ mod tests {
         RopeGeometry {
             layout: RopeLayout::HalfSplit,
             head_dim: 128,
-            rotary_dim: 64, // Partial RoPE style (e.g., Phi-4-mini)
+            rotary_dim: 64, // Partial RoPE geometry for unit testing (half-head rotation)
             num_q_heads: 24,
             num_kv_heads: 8,
             num_layers: 32,

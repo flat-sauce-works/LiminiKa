@@ -173,9 +173,10 @@ fn main() -> ExitCode {
             exit_code = ExitCode::FAILURE;
         } else {
             println!(
-                "All 5-layer DAG, 3-driver isolation, axiom orthogonality, \
-                 AbstractDomain, Scoped boundary, workspace gate, legacy declared-identifier bans, \
-                 Substrate ownership, and file hygiene invariants passed (0 violations)."
+                "All 5-layer DAG, 3-driver isolation, axiom orthogonality, CORE_TOPOLOGY SSOT, \
+                 AbstractDomain, Scoped boundary, C-ABI export/constant parity, workspace gate, \
+                 legacy declared-identifier bans, Substrate ownership, and file hygiene invariants \
+                 passed (0 violations)."
             );
         }
         printed_any = true;

@@ -1117,7 +1117,7 @@ fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and
     let expected_host_pin_floor = session1.envelope().baseline_pinned_compute_mask;
     drop(session1);
 
-    // Restore into a completely fresh session2 instance and verify host Spine pin floor immunity.
+    // Restore into a completely fresh session2 instance and verify host Envelope pin floor immunity.
     let restored_eq = EquilibriumState::from_lmnkc_bytes(&lmnkc_bytes, cfg).expect("from_lmnkc");
     assert!(restored_eq.pager().is_resident(707));
     let mut session2 = ModelSteeringAdapter::new(geom).expect("session2");

@@ -36,9 +36,6 @@ fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn non_test_body(src: &str) -> &str {
-    for (idx, line) in src.match_indices('\n') {
-        let _ = (idx, line);
-    }
     if let Some(pos) = src.find("\n#[cfg(test)]") {
         &src[..pos]
     } else {

@@ -596,6 +596,7 @@ impl CompiledTokenCorpus {
         out
     }
 
+    // Internal masked token-salience helper keeps per-layer slices and mask borrowed directly without a temporary struct.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_salient_token_sigs_indexed_masked(
         adapter: &ModelSteeringAdapter,

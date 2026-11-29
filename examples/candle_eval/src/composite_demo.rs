@@ -106,6 +106,7 @@ fn bake_slot_q7_per_layer(
     Ok(out)
 }
 
+// Internal evaluation harness helper keeps model, tokenizer, anchor bank, and probe handles explicitly borrowed.
 #[allow(clippy::too_many_arguments)]
 fn run_single_mode_probe(
     cli: &EvalCliConfig,

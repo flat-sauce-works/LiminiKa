@@ -243,7 +243,7 @@ impl ModelSteeringAdapter {
     /// Routes [`ManifoldGatewaySignal`] through the embedded [`StigmergicSubstrate`] via
     /// [`SubstrateGatewayExt::ingest_gateway_and_steer_with_core_layers_for_geometry_safe`],
     /// allowing the substrate's stigmergic trail density, FastPathLedger fast-path state, and live
-    /// `2 Primitives x 2 Drivers` stack (`Liminal`/`Stigmergy` x `System`/`Ego`) to autonomously modulate steering.
+    /// `2 Primitives x 3 Drivers` stack (`Liminal`/`Stigmergy` x `Spine`/`Ego`/`Envelope`) to autonomously modulate steering.
     ///
     /// # Errors
     ///

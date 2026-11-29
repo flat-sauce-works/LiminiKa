@@ -68,7 +68,7 @@ unsafe impl GlobalAlloc for ZeroAllocGuardAllocator {
 static A: ZeroAllocGuardAllocator = ZeroAllocGuardAllocator;
 
 #[test]
-fn test_context_step_token_zero_allocation_guarantee() {
+fn test_context_step_decode_zero_allocation_guarantee() {
     // 1. Setup Context and aligned buffers in Cold Path (allocations allowed here).
     let mut config = lmnk_config_t::default();
     // SAFETY: `config` is a valid mutable stack reference.

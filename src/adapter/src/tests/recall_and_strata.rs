@@ -1142,7 +1142,7 @@ fn adapter_distortion_feedback_wakes_and_cools_ego_and_renders_mermaid() {
     );
     assert!(adapter.ego_state().basin_resistance_q7 >= 48);
 
-    // 2. Active overdrive cools down Ego thrust relative to configured baseline.
+    // 2. Active overdrive cools down Ego basin resistance relative to configured baseline.
     let active = LayerDistortionReport {
         action_saturation_ratio: 0.90,
         passive_distortion_ratio: 0.0,

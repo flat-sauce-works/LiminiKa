@@ -47,63 +47,46 @@ impl PhaseAnchorRecord {
         coh: f32,
     ) -> [u64; NUM_STIGMERGIC_GRANULES] {
         let b_dom = other.gravity_mass > self.phase_gravity_mass;
-        let (
-            cur_dom_w,
-            dom_uni,
-            src_w,
-            src_uni,
-            dom_sc,
-            dom_e,
-            dom_r,
-            dom_k,
-            src_e,
-            src_sc,
-            src_r,
-            src_k,
-        ) = if b_dom {
-            self.anchor_id = other.anchor_id;
-            self.dominant_slot = other.dominant_slot;
-            self.phase_clamp_rad = other.phase_clamp_rad;
-            self.effective_inv_temp = other.effective_inv_temp;
-            self.root_cause_code = other.root_cause_code;
-            if other.mapped_offset48 != 0 {
-                self.mapped_section_offset48 = other.mapped_offset48;
-            }
-            (
-                other.words,
-                other.is_uniform,
-                w_a,
-                a_is_uniform,
-                other.sample_count,
-                other.base_energy,
-                other.resultant_r_bar,
-                other.von_mises_kappa,
-                self.base_energy,
-                self.sample_count,
-                self.resultant_r_bar,
-                self.von_mises_kappa,
-            )
-        } else {
-            if self.mapped_section_offset48 == 0 {
-                self.mapped_section_offset48 = other.mapped_offset48;
-            }
-            (
-                w_a,
-                a_is_uniform,
-                other.words,
-                other.is_uniform,
-                self.sample_count,
-                self.base_energy,
-                self.resultant_r_bar,
-                self.von_mises_kappa,
-                other.base_energy,
-                other.sample_count,
-                other.resultant_r_bar,
-                other.von_mises_kappa,
-            )
-        };
+        let (cur_dom_w, dom_uni, src_w, src_uni, dom_sc, dom_e, dom_r, dom_k, src_e, src_sc) =
+            if b_dom {
+                self.anchor_id = other.anchor_id;
+                self.dominant_slot = other.dominant_slot;
+                self.phase_clamp_rad = other.phase_clamp_rad;
+                self.effective_inv_temp = other.effective_inv_temp;
+                self.root_cause_code = other.root_cause_code;
+                if other.mapped_offset48 != 0 {
+                    self.mapped_section_offset48 = other.mapped_offset48;
+                }
+                (
+                    other.words,
+                    other.is_uniform,
+                    w_a,
+                    a_is_uniform,
+                    other.sample_count,
+                    other.base_energy,
+                    other.resultant_r_bar,
+                    other.von_mises_kappa,
+                    self.base_energy,
+                    self.sample_count,
+                )
+            } else {
+                if self.mapped_section_offset48 == 0 {
+                    self.mapped_section_offset48 = other.mapped_offset48;
+                }
+                (
+                    w_a,
+                    a_is_uniform,
+                    other.words,
+                    other.is_uniform,
+                    self.sample_count,
+                    self.base_energy,
+                    self.resultant_r_bar,
+                    self.von_mises_kappa,
+                    other.base_energy,
+                    other.sample_count,
+                )
+            };
 
-        let _ = (src_r, src_k);
         let (next_w, raw_next_e, r_bar, kappa) =
             branchless_toroidal_centroid_step_words_with_coh_and_uni_64(
                 cur_dom_w,

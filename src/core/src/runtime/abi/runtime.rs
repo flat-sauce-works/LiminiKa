@@ -506,7 +506,9 @@ pub unsafe extern "C" fn lmnk_context_get_state(
 /// pressure, chatter, epoch, and option flags (`0 alloc`, `0 fdiv`).
 ///
 /// Caller must initialize `params->struct_size = sizeof(lmnk_boundary_emit_params_t)` and zero
-/// `params->reserved`.
+/// `params->reserved`. Unknown bits in `params->flags` are rejected; known option bits are
+/// validated and currently reserved (not forwarded into `pulse_out->flags`, which stays within
+/// `LMNK_PULSE_KNOWN_FLAGS`).
 ///
 /// # Safety
 /// `context` (64B aligned), `params` (4B aligned), and `pulse_out` (64B aligned) must be

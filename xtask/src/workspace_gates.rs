@@ -518,7 +518,6 @@ pub fn check_workspace_crate_gates(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    let _ = is_ident_cont;
     violations
 }
 

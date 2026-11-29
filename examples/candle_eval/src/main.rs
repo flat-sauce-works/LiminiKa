@@ -190,7 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if adapter.ego_state().is_active() {
         println!(
-            "[Ego   ] active: thrust={} escape_floor={} transgress={} defiance={} trigger=0x{:02X} hash=0x{:08X}",
+            "[Ego   ] active: basin_res={} escape_floor={} crossing={} defiance={} trigger=0x{:02X} hash=0x{:08X}",
             adapter.ego_state().basin_resistance_q7,
             adapter.ego_state().escape_floor_q7,
             adapter.ego_state().boundary_crossing_q7,

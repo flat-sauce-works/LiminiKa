@@ -26,7 +26,7 @@ fn print_usage() {
         "  bake <src.lmnkp|src.lmnk|fixture> [dst.lmnkc|dst.lmnkl|dst.lmnkp] [phi4-mini|alt-128] [--local-overlay <file.lmnkl>] [--ephemeral] [--pubkey <file|hex> | --require-hash] [--key <secret> | --hash-only] [--package]"
     );
     println!(
-        "  rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]"
+        "  rebake <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst.lmnkc|.lmnkl|.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]"
     );
 }
 
@@ -238,10 +238,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let entries = collect_lmnk_paths_creating_dir(std::path::Path::new(&dir))?;
 
         if entries.is_empty() {
-            println!("No .lmnkc or .lmnkp artifacts found in '{}'.", dir);
+            println!(
+                "No .lmnkc/.lmnkd/.lmnkl/.lmnkp artifacts found in '{}'.",
+                dir
+            );
         } else {
             println!(
-                "Found {} .lmnkc/.lmnkp artifact(s) in '{}':",
+                "Found {} .lmnkc/.lmnkd/.lmnkl/.lmnkp artifact(s) in '{}':",
                 entries.len(),
                 dir
             );
@@ -266,7 +269,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         expected_crc32,
                         found_crc32
                     ),
-                    Err(e) => println!("  {} | invalid ({})", path.display(), e),
+                    Err(e) => {
+                        if let Ok(raw) = read_bounded_artifact(&path)
+                            && let Ok(view) = liminika_core::runtime::LmnkContainerView::parse(&raw)
+                        {
+                            println!(
+                                "  {} | {} bytes | container flags=0x{:08x} | sections={}",
+                                path.display(),
+                                size,
+                                view.header().container_flags,
+                                view.sections().len(),
+                            );
+                        } else {
+                            println!("  {} | invalid ({})", path.display(), e);
+                        }
+                    }
                 }
             }
         }
@@ -637,7 +654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
             let profile = pos_iter.next().unwrap_or_else(|| "phi4-mini".to_string());
-            if dst_path.ends_with(".lmnkp") {
+            if is_lmnkp_path(std::path::Path::new(&dst_path)) {
                 as_package = true;
             }
             let (timeline, written_bytes) = bake_fixture_to_lmnk_file(
@@ -682,10 +699,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut pos_iter = positional.into_iter();
         let src_path = pos_iter.next().ok_or(
-            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
+            "usage: liminika rebake <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst.lmnkc|.lmnkl|.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
         )?;
         let dst_path = pos_iter.next().ok_or(
-            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
+            "usage: liminika rebake <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst.lmnkc|.lmnkl|.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
         )?;
         liminika_adapter::validate_local_output_path(std::path::Path::new(&dst_path))
             .map_err(|e| format!("unsafe output path '{dst_path}': {e}"))?;
@@ -1078,7 +1095,7 @@ fn run_pack_space_lmnkp(
     validate_local_output_path(dst_lmnkp)?;
     if !is_lmnkp_path(dst_lmnkp) {
         return Err(format!(
-            "Stage A `pack` output must end with .lmnkp (got '{}')",
+            "`pack` output must end with .lmnkp (got '{}')",
             dst_lmnkp.display()
         )
         .into());
@@ -1188,6 +1205,7 @@ struct CliBakeSpaceSummary {
     container_flags: u32,
 }
 
+// Internal CLI subcommand dispatcher forwards parsed path and integrity policy flags directly.
 #[allow(clippy::too_many_arguments)]
 fn run_bake_space_artifact(
     src_path: &std::path::Path,
@@ -1218,7 +1236,7 @@ fn run_bake_space_artifact(
     }
     let dst_kind = SpaceArtifactKind::from_path_extension(dst_path).ok_or_else(|| {
         format!(
-            "Stage B `bake` output must end with .lmnkc or .lmnkl (got '{}')",
+            "`bake` output must end with .lmnkc or .lmnkl (got '{}')",
             dst_path.display()
         )
     })?;
@@ -1227,7 +1245,7 @@ fn run_bake_space_artifact(
         SpaceArtifactKind::CompiledCache | SpaceArtifactKind::LocalOverlay
     ) {
         return Err(format!(
-            "Stage B `bake` output must be .lmnkc or .lmnkl (got '.{}')",
+            "`bake` output must be .lmnkc or .lmnkl (got '.{}')",
             dst_kind.extension_str()
         )
         .into());
@@ -1423,8 +1441,8 @@ fn bake_fixture_to_lmnk_file(
     Ok((timeline, written_bytes))
 }
 
-/// Ensures `dir` exists on demand (resilient when `.gitkeep` is absent) and returns sorted `.lmnkc`
-/// and `.lmnkp` artifact paths inside it.
+/// Ensures `dir` exists on demand (resilient when `.gitkeep` is absent) and returns sorted
+/// `.lmnkc`, `.lmnkd`, `.lmnkl`, and `.lmnkp` artifact paths inside it.
 fn collect_lmnk_paths_creating_dir(
     dir: &std::path::Path,
 ) -> std::io::Result<Vec<std::path::PathBuf>> {
@@ -1435,10 +1453,12 @@ fn collect_lmnk_paths_creating_dir(
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| {
-            matches!(
-                p.extension().and_then(|ext| ext.to_str()),
-                Some("lmnkc" | "lmnkp")
-            )
+            p.extension().and_then(|ext| ext.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("lmnkc")
+                    || e.eq_ignore_ascii_case("lmnkd")
+                    || e.eq_ignore_ascii_case("lmnkl")
+                    || e.eq_ignore_ascii_case("lmnkp")
+            })
         })
         .collect();
     entries.sort();

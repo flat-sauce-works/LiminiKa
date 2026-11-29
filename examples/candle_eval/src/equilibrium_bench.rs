@@ -9,7 +9,7 @@
 //! 2. 100-generation flat `join` convergence (non-thermal-death, healthy forgetting, non-lock-in
 //!    plasticity, bounded `.lmnkc` size, zero NaN/Inf).
 //! 3. Full restart simulation (`drop(session1)` + `model.clear_cache()`).
-//! 4. Session 2: `.lmnkc` restore, host `Spine` pin-floor preservation, Session 1 anchor recall,
+//! 4. Session 2: `.lmnkc` restore, host `Envelope` pin-floor preservation, Session 1 anchor recall,
 //!    empty-KV `SelfRef` response vs `OOD` (`Unobserved`) non-interference.
 //! 5. Foreign `topology_crc32` rejection + zero-bit immutable `.lmnkp` source rebake verification.
 

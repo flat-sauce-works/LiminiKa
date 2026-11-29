@@ -1441,7 +1441,7 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
             LMNK_ERR_ALIGNMENT
         );
 
-        // Overlapping `state_out` inside the 5,184 B `context` buffer must fail.
+        // Overlapping `state_out` inside the 5,248 B `context` buffer must fail.
         let overlap_state_out = base_ptr.add(384).cast::<lmnk_runtime_state_view_t>();
         assert_eq!(
             lmnk_context_get_state(ctx_handle, overlap_state_out),

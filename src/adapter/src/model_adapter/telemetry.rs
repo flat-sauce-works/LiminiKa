@@ -9,7 +9,7 @@ use super::ModelSteeringAdapter;
 /// Runtime observability summary projecting [`CoreTelemetrySnapshot`] counters onto
 /// the `liminal` Abstraction <-> Concretion coordinate system.
 ///
-/// Every counter maps directly onto `v0.4.0` [`CoreTelemetryBank`] fields via [`CoreTelemetrySnapshot`].
+/// Every counter maps directly onto `v0.5.0` [`CoreTelemetryBank`] fields via [`CoreTelemetrySnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LiminalBoundaryFlowSummary {
     /// Total monotonic runtime steps (`spine.total_steps`).
@@ -79,13 +79,13 @@ fn safe_clamped_ratio(numerator: u64, denominator: u64) -> f32 {
 }
 
 impl ModelSteeringAdapter {
-    /// Returns a shared reference to the embedded 5,184-byte [`RuntimeContext`].
+    /// Returns a shared reference to the embedded 5,248-byte [`RuntimeContext`].
     #[must_use]
     pub fn runtime_context(&self) -> &RuntimeContext {
         &self.ctx
     }
 
-    /// Returns a mutable reference to the embedded 5,184-byte [`RuntimeContext`].
+    /// Returns a mutable reference to the embedded 5,248-byte [`RuntimeContext`].
     #[cfg(test)]
     pub(crate) fn runtime_context_mut(&mut self) -> &mut RuntimeContext {
         &mut self.ctx
@@ -111,14 +111,14 @@ impl ModelSteeringAdapter {
         &self.ctx.telemetry_bank().stigmergy.decision_counts
     }
 
-    /// Resets the `2 Primitives x 2 Drivers` telemetry bank and restores initial neutral entropy (`0.35`)
+    /// Resets the `2 Primitives x 3 Drivers` telemetry bank and restores initial neutral entropy (`0.35`)
     /// for a fresh evaluation pass.
     pub fn reset_substrate_stats(&mut self) {
         self.ctx.reset_telemetry();
         self.ctx.substrate_mut().last_entropy_h_tilde = 0.35;
     }
 
-    /// Resets core layers, horizon dwell/slots, spillover cache, thresholds, and `2 Primitives x 2 Drivers`
+    /// Resets core layers, horizon dwell/slots, spillover cache, thresholds, and `2 Primitives x 3 Drivers`
     /// telemetry back to clean defaults for fair ablation pass isolation.
     pub fn reset_horizon_and_core_state(&mut self) {
         let saved_hops = self.ctx.ego_differential_net().max_hops;
@@ -171,7 +171,7 @@ impl ModelSteeringAdapter {
         self.reset_substrate_stats();
     }
 
-    /// Returns a shared reference to the `2 Primitives x 2 Drivers` [`CoreTelemetryBank`].
+    /// Returns a shared reference to the `2 Primitives x 3 Drivers` [`CoreTelemetryBank`].
     #[must_use]
     pub fn telemetry_bank(&self) -> &CoreTelemetryBank {
         self.ctx.telemetry_bank()
@@ -756,7 +756,7 @@ impl ModelSteeringAdapter {
 
     /// Applies closed-loop `Distortion <-> Ego` homeostatic control:
     /// wakes Ego with `EGO_TRIGGER_LAYER_DISTORTION` on passive stalls/saturation, cools down
-    /// Ego thrust/defiance on active overdrive, and restores configured baselines when aligned.
+    /// Ego basin resistance and boundary crossing on active overdrive, and restores configured baselines when aligned.
     pub fn apply_distortion_ego_feedback(&mut self, report: &LayerDistortionReport) {
         if !self.configured_ego.is_active() {
             return;

@@ -789,11 +789,11 @@ impl RuntimeContext {
         unsafe { core::ptr::addr_of!((*ptr).allocation_mode).read() }
     }
 
-    /// Scrubs all 5,184 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
+    /// Scrubs all 5,248 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
     /// empty enum discriminants so the reference remains structurally valid without drop glue.
     pub fn zeroize_in_place(&mut self) {
         let raw = core::ptr::from_mut(self);
-        // SAFETY: `raw` derives from a uniquely borrowed 5,184-byte `RuntimeContext` with `!needs_drop`
+        // SAFETY: `raw` derives from a uniquely borrowed 5,248-byte `RuntimeContext` with `!needs_drop`
         // and is never re-borrowed through `self` after `zeroize_raw`. Recursive field audit confirms
         // `EntropyController.is_active: bool` (`false`), `CoreTelemetryBank.ema_initialized: bool`
         // (`false`), `ComputePressureRegime::Quiescent = 0`, `TelemetryVerbosityMode::Coarse = 0`,

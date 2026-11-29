@@ -4,8 +4,8 @@
 //! Model connection, RoPE geometry mapping, and optimization adapter over [`liminika_core`].
 //!
 //! Keeps [`liminika_core`] strictly `#![no_std]` and model-agnostic while providing a
-//! unified, zero-external-dependency bridge for external LLM runtimes (Candle, `llama.cpp`,
-//! and CLI evaluation harnesses).
+//! unified pure-Rust bridge (with minimal audited cryptographic dependencies) for external
+//! LLM runtimes (Candle, `llama.cpp`, and CLI evaluation harnesses).
 
 use liminika_core::abi::{lmnk_entropy_state_t, lmnk_pointer_trail_t, lmnk_q7_t};
 use liminika_core::drivers::{
