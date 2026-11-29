@@ -184,11 +184,11 @@ LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_record_observat
  * two-pass upward taint propagation) and writes the resolved pulse to `pulse_out` (`0 alloc`).
  * Caller must set `params->struct_size = sizeof(lmnk_space_board_step_params_t)` (`96`).
  */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_step(
-    lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
-    lmnk_envelope_state_t* LMNK_RESTRICT envelope_inout,
-    const lmnk_space_board_step_params_t* LMNK_RESTRICT params,
-    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_space_board_step(lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
+                      lmnk_envelope_state_t* LMNK_RESTRICT envelope_inout,
+                      const lmnk_space_board_step_params_t* LMNK_RESTRICT params,
+                      lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
 
 /**
  * Projects `slot_idx`'s pulse through an external I/O aperture. Zero-clears `*pulse_out` and
