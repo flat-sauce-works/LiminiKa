@@ -362,11 +362,12 @@ pub type PhaseQ7 = i8;
 pub struct RuntimeConfig {
     /// Envelope byte size (`sizeof(lmnk_config_t)` == `64`, `offset 0..4`).
     pub struct_size: u32,
-    /// Dimension per attention head ($d_{\mathrm{head}}$, must be positive and even, `offset 4..8`).
+    /// Dimension per attention head ($d_{\mathrm{head}}$: positive even integer, or `0` in non-RoPE
+    /// generic mode when `num_heads == 0 && rotary_dim == 0 && rope_layout == 0`, `offset 4..8`).
     pub head_dim: u32,
-    /// Total number of attention heads ($1 \le H \le 64$, `offset 8..12`).
+    /// Total number of attention heads ($1 \le H \le 64$, or `0` in non-RoPE generic mode, `offset 8..12`).
     pub num_heads: u32,
-    /// Tokens per paged KV cache block (`16` or `32`, `offset 12..16`).
+    /// Tokens per paged KV cache block (`16` or `32`; `0` also permitted in non-RoPE mode, `offset 12..16`).
     pub paged_block_size: u32,
     /// Floating-point scale factor for Q7 phase values ($\beta_{\mathrm{Q7}} = \pi / 128$, `offset 16..20`).
     pub q7_phase_scale: f32,

@@ -13,9 +13,7 @@ use crate::drivers::{
     SPINE_ENTROPY_Q15_ONE, SystemSpineState,
 };
 use crate::foundation::{Pod, RopePairLayout, branchless_is_finite_f32};
-use crate::liminal::{
-    LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED, MAX_ATTENTION_HEADS,
-};
+use crate::liminal::{LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED};
 use crate::runtime::storage::{
     LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_SECTION_RUNTIME_SNAPSHOT, LmnkContainerView,
     LmnkSectionInput, write_container_sections_to_bytes,
@@ -195,20 +193,21 @@ impl RuntimeContext {
         let saved_rotary_dim = read_u32(108)?;
         let saved_rope_layout = read_u8(112)?;
 
-        if saved_head_dim == 0
-            || (saved_head_dim & 1) != 0
-            || saved_num_heads == 0
-            || (saved_num_heads as usize) > MAX_ATTENTION_HEADS
-            || saved_head_dim > u32::from(u16::MAX)
+        if !super::is_valid_runtime_geometry(
+            saved_head_dim,
+            saved_num_heads,
+            saved_rotary_dim,
+            saved_rope_layout,
+            32,
+        ) || saved_head_dim > u32::from(u16::MAX)
             || saved_num_heads > u32::from(u16::MAX)
-            || saved_rotary_dim > saved_head_dim
-            || (saved_rotary_dim & 1) != 0
             || RopePairLayout::from_u8(saved_rope_layout).is_err()
         {
             return Err(LMNK_ERR_CONTAINER_CORRUPTED);
         }
-        let new_phase_steering = PhaseSteeringEngine::new(saved_head_dim, saved_num_heads)
-            .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
+        let new_phase_steering =
+            PhaseSteeringEngine::new_or_disabled(saved_head_dim, saved_num_heads)
+                .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
 
         let saved_ledger_slot = LedgerSlot::read_unaligned_from(payload, 128)?;
         let saved_core_layers = CoreStateStack::read_unaligned_from(payload, 192)?;

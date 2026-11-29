@@ -110,6 +110,34 @@ pub fn init_default_config(config: &mut RuntimeConfig) -> LmnkResult<()> {
     Ok(())
 }
 
+/// Returns `true` when `(head_dim, num_heads, rotary_dim, rope_layout, paged_block_size)` forms
+/// either a valid neural/RoPE attention geometry or a consistent all-zero non-RoPE generic space
+/// geometry (`head_dim == 0 && num_heads == 0 && rotary_dim == 0 && rope_layout == 0`).
+#[inline(always)]
+#[must_use]
+pub const fn is_valid_runtime_geometry(
+    head_dim: u32,
+    num_heads: u32,
+    rotary_dim: u32,
+    rope_layout: u8,
+    paged_block_size: u32,
+) -> bool {
+    let is_non_rope = (head_dim == 0)
+        & (num_heads == 0)
+        & (rotary_dim == 0)
+        & (rope_layout == 0)
+        & ((paged_block_size == 0) | (paged_block_size == 16) | (paged_block_size == 32));
+    let is_rope = (head_dim != 0)
+        & ((head_dim & 1) == 0)
+        & (num_heads != 0)
+        & ((num_heads as usize) <= MAX_ATTENTION_HEADS)
+        & (rotary_dim <= head_dim)
+        & ((rotary_dim & 1) == 0)
+        & (rope_layout <= 1)
+        & ((paged_block_size == 16) | (paged_block_size == 32));
+    is_non_rope | is_rope
+}
+
 /// Branchlessly validates a [`RuntimeConfig`] descriptor against LiminiKa architectural invariants.
 ///
 /// # Errors
@@ -117,14 +145,13 @@ pub fn init_default_config(config: &mut RuntimeConfig) -> LmnkResult<()> {
 #[inline(always)]
 pub fn validate_config_invariants(config: &RuntimeConfig) -> LmnkResult<()> {
     let valid_envelope = config.struct_size == core::mem::size_of::<RuntimeConfig>() as u32;
-    let valid_dims = (config.head_dim != 0)
-        & ((config.head_dim & 1) == 0)
-        & (config.num_heads != 0)
-        & ((config.num_heads as usize) <= MAX_ATTENTION_HEADS)
-        & (config.rotary_dim <= config.head_dim)
-        & ((config.rotary_dim & 1) == 0)
-        & (config.rope_layout <= 1)
-        & ((config.paged_block_size == 16) | (config.paged_block_size == 32));
+    let valid_dims = is_valid_runtime_geometry(
+        config.head_dim,
+        config.num_heads,
+        config.rotary_dim,
+        config.rope_layout,
+        config.paged_block_size,
+    );
     let valid_scales = branchless_is_finite_f32(config.q7_phase_scale)
         & (config.q7_phase_scale > 0.0)
         & branchless_is_finite_f32(config.phase_clamp_max_rad)
@@ -519,7 +546,8 @@ impl RuntimeContext {
     #[inline]
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        let phase_steering = PhaseSteeringEngine::new(config.raw.head_dim, config.raw.num_heads)?;
+        let phase_steering =
+            PhaseSteeringEngine::new_or_disabled(config.raw.head_dim, config.raw.num_heads)?;
         let mut substrate = StigmergicSubstrate::from_config(&config.raw)?;
         substrate.repulsion_threshold = config.repulsion_threshold;
         substrate.repulsion_scale_u7 = config.repulsion_scale_u7;
@@ -590,7 +618,8 @@ impl RuntimeContext {
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        let phase_steering = PhaseSteeringEngine::new(config.raw.head_dim, config.raw.num_heads)?;
+        let phase_steering =
+            PhaseSteeringEngine::new_or_disabled(config.raw.head_dim, config.raw.num_heads)?;
         let entropy_state = EntropyState {
             singularity_eps: config.raw.entropy_singularity_eps,
             bifurcation_threshold: config.bifurcation_threshold,
@@ -774,6 +803,14 @@ impl RuntimeContext {
                 SandboxLifecycleEvent::Idle,
             );
         }
+    }
+
+    /// Returns `true` when this context is operating in non-RoPE generic space mode
+    /// (`head_dim == 0 && num_heads == 0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_non_rope_mode(&self) -> bool {
+        self.raw_config.head_dim == 0 && self.raw_config.num_heads == 0
     }
 
     /// Updates the internal allocation provenance tag (`CTX_ALLOC_*`).

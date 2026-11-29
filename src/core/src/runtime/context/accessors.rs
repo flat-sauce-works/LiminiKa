@@ -351,7 +351,8 @@ impl RuntimeContext {
         self.envelope.reset_preserving_pin_floor();
     }
 
-    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`).
+    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`)
+    /// and routes any resulting contraction or breach through Level 4 anti-windup feedback.
     #[inline(always)]
     #[must_use]
     pub fn step_envelope(
@@ -359,7 +360,9 @@ impl RuntimeContext {
         bounds: &EnvelopeBounds,
         signal: &BoundarySignal,
     ) -> EnvelopeFeedback {
-        self.envelope.step(bounds, signal)
+        let fb = self.envelope.step(bounds, signal);
+        self.apply_envelope_anti_windup(&fb);
+        fb
     }
 
     /// Emits a 32-byte domain-agnostic [`BoundarySignal`] summarizing this context's live
@@ -756,16 +759,14 @@ impl RuntimeContext {
             baseline_entropy,
         } = params;
         if substrate_capacity == 0
+            || !super::is_valid_runtime_geometry(head_dim, num_heads, rotary_dim, rope_layout, 32)
             || head_dim > u16::MAX as u32
             || num_heads > u16::MAX as u32
-            || rotary_dim > head_dim
-            || (rotary_dim & 1) != 0
-            || rope_layout > 1
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
         thresholds.validate()?;
-        let new_phase_steering = PhaseSteeringEngine::new(head_dim, num_heads)?;
+        let new_phase_steering = PhaseSteeringEngine::new_or_disabled(head_dim, num_heads)?;
         self.raw_config.head_dim = head_dim;
         self.raw_config.num_heads = num_heads;
         self.raw_config.rotary_dim = rotary_dim;

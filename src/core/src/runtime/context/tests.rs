@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use crate::liminal::LMNK_ERR_CONTAINER_CORRUPTED;
+use crate::liminal::{
+    BASELINE_LIMINAL_APERTURE_GAIN_Q7, LMNK_ERR_CONTAINER_CORRUPTED, MIN_LIMINAL_APERTURE_GAIN_Q7,
+};
 use crate::*;
 
 #[test]
@@ -851,4 +853,247 @@ fn test_decode_control_envelope_ema_unobserved_stride_and_snapshot_bounds_roundt
         restored.envelope().envelope_flags,
         ctx.envelope().envelope_flags
     );
+}
+
+#[test]
+fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
+    let mut ctx = RuntimeContext::new(Config::new()).unwrap();
+    let bounds = *ctx.envelope_bounds();
+    ctx.distortion_tension_mut().effective_ego_scale_q7 = 96;
+    ctx.distortion_tension_mut().excitation_potential_u8 = 64;
+
+    // 1. Calm observed step and OOD unobserved step are bit-exact no-ops on mutable tension/gains.
+    let tension_before = *ctx.distortion_tension();
+    let liminal_before = ctx.core_layers().liminal;
+
+    let calm_sig = BoundarySignal {
+        pressure_q15: 10_000,
+        contraction_q7: 128,
+        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        epoch_id: 1,
+        ..BoundarySignal::new()
+    };
+    let fb_calm = ctx.step_envelope(&bounds, &calm_sig);
+    assert_eq!(fb_calm.contraction_q7, 128);
+    assert_eq!(fb_calm.breach_mask, ENVELOPE_BREACH_NONE);
+    assert_eq!(*ctx.distortion_tension(), tension_before);
+    assert_eq!(ctx.core_layers().liminal, liminal_before);
+
+    let ood_sig = BoundarySignal::new();
+    let fb_ood = ctx.step_envelope(&bounds, &ood_sig);
+    assert_eq!(fb_ood.contraction_q7, 128);
+    assert_eq!(fb_ood.breach_mask, ENVELOPE_BREACH_NONE);
+    assert_eq!(*ctx.distortion_tension(), tension_before);
+    assert_eq!(ctx.core_layers().liminal, liminal_before);
+
+    // 1b. EXTERIOR-only excursion dampens DistortionTension without eroding grounding channel gains.
+    let exterior_only_sig = BoundarySignal {
+        pressure_q15: 10_000,
+        contraction_q7: 128,
+        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED | BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT,
+        epoch_id: 2,
+        ..BoundarySignal::new()
+    };
+    let fb_ext = ctx.step_envelope(&bounds, &exterior_only_sig);
+    assert_eq!(fb_ext.breach_mask, ENVELOPE_BREACH_EXTERIOR);
+    assert!(fb_ext.contraction_q7 < 128);
+    assert!(
+        ctx.distortion_tension().excitation_potential_u8 < tension_before.excitation_potential_u8
+    );
+    assert!(
+        ctx.distortion_tension().effective_ego_scale_q7 < tension_before.effective_ego_scale_q7
+    );
+    assert_eq!(ctx.core_layers().liminal, liminal_before);
+
+    // Restore tension before testing physical-wall breaches (PRESSURE / CHATTER / UNDEFINED_FAULT).
+    ctx.distortion_tension_mut().effective_ego_scale_q7 = 96;
+    ctx.distortion_tension_mut().excitation_potential_u8 = 64;
+
+    // 2. Sustained pressure breaches dampen unpinned channels & drain tension without touching pins.
+    let breach_sig = BoundarySignal {
+        pressure_q15: 31_000,
+        contraction_q7: 128,
+        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        epoch_id: 3,
+        ..BoundarySignal::new()
+    };
+    let mut last_fb = fb_ext;
+    for _ in 0..4 {
+        last_fb = ctx.step_envelope(&bounds, &breach_sig);
+    }
+    assert!(last_fb.contraction_q7 < 128);
+    assert_ne!(last_fb.breach_mask & ENVELOPE_BREACH_PRESSURE, 0);
+    assert!(
+        ctx.distortion_tension().excitation_potential_u8 < tension_before.excitation_potential_u8
+    );
+    assert!(
+        ctx.distortion_tension().effective_ego_scale_q7 < tension_before.effective_ego_scale_q7
+    );
+    // Pinned aperture channels (`0` and `3`) are never attenuated.
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(0),
+        BASELINE_LIMINAL_APERTURE_GAIN_Q7
+    );
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(3),
+        BASELINE_LIMINAL_APERTURE_GAIN_Q7
+    );
+    assert!(ctx.core_layers().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
+
+    // 3. Finite calm steps restore Envelope contraction and unpinned gains cleanly to baseline.
+    for ep in 4..=24u32 {
+        let mut s = calm_sig;
+        s.epoch_id = ep;
+        let _fb = ctx.step_envelope(&bounds, &s);
+    }
+    assert_eq!(ctx.envelope().contraction_q7, 128);
+    assert_eq!(
+        ctx.core_layers().liminal.aperture_gain_q7,
+        [BASELINE_LIMINAL_APERTURE_GAIN_Q7; NUM_LIMINAL_THRESHOLD_CHANNELS]
+    );
+
+    // 4. CHATTER and UNDEFINED_FAULT wall breaches also dampen unpinned channels while preserving pins.
+    let chatter_sig = BoundarySignal {
+        pressure_q15: 10_000,
+        chatter_q7: 120,
+        contraction_q7: 128,
+        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        epoch_id: 25,
+        ..BoundarySignal::new()
+    };
+    let fb_chatter = ctx.step_envelope(&bounds, &chatter_sig);
+    assert_ne!(fb_chatter.breach_mask & ENVELOPE_BREACH_CHATTER, 0);
+    assert!(ctx.core_layers().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(0),
+        BASELINE_LIMINAL_APERTURE_GAIN_Q7
+    );
+
+    let fault_sig = BoundarySignal {
+        signal_flags: BOUNDARY_SIGNAL_FLAG_FAULT,
+        epoch_id: 26,
+        ..BoundarySignal::new()
+    };
+    let fb_fault = ctx.step_envelope(&bounds, &fault_sig);
+    assert_ne!(fb_fault.breach_mask & ENVELOPE_BREACH_UNDEFINED_FAULT, 0);
+    assert_eq!(fb_fault.contraction_q7, 0);
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(1),
+        MIN_LIMINAL_APERTURE_GAIN_Q7
+    );
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(0),
+        BASELINE_LIMINAL_APERTURE_GAIN_Q7
+    );
+    assert_eq!(
+        ctx.core_layers().liminal.channel_gain_q7(3),
+        BASELINE_LIMINAL_APERTURE_GAIN_Q7
+    );
+}
+
+#[test]
+fn test_non_rope_generic_space_lifecycle_partial_zero_and_fail_closed() {
+    // 1. All-zero generic config validates cleanly (both paged_block_size == 0 and 32).
+    let generic_cfg = Config::new_generic();
+    assert!(generic_cfg.validate().is_ok());
+    assert!(validate_config_invariants(&generic_cfg.raw).is_ok());
+
+    let generic_cfg_blk32 = generic_cfg.with_paged_block_size(32);
+    assert!(generic_cfg_blk32.validate().is_ok());
+
+    // 2. Partial-zero and uninitialized all-zero configs are strictly rejected.
+    let uninit_all_zero = RuntimeConfig {
+        struct_size: 0,
+        ..RuntimeConfig::default()
+    };
+    assert_eq!(
+        validate_config_invariants(&uninit_all_zero),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        Config::from_raw(RuntimeConfig {
+            head_dim: 0,
+            num_heads: 8,
+            ..generic_cfg.raw
+        })
+        .validate(),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        Config::from_raw(RuntimeConfig {
+            head_dim: 64,
+            num_heads: 0,
+            ..generic_cfg.raw
+        })
+        .validate(),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        Config::from_raw(RuntimeConfig {
+            rotary_dim: 16,
+            ..generic_cfg.raw
+        })
+        .validate(),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        Config::from_raw(RuntimeConfig {
+            rope_layout: 1,
+            ..generic_cfg.raw
+        })
+        .validate(),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        Config::from_raw(RuntimeConfig {
+            paged_block_size: 7,
+            ..generic_cfg.raw
+        })
+        .validate(),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+
+    // 3. In-place init -> control steps -> snapshot roundtrip -> zeroize_in_place runs UB-free.
+    let mut boxed = RuntimeContext::new_boxed(generic_cfg).unwrap();
+    assert!(boxed.is_non_rope_mode());
+    assert!(boxed.phase_steering().is_disabled());
+
+    let plan = boxed.step_decode_control(
+        &SpineDecodeInput::from_observed_entropy_f32(
+            SystemPressureReading::default(),
+            0,
+            0.25,
+            8,
+            false,
+            true,
+        ),
+        false,
+    );
+    assert_eq!(plan.event_flags & SPINE_STEP_EVENT_INSTABILITY_RECOVERY, 0);
+
+    // 4. Calling RoPE steering on a non-RoPE context fails closed without panicking.
+    let mut q_buf = AlignedBuffer32::<f32, 8>::new([1.0; 8]);
+    let d_buf = AlignedBuffer16::<PhaseQ7, 16>::new([0; 16]);
+    let mut q_slice = q_buf.as_aligned_slice_mut();
+    let d_slice = d_buf.as_aligned_slice();
+    assert_eq!(
+        boxed
+            .phase_steering()
+            .apply_phase_steering_safe(&mut q_slice, &d_slice, 0.5),
+        Err(LMNK_ERR_INVALID_ARGUMENT)
+    );
+
+    // 5. Snapshot roundtrip preserves non-RoPE mode and restores cleanly.
+    let mut snap = [0u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
+    let mut req = 0usize;
+    boxed.serialize_to_bytes(&mut snap, &mut req).unwrap();
+    assert_eq!(req, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES);
+    let mut restored = RuntimeContext::new_boxed(Config::new()).unwrap();
+    restored.deserialize_from_bytes(&snap).unwrap();
+    assert!(restored.is_non_rope_mode());
+    assert!(restored.phase_steering().is_disabled());
+
+    // 6. Volatile zeroize teardown completes cleanly under Miri.
+    boxed.zeroize_in_place();
+    restored.zeroize_in_place();
 }

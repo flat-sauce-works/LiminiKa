@@ -211,6 +211,58 @@ impl DistortionTension {
             self.excitation_potential_u8 = next_pot;
         }
     }
+
+    /// Applies branchless internal wall reflection (anti-windup) from a scalar safety-envelope
+    /// contraction ratio (`contraction_q7` in `0..=128`) and breach bitmask (`0 alloc`, `0 fdiv`)
+    /// without importing `drivers::envelope`.
+    ///
+    /// Strictly a bit-exact no-op when `contraction_q7 >= 128 && breach_mask == 0`.
+    #[inline]
+    pub const fn apply_envelope_anti_windup_branchless(
+        &mut self,
+        contraction_q7: u8,
+        breach_mask: u8,
+    ) {
+        let contracted = contraction_q7 < 128;
+        let breached = breach_mask != 0;
+        let active = contracted | breached;
+        if !active {
+            return;
+        }
+
+        let scale = if contraction_q7 > 128 {
+            128u16
+        } else {
+            contraction_q7 as u16
+        };
+        let drained_exc = (((self.excitation_potential_u8 as u16) * scale) >> 7) as u8;
+        let scaled_ego = (((self.effective_ego_scale_q7 as u16) * scale) >> 7) as u8;
+
+        self.excitation_potential_u8 =
+            branchless_select_u8(breached, drained_exc >> 1, drained_exc);
+        self.effective_ego_scale_q7 = branchless_select_u8(
+            breached,
+            branchless_select_u8(
+                scaled_ego < self.effective_ego_scale_q7,
+                scaled_ego,
+                self.effective_ego_scale_q7,
+            ),
+            self.effective_ego_scale_q7,
+        );
+        let min_cd = branchless_select_u8(scale == 0, 3, 2);
+        let next_cd = branchless_select_u8(
+            self.suppression_cooldown_steps < min_cd,
+            min_cd,
+            self.suppression_cooldown_steps,
+        );
+        self.suppression_cooldown_steps =
+            branchless_select_u8(breached, next_cd, self.suppression_cooldown_steps);
+        self.state_code = branchless_select_u8(
+            breached,
+            DistortionTensionStateCode::ActiveImmediateDamping as u8,
+            self.state_code,
+        );
+    }
 }
 
 // SAFETY: `DistortionTension` is `#[repr(C, align(16))]`, exact size 32 bytes with zero padding.
@@ -246,5 +298,32 @@ mod tests {
         }
         assert!(t.slow_excitation_events >= 1);
         assert!(t.effective_ego_scale_q7 >= 32);
+    }
+
+    #[test]
+    fn test_distortion_tension_anti_windup_noop_and_bounded_drain() {
+        let mut t = DistortionTension::new(true);
+        t.excitation_potential_u8 = 80;
+        let snapshot = t;
+
+        // Calm (`contraction_q7 == 128`, `breach_mask == 0`) is a bit-exact no-op.
+        t.apply_envelope_anti_windup_branchless(128, 0);
+        assert_eq!(t, snapshot);
+
+        // Sustained breach drains excitation and scales effective Ego monotonically without windup.
+        t.apply_envelope_anti_windup_branchless(64, 1);
+        assert!(t.excitation_potential_u8 < snapshot.excitation_potential_u8);
+        assert!(t.effective_ego_scale_q7 < snapshot.effective_ego_scale_q7);
+        assert!(t.suppression_cooldown_steps >= 2);
+        assert_eq!(
+            t.state_code,
+            DistortionTensionStateCode::ActiveImmediateDamping as u8
+        );
+
+        // Fault contraction (`0`) drains both accumulators to zero immediately.
+        t.apply_envelope_anti_windup_branchless(0, 1 << 3);
+        assert_eq!(t.excitation_potential_u8, 0);
+        assert_eq!(t.effective_ego_scale_q7, 0);
+        assert!(t.suppression_cooldown_steps >= 3);
     }
 }

@@ -7,16 +7,17 @@ use super::{
     CoreStateStack, Result, RuntimeContext, abi_version, abi_version_string, query_capability,
 };
 use crate::drivers::{
-    DistortionTension, ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE,
-    ENVELOPE_FLAG_EMA_INITIALIZED, EgoDifferentialNet, EntropyState,
-    HOST_IMMUTABLE_PINNED_COMPUTE_MASK, SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID,
-    SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT, SPINE_ENTROPY_CALM_THRESH_Q15,
-    SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE, SPINE_ENTROPY_REWARD_LOW_THRESH_Q15,
-    SPINE_ENTROPY_SURGE_THRESH_Q15, SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_SENTINEL_AUTO_U8,
-    SPINE_STEP_EVENT_BOUNDARY_CHURN, SPINE_STEP_EVENT_GUARD_REESCALATED,
-    SPINE_STEP_EVENT_INSTABILITY_RECOVERY, SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED,
-    SPINE_STEP_EVENT_NONE, SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeSignal,
-    SpineStepPlan, SystemSpineState, TokenBypassObservation,
+    DistortionTension, ENVELOPE_BREACH_CHATTER, ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE,
+    ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_EMA_INITIALIZED, EgoDifferentialNet,
+    EntropyState, EnvelopeFeedback, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
+    SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID, SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT,
+    SPINE_ENTROPY_CALM_THRESH_Q15, SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE,
+    SPINE_ENTROPY_REWARD_LOW_THRESH_Q15, SPINE_ENTROPY_SURGE_THRESH_Q15,
+    SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_SENTINEL_AUTO_U8, SPINE_STEP_EVENT_BOUNDARY_CHURN,
+    SPINE_STEP_EVENT_GUARD_REESCALATED, SPINE_STEP_EVENT_INSTABILITY_RECOVERY,
+    SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED, SPINE_STEP_EVENT_NONE,
+    SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeSignal, SpineStepPlan, SystemSpineState,
+    TokenBypassObservation,
 };
 use crate::foundation::{
     ACTION_MODE_LAYER_SKIP, ACTION_MODE_SUBHEAD_ROUTE, AlignedBuffer16, AlignedSlice16,
@@ -370,6 +371,7 @@ impl RuntimeContext {
         let prev_ema_init = (self.envelope.envelope_flags & ENVELOPE_FLAG_EMA_INITIALIZED) != 0;
         let prev_baseline_q15 = self.envelope.baseline_pressure_q15;
         let env_fb = self.envelope.step(&self.envelope_bounds, &env_sig);
+        self.apply_envelope_anti_windup(&env_fb);
         let env_breached = env_fb.breach_mask != ENVELOPE_BREACH_NONE;
         let env_pressure_breach = (env_fb.breach_mask & ENVELOPE_BREACH_PRESSURE) != 0;
         let env_relative_surge = env_observed
@@ -512,6 +514,45 @@ impl RuntimeContext {
             event_flags,
             effective_observe_stride,
             reserved_align: [0; 20],
+        }
+    }
+
+    /// Routes [`EnvelopeFeedback`] contraction and breach signals back into mutable runtime state
+    /// (`DistortionTension` and unpinned `LiminalThresholdState` channel gains) in Level 4 without
+    /// coupling sibling Lv.3 drivers (`0 alloc`, `0 fdiv`).
+    ///
+    /// - Calm (`contraction_q7 >= 128 && breach_mask == 0`) and OOD unobserved steps are a bit-exact
+    ///   no-op.
+    /// - `DistortionTension` dampens across any contraction or breach (including `EXTERIOR`).
+    /// - Unpinned `LiminalThresholdState` channel gains dampen strictly on physical-wall / fault
+    ///   breaches (`PRESSURE | CHATTER | UNDEFINED_FAULT`), leaving grounding apertures intact on
+    ///   `EXTERIOR`-only guard/exploration excursions, and recover on calm steps. Pinned aperture
+    ///   channels (`effective_pinned_aperture_mask`) are never attenuated.
+    #[inline]
+    pub fn apply_envelope_anti_windup(&mut self, feedback: &EnvelopeFeedback) {
+        const WALL_BREACH_MASK: u8 =
+            ENVELOPE_BREACH_PRESSURE | ENVELOPE_BREACH_CHATTER | ENVELOPE_BREACH_UNDEFINED_FAULT;
+
+        let contracted = feedback.contraction_q7 < 128;
+        let breached = feedback.breach_mask != ENVELOPE_BREACH_NONE;
+        if !contracted && !breached {
+            return;
+        }
+        self.distortion_tension
+            .apply_envelope_anti_windup_branchless(feedback.contraction_q7, feedback.breach_mask);
+
+        let wall_breached = (feedback.breach_mask & WALL_BREACH_MASK) != 0;
+        if wall_breached {
+            self.core_layers.liminal.dampen_unpinned_gains_branchless(
+                feedback.effective_pinned_aperture_mask,
+                feedback.contraction_q7,
+            );
+        } else if !breached {
+            let rec_step = self.envelope_bounds.recovery_gain_q7.clamp(1, 128);
+            self.core_layers.liminal.recover_unpinned_gains_branchless(
+                feedback.effective_pinned_aperture_mask,
+                rec_step,
+            );
         }
     }
 
