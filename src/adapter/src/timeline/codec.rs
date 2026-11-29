@@ -397,14 +397,14 @@ impl LmnkTimeline {
     }
 
     /// Serializes this timeline into a unified v2 `.lmnkc` container while optionally embedding
-    /// an `LMNK_SECTION_RUNTIME_SNAPSHOT` payload extracted from a 576-byte snapshot container.
+    /// an `LMNK_SECTION_RUNTIME_SNAPSHOT` payload extracted from a 640-byte snapshot container.
     ///
     /// # Errors
     /// Returns [`LmnkTimelineError`] if the optional snapshot or container boundary rules fail.
     pub fn to_container_bytes_with_snapshot(
         &self,
         container_flags: u32,
-        runtime_snapshot_576: Option<&[u8]>,
+        runtime_snapshot_640: Option<&[u8]>,
     ) -> Result<Vec<u8>, LmnkTimelineError> {
         let mut anchor_sec: Option<Vec<u8>> = None;
         let mut trail_sec: Option<Vec<u8>> = None;
@@ -447,7 +447,7 @@ impl LmnkTimeline {
             ledger_sec = Some(slot.as_bytes().to_vec());
         }
 
-        let snap_sec = if let Some(snap_bytes) = runtime_snapshot_576 {
+        let snap_sec = if let Some(snap_bytes) = runtime_snapshot_640 {
             let snap_view = LmnkContainerView::parse(snap_bytes)
                 .map_err(|e| map_container_err(snap_bytes, e))?;
             let payload = snap_view

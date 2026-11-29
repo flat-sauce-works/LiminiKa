@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Version handshake, configuration, `RuntimeContext` lifecycle/policy/decode/state/persistence,
-//! and generic `.lmnk` container C-ABI entry points (`v0.4.0`, `0x0000_0400`).
+//! and generic `.lmnk` container C-ABI entry points (`v0.5.0`, `0x0000_0500`).
 
 use super::*;
 use crate::runtime::storage::{
@@ -14,7 +14,7 @@ use crate::runtime::storage::{
 // 1. Two-Stage Version Handshake & Configuration (6 functions)
 // ===================================================================
 
-/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0400`).
+/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0500`).
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX
@@ -68,7 +68,9 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut lmnk_abi_info_t) -> LmnkSt
             snapshot_max_bytes: LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES as u32,
             topology_crc32: CORE_TOPOLOGY.topology_crc32,
             capability_flags: caps,
-            reserved: [0; 32],
+            space_board_size: size_of::<lmnk_composite_space_board_t>() as u32,
+            space_map_size: size_of::<lmnk_space_map_t>() as u32,
+            reserved: [0; 24],
         };
         Ok(LMNK_OK)
     })
@@ -500,54 +502,51 @@ pub unsafe extern "C" fn lmnk_context_get_state(
     })
 }
 
-/// Emits a raw 32-byte POD [`lmnk_boundary_signal_t`] from `context` using caller-supplied
-/// pressure, chatter, epoch, and intent flags (`0 alloc`, `0 fdiv`).
+/// Emits a unified 64-byte POD [`lmnk_boundary_pulse_t`] from `context` using caller-supplied
+/// pressure, chatter, epoch, and option flags (`0 alloc`, `0 fdiv`).
 ///
-/// Caller must initialize `params->struct_size = sizeof(lmnk_boundary_emit_params_t)`.
+/// Caller must initialize `params->struct_size = sizeof(lmnk_boundary_emit_params_t)` and zero
+/// `params->reserved`.
 ///
 /// # Safety
-/// `context` (64B aligned), `params` (4B aligned), and `signal_out` (32B aligned) must be
+/// `context` (64B aligned), `params` (4B aligned), and `pulse_out` (64B aligned) must be
 /// non-null, naturally aligned, and pairwise disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lmnk_context_emit_boundary_signal(
+pub unsafe extern "C" fn lmnk_context_emit_boundary_pulse(
     context: LmnkContextHandle,
     params: *const lmnk_boundary_emit_params_t,
-    signal_out: *mut lmnk_boundary_signal_t,
+    pulse_out: *mut lmnk_boundary_pulse_t,
 ) -> LmnkStatus {
     ffi_boundary!({
         let typed = context.cast_const().cast::<RuntimeContext>();
         validate_ptr(typed)?;
         validate_ptr(params)?;
-        validate_ptr(signal_out)?;
+        validate_ptr(pulse_out)?;
         check_disjoint_rw(
-            &[(signal_out.addr(), size_of::<lmnk_boundary_signal_t>())],
+            &[(pulse_out.addr(), size_of::<lmnk_boundary_pulse_t>())],
             &[
                 (typed.addr(), size_of::<RuntimeContext>()),
                 (params.addr(), size_of::<lmnk_boundary_emit_params_t>()),
             ],
         )?;
-        // SAFETY: `typed`, `params`, and `signal_out` are validated non-null, aligned, and disjoint.
+        // SAFETY: `typed`, `params`, and `pulse_out` are validated non-null, aligned, and disjoint.
         let (ctx, p, mut out) = unsafe {
             (
                 FfiHandleRef::from_raw(typed)?,
                 FfiHandleRef::from_raw(params)?,
-                FfiHandleMut::from_raw(signal_out)?,
+                FfiHandleMut::from_raw(pulse_out)?,
             )
         };
         validate_param_struct_size::<lmnk_boundary_emit_params_t>(p.struct_size)?;
         if (p.flags & !LMNK_BOUNDARY_EMIT_KNOWN_FLAGS) != 0
+            || p.reserved != 0
             || p.pressure_q15 > SPINE_ENTROPY_Q15_ONE
             || p.chatter_q7 > 128
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
 
-        let sig_flags = if (p.flags & LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT) != 0 {
-            BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT
-        } else {
-            0
-        };
-        *out = ctx.emit_boundary_signal(p.pressure_q15, p.chatter_q7, p.epoch_id, sig_flags);
+        *out = ctx.emit_boundary_pulse(p.pressure_q15, p.chatter_q7, p.epoch_id, 0);
         Ok(LMNK_OK)
     })
 }

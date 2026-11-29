@@ -285,11 +285,11 @@ fn runtime_snapshot_roundtrip_monotonic_pins_and_legacy_compat() {
     let live_cfg = Config::new().with_head_dim(64).with_num_heads(8);
     let mut live_ctx = RuntimeContext::new(live_cfg).expect("live ctx");
     live_ctx.apply_host_spine_pin_floor(1_u64 << 5);
-    let snap_576 = restored
+    let snap_640 = restored
         .runtime_snapshot_container_bytes()
-        .expect("576B snapshot");
+        .expect("640B snapshot");
     live_ctx
-        .deserialize_from_bytes(&snap_576)
+        .deserialize_from_bytes(&snap_640)
         .expect("deserialize into live ctx");
     assert_eq!(
         live_ctx.envelope().baseline_pinned_compute_mask & ((1 << 5) | 0b1111),

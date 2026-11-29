@@ -14,14 +14,17 @@ use crate::drivers::{
     SPINE_ENTROPY_Q15_ONE, SystemSpineState,
 };
 use crate::foundation::{Pod, RopePairLayout, branchless_is_finite_f32};
-use crate::liminal::{LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED};
+use crate::liminal::{
+    BoundaryPulse, LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED,
+    LMNK_ERR_EPHEMERAL_PERSIST_DENIED, RESTRICT_EPHEMERAL,
+};
 use crate::runtime::storage::{
     LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_SECTION_RUNTIME_SNAPSHOT, LmnkContainerView,
     LmnkSectionInput, write_container_sections_to_bytes,
 };
 use crate::stigmergy::{DEFAULT_SUBSTRATE_CAPACITY, LedgerSlot, PhaseSteeringEngine};
 
-/// Canonical byte offsets inside a `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`448 B`).
+/// Canonical byte offsets inside a `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`512 B`).
 const OFF_STEP_COUNTER: usize = 0;
 const OFF_ACTIVE_COUNT: usize = 8;
 const OFF_REPULSION_THRESHOLD: usize = 12;
@@ -45,9 +48,10 @@ const OFF_CORE_LAYERS: usize = 192;
 const OFF_SYSTEM_SPINE: usize = 320;
 const OFF_ENVELOPE_STATE: usize = 352;
 const OFF_ENVELOPE_BOUNDS: usize = 416;
+const OFF_LAST_BOUNDARY_PULSE: usize = 448;
 
 /// Validated, alignment-independent single-source-of-truth representation of a
-/// `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`448 B`).
+/// `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`512 B`).
 ///
 /// Both [`RuntimeContext`] and downstream host state managers decode, validate, enforce pin
 /// floors, and reconcile runtime snapshots exclusively through this record so no caller duplicates
@@ -96,6 +100,8 @@ pub struct RuntimeSnapshotRecord {
     pub envelope: EnvelopeState,
     /// Immutable and adaptive safety envelope bounds (`offset 416..448`).
     pub envelope_bounds: EnvelopeBounds,
+    /// Last recorded unified 64-byte boundary pulse (`offset 448..512`).
+    pub last_boundary_pulse: BoundaryPulse,
 }
 
 impl RuntimeSnapshotRecord {
@@ -125,16 +131,18 @@ impl RuntimeSnapshotRecord {
             system_spine: ctx.system_spine,
             envelope: ctx.envelope,
             envelope_bounds: ctx.envelope_bounds,
+            last_boundary_pulse: ctx.last_boundary_pulse,
         }
     }
 
-    /// Decodes and validates all `448` bytes of a raw `LMNK_SECTION_RUNTIME_SNAPSHOT` payload
+    /// Decodes and validates all `512` bytes of a raw `LMNK_SECTION_RUNTIME_SNAPSHOT` payload
     /// fail-closed (checking finite scalars, runtime geometry, zero-initialized reserved bytes,
-    /// `EntropyState`, `SystemSpineState`, `EnvelopeState`, and `EnvelopeBounds`).
+    /// `EntropyState`, `SystemSpineState`, `EnvelopeState`, `EnvelopeBounds`, and `BoundaryPulse`).
     ///
     /// # Errors
-    /// Returns [`LMNK_ERR_CONTAINER_CORRUPTED`] if the payload length mismatches or any invariant
-    /// across bytes `0..448` fails.
+    /// Returns [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if the persisted `BoundaryPulse` carries
+    /// `RESTRICT_EPHEMERAL`, or [`LMNK_ERR_CONTAINER_CORRUPTED`] if the payload length mismatches
+    /// or any invariant across bytes `0..512` fails.
     #[inline]
     pub fn decode_validated(raw: &[u8], max_active_count: u32) -> Result<Self> {
         if raw.len() != LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES {
@@ -247,6 +255,15 @@ impl RuntimeSnapshotRecord {
             return Err(LMNK_ERR_CONTAINER_CORRUPTED);
         }
 
+        let last_boundary_pulse = BoundaryPulse::read_unaligned_from(raw, OFF_LAST_BOUNDARY_PULSE)
+            .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
+        if !last_boundary_pulse.validate_invariants() {
+            return Err(LMNK_ERR_CONTAINER_CORRUPTED);
+        }
+        if (last_boundary_pulse.taint_restrict_mask & RESTRICT_EPHEMERAL) != 0 {
+            return Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED);
+        }
+
         Ok(Self {
             step_counter,
             active_count,
@@ -269,28 +286,38 @@ impl RuntimeSnapshotRecord {
             system_spine,
             envelope,
             envelope_bounds,
+            last_boundary_pulse,
         })
     }
 
-    /// Decodes and validates a `448`-byte snapshot payload using [`DEFAULT_SUBSTRATE_CAPACITY`].
+    /// Decodes and validates a `512`-byte snapshot payload using [`DEFAULT_SUBSTRATE_CAPACITY`].
     ///
     /// # Errors
-    /// Returns [`LMNK_ERR_CONTAINER_CORRUPTED`] on any structural or invariant violation.
+    /// Returns [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if `RESTRICT_EPHEMERAL` taint is set, or
+    /// [`LMNK_ERR_CONTAINER_CORRUPTED`] on any structural or invariant violation.
     #[inline]
     pub fn decode_validated_default(raw: &[u8]) -> Result<Self> {
         Self::decode_validated(raw, DEFAULT_SUBSTRATE_CAPACITY)
     }
 
-    /// Encodes this record into a canonical `448`-byte Little-Endian snapshot payload with
+    /// Encodes this record into a canonical `512`-byte Little-Endian snapshot payload with
     /// zero-initialized reserved bytes.
     ///
     /// # Errors
-    /// Returns an error if underlying POD serialization fails (infallible for `448`-byte slice).
+    /// Returns [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if `last_boundary_pulse` carries
+    /// `RESTRICT_EPHEMERAL`, or [`LMNK_ERR_CONTAINER_CORRUPTED`] if `last_boundary_pulse`
+    /// violates structural invariants.
     #[inline]
     pub fn encode_to_bytes(
         &self,
         dst: &mut [u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
     ) -> Result<()> {
+        if !self.last_boundary_pulse.validate_invariants() {
+            return Err(LMNK_ERR_CONTAINER_CORRUPTED);
+        }
+        if (self.last_boundary_pulse.taint_restrict_mask & RESTRICT_EPHEMERAL) != 0 {
+            return Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED);
+        }
         dst.fill(0);
         dst[OFF_STEP_COUNTER..OFF_STEP_COUNTER + 8]
             .copy_from_slice(&self.step_counter.to_le_bytes());
@@ -328,10 +355,12 @@ impl RuntimeSnapshotRecord {
         self.envelope.write_unaligned_to(dst, OFF_ENVELOPE_STATE)?;
         self.envelope_bounds
             .write_unaligned_to(dst, OFF_ENVELOPE_BOUNDS)?;
+        self.last_boundary_pulse
+            .write_unaligned_to(dst, OFF_LAST_BOUNDARY_PULSE)?;
         Ok(())
     }
 
-    /// Encodes this record into a newly materialized `448`-byte payload array.
+    /// Encodes this record into a newly materialized `512`-byte payload array.
     ///
     /// # Errors
     /// Propagates any encoding failure from [`Self::encode_to_bytes`].
@@ -388,7 +417,7 @@ impl RuntimeSnapshotRecord {
         out
     }
 
-    /// Wraps this snapshot record into a standalone `576`-byte unified `.lmnk` snapshot container.
+    /// Wraps this snapshot record into a standalone `640`-byte unified `.lmnk` snapshot container.
     ///
     /// # Errors
     /// Propagates any serialization failure.
@@ -416,15 +445,20 @@ impl RuntimeSnapshotRecord {
 
 impl RuntimeContext {
     /// Serializes active runtime context state into a unified `.lmnk` binary snapshot container
-    /// conforming to [`crate::liminal::LMNK_ABI_VERSION_HEX`] (`576` bytes total).
+    /// conforming to [`crate::liminal::LMNK_ABI_VERSION_HEX`] (`640` bytes total).
     ///
     /// Supports two-pass sizing: passing an empty `buffer` writes the required byte size
-    /// ([`LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES`] = `576` bytes) into `*required_size` and returns `Ok(())`.
+    /// ([`LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES`] = `640` bytes) into `*required_size` and returns `Ok(())`.
     ///
     /// # Errors
-    /// Returns [`LMNK_ERR_BUFFER_TOO_SMALL`] if `buffer` is non-empty and smaller than `576` bytes.
+    /// Returns [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if the active context carries
+    /// `RESTRICT_EPHEMERAL` taint, or [`LMNK_ERR_BUFFER_TOO_SMALL`] if `buffer` is non-empty and
+    /// smaller than `640` bytes.
     #[inline]
     pub fn serialize_to_bytes(&self, buffer: &mut [u8], required_size: &mut usize) -> Result<()> {
+        if (self.last_boundary_pulse.taint_restrict_mask & RESTRICT_EPHEMERAL) != 0 {
+            return Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED);
+        }
         let total_required = LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES;
         *required_size = total_required;
         if buffer.is_empty() {
@@ -532,6 +566,7 @@ impl RuntimeContext {
         self.system_spine = record.system_spine;
         self.envelope = record.envelope;
         self.envelope_bounds = record.envelope_bounds;
+        self.last_boundary_pulse = record.last_boundary_pulse;
 
         Ok(())
     }

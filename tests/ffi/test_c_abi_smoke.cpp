@@ -25,13 +25,14 @@ namespace {
 
 void test_static_invariants() {
     static_assert(LMNK_ABI_VERSION_MAJOR == 0U);
-    static_assert(LMNK_ABI_VERSION_MINOR == 4U);
+    static_assert(LMNK_ABI_VERSION_MINOR == 5U);
     static_assert(LMNK_ABI_VERSION_PATCH == 0U);
-    static_assert(LMNK_ABI_VERSION_HEX == 0x00000400U);
+    static_assert(LMNK_ABI_VERSION_HEX == 0x00000500U);
     static_assert(LMNK_ABI_COMPAT_MASK == 0xFFFFFF00U);
-    static_assert(LMNK_ABI_COMPAT_VERSION_HEX == 0x00000400U);
+    static_assert(LMNK_ABI_COMPAT_VERSION_HEX == 0x00000500U);
     static_assert(LMNK_PHASE_ANCHOR_MAGIC == 0x524B4E4CU);
     static_assert(LMNK_PHASE_ANCHOR_VERSION == LMNK_ABI_VERSION_HEX);
+    static_assert(LMNK_SPACE_MAP_MAGIC == 0x504D534CU);
 
     static_assert(sizeof(lmnk_arena_span_t) == 8U);
     static_assert(sizeof(lmnk_rank1_descriptor_t) == 32U);
@@ -50,6 +51,9 @@ void test_static_invariants() {
     static_assert(offsetof(lmnk_config_t, reserved) == 50U);
 
     static_assert(sizeof(lmnk_abi_info_t) == 64U);
+    static_assert(offsetof(lmnk_abi_info_t, space_board_size) == 32U);
+    static_assert(offsetof(lmnk_abi_info_t, space_map_size) == 36U);
+    static_assert(offsetof(lmnk_abi_info_t, reserved) == 40U);
     static_assert(sizeof(lmnk_runtime_policy_t) == 64U);
     static_assert(offsetof(lmnk_runtime_policy_t, ema_resume_dwell_target) == 45U);
     static_assert(offsetof(lmnk_runtime_policy_t, envelope_min_baseline_pressure_q15) == 46U);
@@ -79,10 +83,23 @@ void test_static_invariants() {
     static_assert(sizeof(lmnk_system_pressure_reading_t) == 8U);
     static_assert(sizeof(lmnk_compute_dispatch_mask_t) == 40U);
     static_assert(sizeof(lmnk_spine_decode_input_t) == 32U);
-    static_assert(sizeof(lmnk_boundary_signal_t) == 32U);
-    static_assert(alignof(lmnk_boundary_signal_t) == 32U);
-    static_assert(offsetof(lmnk_boundary_signal_t, reserved) == 26U);
-    static_assert(offsetof(lmnk_boundary_signal_t, epoch_id) == 28U);
+    static_assert(sizeof(lmnk_space_node_desc_t) == 6U);
+    static_assert(alignof(lmnk_space_node_desc_t) == 1U);
+    static_assert(sizeof(lmnk_space_map_t) == 128U);
+    static_assert(alignof(lmnk_space_map_t) == 64U);
+    static_assert(offsetof(lmnk_space_map_t, nodes) == 32U);
+    static_assert(sizeof(lmnk_boundary_pulse_t) == 64U);
+    static_assert(alignof(lmnk_boundary_pulse_t) == 64U);
+    static_assert(offsetof(lmnk_boundary_pulse_t, partition) == 32U);
+    static_assert(offsetof(lmnk_boundary_pulse_t, pulse_flags) == 60U);
+    static_assert(offsetof(lmnk_boundary_pulse_t, reserved) == 62U);
+    static_assert(sizeof(lmnk_ego_symmetry_config_t) == 16U);
+    static_assert(alignof(lmnk_ego_symmetry_config_t) == 16U);
+    static_assert(offsetof(lmnk_ego_symmetry_config_t, reserved) == 10U);
+    static_assert(sizeof(lmnk_composite_space_board_t) == 1152U);
+    static_assert(alignof(lmnk_composite_space_board_t) == 64U);
+    static_assert(offsetof(lmnk_composite_space_board_t, map) == 0U);
+    static_assert(offsetof(lmnk_composite_space_board_t, pulses) == 128U);
     static_assert(sizeof(lmnk_envelope_bounds_t) == 32U);
     static_assert(alignof(lmnk_envelope_bounds_t) == 32U);
     static_assert(offsetof(lmnk_envelope_bounds_t, ema_shift) == 24U);
@@ -96,12 +113,25 @@ void test_static_invariants() {
     static_assert(offsetof(lmnk_envelope_state_t, baseline_pressure_q15) == 24U);
     static_assert(offsetof(lmnk_envelope_state_t, contraction_q7) == 33U);
     static_assert(offsetof(lmnk_envelope_state_t, reserved) == 37U);
-    static_assert(sizeof(lmnk_envelope_step_params_t) == 96U);
-    static_assert(alignof(lmnk_envelope_step_params_t) == 32U);
+    static_assert(sizeof(lmnk_envelope_step_params_t) == 128U);
+    static_assert(alignof(lmnk_envelope_step_params_t) == 64U);
     static_assert(offsetof(lmnk_envelope_step_params_t, bounds) == 32U);
-    static_assert(offsetof(lmnk_envelope_step_params_t, signal) == 64U);
+    static_assert(offsetof(lmnk_envelope_step_params_t, pulse) == 64U);
     static_assert(sizeof(lmnk_boundary_emit_params_t) == 16U);
     static_assert(alignof(lmnk_boundary_emit_params_t) == 4U);
+    static_assert(sizeof(lmnk_space_observation_params_t) == 32U);
+    static_assert(alignof(lmnk_space_observation_params_t) == 4U);
+    static_assert(offsetof(lmnk_space_observation_params_t, slot_idx) == 12U);
+    static_assert(offsetof(lmnk_space_observation_params_t, reserved) == 19U);
+    static_assert(sizeof(lmnk_space_board_step_params_t) == 96U);
+    static_assert(alignof(lmnk_space_board_step_params_t) == 32U);
+    static_assert(offsetof(lmnk_space_board_step_params_t, bounds) == 32U);
+    static_assert(offsetof(lmnk_space_board_step_params_t, ego_config) == 64U);
+    static_assert(offsetof(lmnk_space_board_step_params_t, reserved2) == 80U);
+    static_assert(LMNK_ERR_SPACE_MAP_INVALID == -100);
+    static_assert(LMNK_ERR_EGRESS_BLOCKED == -101);
+    static_assert(LMNK_ERR_LOCAL_CONTAMINATION == -102);
+    static_assert(LMNK_ERR_EPHEMERAL_PERSIST_DENIED == -103);
 
     static_assert(sizeof(lmnk_pointer_trail_t) == 128U);
     static_assert(alignof(lmnk_pointer_trail_t) == 64U);
@@ -133,7 +163,7 @@ void test_handshake_config_and_inline_tagged_ptr() {
     const char* version_str = lmnk_abi_version_string();
     LMNK_TEST_CHECK(version_str != nullptr);
     LMNK_TEST_CHECK(std::strcmp(version_str, LMNK_ABI_VERSION_STRING) == 0);
-    LMNK_TEST_CHECK(std::strcmp(version_str, "0.4.0") == 0);
+    LMNK_TEST_CHECK(std::strcmp(version_str, "0.5.0") == 0);
 
     const char* ok_str = lmnk_status_to_string(LMNK_OK);
     LMNK_TEST_CHECK(ok_str != nullptr);
@@ -149,9 +179,11 @@ void test_handshake_config_and_inline_tagged_ptr() {
     info.struct_size = static_cast<uint32_t>(sizeof(info));
     LMNK_TEST_CHECK(lmnk_abi_info(&info) == LMNK_OK);
     LMNK_TEST_CHECK(info.abi_version_hex == LMNK_ABI_VERSION_HEX);
-    LMNK_TEST_CHECK(info.context_size == 5184U);
+    LMNK_TEST_CHECK(info.context_size == 5248U);
     LMNK_TEST_CHECK(info.context_align == 64U);
-    LMNK_TEST_CHECK(info.snapshot_max_bytes == 576U);
+    LMNK_TEST_CHECK(info.snapshot_max_bytes == 640U);
+    LMNK_TEST_CHECK(info.space_board_size == 1152U);
+    LMNK_TEST_CHECK(info.space_map_size == 128U);
     LMNK_TEST_CHECK(info.topology_crc32 != 0U);
     LMNK_TEST_CHECK((info.capability_flags & LMNK_CAP_SWAR_BASELINE) != 0ULL);
     LMNK_TEST_CHECK((info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE) != 0ULL);
@@ -264,28 +296,27 @@ void test_context_lifecycle_policy_decode_and_snapshot() {
     LMNK_TEST_CHECK(state.envelope_breach_mask == LMNK_ENVELOPE_BREACH_NONE);
     LMNK_TEST_CHECK(state.envelope_violation_epochs == 0U);
 
-    // Emit BoundarySignal (#27) + fail-closed checks
+    // Emit BoundaryPulse (#27) + fail-closed checks
     lmnk_boundary_emit_params_t emit_in{};
     emit_in.struct_size = static_cast<uint32_t>(sizeof(emit_in));
     emit_in.flags = LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT;
     emit_in.pressure_q15 = 9000U;
     emit_in.chatter_q7 = 16U;
     emit_in.epoch_id = 11U;
-    alignas(32) lmnk_boundary_signal_t emitted_sig{};
-    LMNK_TEST_CHECK(lmnk_context_emit_boundary_signal(ctx, &emit_in, &emitted_sig) == LMNK_OK);
-    LMNK_TEST_CHECK(emitted_sig.pressure_q15 == 9000U);
-    LMNK_TEST_CHECK(emitted_sig.chatter_q7 == 16U);
-    LMNK_TEST_CHECK(emitted_sig.epoch_id == 11U);
-    LMNK_TEST_CHECK((emitted_sig.signal_flags & LMNK_BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT) !=
-                    0U);
+    alignas(64) lmnk_boundary_pulse_t emitted_pulse{};
+    LMNK_TEST_CHECK(lmnk_context_emit_boundary_pulse(ctx, &emit_in, &emitted_pulse) == LMNK_OK);
+    LMNK_TEST_CHECK(emitted_pulse.pressure_q15 == 9000U);
+    LMNK_TEST_CHECK(emitted_pulse.chatter_q7 == 16U);
+    LMNK_TEST_CHECK(emitted_pulse.epoch_id == 11U);
+    LMNK_TEST_CHECK((emitted_pulse.pulse_flags & LMNK_PULSE_FLAG_OBSERVED) != 0U);
 
     lmnk_boundary_emit_params_t bad_emit = emit_in;
     bad_emit.flags = (1U << 7);
-    LMNK_TEST_CHECK(lmnk_context_emit_boundary_signal(ctx, &bad_emit, &emitted_sig) ==
+    LMNK_TEST_CHECK(lmnk_context_emit_boundary_pulse(ctx, &bad_emit, &emitted_pulse) ==
                     LMNK_ERR_INVALID_ARGUMENT);
     bad_emit = emit_in;
     bad_emit.struct_size = 0U;
-    LMNK_TEST_CHECK(lmnk_context_emit_boundary_signal(ctx, &bad_emit, &emitted_sig) ==
+    LMNK_TEST_CHECK(lmnk_context_emit_boundary_pulse(ctx, &bad_emit, &emitted_pulse) ==
                     LMNK_ERR_INVALID_ARGUMENT);
 
     // Tier-1 standalone Envelope step (#26): DEFAULT_BOUNDS zero-init, EMA seed/convergence,
@@ -294,27 +325,30 @@ void test_context_lifecycle_policy_decode_and_snapshot() {
     env_state.contraction_q7 = 128U;
     env_state.baseline_pinned_compute_mask = LMNK_HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
     env_state.pinned_compute_mask = LMNK_HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
-    alignas(32) lmnk_envelope_step_params_t env_in{};
+    alignas(64) lmnk_envelope_step_params_t env_in{};
     env_in.struct_size = static_cast<uint32_t>(sizeof(env_in));
-    env_in.flags = LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS;
-    env_in.signal = emitted_sig;
+    env_in.flags =
+        LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS | LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT;
+    env_in.pulse = emitted_pulse;
     alignas(16) lmnk_envelope_feedback_t env_fb{};
     LMNK_TEST_CHECK(lmnk_envelope_step(&env_state, &env_in, &env_fb) == LMNK_OK);
     LMNK_TEST_CHECK(env_fb.contraction_q7 == 128U);
     LMNK_TEST_CHECK(env_fb.breach_mask == LMNK_ENVELOPE_BREACH_NONE);
+    LMNK_TEST_CHECK((env_fb.lock_flags & LMNK_ENVELOPE_LOCK_IRREVERSIBLE) != 0U);
     LMNK_TEST_CHECK(env_state.baseline_pressure_q15 == 9000U);
     LMNK_TEST_CHECK((env_state.envelope_flags & LMNK_ENVELOPE_FLAG_EMA_INITIALIZED) != 0U);
     LMNK_TEST_CHECK((env_fb.lock_flags & LMNK_ENVELOPE_LOCK_EMA_PAUSED) == 0U);
 
     // Calm observed step shifts EMA smoothly upward
-    env_in.signal.pressure_q15 = 13000U;
-    env_in.signal.epoch_id = 12U;
+    env_in.flags = LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS;
+    env_in.pulse.pressure_q15 = 13000U;
+    env_in.pulse.epoch_id = 12U;
     LMNK_TEST_CHECK(lmnk_envelope_step(&env_state, &env_in, &env_fb) == LMNK_OK);
     LMNK_TEST_CHECK(env_state.baseline_pressure_q15 == 9250U);
 
     // Pressure breach contracts aperture, pauses EMA, and freezes baseline
-    env_in.signal.pressure_q15 = 31000U;
-    env_in.signal.epoch_id = 13U;
+    env_in.pulse.pressure_q15 = 31000U;
+    env_in.pulse.epoch_id = 13U;
     LMNK_TEST_CHECK(lmnk_envelope_step(&env_state, &env_in, &env_fb) == LMNK_OK);
     LMNK_TEST_CHECK(env_fb.contraction_q7 < 128U);
     LMNK_TEST_CHECK((env_fb.breach_mask & LMNK_ENVELOPE_BREACH_PRESSURE) != 0U);
@@ -327,9 +361,9 @@ void test_context_lifecycle_policy_decode_and_snapshot() {
     const uint8_t contracted = env_fb.contraction_q7;
 
     // Calm step monotonically recovers contraction while holding EMA paused until dwell == 4
-    env_in.signal.pressure_q15 = 8000U;
-    env_in.signal.chatter_q7 = 4U;
-    env_in.signal.epoch_id = 14U;
+    env_in.pulse.pressure_q15 = 8000U;
+    env_in.pulse.chatter_q7 = 4U;
+    env_in.pulse.epoch_id = 14U;
     LMNK_TEST_CHECK(lmnk_envelope_step(&env_state, &env_in, &env_fb) == LMNK_OK);
     LMNK_TEST_CHECK(env_fb.contraction_q7 > contracted);
     LMNK_TEST_CHECK(env_fb.breach_mask == LMNK_ENVELOPE_BREACH_NONE);
@@ -337,7 +371,7 @@ void test_context_lifecycle_policy_decode_and_snapshot() {
     LMNK_TEST_CHECK(env_state.baseline_pressure_q15 == 9250U);
 
     // Fail-closed checks on #26: all-zero bounds, ema_shift > 7, bad flags, bad struct_size
-    alignas(32) lmnk_envelope_step_params_t bad_env = env_in;
+    alignas(64) lmnk_envelope_step_params_t bad_env = env_in;
     bad_env.flags = 0U; // all-zero bounds invalid when DEFAULT_BOUNDS is clear
     LMNK_TEST_CHECK(lmnk_envelope_step(&env_state, &bad_env, &env_fb) == LMNK_ERR_INVALID_ARGUMENT);
     bad_env.bounds.pressure_ceiling_q15 = 20000U;
@@ -597,6 +631,178 @@ void test_kernels_and_generic_container() {
                                                 &missing) == LMNK_ERR_ANCHOR_NOT_FOUND);
 }
 
+void test_stamp_space_map_crc32(lmnk_space_map_t* map) {
+    auto write_le32 = [](uint8_t* dst, uint32_t v) {
+        dst[0] = static_cast<uint8_t>(v & 0xFFU);
+        dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+        dst[2] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+        dst[3] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+    };
+    auto write_le16 = [](uint8_t* dst, uint16_t v) {
+        dst[0] = static_cast<uint8_t>(v & 0xFFU);
+        dst[1] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    };
+
+    uint8_t pub_buf[19U + 16U * 6U]{};
+    write_le32(pub_buf + 0U, map->magic);
+    write_le32(pub_buf + 4U, map->abi_version);
+    write_le32(pub_buf + 8U, map->core_topology_crc32);
+    write_le32(pub_buf + 12U, map->parent_map_crc32);
+    pub_buf[16U] = map->public_count;
+    const uint16_t pub_mask = (map->public_count >= 16U)
+                                  ? 0xFFFFU
+                                  : static_cast<uint16_t>((1U << map->public_count) - 1U);
+    write_le16(pub_buf + 17U, static_cast<uint16_t>(map->pinned_space_mask & pub_mask));
+    size_t pos = 19U;
+    for (uint8_t i = 0U; i < map->public_count; ++i) {
+        pub_buf[pos++] = map->nodes[i].parent_idx_plus1;
+        pub_buf[pos++] = map->nodes[i].depth;
+        pub_buf[pos++] = map->nodes[i].kind_flags;
+        pub_buf[pos++] = map->nodes[i].restrict_mask;
+        pub_buf[pos++] = map->nodes[i].overlay_base_plus1;
+        pub_buf[pos++] = map->nodes[i].initial_weight_q7;
+    }
+    const uint32_t pub_crc = test_crc32_ieee(pub_buf, pos);
+    map->public_base_crc32 = (pub_crc == 0U) ? 1U : pub_crc;
+
+    uint8_t act_buf[28U + 16U * 6U]{};
+    write_le32(act_buf + 0U, map->magic);
+    write_le32(act_buf + 4U, map->abi_version);
+    write_le32(act_buf + 8U, map->core_topology_crc32);
+    write_le32(act_buf + 12U, map->parent_map_crc32);
+    write_le32(act_buf + 16U, map->public_base_crc32);
+    act_buf[20U] = map->space_count;
+    act_buf[21U] = map->public_count;
+    act_buf[22U] = map->root_restrict_floor;
+    act_buf[23U] = map->map_flags;
+    write_le16(act_buf + 24U, map->pinned_space_mask);
+    write_le16(act_buf + 26U, map->local_space_mask);
+    pos = 28U;
+    for (uint8_t i = 0U; i < map->space_count; ++i) {
+        act_buf[pos++] = map->nodes[i].parent_idx_plus1;
+        act_buf[pos++] = map->nodes[i].depth;
+        act_buf[pos++] = map->nodes[i].kind_flags;
+        act_buf[pos++] = map->nodes[i].restrict_mask;
+        act_buf[pos++] = map->nodes[i].overlay_base_plus1;
+        act_buf[pos++] = map->nodes[i].initial_weight_q7;
+    }
+    const uint32_t act_crc = test_crc32_ieee(act_buf, pos);
+    map->active_map_crc32 = (act_crc == 0U) ? 1U : act_crc;
+}
+
+void test_composite_space_board_five_exports() {
+    lmnk_abi_info_t info{};
+    info.struct_size = static_cast<uint32_t>(sizeof(info));
+    LMNK_TEST_CHECK(lmnk_abi_info(&info) == LMNK_OK);
+
+    // 1. All-zero space map fails closed
+    alignas(64) lmnk_space_map_t zero_map{};
+    alignas(64) lmnk_composite_space_board_t board{};
+    LMNK_TEST_CHECK(lmnk_space_map_verify(&zero_map) == LMNK_ERR_SPACE_MAP_INVALID);
+    LMNK_TEST_CHECK(lmnk_space_board_init(&zero_map, &board) == LMNK_ERR_SPACE_MAP_INVALID);
+
+    // 2. Construct and stamp a 4-slot composite space map (3 public + 1 local overlay)
+    alignas(64) lmnk_space_map_t map{};
+    map.magic = LMNK_SPACE_MAP_MAGIC;
+    map.abi_version = LMNK_ABI_COMPAT_VERSION_HEX;
+    map.core_topology_crc32 = info.topology_crc32;
+    map.space_count = 4U;
+    map.public_count = 3U;
+    map.map_flags = LMNK_SPACE_MAP_FLAG_HAS_LOCAL_OVERLAY;
+    map.pinned_space_mask = static_cast<uint16_t>(1U << 2U);
+    map.local_space_mask = static_cast<uint16_t>(1U << 3U);
+
+    map.nodes[0] = {0U, 0U,
+                    static_cast<uint8_t>(LMNK_SPACE_KIND_COMPOSITE | LMNK_SPACE_KIND_SOURCE |
+                                         LMNK_SPACE_KIND_SINK),
+                    0U, 0U, 128U};
+    map.nodes[1] = {1U, 1U, LMNK_SPACE_KIND_SOURCE, LMNK_SPACE_RESTRICT_IMMUTABLE, 0U, 128U};
+    map.nodes[2] = {1U, 1U,
+                    static_cast<uint8_t>(LMNK_SPACE_KIND_EXTERNAL_IO | LMNK_SPACE_KIND_SOURCE |
+                                         LMNK_SPACE_KIND_SINK),
+                    LMNK_SPACE_RESTRICT_PINNED, 0U, 128U};
+    map.nodes[3] = {1U, 1U,
+                    static_cast<uint8_t>(LMNK_SPACE_KIND_SOURCE | LMNK_SPACE_KIND_SINK |
+                                         LMNK_SPACE_KIND_MUTABLE),
+                    LMNK_SPACE_RESTRICT_PRIVATE_DEFAULT, 2U, 128U};
+    test_stamp_space_map_crc32(&map);
+
+    LMNK_TEST_CHECK(lmnk_space_map_verify(&map) == LMNK_OK);
+    LMNK_TEST_CHECK(lmnk_space_board_init(&map, &board) == LMNK_OK);
+
+    // 3. Step with Ego enabled on conflict (slot 1 immutable vs slot 2 pinned external_io)
+    //    -> Envelope vetoes slot 2 into envelope_vetoed_mask.
+    alignas(64) lmnk_envelope_state_t env{};
+    env.contraction_q7 = 128U;
+    env.baseline_pinned_compute_mask = LMNK_HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
+    env.pinned_compute_mask = LMNK_HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
+
+    alignas(32) lmnk_space_board_step_params_t step_p{};
+    step_p.struct_size = static_cast<uint32_t>(sizeof(step_p));
+    step_p.flags = LMNK_SPACE_STEP_FLAG_OBSERVED | LMNK_SPACE_STEP_FLAG_ENABLE_EGO |
+                   LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS;
+    step_p.epoch_id = 1U;
+    step_p.parent_slot = 0U;
+    step_p.source_space_mask = static_cast<uint16_t>((1U << 1U) | (1U << 2U));
+    step_p.pressure_q15 = 12000U;
+    step_p.pressure_delta_q15 = 256;
+    step_p.conflict_delta_q7 = 96U;
+    step_p.eps_self_q7 = 12U;
+    step_p.chatter_q7 = 8U;
+    step_p.ego_config.ego_seed_hash = 0xA11CE505U;
+    step_p.ego_config.requested_scale_q7 = 96U;
+    step_p.ego_config.repulse_center_q7 = 64U;
+    step_p.ego_config.min_conflict_delta_q7 = 1U;
+    step_p.ego_config.config_flags = LMNK_EGO_SYMMETRY_FLAG_ENABLED;
+    step_p.ego_config.immutable_bonus_q7 = 64U;
+    step_p.ego_config.external_io_penalty_q7 = 48U;
+
+    alignas(64) lmnk_boundary_pulse_t pulse_out{};
+    LMNK_TEST_CHECK(lmnk_space_board_step(&board, &env, &step_p, &pulse_out) == LMNK_OK);
+    LMNK_TEST_CHECK(pulse_out.pull_space_mask == static_cast<uint16_t>(1U << 1U));
+    LMNK_TEST_CHECK(pulse_out.reject_space_mask == 0U);
+    LMNK_TEST_CHECK(pulse_out.envelope_vetoed_mask == static_cast<uint16_t>(1U << 2U));
+    LMNK_TEST_CHECK((pulse_out.pulse_flags & LMNK_PULSE_FLAG_EXCESS_VETO) != 0U);
+
+    // Bad struct_size & non-zero reserved fail closed
+    alignas(32) lmnk_space_board_step_params_t bad_step = step_p;
+    bad_step.struct_size = 0U;
+    LMNK_TEST_CHECK(lmnk_space_board_step(&board, &env, &bad_step, &pulse_out) ==
+                    LMNK_ERR_INVALID_ARGUMENT);
+    bad_step = step_p;
+    bad_step.reserved2[0] = 1U;
+    LMNK_TEST_CHECK(lmnk_space_board_step(&board, &env, &bad_step, &pulse_out) ==
+                    LMNK_ERR_INVALID_ARGUMENT);
+
+    // 4. Clean root slot 0 projects through external I/O aperture
+    alignas(64) lmnk_boundary_pulse_t proj{};
+    LMNK_TEST_CHECK(lmnk_space_board_project_external_io(&board, 0U, &proj) == LMNK_OK);
+    LMNK_TEST_CHECK(proj.epoch_id == 1U);
+
+    // 5. Local slot 3 observation taints root slot 0 -> both blocked & pulse_out zeroed
+    lmnk_space_observation_params_t obs{};
+    obs.struct_size = static_cast<uint32_t>(sizeof(obs));
+    obs.flags = LMNK_SPACE_OBS_FLAG_OBSERVED;
+    obs.epoch_id = 2U;
+    obs.slot_idx = 3U;
+    obs.pressure_q15 = 9000U;
+    obs.chatter_q7 = 2U;
+    LMNK_TEST_CHECK(lmnk_space_board_record_observation(&board, &obs) == LMNK_OK);
+
+    lmnk_space_observation_params_t bad_obs = obs;
+    bad_obs.reserved[0] = 1U;
+    LMNK_TEST_CHECK(lmnk_space_board_record_observation(&board, &bad_obs) ==
+                    LMNK_ERR_INVALID_ARGUMENT);
+
+    LMNK_TEST_CHECK(lmnk_space_board_project_external_io(&board, 3U, &proj) ==
+                    LMNK_ERR_EGRESS_BLOCKED);
+    LMNK_TEST_CHECK(proj.epoch_id == 0U);
+    proj.epoch_id = 777U;
+    LMNK_TEST_CHECK(lmnk_space_board_project_external_io(&board, 0U, &proj) ==
+                    LMNK_ERR_EGRESS_BLOCKED);
+    LMNK_TEST_CHECK(proj.epoch_id == 0U);
+}
+
 } // namespace
 
 int main() {
@@ -604,5 +810,6 @@ int main() {
     test_handshake_config_and_inline_tagged_ptr();
     test_context_lifecycle_policy_decode_and_snapshot();
     test_kernels_and_generic_container();
+    test_composite_space_board_five_exports();
     return 0;
 }

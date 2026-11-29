@@ -18,11 +18,11 @@ use crate::foundation::{
     branchless_is_finite_f32,
 };
 use crate::liminal::{
-    DEFAULT_ENTROPY_EPS, LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR, LMNK_ABI_VERSION_PATCH,
-    LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT, LMNK_CAP_SIMD_AVX2, LMNK_CAP_SIMD_NEON,
-    LMNK_CAP_SIMD_WASM128, LMNK_CAP_SWAR_BASELINE, LMNK_CAP_ZERO_ALLOC_CORE,
-    LMNK_ERR_INVALID_ARGUMENT, LacunaPartition8, LiminalThresholdState, LmnkResult,
-    MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, Q7_PHASE_SCALE_RAD, RuntimeConfig,
+    BoundaryPulse, DEFAULT_ENTROPY_EPS, LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR,
+    LMNK_ABI_VERSION_PATCH, LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT,
+    LMNK_CAP_SIMD_AVX2, LMNK_CAP_SIMD_NEON, LMNK_CAP_SIMD_WASM128, LMNK_CAP_SWAR_BASELINE,
+    LMNK_CAP_ZERO_ALLOC_CORE, LMNK_ERR_INVALID_ARGUMENT, LacunaPartition8, LiminalThresholdState,
+    LmnkResult, MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, Q7_PHASE_SCALE_RAD, RuntimeConfig,
     branchless_select_f32, branchless_select_u8, branchless_select_u32,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
@@ -401,15 +401,15 @@ pub(crate) const CTX_ALLOC_HEAP_BOXED: u8 = 1;
 /// Allocation provenance tag for [`RuntimeContext::allocation_mode`]: caller-owned `in_place` memory.
 pub(crate) const CTX_ALLOC_IN_PLACE: u8 = 2;
 
-/// Exact payload byte size (`448` bytes) of a serialized `RuntimeSnapshot` section.
-pub const LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES: usize = 448;
+/// Exact payload byte size (`512` bytes) of a serialized `RuntimeSnapshot` section.
+pub const LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES: usize = 512;
 
-/// Exact total byte size (`576` bytes) of a serialized single-section `RuntimeContext` container.
-pub const LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES: usize = 576;
+/// Exact total byte size (`640` bytes) of a serialized single-section `RuntimeContext` container.
+pub const LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES: usize = 640;
 
 /// Compact derived configuration fields split out of [`Config`] (`24 B, align(8)`) so
-/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 320`), [`SystemSpineState`] (`@ 384`), and
-/// [`EnvelopeBounds`] (`@ 416`) while preserving its exact 5,184-byte L1D footprint.
+/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 320`), [`SystemSpineState`] (`@ 384`),
+/// [`EnvelopeBounds`] (`@ 416`), and [`BoundaryPulse`] (`@ 448`) within a 5,248-byte L1D footprint.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct DerivedRuntimeConfig {
@@ -502,6 +502,7 @@ pub struct RuntimeContext {
     envelope: EnvelopeState,
     system_spine: SystemSpineState,
     envelope_bounds: EnvelopeBounds,
+    last_boundary_pulse: BoundaryPulse,
     last_horizon: EpistemicHorizonReading,
     last_overlap_report: OverlapDiscoveryReport,
     distortion_tension: DistortionTension,
@@ -526,15 +527,16 @@ pub struct RuntimeContext {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<RuntimeContext>() == 5184);
+    assert!(core::mem::size_of::<RuntimeContext>() == 5248);
     assert!(core::mem::align_of::<RuntimeContext>() == 64);
     assert!(core::mem::offset_of!(RuntimeContext, raw_config) == 0);
     assert!(core::mem::offset_of!(RuntimeContext, envelope) == 320);
     assert!(core::mem::offset_of!(RuntimeContext, system_spine) == 384);
     assert!(core::mem::offset_of!(RuntimeContext, envelope_bounds) == 416);
-    assert!(core::mem::offset_of!(RuntimeContext, derived_config) == 592);
-    assert!(core::mem::offset_of!(RuntimeContext, allocation_mode) == 654);
-    assert!(core::mem::offset_of!(RuntimeContext, telemetry) == 4608);
+    assert!(core::mem::offset_of!(RuntimeContext, last_boundary_pulse) == 448);
+    assert!(core::mem::offset_of!(RuntimeContext, derived_config) == 656);
+    assert!(core::mem::offset_of!(RuntimeContext, allocation_mode) == 718);
+    assert!(core::mem::offset_of!(RuntimeContext, telemetry) == 4672);
     assert!(!core::mem::needs_drop::<RuntimeContext>());
 };
 
@@ -579,6 +581,7 @@ impl RuntimeContext {
             envelope: EnvelopeState::new(),
             system_spine,
             envelope_bounds: EnvelopeBounds::new(),
+            last_boundary_pulse: BoundaryPulse::zeroed(),
             last_horizon: EpistemicHorizonReading::default(),
             last_overlap_report: OverlapDiscoveryReport::default(),
             distortion_tension: DistortionTension::default(),
@@ -667,6 +670,10 @@ impl RuntimeContext {
                 EnvelopeBounds::new(),
             );
             core::ptr::write(
+                core::ptr::addr_of_mut!((*dst).last_boundary_pulse),
+                BoundaryPulse::zeroed(),
+            );
+            core::ptr::write(
                 core::ptr::addr_of_mut!((*dst).last_horizon),
                 EpistemicHorizonReading::default(),
             );
@@ -736,7 +743,7 @@ impl RuntimeContext {
     }
 
     /// Allocates and initializes a [`RuntimeContext`] directly on the heap via `Box::new_uninit`
-    /// without staging the 5,184-byte structure on the caller's stack.
+    /// without staging the 5,248-byte structure on the caller's stack.
     ///
     /// # Errors
     /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `config` violates architectural invariants or
@@ -754,7 +761,7 @@ impl RuntimeContext {
         }
     }
 
-    /// Scrubs all 5,184 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
+    /// Scrubs all 5,248 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
     /// creating any intermediate Rust reference (preserving Stacked Borrows provenance for FFI teardown).
     ///
     /// # Safety

@@ -235,7 +235,7 @@ pub struct EquilibriumJoinReport {
     pub pinned_preserved: usize,
     /// Number of `Lacuna::Exterior` anchors kept isolated without `SelfRef` promotion.
     pub exterior_isolated: usize,
-    /// `true` when the embedded 448-byte `RuntimeSnapshot` payload was updated or merged.
+    /// `true` when the embedded 512-byte `RuntimeSnapshot` payload was updated or merged.
     pub snapshot_updated: bool,
     /// Total backing-bank anchors after reconciliation (`<= config.max_backing_anchors`).
     pub backing_len: usize,
@@ -327,7 +327,7 @@ impl EquilibriumState {
         &self.pager
     }
 
-    /// Returns the raw 448-byte `LMNK_SECTION_RUNTIME_SNAPSHOT` payload if present.
+    /// Returns the raw 512-byte `LMNK_SECTION_RUNTIME_SNAPSHOT` payload if present.
     #[inline]
     #[must_use]
     pub const fn runtime_snapshot_payload(
@@ -336,7 +336,7 @@ impl EquilibriumState {
         self.runtime_snapshot.as_ref()
     }
 
-    /// Wraps the stored 448-byte snapshot payload into a validated 576-byte standalone `.lmnk`
+    /// Wraps the stored 512-byte snapshot payload into a validated 640-byte standalone `.lmnk`
     /// snapshot container compatible with `RuntimeContext::deserialize_from_bytes`.
     #[must_use]
     pub fn runtime_snapshot_container_bytes(
@@ -429,7 +429,7 @@ impl EquilibriumState {
             .map_err(EquilibriumError::ContainerInvalid)
     }
 
-    /// Validates and installs a 576-byte standalone `RuntimeContext` snapshot container (or any
+    /// Validates and installs a 640-byte standalone `RuntimeContext` snapshot container (or any
     /// `.lmnkc` container carrying `LMNK_SECTION_RUNTIME_SNAPSHOT`), monotonically preserving any
     /// previously latched [`EnvelopeState`] pin floors.
     ///
@@ -679,7 +679,7 @@ impl EquilibriumState {
             working = kept;
         }
 
-        // Step 4: Reconcile optional 448-byte RuntimeSnapshot payloads transactionally.
+        // Step 4: Reconcile optional 512-byte RuntimeSnapshot payloads transactionally.
         let (next_snapshot, snapshot_updated) =
             match (self.runtime_snapshot, incoming.runtime_snapshot) {
                 (None, None) => (None, false),
@@ -728,7 +728,7 @@ impl EquilibriumState {
     /// Serializes this equilibrium state into a 64B-aligned `.lmnkc` binary container validated
     /// by [`LmnkContainerView`], embedding:
     /// - `LMNK_SECTION_PHASE_ANCHORS` (when non-empty),
-    /// - `LMNK_SECTION_RUNTIME_SNAPSHOT` (448-byte payload when present), and
+    /// - `LMNK_SECTION_RUNTIME_SNAPSHOT` (512-byte payload when present), and
     /// - `HOST_EQUILIBRIUM_META_SECTION_KIND` (`0x0101`: `generation`, `pinned`, `lacuna_state`,
     ///   `excitation`, `last_step`).
     ///

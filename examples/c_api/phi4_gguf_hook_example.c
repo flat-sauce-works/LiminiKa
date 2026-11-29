@@ -32,7 +32,7 @@ static void lmnk_free_aligned(void* ptr) {
 
 /**
  * @brief Minimal C11 host harness demonstrating a GGUF / llama.cpp post-RoPE hook
- * using HalfSplit partial-RoPE geometry via the LiminiKa v0.4.0 C-ABI.
+ * using HalfSplit partial-RoPE geometry via the LiminiKa v0.5.0 C-ABI.
  *
  * @note The LiminiKa C-ABI is model-agnostic; this example uses a 24-head,
  * d_head=128, rotary_dim=96 HalfSplit layout as a concrete case.

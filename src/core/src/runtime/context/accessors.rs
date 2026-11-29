@@ -18,9 +18,13 @@ use crate::foundation::{
 };
 use crate::liminal::{
     BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_KNOWN_FLAGS, BoundarySignal, DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT,
-    LacunaPartition8, MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PhaseQ7,
-    RuntimeConfig,
+    BOUNDARY_SIGNAL_KNOWN_FLAGS, BoundaryPulse, BoundarySignal, CUT_ORIGIN_FROM_BOUNDARY,
+    CUT_PHASE_ACTIVE, CUT_PHASE_BOTTOM, CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED,
+    CUT_REGION_EXTERIOR, CUT_REGION_INTERIOR, CUT_REGION_SHARED, CUT_REGION_UNMARKED,
+    DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS,
+    MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY, PULSE_KNOWN_FLAGS, PULSE_TRIGGER_ANTI_WINDUP,
+    PULSE_TRIGGER_NONE, PhaseQ7, RuntimeConfig, pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 use crate::runtime::gateway::{
@@ -351,8 +355,9 @@ impl RuntimeContext {
         self.envelope.reset_preserving_pin_floor();
     }
 
-    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`)
-    /// and routes any resulting contraction or breach through Level 4 anti-windup feedback.
+    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`),
+    /// routes any resulting contraction or breach through Level 4 anti-windup feedback, and updates
+    /// [`RuntimeContext::last_boundary_pulse`].
     #[inline(always)]
     #[must_use]
     pub fn step_envelope(
@@ -362,7 +367,121 @@ impl RuntimeContext {
     ) -> EnvelopeFeedback {
         let fb = self.envelope.step(bounds, signal);
         self.apply_envelope_anti_windup(&fb);
+        let trigger = if fb.breach_mask != 0 || fb.contraction_q7 < 128 {
+            PULSE_TRIGGER_ANTI_WINDUP
+        } else {
+            PULSE_TRIGGER_NONE
+        };
+        self.last_boundary_pulse = BoundaryPulse::from_boundary_signal(
+            signal,
+            fb.contraction_q7,
+            self.distortion_tension.tension_q7,
+            trigger,
+        );
         fb
+    }
+
+    /// Returns the most recent 64-byte [`BoundaryPulse`] recorded on this context.
+    #[inline(always)]
+    #[must_use]
+    pub const fn last_boundary_pulse(&self) -> &BoundaryPulse {
+        &self.last_boundary_pulse
+    }
+
+    /// Returns a mutable reference to the most recent 64-byte [`BoundaryPulse`] recorded on this context.
+    #[inline(always)]
+    #[must_use]
+    pub fn last_boundary_pulse_mut(&mut self) -> &mut BoundaryPulse {
+        &mut self.last_boundary_pulse
+    }
+
+    /// Emits a unified 64-byte [`BoundaryPulse`] summarizing this context's live
+    /// [`LacunaPartition8`], [`EnvelopeState`], [`DistortionTension`], and caller-supplied metrics
+    /// (`0 alloc`, `0 fdiv`).
+    #[inline]
+    #[must_use]
+    pub fn emit_boundary_pulse(
+        &self,
+        pressure_q15: u16,
+        chatter_q7: u8,
+        epoch_id: u32,
+        extra_flags: u16,
+    ) -> BoundaryPulse {
+        let clamped_pressure = pressure_q15.min(32_768);
+        let clamped_chatter = chatter_q7.min(128);
+        let signed_delta = (i32::from(clamped_pressure)
+            - i32::from(self.envelope.last_pressure_q15))
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+
+        let part = self.last_lacuna_partition;
+        let is_fault = part.has_undefined_bottom() || part.dominant() == Lacuna::Undefined;
+        let explicit_obs = (!is_fault)
+            && !part.is_unobserved_aperture_zero()
+            && self.envelope.unobserved_locked == 0
+            && (clamped_pressure > 0 || clamped_chatter > 0);
+        let is_obs = (!is_fault) && (part.observed_mask != 0 || explicit_obs);
+        let is_ext = (!is_fault) && part.has_exterior_gap();
+        let is_stat = (!is_fault) && part.is_self_aligned();
+
+        let mut pulse_flags = extra_flags & PULSE_KNOWN_FLAGS;
+        if is_obs {
+            pulse_flags |= PULSE_FLAG_OBSERVED;
+        }
+        if is_fault {
+            pulse_flags |= PULSE_FLAG_FAULT;
+        }
+        if is_ext {
+            pulse_flags |= PULSE_FLAG_EXTERIOR_ALERT;
+        }
+        if is_stat {
+            pulse_flags |= PULSE_FLAG_STATIONARY_READY;
+        }
+
+        let cut_state_code = if is_fault {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_BOTTOM,
+            )
+        } else if is_ext {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_EXTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else if is_stat {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_SHARED,
+                CUT_PHASE_GROUNDED,
+            )
+        } else if is_obs {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_INTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_CUTTABLE,
+            )
+        };
+
+        let mut pulse = self.last_boundary_pulse;
+        pulse.epoch_id = epoch_id;
+        pulse.pressure_q15 = clamped_pressure;
+        pulse.pressure_delta_q15 = signed_delta;
+        pulse.partition = part;
+        pulse.cut_state_code = cut_state_code;
+        pulse.attribution_tag = part.attribution_tag & 0x07;
+        pulse.contraction_q7 = self.envelope.contraction_q7.min(128);
+        pulse.chatter_q7 = clamped_chatter;
+        pulse.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
+        pulse.pulse_flags = pulse_flags;
+        pulse.reserved = [0; 2];
+        pulse
     }
 
     /// Emits a 32-byte domain-agnostic [`BoundarySignal`] summarizing this context's live

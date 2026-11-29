@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic host-envelope coordination integration tests verifying Lv.0 `BoundarySignal`,
-//! Lv.3 `EnvelopeState`, Lv.4 `RuntimeContext` 576 B snapshots, `EquilibriumState::join`
+//! Lv.3 `EnvelopeState`, Lv.4 `RuntimeContext` 640 B snapshots, `EquilibriumState::join`
 //! reconciliation, and `2 x 3` `AttributionTag` telemetry isolation without domain-specific terms.
 
 use liminika_adapter::host::{EquilibriumConfig, EquilibriumState};
@@ -141,7 +141,7 @@ fn scenario3_calm_recovery_respects_min_aperture_floor_and_recovers_monotonicall
 }
 
 #[test]
-fn scenario4_two_node_576b_snapshots_join_monotonic_pins_and_winner_temp_locks() {
+fn scenario4_two_node_640b_snapshots_join_monotonic_pins_and_winner_temp_locks() {
     // Node A (earlier generation): sets compute bit 2, aperture bit 4, slot bit 5, action bit 3,
     // and engages temporary locks (`unobserved_locked = 1`, `irreversible_step_lock = 1`).
     let mut node_a = RuntimeContext::new(Config::new()).expect("node a");
@@ -160,7 +160,7 @@ fn scenario4_two_node_576b_snapshots_join_monotonic_pins_and_winner_temp_locks()
     node_a
         .serialize_to_bytes(&mut snap_a, &mut req_a)
         .expect("serialize a");
-    assert_eq!(req_a, 576);
+    assert_eq!(req_a, 640);
 
     // Node B (incoming winner): sets compute bit 6, aperture bit 6, slot bit 7, action bit 4,
     // and keeps temporary locks cleared (`unobserved_locked = 0`, `irreversible_step_lock = 0`).
@@ -180,7 +180,7 @@ fn scenario4_two_node_576b_snapshots_join_monotonic_pins_and_winner_temp_locks()
     node_b
         .serialize_to_bytes(&mut snap_b, &mut req_b)
         .expect("serialize b");
-    assert_eq!(req_b, 576);
+    assert_eq!(req_b, 640);
 
     let cfg = EquilibriumConfig::default();
     let mut eq_a = EquilibriumState::new(cfg);
@@ -326,18 +326,22 @@ fn scenario6_two_stream_online_ema_convergence_pause_resume_and_bounds_join() {
     assert_eq!(joined_bounds, bounds_b);
     assert!(joined_bounds.validate_invariants());
 
-    // Roundtrip back into a fresh RuntimeContext restores both EnvelopeState and EnvelopeBounds.
-    let container_576 = eq_a
+    // Roundtrip back into a fresh RuntimeContext restores EnvelopeState, EnvelopeBounds, and last_boundary_pulse.
+    let container_640 = eq_a
         .runtime_snapshot_container_bytes()
-        .expect("576B container");
+        .expect("640B container");
     let mut restored = RuntimeContext::new(Config::new()).expect("restored");
     restored
-        .deserialize_from_bytes(&container_576)
+        .deserialize_from_bytes(&container_640)
         .expect("deserialize");
     assert_eq!(*restored.envelope_bounds(), bounds_b);
     assert_eq!(
         restored.envelope().baseline_pressure_q15,
         ctx_b.envelope().baseline_pressure_q15
+    );
+    assert_eq!(
+        *restored.last_boundary_pulse(),
+        *ctx_b.last_boundary_pulse()
     );
 }
 

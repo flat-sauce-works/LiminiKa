@@ -4,7 +4,7 @@
 //! End-to-end cross-restart equilibrium persistence benchmark (`--equilibrium-bench`).
 //!
 //! Verifies on live LLM weights:
-//! 1. Session 1: live steered turn + 576 B `RuntimeContext` snapshot export + crystallized FIFO
+//! 1. Session 1: live steered turn + 640 B `RuntimeContext` snapshot export + crystallized FIFO
 //!    drain into `EquilibriumState` + `.lmnkc` persistence (`LMNK_SECTION_RUNTIME_SNAPSHOT`).
 //! 2. 100-generation flat `join` convergence (non-thermal-death, healthy forgetting, non-lock-in
 //!    plasticity, bounded `.lmnkc` size, zero NaN/Inf).
@@ -570,7 +570,7 @@ pub(crate) fn run_equilibrium_benchmark(
     };
     let (tl_src, _) =
         LmnkTimeline::bake_from_subtitle_records(&sub_records, &ctx_src, &mut enc_src)?;
-    let source_dsl = "persona LiminiKaSource {\n  fact \"GCSO sidecar\"\n}\n";
+    let source_dsl = "persona LiminiKaSource {\n    attractors {\n        attract \"presets/knowledge/core_baseline.lmnk\" @ 0.8\n    }\n}\n";
     let _ = tl_src.save_lmnkp_to_path(&lmnkp_path, Some(source_dsl))?;
     let pkg_before = std::fs::read(&lmnkp_path)?;
     let crc_before = compute_crc32_ieee(&pkg_before);

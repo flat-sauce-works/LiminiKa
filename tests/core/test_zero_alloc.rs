@@ -11,11 +11,11 @@ use liminika_core::abi::{
     LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT, LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_OK,
     LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE,
     LmnkContextHandle, lmnk_abi_info, lmnk_abi_info_t, lmnk_boundary_emit_params_t,
-    lmnk_boundary_signal_t, lmnk_config_init_default, lmnk_config_t, lmnk_container_find_section,
+    lmnk_boundary_pulse_t, lmnk_config_init_default, lmnk_config_t, lmnk_container_find_section,
     lmnk_container_section_view_t, lmnk_container_verify, lmnk_container_verify_report_t,
     lmnk_container_write, lmnk_container_write_params_t, lmnk_context_begin_turn,
     lmnk_context_configure_policy, lmnk_context_create, lmnk_context_deinit_in_place,
-    lmnk_context_destroy, lmnk_context_emit_boundary_signal, lmnk_context_get_state,
+    lmnk_context_destroy, lmnk_context_emit_boundary_pulse, lmnk_context_get_state,
     lmnk_context_init_in_place, lmnk_context_reset, lmnk_context_step_decode,
     lmnk_decode_step_params_t, lmnk_decode_step_report_t, lmnk_envelope_feedback_t,
     lmnk_envelope_state_t, lmnk_envelope_step, lmnk_envelope_step_params_t, lmnk_gateway_steer,
@@ -272,15 +272,15 @@ fn test_zero_alloc_in_place_context_lifecycle() {
             epoch_id: 1,
             ..Default::default()
         };
-        let mut sig_out = lmnk_boundary_signal_t::new();
+        let mut pulse_out = lmnk_boundary_pulse_t::zeroed();
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ctx_handle, &emit_in, &mut sig_out),
+            lmnk_context_emit_boundary_pulse(ctx_handle, &emit_in, &mut pulse_out),
             LMNK_OK
         );
         let mut env_state = lmnk_envelope_state_t::new();
         let env_params = lmnk_envelope_step_params_t {
             flags: LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
-            signal: sig_out,
+            pulse: pulse_out,
             ..Default::default()
         };
         let mut env_fb = lmnk_envelope_feedback_t::default();
@@ -288,12 +288,12 @@ fn test_zero_alloc_in_place_context_lifecycle() {
             lmnk_envelope_step(&mut env_state, &env_params, &mut env_fb),
             LMNK_OK
         );
-        let mut sig_out_2 = sig_out;
-        sig_out_2.pressure_q15 = 14_000;
-        sig_out_2.epoch_id = 2;
+        let mut pulse_out_2 = pulse_out;
+        pulse_out_2.pressure_q15 = 14_000;
+        pulse_out_2.epoch_id = 2;
         let env_params_2 = lmnk_envelope_step_params_t {
             flags: LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
-            signal: sig_out_2,
+            pulse: pulse_out_2,
             ..Default::default()
         };
         assert_eq!(

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Hot-path `float*`-only tensor kernel and Lacuna partition C-ABI entry points
-//! (`v0.4.0`, `0x0000_0400`, Strict Provenance `.addr()` compliant).
+//! (`v0.5.0`, `0x0000_0500`, Strict Provenance `.addr()` compliant).
 
 use super::*;
 use crate::runtime::gateway::{GatewayPhaseSteeringExt, GatewaySteerInput};
@@ -339,14 +339,15 @@ pub unsafe extern "C" fn lmnk_lacuna_partition_eval(
 }
 
 /// Evaluates one standalone Tier-1 safety-envelope constraint step (`0 alloc`, `0 fdiv`)
-/// directly on a 64-byte [`lmnk_envelope_state_t`] without requiring a 5,184-byte `RuntimeContext`.
+/// directly on a 64-byte [`lmnk_envelope_state_t`] without requiring a 5,248-byte `RuntimeContext`.
 ///
-/// Caller must initialize `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`96`).
+/// Caller must initialize `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`128`) and
+/// zero-fill `params->reserved`.
 /// When `LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS` is set in `params->flags`, `params->bounds` is
 /// ignored without validation and canonical [`EnvelopeBounds::new()`] is applied instead.
 ///
 /// # Safety
-/// `state_inout` (64B aligned), `params` (32B aligned), and `feedback_out` (16B aligned) must be
+/// `state_inout` (64B aligned), `params` (64B aligned), and `feedback_out` (16B aligned) must be
 /// non-null, naturally aligned, and pairwise disjoint in memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_envelope_step(
@@ -374,31 +375,27 @@ pub unsafe extern "C" fn lmnk_envelope_step(
             )
         };
         validate_param_struct_size::<lmnk_envelope_step_params_t>(p.struct_size)?;
-        if (p.flags & !LMNK_ENVELOPE_STEP_KNOWN_FLAGS) != 0 {
+        if (p.flags & !LMNK_ENVELOPE_STEP_KNOWN_FLAGS) != 0 || p.reserved != [0; 24] {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        if !state.validate_invariants() {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        if p.signal.pressure_q15 > SPINE_ENTROPY_Q15_ONE
-            || p.signal.delta_q15 > SPINE_ENTROPY_Q15_ONE
-            || p.signal.contraction_q7 > 128
-            || p.signal.chatter_q7 > 128
-            || (p.signal.signal_flags & !BOUNDARY_SIGNAL_KNOWN_FLAGS) != 0
-        {
+        if !state.validate_invariants() || !p.pulse.validate_invariants() {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
 
         let eff_bounds = if (p.flags & LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS) != 0 {
             EnvelopeBounds::new()
         } else {
-            if !p.bounds.validate_invariants() {
+            if !p.bounds.validate_invariants() || p.bounds.reserved != [0; 7] {
                 return Err(LMNK_ERR_INVALID_ARGUMENT);
             }
             p.bounds
         };
 
-        *out = state.step(&eff_bounds, &p.signal);
+        let mut sig = p.pulse.to_boundary_signal();
+        if (p.flags & LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT) != 0 {
+            sig = sig.with_irreversible_intent(true);
+        }
+        *out = state.step(&eff_bounds, &sig);
         Ok(LMNK_OK)
     })
 }

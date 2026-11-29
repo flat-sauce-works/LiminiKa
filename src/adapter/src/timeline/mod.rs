@@ -507,7 +507,7 @@ impl LmnkTimeline {
         Ok(EquilibriumState::from_pager(pager, config))
     }
 
-    /// Extracts an embedded 576-byte standalone `RuntimeContext` snapshot container from a
+    /// Extracts an embedded 640-byte standalone `RuntimeContext` snapshot container from a
     /// unified `.lmnkc` byte stream carrying `LMNK_SECTION_RUNTIME_SNAPSHOT`, or returns `Ok(None)`
     /// for containers without a runtime snapshot section.
     ///

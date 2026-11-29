@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! C-ABI interface definitions, FFI safety barriers, versioned parameter struct layouts, and the
-//! 27-function C11/C++20 public surface for `LiminiKa` `v0.4.0` (`0x0000_0400`).
+//! 32-function C11/C++20 public surface for `LiminiKa` `v0.5.0` (`0x0000_0500`).
 
 // C-ABI typedef aliases keep their `lmnk_*_t` spelling to mirror `include/liminika/lmnk_types.h`.
 #![allow(non_camel_case_types)]
@@ -73,6 +73,9 @@ pub use runtime::*;
 pub mod kernels;
 pub use kernels::*;
 
+pub mod space;
+pub use space::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,19 +84,31 @@ mod tests {
     use core::ffi::CStr;
 
     #[test]
-    fn test_v040_handshake_and_config_guards() {
-        assert_eq!(lmnk_abi_version_hex(), 0x0000_0400);
+    fn test_v050_handshake_and_config_guards() {
+        assert_eq!(lmnk_abi_version_hex(), 0x0000_0500);
         // SAFETY: `lmnk_abi_version_string` and `lmnk_status_to_string` return static C strings.
         unsafe {
             assert_eq!(
                 CStr::from_ptr(lmnk_abi_version_string()).to_str().unwrap(),
-                "0.4.0"
+                "0.5.0"
             );
             assert_eq!(
                 CStr::from_ptr(lmnk_status_to_string(LMNK_OK))
                     .to_str()
                     .unwrap(),
                 "LMNK_OK"
+            );
+            assert_eq!(
+                CStr::from_ptr(lmnk_status_to_string(LMNK_ERR_EGRESS_BLOCKED))
+                    .to_str()
+                    .unwrap(),
+                "LMNK_ERR_EGRESS_BLOCKED"
+            );
+            assert_eq!(
+                CStr::from_ptr(lmnk_status_to_string(LMNK_ERR_EPHEMERAL_PERSIST_DENIED))
+                    .to_str()
+                    .unwrap(),
+                "LMNK_ERR_EPHEMERAL_PERSIST_DENIED"
             );
         }
 
@@ -111,13 +126,17 @@ mod tests {
         unsafe {
             assert_eq!(lmnk_abi_info(&mut info), LMNK_OK);
         }
-        assert_eq!(info.abi_version_hex, 0x0000_0400);
+        assert_eq!(info.abi_version_hex, 0x0000_0500);
         assert_eq!(info.context_size as usize, size_of::<RuntimeContext>());
+        assert_eq!(info.context_size, 5248);
         assert_eq!(info.context_align as usize, align_of::<RuntimeContext>());
         assert_eq!(
             info.snapshot_max_bytes as usize,
             LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES
         );
+        assert_eq!(info.snapshot_max_bytes, 640);
+        assert_eq!(info.space_board_size, 1152);
+        assert_eq!(info.space_map_size, 128);
         assert_eq!(info.topology_crc32, CORE_TOPOLOGY.topology_crc32);
         assert_ne!(info.capability_flags & LMNK_CAP_SWAR_BASELINE, 0);
 
@@ -135,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v040_context_lifecycle_policy_decode_and_snapshot() {
+    fn test_v050_context_lifecycle_policy_decode_and_snapshot() {
         let mut cfg = lmnk_config_t::default();
         let mut ctx: LmnkContextHandle = ptr::null_mut();
         // SAFETY: Stack pointers are valid and aligned.
@@ -185,23 +204,22 @@ mod tests {
                 epoch_id: 5,
                 ..Default::default()
             };
-            let mut sig_out = lmnk_boundary_signal_t::new();
+            let mut pulse_out = lmnk_boundary_pulse_t::zeroed();
             assert_eq!(
-                lmnk_context_emit_boundary_signal(ctx, &emit_in, &mut sig_out),
+                lmnk_context_emit_boundary_pulse(ctx, &emit_in, &mut pulse_out),
                 LMNK_OK
             );
-            assert_eq!(sig_out.pressure_q15, 9_600);
-            assert_eq!(sig_out.chatter_q7, 12);
-            assert_eq!(sig_out.epoch_id, 5);
-            assert_ne!(
-                sig_out.signal_flags & BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT,
-                0
-            );
+            assert_eq!(pulse_out.pressure_q15, 9_600);
+            assert_eq!(pulse_out.chatter_q7, 12);
+            assert_eq!(pulse_out.epoch_id, 5);
+            assert_eq!(pulse_out.contraction_q7, 128);
+            assert_ne!(pulse_out.pulse_flags & PULSE_FLAG_OBSERVED, 0);
 
             // Tier-1 standalone envelope step with DEFAULT_BOUNDS ignores zeroed bounds.
             let mut env_state = lmnk_envelope_state_t::new();
             let env_params = lmnk_envelope_step_params_t {
-                flags: LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
+                flags: LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS
+                    | LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT,
                 bounds: lmnk_envelope_bounds_t {
                     immutable_compute_pin_mask: 0,
                     pressure_ceiling_q15: 0,
@@ -219,7 +237,7 @@ mod tests {
                     ema_shift: 0,
                     reserved: [0; 7],
                 },
-                signal: sig_out,
+                pulse: pulse_out,
                 ..Default::default()
             };
             let mut env_fb = lmnk_envelope_feedback_t::default();
@@ -229,6 +247,7 @@ mod tests {
             );
             assert_eq!(env_fb.contraction_q7, 128);
             assert_eq!(env_fb.breach_mask, ENVELOPE_BREACH_NONE);
+            assert_ne!(env_fb.lock_flags & ENVELOPE_LOCK_IRREVERSIBLE, 0);
             assert_ne!(
                 env_state.baseline_pinned_compute_mask & HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
                 0
@@ -240,6 +259,7 @@ mod tests {
                 LMNK_OK
             );
             assert_eq!(snap_len, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES);
+            assert_eq!(snap_len, 640);
             let mut buf = alloc::vec![0u8; snap_len];
             assert_eq!(
                 lmnk_context_serialize(ctx, buf.as_mut_ptr(), &mut snap_len),
@@ -259,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v040_kernels_and_generic_container() {
+    fn test_v050_kernels_and_generic_container() {
         // 1. RoPE steer + Procrustes roundtrip + num_tokens != 1 fail-closed
         let mut q = AlignedBuffer32::new([1.0f32, 0.25, 0.5, -0.5, 1.0, 0.25, 0.5, -0.5]);
         let q_orig = q;
@@ -405,7 +425,7 @@ mod tests {
                 lmnk_container_verify(container.as_ptr(), written, &mut verify_rep),
                 LMNK_OK
             );
-            assert_eq!(verify_rep.abi_version, 0x0000_0400);
+            assert_eq!(verify_rep.abi_version, 0x0000_0500);
             assert_eq!(verify_rep.section_count, 1);
 
             let mut sec_view = lmnk_container_section_view_t::default();
@@ -431,6 +451,136 @@ mod tests {
                 ),
                 LMNK_ERR_ANCHOR_NOT_FOUND
             );
+        }
+    }
+
+    #[test]
+    fn test_v050_composite_space_c_abi_five_exports() {
+        use crate::runtime::space_map::{canonical_core_topology_digest, stamp_space_map_crc32};
+
+        let nodes = [
+            SpaceNodeDesc::new_root(
+                SPACE_KIND_COMPOSITE | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+                0,
+                128,
+            ),
+            SpaceNodeDesc::new_child(0, 1, SPACE_KIND_SOURCE, RESTRICT_IMMUTABLE, 0, 128),
+            SpaceNodeDesc::new_child(
+                0,
+                1,
+                SPACE_KIND_EXTERNAL_IO | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+                RESTRICT_PINNED,
+                0,
+                128,
+            ),
+            SpaceNodeDesc::new_private_child(
+                0,
+                1,
+                SPACE_KIND_SOURCE | SPACE_KIND_SINK | SPACE_KIND_MUTABLE,
+                0,
+                2,
+                128,
+            ),
+        ];
+        let mut map =
+            LiminalSpaceMap::from_nodes(canonical_core_topology_digest(), 0, &nodes).unwrap();
+        let _ = stamp_space_map_crc32(&mut map).unwrap();
+
+        let zero_map = lmnk_space_map_t::zeroed();
+        let mut board = lmnk_composite_space_board_t::zeroed();
+        let mut env = lmnk_envelope_state_t::new();
+        let mut pulse = lmnk_boundary_pulse_t::zeroed();
+
+        // SAFETY: Valid naturally aligned disjoint stack structs.
+        unsafe {
+            assert_eq!(lmnk_space_map_verify(&zero_map), LMNK_ERR_SPACE_MAP_INVALID);
+            assert_eq!(
+                lmnk_space_board_init(&zero_map, &mut board),
+                LMNK_ERR_SPACE_MAP_INVALID
+            );
+            assert_eq!(lmnk_space_map_verify(&map), LMNK_OK);
+            assert_eq!(lmnk_space_board_init(&map, &mut board), LMNK_OK);
+
+            // Step with Ego enabled on pinned slot 2 -> Envelope vetoes slot 2.
+            let step_ok = lmnk_space_board_step_params_t {
+                flags: LMNK_SPACE_STEP_FLAG_OBSERVED
+                    | LMNK_SPACE_STEP_FLAG_ENABLE_EGO
+                    | LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS,
+                epoch_id: 1,
+                parent_slot: 0,
+                source_space_mask: (1 << 1) | (1 << 2),
+                pressure_q15: 12_000,
+                pressure_delta_q15: 256,
+                conflict_delta_q7: 96,
+                eps_self_q7: 12,
+                chatter_q7: 8,
+                ego_config: lmnk_ego_symmetry_config_t::enabled(0xA11C_E505, 96),
+                ..Default::default()
+            };
+            assert_eq!(
+                lmnk_space_board_step(&mut board, &mut env, &step_ok, &mut pulse),
+                LMNK_OK
+            );
+            assert_eq!(pulse.pull_space_mask, 1 << 1);
+            assert_eq!(pulse.reject_space_mask, 0);
+            assert_eq!(pulse.envelope_vetoed_mask, 1 << 2);
+            assert_ne!(pulse.pulse_flags & PULSE_FLAG_EXCESS_VETO, 0);
+
+            // Fail-closed checks: bad struct_size and non-zero reserved.
+            let mut bad_step = step_ok;
+            bad_step.struct_size = 0;
+            assert_eq!(
+                lmnk_space_board_step(&mut board, &mut env, &bad_step, &mut pulse),
+                LMNK_ERR_INVALID_ARGUMENT
+            );
+            bad_step = step_ok;
+            bad_step.reserved2[0] = 1;
+            assert_eq!(
+                lmnk_space_board_step(&mut board, &mut env, &bad_step, &mut pulse),
+                LMNK_ERR_INVALID_ARGUMENT
+            );
+
+            // Clean root passes external I/O projection.
+            let mut proj = lmnk_boundary_pulse_t::zeroed();
+            assert_eq!(
+                lmnk_space_board_project_external_io(&board, 0, &mut proj),
+                LMNK_OK
+            );
+            assert_eq!(proj.epoch_id, 1);
+
+            // Local slot observation propagates NO_EGRESS upward to slot 0.
+            let obs_local = lmnk_space_observation_params_t {
+                flags: LMNK_SPACE_OBS_FLAG_OBSERVED,
+                epoch_id: 2,
+                slot_idx: 3,
+                pressure_q15: 9_000,
+                pressure_delta_q15: 0,
+                chatter_q7: 2,
+                ..Default::default()
+            };
+            assert_eq!(
+                lmnk_space_board_record_observation(&mut board, &obs_local),
+                LMNK_OK
+            );
+            let mut bad_obs = obs_local;
+            bad_obs.reserved[0] = 0xFF;
+            assert_eq!(
+                lmnk_space_board_record_observation(&mut board, &bad_obs),
+                LMNK_ERR_INVALID_ARGUMENT
+            );
+
+            // Both local slot 3 and tainted root slot 0 must fail closed and zero-clear `proj`.
+            assert_eq!(
+                lmnk_space_board_project_external_io(&board, 3, &mut proj),
+                LMNK_ERR_EGRESS_BLOCKED
+            );
+            assert_eq!(proj, lmnk_boundary_pulse_t::zeroed());
+            proj.epoch_id = 999;
+            assert_eq!(
+                lmnk_space_board_project_external_io(&board, 0, &mut proj),
+                LMNK_ERR_EGRESS_BLOCKED
+            );
+            assert_eq!(proj, lmnk_boundary_pulse_t::zeroed());
         }
     }
 }

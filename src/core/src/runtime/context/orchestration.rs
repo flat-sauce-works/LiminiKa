@@ -27,12 +27,13 @@ use crate::foundation::{
 use crate::liminal::{
     AttributionTag, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, BOUNDARY_SIGNAL_FLAG_FAULT,
     BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BitCut8, BoundarySignal, DriverKind, EpistemicRegime,
-    LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM, LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE,
-    LACUNA_PARTITION_FLAG_SELF_ALIGNED, LACUNA_PARTITION_FLAG_UNOBSERVED_APERTURE_ZERO,
-    LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS, PrimitiveKind,
-    RuntimeConfig, Scoped, branchless_select_f32, branchless_select_u8, branchless_select_u16,
-    branchless_select_u32, branchless_select_u64,
+    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BitCut8, BoundaryPulse, BoundarySignal, DriverKind,
+    EpistemicRegime, LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM,
+    LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE, LACUNA_PARTITION_FLAG_SELF_ALIGNED,
+    LACUNA_PARTITION_FLAG_UNOBSERVED_APERTURE_ZERO, LMNK_ERR_INVALID_ARGUMENT, Lacuna,
+    LacunaPartition8, MAX_ATTENTION_HEADS, PULSE_TRIGGER_ANTI_WINDUP, PULSE_TRIGGER_NONE,
+    PrimitiveKind, RuntimeConfig, Scoped, branchless_select_f32, branchless_select_u8,
+    branchless_select_u16, branchless_select_u32, branchless_select_u64,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 use crate::runtime::gateway::{
@@ -118,6 +119,7 @@ impl RuntimeContext {
         );
         reset_spine.set_pre_bypass_enabled(prev_pre_bypass);
         self.system_spine = reset_spine;
+        self.last_boundary_pulse = BoundaryPulse::zeroed();
         self.last_lacuna_partition = LacunaPartition8::default();
         self.distortion_tension = DistortionTension::new(false);
         self.ego_differential_net = EgoDifferentialNet::default();
@@ -372,6 +374,17 @@ impl RuntimeContext {
         let prev_baseline_q15 = self.envelope.baseline_pressure_q15;
         let env_fb = self.envelope.step(&self.envelope_bounds, &env_sig);
         self.apply_envelope_anti_windup(&env_fb);
+        let env_trigger = branchless_select_u8(
+            (env_fb.breach_mask != ENVELOPE_BREACH_NONE) | (env_fb.contraction_q7 < 128),
+            PULSE_TRIGGER_ANTI_WINDUP,
+            PULSE_TRIGGER_NONE,
+        );
+        self.last_boundary_pulse = BoundaryPulse::from_boundary_signal(
+            &env_sig,
+            env_fb.contraction_q7,
+            self.distortion_tension.tension_q7,
+            env_trigger,
+        );
         let env_breached = env_fb.breach_mask != ENVELOPE_BREACH_NONE;
         let env_pressure_breach = (env_fb.breach_mask & ENVELOPE_BREACH_PRESSURE) != 0;
         let env_relative_surge = env_observed

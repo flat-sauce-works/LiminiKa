@@ -15,6 +15,10 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::liminal::axiom::{
     Active, FromBoundary, Indivisible, Scoped, ScopedCut, SpeculativeDiscovery,
 };
+use crate::liminal::boundary::{
+    BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, BOUNDARY_SIGNAL_FLAG_FAULT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
+    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BoundarySignal,
+};
 use crate::liminal::composite::{
     ActiveMapDigestDomain, DeltaDigestDomain, DomainDigest, EffectiveRestrict, LiminalSpaceMap,
     RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, SpineStateDigestDomain, TaintRestrict,
@@ -295,6 +299,191 @@ impl BoundaryPulse {
             .propagate_upward(child_pulse_taint)
             .propagate_upward(self.taint_restrict());
         self.taint_restrict_mask = combined.raw() & RESTRICT_UPWARD_TAINT_MASK;
+    }
+
+    /// Validates numeric ranges, known flag masks, and zeroed reserved bytes on [`BoundaryPulse`]
+    /// strictly branchlessly.
+    #[inline(always)]
+    #[must_use]
+    pub const fn validate_invariants(&self) -> bool {
+        let flags_ok = (self.pulse_flags & !PULSE_KNOWN_FLAGS) == 0;
+        let reserved_ok = (self.reserved[0] == 0) & (self.reserved[1] == 0);
+        let pressure_ok = self.pressure_q15 <= 32_768;
+        let q7_128_ok = (self.contraction_q7 <= 128)
+            & (self.chatter_q7 <= 128)
+            & (self.epistemic_deficit_q7 <= 128);
+        let q7_127_ok = (self.repulse_center_q7 <= 127)
+            & (self.requested_scale_q7 <= 127)
+            & (self.applied_scale_q7 <= 127)
+            & (self.tension_before_q7 <= 127)
+            & (self.tension_after_q7 <= 127);
+        let taint_ok = (self.taint_restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0;
+        let cut_ok = (self.cut_state_code & !0x3F) == 0;
+        let trig_ok = self.trigger_code <= PULSE_TRIGGER_ANTI_WINDUP;
+        let attr_ok = (self.attribution_tag & !0x07) == 0;
+        flags_ok
+            & reserved_ok
+            & pressure_ok
+            & q7_128_ok
+            & q7_127_ok
+            & taint_ok
+            & cut_ok
+            & trig_ok
+            & attr_ok
+    }
+
+    /// Projects this 64-byte [`BoundaryPulse`] into an internal 32-byte [`BoundarySignal`]
+    /// for Lv.3 `EnvelopeState::step` evaluation (`0 alloc`, `0 fdiv`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn to_boundary_signal(&self) -> BoundarySignal {
+        let raw_delta = self.pressure_delta_q15.unsigned_abs();
+        let delta_q15 = if raw_delta > 32_768 {
+            32_768
+        } else {
+            raw_delta
+        };
+        let mut signal_flags = 0u8;
+        if (self.pulse_flags & PULSE_FLAG_OBSERVED) != 0 {
+            signal_flags |= BOUNDARY_SIGNAL_FLAG_OBSERVED;
+        }
+        if (self.pulse_flags & PULSE_FLAG_FAULT) != 0
+            || unpack_cut_phase(self.cut_state_code) == CUT_PHASE_BOTTOM
+        {
+            signal_flags |= BOUNDARY_SIGNAL_FLAG_FAULT;
+        }
+        if (self.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0 {
+            signal_flags |= BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT;
+        }
+        if (self.pulse_flags & PULSE_FLAG_STATIONARY_READY) != 0 {
+            signal_flags |= BOUNDARY_SIGNAL_FLAG_STATIONARY_READY;
+        }
+        BoundarySignal {
+            partition: self.partition,
+            pressure_q15: if self.pressure_q15 > 32_768 {
+                32_768
+            } else {
+                self.pressure_q15
+            },
+            delta_q15,
+            attribution_tag: self.attribution_tag & 0x07,
+            contraction_q7: if self.contraction_q7 > 128 {
+                128
+            } else {
+                self.contraction_q7
+            },
+            chatter_q7: if self.chatter_q7 > 128 {
+                128
+            } else {
+                self.chatter_q7
+            },
+            signal_flags,
+            dominant_lane: 0,
+            root_cause_code: 0,
+            reserved: [0; 2],
+            epoch_id: self.epoch_id,
+        }
+    }
+
+    /// Summarizes an internal [`BoundarySignal`] and post-step contraction/tension metrics into a
+    /// canonical 64-byte [`BoundaryPulse`] (`0 alloc`, `0 fdiv`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_boundary_signal(
+        signal: &BoundarySignal,
+        contraction_q7: u8,
+        tension_after_q7: u8,
+        trigger_code: u8,
+    ) -> Self {
+        let mut pulse = Self::zeroed();
+        let pressure = if signal.pressure_q15 > 32_768 {
+            32_768
+        } else {
+            signal.pressure_q15
+        };
+        let delta_i16 = if signal.delta_q15 > i16::MAX as u16 {
+            i16::MAX
+        } else {
+            signal.delta_q15 as i16
+        };
+        let is_fault = signal.is_fault();
+        let is_obs = (!is_fault) & signal.is_observed();
+        let is_ext = (!is_fault) & signal.has_exterior_alert();
+        let is_stat = (!is_fault) & signal.is_stationary_ready();
+
+        let mut pulse_flags = 0u16;
+        if is_obs {
+            pulse_flags |= PULSE_FLAG_OBSERVED;
+        }
+        if is_fault {
+            pulse_flags |= PULSE_FLAG_FAULT;
+        }
+        if is_ext {
+            pulse_flags |= PULSE_FLAG_EXTERIOR_ALERT;
+        }
+        if is_stat {
+            pulse_flags |= PULSE_FLAG_STATIONARY_READY;
+        }
+        let cut_state_code = if is_fault {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_BOTTOM,
+            )
+        } else if is_ext {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_EXTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else if is_stat {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_SHARED,
+                CUT_PHASE_GROUNDED,
+            )
+        } else if is_obs {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_INTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_CUTTABLE,
+            )
+        };
+
+        pulse.epoch_id = signal.epoch_id;
+        pulse.pressure_q15 = pressure;
+        pulse.pressure_delta_q15 = delta_i16;
+        pulse.partition = signal.partition;
+        pulse.cut_state_code = cut_state_code;
+        pulse.attribution_tag = signal.attribution_tag & 0x07;
+        pulse.trigger_code = if trigger_code > PULSE_TRIGGER_ANTI_WINDUP {
+            PULSE_TRIGGER_NONE
+        } else {
+            trigger_code
+        };
+        pulse.contraction_q7 = if contraction_q7 > 128 {
+            128
+        } else {
+            contraction_q7
+        };
+        pulse.chatter_q7 = if signal.chatter_q7 > 128 {
+            128
+        } else {
+            signal.chatter_q7
+        };
+        pulse.tension_after_q7 = if tension_after_q7 > 127 {
+            127
+        } else {
+            tension_after_q7
+        };
+        pulse.pulse_flags = pulse_flags;
+        pulse
     }
 }
 

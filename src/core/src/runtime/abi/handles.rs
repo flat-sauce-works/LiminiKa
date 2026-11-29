@@ -487,7 +487,7 @@ impl<'a, T> AsMut<T> for FfiHandleMut<'a, T> {
 }
 
 // ===================================================================
-// Strongly-Typed Opaque Handle (v0.4.0 `0x0000_0400`)
+// Strongly-Typed Opaque Handle (v0.5.0 `0x0000_0500`)
 // ===================================================================
 
 /// Opaque LiminiKa runtime context marker (`lmnk_context_handle_t`).

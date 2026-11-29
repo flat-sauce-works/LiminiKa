@@ -3,17 +3,19 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Core Engine C-ABI v0.4.0 (`0x00000400`) Public Functional Interface (27 exports).
+ * @brief LiminiKa Core Engine C-ABI v0.5.0 (`0x00000500`) Public Functional Interface (32 exports).
  *
  * Exposes an exact 1:1, versioned parameter struct (`struct_size`), `float*`-only (`0 void*`)
  * C11/C++20 surface for `liminika-core`:
  * - Two-stage ABI handshake & configuration (`lmnk_abi_*`, `lmnk_config_*`)
  * - Zero-heap in-place and boxed `RuntimeContext` lifecycle, policy, decode step, state view,
- *   boundary signal emission, and `.lmnk` snapshot persistence (`lmnk_context_*`)
+ *   unified boundary pulse emission, and `.lmnk` snapshot persistence (`lmnk_context_*`)
  * - Hot-path RoPE steering, Procrustes Q7 recovery, arena-indexed Rank-1 evaluation,
  *   2-origin Gateway steering, 8-granule Lacuna partition evaluation, and Tier-1 standalone
  *   safety-envelope stepping (`lmnk_envelope_step`)
  * - Generic zero-copy `.lmnk` container write, verify, and section lookup (`lmnk_container_*`)
+ * - Flattened composite-space map verification, shared stigmergic space board orchestration,
+ *   and fail-closed external I/O aperture projection (`lmnk_space_*`)
  */
 
 #ifndef LIMINIKA_LMNK_ABI_H
@@ -87,12 +89,12 @@ lmnk_context_get_state(lmnk_context_handle_t context,
                        lmnk_runtime_state_view_t* LMNK_RESTRICT state_out) LMNK_NOEXCEPT;
 
 /**
- * Emits a raw 32-byte POD `lmnk_boundary_signal_t` from `context` (`0 alloc`, `0 fdiv`).
+ * Emits a unified 64-byte POD `lmnk_boundary_pulse_t` from `context` (`0 alloc`, `0 fdiv`).
  * Caller must set `params->struct_size = sizeof(lmnk_boundary_emit_params_t)`.
  */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_emit_boundary_signal(
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_emit_boundary_pulse(
     lmnk_context_handle_t context, const lmnk_boundary_emit_params_t* LMNK_RESTRICT params,
-    lmnk_boundary_signal_t* LMNK_RESTRICT signal_out) LMNK_NOEXCEPT;
+    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
 
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_context_serialize(lmnk_context_handle_t context, uint8_t* LMNK_RESTRICT buffer,
@@ -123,7 +125,7 @@ lmnk_lacuna_partition_eval(const lmnk_lacuna_eval_params_t* LMNK_RESTRICT params
 
 /**
  * Evaluates one Tier-1 standalone safety-envelope step directly on `state_inout` (`0 alloc`).
- * Caller must set `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`96`).
+ * Caller must set `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`128`).
  * When `LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS` is set, `params->bounds` is ignored and canonical
  * defaults are applied.
  */
@@ -149,6 +151,52 @@ lmnk_container_verify(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len,
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_find_section(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len, uint16_t kind,
                             lmnk_container_section_view_t* LMNK_RESTRICT view_out) LMNK_NOEXCEPT;
+
+/* -------------------------------------------------------------------------- */
+/* 5. Composite Space Map & Shared Stigmergic Board (5 functions)             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Verifies structural invariants, monotonic restrictions, topology binding, and both
+ * `public_base_crc32` and `active_map_crc32` on a 128-byte `lmnk_space_map_t` (`0 alloc`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_space_map_verify(const lmnk_space_map_t* LMNK_RESTRICT map) LMNK_NOEXCEPT;
+
+/**
+ * Validates `map` and initializes a 1,152-byte `lmnk_composite_space_board_t` with inert pulses
+ * bound to `map->active_map_crc32` (`0 alloc`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_space_board_init(const lmnk_space_map_t* LMNK_RESTRICT map,
+                      lmnk_composite_space_board_t* LMNK_RESTRICT board_out) LMNK_NOEXCEPT;
+
+/**
+ * Records a single slot observation on `board_inout` and runs two-pass upward taint propagation.
+ * Caller must set `params->struct_size = sizeof(lmnk_space_observation_params_t)` (`32`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_record_observation(
+    lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
+    const lmnk_space_observation_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
+
+/**
+ * Evaluates one composite-space arbitration step (`Spine` -> optional `Ego` -> `Envelope` ->
+ * two-pass upward taint propagation) and writes the resolved pulse to `pulse_out` (`0 alloc`).
+ * Caller must set `params->struct_size = sizeof(lmnk_space_board_step_params_t)` (`96`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_step(
+    lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
+    lmnk_envelope_state_t* LMNK_RESTRICT envelope_inout,
+    const lmnk_space_board_step_params_t* LMNK_RESTRICT params,
+    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
+
+/**
+ * Projects `slot_idx`'s pulse through an external I/O aperture. Zero-clears `*pulse_out` and
+ * returns `LMNK_ERR_EGRESS_BLOCKED` whenever egress is prohibited by local suffix or taint.
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_project_external_io(
+    const lmnk_composite_space_board_t* LMNK_RESTRICT board, uint16_t slot_idx,
+    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
 
 LMNK_EXTERN_C_END
 

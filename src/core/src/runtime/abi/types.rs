@@ -3,15 +3,15 @@
 
 //! C-ABI constants, status codes, `#[repr(C)]` POD aliases (`lmnk_*_t`),
 //! versioned `struct_size` parameter structs, and compile-time layout assertions
-//! for `LiminiKa` `v0.4.0` (`0x0000_0400`).
+//! for `LiminiKa` `v0.5.0` (`0x0000_0500`).
 //!
 //! # Portable Wire & Device Contract
 //! - **Byte Order**: All multi-byte scalars and `u64` SWAR words use **Canonical Little-Endian**.
-//! - **Portable Device-Ready PODs**: Power-of-two `8 B..=128 B` fixed-width structs with zero
-//!   implicit padding (`ArenaSpan`, `Rank1Descriptor`, `PointerTrail`, `GatewayFrame`,
-//!   `PhaseAnchorRecord`, `LacunaPartition8`, `BoundarySignal`, `EnvelopeBounds`,
-//!   `EnvelopeFeedback`, `EnvelopeState`, `LmnkContainerHeader`, etc.). These contain zero
-//!   raw pointers and do NOT carry `struct_size`.
+//! - **Portable Device-Ready PODs**: Fixed-width structs with zero implicit padding
+//!   (`ArenaSpan`, `Rank1Descriptor`, `PointerTrail`, `GatewayFrame`, `PhaseAnchorRecord`,
+//!   `LacunaPartition8`, `SpaceNodeDesc`, `LiminalSpaceMap`, `BoundaryPulse`, `EgoSymmetryConfig`,
+//!   `CompositeSpaceBoard`, `EnvelopeBounds`, `EnvelopeFeedback`, `EnvelopeState`,
+//!   `LmnkContainerHeader`, etc.). These contain zero raw pointers and do NOT carry `struct_size`.
 //! - **Versioned Parameter & Report Structs (`struct_size: u32`)**: All `*_params_t`, `*_config_t`,
 //!   `*_view_t`, `*_report_t`, `lmnk_abi_info_t`, and `lmnk_runtime_policy_t` descriptors carry
 //!   a leading `struct_size: u32` field validated fail-closed across the C-ABI firewall.
@@ -24,63 +24,79 @@
 use super::*;
 
 pub use crate::drivers::{
-    ComputeDispatchMask, DistortionDelta, DistortionTension, ENVELOPE_BREACH_CHATTER,
-    ENVELOPE_BREACH_EXTERIOR, ENVELOPE_BREACH_KNOWN_MASK, ENVELOPE_BREACH_NONE,
-    ENVELOPE_BREACH_PRESSURE, ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_CONTRACTED,
-    ENVELOPE_FLAG_EMA_INITIALIZED, ENVELOPE_FLAG_EMA_PAUSED, ENVELOPE_FLAG_KNOWN_MASK,
-    ENVELOPE_FLAG_RECOVERY_ACTIVE, ENVELOPE_LOCK_EMA_PAUSED, ENVELOPE_LOCK_FAULT_ISOLATED,
-    ENVELOPE_LOCK_IRREVERSIBLE, ENVELOPE_LOCK_UNOBSERVED, EgoIntentAxes, EntropyController,
-    EntropyState, EnvelopeBounds, EnvelopeFeedback, EnvelopeState,
-    HOST_IMMUTABLE_PINNED_COMPUTE_MASK, LiminalEgoState, SPINE_BYPASS_VETO_GUARD_ACTIVE,
-    SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_BYPASS_VETO_NONE, SPINE_BYPASS_VETO_PINNED_LOCK,
-    SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_CONTROL_FLAG_PRE_BYPASS_ENABLED,
-    SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID, SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT,
-    SPINE_CONTROL_FLAG_TRANSIENT_GUARD_RELAXED, SPINE_CONTROL_FLAG_TURN_GUARD_ACTIVE,
-    SPINE_CONTROL_KNOWN_FLAGS, SPINE_DECODE_FLAG_REWARD_OVERRIDE,
-    SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING, SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED,
-    SPINE_DECODE_INPUT_FLAG_REPULSION_ACTIVE, SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE,
-    SPINE_ENTROPY_CALM_THRESH_Q15, SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE,
-    SPINE_ENTROPY_REWARD_LOW_THRESH_Q15, SPINE_ENTROPY_SURGE_THRESH_Q15,
-    SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_MIN_DYNAMIC_OBSERVE_STRIDE, SPINE_SENTINEL_AUTO_U8,
-    SPINE_STEP_EVENT_BOUNDARY_CHURN, SPINE_STEP_EVENT_GUARD_REESCALATED,
-    SPINE_STEP_EVENT_INSTABILITY_RECOVERY, SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED,
-    SPINE_STEP_EVENT_NONE, SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeInput,
-    SpineStepPlan, SystemPressureReading,
+    ComputeDispatchMask, DEFAULT_EGO_EXTERNAL_IO_PENALTY_Q7, DEFAULT_EGO_IMMUTABLE_BONUS_Q7,
+    DistortionTension, EGO_SYMMETRY_FLAG_ENABLED, EGO_SYMMETRY_FLAG_IGNORE_STRUCTURAL_PRIOR,
+    EGO_SYMMETRY_KNOWN_FLAGS, ENVELOPE_BREACH_CHATTER, ENVELOPE_BREACH_EXTERIOR,
+    ENVELOPE_BREACH_KNOWN_MASK, ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE,
+    ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_CONTRACTED, ENVELOPE_FLAG_EMA_INITIALIZED,
+    ENVELOPE_FLAG_EMA_PAUSED, ENVELOPE_FLAG_KNOWN_MASK, ENVELOPE_FLAG_RECOVERY_ACTIVE,
+    ENVELOPE_LOCK_EMA_PAUSED, ENVELOPE_LOCK_FAULT_ISOLATED, ENVELOPE_LOCK_IRREVERSIBLE,
+    ENVELOPE_LOCK_UNOBSERVED, EgoSymmetryConfig, EntropyController, EntropyState, EnvelopeBounds,
+    EnvelopeFeedback, EnvelopeState, HOST_IMMUTABLE_PINNED_COMPUTE_MASK, LiminalEgoState,
+    SPINE_BYPASS_VETO_GUARD_ACTIVE, SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_BYPASS_VETO_NONE,
+    SPINE_BYPASS_VETO_PINNED_LOCK, SPINE_BYPASS_VETO_REPULSION_ACTIVE,
+    SPINE_CONTROL_FLAG_PRE_BYPASS_ENABLED, SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID,
+    SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT, SPINE_CONTROL_FLAG_TRANSIENT_GUARD_RELAXED,
+    SPINE_CONTROL_FLAG_TURN_GUARD_ACTIVE, SPINE_CONTROL_KNOWN_FLAGS,
+    SPINE_DECODE_FLAG_REWARD_OVERRIDE, SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING,
+    SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED, SPINE_DECODE_INPUT_FLAG_REPULSION_ACTIVE,
+    SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE, SPINE_ENTROPY_CALM_THRESH_Q15,
+    SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE, SPINE_ENTROPY_REWARD_LOW_THRESH_Q15,
+    SPINE_ENTROPY_SURGE_THRESH_Q15, SPINE_ENTROPY_TENSION_FLOOR_Q15,
+    SPINE_MIN_DYNAMIC_OBSERVE_STRIDE, SPINE_SENTINEL_AUTO_U8, SPINE_STEP_EVENT_BOUNDARY_CHURN,
+    SPINE_STEP_EVENT_GUARD_REESCALATED, SPINE_STEP_EVENT_INSTABILITY_RECOVERY,
+    SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED, SPINE_STEP_EVENT_NONE,
+    SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeInput, SpineStepPlan,
+    SystemPressureReading,
 };
 pub use crate::foundation::{
     AlignedSlice, AlignedSliceMut, ArenaSpan, DisjointMutTriple, KvMotionDeltaPacket, PagedBitmask,
     RANK1_GAIN_UNUSED, Rank1Descriptor, SubheadConfig, TaggedPtr,
 };
 pub use crate::liminal::{
-    AttributionTag, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, BOUNDARY_SIGNAL_FLAG_FAULT,
-    BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BOUNDARY_SIGNAL_KNOWN_FLAGS, BoundarySignal,
+    AttributionTag, BoundaryPulse, CUT_ORIGIN_FROM_BOUNDARY, CUT_ORIGIN_FROM_DELTA,
+    CUT_ORIGIN_NONE, CUT_PHASE_ACTIVE, CUT_PHASE_BOTTOM, CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED,
+    CUT_REGION_EXTERIOR, CUT_REGION_INTERIOR, CUT_REGION_SHARED, CUT_REGION_UNMARKED,
     LMNK_ABI_COMPAT_MASK, LMNK_ABI_COMPAT_VERSION_HEX, LMNK_ABI_VERSION_CSTR, LMNK_ABI_VERSION_HEX,
     LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR, LMNK_ABI_VERSION_PATCH,
     LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT, LMNK_CAP_SIMD_AVX2, LMNK_CAP_SIMD_NEON,
     LMNK_CAP_SIMD_WASM128, LMNK_CAP_SWAR_BASELINE, LMNK_CAP_ZERO_ALLOC_CORE, LMNK_ERR_ALIGNMENT,
     LMNK_ERR_ANCHOR_NOT_FOUND, LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED,
-    LMNK_ERR_ENTROPY_SINGULARITY, LMNK_ERR_EXTENSION_NOT_LOADED, LMNK_ERR_INVALID_ARGUMENT,
-    LMNK_ERR_INVALID_STATE, LMNK_ERR_IO_FAILURE, LMNK_ERR_KV_KEYFRAME_SEEK_FAILED,
-    LMNK_ERR_LEDGER_FULL, LMNK_ERR_NOT_IMPLEMENTED, LMNK_ERR_NULL_POINTER,
+    LMNK_ERR_EGRESS_BLOCKED, LMNK_ERR_ENTROPY_SINGULARITY, LMNK_ERR_EPHEMERAL_PERSIST_DENIED,
+    LMNK_ERR_EXTENSION_NOT_LOADED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
+    LMNK_ERR_IO_FAILURE, LMNK_ERR_KV_KEYFRAME_SEEK_FAILED, LMNK_ERR_LEDGER_FULL,
+    LMNK_ERR_LOCAL_CONTAMINATION, LMNK_ERR_NOT_IMPLEMENTED, LMNK_ERR_NULL_POINTER,
     LMNK_ERR_OBSTRUCTION_UNRESOLVED, LMNK_ERR_OUT_OF_MEMORY, LMNK_ERR_PANIC_CAUGHT,
-    LMNK_ERR_PHASE_OVERFLOW, LMNK_ERR_PHASE_STEP_UNDERFLOW, LMNK_ERR_STORAGE_MAP_FAILED,
-    LMNK_ERR_SUBHEAD_ROUTING_FAILED, LMNK_ERR_SUBSTRATE_FULL, LMNK_ERR_TOPOLOGY_MISMATCH,
-    LMNK_ERR_UNKNOWN, LMNK_ERR_VERSION_MISMATCH, LMNK_OK, LacunaPartition8, LiminalThresholdState,
-    LmnkStatus, PhaseQ7, RuntimeConfig, is_compatible_abi_version, validate_abi_version,
+    LMNK_ERR_PHASE_OVERFLOW, LMNK_ERR_PHASE_STEP_UNDERFLOW, LMNK_ERR_SPACE_MAP_INVALID,
+    LMNK_ERR_STORAGE_MAP_FAILED, LMNK_ERR_SUBHEAD_ROUTING_FAILED, LMNK_ERR_SUBSTRATE_FULL,
+    LMNK_ERR_TOPOLOGY_MISMATCH, LMNK_ERR_UNKNOWN, LMNK_ERR_VERSION_MISMATCH, LMNK_OK,
+    LMNK_SPACE_MAP_MAGIC, LacunaPartition8, LiminalSpaceMap, LiminalThresholdState, LmnkStatus,
+    MAX_COMPOSITE_SPACES, PULSE_FLAG_CONFLICT_UNRESOLVED, PULSE_FLAG_ENVELOPE_CLIPPED,
+    PULSE_FLAG_EXCESS_VETO, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_INTERVENED,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY, PULSE_KNOWN_FLAGS, PULSE_TRIGGER_ANTI_WINDUP,
+    PULSE_TRIGGER_COUNTER_BASIN, PULSE_TRIGGER_DEFICIT_BRIDGE, PULSE_TRIGGER_NONE,
+    PULSE_TRIGGER_STAGNATION, PULSE_TRIGGER_SYMMETRY_BREAK, PhaseQ7, RESTRICT_EPHEMERAL,
+    RESTRICT_IMMUTABLE, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, RESTRICT_PRIVATE_DEFAULT, RESTRICT_UPWARD_TAINT_MASK, RuntimeConfig,
+    SPACE_KIND_COMPOSITE, SPACE_KIND_EXTERNAL_IO, SPACE_KIND_KNOWN_MASK, SPACE_KIND_MUTABLE,
+    SPACE_KIND_NEURAL, SPACE_KIND_SINK, SPACE_KIND_SOURCE, SPACE_MAP_FLAG_EPHEMERAL_LAUNCH,
+    SPACE_MAP_FLAG_HAS_LOCAL_OVERLAY, SPACE_MAP_KNOWN_FLAGS, SpaceNodeDesc,
+    is_compatible_abi_version, validate_abi_version,
 };
 pub use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 pub use crate::runtime::context::{CoreStateStack, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES};
 pub use crate::runtime::gateway::{CausalProvenanceReport, GatewayFrame};
 pub use crate::runtime::horizon::{EpistemicHorizonReading, RamPhaseKvEntry};
+pub use crate::runtime::space_board::CompositeSpaceBoard;
 pub use crate::runtime::storage::{
     KvKeyframeHeader, KvKeyframePacket, LMNK_CONTAINER_FLAG_COMPILED_CACHE,
-    LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE, LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT,
-    LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_MAGIC, LMNK_MAX_CONTAINER_BYTES,
-    LMNK_MAX_CONTAINER_SECTIONS, LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE,
-    LMNK_SECTION_CONTENT_HASH, LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT,
-    LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS,
-    LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT, LMNK_SECTION_SIGNATURE,
+    LMNK_CONTAINER_FLAG_IMMUTABLE, LMNK_CONTAINER_FLAG_LOCAL, LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
+    LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS,
+    LMNK_CONTAINER_MAGIC, LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS,
+    LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_CONTENT_HASH,
+    LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_LOGICAL_PFRAMES,
+    LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_RECALL_METADATA,
+    LMNK_SECTION_RUNTIME_SNAPSHOT, LMNK_SECTION_SIGNATURE, LMNK_SECTION_SPACE_MAP,
     LmnkContainerHeader, LmnkSectionEntry, LmnkSectionInput, LmnkSectionKind,
 };
 pub use crate::runtime::telemetry::LiminalTopologyTelemetrySnapshot;
@@ -101,7 +117,7 @@ pub use crate::stigmergy::{
 };
 
 // ===================================================================
-// Versioned Parameter Struct Option Flags (v0.4.0)
+// Versioned Parameter Struct Option Flags (v0.5.0)
 // ===================================================================
 
 /// Apply mechanical spine policy fields in [`lmnk_runtime_policy_t`].
@@ -140,14 +156,33 @@ pub const LMNK_RANK1_KNOWN_FLAGS: u32 = LMNK_RANK1_FLAG_FUSED;
 
 /// Ignore `params->bounds` and apply canonical [`EnvelopeBounds::new()`] in [`lmnk_envelope_step_params_t::flags`].
 pub const LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS: u32 = 1 << 0;
-/// Valid bitmask for [`lmnk_envelope_step_params_t::flags`].
-pub const LMNK_ENVELOPE_STEP_KNOWN_FLAGS: u32 = LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS;
+/// Mark this envelope step as an irreversible transition requiring strict pin preservation in
+/// [`lmnk_envelope_step_params_t::flags`].
+pub const LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT: u32 = 1 << 1;
+/// Valid bitmask for [`lmnk_envelope_step_params_t::flags`] (`0x03`).
+pub const LMNK_ENVELOPE_STEP_KNOWN_FLAGS: u32 =
+    LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS | LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT;
 
-/// Stamp irreversible transition intent (`BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT`) in
-/// [`lmnk_boundary_emit_params_t::flags`].
+/// Mark irreversible transition intent in [`lmnk_boundary_emit_params_t::flags`].
 pub const LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT: u32 = 1 << 0;
 /// Valid bitmask for [`lmnk_boundary_emit_params_t::flags`].
 pub const LMNK_BOUNDARY_EMIT_KNOWN_FLAGS: u32 = LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT;
+
+/// Observation channel produced a valid reading in [`lmnk_space_observation_params_t::flags`].
+pub const LMNK_SPACE_OBS_FLAG_OBSERVED: u32 = 1 << 0;
+/// Valid bitmask for [`lmnk_space_observation_params_t::flags`] (`0x01`).
+pub const LMNK_SPACE_OBS_KNOWN_FLAGS: u32 = LMNK_SPACE_OBS_FLAG_OBSERVED;
+
+/// Observation channel produced a valid reading in [`lmnk_space_board_step_params_t::flags`].
+pub const LMNK_SPACE_STEP_FLAG_OBSERVED: u32 = 1 << 0;
+/// Enable Lv.3 Ego symmetry breaking using `params->ego_config` in [`lmnk_space_board_step_params_t::flags`].
+pub const LMNK_SPACE_STEP_FLAG_ENABLE_EGO: u32 = 1 << 1;
+/// Ignore `params->bounds` and apply canonical [`EnvelopeBounds::new()`] in [`lmnk_space_board_step_params_t::flags`].
+pub const LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS: u32 = 1 << 2;
+/// Valid bitmask for [`lmnk_space_board_step_params_t::flags`] (`0x07`).
+pub const LMNK_SPACE_STEP_KNOWN_FLAGS: u32 = LMNK_SPACE_STEP_FLAG_OBSERVED
+    | LMNK_SPACE_STEP_FLAG_ENABLE_EGO
+    | LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS;
 
 // ===================================================================
 // Portable POD Type Aliases (`lmnk_*_t`)
@@ -215,8 +250,6 @@ pub type lmnk_core_state_stack_t = CoreStateStack;
 pub type lmnk_topology_snapshot_t = LiminalTopologyTelemetrySnapshot;
 /// 16-byte Temporal Boundary Velocity Analyzer (`LiminalBoundaryDelta`).
 pub type lmnk_boundary_delta_t = LiminalBoundaryDelta;
-/// 16-byte Ego Intent Axes (`EgoIntentAxes`).
-pub type lmnk_ego_intent_axes_t = EgoIntentAxes;
 /// 16-byte Fragmented Micro-Ensemble Report (`StigmergicFragmentEnsembleReport`).
 pub type lmnk_fragment_ensemble_report_t = StigmergicFragmentEnsembleReport;
 /// 64-byte Wide-Aperture Subjective Ego State (`LiminalEgoState`).
@@ -227,8 +260,6 @@ pub type lmnk_lacuna_partition_t = LacunaPartition8;
 pub type lmnk_attribution_tag_t = AttributionTag;
 /// 64-byte Unified Primitive State (`CorePrimitiveState`).
 pub type lmnk_core_primitive_state_t = CorePrimitiveState;
-/// 128-byte P-Frame Distortion Delta (`DistortionDelta`).
-pub type lmnk_distortion_delta_t = DistortionDelta;
 /// 32-byte Asymmetric Homeostatic Tension (`DistortionTension`).
 pub type lmnk_distortion_tension_t = DistortionTension;
 /// 8-byte Inline Sub-Record: External System Gauge-Zero Pressure Reading (`SystemPressureReading`).
@@ -237,17 +268,25 @@ pub type lmnk_system_pressure_reading_t = SystemPressureReading;
 pub type lmnk_compute_dispatch_mask_t = ComputeDispatchMask;
 /// 32-byte Spine Decode Signal Input (`SpineDecodeInput`).
 pub type lmnk_spine_decode_input_t = SpineDecodeInput;
-/// 32-byte Domain-Agnostic Boundary Signal (`BoundarySignal`).
-pub type lmnk_boundary_signal_t = BoundarySignal;
 /// 32-byte Safety-Envelope Constraint Bounds (`EnvelopeBounds`).
 pub type lmnk_envelope_bounds_t = EnvelopeBounds;
 /// 16-byte Safety-Envelope Step Feedback (`EnvelopeFeedback`).
 pub type lmnk_envelope_feedback_t = EnvelopeFeedback;
 /// 64-byte Persistent Safety-Envelope Driver State (`EnvelopeState`).
 pub type lmnk_envelope_state_t = EnvelopeState;
+/// 6-byte Flattened Composite Space Node Descriptor (`SpaceNodeDesc`).
+pub type lmnk_space_node_desc_t = SpaceNodeDesc;
+/// 128-byte Flattened Composite Space Topology Map (`LiminalSpaceMap`).
+pub type lmnk_space_map_t = LiminalSpaceMap;
+/// 64-byte Unified Boundary, Reaction & Attribution Pulse (`BoundaryPulse`).
+pub type lmnk_boundary_pulse_t = BoundaryPulse;
+/// 16-byte Domain-Agnostic Ego Symmetry-Breaking Configuration (`EgoSymmetryConfig`).
+pub type lmnk_ego_symmetry_config_t = EgoSymmetryConfig;
+/// 1,152-byte Universal Shared Stigmergic Space Board (`CompositeSpaceBoard`).
+pub type lmnk_composite_space_board_t = CompositeSpaceBoard;
 
 // ===================================================================
-// Versioned v0.4.0 Fixed-Width Parameter & View Structs (Zero Padding)
+// Versioned v0.5.0 Fixed-Width Parameter & View Structs (Zero Padding)
 // ===================================================================
 
 /// 64-byte versioned ABI handshake descriptor returned by [`crate::runtime::abi::lmnk_abi_info`].
@@ -256,20 +295,24 @@ pub type lmnk_envelope_state_t = EnvelopeState;
 pub struct lmnk_abi_info_t {
     /// Parameter struct byte size (`sizeof(lmnk_abi_info_t)` == `64`, `offset 0..4`).
     pub struct_size: u32,
-    /// Packed hexadecimal ABI version (`0x0000_0400`, `offset 4..8`).
+    /// Packed hexadecimal ABI version (`0x0000_0500`, `offset 4..8`).
     pub abi_version_hex: u32,
-    /// Required byte size of `RuntimeContext` for `lmnk_context_init_in_place` (`offset 8..12`).
+    /// Required byte size of `RuntimeContext` for `lmnk_context_init_in_place` (`5248`, `offset 8..12`).
     pub context_size: u32,
     /// Required byte alignment (`64`) of `RuntimeContext` (`offset 12..16`).
     pub context_align: u32,
-    /// Byte size of a serialized runtime snapshot container (`offset 16..20`).
+    /// Byte size of a serialized runtime snapshot container (`640`, `offset 16..20`).
     pub snapshot_max_bytes: u32,
     /// IEEE 802.3 CRC32 of the compiled core topology matrix (`offset 20..24`).
     pub topology_crc32: u32,
     /// Active runtime capability flags (`LMNK_CAP_*`, `offset 24..32`).
     pub capability_flags: u64,
-    /// Reserved zero-padded bytes for future minor extensions (`offset 32..64`).
-    pub reserved: [u8; 32],
+    /// Required byte size of [`lmnk_composite_space_board_t`] (`1152`, `offset 32..36`).
+    pub space_board_size: u32,
+    /// Required byte size of [`lmnk_space_map_t`] (`128`, `offset 36..40`).
+    pub space_map_size: u32,
+    /// Reserved zero-padded bytes for future minor extensions (`offset 40..64`).
+    pub reserved: [u8; 24],
 }
 
 impl Default for lmnk_abi_info_t {
@@ -283,7 +326,9 @@ impl Default for lmnk_abi_info_t {
             snapshot_max_bytes: 0,
             topology_crc32: 0,
             capability_flags: 0,
-            reserved: [0; 32],
+            space_board_size: 0,
+            space_map_size: 0,
+            reserved: [0; 24],
         }
     }
 }
@@ -515,21 +560,21 @@ impl Default for lmnk_runtime_state_view_t {
     }
 }
 
-/// 96-byte (`#[repr(C, align(32))]`) versioned parameter struct for Tier-1 standalone
+/// 128-byte (`#[repr(C, align(64))]`) versioned parameter struct for Tier-1 standalone
 /// [`crate::runtime::abi::lmnk_envelope_step`].
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct lmnk_envelope_step_params_t {
-    /// Parameter struct byte size (`sizeof(lmnk_envelope_step_params_t)` == `96`, `offset 0..4`).
+    /// Parameter struct byte size (`sizeof(lmnk_envelope_step_params_t)` == `128`, `offset 0..4`).
     pub struct_size: u32,
-    /// Option bitflags (`LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS`, unknown bits fail-closed, `offset 4..8`).
+    /// Option bitflags (`LMNK_ENVELOPE_STEP_FLAG_*`, unknown bits fail-closed, `offset 4..8`).
     pub flags: u32,
     /// Explicit zero-initialized extension space (`offset 8..32`).
     pub reserved: [u8; 24],
     /// 32-byte constraint bounds (ignored when `LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS` is set, `offset 32..64`).
     pub bounds: lmnk_envelope_bounds_t,
-    /// 32-byte boundary observation signal (`offset 64..96`).
-    pub signal: lmnk_boundary_signal_t,
+    /// Unified 64-byte boundary observation pulse (`offset 64..128`).
+    pub pulse: lmnk_boundary_pulse_t,
 }
 
 impl Default for lmnk_envelope_step_params_t {
@@ -540,19 +585,19 @@ impl Default for lmnk_envelope_step_params_t {
             flags: 0,
             reserved: [0; 24],
             bounds: EnvelopeBounds::new(),
-            signal: BoundarySignal::new(),
+            pulse: BoundaryPulse::zeroed(),
         }
     }
 }
 
 /// 16-byte (`#[repr(C)]`) versioned parameter struct for
-/// [`crate::runtime::abi::lmnk_context_emit_boundary_signal`].
+/// [`crate::runtime::abi::lmnk_context_emit_boundary_pulse`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct lmnk_boundary_emit_params_t {
     /// Parameter struct byte size (`sizeof(lmnk_boundary_emit_params_t)` == `16`, `offset 0..4`).
     pub struct_size: u32,
-    /// Option bitflags (`LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT`, unknown bits fail-closed, `offset 4..8`).
+    /// Option bitflags (`LMNK_BOUNDARY_EMIT_FLAG_*`, unknown bits fail-closed, `offset 4..8`).
     pub flags: u32,
     /// Normalized signal pressure in Q0.15 (`0..=32768`, `offset 8..10`).
     pub pressure_q15: u16,
@@ -574,6 +619,102 @@ impl Default for lmnk_boundary_emit_params_t {
             chatter_q7: 0,
             reserved: 0,
             epoch_id: 0,
+        }
+    }
+}
+
+/// 32-byte (`#[repr(C)]`, `align(4)`) versioned parameter struct for
+/// [`crate::runtime::abi::lmnk_space_board_record_observation`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct lmnk_space_observation_params_t {
+    /// Parameter struct byte size (`sizeof(lmnk_space_observation_params_t)` == `32`, `offset 0..4`).
+    pub struct_size: u32,
+    /// Option bitflags (`LMNK_SPACE_OBS_FLAG_OBSERVED`, unknown bits fail-closed, `offset 4..8`).
+    pub flags: u32,
+    /// Monotonic logical step or turn generation (`offset 8..12`).
+    pub epoch_id: u32,
+    /// Target composite slot index (`0..space_count`, `offset 12..14`).
+    pub slot_idx: u16,
+    /// Normalized instantaneous pressure in Q0.15 (`0..=32768`, `offset 14..16`).
+    pub pressure_q15: u16,
+    /// Signed online pressure delta in Q0.15 (`offset 16..18`).
+    pub pressure_delta_q15: i16,
+    /// Observed boundary chatter intensity in Q0.7 (`0..=128`, `offset 18`).
+    pub chatter_q7: u8,
+    /// Explicit zero-initialized extension space (`offset 19..32`).
+    pub reserved: [u8; 13],
+}
+
+impl Default for lmnk_space_observation_params_t {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            flags: 0,
+            epoch_id: 0,
+            slot_idx: 0,
+            pressure_q15: 0,
+            pressure_delta_q15: 0,
+            chatter_q7: 0,
+            reserved: [0; 13],
+        }
+    }
+}
+
+/// 96-byte (`#[repr(C, align(32))]`) versioned parameter struct for
+/// [`crate::runtime::abi::lmnk_space_board_step`].
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct lmnk_space_board_step_params_t {
+    /// Parameter struct byte size (`sizeof(lmnk_space_board_step_params_t)` == `96`, `offset 0..4`).
+    pub struct_size: u32,
+    /// Option bitflags (`LMNK_SPACE_STEP_FLAG_*`, unknown bits fail-closed, `offset 4..8`).
+    pub flags: u32,
+    /// Monotonic logical step or turn generation (`offset 8..12`).
+    pub epoch_id: u32,
+    /// Target composite slot receiving the resolved pulse (`0..space_count`, `offset 12..14`).
+    pub parent_slot: u16,
+    /// Participating source slot bitmask across `0..16` (`offset 14..16`).
+    pub source_space_mask: u16,
+    /// Normalized instantaneous pressure in Q0.15 (`0..=32768`, `offset 16..18`).
+    pub pressure_q15: u16,
+    /// Signed online pressure delta in Q0.15 (`offset 18..20`).
+    pub pressure_delta_q15: i16,
+    /// Measured conflict delta across participating sources in Q0.7 (`0..=127`, `offset 20`).
+    pub conflict_delta_q7: u8,
+    /// Self-referential alignment tolerance in Q0.7 (`0..=127`, `offset 21`).
+    pub eps_self_q7: u8,
+    /// Observed boundary chatter intensity in Q0.7 (`0..=128`, `offset 22`).
+    pub chatter_q7: u8,
+    /// Explicit zero-initialized header extension space (`offset 23..32`).
+    pub reserved: [u8; 9],
+    /// 32-byte safety-envelope bounds (ignored when `LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS` is set, `offset 32..64`).
+    pub bounds: lmnk_envelope_bounds_t,
+    /// 16-byte Ego symmetry-breaking config (used when `LMNK_SPACE_STEP_FLAG_ENABLE_EGO` is set, `offset 64..80`).
+    pub ego_config: lmnk_ego_symmetry_config_t,
+    /// Explicit zero-initialized trailing extension space (`offset 80..96`).
+    pub reserved2: [u8; 16],
+}
+
+impl Default for lmnk_space_board_step_params_t {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            flags: 0,
+            epoch_id: 0,
+            parent_slot: 0,
+            source_space_mask: 0,
+            pressure_q15: 0,
+            pressure_delta_q15: 0,
+            conflict_delta_q7: 0,
+            eps_self_q7: 0,
+            chatter_q7: 0,
+            reserved: [0; 9],
+            bounds: EnvelopeBounds::new(),
+            ego_config: EgoSymmetryConfig::disabled(),
+            reserved2: [0; 16],
         }
     }
 }
@@ -988,15 +1129,16 @@ impl Default for lmnk_container_section_view_t {
 }
 
 // Compile-time layout assertions enforcing Portable Device-Ready POD guarantees
-// and 1:1 C11/C++20 header parity for v0.4.0 (`0x0000_0400`).
+// and 1:1 C11/C++20 header parity for v0.5.0 (`0x0000_0500`).
 const _: () = {
     assert!(LMNK_ABI_VERSION_MAJOR == 0);
-    assert!(LMNK_ABI_VERSION_HEX == 0x0000_0400);
+    assert!(LMNK_ABI_VERSION_HEX == 0x0000_0500);
     assert!(!LMNK_ABI_VERSION_CSTR.to_bytes().is_empty());
     assert!(LMNK_CONTAINER_MAGIC == 0x4B4E_4D4C);
     assert!(LMNK_TOPOLOGY_MAGIC == 0x504F_544C);
     assert!(LMNK_PHASE_ANCHOR_MAGIC == 0x524B_4E4C);
-    assert!(LMNK_PHASE_ANCHOR_VERSION == 0x0000_0400);
+    assert!(LMNK_PHASE_ANCHOR_VERSION == 0x0000_0500);
+    assert!(LMNK_SPACE_MAP_MAGIC == 0x504D_534C);
 
     assert!(size_of::<lmnk_status_t>() == 4);
     assert!(size_of::<lmnk_q7_t>() == 1);
@@ -1028,7 +1170,9 @@ const _: () = {
     assert!(size_of::<lmnk_abi_info_t>() == 64 && align_of::<lmnk_abi_info_t>() == 8);
     assert!(offset_of!(lmnk_abi_info_t, struct_size) == 0);
     assert!(offset_of!(lmnk_abi_info_t, capability_flags) == 24);
-    assert!(offset_of!(lmnk_abi_info_t, reserved) == 32);
+    assert!(offset_of!(lmnk_abi_info_t, space_board_size) == 32);
+    assert!(offset_of!(lmnk_abi_info_t, space_map_size) == 36);
+    assert!(offset_of!(lmnk_abi_info_t, reserved) == 40);
 
     assert!(size_of::<lmnk_runtime_policy_t>() == 64 && align_of::<lmnk_runtime_policy_t>() == 8);
     assert!(offset_of!(lmnk_runtime_policy_t, struct_size) == 0);
@@ -1087,11 +1231,24 @@ const _: () = {
             && align_of::<lmnk_spine_decode_input_t>() == 16
     );
 
+    assert!(size_of::<lmnk_space_node_desc_t>() == 6 && align_of::<lmnk_space_node_desc_t>() == 1);
+    assert!(size_of::<lmnk_space_map_t>() == 128 && align_of::<lmnk_space_map_t>() == 64);
+    assert!(offset_of!(lmnk_space_map_t, nodes) == 32);
+    assert!(size_of::<lmnk_boundary_pulse_t>() == 64 && align_of::<lmnk_boundary_pulse_t>() == 64);
+    assert!(offset_of!(lmnk_boundary_pulse_t, partition) == 32);
+    assert!(offset_of!(lmnk_boundary_pulse_t, pulse_flags) == 60);
+    assert!(offset_of!(lmnk_boundary_pulse_t, reserved) == 62);
     assert!(
-        size_of::<lmnk_boundary_signal_t>() == 32 && align_of::<lmnk_boundary_signal_t>() == 32
+        size_of::<lmnk_ego_symmetry_config_t>() == 16
+            && align_of::<lmnk_ego_symmetry_config_t>() == 16
     );
-    assert!(offset_of!(lmnk_boundary_signal_t, reserved) == 26);
-    assert!(offset_of!(lmnk_boundary_signal_t, epoch_id) == 28);
+    assert!(offset_of!(lmnk_ego_symmetry_config_t, reserved) == 10);
+    assert!(
+        size_of::<lmnk_composite_space_board_t>() == 1152
+            && align_of::<lmnk_composite_space_board_t>() == 64
+    );
+    assert!(offset_of!(lmnk_composite_space_board_t, map) == 0);
+    assert!(offset_of!(lmnk_composite_space_board_t, pulses) == 128);
     assert!(
         size_of::<lmnk_envelope_bounds_t>() == 32 && align_of::<lmnk_envelope_bounds_t>() == 32
     );
@@ -1102,12 +1259,12 @@ const _: () = {
     );
     assert!(size_of::<lmnk_envelope_state_t>() == 64 && align_of::<lmnk_envelope_state_t>() == 64);
     assert!(
-        size_of::<lmnk_envelope_step_params_t>() == 96
-            && align_of::<lmnk_envelope_step_params_t>() == 32
+        size_of::<lmnk_envelope_step_params_t>() == 128
+            && align_of::<lmnk_envelope_step_params_t>() == 64
     );
     assert!(offset_of!(lmnk_envelope_step_params_t, flags) == 4);
     assert!(offset_of!(lmnk_envelope_step_params_t, bounds) == 32);
-    assert!(offset_of!(lmnk_envelope_step_params_t, signal) == 64);
+    assert!(offset_of!(lmnk_envelope_step_params_t, pulse) == 64);
     assert!(
         size_of::<lmnk_boundary_emit_params_t>() == 16
             && align_of::<lmnk_boundary_emit_params_t>() == 4
@@ -1115,6 +1272,23 @@ const _: () = {
     assert!(offset_of!(lmnk_boundary_emit_params_t, pressure_q15) == 8);
     assert!(offset_of!(lmnk_boundary_emit_params_t, chatter_q7) == 10);
     assert!(offset_of!(lmnk_boundary_emit_params_t, epoch_id) == 12);
+    assert!(
+        size_of::<lmnk_space_observation_params_t>() == 32
+            && align_of::<lmnk_space_observation_params_t>() == 4
+    );
+    assert!(offset_of!(lmnk_space_observation_params_t, epoch_id) == 8);
+    assert!(offset_of!(lmnk_space_observation_params_t, slot_idx) == 12);
+    assert!(offset_of!(lmnk_space_observation_params_t, pressure_delta_q15) == 16);
+    assert!(offset_of!(lmnk_space_observation_params_t, reserved) == 19);
+    assert!(
+        size_of::<lmnk_space_board_step_params_t>() == 96
+            && align_of::<lmnk_space_board_step_params_t>() == 32
+    );
+    assert!(offset_of!(lmnk_space_board_step_params_t, parent_slot) == 12);
+    assert!(offset_of!(lmnk_space_board_step_params_t, conflict_delta_q7) == 20);
+    assert!(offset_of!(lmnk_space_board_step_params_t, bounds) == 32);
+    assert!(offset_of!(lmnk_space_board_step_params_t, ego_config) == 64);
+    assert!(offset_of!(lmnk_space_board_step_params_t, reserved2) == 80);
 
     assert!(
         size_of::<lmnk_lacuna_eval_params_t>() == 24

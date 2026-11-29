@@ -1,18 +1,19 @@
 // name: tests/core/test_security_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Permanent adversarial security & soundness integration suites for `liminika-core` (`v0.4.0`).
+//! Permanent adversarial security & soundness integration suites for `liminika-core` (`v0.5.0`).
 //!
 //! Covers:
 //! 1. `.lmnkc` deterministic mutation fuzzing (`>= 2,000` mutations), alignment/topology guards,
 //!    strict padding/gap/trailing/flag validation, and `Lacuna::Unobserved` reserved sections.
 //! 2. Cycle & out-of-bounds termination defense for `PointerTrail` and `EgoDifferentialNet`.
-//! 3. Hostile C-ABI `0x0000_0400` calls across all 27 exports (`struct_size` fail-closed,
+//! 3. Hostile C-ABI `0x0000_0500` calls across all 32 exports (`struct_size` fail-closed,
 //!    `num_tokens != 1`, `Rank1Descriptor` `ArenaSpan` overflow, NULL, misalignment, aliasing,
 //!    `usize::MAX`, `NaN`/`Inf`, cross-mode destroy/deinit) + direct Rust API parity.
-//! 4. `EnvelopeState` / `SystemSpineState` privilege isolation & transactional corrupt snapshot rejection.
-//! 5. UAF-free `zeroize_volatile` proof for `5,184`-byte `RuntimeContext` buffers.
-//! 6. Spine & Envelope ABI alignment/overlap/monotonic pin-floor guards + `0x0000_0400` version policy.
+//! 4. `EnvelopeState` / `SystemSpineState` privilege isolation, ephemeral persistence denial &
+//!    transactional corrupt snapshot rejection.
+//! 5. UAF-free `zeroize_volatile` proof for `5,248`-byte `RuntimeContext` buffers.
+//! 6. Spine, Envelope & Composite Space ABI alignment/overlap/pin-floor guards + `0x0000_0500` version policy.
 
 use std::mem::offset_of;
 use std::ptr;
@@ -21,22 +22,28 @@ use liminika_core::abi::{
     LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT, LMNK_DECODE_STEP_FLAG_EXTERNAL_GUARD,
     LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_POLICY_FLAG_COMPUTE_POOL,
     LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE, LMNK_RANK1_FLAG_FUSED,
-    LMNK_ROPE_STEER_FLAG_UNCLAMPED, LMNK_TURN_FLAG_GUARD_ACTIVE, LmnkContextHandle,
+    LMNK_ROPE_STEER_FLAG_UNCLAMPED, LMNK_SPACE_OBS_FLAG_OBSERVED,
+    LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_SPACE_STEP_FLAG_ENABLE_EGO,
+    LMNK_SPACE_STEP_FLAG_OBSERVED, LMNK_TURN_FLAG_GUARD_ACTIVE, LmnkContextHandle,
     SPINE_DECODE_FLAG_REWARD_OVERRIDE, lmnk_abi_info, lmnk_abi_info_t, lmnk_abi_version_hex,
-    lmnk_abi_version_string, lmnk_boundary_emit_params_t, lmnk_boundary_signal_t,
-    lmnk_config_init_default, lmnk_config_t, lmnk_config_validate, lmnk_container_find_section,
-    lmnk_container_section_view_t, lmnk_container_verify, lmnk_container_verify_report_t,
-    lmnk_container_write, lmnk_container_write_params_t, lmnk_context_begin_turn,
-    lmnk_context_configure_policy, lmnk_context_create, lmnk_context_deinit_in_place,
-    lmnk_context_deserialize, lmnk_context_destroy, lmnk_context_emit_boundary_signal,
-    lmnk_context_get_state, lmnk_context_init_in_place, lmnk_context_reset, lmnk_context_serialize,
-    lmnk_context_step_decode, lmnk_decode_step_params_t, lmnk_decode_step_report_t,
+    lmnk_abi_version_string, lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t,
+    lmnk_composite_space_board_t, lmnk_config_init_default, lmnk_config_t, lmnk_config_validate,
+    lmnk_container_find_section, lmnk_container_section_view_t, lmnk_container_verify,
+    lmnk_container_verify_report_t, lmnk_container_write, lmnk_container_write_params_t,
+    lmnk_context_begin_turn, lmnk_context_configure_policy, lmnk_context_create,
+    lmnk_context_deinit_in_place, lmnk_context_deserialize, lmnk_context_destroy,
+    lmnk_context_emit_boundary_pulse, lmnk_context_get_state, lmnk_context_init_in_place,
+    lmnk_context_reset, lmnk_context_serialize, lmnk_context_step_decode,
+    lmnk_decode_step_params_t, lmnk_decode_step_report_t, lmnk_ego_symmetry_config_t,
     lmnk_envelope_bounds_t, lmnk_envelope_feedback_t, lmnk_envelope_state_t, lmnk_envelope_step,
     lmnk_envelope_step_params_t, lmnk_gateway_steer, lmnk_gateway_steer_params_t,
     lmnk_lacuna_eval_params_t, lmnk_lacuna_partition_eval, lmnk_pointer_trail_t, lmnk_q7_t,
     lmnk_rank1_descriptor_t, lmnk_rank1_eval, lmnk_rank1_eval_params_t,
     lmnk_rope_procrustes_params_t, lmnk_rope_procrustes_q7, lmnk_rope_steer_params_t,
     lmnk_rope_steer_q, lmnk_runtime_policy_t, lmnk_runtime_state_view_t, lmnk_section_input_t,
+    lmnk_space_board_init, lmnk_space_board_project_external_io,
+    lmnk_space_board_record_observation, lmnk_space_board_step, lmnk_space_board_step_params_t,
+    lmnk_space_map_t, lmnk_space_map_verify, lmnk_space_observation_params_t,
     lmnk_spine_decode_input_t, lmnk_status_to_string, lmnk_turn_begin_params_t,
 };
 use liminika_core::drivers::{
@@ -556,9 +563,9 @@ fn suite2_pointer_trail_and_ego_differential_cycle_defense() {
 }
 
 #[test]
-fn suite3_hostile_c_abi_v040_guards_and_direct_rust_parity() {
+fn suite3_hostile_c_abi_v050_guards_and_direct_rust_parity() {
     // 1. Handshake & config struct_size fail-closed checks
-    assert_eq!(lmnk_abi_version_hex(), 0x0000_0400);
+    assert_eq!(lmnk_abi_version_hex(), 0x0000_0500);
     // SAFETY: Static C string literals.
     unsafe {
         assert!(!lmnk_abi_version_string().is_null());
@@ -578,8 +585,11 @@ fn suite3_hostile_c_abi_v040_guards_and_direct_rust_parity() {
         info = lmnk_abi_info_t::default();
         assert_eq!(lmnk_abi_info(&mut info), LMNK_OK);
     }
-    assert_eq!(info.context_size, 5184);
+    assert_eq!(info.context_size, 5248);
     assert_eq!(info.context_align, 64);
+    assert_eq!(info.snapshot_max_bytes, 640);
+    assert_eq!(info.space_board_size, 1152);
+    assert_eq!(info.space_map_size, 128);
 
     let mut cfg = lmnk_config_t::default();
     // SAFETY: Valid 64B-aligned stack struct.
@@ -600,8 +610,8 @@ fn suite3_hostile_c_abi_v040_guards_and_direct_rust_parity() {
     }
 
     // 2. Context lifecycle: cross-mode misuse, double deinit, undersized & usize::MAX serialize/deserialize
-    let mut backing = AlignedBuffer64::<u8, 5184>::new([0u8; 5184]);
-    // SAFETY: Aligned 5184B caller buffer.
+    let mut backing = AlignedBuffer64::<u8, 5248>::new([0u8; 5248]);
+    // SAFETY: Aligned 5248B caller buffer.
     unsafe {
         assert_eq!(
             lmnk_context_init_in_place(
@@ -1239,6 +1249,19 @@ fn suite4_spine_privilege_isolation_and_transactional_snapshot_rejection() {
                 b[off + 416 + offset_of!(lmnk_envelope_bounds_t, ema_shift)] = 8;
             }),
         ),
+        (
+            "Non-zero BoundaryPulse.reserved @ 448+62",
+            Box::new(|b, off| {
+                b[off + 448 + offset_of!(lmnk_boundary_pulse_t, reserved)] = 0xAA;
+            }),
+        ),
+        (
+            "Unknown BoundaryPulse.pulse_flags @ 448+60",
+            Box::new(|b, off| {
+                let f_pos = off + 448 + offset_of!(lmnk_boundary_pulse_t, pulse_flags);
+                b[f_pos..f_pos + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+            }),
+        ),
     ];
 
     for (label, mutate) in cases {
@@ -1254,10 +1277,34 @@ fn suite4_spine_privilege_isolation_and_transactional_snapshot_rejection() {
         assert!((dst.substrate().last_entropy_h_tilde - 0.33).abs() < 1e-6);
         assert_eq!(dst.config().raw.head_dim, expected_head_dim);
     }
+
+    // Ephemeral taint in `last_boundary_pulse` must fail closed with `LMNK_ERR_EPHEMERAL_PERSIST_DENIED`
+    // on both deserialize (tampered snapshot) and serialize (live ephemeral context).
+    {
+        use liminika_core::liminal::{LMNK_ERR_EPHEMERAL_PERSIST_DENIED, RESTRICT_EPHEMERAL};
+
+        let mut eph_snap = snap.clone();
+        eph_snap[sec_off + 448 + offset_of!(lmnk_boundary_pulse_t, taint_restrict_mask)] =
+            RESTRICT_EPHEMERAL;
+        restamp_snapshot_crcs(&mut eph_snap);
+        assert_eq!(
+            dst.deserialize_from_bytes(&eph_snap),
+            Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED)
+        );
+
+        let mut eph_ctx = RuntimeContext::new(Config::new()).expect("eph ctx");
+        eph_ctx.last_boundary_pulse_mut().taint_restrict_mask = RESTRICT_EPHEMERAL;
+        let mut out = [0u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
+        let mut req = 0usize;
+        assert_eq!(
+            eph_ctx.serialize_to_bytes(&mut out, &mut req),
+            Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED)
+        );
+    }
 }
 
 #[test]
-fn suite5_uaf_free_zeroize_volatile_all_5184_bytes_proof() {
+fn suite5_uaf_free_zeroize_volatile_all_5248_bytes_proof() {
     let mut cfg = lmnk_config_t::default();
     let mut info = lmnk_abi_info_t::default();
     // SAFETY: Stack structs are valid and aligned.
@@ -1266,11 +1313,11 @@ fn suite5_uaf_free_zeroize_volatile_all_5184_bytes_proof() {
         assert_eq!(lmnk_config_init_default(&mut cfg), LMNK_OK);
     }
     let req = info.context_size as usize;
-    assert_eq!(req, 5184);
-    let mut backing = AlignedBuffer64::<u8, 5184>::new([0xAA; 5184]);
+    assert_eq!(req, 5248);
+    let mut backing = AlignedBuffer64::<u8, 5248>::new([0xAA; 5248]);
     let mem_ptr = backing.as_mut_slice().as_mut_ptr();
 
-    // SAFETY: Caller-owned 64B-aligned 5,184B buffer initialized and scrubbed via C-ABI.
+    // SAFETY: Caller-owned 64B-aligned 5,248B buffer initialized and scrubbed via C-ABI.
     unsafe {
         assert_eq!(lmnk_context_init_in_place(&cfg, mem_ptr, req), LMNK_OK);
         let ctx_handle = mem_ptr.cast::<liminika_core::abi::LmnkContextOpaque>();
@@ -1289,7 +1336,7 @@ fn suite5_uaf_free_zeroize_volatile_all_5184_bytes_proof() {
     }
     assert!(
         backing.as_slice().iter().all(|&b| b == 0x00),
-        "all 5,184 bytes must equal 0x00 after lmnk_context_deinit_in_place"
+        "all 5,248 bytes must equal 0x00 after lmnk_context_deinit_in_place"
     );
 
     let mut ctx = RuntimeContext::new_boxed(Config::new()).expect("boxed ctx");
@@ -1302,6 +1349,12 @@ fn suite5_uaf_free_zeroize_volatile_all_5184_bytes_proof() {
     assert!(ctx.envelope().as_bytes().iter().all(|&b| b == 0x00));
     assert!(ctx.system_spine().as_bytes().iter().all(|&b| b == 0x00));
     assert!(ctx.envelope_bounds().as_bytes().iter().all(|&b| b == 0x00));
+    assert!(
+        ctx.last_boundary_pulse()
+            .as_bytes()
+            .iter()
+            .all(|&b| b == 0x00)
+    );
     assert!(ctx.substrate().as_bytes().iter().all(|&b| b == 0x00));
     assert_eq!(ctx.compute_pool().active_mask, 0);
     assert_eq!(ctx.ego_differential_net().active_node_mask, 0);
@@ -1316,9 +1369,9 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
     // SAFETY: Stack config is 64B aligned and writable.
     assert_eq!(unsafe { lmnk_config_init_default(&mut cfg) }, LMNK_OK);
 
-    let mut backing = AlignedBuffer64::<u8, 5248>::new([0u8; 5248]);
+    let mut backing = AlignedBuffer64::<u8, 5312>::new([0u8; 5312]);
     let base_ptr = backing.as_mut_slice().as_mut_ptr();
-    let req_size = 5184usize;
+    let req_size = 5248usize;
 
     // SAFETY: Exercising hostile NULL, misaligned, struct_size, and overlapping pointers.
     unsafe {
@@ -1549,7 +1602,7 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
             LMNK_OK
         );
 
-        // Adversarial checks for #27 lmnk_context_emit_boundary_signal
+        // Adversarial checks for #27 lmnk_context_emit_boundary_pulse
         let emit_ok = lmnk_boundary_emit_params_t {
             flags: LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT,
             pressure_q15: 12_000,
@@ -1557,82 +1610,93 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
             epoch_id: 9,
             ..Default::default()
         };
-        let mut sig_out = lmnk_boundary_signal_t::new();
+        let mut pulse_out = lmnk_boundary_pulse_t::zeroed();
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ptr::null_mut(), &emit_ok, &mut sig_out),
+            lmnk_context_emit_boundary_pulse(ptr::null_mut(), &emit_ok, &mut pulse_out),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ctx_handle, ptr::null(), &mut sig_out),
+            lmnk_context_emit_boundary_pulse(ctx_handle, ptr::null(), &mut pulse_out),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ctx_handle, &emit_ok, ptr::null_mut()),
+            lmnk_context_emit_boundary_pulse(ctx_handle, &emit_ok, ptr::null_mut()),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(misalign_ctx, &emit_ok, &mut sig_out),
+            lmnk_context_emit_boundary_pulse(misalign_ctx, &emit_ok, &mut pulse_out),
             LMNK_ERR_ALIGNMENT
         );
-        let overlap_sig = base_ptr.add(320).cast::<lmnk_boundary_signal_t>();
+        let overlap_pulse = base_ptr.add(320).cast::<lmnk_boundary_pulse_t>();
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ctx_handle, &emit_ok, overlap_sig),
+            lmnk_context_emit_boundary_pulse(ctx_handle, &emit_ok, overlap_pulse),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(
+            lmnk_context_emit_boundary_pulse(
                 ctx_handle,
                 &lmnk_boundary_emit_params_t {
                     struct_size: 0,
                     ..emit_ok
                 },
-                &mut sig_out
+                &mut pulse_out
             ),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(
+            lmnk_context_emit_boundary_pulse(
                 ctx_handle,
                 &lmnk_boundary_emit_params_t {
                     flags: 1 << 9,
                     ..emit_ok
                 },
-                &mut sig_out
+                &mut pulse_out
             ),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(
+            lmnk_context_emit_boundary_pulse(
+                ctx_handle,
+                &lmnk_boundary_emit_params_t {
+                    reserved: 1,
+                    ..emit_ok
+                },
+                &mut pulse_out
+            ),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            lmnk_context_emit_boundary_pulse(
                 ctx_handle,
                 &lmnk_boundary_emit_params_t {
                     pressure_q15: 32_769,
                     ..emit_ok
                 },
-                &mut sig_out
+                &mut pulse_out
             ),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(
+            lmnk_context_emit_boundary_pulse(
                 ctx_handle,
                 &lmnk_boundary_emit_params_t {
                     chatter_q7: 129,
                     ..emit_ok
                 },
-                &mut sig_out
+                &mut pulse_out
             ),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_context_emit_boundary_signal(ctx_handle, &emit_ok, &mut sig_out),
+            lmnk_context_emit_boundary_pulse(ctx_handle, &emit_ok, &mut pulse_out),
             LMNK_OK
         );
 
-        // Adversarial checks for #26 lmnk_envelope_step (NULL, misalignment, alias, size, flags, state, bounds, signal)
+        // Adversarial checks for #26 lmnk_envelope_step (NULL, misalignment, alias, size, flags, state, bounds, pulse)
         let mut env_state = lmnk_envelope_state_t::new();
         let env_ok = lmnk_envelope_step_params_t {
             flags: LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
-            signal: sig_out,
+            pulse: pulse_out,
             ..Default::default()
         };
         let mut env_fb = lmnk_envelope_feedback_t::default();
@@ -1686,19 +1750,43 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
             ),
             LMNK_ERR_INVALID_ARGUMENT
         );
+        assert_eq!(
+            lmnk_envelope_step(
+                &mut env_state,
+                &lmnk_envelope_step_params_t {
+                    reserved: [1; 24],
+                    ..env_ok
+                },
+                &mut env_fb
+            ),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
         let mut bad_state = lmnk_envelope_state_t::new();
         bad_state.contraction_q7 = 200;
         assert_eq!(
             lmnk_envelope_step(&mut bad_state, &env_ok, &mut env_fb),
             LMNK_ERR_INVALID_ARGUMENT
         );
-        let mut bad_sig = sig_out;
-        bad_sig.pressure_q15 = 40_000;
+        let mut bad_pulse = pulse_out;
+        bad_pulse.pressure_q15 = 40_000;
         assert_eq!(
             lmnk_envelope_step(
                 &mut env_state,
                 &lmnk_envelope_step_params_t {
-                    signal: bad_sig,
+                    pulse: bad_pulse,
+                    ..env_ok
+                },
+                &mut env_fb
+            ),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        let mut bad_pulse_res = pulse_out;
+        bad_pulse_res.reserved[0] = 1;
+        assert_eq!(
+            lmnk_envelope_step(
+                &mut env_state,
+                &lmnk_envelope_step_params_t {
+                    pulse: bad_pulse_res,
                     ..env_ok
                 },
                 &mut env_fb
@@ -1714,7 +1802,7 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
                 &lmnk_envelope_step_params_t {
                     flags: 0,
                     bounds: bad_bounds,
-                    signal: sig_out,
+                    pulse: pulse_out,
                     ..Default::default()
                 },
                 &mut env_fb
@@ -1727,7 +1815,7 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
                 &lmnk_envelope_step_params_t {
                     flags: 0,
                     bounds: lmnk_envelope_bounds_t::zeroed(),
-                    signal: sig_out,
+                    pulse: pulse_out,
                     ..Default::default()
                 },
                 &mut env_fb
@@ -1742,7 +1830,7 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
                 &lmnk_envelope_step_params_t {
                     flags: 0,
                     bounds: bad_shift_bounds,
-                    signal: sig_out,
+                    pulse: pulse_out,
                     ..Default::default()
                 },
                 &mut env_fb
@@ -1753,6 +1841,73 @@ fn suite6_spine_abi_adversarial_alignment_overlap_and_pin_floor_guards() {
             lmnk_envelope_step(&mut env_state, &env_ok, &mut env_fb),
             LMNK_OK
         );
+
+        // Adversarial checks for #28..#32 composite space C-ABI exports
+        let zero_map = lmnk_space_map_t::zeroed();
+        let mut board = lmnk_composite_space_board_t::zeroed();
+        let mut proj = lmnk_boundary_pulse_t::zeroed();
+        assert_eq!(lmnk_space_map_verify(ptr::null()), LMNK_ERR_NULL_POINTER);
+        assert_eq!(
+            lmnk_space_map_verify(&zero_map),
+            liminika_core::liminal::LMNK_ERR_SPACE_MAP_INVALID
+        );
+        assert_eq!(
+            lmnk_space_board_init(ptr::null(), &mut board),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_init(&zero_map, ptr::null_mut()),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_init(&zero_map, &mut board),
+            liminika_core::liminal::LMNK_ERR_SPACE_MAP_INVALID
+        );
+        let obs_zero = lmnk_space_observation_params_t {
+            flags: LMNK_SPACE_OBS_FLAG_OBSERVED,
+            ..Default::default()
+        };
+        assert_eq!(
+            lmnk_space_board_record_observation(ptr::null_mut(), &obs_zero),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_record_observation(&mut board, ptr::null()),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_record_observation(&mut board, &obs_zero),
+            liminika_core::liminal::LMNK_ERR_SPACE_MAP_INVALID
+        );
+        let step_zero = lmnk_space_board_step_params_t {
+            flags: LMNK_SPACE_STEP_FLAG_OBSERVED
+                | LMNK_SPACE_STEP_FLAG_ENABLE_EGO
+                | LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS,
+            ego_config: lmnk_ego_symmetry_config_t::enabled(0x1234, 64),
+            ..Default::default()
+        };
+        assert_eq!(
+            lmnk_space_board_step(ptr::null_mut(), &mut env_state, &step_zero, &mut proj),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_step(&mut board, &mut env_state, &step_zero, &mut proj),
+            liminika_core::liminal::LMNK_ERR_SPACE_MAP_INVALID
+        );
+        assert_eq!(
+            lmnk_space_board_project_external_io(ptr::null(), 0, &mut proj),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_space_board_project_external_io(&board, 0, ptr::null_mut()),
+            LMNK_ERR_NULL_POINTER
+        );
+        proj.epoch_id = 42;
+        assert_eq!(
+            lmnk_space_board_project_external_io(&board, 0, &mut proj),
+            liminika_core::liminal::LMNK_ERR_SPACE_MAP_INVALID
+        );
+        assert_eq!(proj, lmnk_boundary_pulse_t::zeroed());
 
         assert_eq!(lmnk_context_deinit_in_place(ctx_handle), LMNK_OK);
     }
@@ -1788,30 +1943,30 @@ fn suite6_abi_major_minor_and_patch_compatibility_policy() {
     assert_eq!(CORE_TOPOLOGY.version, LMNK_ABI_COMPAT_VERSION_HEX);
 
     // 1. Same MAJOR.MINOR and file_patch == runtime_patch -> accepted.
-    assert!(is_compatible_abi_version(0x0000_0400, 0x0000_0400));
-    assert_eq!(validate_abi_version(0x0000_0400), Ok(()));
+    assert!(is_compatible_abi_version(0x0000_0500, 0x0000_0500));
+    assert_eq!(validate_abi_version(0x0000_0500), Ok(()));
 
     // 2. Same MAJOR.MINOR and file_patch < runtime_patch -> accepted (patch backward compat).
-    assert!(is_compatible_abi_version(0x0000_0400, 0x0000_0401));
-    assert!(is_compatible_abi_version(0x0000_0402, 0x0000_0405));
+    assert!(is_compatible_abi_version(0x0000_0500, 0x0000_0501));
+    assert!(is_compatible_abi_version(0x0000_0502, 0x0000_0505));
 
     // 3. Same MAJOR.MINOR and file_patch > runtime_patch -> rejected.
-    assert!(!is_compatible_abi_version(0x0000_0401, 0x0000_0400));
+    assert!(!is_compatible_abi_version(0x0000_0501, 0x0000_0500));
     assert_eq!(
-        validate_abi_version(0x0000_0401),
+        validate_abi_version(0x0000_0501),
         Err(LMNK_ERR_VERSION_MISMATCH)
     );
 
-    // 4. Different MAJOR.MINOR or zero -> rejected.
+    // 4. Different MAJOR.MINOR (including retired 0x0000_0400) or zero -> rejected.
     for bad in [
         0x0000_0000u32,
-        0x0000_0300,
-        0x0000_0500,
-        0x0001_0400,
+        0x0000_0400,
+        0x0000_0600,
+        0x0001_0500,
         0xFFFF_FFFF,
     ] {
-        assert!(!is_compatible_abi_version(bad, 0x0000_0400));
-        assert!(!is_compatible_abi_version(bad, 0x0000_0401));
+        assert!(!is_compatible_abi_version(bad, 0x0000_0500));
+        assert!(!is_compatible_abi_version(bad, 0x0000_0501));
         assert_eq!(validate_abi_version(bad), Err(LMNK_ERR_VERSION_MISMATCH));
     }
 
@@ -1820,7 +1975,7 @@ fn suite6_abi_major_minor_and_patch_compatibility_policy() {
     assert_eq!(anchor.version, LMNK_ABI_VERSION_HEX);
 
     let mut bad_patch_anchor = anchor;
-    bad_patch_anchor.version = 0x0000_0401;
+    bad_patch_anchor.version = 0x0000_0501;
     bad_patch_anchor.checksum_crc32 = bad_patch_anchor.compute_payload_crc32();
     assert!(!bad_patch_anchor.verify_integrity());
 
@@ -1839,7 +1994,7 @@ fn suite6_abi_major_minor_and_patch_compatibility_policy() {
     )
     .expect("write container");
     container.truncate(written);
-    let view = LmnkContainerView::parse(&container).expect("valid v0.4.0 container");
+    let view = LmnkContainerView::parse(&container).expect("valid v0.5.0 container");
     assert_eq!(view.header().version, LMNK_ABI_VERSION_HEX);
 
     let ctx = RuntimeContext::new(Config::new()).expect("ctx");
@@ -1847,7 +2002,7 @@ fn suite6_abi_major_minor_and_patch_compatibility_policy() {
     let mut snap_len = snapshot.len();
     ctx.serialize_to_bytes(&mut snapshot, &mut snap_len)
         .expect("serialize snapshot");
-    let snap_view = LmnkContainerView::parse(&snapshot).expect("valid v0.4.0 snapshot");
+    let snap_view = LmnkContainerView::parse(&snapshot).expect("valid v0.5.0 snapshot");
     assert_eq!(snap_view.header().version, LMNK_ABI_VERSION_HEX);
 
     let patch_version_and_restamp = |base: &[u8], version: u32| -> Vec<u8> {
@@ -1858,7 +2013,7 @@ fn suite6_abi_major_minor_and_patch_compatibility_policy() {
         buf
     };
 
-    for rejected_ver in [0x0000_0401u32, 0x0000_0300, 0x0000_0500, 0x0000_0000] {
+    for rejected_ver in [0x0000_0501u32, 0x0000_0400, 0x0000_0600, 0x0000_0000] {
         let bad_container = patch_version_and_restamp(&container, rejected_ver);
         assert_eq!(
             LmnkContainerView::parse(&bad_container),

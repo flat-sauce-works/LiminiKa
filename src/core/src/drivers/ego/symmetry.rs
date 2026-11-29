@@ -255,7 +255,7 @@ mod tests {
     };
 
     fn test_topo_digest() -> DomainDigest<CoreTopologyDigestDomain> {
-        DomainDigest::new(0xFCB1_0184).unwrap()
+        DomainDigest::new(0x1234_5678).unwrap()
     }
 
     fn test_delta_digest() -> DomainDigest<DeltaDigestDomain> {

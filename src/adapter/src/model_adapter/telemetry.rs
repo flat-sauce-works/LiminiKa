@@ -608,7 +608,7 @@ impl ModelSteeringAdapter {
         std::mem::take(&mut self.crystallized_anchors)
     }
 
-    /// Exports the embedded [`RuntimeContext`] into a validated 576-byte standalone `.lmnk`
+    /// Exports the embedded [`RuntimeContext`] into a validated 640-byte standalone `.lmnk`
     /// snapshot container (`LMNK_SECTION_RUNTIME_SNAPSHOT`) without exposing mutable internals.
     ///
     /// # Errors
@@ -629,7 +629,7 @@ impl ModelSteeringAdapter {
         Ok(buf)
     }
 
-    /// Restores [`RuntimeContext`] state from a 576-byte snapshot container (or multi-section
+    /// Restores [`RuntimeContext`] state from a 640-byte snapshot container (or multi-section
     /// `.lmnkc` containing `LMNK_SECTION_RUNTIME_SNAPSHOT`) while strictly enforcing this host's
     /// monotonic `Envelope` pin floor (`apply_host_spine_pin_floor`) so deserialized bytes can never
     /// weaken irreversible boundary pins.
@@ -657,7 +657,7 @@ impl ModelSteeringAdapter {
     }
 
     /// Bridges live adapter state into a domain-agnostic [`EquilibriumState`]: drains all buffered
-    /// Cold-Path crystallized anchors, captures the 576-byte runtime snapshot, and reconciles both
+    /// Cold-Path crystallized anchors, captures the 640-byte runtime snapshot, and reconciles both
     /// via flat renormalization (`EquilibriumState::ingest_crystallized_anchors`).
     ///
     /// # Errors
@@ -690,10 +690,10 @@ impl ModelSteeringAdapter {
         &mut self,
         equilibrium: &EquilibriumState,
     ) -> Result<bool, String> {
-        let Some(snap_576) = equilibrium.runtime_snapshot_container_bytes() else {
+        let Some(snap_640) = equilibrium.runtime_snapshot_container_bytes() else {
             return Ok(false);
         };
-        self.restore_runtime_snapshot(&snap_576)?;
+        self.restore_runtime_snapshot(&snap_640)?;
         Ok(true)
     }
 
