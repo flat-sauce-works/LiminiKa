@@ -1151,6 +1151,12 @@ fn suite4_spine_privilege_isolation_and_transactional_snapshot_rejection() {
             Box::new(|b, off| b[off + 8..off + 12].copy_from_slice(&999u32.to_le_bytes())),
         ),
         (
+            "Non-zero reserved geometry byte @ 113..128",
+            Box::new(|b, off| {
+                b[off + 115] = 0x01;
+            }),
+        ),
+        (
             "Invalid SystemSpineState.control_flags",
             Box::new(|b, off| {
                 b[off + 320 + offset_of!(SystemSpineState, control_flags)] = 0x80;

@@ -28,7 +28,7 @@ fn roundtrip_canonical_lmnkp_package_and_64b_alignment() {
         LMNKP_ENTRY_COMPILED,
         Some(LMNKP_ENTRY_SOURCE),
     );
-    let source = b"persona Demo { fact \"alpha\" }\n".to_vec();
+    let source = b"persona Demo { attractors { attract \"alpha.lmnk\" @ 0.8 } }\n".to_vec();
     let compiled = vec![0xA5_u8; 256];
 
     let mut builder = LmnkPackageBuilder::new();
@@ -382,7 +382,8 @@ fn lmnkp_sha256_ed25519_signing_tamper_resistance_and_source_immutability() {
         LMNKP_ENTRY_COMPILED,
         Some(LMNKP_ENTRY_SOURCE),
     );
-    let source = b"persona Integrity { fact \"immutable\" }\n".to_vec();
+    let source =
+        b"persona Integrity { attractors { attract \"immutable.lmnk\" @ 0.8 } }\n".to_vec();
     let compiled = vec![0x7E_u8; 128];
 
     let mut builder = LmnkPackageBuilder::new();
@@ -439,7 +440,11 @@ fn lmnkp_sha256_ed25519_signing_tamper_resistance_and_source_immutability() {
     // 4. 1-bit flip in manifest/source/compiled (with fresh ZIP CRC32) rejected fail-closed.
     {
         let mut tampered_source = source.clone();
-        tampered_source[0] ^= 0x01;
+        let quote_pos = tampered_source
+            .iter()
+            .position(|&b| b == b'"')
+            .expect("quoted string");
+        tampered_source[quote_pos + 1] ^= 0x01;
         let mut tb = LmnkPackageBuilder::new();
         tb.add_manifest_json(manifest.clone()).unwrap();
         tb.add_source_lmnk(tampered_source).unwrap();
@@ -535,4 +540,109 @@ fn lmnkp_sha256_ed25519_signing_tamper_resistance_and_source_immutability() {
             verify_lmnkp_integrity(&tb.build().unwrap(), &IntegrityPolicy::AllowUnsigned).is_err()
         );
     }
+}
+
+#[test]
+fn double_hard_rejects_lmnkl_extension_spoofed_local_binary_and_local_dsl() {
+    use crate::host::space_runtime::{HostSpaceRuntime, SpaceArtifactKind};
+
+    let demo_dsl = include_str!("../../../../examples/dsl/composite_demo.lmnk");
+    let full_rt = HostSpaceRuntime::from_dsl_str(demo_dsl).expect("full runtime");
+    let detached_rt = full_rt.detach_local_spaces().expect("detached runtime");
+
+    let local_lmnkl_bytes = full_rt
+        .to_space_container_bytes(SpaceArtifactKind::LocalOverlay, false, 1_774_900_600, &[])
+        .expect("build .lmnkl");
+    let public_lmnkd_bytes = detached_rt
+        .to_space_container_bytes(SpaceArtifactKind::ImmutableData, true, 1_774_900_600, &[])
+        .expect("build .lmnkd");
+    let public_dsl = detached_rt
+        .render_public_dsl_source()
+        .expect("render public dsl");
+    assert!(!public_dsl.contains("history_local"));
+
+    // Wall 1 (builder): .lmnkl extension rejected even with benign bytes.
+    let mut b1 = LmnkPackageBuilder::new();
+    assert!(matches!(
+        b1.add_entry("overlay.lmnkl", b"innocent".to_vec(), false),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+    assert!(matches!(
+        b1.add_entry("nested/PRIVATE.LMNKL", b"innocent".to_vec(), false),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+
+    // Wall 2 (builder): spoofed extension carrying binary LMNK_CONTAINER_FLAG_LOCAL rejected.
+    let mut b2 = LmnkPackageBuilder::new();
+    assert!(matches!(
+        b2.add_entry("compiled.lmnkc", local_lmnkl_bytes.clone(), true),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+    assert!(matches!(
+        b2.add_entry("innocent.bin", local_lmnkl_bytes.clone(), false),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+
+    // Wall 3 (builder): raw .lmnk containing local_only space rejected; invalid UTF-8 / syntax rejected.
+    let mut b3 = LmnkPackageBuilder::new();
+    assert!(matches!(
+        b3.add_source_lmnk(demo_dsl.as_bytes().to_vec()),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+    assert!(matches!(
+        b3.add_source_lmnk(vec![0xFF, 0xFE, 0x00]),
+        Err(LmnkPackageError::MalformedArchive(_))
+    ));
+    assert!(matches!(
+        b3.add_source_lmnk(b"space broken { kind = ??? }".to_vec()),
+        Err(LmnkPackageError::MalformedArchive(_))
+    ));
+
+    // Valid detached public-only .lmnkp passes builder + parser + integrity verification.
+    let mut ok_builder = LmnkPackageBuilder::new();
+    ok_builder
+        .add_manifest_json("{\"format\":\"lmnkp\",\"format_version\":1}")
+        .unwrap()
+        .add_source_lmnk(public_dsl.as_bytes().to_vec())
+        .unwrap()
+        .add_space_map_lmnkd(public_lmnkd_bytes.clone())
+        .unwrap();
+    let ok_pkg = ok_builder.build_with_content_hash().unwrap();
+    let ok_view = LmnkPackageView::parse(&ok_pkg).expect("parse clean .lmnkp");
+    assert!(ok_view.space_map_lmnkd().unwrap().is_some());
+    assert!(verify_lmnkp_integrity(&ok_pkg, &IntegrityPolicy::RequireContentHash).is_ok());
+
+    // Wall 2 (parser): forged ZIP containing a spoofed LOCAL binary (re-CRC'd) rejected on parse.
+    let mut forged = ok_pkg.clone();
+    let map_entry = ok_view.entry(LMNKP_ENTRY_SPACE_MAP).unwrap();
+    assert_eq!(map_entry.payload.len(), local_lmnkl_bytes.len());
+    let off = map_entry.data_offset;
+    forged[off..off + local_lmnkl_bytes.len()].copy_from_slice(&local_lmnkl_bytes);
+    let new_crc = compute_crc32_ieee(&local_lmnkl_bytes);
+    // Patch LFH CRC32 and CD CRC32 for space_map.lmnkd.
+    let lfh_pos = forged
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w == &PKZIP_LOCAL_HEADER_SIG.to_le_bytes())
+        .nth(2)
+        .map(|(i, _)| i)
+        .unwrap();
+    patch_u32(&mut forged, lfh_pos + 14, new_crc);
+    let cd_start = find_cd_offset(&forged);
+    let mut cur = cd_start;
+    for _ in 0..ok_view.entries().len() {
+        let name_len = u16::from_le_bytes(forged[cur + 28..cur + 30].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(forged[cur + 30..cur + 32].try_into().unwrap()) as usize;
+        let comm_len = u16::from_le_bytes(forged[cur + 32..cur + 34].try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(&forged[cur + 46..cur + 46 + name_len]).unwrap();
+        if name == LMNKP_ENTRY_SPACE_MAP {
+            patch_u32(&mut forged, cur + 16, new_crc);
+            break;
+        }
+        cur += 46 + name_len + extra_len + comm_len;
+    }
+    assert!(matches!(
+        LmnkPackageView::parse(&forged),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
 }

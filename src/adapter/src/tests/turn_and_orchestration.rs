@@ -1183,8 +1183,7 @@ fn lmnkp_immutable_source_discipline_survives_multi_gen_equilibrium_and_topology
         layers: geom_a.num_layers,
         rot_len: geom_a.q_rot_len(),
     };
-    let source_dsl =
-        "persona LiminaCore {\n  fact \"zero-alloc core\"\n  fact \"immutable source\"\n}\n";
+    let source_dsl = "persona LiminaCore {\n  attractors {\n    attract \"presets/zero_alloc.lmnk\" @ 0.8\n  }\n}\n";
     let records = vec![
         SourceTextRecord {
             frame_index: 0,

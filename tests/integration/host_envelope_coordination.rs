@@ -340,3 +340,72 @@ fn scenario6_two_stream_online_ema_convergence_pause_resume_and_bounds_join() {
         ctx_b.envelope().baseline_pressure_q15
     );
 }
+
+#[test]
+fn equilibrium_rejects_corrupted_snapshot_prefix_0_to_320_fail_closed() {
+    use liminika_core::foundation::compute_crc32_ieee;
+    use liminika_core::runtime::{LMNK_SECTION_RUNTIME_SNAPSHOT, LmnkContainerView};
+
+    let ctx = RuntimeContext::new(Config::new()).expect("ctx");
+    let mut base_container = [0_u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
+    let mut req = 0_usize;
+    ctx.serialize_to_bytes(&mut base_container, &mut req)
+        .expect("serialize");
+    assert_eq!(req, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES);
+
+    let view = LmnkContainerView::parse(&base_container).expect("parse base");
+    let sec = view
+        .find_section(LMNK_SECTION_RUNTIME_SNAPSHOT)
+        .expect("snapshot section");
+    let sec_off = sec.offset as usize;
+    let sec_len = sec.length as usize;
+
+    let restamp = |buf: &mut [u8]| {
+        let payload_crc = compute_crc32_ieee(&buf[sec_off..sec_off + sec_len]);
+        buf[64 + 12..64 + 16].copy_from_slice(&payload_crc.to_le_bytes());
+        let hdr_crc = compute_crc32_ieee(&buf[0..60]);
+        buf[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
+    };
+
+    type Mutator = (&'static str, fn(&mut [u8], usize));
+    let mutations: [Mutator; 5] = [
+        ("NaN last_entropy_h_tilde @ 16", |b, off| {
+            b[off + 16..off + 20].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        }),
+        ("Inf slot_weights[0] @ 32", |b, off| {
+            b[off + 32..off + 36].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
+        }),
+        ("NaN EntropyState.moving_z_entropy @ 64", |b, off| {
+            b[off + 64..off + 68].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+        }),
+        ("Odd head_dim geometry @ 100", |b, off| {
+            b[off + 100..off + 104].copy_from_slice(&3_u32.to_le_bytes());
+        }),
+        ("Non-zero reserved geometry byte @ 115", |b, off| {
+            b[off + 115] = 0x5A;
+        }),
+    ];
+
+    let cfg = EquilibriumConfig::default();
+    for (label, mutate) in mutations {
+        let mut corrupt = base_container;
+        mutate(&mut corrupt, sec_off);
+        restamp(&mut corrupt);
+
+        let mut eq = EquilibriumState::new(cfg);
+        assert!(
+            matches!(
+                eq.update_runtime_snapshot_from_container(&corrupt),
+                Err(liminika_adapter::EquilibriumError::SnapshotInvalid(_))
+            ),
+            "update_runtime_snapshot_from_container failed to reject: {label}"
+        );
+        assert!(
+            matches!(
+                EquilibriumState::from_lmnkc_bytes(&corrupt, cfg),
+                Err(liminika_adapter::EquilibriumError::SnapshotInvalid(_))
+            ),
+            "from_lmnkc_bytes failed to reject: {label}"
+        );
+    }
+}

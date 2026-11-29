@@ -6,24 +6,77 @@
 //! driving the `#![no_std]` 16-slot [`CompositeSpaceBoard`] without LLM vocabulary or coupling.
 
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 use liminika_core::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState};
 use liminika_core::foundation::Pod;
 use liminika_core::liminal::{
-    BoundaryPulse, LiminalSpaceMap, MAX_COMPOSITE_SPACES, RESTRICT_EPHEMERAL, RESTRICT_IMMUTABLE,
+    BoundaryPulse, LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION,
+    LiminalSpaceMap, MAX_COMPOSITE_SPACES, RESTRICT_EPHEMERAL, RESTRICT_IMMUTABLE,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, SPACE_KIND_COMPOSITE,
     SPACE_KIND_EXTERNAL_IO, SPACE_KIND_MUTABLE, SPACE_KIND_NEURAL, SPACE_KIND_SINK,
     SPACE_KIND_SOURCE, SPACE_MAP_FLAG_EPHEMERAL_LAUNCH, SpaceMapError, SpaceNodeDesc,
 };
 use liminika_core::runtime::{
-    CompositeSpaceBoard, CompositeStepInput, canonical_core_topology_digest, stamp_space_map_crc32,
+    CompositeSpaceBoard, CompositeStepInput, LMNK_CONTAINER_FLAG_COMPILED_CACHE,
+    LMNK_CONTAINER_FLAG_IMMUTABLE, LMNK_CONTAINER_FLAG_LOCAL, LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
+    LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_MAX_CONTAINER_BYTES, LMNK_SECTION_SPACE_MAP,
+    LmnkContainerView, LmnkSectionInput, canonical_core_topology_digest,
+    required_container_byte_len, stamp_space_map_crc32, write_container_sections_to_bytes,
 };
 use liminika_dsl::{
     CompiledSpacePlan, SpaceKind, SpaceMapDigestFooter, SpaceRestrict, parse_and_validate_lmnk,
     render_space_plan_mermaid,
 };
 
-use crate::host::path_guard::{PathGuardError, validate_archive_relative_path};
+use crate::host::path_guard::{
+    PathGuardError, validate_archive_relative_path, validate_local_output_path,
+};
+
+/// Canonical artifact classification across the five LiminiKa file extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpaceArtifactKind {
+    /// Immutable base data container (`.lmnkd`: `IMMUTABLE & !LOCAL`, bound to `public_base_crc32`).
+    ImmutableData,
+    /// Compiled runtime cache or equilibrium container (`.lmnkc`: `COMPILED_CACHE | RUNTIME_SNAPSHOT`).
+    CompiledCache,
+    /// Local private differential overlay container (`.lmnkl`: `LOCAL & !PORTABLE_PACKAGE & !IMMUTABLE`).
+    LocalOverlay,
+    /// Portable Store-only PKZIP distribution package (`.lmnkp`: public-only, double-rejects local).
+    PortablePackage,
+}
+
+impl SpaceArtifactKind {
+    /// Infers the [`SpaceArtifactKind`] from a filesystem path's extension (case-insensitive).
+    #[must_use]
+    pub fn from_path_extension(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("lmnkd") {
+            Some(Self::ImmutableData)
+        } else if ext.eq_ignore_ascii_case("lmnkc") {
+            Some(Self::CompiledCache)
+        } else if ext.eq_ignore_ascii_case("lmnkl") {
+            Some(Self::LocalOverlay)
+        } else if ext.eq_ignore_ascii_case("lmnkp") {
+            Some(Self::PortablePackage)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase file extension string without leading dot.
+    #[must_use]
+    pub const fn extension_str(self) -> &'static str {
+        match self {
+            Self::ImmutableData => "lmnkd",
+            Self::CompiledCache => "lmnkc",
+            Self::LocalOverlay => "lmnkl",
+            Self::PortablePackage => "lmnkp",
+        }
+    }
+}
 
 /// Structured error returned by [`HostSpaceRuntime`] compilation, stepping, and persistence checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +95,12 @@ pub enum SpaceRuntimeError {
     InvalidEnvelopeBounds,
     /// Persistence or snapshot export denied because `RESTRICT_EPHEMERAL` is active.
     EphemeralPersistenceDenied,
+    /// Local-only slot or binary `LOCAL` flag rejected in a public or portable scope.
+    LocalContamination(String),
+    /// Unified `.lmnkc` container failed binary structure, flag, or extension policy validation.
+    ContainerPolicyViolation(String),
+    /// Filesystem I/O or output path validation error.
+    Io(String),
 }
 
 impl fmt::Display for SpaceRuntimeError {
@@ -58,11 +117,95 @@ impl fmt::Display for SpaceRuntimeError {
             Self::EphemeralPersistenceDenied => {
                 f.write_str("persistence denied: RESTRICT_EPHEMERAL is active")
             }
+            Self::LocalContamination(msg) => write!(f, "local contamination rejected: {msg}"),
+            Self::ContainerPolicyViolation(msg) => {
+                write!(f, "container policy violation: {msg}")
+            }
+            Self::Io(msg) => write!(f, "space runtime I/O error: {msg}"),
         }
     }
 }
 
 impl std::error::Error for SpaceRuntimeError {}
+
+/// Validates that a parsed unified `.lmnkc` container obeys the fail-closed extension × binary-flag
+/// × CRC32-domain invariants for `kind`, returning the verified [`LiminalSpaceMap`] if present.
+///
+/// # Errors
+/// Returns [`SpaceRuntimeError::LocalContamination`] or
+/// [`SpaceRuntimeError::ContainerPolicyViolation`] on any policy mismatch.
+pub fn validate_container_extension_policy(
+    kind: SpaceArtifactKind,
+    view: &LmnkContainerView<'_>,
+) -> Result<Option<LiminalSpaceMap>, SpaceRuntimeError> {
+    let flags = view.header().container_flags;
+    let map_opt = view.read_space_map();
+    let has_local_map = map_opt.is_some_and(|m| m.local_space_mask != 0);
+
+    match kind {
+        SpaceArtifactKind::ImmutableData => {
+            if (flags & LMNK_CONTAINER_FLAG_LOCAL) != 0 || has_local_map {
+                return Err(SpaceRuntimeError::LocalContamination(
+                    ".lmnkd immutable data container cannot carry LOCAL flag or local spaces"
+                        .to_string(),
+                ));
+            }
+            if (flags & LMNK_CONTAINER_FLAG_IMMUTABLE) == 0 {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    ".lmnkd container missing required LMNK_CONTAINER_FLAG_IMMUTABLE".to_string(),
+                ));
+            }
+            if let Some(map) = map_opt
+                && (map.public_count != map.space_count || map.public_base_crc32 == 0)
+            {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    ".lmnkd SpaceMap must be public-only (public_count == space_count) with stamped public_base_crc32"
+                        .to_string(),
+                ));
+            }
+        }
+        SpaceArtifactKind::LocalOverlay => {
+            if (flags & LMNK_CONTAINER_FLAG_LOCAL) == 0 {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    ".lmnkl local overlay container missing required LMNK_CONTAINER_FLAG_LOCAL"
+                        .to_string(),
+                ));
+            }
+            if (flags & (LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_IMMUTABLE)) != 0
+            {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    ".lmnkl local overlay container cannot set PORTABLE_PACKAGE or IMMUTABLE"
+                        .to_string(),
+                ));
+            }
+        }
+        SpaceArtifactKind::CompiledCache => {
+            let valid_cache_role = (flags
+                & (LMNK_CONTAINER_FLAG_COMPILED_CACHE | LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT))
+                != 0;
+            if !valid_cache_role {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    ".lmnkc container missing COMPILED_CACHE or RUNTIME_SNAPSHOT flag".to_string(),
+                ));
+            }
+            if has_local_map && (flags & LMNK_CONTAINER_FLAG_LOCAL) == 0 {
+                return Err(SpaceRuntimeError::LocalContamination(
+                    ".lmnkc container with local spaces requires LMNK_CONTAINER_FLAG_LOCAL"
+                        .to_string(),
+                ));
+            }
+        }
+        SpaceArtifactKind::PortablePackage => {
+            if (flags & LMNK_CONTAINER_FLAG_LOCAL) != 0 || has_local_map {
+                return Err(SpaceRuntimeError::LocalContamination(
+                    "portable package cannot embed LOCAL container or local spaces".to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(map_opt)
+}
 
 /// Lowers typed DSL [`SpaceKind`] flags into core `SPACE_KIND_*` bitmask (single point of truth).
 #[inline]
@@ -401,12 +544,18 @@ impl HostSpaceRuntime {
         self.board.board_replay_crc32()
     }
 
-    /// Exports the raw `1,152`-byte board snapshot for persistence, failing closed whenever
-    /// `RESTRICT_EPHEMERAL` is active on the root floor or any active pulse slot.
+    /// Returns `true` when any `RESTRICT_LOCAL_ONLY` suffix slot is attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_local_spaces(&self) -> bool {
+        self.board.map.local_space_mask != 0
+    }
+
+    /// Verifies that no `RESTRICT_EPHEMERAL` floor, slot restriction, or pulse taint is active.
     ///
     /// # Errors
-    /// Returns [`SpaceRuntimeError::EphemeralPersistenceDenied`] if `RESTRICT_EPHEMERAL` is active.
-    pub fn export_board_snapshot_bytes(&self) -> Result<Vec<u8>, SpaceRuntimeError> {
+    /// Returns [`SpaceRuntimeError::EphemeralPersistenceDenied`] when ephemeral mode is active.
+    pub fn ensure_persistable(&self) -> Result<(), SpaceRuntimeError> {
         if self.is_ephemeral_launch() {
             return Err(SpaceRuntimeError::EphemeralPersistenceDenied);
         }
@@ -424,7 +573,222 @@ impl HostSpaceRuntime {
                 return Err(SpaceRuntimeError::EphemeralPersistenceDenied);
             }
         }
+        Ok(())
+    }
+
+    /// Exports the raw `1,152`-byte board snapshot for persistence, failing closed whenever
+    /// `RESTRICT_EPHEMERAL` is active on the root floor or any active pulse slot.
+    ///
+    /// # Errors
+    /// Returns [`SpaceRuntimeError::EphemeralPersistenceDenied`] if `RESTRICT_EPHEMERAL` is active.
+    pub fn export_board_snapshot_bytes(&self) -> Result<Vec<u8>, SpaceRuntimeError> {
+        self.ensure_persistable()?;
         Ok(self.board.as_bytes().to_vec())
+    }
+
+    /// Renders a canonical, self-contained public-only `.lmnk` source specification strictly from
+    /// the detached public prefix (`0..public_count`), guaranteeing zero bits of local slot names,
+    /// local source paths, or local overlay declarations leak into portable `.lmnkp` packages.
+    ///
+    /// # Errors
+    /// Returns [`SpaceRuntimeError::EphemeralPersistenceDenied`] if any public slot is ephemeral,
+    /// or [`SpaceRuntimeError::DslError`] if detachment fails.
+    pub fn render_public_dsl_source(&self) -> Result<String, SpaceRuntimeError> {
+        let detached = self.detach_local_spaces()?;
+        detached.ensure_persistable()?;
+        Ok(render_space_plan_dsl_recursive(&detached.plan, 0, 0))
+    }
+
+    /// Serializes this runtime's [`LiminalSpaceMap`] (plus optional extra sections) into a unified
+    /// 64B-aligned `.lmnkc`/`.lmnkd`/`.lmnkl` container enforcing extension × flag × ephemeral rules.
+    ///
+    /// # Errors
+    /// Returns [`SpaceRuntimeError::EphemeralPersistenceDenied`],
+    /// [`SpaceRuntimeError::LocalContamination`], or
+    /// [`SpaceRuntimeError::ContainerPolicyViolation`].
+    pub fn to_space_container_bytes(
+        &self,
+        kind: SpaceArtifactKind,
+        portable_flag: bool,
+        timestamp_epoch_sec: u64,
+        extra_sections: &[LmnkSectionInput<'_>],
+    ) -> Result<Vec<u8>, SpaceRuntimeError> {
+        self.ensure_persistable()?;
+        let has_local = self.has_local_spaces();
+        let container_flags = match kind {
+            SpaceArtifactKind::ImmutableData => {
+                if has_local {
+                    return Err(SpaceRuntimeError::LocalContamination(
+                        "cannot emit .lmnkd while local spaces are attached; call detach_local_spaces() first"
+                            .to_string(),
+                    ));
+                }
+                if portable_flag {
+                    LMNK_CONTAINER_FLAG_IMMUTABLE | LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE
+                } else {
+                    LMNK_CONTAINER_FLAG_IMMUTABLE
+                }
+            }
+            SpaceArtifactKind::LocalOverlay => {
+                if portable_flag {
+                    return Err(SpaceRuntimeError::LocalContamination(
+                        "cannot set PORTABLE_PACKAGE on .lmnkl local overlay container".to_string(),
+                    ));
+                }
+                LMNK_CONTAINER_FLAG_LOCAL
+            }
+            SpaceArtifactKind::CompiledCache => {
+                if has_local && portable_flag {
+                    return Err(SpaceRuntimeError::LocalContamination(
+                        "cannot mark a local-attached .lmnkc container as PORTABLE_PACKAGE"
+                            .to_string(),
+                    ));
+                }
+                let mut f = LMNK_CONTAINER_FLAG_COMPILED_CACHE;
+                if has_local {
+                    f |= LMNK_CONTAINER_FLAG_LOCAL;
+                }
+                if portable_flag {
+                    f |= LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE;
+                }
+                f
+            }
+            SpaceArtifactKind::PortablePackage => {
+                return Err(SpaceRuntimeError::ContainerPolicyViolation(
+                    "use LmnkPackageBuilder for .lmnkp outer archives".to_string(),
+                ));
+            }
+        };
+
+        let mut sections = Vec::with_capacity(1 + extra_sections.len());
+        sections.push(LmnkSectionInput {
+            kind: LMNK_SECTION_SPACE_MAP,
+            flags: 0,
+            payload: self.board.map.as_bytes(),
+        });
+        sections.extend_from_slice(extra_sections);
+
+        let req = required_container_byte_len(&sections).map_err(|status| {
+            SpaceRuntimeError::ContainerPolicyViolation(format!(
+                "container sizing failed: {} ({})",
+                status.as_str(),
+                status.code()
+            ))
+        })?;
+        let mut out = vec![0_u8; req];
+        let written = write_container_sections_to_bytes(
+            container_flags,
+            timestamp_epoch_sec,
+            &sections,
+            &mut out,
+        )
+        .map_err(|status| {
+            if status == LMNK_ERR_EPHEMERAL_PERSIST_DENIED {
+                SpaceRuntimeError::EphemeralPersistenceDenied
+            } else if status == LMNK_ERR_LOCAL_CONTAMINATION {
+                SpaceRuntimeError::LocalContamination(format!(
+                    "core rejected local container flags ({})",
+                    status.as_str()
+                ))
+            } else {
+                SpaceRuntimeError::ContainerPolicyViolation(format!(
+                    "container write failed: {} ({})",
+                    status.as_str(),
+                    status.code()
+                ))
+            }
+        })?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Writes a space container to `path` after enforcing Track B output path sanitization and
+    /// extension × binary-flag × ephemeral invariants.
+    ///
+    /// # Errors
+    /// Returns [`SpaceRuntimeError`] on unsafe path, ephemeral restriction, policy violation, or I/O.
+    pub fn save_space_container_to_path(
+        &self,
+        path: impl AsRef<Path>,
+        kind: SpaceArtifactKind,
+        portable_flag: bool,
+        timestamp_epoch_sec: u64,
+        extra_sections: &[LmnkSectionInput<'_>],
+    ) -> Result<usize, SpaceRuntimeError> {
+        let p = path.as_ref();
+        validate_local_output_path(p).map_err(|e| {
+            SpaceRuntimeError::Io(format!("unsafe output path {}: {e}", p.display()))
+        })?;
+        let bytes = self.to_space_container_bytes(
+            kind,
+            portable_flag,
+            timestamp_epoch_sec,
+            extra_sections,
+        )?;
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SpaceRuntimeError::Io(format!(
+                    "failed to create directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(p, &bytes)
+            .map_err(|e| SpaceRuntimeError::Io(format!("failed to write {}: {e}", p.display())))?;
+        Ok(bytes.len())
+    }
+
+    /// Loads and validates a bounded unified container (`.lmnkd`/`.lmnkc`/`.lmnkl`) from `path`
+    /// and enforces its extension × binary-flag × CRC32-domain policy.
+    ///
+    /// # Errors
+    /// Returns [`SpaceRuntimeError`] on I/O, cap overflow, container corruption, or policy mismatch.
+    pub fn load_space_map_from_container_path(
+        path: impl AsRef<Path>,
+        kind: SpaceArtifactKind,
+    ) -> Result<Option<LiminalSpaceMap>, SpaceRuntimeError> {
+        let p = path.as_ref();
+        let file = File::open(p)
+            .map_err(|e| SpaceRuntimeError::Io(format!("failed to open {}: {e}", p.display())))?;
+        let meta_len = file
+            .metadata()
+            .map_err(|e| SpaceRuntimeError::Io(format!("failed to stat {}: {e}", p.display())))?
+            .len();
+        if meta_len > LMNK_MAX_CONTAINER_BYTES as u64 {
+            return Err(SpaceRuntimeError::ContainerPolicyViolation(format!(
+                "container {} ({meta_len} B) exceeds cap {LMNK_MAX_CONTAINER_BYTES}",
+                p.display()
+            )));
+        }
+        let mut bytes = Vec::with_capacity((meta_len as usize).min(LMNK_MAX_CONTAINER_BYTES));
+        file.take((LMNK_MAX_CONTAINER_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| SpaceRuntimeError::Io(format!("failed to read {}: {e}", p.display())))?;
+        if bytes.len() > LMNK_MAX_CONTAINER_BYTES {
+            return Err(SpaceRuntimeError::ContainerPolicyViolation(format!(
+                "container {} exceeds cap {LMNK_MAX_CONTAINER_BYTES}",
+                p.display()
+            )));
+        }
+        let view = LmnkContainerView::parse(&bytes).map_err(|status| {
+            if status == LMNK_ERR_EPHEMERAL_PERSIST_DENIED {
+                SpaceRuntimeError::EphemeralPersistenceDenied
+            } else if status == LMNK_ERR_LOCAL_CONTAMINATION {
+                SpaceRuntimeError::LocalContamination(format!(
+                    "container {} failed local gate: {}",
+                    p.display(),
+                    status.as_str()
+                ))
+            } else {
+                SpaceRuntimeError::ContainerPolicyViolation(format!(
+                    "container {} parse failed: {} ({})",
+                    p.display(),
+                    status.as_str(),
+                    status.code()
+                ))
+            }
+        })?;
+        validate_container_extension_policy(kind, &view)
     }
 
     /// Renders the single-source-of-truth Mermaid `flowchart TD` diagram stamped with live
@@ -441,6 +805,58 @@ impl HostSpaceRuntime {
             }),
         )
     }
+}
+
+fn render_space_plan_dsl_recursive(
+    plan: &CompiledSpacePlan,
+    slot_idx: usize,
+    indent: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let pad = " ".repeat(indent);
+    let inner = " ".repeat(indent + 4);
+    let slot = &plan.slots[slot_idx];
+    let mut out = String::new();
+    let _ = writeln!(out, "{pad}space {} {{", slot.name);
+    if !slot.kinds.is_empty() {
+        let joined = slot
+            .kinds
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let _ = writeln!(out, "{inner}kind = {joined}");
+    }
+    if !slot.effective_restricts.is_empty() {
+        let joined = slot
+            .effective_restricts
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let _ = writeln!(out, "{inner}restrict = {joined}");
+    }
+    if slot.initial_weight_q7 != 128 {
+        let weight_f32 = f32::from(slot.initial_weight_q7) / 128.0_f32;
+        let _ = writeln!(out, "{inner}weight = {weight_f32:.6}");
+    }
+    if let Some(ref target) = slot.overlay_target_name {
+        let _ = writeln!(out, "{inner}overlay = {target}");
+    }
+    if let Some(ref src) = slot.source_path {
+        let _ = writeln!(out, "{inner}source = \"{src}\"");
+    }
+    for child in &plan.slots {
+        if child.parent_slot().map(usize::from) == Some(slot_idx) {
+            out.push_str(&render_space_plan_dsl_recursive(
+                plan,
+                usize::from(child.slot_idx),
+                indent + 4,
+            ));
+        }
+    }
+    let _ = writeln!(out, "{pad}}}");
+    out
 }
 
 #[cfg(test)]

@@ -264,7 +264,7 @@ mod tests {
         assert!(diagram.contains("flowchart TD"));
         assert!(diagram.contains("subgraph PUBLIC"));
         assert!(diagram.contains("subgraph LOCAL"));
-        assert!(diagram.contains("S4 -. \"overlay\" .-> S2"));
+        assert!(diagram.contains("S2 -. \"overlay\" .-> S4"));
         assert!(diagram.contains("public_base_crc32=0x11223344"));
 
         let detached = plan.detach_local_slots().expect("detach local");

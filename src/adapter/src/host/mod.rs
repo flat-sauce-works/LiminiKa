@@ -36,6 +36,6 @@ pub use path_guard::{
     validate_archive_relative_path, validate_local_output_path, validate_windows_style_output_path,
 };
 pub use space_runtime::{
-    HostSpaceRuntime, SpaceRuntimeError, compile_space_plan_to_map, lower_space_kind_flags,
-    lower_space_restrict_mask,
+    HostSpaceRuntime, SpaceArtifactKind, SpaceRuntimeError, compile_space_plan_to_map,
+    lower_space_kind_flags, lower_space_restrict_mask, validate_container_extension_policy,
 };

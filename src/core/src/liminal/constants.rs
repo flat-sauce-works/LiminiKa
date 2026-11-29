@@ -314,6 +314,34 @@ define_status_codes!(
         "Fast-path ledger table or ring buffer fully occupied."
     ),
     (
+        LMNK_ERR_SPACE_MAP_INVALID,
+        -100,
+        b"LMNK_ERR_SPACE_MAP_INVALID\0",
+        "LMNK_ERR_SPACE_MAP_INVALID",
+        "Composite space map failed structural, restriction, or CRC32 validation."
+    ),
+    (
+        LMNK_ERR_EGRESS_BLOCKED,
+        -101,
+        b"LMNK_ERR_EGRESS_BLOCKED\0",
+        "LMNK_ERR_EGRESS_BLOCKED",
+        "External I/O egress blocked by NO_EGRESS or LOCAL_ONLY restriction taint."
+    ),
+    (
+        LMNK_ERR_LOCAL_CONTAMINATION,
+        -102,
+        b"LMNK_ERR_LOCAL_CONTAMINATION\0",
+        "LMNK_ERR_LOCAL_CONTAMINATION",
+        "Local-only container flag or artifact rejected in a portable or public scope."
+    ),
+    (
+        LMNK_ERR_EPHEMERAL_PERSIST_DENIED,
+        -103,
+        b"LMNK_ERR_EPHEMERAL_PERSIST_DENIED\0",
+        "LMNK_ERR_EPHEMERAL_PERSIST_DENIED",
+        "Persistence refused because an ephemeral restriction is active."
+    ),
+    (
         LMNK_ERR_UNKNOWN,
         -0x7FFF_FFFF,
         b"LMNK_ERR_UNKNOWN\0",

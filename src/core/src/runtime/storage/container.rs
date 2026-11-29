@@ -6,21 +6,25 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use super::{
-    KvKeyframeCache, KvKeyframeHeader, LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS,
+    KvKeyframeCache, KvKeyframeHeader, LMNK_CONTAINER_FLAG_LOCAL,
+    LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE, LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS,
     LMNK_CONTAINER_MAGIC, LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS,
     LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_ENTRY_BYTES,
     LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS,
-    LmnkContainerHeader, LmnkSectionEntry, init_container_header,
+    LMNK_SECTION_SPACE_MAP, LmnkContainerHeader, LmnkSectionEntry, init_container_header,
 };
 use crate::foundation::{
     AlignedSlice, Pod, compute_aligned64_payload_crc32_ieee, compute_crc32_ieee,
 };
 use crate::liminal::{
     LMNK_ABI_VERSION_HEX, LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED,
-    LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_TOPOLOGY_MISMATCH, LMNK_ERR_VERSION_MISMATCH, LmnkResult,
-    RuntimeConfig, validate_abi_version,
+    LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_LOCAL_CONTAMINATION,
+    LMNK_ERR_SPACE_MAP_INVALID, LMNK_ERR_TOPOLOGY_MISMATCH, LMNK_ERR_VERSION_MISMATCH,
+    LiminalSpaceMap, LmnkResult, MAX_COMPOSITE_SPACES, RESTRICT_EPHEMERAL, RuntimeConfig,
+    SPACE_MAP_FLAG_EPHEMERAL_LAUNCH, validate_abi_version,
 };
 use crate::runtime::gateway::signals::CausalProvenanceReport;
+use crate::runtime::space_map::verify_space_map_crc32;
 use crate::runtime::topology::CORE_TOPOLOGY;
 use crate::stigmergy::{
     CognitiveTrajectoryLedger, ContrastivePhaseBloomFilter, LEDGER_FLAG_COGNITIVE_TRAJECTORY,
@@ -318,10 +322,54 @@ pub fn required_container_byte_len(sections: &[LmnkSectionInput<'_>]) -> LmnkRes
     Ok(cursor)
 }
 
+#[inline]
+fn has_ephemeral_restriction(map: &LiminalSpaceMap) -> bool {
+    if (map.root_restrict_floor & RESTRICT_EPHEMERAL) != 0
+        || (map.map_flags & SPACE_MAP_FLAG_EPHEMERAL_LAUNCH) != 0
+    {
+        return true;
+    }
+    let count = usize::from(map.space_count).min(MAX_COMPOSITE_SPACES);
+    let mut i = 0usize;
+    while i < count {
+        if let Some(eff) = map.effective_restrict_at(i)
+            && (eff.raw() & RESTRICT_EPHEMERAL) != 0
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn validate_space_map_section(container_flags: u32, payload: &[u8]) -> LmnkResult<LiminalSpaceMap> {
+    if payload.len() != size_of::<LiminalSpaceMap>() {
+        return Err(LMNK_ERR_SPACE_MAP_INVALID);
+    }
+    let map =
+        LiminalSpaceMap::read_unaligned_from(payload, 0).map_err(|_| LMNK_ERR_SPACE_MAP_INVALID)?;
+    let _ = verify_space_map_crc32(&map).map_err(|_| LMNK_ERR_SPACE_MAP_INVALID)?;
+    if has_ephemeral_restriction(&map) {
+        return Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED);
+    }
+    if map.local_space_mask != 0
+        && ((container_flags & LMNK_CONTAINER_FLAG_LOCAL) == 0
+            || (container_flags & LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE) != 0)
+    {
+        return Err(LMNK_ERR_LOCAL_CONTAMINATION);
+    }
+    Ok(map)
+}
+
 /// Serializes arbitrary non-empty `sections` into a unified 64B-aligned `.lmnk` container buffer.
 ///
 /// # Errors
-/// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `sections` violates uniqueness/bounds/non-empty rules,
+/// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `sections` violates uniqueness/bounds/non-empty rules
+/// or `container_flags` carries undefined bits, [`LMNK_ERR_LOCAL_CONTAMINATION`] if
+/// `PORTABLE_PACKAGE | LOCAL` are combined or a local `LiminalSpaceMap` lacks `LOCAL`,
+/// [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if a `SpaceMap` carries `RESTRICT_EPHEMERAL`,
+/// [`LMNK_ERR_SPACE_MAP_INVALID`] if a `SpaceMap` section fails structural/CRC32 checks,
 /// or [`LMNK_ERR_BUFFER_TOO_SMALL`] if `dst_bytes` is smaller than the required container size.
 #[inline]
 pub fn write_container_sections_to_bytes(
@@ -330,7 +378,23 @@ pub fn write_container_sections_to_bytes(
     sections: &[LmnkSectionInput<'_>],
     dst_bytes: &mut [u8],
 ) -> LmnkResult<usize> {
+    if (container_flags & !LMNK_CONTAINER_KNOWN_FLAGS) != 0 {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    if (container_flags & (LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL))
+        == (LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL)
+    {
+        return Err(LMNK_ERR_LOCAL_CONTAMINATION);
+    }
     let total_len = required_container_byte_len(sections)?;
+    let mut check_idx = 0usize;
+    while check_idx < sections.len() {
+        let sec = sections.get(check_idx).ok_or(LMNK_ERR_INVALID_ARGUMENT)?;
+        if sec.kind == LMNK_SECTION_SPACE_MAP {
+            let _ = validate_space_map_section(container_flags, sec.payload)?;
+        }
+        check_idx += 1;
+    }
     if dst_bytes.len() < total_len {
         return Err(LMNK_ERR_BUFFER_TOO_SMALL);
     }
@@ -463,6 +527,12 @@ impl<'a> LmnkContainerView<'a> {
         if header.topology_crc32 != CORE_TOPOLOGY.topology_crc32 {
             return Err(LMNK_ERR_TOPOLOGY_MISMATCH);
         }
+        if (header.container_flags
+            & (LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL))
+            == (LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL)
+        {
+            return Err(LMNK_ERR_LOCAL_CONTAMINATION);
+        }
 
         let sec_count = usize::from(header.section_count);
         let table_bytes = sec_count
@@ -577,6 +647,9 @@ impl<'a> LmnkContainerView<'a> {
                 {
                     return Err(LMNK_ERR_CONTAINER_CORRUPTED);
                 }
+                LMNK_SECTION_SPACE_MAP => {
+                    let _ = validate_space_map_section(header.container_flags, payload)?;
+                }
                 _ => {}
             }
 
@@ -638,6 +711,14 @@ impl<'a> LmnkContainerView<'a> {
         let len = usize::try_from(entry.length).ok()?;
         let end = off.checked_add(len)?;
         self.raw.get(off..end)
+    }
+
+    /// Safely copies the validated 128-byte [`LiminalSpaceMap`] section if present.
+    #[inline]
+    #[must_use]
+    pub fn read_space_map(&self) -> Option<LiminalSpaceMap> {
+        let bytes = self.section_bytes(LMNK_SECTION_SPACE_MAP)?;
+        LiminalSpaceMap::read_unaligned_from(bytes, 0).ok()
     }
 
     /// Returns the number of [`PhaseAnchorRecord`] elements stored in the container.

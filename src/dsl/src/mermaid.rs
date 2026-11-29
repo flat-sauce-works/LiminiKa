@@ -109,7 +109,7 @@ pub fn render_space_plan_mermaid(
         if let Some(base_idx) = slot.overlay_base_slot() {
             lines.push(format!(
                 "    S{} -. \"overlay\" .-> S{}",
-                slot.slot_idx, base_idx
+                base_idx, slot.slot_idx
             ));
         }
     }

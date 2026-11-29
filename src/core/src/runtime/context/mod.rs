@@ -47,6 +47,7 @@ mod traits;
 pub use accessors::ContextRebindParams;
 
 pub use config::Config;
+pub use snapshot::RuntimeSnapshotRecord;
 
 /// Default number of tokens per PagedAttention KV cache block (`32`).
 pub const DEFAULT_PAGED_BLOCK_SIZE: u32 = 32;

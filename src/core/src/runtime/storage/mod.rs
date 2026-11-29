@@ -48,10 +48,18 @@ pub const LMNK_CONTAINER_FLAG_COMPILED_CACHE: u32 = 1 << 1;
 /// Container flag bit `2`: portable container package (`.lmnkp`).
 pub const LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE: u32 = 1 << 2;
 
-/// Bitmask of all defined [`LmnkContainerHeader::container_flags`] bits (`0x07`).
+/// Container flag bit `3`: immutable model-agnostic base data container (`.lmnkd`).
+pub const LMNK_CONTAINER_FLAG_IMMUTABLE: u32 = 1 << 3;
+
+/// Container flag bit `4`: strictly local/private differential container (`.lmnkl` or local-attached `.lmnkc`).
+pub const LMNK_CONTAINER_FLAG_LOCAL: u32 = 1 << 4;
+
+/// Bitmask of all defined [`LmnkContainerHeader::container_flags`] bits (`0x1F`).
 pub const LMNK_CONTAINER_KNOWN_FLAGS: u32 = LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT
     | LMNK_CONTAINER_FLAG_COMPILED_CACHE
-    | LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE;
+    | LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE
+    | LMNK_CONTAINER_FLAG_IMMUTABLE
+    | LMNK_CONTAINER_FLAG_LOCAL;
 
 /// Section kind ID for runtime context state snapshots (`1`).
 pub const LMNK_SECTION_RUNTIME_SNAPSHOT: u16 = 1;
@@ -69,6 +77,8 @@ pub const LMNK_SECTION_CAUSAL_PROVENANCE: u16 = 6;
 pub const LMNK_SECTION_LOGICAL_PFRAMES: u16 = 7;
 /// Section kind ID for recall policy and metadata (`8`).
 pub const LMNK_SECTION_RECALL_METADATA: u16 = 8;
+/// Section kind ID for flattened 128-byte [`crate::liminal::LiminalSpaceMap`] (`9`).
+pub const LMNK_SECTION_SPACE_MAP: u16 = 9;
 /// Reserved section kind ID for cryptographic content digests (`0xFF01`).
 pub const LMNK_SECTION_CONTENT_HASH: u16 = 0xFF01;
 /// Reserved section kind ID for detached container signatures (`0xFF02`).
@@ -94,6 +104,8 @@ pub enum LmnkSectionKind {
     LogicalPFrames = LMNK_SECTION_LOGICAL_PFRAMES,
     /// Corpus recall policy / metadata payload (`8`).
     RecallMetadata = LMNK_SECTION_RECALL_METADATA,
+    /// Flattened 128 B `LiminalSpaceMap` composite topology (`9`).
+    SpaceMap = LMNK_SECTION_SPACE_MAP,
     /// Reserved content digest section (`0xFF01`).
     ContentHash = LMNK_SECTION_CONTENT_HASH,
     /// Reserved detached signature section (`0xFF02`).
@@ -121,6 +133,7 @@ impl LmnkSectionKind {
             LMNK_SECTION_CAUSAL_PROVENANCE => Some(Self::CausalProvenance),
             LMNK_SECTION_LOGICAL_PFRAMES => Some(Self::LogicalPFrames),
             LMNK_SECTION_RECALL_METADATA => Some(Self::RecallMetadata),
+            LMNK_SECTION_SPACE_MAP => Some(Self::SpaceMap),
             LMNK_SECTION_CONTENT_HASH => Some(Self::ContentHash),
             LMNK_SECTION_SIGNATURE => Some(Self::Signature),
             _ => None,

@@ -22,6 +22,9 @@ use std::io::Read;
 use std::path::Path;
 
 use liminika_core::foundation::compute_crc32_ieee;
+use liminika_core::liminal::{LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION};
+use liminika_core::runtime::{LMNK_CONTAINER_FLAG_LOCAL, LmnkContainerHeader, LmnkContainerView};
+use liminika_dsl::{SpaceRestrict, parse_and_validate_lmnk};
 
 use crate::host::integrity::{
     IntegrityPolicy, IntegrityReport, SigningKeyPair, compute_archive_entries_content_hash,
@@ -51,6 +54,9 @@ pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 
 /// Canonical `.lmnkp` 64B-aligned compiled container entry name.
 pub const LMNKP_ENTRY_COMPILED: &str = "compiled.lmnkc";
+
+/// Canonical `.lmnkp` 64B-aligned model-agnostic space-map base data entry name.
+pub const LMNKP_ENTRY_SPACE_MAP: &str = "space_map.lmnkd";
 
 /// Canonical `.lmnkp` SHA-256 content-hash entry name (`32` raw bytes).
 pub const LMNKP_ENTRY_CONTENT_HASH: &str = "integrity.sha256";
@@ -98,6 +104,10 @@ pub enum LmnkPackageError {
     AlignmentViolation(String),
     /// Cryptographic SHA-256 content hash or Ed25519 signature verification failed.
     IntegrityFailure(String),
+    /// Local-only `.lmnkl` extension, `LOCAL` binary flag, or `local_only` DSL slot rejected.
+    LocalContamination(String),
+    /// Entry carries an `ephemeral` restriction that cannot be persisted into `.lmnkp`.
+    EphemeralPersistenceDenied(String),
     /// Filesystem I/O failure.
     Io(String),
 }
@@ -121,6 +131,10 @@ impl fmt::Display for LmnkPackageError {
             ),
             Self::AlignmentViolation(msg) => write!(f, "alignment violation: {msg}"),
             Self::IntegrityFailure(msg) => write!(f, "package integrity failure: {msg}"),
+            Self::LocalContamination(msg) => write!(f, "local contamination rejected: {msg}"),
+            Self::EphemeralPersistenceDenied(msg) => {
+                write!(f, "ephemeral persistence denied: {msg}")
+            }
             Self::Io(msg) => write!(f, "package I/O error: {msg}"),
         }
     }
@@ -140,6 +154,99 @@ pub fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
         }
         other => LmnkPackageError::InvalidEntryName(format!("entry '{name}': {other}")),
     })
+}
+
+/// Enforces double hard rejection of local-only and ephemeral artifacts inside `.lmnkp` packages:
+/// 1. Extension wall: rejects any `.lmnkl` entry name (case-insensitive).
+/// 2. Binary content wall: inspects every entry bearing `"LMNK"` magic regardless of filename,
+///    rejecting `LMNK_CONTAINER_FLAG_LOCAL`, local space maps, and `RESTRICT_EPHEMERAL`.
+/// 3. Source DSL wall: validates every `.lmnk` entry fail-closed against non-UTF-8, malformed
+///    syntax, `SpaceRestrict::LocalOnly`, and `SpaceRestrict::Ephemeral`.
+fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".lmnkl") {
+        return Err(LmnkPackageError::LocalContamination(format!(
+            "entry '{name}' uses forbidden local-only .lmnkl extension"
+        )));
+    }
+
+    if payload.len() >= 4 && payload.get(0..4) == Some(b"LMNK".as_slice()) {
+        if let Ok(hdr) = LmnkContainerHeader::from_le_bytes(payload)
+            && (hdr.container_flags & LMNK_CONTAINER_FLAG_LOCAL) != 0
+        {
+            return Err(LmnkPackageError::LocalContamination(format!(
+                "entry '{name}' carries forbidden LMNK_CONTAINER_FLAG_LOCAL"
+            )));
+        }
+        match LmnkContainerView::parse(payload) {
+            Ok(view) => {
+                if (view.header().container_flags & LMNK_CONTAINER_FLAG_LOCAL) != 0 {
+                    return Err(LmnkPackageError::LocalContamination(format!(
+                        "entry '{name}' carries forbidden LMNK_CONTAINER_FLAG_LOCAL"
+                    )));
+                }
+                if view
+                    .read_space_map()
+                    .is_some_and(|map| map.local_space_mask != 0)
+                {
+                    return Err(LmnkPackageError::LocalContamination(format!(
+                        "entry '{name}' embeds a SpaceMap with local_space_mask != 0"
+                    )));
+                }
+            }
+            Err(status) if status == LMNK_ERR_LOCAL_CONTAMINATION => {
+                return Err(LmnkPackageError::LocalContamination(format!(
+                    "entry '{name}' rejected by core container local contamination gate"
+                )));
+            }
+            Err(status) if status == LMNK_ERR_EPHEMERAL_PERSIST_DENIED => {
+                return Err(LmnkPackageError::EphemeralPersistenceDenied(format!(
+                    "entry '{name}' carries ephemeral restriction"
+                )));
+            }
+            Err(status) => {
+                return Err(LmnkPackageError::MalformedArchive(format!(
+                    "entry '{name}' has LMNK magic but failed container verification: {} ({})",
+                    status.as_str(),
+                    status.code()
+                )));
+            }
+        }
+    }
+
+    if lower.ends_with(".lmnk") {
+        let src = std::str::from_utf8(payload).map_err(|_| {
+            LmnkPackageError::MalformedArchive(format!("entry '{name}' is not valid UTF-8"))
+        })?;
+        let prog = parse_and_validate_lmnk(src).map_err(|e| {
+            LmnkPackageError::MalformedArchive(format!("entry '{name}' failed DSL validation: {e}"))
+        })?;
+        for space in &prog.spaces {
+            if space
+                .slots
+                .iter()
+                .any(|s| s.effective_restricts.contains(&SpaceRestrict::Ephemeral))
+            {
+                return Err(LmnkPackageError::EphemeralPersistenceDenied(format!(
+                    "entry '{name}' space '{}' contains ephemeral restriction",
+                    space.root_name
+                )));
+            }
+            if space.public_count < space.space_count
+                || space
+                    .slots
+                    .iter()
+                    .any(|s| s.effective_restricts.contains(&SpaceRestrict::LocalOnly))
+            {
+                return Err(LmnkPackageError::LocalContamination(format!(
+                    "entry '{name}' space '{}' contains local_only slot(s); detach local spaces before packing",
+                    space.root_name
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Formats a canonical JSON `manifest.json` payload without external serialization crates.
@@ -233,6 +340,7 @@ impl LmnkPackageBuilder {
     ) -> Result<&mut Self, LmnkPackageError> {
         let name = name.into();
         validate_package_entry_name(&name)?;
+        validate_portable_package_entry(&name, &payload)?;
         if self.entries.len() >= LMNKP_MAX_ENTRIES {
             return Err(LmnkPackageError::LimitExceeded(format!(
                 "entry count exceeds maximum {LMNKP_MAX_ENTRIES}"
@@ -293,6 +401,17 @@ impl LmnkPackageBuilder {
         compiled_bytes: Vec<u8>,
     ) -> Result<&mut Self, LmnkPackageError> {
         self.add_entry(LMNKP_ENTRY_COMPILED, compiled_bytes, true)
+    }
+
+    /// Adds the canonical 64B-aligned `space_map.lmnkd` entry (`align_64 = true`).
+    ///
+    /// # Errors
+    /// Propagates validation or capacity errors from [`Self::add_entry`].
+    pub fn add_space_map_lmnkd(
+        &mut self,
+        space_map_bytes: Vec<u8>,
+    ) -> Result<&mut Self, LmnkPackageError> {
+        self.add_entry(LMNKP_ENTRY_SPACE_MAP, space_map_bytes, true)
     }
 
     /// Computes exact extra-field padding bytes needed for 64-byte alignment at `lfh_base_end`.
@@ -568,7 +687,9 @@ pub fn attach_lmnkp_content_hash(package_bytes: &[u8]) -> Result<Vec<u8>, LmnkPa
         if is_package_integrity_entry(entry.name) {
             continue;
         }
-        let align_64 = entry.name == LMNKP_ENTRY_COMPILED || entry.is_aligned64();
+        let align_64 = entry.name == LMNKP_ENTRY_COMPILED
+            || entry.name == LMNKP_ENTRY_SPACE_MAP
+            || entry.is_aligned64();
         builder.add_entry(entry.name, entry.payload.to_vec(), align_64)?;
     }
     builder.build_with_content_hash()
@@ -589,7 +710,9 @@ pub fn sign_lmnkp_package(
         if is_package_integrity_entry(entry.name) {
             continue;
         }
-        let align_64 = entry.name == LMNKP_ENTRY_COMPILED || entry.is_aligned64();
+        let align_64 = entry.name == LMNKP_ENTRY_COMPILED
+            || entry.name == LMNKP_ENTRY_SPACE_MAP
+            || entry.is_aligned64();
         builder.add_entry(entry.name, entry.payload.to_vec(), align_64)?;
     }
     builder.build_signed(keypair)
@@ -967,6 +1090,8 @@ impl<'a> LmnkPackageView<'a> {
                 });
             }
 
+            validate_portable_package_entry(name, payload)?;
+
             expected_lfh_offset = data_end;
             entries.push(LmnkPackageEntry {
                 name,
@@ -1048,6 +1173,18 @@ impl<'a> LmnkPackageView<'a> {
     pub fn compiled_lmnkc(&self) -> Result<&'a [u8], LmnkPackageError> {
         self.require_aligned64_entry(LMNKP_ENTRY_COMPILED)
             .map(|e| e.payload)
+    }
+
+    /// Returns the optional 64B-aligned `space_map.lmnkd` payload if present and 64B aligned.
+    ///
+    /// # Errors
+    /// Returns [`LmnkPackageError::AlignmentViolation`] if present but unaligned.
+    pub fn space_map_lmnkd(&self) -> Result<Option<&'a [u8]>, LmnkPackageError> {
+        if self.entry(LMNKP_ENTRY_SPACE_MAP).is_none() {
+            return Ok(None);
+        }
+        self.require_aligned64_entry(LMNKP_ENTRY_SPACE_MAP)
+            .map(|e| Some(e.payload))
     }
 
     /// Verifies cryptographic SHA-256 (`integrity.sha256`) and Ed25519 (`signature.ed25519`)

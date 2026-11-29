@@ -10,19 +10,24 @@ fn print_usage() {
     println!("LiminiKa CLI v{}", env!("CARGO_PKG_VERSION"));
     println!("Available subcommands:");
     println!("  check <file.lmnk> [--mermaid] [--ephemeral] [--detach-local]");
+    println!(
+        "  pack <src.lmnk> <dst.lmnkp> [--data <file.lmnkd>...] [--detach-local] [--ephemeral] [--key <secret> | --hash-only]"
+    );
     println!("  eval-check [fixture_path]");
     println!("  eval-dry-run [fixture_path]");
     println!("  list [containers_dir]");
     println!(
-        "  inspect <file.lmnkc|file.lmnkp> [seek_frame] [--pubkey <file|hex>] [--require-hash]"
+        "  inspect <file.lmnkc|.lmnkd|.lmnkl|.lmnkp> [seek_frame] [--pubkey <file|hex>] [--require-hash]"
     );
-    println!("  verify <file.lmnkc|file.lmnkp> [--pubkey <file|hex>] [--require-hash]");
-    println!(
-        "  sign <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> (--key <secret_file> | --hash-only)"
-    );
+    println!("  verify <file.lmnkc|.lmnkd|.lmnkl|.lmnkp> [--pubkey <file|hex>] [--require-hash]");
+    println!("  sign <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst> (--key <secret_file> | --hash-only)");
     println!("  keygen <secret_key_out> [public_key_out]");
-    println!("  bake [fixture_path] [dst.lmnkc|dst.lmnkp] [phi4-mini|alt-128] [--package]");
-    println!("  rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128]");
+    println!(
+        "  bake <src.lmnkp|src.lmnk|fixture> [dst.lmnkc|dst.lmnkl|dst.lmnkp] [phi4-mini|alt-128] [--local-overlay <file.lmnkl>] [--ephemeral] [--pubkey <file|hex> | --require-hash] [--key <secret> | --hash-only] [--package]"
+    );
+    println!(
+        "  rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]"
+    );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -103,6 +108,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+    } else if cmd == "pack" {
+        let mut data_paths: Vec<String> = Vec::new();
+        let mut detach_local = false;
+        let mut ephemeral = false;
+        let mut key_path: Option<String> = None;
+        let mut hash_only = false;
+        let mut positional = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--data" => {
+                    let val = args
+                        .next()
+                        .ok_or("missing value after --data (expected .lmnkd path)")?;
+                    data_paths.push(val);
+                }
+                "--detach-local" => detach_local = true,
+                "--ephemeral" => ephemeral = true,
+                "--key" => {
+                    let val = args
+                        .next()
+                        .ok_or("missing value after --key (expected secret key file path)")?;
+                    key_path = Some(val);
+                }
+                "--hash-only" => hash_only = true,
+                _ => positional.push(arg),
+            }
+        }
+        if key_path.is_some() && hash_only {
+            return Err("cannot combine --key and --hash-only in `liminika pack`".into());
+        }
+        let mut pos_iter = positional.into_iter();
+        let src_path = pos_iter.next().ok_or(
+            "usage: liminika pack <src.lmnk> <dst.lmnkp> [--data <file.lmnkd>...] [--detach-local] [--ephemeral] [--key <secret> | --hash-only]",
+        )?;
+        let dst_path = pos_iter.next().ok_or(
+            "usage: liminika pack <src.lmnk> <dst.lmnkp> [--data <file.lmnkd>...] [--detach-local] [--ephemeral] [--key <secret> | --hash-only]",
+        )?;
+        let summary = run_pack_space_lmnkp(
+            std::path::Path::new(&src_path),
+            std::path::Path::new(&dst_path),
+            &data_paths,
+            detach_local,
+            ephemeral,
+            key_path.as_deref().map(std::path::Path::new),
+            hash_only,
+        )?;
+        println!(
+            "Packed '{}' -> '{}' ({} bytes) | public_base_crc32=0x{:08X} entries={} | integrity={} sha256={}",
+            src_path,
+            dst_path,
+            summary.written_bytes,
+            summary.public_base_crc32,
+            summary.entry_count,
+            summary.report.trust_level,
+            summary.report.sha256_hex(),
+        );
     } else if cmd == "eval-check" {
         let path = args
             .next()
@@ -212,10 +273,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if cmd == "inspect" {
         use liminika_adapter::{
             AttractorContainerCodec, IntegrityPolicy, LmnkPackageOwned, LmnkTimeline,
-            LmnkTimelineError, verify_lmnkc_integrity,
+            LmnkTimelineError, SpaceArtifactKind, validate_container_extension_policy,
+            verify_lmnkc_integrity,
         };
         use liminika_core::liminal::LMNK_ERR_TOPOLOGY_MISMATCH;
-        use liminika_core::runtime::{CORE_TOPOLOGY, LmnkContainerHeader, LmnkContainerView};
+        use liminika_core::runtime::{
+            CORE_TOPOLOGY, LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS,
+            LmnkContainerHeader, LmnkContainerView,
+        };
 
         let mut pubkey_arg: Option<String> = None;
         let mut require_hash = false;
@@ -234,11 +299,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut pos_iter = positional.into_iter();
         let path = pos_iter.next().ok_or(
-            "usage: liminika inspect <file.lmnkc|file.lmnkp> [seek_frame] [--pubkey <file|hex>] [--require-hash]",
+            "usage: liminika inspect <file.lmnkc|.lmnkd|.lmnkl|.lmnkp> [seek_frame] [--pubkey <file|hex>] [--require-hash]",
         )?;
         let seek_frame: Option<u64> = pos_iter.next().map(|s| s.parse::<u64>()).transpose()?;
         let policy = build_integrity_policy(pubkey_arg.as_deref(), require_hash)?;
-        let is_pkg = is_lmnkp_path(std::path::Path::new(&path));
+        let path_ref = std::path::Path::new(&path);
+        let is_pkg = is_lmnkp_path(path_ref);
 
         let owned_pkg = if is_pkg {
             let pkg = LmnkPackageOwned::load_from_path(&path)?;
@@ -274,18 +340,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let owned_raw = if owned_pkg.is_none() {
-            Some(read_bounded_artifact(std::path::Path::new(&path))?)
+            Some(read_bounded_artifact(path_ref)?)
         } else {
             None
         };
-        let container_bytes: &[u8] = if let Some(ref pkg) = owned_pkg {
-            pkg.view()?.compiled_lmnkc()?
-        } else {
-            owned_raw.as_deref().unwrap_or(&[])
-        };
+        let (container_bytes, expected_kind): (&[u8], Option<SpaceArtifactKind>) =
+            if let Some(ref pkg) = owned_pkg {
+                let pkg_view = pkg.view()?;
+                if let Ok(compiled) = pkg_view.compiled_lmnkc() {
+                    (compiled, Some(SpaceArtifactKind::PortablePackage))
+                } else if let Some(smap) = pkg_view.space_map_lmnkd()? {
+                    (smap, Some(SpaceArtifactKind::ImmutableData))
+                } else {
+                    return Err(format!(
+                    ".lmnkp package '{path}' contains neither compiled.lmnkc nor space_map.lmnkd"
+                )
+                .into());
+                }
+            } else {
+                (
+                    owned_raw.as_deref().unwrap_or(&[]),
+                    SpaceArtifactKind::from_path_extension(path_ref),
+                )
+            };
 
-        match LmnkContainerView::parse(container_bytes) {
+        let has_timeline_sections = match LmnkContainerView::parse(container_bytes) {
             Ok(view) => {
+                if let Some(kind) = expected_kind {
+                    let _ = validate_container_extension_policy(kind, &view)?;
+                }
                 let container_policy = if owned_pkg.is_some() {
                     IntegrityPolicy::AllowUnsigned
                 } else {
@@ -314,6 +397,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sec.kind, sec.flags, sec.offset, sec.length, sec.payload_crc32
                     );
                 }
+                if let Some(map) = view.read_space_map() {
+                    println!(
+                        "  SpaceMap: slots={}/16 public={} local={} pinned=0x{:04X} local_mask=0x{:04X} public_base_crc32=0x{:08X} active_map_crc32=0x{:08X}",
+                        map.space_count,
+                        map.public_count,
+                        map.space_count.saturating_sub(map.public_count),
+                        map.pinned_space_mask,
+                        map.local_space_mask,
+                        map.public_base_crc32,
+                        map.active_map_crc32
+                    );
+                }
+                view.find_section(LMNK_SECTION_PHASE_ANCHORS).is_some()
+                    || view.find_section(LMNK_SECTION_LOGICAL_PFRAMES).is_some()
             }
             Err(status) if status == LMNK_ERR_TOPOLOGY_MISMATCH => {
                 let hdr = LmnkContainerHeader::from_le_bytes(container_bytes)
@@ -329,34 +426,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             Err(status) => {
-                return Err(format!("invalid .lmnkc container '{}': status={status}", path).into());
+                return Err(format!("invalid container '{}': status={status}", path).into());
             }
-        }
+        };
 
-        let timeline = LmnkTimeline::from_bytes(container_bytes)?;
-        println!(
-            "Decoded timeline '{}': fingerprint=0x{:016x} frames={} keyframes={:?}",
-            path,
-            timeline.model_fingerprint(),
-            timeline.frames().len(),
-            timeline.keyframe_positions()
-        );
-        for rec in timeline.export_subtitle_track(None) {
+        if has_timeline_sections {
+            let timeline = LmnkTimeline::from_bytes(container_bytes)?;
             println!(
-                "  [Frame {} | {:?} | E={:.2}] {}",
-                rec.frame_index, rec.role, rec.energy, rec.text
+                "Decoded timeline '{}': fingerprint=0x{:016x} frames={} keyframes={:?}",
+                path,
+                timeline.model_fingerprint(),
+                timeline.frames().len(),
+                timeline.keyframe_positions()
             );
-        }
-        if let Some(target) = seek_frame {
-            let state = timeline.seek_zero_forward(target)?;
-            println!(
-                "Zero-Forward Seek(frame={}): keyframe={} p_frames={} total_energy={:.2} anchors={}",
-                state.target_frame_index,
-                state.keyframe_index,
-                state.p_frames_applied,
-                state.total_energy,
-                state.anchor_ids.len()
-            );
+            for rec in timeline.export_subtitle_track(None) {
+                println!(
+                    "  [Frame {} | {:?} | E={:.2}] {}",
+                    rec.frame_index, rec.role, rec.energy, rec.text
+                );
+            }
+            if let Some(target) = seek_frame {
+                let state = timeline.seek_zero_forward(target)?;
+                println!(
+                    "Zero-Forward Seek(frame={}): keyframe={} p_frames={} total_energy={:.2} anchors={}",
+                    state.target_frame_index,
+                    state.keyframe_index,
+                    state.p_frames_applied,
+                    state.total_energy,
+                    state.anchor_ids.len()
+                );
+            }
         }
     } else if cmd == "verify" {
         let mut pubkey_arg: Option<String> = None;
@@ -449,68 +548,197 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     } else if cmd == "bake" {
         let mut as_package = false;
+        let mut ephemeral = false;
+        let mut local_overlay: Option<String> = None;
+        let mut pubkey_arg: Option<String> = None;
+        let mut require_hash = false;
+        let mut key_path: Option<String> = None;
+        let mut hash_only = false;
         let mut positional = Vec::new();
-        for arg in args {
-            if arg == "--package" {
-                as_package = true;
-            } else {
-                positional.push(arg);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--package" => as_package = true,
+                "--ephemeral" => ephemeral = true,
+                "--local-overlay" => {
+                    let val = args
+                        .next()
+                        .ok_or("missing value after --local-overlay (expected .lmnkl path)")?;
+                    local_overlay = Some(val);
+                }
+                "--pubkey" => {
+                    let val = args
+                        .next()
+                        .ok_or("missing value after --pubkey (expected key file path or 64-hex)")?;
+                    pubkey_arg = Some(val);
+                }
+                "--require-hash" => require_hash = true,
+                "--key" => {
+                    let val = args
+                        .next()
+                        .ok_or("missing value after --key (expected secret key file path)")?;
+                    key_path = Some(val);
+                }
+                "--hash-only" => hash_only = true,
+                _ => positional.push(arg),
             }
+        }
+        if key_path.is_some() && hash_only {
+            return Err("cannot combine --key and --hash-only in `liminika bake`".into());
         }
         let mut pos_iter = positional.into_iter();
-        let fixture_path = pos_iter
+        let src_path = pos_iter
             .next()
             .unwrap_or_else(|| "tests/fixtures/gcso_eval_samples.txt".to_string());
-        let dst_path = pos_iter.next().unwrap_or_else(|| {
-            if as_package {
-                "containers/fixture_baked.lmnkp".to_string()
-            } else {
-                "containers/fixture_baked.lmnkc".to_string()
+        let src_ref = std::path::Path::new(&src_path);
+        let src_is_space_pipeline =
+            src_ref
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("lmnkp") || ext.eq_ignore_ascii_case("lmnk")
+                });
+
+        if src_is_space_pipeline {
+            let dst_path = pos_iter
+                .next()
+                .ok_or("usage: liminika bake <src.lmnkp|src.lmnk> <dst.lmnkc|dst.lmnkl> [phi4-mini|alt-128] [--local-overlay <file.lmnkl>] [--ephemeral] [--pubkey <file|hex> | --require-hash] [--key <secret> | --hash-only]")?;
+            let profile = pos_iter.next().unwrap_or_else(|| "phi4-mini".to_string());
+            let policy = build_integrity_policy(pubkey_arg.as_deref(), require_hash)?;
+            let summary = run_bake_space_artifact(
+                src_ref,
+                std::path::Path::new(&dst_path),
+                &profile,
+                local_overlay.as_deref().map(std::path::Path::new),
+                ephemeral,
+                &policy,
+                key_path.as_deref().map(std::path::Path::new),
+                hash_only,
+            )?;
+            println!(
+                "Baked space '{}' -> '{}' ({} bytes) | profile={} fp=0x{:016x} public_base_crc32=0x{:08X} active_map_crc32=0x{:08X} flags=0x{:08X}",
+                src_path,
+                dst_path,
+                summary.written_bytes,
+                profile,
+                summary.model_fingerprint,
+                summary.public_base_crc32,
+                summary.active_map_crc32,
+                summary.container_flags,
+            );
+        } else {
+            if ephemeral {
+                return Err(liminika_adapter::SpaceRuntimeError::EphemeralPersistenceDenied.into());
             }
-        });
-        let profile = pos_iter.next().unwrap_or_else(|| "phi4-mini".to_string());
-        if dst_path.ends_with(".lmnkp") {
-            as_package = true;
+            let dst_path = pos_iter.next().unwrap_or_else(|| {
+                if as_package {
+                    "containers/fixture_baked.lmnkp".to_string()
+                } else {
+                    "containers/fixture_baked.lmnkc".to_string()
+                }
+            });
+            let profile = pos_iter.next().unwrap_or_else(|| "phi4-mini".to_string());
+            if dst_path.ends_with(".lmnkp") {
+                as_package = true;
+            }
+            let (timeline, written_bytes) = bake_fixture_to_lmnk_file(
+                src_ref,
+                std::path::Path::new(&dst_path),
+                &profile,
+                as_package,
+            )?;
+            println!(
+                "Baked '{}' -> '{}' ({} bytes, package={}) | profile={} fp=0x{:016x} frames={} keyframes={:?}",
+                src_path,
+                dst_path,
+                written_bytes,
+                as_package,
+                profile,
+                timeline.model_fingerprint(),
+                timeline.frames().len(),
+                timeline.keyframe_positions()
+            );
         }
-        let (timeline, written_bytes) = bake_fixture_to_lmnk_file(
-            std::path::Path::new(&fixture_path),
-            std::path::Path::new(&dst_path),
-            &profile,
-            as_package,
-        )?;
-        println!(
-            "Baked '{}' -> '{}' ({} bytes, package={}) | profile={} fp=0x{:016x} frames={} keyframes={:?}",
-            fixture_path,
-            dst_path,
-            written_bytes,
-            as_package,
-            profile,
-            timeline.model_fingerprint(),
-            timeline.frames().len(),
-            timeline.keyframe_positions()
-        );
     } else if cmd == "rebake" {
         use liminika_adapter::{
             AdaptiveGopCutDetector, LmnkTimeline, ModelSteeringAdapter, RebakeContext,
             RecallPolicy, TimelineResumeOutcome,
         };
+        use liminika_core::runtime::{LMNK_SECTION_SPACE_MAP, LmnkContainerView};
 
-        let src_path = args.next().ok_or(
-            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128]",
+        let mut pubkey_arg: Option<String> = None;
+        let mut require_hash = false;
+        let mut positional = Vec::new();
+        while let Some(arg) = args.next() {
+            if arg == "--pubkey" {
+                let val = args
+                    .next()
+                    .ok_or("missing value after --pubkey (expected key file path or 64-hex)")?;
+                pubkey_arg = Some(val);
+            } else if arg == "--require-hash" {
+                require_hash = true;
+            } else {
+                positional.push(arg);
+            }
+        }
+        let mut pos_iter = positional.into_iter();
+        let src_path = pos_iter.next().ok_or(
+            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
         )?;
-        let dst_path = args.next().ok_or(
-            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128]",
+        let dst_path = pos_iter.next().ok_or(
+            "usage: liminika rebake <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> [phi4-mini|alt-128] [--pubkey <file|hex> | --require-hash]",
         )?;
         liminika_adapter::validate_local_output_path(std::path::Path::new(&dst_path))
             .map_err(|e| format!("unsafe output path '{dst_path}': {e}"))?;
-        let profile = args.next().unwrap_or_else(|| "alt-128".to_string());
+        let profile = pos_iter.next().unwrap_or_else(|| "alt-128".to_string());
+        let policy = build_integrity_policy(pubkey_arg.as_deref(), require_hash)?;
+        let src_ref = std::path::Path::new(&src_path);
+        let _ = run_verify_artifact(src_ref, &policy)?;
+
+        // If source is a SpaceMap-backed container without timeline tracks, rebake via space path.
+        let src_raw = read_bounded_artifact(src_ref)?;
+        let is_space_only = if !src_raw.starts_with(b"PK\x03\x04") && !is_lmnkp_path(src_ref) {
+            LmnkContainerView::parse(&src_raw)
+                .ok()
+                .is_some_and(|v| v.find_section(LMNK_SECTION_SPACE_MAP).is_some())
+        } else {
+            liminika_adapter::LmnkPackageView::parse(&src_raw)
+                .ok()
+                .is_some_and(|v| {
+                    v.compiled_lmnkc().is_err() && v.space_map_lmnkd().ok().flatten().is_some()
+                })
+        };
+
+        if is_space_only {
+            let summary = run_bake_space_artifact(
+                src_ref,
+                std::path::Path::new(&dst_path),
+                &profile,
+                None,
+                false,
+                &policy,
+                None,
+                false,
+            )?;
+            println!(
+                "Rebaked space '{}' -> '{}' ({} bytes) | profile={} fp=0x{:016x} public_base_crc32=0x{:08X} active_map_crc32=0x{:08X}",
+                src_path,
+                dst_path,
+                summary.written_bytes,
+                profile,
+                summary.model_fingerprint,
+                summary.public_base_crc32,
+                summary.active_map_crc32,
+            );
+            return Ok(());
+        }
+
         let dst_is_pkg = std::path::Path::new(&dst_path)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("lmnkp"));
 
         let target_geom = resolve_cli_rope_geometry(&profile)?;
-        let src_tl = LmnkTimeline::load_from_path(&src_path)?;
+        let src_tl = LmnkTimeline::load_from_path_with_policy(&src_path, &policy)?;
         let target_adapter = ModelSteeringAdapter::new(target_geom)?;
         let policy = RecallPolicy::default();
         let detector = AdaptiveGopCutDetector::default();
@@ -793,7 +1021,11 @@ fn run_verify_artifact(
     path: &std::path::Path,
     policy: &liminika_adapter::IntegrityPolicy,
 ) -> Result<liminika_adapter::IntegrityReport, Box<dyn std::error::Error>> {
-    use liminika_adapter::{IntegrityPolicy, LmnkPackageView, verify_lmnkc_integrity};
+    use liminika_adapter::{
+        IntegrityPolicy, LmnkPackageView, SpaceArtifactKind, validate_container_extension_policy,
+        verify_lmnkc_integrity,
+    };
+    use liminika_core::runtime::LmnkContainerView;
 
     let raw = read_bounded_artifact(path)?;
     if raw.starts_with(b"PK\x03\x04") || is_lmnkp_path(path) {
@@ -802,10 +1034,327 @@ fn run_verify_artifact(
         if let Ok(compiled) = view.compiled_lmnkc() {
             let _ = verify_lmnkc_integrity(compiled, &IntegrityPolicy::AllowUnsigned)?;
         }
+        if let Some(smap_bytes) = view.space_map_lmnkd()? {
+            let smap_view = LmnkContainerView::parse(smap_bytes)
+                .map_err(|s| format!("embedded space_map.lmnkd failed container parse: {s}"))?;
+            let _ =
+                validate_container_extension_policy(SpaceArtifactKind::ImmutableData, &smap_view)?;
+            let _ = verify_lmnkc_integrity(smap_bytes, &IntegrityPolicy::AllowUnsigned)?;
+        }
         Ok(report)
     } else {
+        let container_view = LmnkContainerView::parse(&raw)
+            .map_err(|s| format!("container '{}' failed parse: {s}", path.display()))?;
+        if let Some(kind) = SpaceArtifactKind::from_path_extension(path) {
+            let _ = validate_container_extension_policy(kind, &container_view)?;
+        }
         Ok(verify_lmnkc_integrity(&raw, policy)?)
     }
+}
+
+struct CliPackSummary {
+    written_bytes: usize,
+    public_base_crc32: u32,
+    entry_count: usize,
+    report: liminika_adapter::IntegrityReport,
+}
+
+fn run_pack_space_lmnkp(
+    src_lmnk: &std::path::Path,
+    dst_lmnkp: &std::path::Path,
+    data_paths: &[String],
+    detach_local: bool,
+    ephemeral: bool,
+    key_file: Option<&std::path::Path>,
+    hash_only: bool,
+) -> Result<CliPackSummary, Box<dyn std::error::Error>> {
+    use liminika_adapter::{
+        HostSpaceRuntime, IntegrityPolicy, LMNKP_ENTRY_SPACE_MAP, LmnkPackageBuilder,
+        SigningKeyPair, SpaceArtifactKind, SpaceRuntimeError, format_package_manifest_json,
+        validate_container_extension_policy, validate_local_output_path, verify_lmnkp_integrity,
+    };
+    use liminika_core::runtime::{CORE_TOPOLOGY, LmnkContainerView};
+
+    validate_local_output_path(dst_lmnkp)?;
+    if !is_lmnkp_path(dst_lmnkp) {
+        return Err(format!(
+            "Stage A `pack` output must end with .lmnkp (got '{}')",
+            dst_lmnkp.display()
+        )
+        .into());
+    }
+
+    let raw_dsl = std::fs::read_to_string(src_lmnk)?;
+    let mut rt = HostSpaceRuntime::from_dsl_str(&raw_dsl)?;
+    if ephemeral {
+        rt = rt.with_ephemeral_launch()?;
+    }
+    rt.ensure_persistable()?;
+
+    if rt.has_local_spaces() {
+        if !detach_local {
+            return Err(SpaceRuntimeError::LocalContamination(
+                "source .lmnk contains local_only spaces; pass --detach-local to strip local slots before packing .lmnkp"
+                    .to_string(),
+            )
+            .into());
+        }
+        rt = rt.detach_local_spaces()?;
+    }
+
+    let public_dsl = rt.render_public_dsl_source()?;
+    let space_map_lmnkd =
+        rt.to_space_container_bytes(SpaceArtifactKind::ImmutableData, true, 1_774_900_000, &[])?;
+    let public_base_crc32 = rt.map().public_base_crc32;
+
+    let manifest = format_package_manifest_json(
+        env!("CARGO_PKG_VERSION"),
+        u64::from(public_base_crc32),
+        usize::from(rt.map().public_count),
+        CORE_TOPOLOGY.topology_crc32,
+        LMNKP_ENTRY_SPACE_MAP,
+        Some(liminika_adapter::LMNKP_ENTRY_SOURCE),
+    );
+
+    let mut builder = LmnkPackageBuilder::new();
+    builder
+        .add_manifest_json(manifest)?
+        .add_source_lmnk(public_dsl.into_bytes())?
+        .add_space_map_lmnkd(space_map_lmnkd)?;
+
+    for data_str in data_paths {
+        let dp = std::path::Path::new(data_str);
+        if dp
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lmnkl"))
+        {
+            return Err(SpaceRuntimeError::LocalContamination(format!(
+                "refusing to pack local overlay file '{}'",
+                dp.display()
+            ))
+            .into());
+        }
+        let data_bytes = read_bounded_artifact(dp)?;
+        let d_view = LmnkContainerView::parse(&data_bytes)
+            .map_err(|s| format!("--data '{}' failed container parse: {s}", dp.display()))?;
+        let _ = validate_container_extension_policy(SpaceArtifactKind::ImmutableData, &d_view)?;
+        let fname = dp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("invalid UTF-8 data filename '{}'", dp.display()))?;
+        let archive_name = format!("data/{fname}");
+        builder.add_entry(archive_name, data_bytes, true)?;
+    }
+
+    let (pkg_bytes, check_policy) = if let Some(kf) = key_file {
+        let kp = SigningKeyPair::read_seed_hex_file(kf)?;
+        let pk = kp.verifying_key();
+        (
+            builder.build_signed(&kp)?,
+            IntegrityPolicy::RequireSignature(pk),
+        )
+    } else if hash_only {
+        (
+            builder.build_with_content_hash()?,
+            IntegrityPolicy::RequireContentHash,
+        )
+    } else {
+        (builder.build()?, IntegrityPolicy::AllowUnsigned)
+    };
+
+    let view = liminika_adapter::LmnkPackageView::parse(&pkg_bytes)?;
+    let entry_count = view.entries().len();
+    let report = verify_lmnkp_integrity(&pkg_bytes, &check_policy)?;
+
+    if let Some(parent) = dst_lmnkp.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dst_lmnkp, &pkg_bytes)?;
+
+    Ok(CliPackSummary {
+        written_bytes: pkg_bytes.len(),
+        public_base_crc32,
+        entry_count,
+        report,
+    })
+}
+
+struct CliBakeSpaceSummary {
+    written_bytes: usize,
+    model_fingerprint: u64,
+    public_base_crc32: u32,
+    active_map_crc32: u32,
+    container_flags: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bake_space_artifact(
+    src_path: &std::path::Path,
+    dst_path: &std::path::Path,
+    profile: &str,
+    local_overlay_path: Option<&std::path::Path>,
+    ephemeral: bool,
+    verify_policy: &liminika_adapter::IntegrityPolicy,
+    key_file: Option<&std::path::Path>,
+    hash_only: bool,
+) -> Result<CliBakeSpaceSummary, Box<dyn std::error::Error>> {
+    use liminika_adapter::{
+        HostSpaceRuntime, LmnkPackageOwned, SigningKeyPair, SpaceArtifactKind, SpaceRuntimeError,
+        attach_lmnkc_content_hash, sign_lmnkc_container, validate_container_extension_policy,
+        validate_local_output_path,
+    };
+    use liminika_core::foundation::Pod;
+    use liminika_core::liminal::LiminalSpaceMap;
+    use liminika_core::runtime::{
+        LMNK_CONTAINER_FLAG_COMPILED_CACHE, LMNK_CONTAINER_FLAG_LOCAL,
+        LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_SPACE_MAP, LmnkContainerView, LmnkSectionInput,
+        required_container_byte_len, write_container_sections_to_bytes,
+    };
+
+    validate_local_output_path(dst_path)?;
+    if ephemeral {
+        return Err(SpaceRuntimeError::EphemeralPersistenceDenied.into());
+    }
+    let dst_kind = SpaceArtifactKind::from_path_extension(dst_path).ok_or_else(|| {
+        format!(
+            "Stage B `bake` output must end with .lmnkc or .lmnkl (got '{}')",
+            dst_path.display()
+        )
+    })?;
+    if !matches!(
+        dst_kind,
+        SpaceArtifactKind::CompiledCache | SpaceArtifactKind::LocalOverlay
+    ) {
+        return Err(format!(
+            "Stage B `bake` output must be .lmnkc or .lmnkl (got '.{}')",
+            dst_kind.extension_str()
+        )
+        .into());
+    }
+
+    let base_map: LiminalSpaceMap = if is_lmnkp_path(src_path) {
+        let pkg = LmnkPackageOwned::load_from_path(src_path)?;
+        let view = pkg.view()?;
+        let _ = view.verify_integrity(verify_policy)?;
+        if let Some(smap_bytes) = view.space_map_lmnkd()? {
+            let smap_view = LmnkContainerView::parse(smap_bytes)
+                .map_err(|s| format!("embedded space_map.lmnkd failed parse: {s}"))?;
+            validate_container_extension_policy(SpaceArtifactKind::ImmutableData, &smap_view)?
+                .ok_or("embedded space_map.lmnkd missing LMNK_SECTION_SPACE_MAP")?
+        } else if let Some(src_bytes) = view.source_lmnk() {
+            let src_str = std::str::from_utf8(src_bytes)?;
+            let rt = HostSpaceRuntime::from_dsl_str(src_str)?;
+            rt.ensure_persistable()?;
+            *rt.map()
+        } else {
+            return Err("input .lmnkp contains neither space_map.lmnkd nor source.lmnk".into());
+        }
+    } else if src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lmnk"))
+    {
+        let raw_dsl = std::fs::read_to_string(src_path)?;
+        let rt = HostSpaceRuntime::from_dsl_str(&raw_dsl)?;
+        rt.ensure_persistable()?;
+        *rt.map()
+    } else {
+        let raw = read_bounded_artifact(src_path)?;
+        let view = LmnkContainerView::parse(&raw).map_err(|s| {
+            format!(
+                "source container '{}' failed parse: {s}",
+                src_path.display()
+            )
+        })?;
+        if let Some(src_kind) = SpaceArtifactKind::from_path_extension(src_path) {
+            let _ = validate_container_extension_policy(src_kind, &view)?;
+        }
+        view.read_space_map()
+            .ok_or("source container missing LMNK_SECTION_SPACE_MAP")?
+    };
+
+    let active_map = if let Some(ov_path) = local_overlay_path {
+        let ov_map = HostSpaceRuntime::load_space_map_from_container_path(
+            ov_path,
+            SpaceArtifactKind::LocalOverlay,
+        )?
+        .ok_or("local overlay .lmnkl missing LMNK_SECTION_SPACE_MAP")?;
+        if ov_map.public_base_crc32 != base_map.public_base_crc32 {
+            return Err(format!(
+                "local overlay public_base_crc32 mismatch: base=0x{:08X} overlay=0x{:08X}",
+                base_map.public_base_crc32, ov_map.public_base_crc32
+            )
+            .into());
+        }
+        ov_map
+    } else {
+        base_map
+    };
+
+    let target_geom = resolve_cli_rope_geometry(profile)?;
+    let model_fingerprint = liminika_adapter::LmnkTimeline::geometry_fingerprint(&target_geom);
+    let profile_meta = format!(
+        "profile={profile};fp=0x{model_fingerprint:016x};layers={};heads={};head_dim={};rotary_dim={}\n",
+        target_geom.num_layers,
+        target_geom.num_q_heads,
+        target_geom.head_dim,
+        target_geom.rotary_dim
+    );
+
+    let container_flags = match dst_kind {
+        SpaceArtifactKind::LocalOverlay => LMNK_CONTAINER_FLAG_LOCAL,
+        SpaceArtifactKind::CompiledCache => {
+            if active_map.local_space_mask != 0 {
+                LMNK_CONTAINER_FLAG_COMPILED_CACHE | LMNK_CONTAINER_FLAG_LOCAL
+            } else {
+                LMNK_CONTAINER_FLAG_COMPILED_CACHE
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let sections = [
+        LmnkSectionInput {
+            kind: LMNK_SECTION_SPACE_MAP,
+            flags: 0,
+            payload: active_map.as_bytes(),
+        },
+        LmnkSectionInput {
+            kind: LMNK_SECTION_RECALL_METADATA,
+            flags: 0,
+            payload: profile_meta.as_bytes(),
+        },
+    ];
+    let req = required_container_byte_len(&sections)
+        .map_err(|s| format!("baked space container sizing failed: {s}"))?;
+    let mut raw_out = vec![0_u8; req];
+    let written =
+        write_container_sections_to_bytes(container_flags, 1_774_900_000, &sections, &mut raw_out)
+            .map_err(|s| format!("baked space container write failed: {s}"))?;
+    raw_out.truncate(written);
+
+    let final_bytes = if let Some(kf) = key_file {
+        let kp = SigningKeyPair::read_seed_hex_file(kf)?;
+        sign_lmnkc_container(&raw_out, &kp)?
+    } else if hash_only {
+        attach_lmnkc_content_hash(&raw_out)?
+    } else {
+        raw_out
+    };
+
+    if let Some(parent) = dst_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dst_path, &final_bytes)?;
+
+    Ok(CliBakeSpaceSummary {
+        written_bytes: final_bytes.len(),
+        model_fingerprint,
+        public_base_crc32: active_map.public_base_crc32,
+        active_map_crc32: active_map.active_map_crc32,
+        container_flags,
+    })
 }
 
 /// Parses a sectioned evaluation fixture and compiles its attractors into a portable `.lmnkc`

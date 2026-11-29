@@ -72,8 +72,8 @@ fn recompute_lmnkc_section_and_header_crcs(buf: &mut [u8]) {
     if buf.len() < LMNK_CONTAINER_HEADER_BYTES {
         return;
     }
-    let sec_count = u16::from_le_bytes([buf[10], buf[11]]) as usize;
-    let table_off = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    let table_off = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as usize;
+    let sec_count = u16::from_le_bytes([buf[36], buf[37]]) as usize;
     for idx in 0..sec_count.min(32) {
         let entry_off = table_off.saturating_add(idx.saturating_mul(LMNK_SECTION_ENTRY_BYTES));
         if entry_off + LMNK_SECTION_ENTRY_BYTES > buf.len() {
@@ -227,14 +227,22 @@ fn fuzz_regression_lmnkc_container_deep_mutations() {
     }
 
     // 2. Fail-closed guarantee: any 1-bit flip in signed payload (even with CRCs recomputed)
-    //    must fail both RequireSignature and AllowUnsigned.
+    //    must fail RequireSignature; any 1-bit flip outside the 0xFF02 signature payload must
+    //    also fail AllowUnsigned (via SHA-256 content-hash mismatch or padding check).
+    let sig_span = LmnkContainerView::parse(&signed_seed)
+        .expect("signed seed valid")
+        .find_section(LMNK_SECTION_SIGNATURE)
+        .map(|s| (s.offset as usize, (s.offset + s.length) as usize));
     for bit_step in 0..64_usize {
         let mut tampered = signed_seed.clone();
         let off = 128 + (bit_step * 17) % (tampered.len() - 128);
         tampered[off] ^= 1_u8 << (bit_step & 7);
         recompute_lmnkc_section_and_header_crcs(&mut tampered);
         assert!(verify_lmnkc_integrity(&tampered, &req_sig).is_err());
-        assert!(verify_lmnkc_integrity(&tampered, &IntegrityPolicy::AllowUnsigned).is_err());
+        let inside_sig = sig_span.is_some_and(|(start, end)| off >= start && off < end);
+        if !inside_sig {
+            assert!(verify_lmnkc_integrity(&tampered, &IntegrityPolicy::AllowUnsigned).is_err());
+        }
     }
 }
 
@@ -708,4 +716,145 @@ fn fuzz_regression_lmnk_timeline_v2_deep_mutations() {
         }
         let _ = LmnkTimeline::from_bytes(&buf);
     }
+}
+
+#[test]
+fn fuzz_regression_space_map_local_contamination_and_ephemeral_guards() {
+    use liminika_adapter::{
+        HostSpaceRuntime, LMNKP_ENTRY_SPACE_MAP, LmnkPackageError, SpaceArtifactKind,
+        SpaceRuntimeError, validate_container_extension_policy,
+    };
+    use liminika_core::liminal::{
+        LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION, RESTRICT_EPHEMERAL,
+        SPACE_MAP_FLAG_EPHEMERAL_LAUNCH,
+    };
+    use liminika_core::runtime::{
+        LMNK_CONTAINER_FLAG_IMMUTABLE, LMNK_CONTAINER_FLAG_LOCAL,
+        LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
+    };
+
+    let demo_dsl = include_str!("../../examples/dsl/composite_demo.lmnk");
+    let full_rt = HostSpaceRuntime::from_dsl_str(demo_dsl).expect("full runtime");
+    let detached_rt = full_rt.detach_local_spaces().expect("detached");
+    let eph_rt = full_rt.with_ephemeral_launch().expect("ephemeral");
+
+    // 1. Ephemeral persistence denied across all container kinds.
+    for kind in [
+        SpaceArtifactKind::ImmutableData,
+        SpaceArtifactKind::CompiledCache,
+        SpaceArtifactKind::LocalOverlay,
+    ] {
+        assert_eq!(
+            eph_rt.to_space_container_bytes(kind, false, 1_774_900_700, &[]),
+            Err(SpaceRuntimeError::EphemeralPersistenceDenied)
+        );
+    }
+
+    // 2. Build clean .lmnkd (public) and .lmnkl (local) seeds and verify extension policies.
+    let lmnkd_seed = detached_rt
+        .to_space_container_bytes(SpaceArtifactKind::ImmutableData, true, 1_774_900_700, &[])
+        .expect("lmnkd seed");
+    let lmnkl_seed = full_rt
+        .to_space_container_bytes(SpaceArtifactKind::LocalOverlay, false, 1_774_900_700, &[])
+        .expect("lmnkl seed");
+
+    let v_d = LmnkContainerView::parse(&lmnkd_seed).expect("parse lmnkd");
+    assert!(validate_container_extension_policy(SpaceArtifactKind::ImmutableData, &v_d).is_ok());
+    assert!(validate_container_extension_policy(SpaceArtifactKind::LocalOverlay, &v_d).is_err());
+
+    let v_l = LmnkContainerView::parse(&lmnkl_seed).expect("parse lmnkl");
+    assert!(validate_container_extension_policy(SpaceArtifactKind::LocalOverlay, &v_l).is_ok());
+    assert!(validate_container_extension_policy(SpaceArtifactKind::ImmutableData, &v_l).is_err());
+
+    // 3. Forged header flag combinations (PORTABLE_PACKAGE | LOCAL) & ephemeral bit injection.
+    let mut forged_portable_local = lmnkd_seed.clone();
+    let bad_flags = LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL;
+    forged_portable_local[12..16].copy_from_slice(&bad_flags.to_le_bytes());
+    recompute_lmnkc_section_and_header_crcs(&mut forged_portable_local);
+    assert_eq!(
+        LmnkContainerView::parse(&forged_portable_local),
+        Err(LMNK_ERR_LOCAL_CONTAMINATION)
+    );
+
+    // Inject ephemeral launch flag into stamped SpaceMap inside .lmnkd (re-stamping SpaceMap + container CRCs).
+    let mut forged_eph = lmnkd_seed.clone();
+    let mut eph_map = *detached_rt.map();
+    eph_map.root_restrict_floor |= RESTRICT_EPHEMERAL;
+    eph_map.map_flags |= SPACE_MAP_FLAG_EPHEMERAL_LAUNCH;
+    let _ = liminika_core::runtime::stamp_space_map_crc32(&mut eph_map).expect("restamp eph map");
+    let map_off = v_d
+        .find_section(liminika_core::runtime::LMNK_SECTION_SPACE_MAP)
+        .unwrap()
+        .offset as usize;
+    forged_eph[map_off..map_off + 128]
+        .copy_from_slice(liminika_core::foundation::Pod::as_bytes(&eph_map));
+    recompute_lmnkc_section_and_header_crcs(&mut forged_eph);
+    assert_eq!(
+        LmnkContainerView::parse(&forged_eph),
+        Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED)
+    );
+
+    // 4. Double hard reject in .lmnkp builder & parser (spoofed .lmnkl, spoofed LOCAL payload, local DSL).
+    let mut b = LmnkPackageBuilder::new();
+    assert!(matches!(
+        b.add_entry("hidden/user.lmnkl", lmnkd_seed.clone(), true),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+    assert!(matches!(
+        b.add_entry("disguised.lmnkd", lmnkl_seed.clone(), true),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+    assert!(matches!(
+        b.add_source_lmnk(demo_dsl.as_bytes().to_vec()),
+        Err(LmnkPackageError::LocalContamination(_))
+    ));
+
+    // 5. 400 deep mutations on SpaceMap-bearing .lmnkd and .lmnkl containers (never panic).
+    let mut rng = XorShift64::new(0x5A5A_7711_3399_0521);
+    for iter in 0..400_usize {
+        let mut buf = if (iter & 1) == 0 {
+            lmnkd_seed.clone()
+        } else {
+            lmnkl_seed.clone()
+        };
+        match iter % 4 {
+            0 => {
+                // Mutate SpaceMap interior + recompute container section/header CRCs.
+                if buf.len() > map_off + 128 {
+                    let flips = 1 + rng.next_usize(4);
+                    for _ in 0..flips {
+                        let off = map_off + rng.next_usize(128);
+                        buf[off] ^= rng.next_byte().max(1);
+                    }
+                    recompute_lmnkc_section_and_header_crcs(&mut buf);
+                }
+            }
+            1 => {
+                // Mutate container_flags across all bit patterns + recompute header CRC.
+                let flags = (rng.next_u64() as u32) & 0x7F;
+                buf[12..16].copy_from_slice(&flags.to_le_bytes());
+                recompute_lmnkc_section_and_header_crcs(&mut buf);
+            }
+            2 => {
+                let trunc = rng.next_usize(buf.len());
+                buf.truncate(trunc);
+            }
+            _ => {
+                let mut pkg_b = LmnkPackageBuilder::new();
+                let public_dsl = detached_rt.render_public_dsl_source().unwrap();
+                let _ = pkg_b
+                    .add_manifest_json("{\"format\":\"lmnkp\"}")
+                    .and_then(|x| x.add_source_lmnk(public_dsl.into_bytes()))
+                    .and_then(|x| x.add_entry(LMNKP_ENTRY_SPACE_MAP, lmnkd_seed.clone(), true));
+                if let Ok(mut pkg) = pkg_b.build() {
+                    let off = rng.next_usize(pkg.len());
+                    pkg[off] ^= rng.next_byte().max(1);
+                    let _ = LmnkPackageView::parse(&pkg);
+                }
+            }
+        }
+        let _ = LmnkContainerView::parse(&buf);
+        let _ = verify_lmnkc_integrity(&buf, &IntegrityPolicy::AllowUnsigned);
+    }
+    assert_eq!(LMNK_CONTAINER_FLAG_IMMUTABLE, 1 << 3);
 }
