@@ -9,22 +9,25 @@ use crate::drivers::{
     EntropyController, EnvelopeBounds, EnvelopeFeedback, EnvelopeState, SpinePinSnapshot,
     SystemPressureReading, SystemSpineState, TokenBypassObservation,
 };
+use crate::foundation::{AlignedSlice16, AlignedSliceMut16, load_q7_words_64};
+#[cfg(test)]
 use crate::foundation::{
-    AlignedSlice16, AlignedSliceMut16, SWAR_SPLAT_BYTE_64, branchless_clamp_f32,
-    branchless_flush_subnormal_f32, branchless_min_f32, branchless_q7_inhibit_words_64,
-    branchless_relu_f32, coherence_from_word_arrays_with_both_uniform_flags_64,
-    fast_inv_pos_normal_f32, is_word_array_uniform_64, load_q7_words_64,
-    swar_slerp_words_with_uniform_flag_64, swar_words_equal_64, swar_words_nonzero_64,
+    SWAR_SPLAT_BYTE_64, branchless_clamp_f32, branchless_flush_subnormal_f32, branchless_min_f32,
+    branchless_q7_inhibit_words_64, branchless_relu_f32,
+    coherence_from_word_arrays_with_both_uniform_flags_64, fast_inv_pos_normal_f32,
+    is_word_array_uniform_64, swar_slerp_words_with_uniform_flag_64, swar_words_equal_64,
+    swar_words_nonzero_64,
 };
+#[cfg(test)]
+use crate::liminal::DEFAULT_ENTROPY_EPS;
 use crate::liminal::{
-    BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_KNOWN_FLAGS, BoundaryPulse, BoundarySignal, CUT_ORIGIN_FROM_BOUNDARY,
-    CUT_PHASE_ACTIVE, CUT_PHASE_BOTTOM, CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED,
-    CUT_REGION_EXTERIOR, CUT_REGION_INTERIOR, CUT_REGION_SHARED, CUT_REGION_UNMARKED,
-    DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS,
-    MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY, PULSE_KNOWN_FLAGS, PULSE_TRIGGER_ANTI_WINDUP,
-    PULSE_TRIGGER_NONE, PhaseQ7, RuntimeConfig, pack_cut_state_code,
+    BoundaryPulse, CUT_ORIGIN_FROM_BOUNDARY, CUT_PHASE_ACTIVE, CUT_PHASE_BOTTOM,
+    CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED, CUT_REGION_EXTERIOR, CUT_REGION_INTERIOR,
+    CUT_REGION_SHARED, CUT_REGION_UNMARKED, LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8,
+    MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY, PULSE_KNOWN_FLAGS,
+    PULSE_TRIGGER_ANTI_WINDUP, PULSE_TRIGGER_NONE, PhaseQ7, RuntimeConfig, branchless_select_u8,
+    pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 use crate::runtime::gateway::{
@@ -33,10 +36,11 @@ use crate::runtime::gateway::{
 use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
 use crate::runtime::telemetry::{CoreTelemetryBank, CoreTelemetrySnapshot, TelemetryCapturePolicy};
 use crate::stigmergy::{
-    ContrastivePhaseBloomFilter, LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
-    PhaseSteeringEngine, PointerTrail, SandboxLifecycleEvent, StigmergicSubstrate,
-    StigmergicThresholds, trail_phase_words_ref,
+    ContrastivePhaseBloomFilter, LedgerSlot, OverlapDiscoveryReport, PhaseSteeringEngine,
+    SandboxLifecycleEvent, StigmergicSubstrate, StigmergicThresholds,
 };
+#[cfg(test)]
+use crate::stigmergy::{MAX_ATTRACTOR_PULL_FORCE, PointerTrail, trail_phase_words_ref};
 
 /// Geometry and threshold parameters for [`RuntimeContext::rebind_phase_and_substrate`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -363,21 +367,22 @@ impl RuntimeContext {
     pub fn step_envelope(
         &mut self,
         bounds: &EnvelopeBounds,
-        signal: &BoundarySignal,
+        pulse: &BoundaryPulse,
+        irreversible_intent: bool,
     ) -> EnvelopeFeedback {
-        let fb = self.envelope.step(bounds, signal);
+        let fb = self.envelope.step(bounds, pulse, irreversible_intent);
         self.apply_envelope_anti_windup(&fb);
-        let trigger = if fb.breach_mask != 0 || fb.contraction_q7 < 128 {
-            PULSE_TRIGGER_ANTI_WINDUP
-        } else {
-            PULSE_TRIGGER_NONE
-        };
-        self.last_boundary_pulse = BoundaryPulse::from_boundary_signal(
-            signal,
-            fb.contraction_q7,
-            self.distortion_tension.tension_q7,
-            trigger,
+        let trigger = branchless_select_u8(
+            (fb.breach_mask != 0) | (fb.contraction_q7 < 128),
+            PULSE_TRIGGER_ANTI_WINDUP,
+            PULSE_TRIGGER_NONE,
         );
+        let mut recorded = *pulse;
+        recorded.contraction_q7 = fb.contraction_q7.min(128);
+        recorded.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
+        recorded.trigger_code = trigger;
+        recorded.reserved = [0; 2];
+        self.last_boundary_pulse = recorded;
         fb
     }
 
@@ -482,48 +487,6 @@ impl RuntimeContext {
         pulse.pulse_flags = pulse_flags;
         pulse.reserved = [0; 2];
         pulse
-    }
-
-    /// Emits a 32-byte domain-agnostic [`BoundarySignal`] summarizing this context's live
-    /// [`LacunaPartition8`], [`EnvelopeState`], dominant lane, and caller-supplied metrics.
-    #[inline]
-    #[must_use]
-    pub fn emit_boundary_signal(
-        &self,
-        pressure_q15: u16,
-        chatter_q7: u8,
-        epoch_id: u32,
-        flags: u8,
-    ) -> BoundarySignal {
-        let clamped_pressure = pressure_q15.min(32_768);
-        let delta_q15 = clamped_pressure
-            .abs_diff(self.envelope.last_pressure_q15)
-            .min(32_768);
-        let mut sig = BoundarySignal::from_partition(
-            self.last_lacuna_partition,
-            clamped_pressure,
-            delta_q15,
-            chatter_q7,
-            epoch_id,
-        );
-        sig.contraction_q7 = self.envelope.contraction_q7;
-        sig.dominant_lane = (self.find_dominant_domain().0 as u8) & 0x07;
-        let explicit_obs = (!sig.is_fault())
-            && !self.last_lacuna_partition.is_unobserved_aperture_zero()
-            && self.envelope.unobserved_locked == 0
-            && (clamped_pressure > 0 || chatter_q7 > 0);
-        let obs_flag = if explicit_obs {
-            BOUNDARY_SIGNAL_FLAG_OBSERVED
-        } else {
-            0
-        };
-        let irrev_flag = if self.envelope.irreversible_step_lock != 0 {
-            BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT
-        } else {
-            0
-        };
-        sig.signal_flags |= (flags & BOUNDARY_SIGNAL_KNOWN_FLAGS) | obs_flag | irrev_flag;
-        sig
     }
 
     /// Returns the most recent branchless [`LacunaPartition8`].
@@ -1056,6 +1019,7 @@ impl RuntimeContext {
     /// Evaluates the multi-domain attractor superposition plus `self.substrate.slot_phase_bank`
     /// directly in 8 register-resident `u64` SWAR words (`0` intermediate 64-byte stack buffers
     /// or store-reload round-trips).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn evaluate_multi_domain_superposition_words(

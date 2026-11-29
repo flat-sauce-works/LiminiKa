@@ -395,6 +395,7 @@ impl CausalLmModel {
                                 probe_frame: st.probe_frame,
                                 phase_clamp_override: st.phase_clamp_override,
                                 random_push_seed: st.random_push_seed,
+                                prefill_initial_entropy: st.prefill_initial_entropy,
                             })
                         })
                     }

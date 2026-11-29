@@ -391,11 +391,8 @@ pub unsafe extern "C" fn lmnk_envelope_step(
             p.bounds
         };
 
-        let mut sig = p.pulse.to_boundary_signal();
-        if (p.flags & LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT) != 0 {
-            sig = sig.with_irreversible_intent(true);
-        }
-        *out = state.step(&eff_bounds, &sig);
+        let irrev = (p.flags & LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT) != 0;
+        *out = state.step(&eff_bounds, &p.pulse, irrev);
         Ok(LMNK_OK)
     })
 }

@@ -3,7 +3,7 @@
 
 //! Level 3 (`Drivers`): Three mutually isolated execution driver siblings (`spine`, `ego`,
 //! `envelope`) mediating homeostatic convergence, intentional deviation, and bounded safety
-//! constraints through [`DistortionTension`] (`32 B`) and Lv.0 [`crate::liminal::BoundarySignal`].
+//! constraints through [`DistortionTension`] (`32 B`) and Lv.0 [`crate::liminal::BoundaryPulse`].
 //! `spine`, `ego`, and `envelope` never import one another.
 //!
 //! Depends strictly on `core`, [`crate::liminal`], [`crate::foundation`], and [`crate::stigmergy`].

@@ -165,7 +165,6 @@ pub(crate) fn parse_circuit_mode<'a>(
 pub(crate) enum EgoProfileMode {
     Custom,
     Preset(LiminalEgoPreset),
-    NaturalLanguage(String),
 }
 
 pub(crate) fn parse_ego_mode<'a>(args: impl IntoIterator<Item = &'a str>) -> EgoProfileMode {
@@ -183,10 +182,6 @@ pub(crate) fn parse_ego_mode<'a>(args: impl IntoIterator<Item = &'a str>) -> Ego
             if val.eq_ignore_ascii_case("high") {
                 return EgoProfileMode::Preset(LiminalEgoPreset::High);
             }
-            if let Some(desc) = val.strip_prefix("desc:") {
-                return EgoProfileMode::NaturalLanguage(desc.to_string());
-            }
-            return EgoProfileMode::NaturalLanguage(val.to_string());
         }
     }
     EgoProfileMode::Custom
@@ -196,7 +191,6 @@ pub(crate) fn apply_ego_mode(adapter: &mut ModelSteeringAdapter, mode: &EgoProfi
     match mode {
         EgoProfileMode::Custom => adapter.configure_ego_from_preset(LiminalEgoPreset::Custom),
         EgoProfileMode::Preset(p) => adapter.configure_ego_from_preset(*p),
-        EgoProfileMode::NaturalLanguage(desc) => adapter.configure_ego_from_natural_language(desc),
     }
 }
 

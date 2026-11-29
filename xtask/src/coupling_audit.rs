@@ -31,7 +31,7 @@ const CORE_PRIMITIVE_WORDS: &[&str] = &[
     "Indivisible",
     "SystemSpineState",
     "EnvelopeState",
-    "BoundarySignal",
+    "BoundaryPulse",
     "DistortionTension",
     "EgoDifferentialNet",
     "CoreTelemetryBank",

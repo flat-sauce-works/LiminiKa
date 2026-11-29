@@ -474,7 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let path = positional.into_iter().next().ok_or(
-            "usage: liminika verify <file.lmnkc|file.lmnkp> [--pubkey <file|hex>] [--require-hash]",
+            "usage: liminika verify <file.lmnkc|.lmnkd|.lmnkl|.lmnkp> [--pubkey <file|hex>] [--require-hash]",
         )?;
         let policy = build_integrity_policy(pubkey_arg.as_deref(), require_hash)?;
         let report = run_verify_artifact(std::path::Path::new(&path), &policy)?;
@@ -504,10 +504,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut pos_iter = positional.into_iter();
         let src = pos_iter.next().ok_or(
-            "usage: liminika sign <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> (--key <secret_file> | --hash-only)",
+            "usage: liminika sign <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst> (--key <secret_file> | --hash-only)",
         )?;
         let dst = pos_iter.next().ok_or(
-            "usage: liminika sign <src.lmnkc|src.lmnkp> <dst.lmnkc|dst.lmnkp> (--key <secret_file> | --hash-only)",
+            "usage: liminika sign <src.lmnkc|.lmnkd|.lmnkl|.lmnkp> <dst> (--key <secret_file> | --hash-only)",
         )?;
         if hash_only && key_path.is_some() {
             return Err("cannot combine --key and --hash-only".into());

@@ -23,12 +23,13 @@
 //!   widest threshold mask (`THRESHOLD_STIGMERGY_WIDE`).
 //! - **Level 3 — `drivers` ([`crate::drivers`])**: Three mutually isolated driver siblings —
 //!   `spine` (`SystemSpineState`, `EntropyController`, `AnonymousComputePool`), `ego`
-//!   (`EgoDifferentialNet`, `LiminalEgoState`), and `envelope` (`EnvelopeState`,
-//!   `EnvelopeBounds`, `EnvelopeFeedback`) — mediated via `DistortionTension` / `BoundarySignal`.
+//!   (`EgoDifferentialNet`, `LiminalEgoState`, `EgoSymmetryConfig`), and `envelope`
+//!   (`EnvelopeState`, `EnvelopeBounds`, `EnvelopeFeedback`) — mediated via `DistortionTension` /
+//!   `BoundaryPulse`.
 //! - **Level 4 — `runtime` ([`crate::runtime`])**: Single orchestrator facade (`RuntimeContext`,
 //!   `#[repr(C, align(64))]`, caller-owned `in_place` initialization), Manifold Gateway
 //!   (`ManifoldGatewaySignal`, `GatewayFrame`), Latent Horizon (`LatentHorizonSlot`),
-//!   `.lmnk` snapshot storage, telemetry, and the C11/C++20 `v0.4.0` (`lmnk_*`) C-ABI firewall (`abi`).
+//!   `.lmnk` snapshot storage, telemetry, and the C11/C++20 `v0.5.0` (`lmnk_*`) C-ABI firewall (`abi`).
 //!
 //! # Core Mathematical & Systems Design Principles
 //! 1. **Sequential Conditional Transition Probability x Attention Phase Interference**:
@@ -96,13 +97,10 @@ pub use crate::runtime::abi;
 // ===================================================================
 
 pub use crate::liminal::{
-    AbstractDomain, Activatable, Active, AttributionTag, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT,
-    BOUNDARY_SIGNAL_FLAG_FAULT, BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT,
-    BOUNDARY_SIGNAL_FLAG_OBSERVED, BOUNDARY_SIGNAL_FLAG_STATIONARY_READY,
-    BOUNDARY_SIGNAL_KNOWN_FLAGS, BitCut, BitCut8, BitCut32, BitCut64, Bottom, BoundarySignal,
-    BoundaryViolation, BridgedDiscovery, Cuttable, DEFAULT_ENTROPY_EPS, Definite, DriverKind,
-    EpistemicRegime, Exterior, FromBoundary, FromDelta, Groundable, Grounded, GroundedOrigin,
-    HEADS_PER_STIGMERGIC_GRANULE, HOST_IMMUTABLE_PINNED_COMPUTE_MASK, Indivisible,
+    AbstractDomain, Activatable, Active, AttributionTag, BitCut, BitCut8, BitCut32, BitCut64,
+    Bottom, BoundaryPulse, BoundaryViolation, BridgedDiscovery, Cuttable, DEFAULT_ENTROPY_EPS,
+    Definite, DriverKind, EpistemicRegime, Exterior, FromBoundary, FromDelta, Groundable, Grounded,
+    GroundedOrigin, HEADS_PER_STIGMERGIC_GRANULE, HOST_IMMUTABLE_PINNED_COMPUTE_MASK, Indivisible,
     IndivisiblePhase, Interior, LMNK_ABI_COMPAT_MASK, LMNK_ABI_COMPAT_VERSION_HEX,
     LMNK_ABI_VERSION_CSTR, LMNK_ABI_VERSION_HEX, LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR,
     LMNK_ABI_VERSION_PATCH, LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT,
@@ -260,8 +258,8 @@ pub use crate::drivers::{
     ENVELOPE_FLAG_RECOVERY_ACTIVE, ENVELOPE_LOCK_EMA_PAUSED, ENVELOPE_LOCK_FAULT_ISOLATED,
     ENVELOPE_LOCK_IRREVERSIBLE, ENVELOPE_LOCK_UNOBSERVED, EgoDifferentialNet, EgoIntentAxes,
     EntropyController, EntropyState, EnvelopeBounds, EnvelopeFeedback, EnvelopeState,
-    FrameDirective, FrameKind, IntentCueCounts, LacunaPointerInput, LiminalEgoPreset,
-    LiminalEgoState, PFrameColdMeta, PFrameRoutingMeta, SPINE_BYPASS_VETO_GUARD_ACTIVE,
+    FrameDirective, FrameKind, LacunaPointerInput, LiminalEgoPreset, LiminalEgoState,
+    PFrameColdMeta, PFrameRoutingMeta, SPINE_BYPASS_VETO_GUARD_ACTIVE,
     SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_BYPASS_VETO_NONE, SPINE_BYPASS_VETO_PINNED_LOCK,
     SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_CONTROL_FLAG_PRE_BYPASS_ENABLED,
     SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID, SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT,

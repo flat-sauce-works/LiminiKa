@@ -5,8 +5,8 @@
 //! mutually isolated from all sibling drivers.
 //!
 //! Owns immutable host pin floors, bounded pressure/chatter/exterior contraction, calm recovery,
-//! and fail-closed `Lacuna::Undefined` isolation over 32-byte [`BoundarySignal`] packets using
-//! strictly branchless `0 alloc`, `0 fdiv` integer arithmetic.
+//! and fail-closed `Lacuna::Undefined` isolation over unified 64-byte [`BoundaryPulse`] packets
+//! using strictly branchless `0 alloc`, `0 fdiv` integer arithmetic.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -17,10 +17,9 @@ use core::mem::{align_of, offset_of, size_of};
 
 use crate::foundation::{ACTION_MODE_PHASE_REPULSE, ATTRACTOR_SLOT_ID_MASK, Pod};
 use crate::liminal::{
-    AttributionTag, BitCut8, BitCut32, BoundaryPulse, BoundarySignal,
-    HOST_IMMUTABLE_PINNED_COMPUTE_MASK, PULSE_FLAG_FAULT, PrimitiveKind,
-    THRESHOLD_CONTRADICTION_GUARD, THRESHOLD_SYSTEM_CONSTRAINT, branchless_select_i32,
-    branchless_select_u8, branchless_select_u16, branchless_select_u32,
+    AttributionTag, BitCut8, BitCut32, BoundaryPulse, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
+    PULSE_FLAG_FAULT, PrimitiveKind, THRESHOLD_CONTRADICTION_GUARD, THRESHOLD_SYSTEM_CONSTRAINT,
+    branchless_select_i32, branchless_select_u8, branchless_select_u16, branchless_select_u32,
 };
 use crate::stigmergy::{ATTRACTOR_SLOT_REPULSION, ATTRACTOR_SLOT_SYSTEM_BASELINE};
 
@@ -499,7 +498,12 @@ impl EnvelopeState {
     /// - Violation-free observed steps recover `contraction_q7` monotonically up to `128`.
     #[inline]
     #[must_use]
-    pub fn step(&mut self, bounds: &EnvelopeBounds, signal: &BoundarySignal) -> EnvelopeFeedback {
+    pub fn step(
+        &mut self,
+        bounds: &EnvelopeBounds,
+        pulse: &BoundaryPulse,
+        irreversible_intent: bool,
+    ) -> EnvelopeFeedback {
         let compute_floor = self.baseline_pinned_compute_mask
             | bounds.immutable_compute_pin_mask
             | HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
@@ -509,19 +513,20 @@ impl EnvelopeState {
         self.pinned_slot_mask |= bounds.immutable_slot_pin_mask;
         self.pinned_action_mode_mask |= bounds.immutable_action_pin_mask;
 
-        let is_undefined = signal.is_fault();
+        let pressure_q15 = pulse.pressure_q15.min(32_768);
+        let chatter_q7 = pulse.chatter_q7.min(128);
+        let is_undefined = pulse.is_fault();
         let pressure_breach =
-            (bounds.pressure_ceiling_q15 > 0) & (signal.pressure_q15 > bounds.pressure_ceiling_q15);
-        let chatter_breach =
-            (bounds.max_chatter_q7 > 0) & (signal.chatter_q7 > bounds.max_chatter_q7);
-        let exterior_breach = signal.has_exterior_alert();
+            (bounds.pressure_ceiling_q15 > 0) & (pressure_q15 > bounds.pressure_ceiling_q15);
+        let chatter_breach = (bounds.max_chatter_q7 > 0) & (chatter_q7 > bounds.max_chatter_q7);
+        let exterior_breach = pulse.has_exterior_alert();
 
         let breach_mask = branchless_select_u8(pressure_breach, ENVELOPE_BREACH_PRESSURE, 0)
             | branchless_select_u8(chatter_breach, ENVELOPE_BREACH_CHATTER, 0)
             | branchless_select_u8(exterior_breach, ENVELOPE_BREACH_EXTERIOR, 0)
             | branchless_select_u8(is_undefined, ENVELOPE_BREACH_UNDEFINED_FAULT, 0);
         let any_breach = breach_mask != 0;
-        let unobserved_zero = (!is_undefined) & (!any_breach) & (!signal.is_observed());
+        let unobserved_zero = (!is_undefined) & (!any_breach) & (!pulse.is_observed());
 
         let cur = self.contraction_q7.min(128);
         let min_floor = bounds.min_aperture_q7.min(128);
@@ -530,7 +535,7 @@ impl EnvelopeState {
 
         let dec_raw = cur.saturating_sub(c_gain);
         let contracted_bounded = branchless_select_u8(dec_raw < min_floor, min_floor, dec_raw);
-        let sig_cap = signal.contraction_q7.min(128);
+        let sig_cap = pulse.contraction_q7.min(128);
         let capped_bounded = branchless_select_u8(
             sig_cap < contracted_bounded,
             branchless_select_u8(sig_cap < min_floor, min_floor, sig_cap),
@@ -548,7 +553,7 @@ impl EnvelopeState {
         self.last_pressure_q15 = branchless_select_u16(
             is_undefined | unobserved_zero,
             self.last_pressure_q15,
-            signal.pressure_q15,
+            pressure_q15,
         );
         self.breach_mask = breach_mask;
 
@@ -573,7 +578,7 @@ impl EnvelopeState {
 
         let min_b = bounds.min_baseline_pressure_q15;
         let max_b = bounds.max_baseline_pressure_q15;
-        let obs_lo = branchless_select_u16(signal.pressure_q15 < min_b, min_b, signal.pressure_q15);
+        let obs_lo = branchless_select_u16(pressure_q15 < min_b, min_b, pressure_q15);
         let obs_clamped = branchless_select_u16(obs_lo > max_b, max_b, obs_lo);
 
         let eff_shift = branchless_select_u8(
@@ -581,7 +586,7 @@ impl EnvelopeState {
             DEFAULT_ENVELOPE_EMA_SHIFT,
             bounds.ema_shift.min(MAX_ENVELOPE_EMA_SHIFT),
         );
-        let diff = i32::from(signal.pressure_q15) - i32::from(self.baseline_pressure_q15);
+        let diff = i32::from(pressure_q15) - i32::from(self.baseline_pressure_q15);
         let abs_d = diff.unsigned_abs();
         let half = 1u32 << (eff_shift - 1);
         let mag = (abs_d + half) >> eff_shift;
@@ -607,13 +612,9 @@ impl EnvelopeState {
 
         let lock_flags = self.lock_flags()
             | branchless_select_u8(unobserved_zero, ENVELOPE_LOCK_UNOBSERVED, 0)
-            | branchless_select_u8(
-                signal.is_irreversible_intent(),
-                ENVELOPE_LOCK_IRREVERSIBLE,
-                0,
-            );
+            | branchless_select_u8(irreversible_intent, ENVELOPE_LOCK_IRREVERSIBLE, 0);
 
-        let is_stig = matches!(signal.attribution().primitive(), PrimitiveKind::Stigmergy);
+        let is_stig = matches!(pulse.attribution().primitive(), PrimitiveKind::Stigmergy);
         let attribution_tag = branchless_select_u8(
             is_stig,
             AttributionTag::STIGMERGY_ENVELOPE.raw(),
@@ -681,9 +682,7 @@ impl EnvelopeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::liminal::{
-        BOUNDARY_SIGNAL_FLAG_OBSERVED, DriverKind, evaluate_lacuna_partition_branchless,
-    };
+    use crate::liminal::{DriverKind, PULSE_FLAG_OBSERVED, evaluate_lacuna_partition_branchless};
 
     #[test]
     fn test_envelope_layouts_and_pod_roundtrip() {
@@ -703,8 +702,8 @@ mod tests {
         let state_rt = EnvelopeState::read_unaligned_from(state.as_bytes(), 0).unwrap();
         assert_eq!(state, state_rt);
 
-        let sig = BoundarySignal::new();
-        let fb = state.step(&bounds, &sig);
+        let pulse = BoundaryPulse::zeroed();
+        let fb = state.step(&bounds, &pulse, false);
         let fb_rt = EnvelopeFeedback::read_unaligned_from(fb.as_bytes(), 0).unwrap();
         assert_eq!(fb, fb_rt);
     }
@@ -722,10 +721,10 @@ mod tests {
         let tol = [10u8; 8];
         let calm_obs = [80, 72, 0, 0, 0, 0, 0, 0];
         let lp_calm = evaluate_lacuna_partition_branchless(0x03, &calm_obs, &tol, 40);
-        let sig_calm = BoundarySignal::from_partition(lp_calm, 10_000, 512, 12, 1);
+        let pulse_calm = BoundaryPulse::from_partition(lp_calm, 10_000, 512, 12, 1);
 
         // 1. Nominal observed step keeps contraction at 128 and increments calm_epochs.
-        let fb0 = state.step(&bounds, &sig_calm);
+        let fb0 = state.step(&bounds, &pulse_calm, false);
         assert_eq!(fb0.contraction_q7, 128);
         assert_eq!(fb0.breach_mask, ENVELOPE_BREACH_NONE);
         assert_eq!(fb0.lock_flags, 0);
@@ -740,11 +739,11 @@ mod tests {
         // 2. Pressure + chatter + exterior breach contracts toward min_aperture_q7 floor.
         let ext_obs = [80, 72, 0, 0, 92, 88, 0, 0];
         let lp_ext = evaluate_lacuna_partition_branchless(0x03, &ext_obs, &tol, 40);
-        let mut sig_breach = BoundarySignal::from_partition(lp_ext, 31_000, 4_096, 96, 2);
-        sig_breach.attribution_tag = AttributionTag::STIGMERGY_SYSTEM.raw();
+        let mut pulse_breach = BoundaryPulse::from_partition(lp_ext, 31_000, 4_096, 96, 2);
+        pulse_breach.attribution_tag = AttributionTag::STIGMERGY_SYSTEM.raw();
 
         for _ in 0..8 {
-            let fb = state.step(&bounds, &sig_breach);
+            let fb = state.step(&bounds, &pulse_breach, false);
             assert_eq!(
                 fb.breach_mask,
                 ENVELOPE_BREACH_PRESSURE | ENVELOPE_BREACH_CHATTER | ENVELOPE_BREACH_EXTERIOR
@@ -759,7 +758,7 @@ mod tests {
 
         // 3. Calm recovery climbs smoothly back to 128 while never relaxing pinned masks.
         for _ in 0..20 {
-            let fb = state.step(&bounds, &sig_calm);
+            let fb = state.step(&bounds, &pulse_calm, false);
             assert_eq!(
                 fb.effective_pinned_compute_mask
                     & (0b0010_0100 | HOST_IMMUTABLE_PINNED_COMPUTE_MASK),
@@ -773,8 +772,8 @@ mod tests {
         // 4. Undefined fault fails closed immediately to contraction_q7 == 0 and FAULT_ISOLATED.
         let fault_obs = [80, 0x80, 0, 0, 0, 0, 0, 0];
         let lp_fault = evaluate_lacuna_partition_branchless(0x03, &fault_obs, &tol, 40);
-        let sig_fault = BoundarySignal::from_partition(lp_fault, 25_000, 0, 0, 3);
-        let fb_fault = state.step(&bounds, &sig_fault);
+        let pulse_fault = BoundaryPulse::from_partition(lp_fault, 25_000, 0, 0, 3);
+        let fb_fault = state.step(&bounds, &pulse_fault, false);
         assert_eq!(fb_fault.contraction_q7, 0);
         assert_ne!(fb_fault.breach_mask & ENVELOPE_BREACH_UNDEFINED_FAULT, 0);
         assert_ne!(fb_fault.lock_flags & ENVELOPE_LOCK_FAULT_ISOLATED, 0);
@@ -782,9 +781,9 @@ mod tests {
         // 5. Irreversible intent + latched locks propagate cleanly and reset preserves pin floor.
         state.irreversible_step_lock = 1;
         state.unobserved_locked = 1;
-        let mut sig_irrev = sig_calm.with_irreversible_intent(true);
-        sig_irrev.signal_flags |= BOUNDARY_SIGNAL_FLAG_OBSERVED;
-        let fb_locked = state.step(&bounds, &sig_irrev);
+        let mut pulse_irrev = pulse_calm;
+        pulse_irrev.pulse_flags |= PULSE_FLAG_OBSERVED;
+        let fb_locked = state.step(&bounds, &pulse_irrev, true);
         assert_ne!(fb_locked.lock_flags & ENVELOPE_LOCK_IRREVERSIBLE, 0);
         assert_ne!(fb_locked.lock_flags & ENVELOPE_LOCK_UNOBSERVED, 0);
 
@@ -837,8 +836,8 @@ mod tests {
             ema_shift: 0, // default shift 4 (alpha = 1/16)
             ..EnvelopeBounds::new()
         };
-        let sig_low = BoundarySignal::from_partition(lp_calm, 2_000, 0, 4, 1);
-        let fb_seed = state.step(&bounds, &sig_low);
+        let pulse_low = BoundaryPulse::from_partition(lp_calm, 2_000, 0, 4, 1);
+        let fb_seed = state.step(&bounds, &pulse_low, false);
         assert_eq!(state.baseline_pressure_q15, 6_000);
         assert_ne!(state.envelope_flags & ENVELOPE_FLAG_EMA_INITIALIZED, 0);
         assert_eq!(state.envelope_flags & ENVELOPE_FLAG_EMA_PAUSED, 0);
@@ -846,8 +845,8 @@ mod tests {
         assert_eq!(fb_seed.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);
 
         // 3. Default shift (s = 4 -> 1/16) symmetric integer-shift convergence & upper clamp.
-        let sig_up = BoundarySignal::from_partition(lp_calm, 14_000, 0, 4, 2);
-        let fb_up = state.step(&bounds, &sig_up);
+        let pulse_up = BoundaryPulse::from_partition(lp_calm, 14_000, 0, 4, 2);
+        let fb_up = state.step(&bounds, &pulse_up, false);
         // diff = +8000, (8000 + 8) >> 4 = 500 -> 6500
         assert_eq!(state.baseline_pressure_q15, 6_500);
         assert_eq!(fb_up.lock_flags, state.lock_flags());
@@ -857,16 +856,16 @@ mod tests {
             ema_shift: 2,
             ..bounds
         };
-        let sig_down = BoundarySignal::from_partition(lp_calm, 6_492, 0, 4, 3);
-        let _ = state.step(&fast_bounds, &sig_down);
+        let pulse_down = BoundaryPulse::from_partition(lp_calm, 6_492, 0, 4, 3);
+        let _ = state.step(&fast_bounds, &pulse_down, false);
         // diff = -8, (8 + 2) >> 2 = 2 -> 6498
         assert_eq!(state.baseline_pressure_q15, 6_498);
 
-        let sig_high_calm = BoundarySignal::from_partition(lp_calm, 24_000, 0, 4, 4);
+        let pulse_high_calm = BoundaryPulse::from_partition(lp_calm, 24_000, 0, 4, 4);
         for ep in 5..=40 {
-            let mut s = sig_high_calm;
+            let mut s = pulse_high_calm;
             s.epoch_id = ep;
-            let _ = state.step(&fast_bounds, &s);
+            let _ = state.step(&fast_bounds, &s, false);
         }
         assert_eq!(
             state.baseline_pressure_q15,
@@ -875,8 +874,8 @@ mod tests {
 
         // 4. Pressure breach pauses EMA, resets ema_resume_dwell, and matches lock_flags 100%.
         let frozen_base = state.baseline_pressure_q15;
-        let sig_breach = BoundarySignal::from_partition(lp_calm, 30_000, 0, 4, 41);
-        let fb_breach = state.step(&bounds, &sig_breach);
+        let pulse_breach = BoundaryPulse::from_partition(lp_calm, 30_000, 0, 4, 41);
+        let fb_breach = state.step(&bounds, &pulse_breach, false);
         assert_eq!(state.baseline_pressure_q15, frozen_base);
         assert_eq!(state.ema_resume_dwell, 0);
         assert_ne!(state.envelope_flags & ENVELOPE_FLAG_EMA_PAUSED, 0);
@@ -884,29 +883,29 @@ mod tests {
         assert_eq!(fb_breach.lock_flags, state.lock_flags());
 
         // 5. Calm steps hold EMA paused until dwell == ema_resume_dwell_target (3), then resume.
-        let sig_pull = BoundarySignal::from_partition(lp_calm, 12_000, 0, 4, 42);
-        let fb_d1 = state.step(&bounds, &sig_pull);
+        let pulse_pull = BoundaryPulse::from_partition(lp_calm, 12_000, 0, 4, 42);
+        let fb_d1 = state.step(&bounds, &pulse_pull, false);
         assert_eq!(state.ema_resume_dwell, 1);
         assert_eq!(state.baseline_pressure_q15, frozen_base);
         assert_ne!(fb_d1.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);
         assert_eq!(fb_d1.lock_flags, state.lock_flags());
 
-        let fb_d2 = state.step(&bounds, &sig_pull);
+        let fb_d2 = state.step(&bounds, &pulse_pull, false);
         assert_eq!(state.ema_resume_dwell, 2);
         assert_eq!(state.baseline_pressure_q15, frozen_base);
         assert_ne!(fb_d2.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);
         assert_eq!(fb_d2.lock_flags, state.lock_flags());
 
-        let fb_d3 = state.step(&bounds, &sig_pull);
+        let fb_d3 = state.step(&bounds, &pulse_pull, false);
         assert_eq!(state.ema_resume_dwell, 3);
         assert!(state.baseline_pressure_q15 < frozen_base);
         assert_eq!(fb_d3.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);
         assert_eq!(fb_d3.lock_flags, state.lock_flags());
 
-        // 6. Unobserved & Undefined signals pause EMA and reset dwell without corrupting baseline.
+        // 6. Unobserved & Undefined pulses pause EMA and reset dwell without corrupting baseline.
         let after_resume = state.baseline_pressure_q15;
-        let sig_unobs = BoundarySignal::from_partition(lp_unobs, 0, 0, 0, 45);
-        let fb_unobs = state.step(&bounds, &sig_unobs);
+        let pulse_unobs = BoundaryPulse::from_partition(lp_unobs, 0, 0, 0, 45);
+        let fb_unobs = state.step(&bounds, &pulse_unobs, false);
         assert_eq!(state.baseline_pressure_q15, after_resume);
         assert_eq!(state.ema_resume_dwell, 0);
         assert_ne!(fb_unobs.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);
@@ -915,8 +914,8 @@ mod tests {
             state.lock_flags() & ENVELOPE_LOCK_EMA_PAUSED
         );
 
-        let sig_fault = BoundarySignal::from_partition(lp_fault, 15_000, 0, 0, 46);
-        let fb_fault = state.step(&bounds, &sig_fault);
+        let pulse_fault = BoundaryPulse::from_partition(lp_fault, 15_000, 0, 0, 46);
+        let fb_fault = state.step(&bounds, &pulse_fault, false);
         assert_eq!(state.baseline_pressure_q15, after_resume);
         assert_eq!(state.ema_resume_dwell, 0);
         assert_ne!(fb_fault.lock_flags & ENVELOPE_LOCK_EMA_PAUSED, 0);

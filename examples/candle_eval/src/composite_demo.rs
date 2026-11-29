@@ -9,36 +9,46 @@
 use std::path::Path;
 
 use liminika_adapter::{
-    AttractorRole, BoundaryPulse, CUT_ORIGIN_FROM_DELTA, CUT_PHASE_ACTIVE, CUT_REGION_EXTERIOR,
-    CUT_REGION_UNMARKED, CompositeSlotPhaseAnchor, CompositeStepInput, ContrastiveAnchorBank,
-    ContrastiveAnchorEntry, EgoSymmetryConfig, EnvelopeBounds, HostSpaceRuntime,
+    AdaptiveLayerSelectConfig, AttractorRole, BoundaryPulse, CUT_ORIGIN_FROM_DELTA,
+    CUT_PHASE_ACTIVE, CUT_REGION_EXTERIOR, CUT_REGION_UNMARKED, CompositeSlotPhaseAnchor,
+    CompositeStepInput, ContrastiveAnchorBank, ContrastiveAnchorEntry,
+    DEFAULT_CANDIDATE_BAND_END_RATIO, DEFAULT_CANDIDATE_BAND_START_RATIO,
+    DEFAULT_STARTUP_PRIOR_PROBES, EgoSymmetryConfig, EnvelopeBounds, HostSpaceRuntime,
     ModelSteeringAdapter, PULSE_FLAG_CONFLICT_UNRESOLVED, PULSE_FLAG_ENVELOPE_CLIPPED,
     PULSE_FLAG_EXCESS_VETO, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_INTERVENED, PULSE_FLAG_OBSERVED,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SequenceActivationPooler, SpaceRuntimeError,
-    TokenSequenceEncoder, project_board_pulse_to_steering_anchors, unpack_cut_origin,
-    unpack_cut_phase, unpack_cut_region,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SpaceRuntimeError, TokenSequenceEncoder,
+    TokenSequenceEntry, project_board_pulse_to_steering_anchors, ratio_band_layer_mask,
+    select_adaptive_layer_mask, unpack_cut_origin, unpack_cut_phase, unpack_cut_region,
 };
 use liminika_core::abi::lmnk_q7_t;
 use liminika_core::liminal::MAX_ATTENTION_HEADS;
 use tokenizers::Tokenizer;
 
-use crate::bake::{LmTokenEncoder, argmax, query_nvidia_smi_vram, token_logprob};
+use crate::bake::{
+    LmTokenEncoder, argmax, capture_startup_prior_entries, query_nvidia_smi_vram, token_logprob,
+};
 use crate::cli::EvalCliConfig;
-use crate::eval::{
-    SteerDecodeConfig, compute_top_k_logit_entropy, generate_steered_reply_with_offset,
+use crate::eval::{SteerDecodeConfig, generate_steered_reply_with_offset};
+use crate::eval_common::{
+    measure_baseline_entropies, reset_clean_probe_adapter, resolve_forbidden_token_id,
 };
-use crate::eval_common::{reset_clean_probe_adapter, resolve_forbidden_token_id};
 use crate::metrics::kl_divergence_and_max_abs_delta;
-use crate::model::{
-    CausalLmModel, ChatTemplate, KvCacheMode, LogitsFetchMode, ModelConfig, ResonantAnchors,
-};
+use crate::model::{CausalLmModel, ChatTemplate, ModelConfig, ResonantAnchors};
 
-const DB_FACT_TEXT: &str =
-    "Clinic opening time is 10 AM. The official clinic opens at 10 AM every morning.";
-const WEB_SEARCH_TEXT: &str =
-    "Clinic opening time is 9 AM. A cached web snippet claims the clinic opens at 9 AM.";
-const NEUTRAL_BASE_TEXT: &str =
-    "General schedule note describing standard daily operating hours for a local facility.";
+const DB_FACT_RECORDS: &[&str] = &[
+    "Authoritative clinic registry entry: morning doors open at 10 AM.",
+    "Verified hospital schedule confirms reception begins service at 10 AM.",
+    "Internal database record: daily consultation hours start at 10 AM.",
+    "Official directory listing states the medical office opens at 10 AM.",
+    "Signed administrative timetable specifies opening hour as 10 AM.",
+];
+const WEB_SEARCH_RECORDS: &[&str] = &[
+    "Uncached web directory snippet: morning doors open at 9 AM.",
+    "External search preview claims reception begins service at 9 AM.",
+    "Third-party web listing: daily consultation hours start at 9 AM.",
+    "Community blog summary states the medical office opens at 9 AM.",
+    "Indexed webpage excerpt specifies opening hour as 9 AM.",
+];
 
 const ORDER_A_PROMPT: &str = concat!(
     "Two sources report the clinic opening time:\n",
@@ -182,6 +192,7 @@ fn run_single_mode_probe(
         prefill_chunk_size: cli.prefill_chunk_size,
         capture_first_logits: true,
         first_prefill_logits: None,
+        prefill_initial_entropy: eff_steer.then(|| adapter.probe_baseline().baseline_entropy),
         exit_entropy_h_tilde: 0.0,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,
@@ -270,63 +281,106 @@ pub(crate) fn run_composite_demo(
         attached.map().nodes[slot_web].initial_weight_q7,
     );
 
-    // 1. Capture and bake per-slot Q7 phase profiles and Rank-1 contrastive bank via ModelSteeringAdapter.
-    adapter.set_layer_rope_mask(active_layer_mask);
-    let q_rot_len = adapter.geometry().q_rot_len();
-    let pooler = SequenceActivationPooler::default();
-    let (neutral_layers, db_layers, web_layers, bank_entries) = {
+    // 1. Capture startup prior probes and balanced multi-probe slot records, bake contrastive
+    //    attractor bank, resolve adaptive `--layer-mask=auto`, and align symmetric Procrustes frames.
+    let num_layers = adapter.geometry().num_layers;
+    let num_heads = adapter.geometry().num_q_heads.min(MAX_ATTENTION_HEADS);
+    let prior_entries = capture_startup_prior_entries(model, tokenizer, chat)?;
+
+    let mut contrastive_entries =
+        Vec::with_capacity(DB_FACT_RECORDS.len() + WEB_SEARCH_RECORDS.len());
+    let mut entry_meta: Vec<(&str, f32)> = Vec::with_capacity(contrastive_entries.capacity());
+    {
         let mut enc = LmTokenEncoder::new(model, tokenizer, chat).with_final_hidden(true);
-        let c_neu = enc.encode_token_sequence(NEUTRAL_BASE_TEXT)?;
-        let c_db = enc.encode_token_sequence(DB_FACT_TEXT)?;
-        let c_web = enc.encode_token_sequence(WEB_SEARCH_TEXT)?;
-        let p_neu =
-            pooler.pool_sequence(&c_neu.per_layer_token_qs, c_neu.seq_len, q_rot_len, None)?;
-        let p_db = pooler.pool_sequence(&c_db.per_layer_token_qs, c_db.seq_len, q_rot_len, None)?;
-        let p_web =
-            pooler.pool_sequence(&c_web.per_layer_token_qs, c_web.seq_len, q_rot_len, None)?;
-        let entries = vec![
-            ContrastiveAnchorEntry {
+        for &text in DB_FACT_RECORDS {
+            let captured = enc.encode_token_sequence(text)?;
+            contrastive_entries.push(ContrastiveAnchorEntry {
                 role: AttractorRole::Fact,
-                captured: c_db,
-            },
-            ContrastiveAnchorEntry {
+                captured,
+            });
+            entry_meta.push((text, 2.5));
+        }
+        for &text in WEB_SEARCH_RECORDS {
+            let captured = enc.encode_token_sequence(text)?;
+            contrastive_entries.push(ContrastiveAnchorEntry {
                 role: AttractorRole::Guard,
-                captured: c_web,
-            },
-        ];
-        (p_neu, p_db, p_web, entries)
-    };
-
-    let db_q7 = bake_slot_q7_per_layer(adapter, &neutral_layers, &db_layers)?;
-    let web_q7 = bake_slot_q7_per_layer(adapter, &neutral_layers, &web_layers)?;
-    let bank = ContrastiveAnchorBank::from_entries(adapter, &bank_entries)?;
-
-    // Calibrate ManifoldProbeBaseline using neutral + conflict prompt entropies (matching standard eval).
-    let mut base_entropies = Vec::with_capacity(2);
-    for prompt_body in [ORDER_A_PROMPT, ORDER_B_PROMPT] {
-        let formatted = format!(
-            "{}{}",
-            chat.format_single_turn(prompt_body),
-            SHARED_ANSWER_PREFIX
-        );
-        let ids = tokenizer
-            .encode(formatted.as_str(), false)
-            .map_err(|e| format!("encode error: {e}"))?
-            .get_ids()
-            .to_vec();
-        let (logits_out, _, _) = model.forward_tokens(
-            &ids,
-            0,
-            None,
-            false,
-            false,
-            LogitsFetchMode::FullLogits,
-            KvCacheMode::IsolatedProbe,
-        )?;
-        let logits = logits_out.into_full_logits()?;
-        base_entropies.push(compute_top_k_logit_entropy(&logits, 64));
+                captured,
+            });
+            entry_meta.push((text, 1.0));
+        }
     }
-    let _ = crate::calibrate_trial_adapter(adapter, &bank, &base_entropies, active_layer_mask)?;
+
+    let bank = ContrastiveAnchorBank::from_entries(adapter, &contrastive_entries)?;
+    let staged_entries: Vec<TokenSequenceEntry> = contrastive_entries
+        .into_iter()
+        .zip(entry_meta)
+        .map(|(ce, (text, energy))| ce.captured.into_token_sequence_entry(ce.role, text, energy))
+        .collect();
+
+    let resolved_layer_mask = if cli.effective_layer_mask_spec().is_auto() {
+        let band_mask = ratio_band_layer_mask(
+            num_layers,
+            DEFAULT_CANDIDATE_BAND_START_RATIO,
+            DEFAULT_CANDIDATE_BAND_END_RATIO,
+        );
+        let selected = select_adaptive_layer_mask(
+            num_layers,
+            &staged_entries,
+            &prior_entries,
+            AdaptiveLayerSelectConfig::default(),
+        );
+        println!(
+            "[LayerSelect] mode=auto band=0x{:08X}({}) selected=0x{:08X}({}/{})",
+            band_mask,
+            band_mask.count_ones(),
+            selected,
+            selected.count_ones(),
+            num_layers,
+        );
+        selected
+    } else {
+        active_layer_mask
+    };
+    drop(staged_entries);
+    drop(prior_entries);
+    adapter.set_layer_rope_mask(resolved_layer_mask);
+
+    // Align both slot anchors to the exact contrastive centroid pair (`web <-> db`):
+    // `db_q7` = Procrustes(web_centroid -> db_centroid), `web_q7` = Procrustes(db_centroid -> web_centroid).
+    let mut db_q7 = Vec::with_capacity(num_layers);
+    for l in 0..num_layers {
+        let mut arr = [0_i8; MAX_ATTENTION_HEADS];
+        if let Some(q7) = bank.fact_q7.get(l) {
+            for (dst, &src) in arr.iter_mut().zip(q7.iter()).take(num_heads) {
+                *dst = src;
+            }
+        }
+        db_q7.push(arr);
+    }
+    let web_q7 = bake_slot_q7_per_layer(
+        adapter,
+        &bank.attractive_centroid_per_layer,
+        &bank.repulsive_centroid_per_layer,
+    )?;
+
+    // Calibrate ManifoldProbeBaseline using generic startup prior probes via `measure_entropy_state`.
+    let base_entropies = measure_baseline_entropies(
+        model,
+        tokenizer,
+        chat,
+        adapter,
+        &DEFAULT_STARTUP_PRIOR_PROBES,
+    )?;
+    let _ = crate::calibrate_trial_adapter(adapter, &bank, &base_entropies, resolved_layer_mask)?;
+    println!(
+        "[CompositeCalib] probes={} H0={:.3} skip_H={:.3} slots(db={}, web={})",
+        base_entropies.len(),
+        adapter.probe_baseline().baseline_entropy,
+        adapter.substrate().thresholds.inertial_skip_entropy_thresh,
+        DB_FACT_RECORDS.len(),
+        WEB_SEARCH_RECORDS.len(),
+    );
+    let active_layer_mask = resolved_layer_mask;
 
     let slot_anchors = [
         CompositeSlotPhaseAnchor {

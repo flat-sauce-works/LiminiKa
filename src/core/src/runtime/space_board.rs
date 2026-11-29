@@ -16,8 +16,7 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState, propose_symmetry_break};
 use crate::foundation::{Pod, compute_crc32_ieee};
 use crate::liminal::{
-    ActiveMapDigestDomain, BOUNDARY_SIGNAL_FLAG_FAULT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BoundaryPulse, BoundarySignal, DomainDigest, LiminalSpaceMap, MAX_COMPOSITE_SPACES,
+    ActiveMapDigestDomain, BoundaryPulse, DomainDigest, LiminalSpaceMap, MAX_COMPOSITE_SPACES,
     PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PublicBaseDigestDomain, RESTRICT_UPWARD_TAINT_MASK,
     ScopedCut, SpaceMapError, TaintRestrict, apply_envelope_clip, evaluate_spine_boundary,
     project_pulse_for_external_io, propose_ego_rescope,
@@ -296,16 +295,16 @@ impl CompositeSpaceBoard {
                         let proposal = propose_ego_rescope(violation.into_active(), req);
                         let max_scale = envelope_state
                             .max_ego_scale_for_pulse(envelope_bounds, proposal.as_ref());
-                        let env_sig = BoundarySignal {
+                        let env_pulse = BoundaryPulse {
                             pressure_q15: input.pressure_q15,
-                            delta_q15: input.pressure_delta_q15.unsigned_abs(),
+                            pressure_delta_q15: input.pressure_delta_q15,
                             contraction_q7: 128,
                             chatter_q7: input.chatter_q7,
-                            signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+                            pulse_flags: PULSE_FLAG_OBSERVED,
                             epoch_id: input.epoch_id,
-                            ..BoundarySignal::new()
+                            ..BoundaryPulse::zeroed()
                         };
-                        let env_fb = envelope_state.step(envelope_bounds, &env_sig);
+                        let env_fb = envelope_state.step(envelope_bounds, &env_pulse, false);
                         let mut active =
                             apply_envelope_clip(&self.map, proposal, max_scale).into_inner();
                         active.contraction_q7 = env_fb.contraction_q7;
@@ -322,10 +321,12 @@ impl CompositeSpaceBoard {
                 }
             }
             ScopedCut::Bottom(mut p) => {
-                let mut fault_sig = BoundarySignal::new();
-                fault_sig.signal_flags = BOUNDARY_SIGNAL_FLAG_FAULT | BOUNDARY_SIGNAL_FLAG_OBSERVED;
-                fault_sig.epoch_id = input.epoch_id;
-                let _ = envelope_state.step(envelope_bounds, &fault_sig);
+                let fault_pulse = BoundaryPulse {
+                    pulse_flags: PULSE_FLAG_FAULT | PULSE_FLAG_OBSERVED,
+                    epoch_id: input.epoch_id,
+                    ..BoundaryPulse::zeroed()
+                };
+                let _ = envelope_state.step(envelope_bounds, &fault_pulse, false);
                 p.pulse_flags |= PULSE_FLAG_FAULT;
                 p.contraction_q7 = 0;
                 p

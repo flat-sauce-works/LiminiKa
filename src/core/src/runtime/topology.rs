@@ -203,7 +203,7 @@ impl LiminalTopologyMatrix {
             & (self.topology_crc32 == self.compute_crc32())
     }
 
-    /// Constructs the canonical `LiminiKa` `v0.4.0` topology matrix with stamped compile-time CRC32.
+    /// Constructs the canonical `LiminiKa` `v0.5.0` topology matrix with stamped compile-time CRC32.
     #[inline(always)]
     #[must_use]
     pub const fn canonical() -> Self {
@@ -261,7 +261,7 @@ impl LiminalTopologyMatrix {
     }
 }
 
-/// Canonical compile-time `LiminiKa` `v0.4.0` topology matrix.
+/// Canonical compile-time `LiminiKa` `v0.5.0` topology matrix.
 pub const CORE_TOPOLOGY: LiminalTopologyMatrix = LiminalTopologyMatrix::canonical();
 
 const _: () = {

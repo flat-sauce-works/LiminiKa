@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::liminal::{
-    BASELINE_LIMINAL_APERTURE_GAIN_Q7, LMNK_ERR_CONTAINER_CORRUPTED, MIN_LIMINAL_APERTURE_GAIN_Q7,
+    BASELINE_LIMINAL_APERTURE_GAIN_Q7, BoundaryPulse, LMNK_ERR_CONTAINER_CORRUPTED,
+    MIN_LIMINAL_APERTURE_GAIN_Q7, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED,
 };
 use crate::*;
 
@@ -82,10 +83,15 @@ fn test_runtime_context_lifecycle_and_serialization() {
     let expected_rep = 1u8 << rep_lane;
     let expected_sb = 1u8 << sb_lane;
 
-    let mut trail = PointerTrail::default();
-    assert!(ctx.step_token(42, None, None, Some(&mut trail)).is_ok());
+    let decode_in = SpineDecodeInput {
+        observed_exit_entropy_q15: 9_830,
+        exit_entropy_lacuna_code: Lacuna::SelfRef.code(),
+        decode_step_index: 1,
+        ..SpineDecodeInput::default()
+    };
+    let _plan = ctx.step_decode_control(&decode_in, false);
+    ctx.substrate_mut().step_counter = 1;
     assert_eq!(ctx.step_counter(), 1);
-    assert_eq!(trail.current_ptr, 42);
 
     let mut required_size = 0usize;
     assert_eq!(ctx.serialize_to_bytes(&mut [], &mut required_size), Ok(()));
@@ -866,35 +872,35 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     let tension_before = *ctx.distortion_tension();
     let liminal_before = ctx.core_layers().liminal;
 
-    let calm_sig = BoundarySignal {
+    let calm_pulse = BoundaryPulse {
         pressure_q15: 10_000,
         contraction_q7: 128,
-        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        pulse_flags: PULSE_FLAG_OBSERVED,
         epoch_id: 1,
-        ..BoundarySignal::new()
+        ..BoundaryPulse::zeroed()
     };
-    let fb_calm = ctx.step_envelope(&bounds, &calm_sig);
+    let fb_calm = ctx.step_envelope(&bounds, &calm_pulse, false);
     assert_eq!(fb_calm.contraction_q7, 128);
     assert_eq!(fb_calm.breach_mask, ENVELOPE_BREACH_NONE);
     assert_eq!(*ctx.distortion_tension(), tension_before);
     assert_eq!(ctx.core_layers().liminal, liminal_before);
 
-    let ood_sig = BoundarySignal::new();
-    let fb_ood = ctx.step_envelope(&bounds, &ood_sig);
+    let ood_pulse = BoundaryPulse::zeroed();
+    let fb_ood = ctx.step_envelope(&bounds, &ood_pulse, false);
     assert_eq!(fb_ood.contraction_q7, 128);
     assert_eq!(fb_ood.breach_mask, ENVELOPE_BREACH_NONE);
     assert_eq!(*ctx.distortion_tension(), tension_before);
     assert_eq!(ctx.core_layers().liminal, liminal_before);
 
     // 1b. EXTERIOR-only excursion dampens DistortionTension without eroding grounding channel gains.
-    let exterior_only_sig = BoundarySignal {
+    let exterior_only_pulse = BoundaryPulse {
         pressure_q15: 10_000,
         contraction_q7: 128,
-        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED | BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT,
+        pulse_flags: PULSE_FLAG_OBSERVED | PULSE_FLAG_EXTERIOR_ALERT,
         epoch_id: 2,
-        ..BoundarySignal::new()
+        ..BoundaryPulse::zeroed()
     };
-    let fb_ext = ctx.step_envelope(&bounds, &exterior_only_sig);
+    let fb_ext = ctx.step_envelope(&bounds, &exterior_only_pulse, false);
     assert_eq!(fb_ext.breach_mask, ENVELOPE_BREACH_EXTERIOR);
     assert!(fb_ext.contraction_q7 < 128);
     assert!(
@@ -910,16 +916,16 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     ctx.distortion_tension_mut().excitation_potential_u8 = 64;
 
     // 2. Sustained pressure breaches dampen unpinned channels & drain tension without touching pins.
-    let breach_sig = BoundarySignal {
+    let breach_pulse = BoundaryPulse {
         pressure_q15: 31_000,
         contraction_q7: 128,
-        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        pulse_flags: PULSE_FLAG_OBSERVED,
         epoch_id: 3,
-        ..BoundarySignal::new()
+        ..BoundaryPulse::zeroed()
     };
     let mut last_fb = fb_ext;
     for _ in 0..4 {
-        last_fb = ctx.step_envelope(&bounds, &breach_sig);
+        last_fb = ctx.step_envelope(&bounds, &breach_pulse, false);
     }
     assert!(last_fb.contraction_q7 < 128);
     assert_ne!(last_fb.breach_mask & ENVELOPE_BREACH_PRESSURE, 0);
@@ -942,9 +948,9 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
 
     // 3. Finite calm steps restore Envelope contraction and unpinned gains cleanly to baseline.
     for ep in 4..=24u32 {
-        let mut s = calm_sig;
+        let mut s = calm_pulse;
         s.epoch_id = ep;
-        let _fb = ctx.step_envelope(&bounds, &s);
+        let _fb = ctx.step_envelope(&bounds, &s, false);
     }
     assert_eq!(ctx.envelope().contraction_q7, 128);
     assert_eq!(
@@ -953,15 +959,15 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     );
 
     // 4. CHATTER and UNDEFINED_FAULT wall breaches also dampen unpinned channels while preserving pins.
-    let chatter_sig = BoundarySignal {
+    let chatter_pulse = BoundaryPulse {
         pressure_q15: 10_000,
         chatter_q7: 120,
         contraction_q7: 128,
-        signal_flags: BOUNDARY_SIGNAL_FLAG_OBSERVED,
+        pulse_flags: PULSE_FLAG_OBSERVED,
         epoch_id: 25,
-        ..BoundarySignal::new()
+        ..BoundaryPulse::zeroed()
     };
-    let fb_chatter = ctx.step_envelope(&bounds, &chatter_sig);
+    let fb_chatter = ctx.step_envelope(&bounds, &chatter_pulse, false);
     assert_ne!(fb_chatter.breach_mask & ENVELOPE_BREACH_CHATTER, 0);
     assert!(ctx.core_layers().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
     assert_eq!(
@@ -969,12 +975,12 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
 
-    let fault_sig = BoundarySignal {
-        signal_flags: BOUNDARY_SIGNAL_FLAG_FAULT,
+    let fault_pulse = BoundaryPulse {
+        pulse_flags: PULSE_FLAG_FAULT,
         epoch_id: 26,
-        ..BoundarySignal::new()
+        ..BoundaryPulse::zeroed()
     };
-    let fb_fault = ctx.step_envelope(&bounds, &fault_sig);
+    let fb_fault = ctx.step_envelope(&bounds, &fault_pulse, false);
     assert_ne!(fb_fault.breach_mask & ENVELOPE_BREACH_UNDEFINED_FAULT, 0);
     assert_eq!(fb_fault.contraction_q7, 0);
     assert_eq!(

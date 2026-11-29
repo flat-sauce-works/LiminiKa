@@ -7,8 +7,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod abi_constants;
 mod core_dag;
 mod coupling_audit;
+mod cpp_check;
 mod mermaid;
 mod scanner;
 mod workspace_gates;
@@ -18,9 +20,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::cpp_check::CppCheckMode;
+
 #[derive(Default)]
 struct CliArgs {
     check: bool,
+    check_cpp: Option<CppCheckMode>,
     audit: bool,
     hotspots: bool,
     mermaid: bool,
@@ -46,7 +51,9 @@ fn print_help() {
          Options:\n\
            --check              Verify DAG, isolation, axiom orthogonality, AbstractDomain,\n\
                                 Scoped boundary, workspace gates, legacy bans, Substrate\n\
-                                ownership, CORE_TOPOLOGY SSOT, and file hygiene (default).\n\
+                                ownership, CORE_TOPOLOGY SSOT, C-ABI constants, and file hygiene (default).\n\
+           --check-cpp[=MODE]   Optional read-only C11/C++20 -Wconversion -Wpedantic -Werror\n\
+                                and clang-format check (`native` default, or `wsl` opt-in on Windows).\n\
            --audit              Emit non-blocking meta-audit warnings (always exits 0).\n\
            --hotspots           Print top core source files by LOC, unsafe, raw masks, axioms.\n\
            --mermaid            Emit Mermaid flowchart TD of the live core dependency graph.\n\
@@ -63,6 +70,13 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
+            "--check-cpp" | "--check-cpp=native" => args.check_cpp = Some(CppCheckMode::Native),
+            "--check-cpp=wsl" => args.check_cpp = Some(CppCheckMode::Wsl),
+            s if s.starts_with("--check-cpp=") => {
+                return Err(format!(
+                    "invalid value for `--check-cpp`: `{s}` (expected `--check-cpp` or `--check-cpp=wsl`)"
+                ));
+            }
             "--audit" => args.audit = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid" => args.mermaid = true,
@@ -80,6 +94,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     }
     if !args.help
         && !(args.check
+            || args.check_cpp.is_some()
             || args.audit
             || args.hotspots
             || args.mermaid
@@ -94,6 +109,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
 fn run_checks(core_src: &Path, root: &Path) -> Vec<String> {
     let mut violations = core_dag::run_core_checks(core_src);
     violations.extend(workspace_gates::run_workspace_checks(root));
+    violations.extend(abi_constants::check_abi_constant_parity(root));
     violations
 }
 
@@ -161,6 +177,17 @@ fn main() -> ExitCode {
                  AbstractDomain, Scoped boundary, workspace gate, legacy declared-identifier bans, \
                  Substrate ownership, and file hygiene invariants passed (0 violations)."
             );
+        }
+        printed_any = true;
+    }
+
+    if let Some(cpp_mode) = args.check_cpp {
+        if printed_any {
+            println!();
+        }
+        if let Err(err) = cpp_check::run_cpp_checks(&root, cpp_mode) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
         }
         printed_any = true;
     }
@@ -316,7 +343,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             core_dag::scan_driver_isolation_in_source(bad_env_spine, "spine").len(),
             1
         );
-        let clean_env = "use crate::liminal::BoundarySignal;\nuse crate::foundation::Pod;\n";
+        let clean_env = "use crate::liminal::BoundaryPulse;\nuse crate::foundation::Pod;\n";
         assert!(core_dag::scan_driver_isolation_in_source(clean_env, "spine").is_empty());
         assert!(core_dag::scan_driver_isolation_in_source(clean_env, "ego").is_empty());
     }
@@ -367,5 +394,50 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let (decls, errs) = workspace_gates::extract_c_abi_header_decls(sample_hdr);
         assert!(decls.contains("lmnk_good_fn"));
         assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn abi_constant_parity_and_reverse_coverage_guard_work() {
+        let root = repo_root();
+        assert!(abi_constants::check_abi_constant_parity(&root).is_empty());
+
+        let header = fs::read_to_string(root.join("include/liminika/lmnk_types.h")).unwrap();
+        let mutated_val = header.replacen(
+            "#define LMNK_ERR_SPACE_MAP_INVALID ((lmnk_status_t) - 100)",
+            "#define LMNK_ERR_SPACE_MAP_INVALID ((lmnk_status_t) - 999)",
+            1,
+        );
+        let val_hits = abi_constants::check_abi_constant_parity_in_source(&mutated_val, "mut.h");
+        assert!(
+            val_hits
+                .iter()
+                .any(|v| v.contains("LMNK_ERR_SPACE_MAP_INVALID") && v.contains("mismatch"))
+        );
+
+        let unregistered =
+            format!("{header}\n#define LMNK_ERR_FUTURE_DRIFT ((lmnk_status_t) - 199)\n");
+        let cov_hits = abi_constants::check_abi_constant_parity_in_source(&unregistered, "cov.h");
+        assert!(
+            cov_hits
+                .iter()
+                .any(|v| v.contains("LMNK_ERR_FUTURE_DRIFT") && v.contains("not registered"))
+        );
+    }
+
+    #[test]
+    fn parse_args_handles_check_cpp_modes() {
+        let def = parse_args(Vec::<String>::new()).unwrap();
+        assert!(def.check);
+        assert!(def.check_cpp.is_none());
+
+        let native = parse_args(vec!["--check-cpp".to_string()]).unwrap();
+        assert!(!native.check);
+        assert_eq!(native.check_cpp, Some(CppCheckMode::Native));
+
+        let wsl = parse_args(vec!["--check-cpp=wsl".to_string()]).unwrap();
+        assert!(!wsl.check);
+        assert_eq!(wsl.check_cpp, Some(CppCheckMode::Wsl));
+
+        assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }
 }

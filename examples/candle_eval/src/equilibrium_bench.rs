@@ -188,6 +188,7 @@ fn run_single_empty_kv_probe(
         prefill_chunk_size: cli.prefill_chunk_size,
         capture_first_logits: true,
         first_prefill_logits: None,
+        prefill_initial_entropy: None,
         exit_entropy_h_tilde: 0.0,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,
@@ -570,8 +571,7 @@ pub(crate) fn run_equilibrium_benchmark(
     };
     let (tl_src, _) =
         LmnkTimeline::bake_from_subtitle_records(&sub_records, &ctx_src, &mut enc_src)?;
-    let source_dsl = "persona LiminiKaSource {\n    attractors {\n        attract \"presets/knowledge/core_baseline.lmnk\" @ 0.8\n    }\n}\n";
-    let _ = tl_src.save_lmnkp_to_path(&lmnkp_path, Some(source_dsl))?;
+    let _ = tl_src.save_lmnkp_to_path(&lmnkp_path, Some(EQUILIBRIUM_BENCH_SOURCE_DSL))?;
     let pkg_before = std::fs::read(&lmnkp_path)?;
     let crc_before = compute_crc32_ieee(&pkg_before);
 
@@ -600,7 +600,7 @@ pub(crate) fn run_equilibrium_benchmark(
     let crc_after = compute_crc32_ieee(&pkg_after);
     let lmnkp_bytes_identical = pkg_before == pkg_after && crc_before == crc_after;
     let pkg_view = LmnkPackageView::parse(&pkg_after)?;
-    let src_intact = pkg_view.source_lmnk() == Some(source_dsl.as_bytes());
+    let src_intact = pkg_view.source_lmnk() == Some(EQUILIBRIUM_BENCH_SOURCE_DSL.as_bytes());
 
     println!(
         "[Immut Rebake ] foreign_topo_rejected={} rebaked_frames={} lmnkp_bytes={} \
@@ -621,4 +621,21 @@ pub(crate) fn run_equilibrium_benchmark(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     model.clear_cache();
     Ok(())
+}
+
+const EQUILIBRIUM_BENCH_SOURCE_DSL: &str = "persona LiminiKaSource {\n    attractors {\n        attract \"presets/knowledge/core_baseline.lmnk\" @ 0.8\n    }\n}\n";
+
+#[cfg(test)]
+mod tests {
+    use liminika_adapter::LmnkPackageBuilder;
+
+    use super::EQUILIBRIUM_BENCH_SOURCE_DSL;
+
+    #[test]
+    fn equilibrium_bench_source_dsl_validates_through_package_dsl_gate() {
+        let mut builder = LmnkPackageBuilder::new();
+        builder
+            .add_source_lmnk(EQUILIBRIUM_BENCH_SOURCE_DSL.as_bytes().to_vec())
+            .expect("equilibrium_bench source DSL must pass liminika-dsl validation");
+    }
 }

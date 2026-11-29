@@ -99,7 +99,6 @@ const ADAPTER_GATE_METHODS: &[&str] = &[
     "set_max_observe_stride",
     "set_pre_bypass_enabled",
     "configure_ego_from_preset",
-    "configure_ego_from_natural_language",
     "bake_logical_pframe_topology",
     "drain_crystallized_anchors",
     "restore_runtime_snapshot",
@@ -143,7 +142,6 @@ const HOST_ADAPTER_LLM_MODULES: &[&str] = &[
     "model_adapter",
     "turn_orchestrator",
     "reflection",
-    "ego_intent",
     "timeline",
 ];
 

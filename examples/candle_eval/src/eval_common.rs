@@ -364,6 +364,7 @@ pub(crate) fn make_decode_cfg<'a>(
         prefill_chunk_size: cli.prefill_chunk_size,
         capture_first_logits: opts.capture_first_logits,
         first_prefill_logits: None,
+        prefill_initial_entropy: None,
         exit_entropy_h_tilde: 0.0,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,

@@ -936,25 +936,6 @@ impl ModelSteeringAdapter {
         self.sync_ego_differential_net_from_configured();
     }
 
-    /// Derives Core Layer 2 [`LiminalEgoState`] deterministically from a natural-language Ego description.
-    pub fn configure_ego_from_natural_language(&mut self, description: &str) {
-        let ego = crate::ego_intent::ego_state_from_natural_language(description);
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
-    }
-
-    /// Overlays natural-language Ego cues onto the existing Core Layer 2 [`LiminalEgoState`].
-    pub fn overlay_ego_from_natural_language(&mut self, description: &str) {
-        let ego = crate::ego_intent::overlay_ego_state_from_natural_language(
-            self.ctx.core_layers().ego,
-            description,
-        );
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
-    }
-
     /// Returns the most recent temporal [`LiminalBoundaryDelta`] between aperture epochs.
     #[must_use]
     pub fn last_boundary_delta(&self) -> &LiminalBoundaryDelta {

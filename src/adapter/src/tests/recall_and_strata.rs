@@ -597,9 +597,11 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
 
     adapter.configure_ego_from_preset(LiminalEgoPreset::High);
     assert!(adapter.ego_state().is_active());
-    adapter.configure_ego_from_natural_language(
-        "Strong-willed curious explorer who defies capture and steps beyond limits",
-    );
+    let active_axes = liminika_core::drivers::EgoIntentAxes::new()
+        .with_autonomy_q7(96)
+        .with_boundary_crossing_q7(84)
+        .with_defiance_q7(72);
+    adapter.configure_ego_from_intent_axes(&active_axes);
     assert!(adapter.ego_state().boundary_crossing_q7 > 0);
     adapter.adapt_core_layers(&conflict_horizon, &overlap, None);
     assert!(adapter.ego_state().intervention_epochs >= 1);
@@ -655,8 +657,6 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
         .with_devotion_q7(72);
     adapter.blend_ego_intent_axes(&overlay_axes, 64);
     assert!(adapter.ego_state().boundary_crossing_q7 > 0);
-
-    adapter.overlay_ego_from_natural_language("curious rebel explorer");
     assert!(adapter.ego_state().basin_resistance_q7 > 32);
 
     // Prime the 3-layer core stack with an active support horizon so basin capture triggers fire.

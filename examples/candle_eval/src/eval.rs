@@ -368,6 +368,7 @@ pub(crate) struct SteerDecodeConfig<'a, 'c, 'e> {
     pub(crate) prefill_chunk_size: usize,
     pub(crate) capture_first_logits: bool,
     pub(crate) first_prefill_logits: Option<Vec<f32>>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
     pub(crate) exit_entropy_h_tilde: f32,
     pub(crate) steer_bypass_hits: usize,
     pub(crate) steer_eligible_layers: usize,
@@ -570,6 +571,7 @@ fn generate_steered_reply_core(
             probe_frame: cfg.probe_frame,
             phase_clamp_override: cfg.phase_clamp_override,
             random_push_seed: cfg.random_push_seed,
+            prefill_initial_entropy: cfg.prefill_initial_entropy,
             steer_bypass_hits: 0,
             steer_eligible_layers: 0,
         };

@@ -96,14 +96,12 @@ pub use stratum::*;
 
 pub mod corpus_recall;
 mod corpus_recall_cache;
-pub mod ego_intent;
 pub mod model_adapter;
 pub mod package;
 pub mod timeline;
 pub mod turn_orchestrator;
 
 pub use corpus_recall::*;
-pub use ego_intent::*;
 pub use model_adapter::*;
 pub use package::*;
 pub use timeline::*;

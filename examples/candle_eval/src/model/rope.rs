@@ -67,6 +67,7 @@ pub(crate) struct LayerSteer<'a, 'c, 'e> {
     pub(crate) probe_frame: ProbeCoordinateFrame,
     pub(crate) phase_clamp_override: Option<f32>,
     pub(crate) random_push_seed: Option<u64>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
 }
 
 pub(crate) struct ForwardSteer<'a, 'c, 'e> {
@@ -84,6 +85,7 @@ pub(crate) struct ForwardSteer<'a, 'c, 'e> {
     pub(crate) probe_frame: ProbeCoordinateFrame,
     pub(crate) phase_clamp_override: Option<f32>,
     pub(crate) random_push_seed: Option<u64>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
     pub(crate) steer_bypass_hits: usize,
     pub(crate) steer_eligible_layers: usize,
 }
@@ -186,6 +188,7 @@ impl<S: ManifoldGatewaySignal + ?Sized> ManifoldGatewaySignal for EvalOscillosco
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
     adapter: &mut ModelSteeringAdapter,
     horizon_mode: HorizonAblationMode,
@@ -194,7 +197,10 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
     signal: &S,
     trail: &mut lmnk_pointer_trail_t,
     slice: &mut [f32],
+    prefill_initial_entropy: Option<f32>,
 ) -> Result<(), String> {
+    let entropy_h_tilde_opt = prefill_initial_entropy
+        .filter(|&h| h.is_finite() && h > 0.0 && adapter.substrate().last_entropy_h_tilde <= 0.0);
     if matches!(
         horizon_mode,
         HorizonAblationMode::Spillover | HorizonAblationMode::SlowLoop
@@ -202,7 +208,7 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
         let step_input = liminika_adapter::LayerRopeStepInput {
             layer_idx,
             signal,
-            entropy_h_tilde_opt: None,
+            entropy_h_tilde_opt,
             unresolved_damping_u7: 128,
             q_rot_inout: slice,
             logits_opt: None,
@@ -217,7 +223,7 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
         let step_input = liminika_adapter::LayerRopeStepInput {
             layer_idx,
             signal,
-            entropy_h_tilde_opt: None,
+            entropy_h_tilde_opt,
             unresolved_damping_u7: 128,
             q_rot_inout: slice,
             logits_opt: None,
@@ -239,6 +245,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
     slice: &mut [f32],
     phase_clamp_override: Option<f32>,
     random_push_seed: Option<u64>,
+    prefill_initial_entropy: Option<f32>,
 ) -> Result<(), String> {
     if phase_clamp_override.is_some() || random_push_seed.is_some() {
         let wrapped = EvalOscilloscopeSignal {
@@ -255,6 +262,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
             &wrapped,
             trail,
             slice,
+            prefill_initial_entropy,
         )
     } else {
         dispatch_rope_orchestration_inner(
@@ -265,6 +273,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
             signal,
             trail,
             slice,
+            prefill_initial_entropy,
         )
     }
 }
@@ -520,6 +529,7 @@ impl RotaryCache {
             probe_frame: _,
             phase_clamp_override,
             random_push_seed,
+            prefill_initial_entropy,
         } = steer;
 
         let mut flat = rot_tensor
@@ -554,6 +564,7 @@ impl RotaryCache {
                                 slice,
                                 phase_clamp_override,
                                 random_push_seed,
+                                prefill_initial_entropy,
                             )
                             .map_err(candle_core::Error::Msg)?;
                         } else {
@@ -571,6 +582,7 @@ impl RotaryCache {
                                 slice,
                                 phase_clamp_override,
                                 random_push_seed,
+                                prefill_initial_entropy,
                             )
                             .map_err(candle_core::Error::Msg)?;
                         }

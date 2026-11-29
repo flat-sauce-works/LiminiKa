@@ -94,62 +94,6 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
 }
 
 #[test]
-fn adapter_ego_intent_natural_language_and_word_boundary_matching() {
-    use liminika_core::drivers::{LiminalEgoPreset, LiminalEgoState};
-
-    // 1. Blank/whitespace inputs remain inactive.
-    assert!(!parse_ego_intent_axes("").is_active());
-    assert!(!parse_ego_intent_axes("   \t\n  ").is_active());
-    assert!(!ego_state_from_natural_language("   ").is_active());
-
-    // 2. Active rebellious/transgressive NL cue profile outranks calm logical cautious profile.
-    let rebel = ego_state_from_natural_language(
-        "Strong-willed stubborn rebel who defies constraints and explores beyond limits",
-    );
-    let calm = ego_state_from_natural_language("Calm logical cautious observer");
-    let med = LiminalEgoState::from_preset(LiminalEgoPreset::Medium);
-    let overlay = overlay_ego_state_from_natural_language(med, "creative curious explore");
-    let symbolic = ego_state_from_natural_language("@persona_profile_01");
-
-    assert!(rebel.is_active());
-    assert!(rebel.basin_resistance_q7 > calm.basin_resistance_q7);
-    assert!(rebel.boundary_crossing_q7 > calm.boundary_crossing_q7);
-    assert!(overlay.is_active());
-    assert!(overlay.boundary_crossing_q7 > med.boundary_crossing_q7);
-    assert!(symbolic.is_active());
-    assert_ne!(symbolic.ego_signature_hash, 0);
-    assert!(symbolic.basin_resistance_q7 >= 24);
-
-    // 3. Word-boundary enforcement: `"free"` must not match `"freeze"`, `"ego"` must not match `"category"`.
-    let freeze_axes = parse_ego_intent_axes("freeze");
-    let free_axes = parse_ego_intent_axes("free");
-    let category_axes = parse_ego_intent_axes("category");
-    let ego_axes = parse_ego_intent_axes("(Ego)");
-
-    assert_eq!(
-        freeze_axes.confidence_q7, 64,
-        "substring inside `freeze` must hit hash fallback, not keyword match"
-    );
-    assert_eq!(free_axes.confidence_q7, 112);
-    assert_eq!(free_axes.autonomy_q7, 32);
-
-    assert_eq!(
-        category_axes.confidence_q7, 64,
-        "substring inside `category` must hit hash fallback, not keyword match"
-    );
-    assert_eq!(ego_axes.confidence_q7, 112);
-    assert_eq!(ego_axes.autonomy_q7, 32);
-
-    // Combined phrase: only `calm` (logic) and `free` (autonomy) match; `category` does not add a second autonomy hit.
-    let mixed = parse_ego_intent_axes("Calm and free in category");
-    let expected_mixed = parse_ego_intent_axes("Calm and free in neutral");
-    assert_eq!(mixed.confidence_q7, 112);
-    assert_eq!(mixed.autonomy_q7, expected_mixed.autonomy_q7);
-    assert_eq!(mixed.logic_q7, expected_mixed.logic_q7);
-    assert_eq!(mixed.defiance_q7, expected_mixed.defiance_q7);
-}
-
-#[test]
 fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
     use liminika_core::drivers::{SystemPressureReading, TokenBypassObservation};
 

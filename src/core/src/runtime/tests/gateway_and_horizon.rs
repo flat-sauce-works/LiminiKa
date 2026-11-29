@@ -570,8 +570,6 @@ fn liminal_boundary_delta_and_ego_state_interventions() {
     assert!(ego_med.basin_resistance_q7 < ego_high.basin_resistance_q7);
     assert!(ego_low.escape_floor_q7 > ego_high.escape_floor_q7);
 
-    assert!(!EgoIntentAxes::from_seed_bytes(b"   ").is_active());
-
     let rebel_axes = EgoIntentAxes::new()
         .with_autonomy_q7(96)
         .with_boundary_crossing_q7(80)
@@ -588,17 +586,11 @@ fn liminal_boundary_delta_and_ego_state_interventions() {
         .with_devotion_q7(72);
     let ego_overlay = LiminalEgoState::from_preset(LiminalEgoPreset::Medium)
         .with_intent_axes_overlay_with_seed(&overlay_axes, b"creative explorer");
-    let sym_axes = EgoIntentAxes::from_seed_bytes(b"@persona_profile_01");
-    let ego_symbolic =
-        LiminalEgoState::from_intent_axes_with_seed(&sym_axes, b"@persona_profile_01");
     assert!(ego_rebel.is_active());
     assert!(ego_rebel.basin_resistance_q7 > ego_calm.basin_resistance_q7);
     assert!(ego_rebel.boundary_crossing_q7 > ego_calm.boundary_crossing_q7);
     assert!(ego_overlay.is_active());
     assert!(ego_overlay.boundary_crossing_q7 > ego_med.boundary_crossing_q7);
-    assert!(ego_symbolic.is_active());
-    assert_ne!(ego_symbolic.ego_signature_hash, 0);
-    assert!(ego_symbolic.basin_resistance_q7 >= 24);
 
     // 3. Counter-basin thrust & transgressive Liminal leap on GatewayFrame + Core Layers
     let mut stack = CoreStateStack::new();

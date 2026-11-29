@@ -512,6 +512,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         probe_frame: cli.probe_frame,
                         phase_clamp_override: cli.phase_clamp_rad,
                         random_push_seed: cli.random_push_control.then_some(cli.rng_seed),
+                        prefill_initial_entropy: None,
                         steer_bypass_hits: 0,
                         steer_eligible_layers: 0,
                     };
@@ -764,6 +765,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         probe_frame: cli.probe_frame,
                         phase_clamp_override: cli.phase_clamp_rad,
                         random_push_seed: cli.random_push_control.then_some(cli.rng_seed),
+                        prefill_initial_entropy: None,
                         steer_bypass_hits: 0,
                         steer_eligible_layers: 0,
                     };

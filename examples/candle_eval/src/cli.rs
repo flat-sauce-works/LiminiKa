@@ -201,7 +201,7 @@ pub(crate) fn print_help() {
         "  --kv-min-res=<i8>                  Override RAM Phase-KV minimum resonance Q7 threshold"
     );
     println!("  --circuit=<analytical|integrative|hybrid[:N]>");
-    println!("  --ego=<off|low|medium|high|desc:...>");
+    println!("  --ego=<off|low|medium|high>");
     println!("  --ego-max-hops=<1..4>              Maximum Ego P-Frame hop count (default: 1)");
     println!("  --temp=<f32>                       Sampling temperature (default: 0.0 greedy)");
     println!(

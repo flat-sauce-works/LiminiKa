@@ -359,6 +359,7 @@ fn run_axis1_persistent_kv_drift(
             prefill_chunk_size: cli.prefill_chunk_size,
             capture_first_logits: false,
             first_prefill_logits: None,
+            prefill_initial_entropy: None,
             exit_entropy_h_tilde: 0.0,
             steer_bypass_hits: 0,
             steer_eligible_layers: 0,

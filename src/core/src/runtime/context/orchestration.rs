@@ -9,15 +9,14 @@ use super::{
 use crate::drivers::{
     DistortionTension, ENVELOPE_BREACH_CHATTER, ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE,
     ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_EMA_INITIALIZED, EgoDifferentialNet,
-    EntropyState, EnvelopeFeedback, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
-    SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID, SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT,
-    SPINE_ENTROPY_CALM_THRESH_Q15, SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE,
-    SPINE_ENTROPY_REWARD_LOW_THRESH_Q15, SPINE_ENTROPY_SURGE_THRESH_Q15,
-    SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_SENTINEL_AUTO_U8, SPINE_STEP_EVENT_BOUNDARY_CHURN,
-    SPINE_STEP_EVENT_GUARD_REESCALATED, SPINE_STEP_EVENT_INSTABILITY_RECOVERY,
-    SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED, SPINE_STEP_EVENT_NONE,
-    SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeSignal, SpineStepPlan, SystemSpineState,
-    TokenBypassObservation,
+    EnvelopeFeedback, HOST_IMMUTABLE_PINNED_COMPUTE_MASK, SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID,
+    SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT, SPINE_ENTROPY_CALM_THRESH_Q15,
+    SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE, SPINE_ENTROPY_REWARD_LOW_THRESH_Q15,
+    SPINE_ENTROPY_SURGE_THRESH_Q15, SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_SENTINEL_AUTO_U8,
+    SPINE_STEP_EVENT_BOUNDARY_CHURN, SPINE_STEP_EVENT_GUARD_REESCALATED,
+    SPINE_STEP_EVENT_INSTABILITY_RECOVERY, SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED,
+    SPINE_STEP_EVENT_NONE, SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SpineDecodeSignal,
+    SpineStepPlan, SystemSpineState, TokenBypassObservation,
 };
 use crate::foundation::{
     ACTION_MODE_LAYER_SKIP, ACTION_MODE_SUBHEAD_ROUTE, AlignedBuffer16, AlignedSlice16,
@@ -25,15 +24,15 @@ use crate::foundation::{
     branchless_max_f32, branchless_min_f32, store_q7_words_64, swar_words_nonzero_64,
 };
 use crate::liminal::{
-    AttributionTag, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, BOUNDARY_SIGNAL_FLAG_FAULT,
-    BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BitCut8, BoundaryPulse, BoundarySignal, DriverKind,
-    EpistemicRegime, LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM,
-    LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE, LACUNA_PARTITION_FLAG_SELF_ALIGNED,
-    LACUNA_PARTITION_FLAG_UNOBSERVED_APERTURE_ZERO, LMNK_ERR_INVALID_ARGUMENT, Lacuna,
-    LacunaPartition8, MAX_ATTENTION_HEADS, PULSE_TRIGGER_ANTI_WINDUP, PULSE_TRIGGER_NONE,
-    PrimitiveKind, RuntimeConfig, Scoped, branchless_select_f32, branchless_select_u8,
-    branchless_select_u16, branchless_select_u32, branchless_select_u64,
+    AttributionTag, BitCut8, BoundaryPulse, CUT_ORIGIN_FROM_BOUNDARY, CUT_PHASE_ACTIVE,
+    CUT_PHASE_BOTTOM, CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED, CUT_REGION_EXTERIOR,
+    CUT_REGION_INTERIOR, CUT_REGION_SHARED, CUT_REGION_UNMARKED, DriverKind, EpistemicRegime,
+    LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM, LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE,
+    LACUNA_PARTITION_FLAG_SELF_ALIGNED, LACUNA_PARTITION_FLAG_UNOBSERVED_APERTURE_ZERO,
+    LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY,
+    PrimitiveKind, RuntimeConfig, Scoped, branchless_select_u8, branchless_select_u16,
+    pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 use crate::runtime::gateway::{
@@ -48,8 +47,8 @@ use crate::stigmergy::{
     LEDGER_METRIC_FAST_PATH_HIT, LEDGER_METRIC_PHASE_STEERED, LEDGER_METRIC_REPULSION_APPLIED,
     LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport, PhaseDeltaSlice,
     PointerSubstrate, PointerTrail, SandboxLifecycleEvent, StigmergicActionDecision,
-    StigmergicSubstrateOps, TRAIL_FLAG_REPULSION_ACTIVE, WORKBENCH_LANE_FLAG_REPULSION,
-    WorkbenchLanePlacement, trail_phase_words_mut, trail_phase_words_ref,
+    StigmergicSubstrateOps, WORKBENCH_LANE_FLAG_REPULSION, WorkbenchLanePlacement,
+    trail_phase_words_mut, trail_phase_words_ref,
 };
 
 // ===================================================================
@@ -316,8 +315,8 @@ impl RuntimeContext {
             }
         };
 
-        // Stage 1b: Step Lv.3 `EnvelopeState` branchlessly over a 32-byte `BoundarySignal`
-        // (`0 alloc`, `0 fdiv`), leaving `BOUNDARY_SIGNAL_FLAG_OBSERVED` clear on unobserved strides.
+        // Stage 1b: Step Lv.3 `EnvelopeState` branchlessly over a unified 64-byte `BoundaryPulse`
+        // (`0 alloc`, `0 fdiv`), leaving `PULSE_FLAG_OBSERVED` clear on unobserved strides.
         let env_observed = matches!(lacuna, Lacuna::SelfRef | Lacuna::Exterior);
         let env_fault = matches!(lacuna, Lacuna::Undefined);
         let env_exterior = matches!(lacuna, Lacuna::Exterior) | eff_repulsion;
@@ -329,13 +328,12 @@ impl RuntimeContext {
             .observed_exit_entropy_q15()
             .min(SPINE_ENTROPY_Q15_ONE);
         let env_pressure_q15 = branchless_select_u16(env_observed, raw_ent_q15, 0);
-        let env_delta_q15 = branchless_select_u16(
-            env_observed,
-            raw_ent_q15
-                .abs_diff(self.envelope.last_pressure_q15)
-                .min(SPINE_ENTROPY_Q15_ONE),
-            0,
-        );
+        let env_delta_q15 = if env_observed {
+            (i32::from(raw_ent_q15) - i32::from(self.envelope.last_pressure_q15))
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        } else {
+            0
+        };
         let env_chatter_q7 = (self.last_boundary_delta.chatter_potential_u8 >> 1).min(128);
         let env_part_flags =
             branchless_select_u8(env_exterior, LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE, 0)
@@ -346,12 +344,45 @@ impl RuntimeContext {
                 )
                 | branchless_select_u8(env_fault, LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM, 0)
                 | branchless_select_u8(env_stationary, LACUNA_PARTITION_FLAG_SELF_ALIGNED, 0);
-        let env_sig_flags = branchless_select_u8(env_observed, BOUNDARY_SIGNAL_FLAG_OBSERVED, 0)
-            | branchless_select_u8(env_fault, BOUNDARY_SIGNAL_FLAG_FAULT, 0)
-            | branchless_select_u8(env_exterior, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, 0)
-            | branchless_select_u8(env_stationary, BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, 0)
-            | branchless_select_u8(env_irrev, BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, 0);
-        let env_sig = BoundarySignal {
+        let env_pulse_flags = branchless_select_u16(env_observed, PULSE_FLAG_OBSERVED, 0)
+            | branchless_select_u16(env_fault, PULSE_FLAG_FAULT, 0)
+            | branchless_select_u16(env_exterior, PULSE_FLAG_EXTERIOR_ALERT, 0)
+            | branchless_select_u16(env_stationary, PULSE_FLAG_STATIONARY_READY, 0);
+        let env_cut_code = if env_fault {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_BOTTOM,
+            )
+        } else if env_exterior {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_EXTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else if env_stationary {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_SHARED,
+                CUT_PHASE_GROUNDED,
+            )
+        } else if env_observed {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_INTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_CUTTABLE,
+            )
+        };
+        let env_pulse = BoundaryPulse {
+            epoch_id: u32::from(signal.decode_step_index()),
+            pressure_q15: env_pressure_q15,
+            pressure_delta_q15: env_delta_q15,
             partition: LacunaPartition8 {
                 boundary_sensitivity_q7: sens_q7,
                 partition_flags: env_part_flags,
@@ -359,32 +390,17 @@ impl RuntimeContext {
                 attribution_tag: AttributionTag::LIMINAL_ENVELOPE.raw(),
                 ..LacunaPartition8::default()
             },
-            pressure_q15: env_pressure_q15,
-            delta_q15: env_delta_q15,
+            cut_state_code: env_cut_code,
             attribution_tag: AttributionTag::LIMINAL_ENVELOPE.raw(),
             contraction_q7: 128,
             chatter_q7: env_chatter_q7,
-            signal_flags: env_sig_flags,
-            dominant_lane: 0,
-            root_cause_code: 0,
-            reserved: [0; 2],
-            epoch_id: u32::from(signal.decode_step_index()),
+            pulse_flags: env_pulse_flags,
+            ..BoundaryPulse::zeroed()
         };
         let prev_ema_init = (self.envelope.envelope_flags & ENVELOPE_FLAG_EMA_INITIALIZED) != 0;
         let prev_baseline_q15 = self.envelope.baseline_pressure_q15;
-        let env_fb = self.envelope.step(&self.envelope_bounds, &env_sig);
-        self.apply_envelope_anti_windup(&env_fb);
-        let env_trigger = branchless_select_u8(
-            (env_fb.breach_mask != ENVELOPE_BREACH_NONE) | (env_fb.contraction_q7 < 128),
-            PULSE_TRIGGER_ANTI_WINDUP,
-            PULSE_TRIGGER_NONE,
-        );
-        self.last_boundary_pulse = BoundaryPulse::from_boundary_signal(
-            &env_sig,
-            env_fb.contraction_q7,
-            self.distortion_tension.tension_q7,
-            env_trigger,
-        );
+        let bounds = self.envelope_bounds;
+        let env_fb = self.step_envelope(&bounds, &env_pulse, env_irrev);
         let env_breached = env_fb.breach_mask != ENVELOPE_BREACH_NONE;
         let env_pressure_breach = (env_fb.breach_mask & ENVELOPE_BREACH_PRESSURE) != 0;
         let env_relative_surge = env_observed
@@ -567,73 +583,6 @@ impl RuntimeContext {
                 rec_step,
             );
         }
-    }
-
-    /// Executes a per-token Hot Path inference step in zero-allocation mode ($C_{\mathrm{alloc}} = 0$).
-    ///
-    /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `query_tensor` and `key_tensor` alias.
-    #[inline]
-    pub fn step_token(
-        &mut self,
-        token_id: u32,
-        query_tensor: Option<&mut AlignedSliceMut32<'_, f32>>,
-        key_tensor: Option<&mut AlignedSliceMut32<'_, f32>>,
-        trail_out: Option<&mut PointerTrail>,
-    ) -> Result<()> {
-        if let (Some(q), Some(k)) = (query_tensor.as_deref(), key_tensor.as_deref()) {
-            q.ensure_disjoint_mut(k)?;
-        }
-
-        let mut state_out = EntropyState::default();
-        self.entropy_controller.eval_stateful(0.0, &mut state_out)?;
-
-        let next_step = self.substrate.step_counter.wrapping_add(1);
-        self.substrate.step_counter = next_step;
-        let cap = self.raw_config.substrate_capacity;
-        let cur_active = self.substrate.active_count;
-        self.substrate.active_count =
-            branchless_select_u32(cur_active < cap, cur_active.wrapping_add(1), cur_active);
-
-        let mut repulsion_active = false;
-        if let Some(trail) = trail_out {
-            trail.prev_ptr = branchless_select_u64(
-                trail.current_ptr != 0,
-                trail.current_ptr,
-                u64::from(self.substrate.last_selected_trail_id),
-            );
-            trail.current_ptr = u64::from(token_id);
-            trail.step_count = next_step as u32;
-            trail.stigmergic_density = branchless_select_f32(
-                trail.stigmergic_density > 1.0,
-                trail.stigmergic_density,
-                1.0,
-            );
-
-            let (mut phase_words, total_pull) =
-                self.evaluate_multi_domain_superposition_words(trail);
-
-            let (_density, rep_trig) = self
-                .substrate
-                .bloom_filter
-                .apply_phase_conjugate_repulsion_words(
-                    &mut phase_words,
-                    self.derived_config.repulsion_threshold,
-                    self.derived_config.repulsion_scale_u7,
-                );
-            repulsion_active = rep_trig;
-
-            trail.attractor_pull_force = total_pull;
-            *trail_phase_words_mut(trail) = phase_words;
-            trail.flags = state_out.active_branch_mode
-                | branchless_select_u32(repulsion_active, TRAIL_FLAG_REPULSION_ACTIVE, 0);
-        }
-        self.substrate.last_selected_trail_id = token_id;
-
-        let metric = LEDGER_METRIC_PHASE_STEERED
-            | branchless_select_u8(repulsion_active, LEDGER_METRIC_REPULSION_APPLIED, 0);
-        self.substrate.ledger_slot.push_telemetry_metric(metric);
-        Ok(())
     }
 
     /// Serializes active runtime context state into a `.lmnk` binary snapshot buffer.
