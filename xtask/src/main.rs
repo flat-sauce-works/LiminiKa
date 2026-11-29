@@ -11,6 +11,7 @@ mod abi_constants;
 mod core_dag;
 mod coupling_audit;
 mod cpp_check;
+mod fix;
 mod mermaid;
 mod scanner;
 mod workspace_gates;
@@ -21,11 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::cpp_check::CppCheckMode;
+use crate::fix::FixMode;
 
 #[derive(Default)]
 struct CliArgs {
     check: bool,
     check_cpp: Option<CppCheckMode>,
+    fix: bool,
     audit: bool,
     hotspots: bool,
     mermaid: bool,
@@ -54,6 +57,9 @@ fn print_help() {
                                 ownership, CORE_TOPOLOGY SSOT, C-ABI constants, and file hygiene (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 -Wconversion -Wpedantic -Werror\n\
                                 and clang-format check (`native` default, or `wsl` opt-in on Windows).\n\
+           --fix                Normalize LF line endings, insert/repair two-line SPDX headers,\n\
+                                and run cargo fmt / rustfmt / clang-format (combine with `--check`\n\
+                                for read-only LF & header verification).\n\
            --audit              Emit non-blocking meta-audit warnings (always exits 0).\n\
            --hotspots           Print top core source files by LOC, unsafe, raw masks, axioms.\n\
            --mermaid            Emit Mermaid flowchart TD of the live core dependency graph.\n\
@@ -70,6 +76,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
+            "--fix" => args.fix = true,
             "--check-cpp" | "--check-cpp=native" => args.check_cpp = Some(CppCheckMode::Native),
             "--check-cpp=wsl" => args.check_cpp = Some(CppCheckMode::Wsl),
             s if s.starts_with("--check-cpp=") => {
@@ -94,6 +101,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     }
     if !args.help
         && !(args.check
+            || args.fix
             || args.check_cpp.is_some()
             || args.audit
             || args.hotspots
@@ -160,7 +168,27 @@ fn main() -> ExitCode {
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
 
-    if args.check {
+    if args.fix {
+        let mode = if args.check {
+            FixMode::Check
+        } else {
+            FixMode::Apply
+        };
+        match fix::run_fix(&root, mode) {
+            Ok(summary) => {
+                if mode == FixMode::Check && !summary.violations.is_empty() {
+                    exit_code = ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
+    if args.check && !args.fix {
         let violations = run_checks(&core_src, &root);
         if !violations.is_empty() {
             println!(
@@ -438,6 +466,14 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let wsl = parse_args(vec!["--check-cpp=wsl".to_string()]).unwrap();
         assert!(!wsl.check);
         assert_eq!(wsl.check_cpp, Some(CppCheckMode::Wsl));
+
+        let fix_apply = parse_args(vec!["--fix".to_string()]).unwrap();
+        assert!(fix_apply.fix);
+        assert!(!fix_apply.check);
+
+        let fix_check = parse_args(vec!["--fix".to_string(), "--check".to_string()]).unwrap();
+        assert!(fix_check.fix);
+        assert!(fix_check.check);
 
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }

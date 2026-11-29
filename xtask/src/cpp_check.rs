@@ -68,6 +68,26 @@ fn find_unix_llvm_clang_format() -> Option<PathBuf> {
     matches.pop()
 }
 
+/// Discovers a usable native `clang-format` binary (`PATH`, Windows LLVM fallback, or Unix `/usr/lib/llvm-*`).
+pub(crate) fn find_clang_format() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        find_in_path(&["clang-format.exe"])
+            .or_else(|| find_windows_llvm_fallback("clang-format.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        find_in_path(&[
+            "clang-format",
+            "clang-format-21",
+            "clang-format-20",
+            "clang-format-19",
+            "clang-format-18",
+        ])
+        .or_else(find_unix_llvm_clang_format)
+    }
+}
+
 fn discover_native_tools() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     #[cfg(windows)]
     {
@@ -75,9 +95,7 @@ fn discover_native_tools() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>
             .or_else(|| find_windows_llvm_fallback("clang.exe"));
         let cxx_cc = find_in_path(&["clang++.exe", "g++.exe"])
             .or_else(|| find_windows_llvm_fallback("clang++.exe"));
-        let cfmt = find_in_path(&["clang-format.exe"])
-            .or_else(|| find_windows_llvm_fallback("clang-format.exe"));
-        (c_cc, cxx_cc, cfmt)
+        (c_cc, cxx_cc, find_clang_format())
     }
     #[cfg(not(windows))]
     {
@@ -92,15 +110,7 @@ fn discover_native_tools() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>
             "clang++-18",
             "g++",
         ]);
-        let cfmt = find_in_path(&[
-            "clang-format",
-            "clang-format-21",
-            "clang-format-20",
-            "clang-format-19",
-            "clang-format-18",
-        ])
-        .or_else(find_unix_llvm_clang_format);
-        (c_cc, cxx_cc, cfmt)
+        (c_cc, cxx_cc, find_clang_format())
     }
 }
 

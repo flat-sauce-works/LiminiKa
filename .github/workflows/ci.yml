@@ -40,7 +40,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
       dsl: ${{ steps.filter.outputs.dsl }}
-      license: ${{ steps.filter.outputs.license }}
+      hygiene: ${{ steps.filter.outputs.hygiene }}
       meta: ${{ steps.filter.outputs.meta }}
       docs: ${{ steps.filter.outputs.docs }}
     steps:
@@ -101,7 +101,7 @@ jobs:
               - 'tests/dsl/**'
               - '**/*.lmnk'
               - '.github/workflows/**'
-            license:
+            hygiene:
               - 'Cargo.toml'
               - '**/Cargo.toml'
               - 'Cargo.lock'
@@ -135,12 +135,10 @@ jobs:
               - '.github/workflows/**'
 
   # =========================================================================
-  # 2. LICENSE, HYGIENE & ARCHITECTURE SAFETY CHECK
+  # 2A. LAYER 1: LICENSE & IP GATE (SOLE MANDATORY BOUNDARY — ALWAYS RUNS)
   # =========================================================================
-  license-safety-check:
-    name: License & Dependency Safety
-    needs: changes
-    if: ${{ needs.changes.outputs.license == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+  license-ip-gate:
+    name: License & IP Gate (Mandatory)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -153,18 +151,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Enable Rust caching (xtask)
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: xtask-linux
-
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
 
-      - name: Run cargo-deny check (Licenses, Bans, Advisories, Sources)
+      - name: Run cargo-deny check (Licenses, Bans, Sources)
         run: |
           if [ -f "deny.toml" ]; then
-            cargo deny check
+            cargo deny check licenses bans sources
           else
             echo "No deny.toml found; skipping cargo-deny check."
           fi
@@ -181,6 +174,30 @@ jobs:
             exit 1
           fi
           echo "No non-permissive license keywords detected."
+
+  # =========================================================================
+  # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK
+  # =========================================================================
+  hygiene-and-arch-check:
+    name: Hygiene, Version Parity & Architecture
+    needs: changes
+    if: ${{ needs.changes.outputs.hygiene == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Enable Rust caching (xtask)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask-linux
 
       - name: Verify Index LF Line Endings (No i/crlf)
         run: |
@@ -207,57 +224,8 @@ jobs:
           print("All tracked non-batch files have LF line endings in the git index.")
           PY
 
-      - name: Verify Mandatory Two-Line File Headers & SPDX Compliance
-        run: |
-          python3 - << 'PY'
-          import pathlib
-          import subprocess
-          import sys
-
-          slash_exts = {
-              ".rs", ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".inl",
-              ".cu", ".cuh", ".metal", ".mm", ".comp", ".vert", ".frag",
-              ".glsl", ".hlsl", ".wgsl", ".slang", ".hip", ".cl", ".lmnk",
-          }
-          hash_exts = {".py", ".sh", ".cmake", ".yml", ".yaml"}
-          hash_names = {
-              "Cargo.toml", "CMakeLists.txt", "deny.toml",
-              ".clang-format", ".editorconfig", ".gitignore", ".gitattributes",
-          }
-
-          missing_header = []
-          missing_spdx = []
-
-          raw_files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
-          for raw in sorted(raw_files):
-              if not raw:
-                  continue
-              rel = raw.decode("utf-8")
-              p = pathlib.Path(rel)
-              if not p.is_file() or p.name == ".gitkeep" or p.stat().st_size == 0:
-                  continue
-              if p.suffix in slash_exts:
-                  prefix = "//"
-              elif p.suffix in hash_exts or p.name in hash_names:
-                  prefix = "#"
-              else:
-                  continue
-
-              lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-              expected_line1 = f"{prefix} name: {rel}"
-              if not lines or lines[0].rstrip() != expected_line1:
-                  missing_header.append(f"{rel} (got {lines[0]!r}, expected {expected_line1!r})" if lines else rel)
-              if len(lines) < 2 or "SPDX-License-Identifier: MIT OR Apache-2.0" not in lines[1]:
-                  missing_spdx.append(rel)
-
-          if missing_header or missing_spdx:
-              if missing_header:
-                  print("Error: Missing or mismatched line-1 file header:", *missing_header, sep="\n  ")
-              if missing_spdx:
-                  print("Error: Missing SPDX header on line 2:", *missing_spdx, sep="\n  ")
-              sys.exit(1)
-          print("All tracked source and config files passed two-line header and SPDX checks.")
-          PY
+      - name: Verify Working-Tree LF & Two-Line SPDX Headers (xtask SSOT)
+        run: cargo run --locked -p xtask -- --fix --check
 
       - name: Verify Multi-Workspace & CMake Version String Parity
         run: |

@@ -1,0 +1,204 @@
+# name: .github/workflows/autofix.yml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: On-Demand Hygiene Autofix
+
+# Security invariants:
+# - Uses only `workflow_dispatch` and `pull_request` (no elevated fork-PR triggers).
+# - Default permissions are strictly `contents: read`.
+# - Direct commit & push is restricted exclusively to maintainer `workflow_dispatch` runs and
+#   same-repository PRs explicitly labeled `autofix`.
+# - External fork PRs labeled `autofix` run strictly read-only (`contents: read`) and upload an
+#   `autofix.patch` artifact that contributors or maintainers can apply with `git apply`.
+# - Pushing with the default `GITHUB_TOKEN` intentionally does not re-trigger `ci.yml` (GitHub
+#   blocks recursive workflow runs); trigger `ci.yml` manually or via a subsequent commit if needed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_message:
+        description: "Commit message used if hygiene fixes produce a diff"
+        required: false
+        default: "style(hygiene): apply automated LF, SPDX header, and formatting fixes"
+        type: string
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # =========================================================================
+  # 1. MANUAL MAINTAINER DISPATCH (COMMIT & PUSH TO DISPATCHED BRANCH)
+  # =========================================================================
+  autofix-dispatch:
+    name: Autofix Branch (Manual Dispatch)
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout dispatched branch
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Enable Rust caching (xtask)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask-linux
+
+      - name: Install clang-format if missing
+        run: |
+          if ! command -v clang-format >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update || true
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
+          fi
+
+      - name: Run cargo xtask --fix
+        run: cargo run --locked -p xtask -- --fix
+
+      - name: Commit and push hygiene fixes if changed
+        env:
+          COMMIT_MSG: "${{ inputs.commit_message || 'style(hygiene): apply automated LF, SPDX header, and formatting fixes' }}"
+        run: |
+          git add --renormalize .
+          if git diff --cached --quiet; then
+            echo "No hygiene changes needed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "$COMMIT_MSG"
+          # Note: Pushing with the default GITHUB_TOKEN does not re-trigger ci.yml.
+          git push
+
+  # =========================================================================
+  # 2. SAME-REPO PR LABELED `autofix` (COMMIT & PUSH TO PR HEAD BRANCH)
+  # =========================================================================
+  autofix-pr-same-repo:
+    name: Autofix PR Branch (Same-Repo Only)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.label.name == 'autofix' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout same-repo PR head branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Install Rust toolchain with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Enable Rust caching (xtask)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask-linux
+
+      - name: Install clang-format if missing
+        run: |
+          if ! command -v clang-format >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update || true
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
+          fi
+
+      - name: Run cargo xtask --fix
+        run: cargo run --locked -p xtask -- --fix
+
+      - name: Commit and push hygiene fixes if changed
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          git add --renormalize .
+          if git diff --cached --quiet; then
+            echo "No hygiene changes needed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "style(hygiene): apply automated LF, SPDX header, and formatting fixes"
+          # Note: Pushing with the default GITHUB_TOKEN does not re-trigger ci.yml.
+          git push origin "HEAD:$HEAD_REF"
+
+  # =========================================================================
+  # 3. EXTERNAL FORK PR LABELED `autofix` (READ-ONLY PATCH ARTIFACT)
+  # =========================================================================
+  autofix-pr-fork-patch:
+    name: Generate Autofix Patch Artifact (Fork PR Read-Only)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.label.name == 'autofix' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout PR merge commit (read-only)
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain with rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Enable Rust caching (xtask)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: xtask-linux
+
+      - name: Install clang-format if missing
+        run: |
+          if ! command -v clang-format >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update || true
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
+          fi
+
+      - name: Run cargo xtask --fix and generate autofix.patch
+        id: patch
+        run: |
+          cargo run --locked -p xtask -- --fix
+          if git diff --quiet; then
+            echo "has_patch=false" >> "$GITHUB_OUTPUT"
+            echo "No hygiene changes needed."
+          else
+            git diff --binary > autofix.patch
+            echo "has_patch=true" >> "$GITHUB_OUTPUT"
+            echo "Generated autofix.patch ($(wc -c < autofix.patch) bytes). Apply with: git apply autofix.patch"
+          fi
+
+      - name: Upload autofix.patch artifact
+        if: ${{ steps.patch.outputs.has_patch == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: autofix-pr-${{ github.event.pull_request.number }}
+          path: autofix.patch
+          retention-days: 7
