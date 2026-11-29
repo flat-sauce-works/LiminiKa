@@ -712,19 +712,28 @@ void test_composite_space_board_five_exports() {
     map.pinned_space_mask = static_cast<uint16_t>(1U << 2U);
     map.local_space_mask = static_cast<uint16_t>(1U << 3U);
 
-    map.nodes[0] = {0U, 0U,
+    map.nodes[0] = {0U,
+                    0U,
                     static_cast<uint8_t>(LMNK_SPACE_KIND_COMPOSITE | LMNK_SPACE_KIND_SOURCE |
                                          LMNK_SPACE_KIND_SINK),
-                    0U, 0U, 128U};
+                    0U,
+                    0U,
+                    128U};
     map.nodes[1] = {1U, 1U, LMNK_SPACE_KIND_SOURCE, LMNK_SPACE_RESTRICT_IMMUTABLE, 0U, 128U};
-    map.nodes[2] = {1U, 1U,
+    map.nodes[2] = {1U,
+                    1U,
                     static_cast<uint8_t>(LMNK_SPACE_KIND_EXTERNAL_IO | LMNK_SPACE_KIND_SOURCE |
                                          LMNK_SPACE_KIND_SINK),
-                    LMNK_SPACE_RESTRICT_PINNED, 0U, 128U};
-    map.nodes[3] = {1U, 1U,
+                    LMNK_SPACE_RESTRICT_PINNED,
+                    0U,
+                    128U};
+    map.nodes[3] = {1U,
+                    1U,
                     static_cast<uint8_t>(LMNK_SPACE_KIND_SOURCE | LMNK_SPACE_KIND_SINK |
                                          LMNK_SPACE_KIND_MUTABLE),
-                    LMNK_SPACE_RESTRICT_PRIVATE_DEFAULT, 2U, 128U};
+                    LMNK_SPACE_RESTRICT_PRIVATE_DEFAULT,
+                    2U,
+                    128U};
     test_stamp_space_map_crc32(&map);
 
     LMNK_TEST_CHECK(lmnk_space_map_verify(&map) == LMNK_OK);
