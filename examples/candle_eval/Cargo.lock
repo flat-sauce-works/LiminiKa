@@ -885,6 +885,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
  "liminika-core",
+ "liminika-dsl",
  "sha2",
  "zeroize",
 ]
@@ -904,6 +905,10 @@ dependencies = [
 
 [[package]]
 name = "liminika-core"
+version = "0.4.0"
+
+[[package]]
+name = "liminika-dsl"
 version = "0.4.0"
 
 [[package]]

@@ -9,7 +9,7 @@ mod eval_samples;
 fn print_usage() {
     println!("LiminiKa CLI v{}", env!("CARGO_PKG_VERSION"));
     println!("Available subcommands:");
-    println!("  check <file.lmnk>");
+    println!("  check <file.lmnk> [--mermaid] [--ephemeral] [--detach-local]");
     println!("  eval-check [fixture_path]");
     println!("  eval-dry-run [fixture_path]");
     println!("  list [containers_dir]");
@@ -37,17 +37,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if cmd == "check" {
-        let path = args.next().ok_or("usage: liminika check <file.lmnk>")?;
+        let mut emit_mermaid = false;
+        let mut ephemeral = false;
+        let mut detach_local = false;
+        let mut positional = Vec::new();
+        for arg in args {
+            match arg.as_str() {
+                "--mermaid" => emit_mermaid = true,
+                "--ephemeral" => ephemeral = true,
+                "--detach-local" => detach_local = true,
+                _ => positional.push(arg),
+            }
+        }
+        let path = positional.into_iter().next().ok_or(
+            "usage: liminika check <file.lmnk> [--mermaid] [--ephemeral] [--detach-local]",
+        )?;
         let raw = std::fs::read_to_string(&path)?;
         let program = liminika_dsl::parse_and_validate_lmnk(&raw)
             .map_err(|e| format!("failed to validate {path}: {e}"))?;
-        println!(
-            "Validated '{}': {} persona(s), {} session(s), {} target(s).",
-            path,
-            program.personas.len(),
-            program.sessions.len(),
-            program.targets.len()
-        );
+        if program.spaces.is_empty() {
+            println!(
+                "Validated '{}': {} persona(s), {} session(s), {} target(s).",
+                path,
+                program.personas.len(),
+                program.sessions.len(),
+                program.targets.len()
+            );
+        } else {
+            println!(
+                "Validated '{}': {} space(s), {} persona(s), {} session(s), {} target(s).",
+                path,
+                program.spaces.len(),
+                program.personas.len(),
+                program.sessions.len(),
+                program.targets.len()
+            );
+            for plan in program.spaces {
+                let mut rt = liminika_adapter::HostSpaceRuntime::from_space_plan(plan)
+                    .map_err(|e| format!("failed to lower space map in {path}: {e}"))?;
+                if detach_local {
+                    rt = rt
+                        .detach_local_spaces()
+                        .map_err(|e| format!("failed to detach local spaces in {path}: {e}"))?;
+                }
+                if ephemeral {
+                    rt = rt
+                        .with_ephemeral_launch()
+                        .map_err(|e| format!("failed to apply ephemeral launch in {path}: {e}"))?;
+                }
+                let map = rt.map();
+                println!(
+                    "  space '{}': slots={}/16 public={} local={} pinned=0x{:04X} \
+                     public_base_crc32=0x{:08X} active_map_crc32=0x{:08X} ephemeral={}",
+                    rt.plan().root_name,
+                    map.space_count,
+                    map.public_count,
+                    map.space_count.saturating_sub(map.public_count),
+                    map.effective_pinned_mask(),
+                    map.public_base_crc32,
+                    map.active_map_crc32,
+                    rt.is_ephemeral_launch(),
+                );
+                if emit_mermaid {
+                    print!("{}", rt.render_mermaid());
+                }
+            }
+        }
     } else if cmd == "eval-check" {
         let path = args
             .next()

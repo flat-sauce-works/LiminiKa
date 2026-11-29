@@ -4,7 +4,8 @@
 //! Zero-dependency recursive-descent parser for `.lmnk` declarative files.
 
 use crate::ast::{
-    AttractRule, AttractorsBlock, Declaration, PersonaDecl, RepelRule, SessionDecl, TargetDecl,
+    AttractRule, AttractorsBlock, Declaration, PersonaDecl, RepelRule, SessionDecl, SpaceDecl,
+    SpaceKind, SpaceRestrict, TargetDecl,
 };
 
 /// Hard upper bound on `.lmnk` source text size (`1 MiB`).
@@ -15,6 +16,10 @@ pub const LMNK_DSL_MAX_TOKENS: usize = 65_536;
 pub const LMNK_DSL_MAX_DECLARATIONS: usize = 256;
 /// Hard upper bound on `attract` + `repel` rules per persona block.
 pub const LMNK_DSL_MAX_RULES_PER_PERSONA: usize = 1_024;
+/// Hard upper bound on recursive `space` nesting depth (`16`).
+pub const LMNK_DSL_MAX_SPACE_DEPTH: usize = 16;
+/// Hard upper bound on flattened space slots per composite `space` declaration (`16`).
+pub const LMNK_DSL_MAX_SPACES_PER_MAP: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token<'a> {
@@ -25,6 +30,7 @@ enum Token<'a> {
     RBrace,
     At,
     Eq,
+    Pipe,
 }
 
 fn push_token<'a>(out: &mut Vec<Token<'a>>, tok: Token<'a>) -> Result<(), String> {
@@ -76,6 +82,10 @@ fn tokenize(src: &str) -> Result<Vec<Token<'_>>, String> {
             }
             b'=' => {
                 push_token(&mut out, Token::Eq)?;
+                i += 1;
+            }
+            b'|' => {
+                push_token(&mut out, Token::Pipe)?;
                 i += 1;
             }
             b'"' => {
@@ -404,6 +414,150 @@ fn parse_target_decl(cur: &mut Cursor<'_>) -> Result<TargetDecl, String> {
     Ok(target)
 }
 
+fn parse_space_kind_ident(ident: &str, space_name: &str) -> Result<SpaceKind, String> {
+    match ident {
+        "source" => Ok(SpaceKind::Source),
+        "sink" => Ok(SpaceKind::Sink),
+        "composite" => Ok(SpaceKind::Composite),
+        "external_io" => Ok(SpaceKind::ExternalIo),
+        "mutable" => Ok(SpaceKind::Mutable),
+        "neural" => Ok(SpaceKind::Neural),
+        other => Err(format!(
+            "unknown space kind '{other}' in space '{space_name}'"
+        )),
+    }
+}
+
+fn push_space_restrict_ident(
+    ident: &str,
+    space_name: &str,
+    out: &mut Vec<SpaceRestrict>,
+) -> Result<(), String> {
+    match ident {
+        "local_only" => out.push(SpaceRestrict::LocalOnly),
+        "no_egress" => out.push(SpaceRestrict::NoEgress),
+        "immutable" => out.push(SpaceRestrict::Immutable),
+        "pinned" => out.push(SpaceRestrict::Pinned),
+        "ephemeral" => out.push(SpaceRestrict::Ephemeral),
+        "private" => {
+            out.push(SpaceRestrict::LocalOnly);
+            out.push(SpaceRestrict::NoEgress);
+        }
+        other => {
+            return Err(format!(
+                "unknown space restrict '{other}' in space '{space_name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_space_decl(cur: &mut Cursor<'_>, depth: usize) -> Result<SpaceDecl, String> {
+    if depth >= LMNK_DSL_MAX_SPACE_DEPTH {
+        return Err(format!(
+            "space nesting depth exceeds maximum {LMNK_DSL_MAX_SPACE_DEPTH}"
+        ));
+    }
+    let name = cur.expect_ident("space name")?;
+    cur.expect_lbrace("space body")?;
+
+    let mut decl = SpaceDecl {
+        name: name.clone(),
+        ..Default::default()
+    };
+    let mut seen_kind = false;
+    let mut seen_restrict = false;
+    let mut seen_overlay = false;
+    let mut seen_source = false;
+    let mut seen_weight = false;
+
+    loop {
+        match cur.peek() {
+            Some(Token::RBrace) => {
+                cur.next();
+                break;
+            }
+            Some(Token::Ident("kind")) => {
+                if seen_kind {
+                    return Err(format!("duplicate 'kind' field in space '{name}'"));
+                }
+                seen_kind = true;
+                cur.next();
+                cur.expect_eq("space kind")?;
+                let first = cur.expect_ident("space kind flag")?;
+                decl.kinds.push(parse_space_kind_ident(&first, &name)?);
+                while matches!(cur.peek(), Some(Token::Pipe)) {
+                    cur.next();
+                    let next_flag = cur.expect_ident("space kind flag after '|'")?;
+                    decl.kinds.push(parse_space_kind_ident(&next_flag, &name)?);
+                }
+            }
+            Some(Token::Ident("restrict")) => {
+                if seen_restrict {
+                    return Err(format!("duplicate 'restrict' field in space '{name}'"));
+                }
+                seen_restrict = true;
+                cur.next();
+                cur.expect_eq("space restrict")?;
+                let first = cur.expect_ident("space restrict flag")?;
+                push_space_restrict_ident(&first, &name, &mut decl.restricts)?;
+                while matches!(cur.peek(), Some(Token::Pipe)) {
+                    cur.next();
+                    let next_flag = cur.expect_ident("space restrict flag after '|'")?;
+                    push_space_restrict_ident(&next_flag, &name, &mut decl.restricts)?;
+                }
+            }
+            Some(Token::Ident("overlay")) => {
+                if seen_overlay {
+                    return Err(format!("duplicate 'overlay' field in space '{name}'"));
+                }
+                seen_overlay = true;
+                cur.next();
+                cur.expect_eq("space overlay")?;
+                decl.overlay_target = Some(cur.expect_ident("space overlay target")?);
+            }
+            Some(Token::Ident("source")) => {
+                if seen_source {
+                    return Err(format!("duplicate 'source' field in space '{name}'"));
+                }
+                seen_source = true;
+                cur.next();
+                cur.expect_eq("space source")?;
+                decl.source_path = Some(cur.expect_str("space source path")?);
+            }
+            Some(Token::Ident("weight")) => {
+                if seen_weight {
+                    return Err(format!("duplicate 'weight' field in space '{name}'"));
+                }
+                seen_weight = true;
+                cur.next();
+                cur.expect_eq("space weight")?;
+                let w = cur.expect_number("space weight")?;
+                if !w.is_finite() || !(0.0..=1.0).contains(&w) {
+                    return Err(format!(
+                        "space '{name}' weight ({w}) must be finite and in 0.0..=1.0"
+                    ));
+                }
+                decl.weight = Some(w);
+            }
+            Some(Token::Ident("space")) => {
+                cur.next();
+                if decl.children.len() >= LMNK_DSL_MAX_SPACES_PER_MAP {
+                    return Err(format!(
+                        "space '{name}' child count exceeds maximum {LMNK_DSL_MAX_SPACES_PER_MAP}"
+                    ));
+                }
+                decl.children.push(parse_space_decl(cur, depth + 1)?);
+            }
+            other => {
+                return Err(format!("unexpected token in space '{name}': {other:?}"));
+            }
+        }
+    }
+
+    Ok(decl)
+}
+
 /// Parses a complete `.lmnk` specification into top-level AST [`Declaration`] entries.
 ///
 /// # Errors
@@ -434,9 +588,13 @@ pub fn parse_lmnk_program(input: &str) -> Result<Vec<Declaration>, String> {
                 cur.next();
                 decls.push(Declaration::Target(parse_target_decl(&mut cur)?));
             }
+            Token::Ident("space") => {
+                cur.next();
+                decls.push(Declaration::Space(parse_space_decl(&mut cur, 0)?));
+            }
             other => {
                 return Err(format!(
-                    "expected top-level declaration ('persona', 'session', 'target'), found {other:?}"
+                    "expected top-level declaration ('persona', 'session', 'target', 'space'), found {other:?}"
                 ));
             }
         }

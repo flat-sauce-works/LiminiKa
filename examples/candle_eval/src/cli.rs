@@ -53,6 +53,7 @@ pub(crate) struct EvalCliConfig {
     pub(crate) long_doc_bench: Option<PathBuf>,
     pub(crate) equilibrium_bench: bool,
     pub(crate) physics_eval: bool,
+    pub(crate) composite_demo: bool,
     pub(crate) extended_eval: bool,
     pub(crate) ja_eval: bool,
     pub(crate) vlm_eval: bool,
@@ -183,6 +184,9 @@ pub(crate) fn print_help() {
          te in a single model load"
     );
     println!(
+        "  --composite-demo                   Run the composite-space 3-mode (Spine/Ego/Envelope) real-LLM demo"
+    );
+    println!(
         "  --extended-eval                    Run extended English boundary (54) and guard (24) probes in \
          an isolated state"
     );
@@ -243,6 +247,7 @@ pub(crate) fn find_unrecognized_args<'a>(args: impl IntoIterator<Item = &'a str>
         "--random-push-control",
         "--equilibrium-bench",
         "--physics-eval",
+        "--composite-demo",
         "--extended-eval",
         "--ja-eval",
         "--vlm-eval",
@@ -323,6 +328,7 @@ impl EvalCliConfig {
         let long_doc_bench = parse_long_doc_bench_path(cli_args.iter().map(String::as_str));
         let equilibrium_bench = cli_args.iter().any(|a| a == "--equilibrium-bench");
         let physics_eval = cli_args.iter().any(|a| a == "--physics-eval");
+        let composite_demo = cli_args.iter().any(|a| a == "--composite-demo");
         let extended_eval = cli_args.iter().any(|a| a == "--extended-eval");
         let ja_eval = cli_args.iter().any(|a| a == "--ja-eval");
         let vlm_eval = cli_args.iter().any(|a| a == "--vlm-eval");
@@ -379,6 +385,7 @@ impl EvalCliConfig {
             long_doc_bench,
             equilibrium_bench,
             physics_eval,
+            composite_demo,
             extended_eval,
             ja_eval,
             vlm_eval,

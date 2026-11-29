@@ -28,6 +28,7 @@ pub(crate) type LayerResonantSlices<'a> = (
 
 mod bake;
 mod cli;
+mod composite_demo;
 mod equilibrium_bench;
 mod eval;
 mod eval_common;
@@ -281,6 +282,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokenizer: &tokenizer,
             active_persona_circuit,
             circuit_mode,
+        })?;
+        return Ok(());
+    }
+    if cli.composite_demo {
+        if !recall_only {
+            eval::run_gpu_warmup(&mut model, &tokenizer, &chat)?;
+        }
+        composite_demo::run_composite_demo(composite_demo::CompositeDemoRunArgs {
+            cli: &cli,
+            repo_root: &repo_root,
+            cfg: &cfg,
+            chat: &chat,
+            active_layer_mask,
+            model: &mut model,
+            tokenizer: &tokenizer,
+            adapter: &mut adapter,
         })?;
         return Ok(());
     }

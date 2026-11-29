@@ -17,9 +17,10 @@ use core::mem::{align_of, offset_of, size_of};
 
 use crate::foundation::{ACTION_MODE_PHASE_REPULSE, ATTRACTOR_SLOT_ID_MASK, Pod};
 use crate::liminal::{
-    AttributionTag, BitCut8, BitCut32, BoundarySignal, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
-    PrimitiveKind, THRESHOLD_CONTRADICTION_GUARD, THRESHOLD_SYSTEM_CONSTRAINT,
-    branchless_select_i32, branchless_select_u8, branchless_select_u16, branchless_select_u32,
+    AttributionTag, BitCut8, BitCut32, BoundaryPulse, BoundarySignal,
+    HOST_IMMUTABLE_PINNED_COMPUTE_MASK, PULSE_FLAG_FAULT, PrimitiveKind,
+    THRESHOLD_CONTRADICTION_GUARD, THRESHOLD_SYSTEM_CONSTRAINT, branchless_select_i32,
+    branchless_select_u8, branchless_select_u16, branchless_select_u32,
 };
 use crate::stigmergy::{ATTRACTOR_SLOT_REPULSION, ATTRACTOR_SLOT_SYSTEM_BASELINE};
 
@@ -630,6 +631,50 @@ impl EnvelopeState {
             attribution_tag,
             reserved: 0,
         }
+    }
+
+    /// Computes the maximum permitted intervention amplitude (`0..=127`) for `pulse` under
+    /// `bounds` and this [`EnvelopeState`]'s live contraction and fault locks (`0 alloc`, `0 fdiv`).
+    ///
+    /// - Terminal faults (`PULSE_FLAG_FAULT`, `ENVELOPE_BREACH_UNDEFINED_FAULT`) or an active
+    ///   `unobserved_locked` latch fail closed immediately to `0`.
+    /// - Pressure or chatter exceedances contract the ceiling by `bounds.contraction_gain_q7`
+    ///   down to `bounds.min_aperture_q7`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn max_ego_scale_for_pulse(
+        &self,
+        bounds: &EnvelopeBounds,
+        pulse: &BoundaryPulse,
+    ) -> u8 {
+        let fault = ((pulse.pulse_flags & PULSE_FLAG_FAULT) != 0)
+            | ((self.breach_mask & ENVELOPE_BREACH_UNDEFINED_FAULT) != 0)
+            | (self.unobserved_locked != 0);
+        let cur = if self.contraction_q7 > 128 {
+            128
+        } else {
+            self.contraction_q7
+        };
+        let min_floor = if bounds.min_aperture_q7 > 128 {
+            128
+        } else {
+            bounds.min_aperture_q7
+        };
+        let gain = if bounds.contraction_gain_q7 == 0 {
+            1
+        } else if bounds.contraction_gain_q7 > 128 {
+            128
+        } else {
+            bounds.contraction_gain_q7
+        };
+        let wall_breach = ((bounds.pressure_ceiling_q15 > 0)
+            & (pulse.pressure_q15 > bounds.pressure_ceiling_q15))
+            | ((bounds.max_chatter_q7 > 0) & (pulse.chatter_q7 > bounds.max_chatter_q7));
+        let dec = cur.saturating_sub(gain);
+        let contracted = branchless_select_u8(dec < min_floor, min_floor, dec);
+        let eff_c = branchless_select_u8(wall_breach, contracted, cur);
+        let eff_scale = branchless_select_u8(eff_c >= 128, 127, eff_c);
+        branchless_select_u8(fault, 0, eff_scale)
     }
 }
 

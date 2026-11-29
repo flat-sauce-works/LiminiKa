@@ -455,6 +455,7 @@ fn fuzz_regression_lmnkp_package_and_path_guard_deep_mutations() {
 #[test]
 fn fuzz_regression_lmnk_dsl_deep_mutations() {
     let poc_seed = include_str!("../../examples/dsl/limina_poc.lmnk");
+    let composite_seed = include_str!("../../examples/dsl/composite_demo.lmnk");
     let rich_seed = concat!(
         "persona Alpha extends \"presets/base\" {\n",
         "  attractors {\n",
@@ -466,15 +467,17 @@ fn fuzz_regression_lmnk_dsl_deep_mutations() {
         "session Main using Alpha on LocalGpu { mode = strict }\n",
     );
     assert!(parse_and_validate_lmnk(poc_seed).is_ok());
+    assert!(parse_and_validate_lmnk(composite_seed).is_ok());
     assert!(parse_and_validate_lmnk(rich_seed).is_ok());
 
-    let seeds = [poc_seed, rich_seed];
+    let seeds = [poc_seed, rich_seed, composite_seed];
     let splice_tokens = [
         "{",
         "}",
         "\"",
         "@",
         "=",
+        "|",
         "\n",
         "\0",
         "\x1b",
@@ -489,6 +492,17 @@ fn fuzz_regression_lmnk_dsl_deep_mutations() {
         "persona",
         "session",
         "target",
+        "space",
+        "kind",
+        "restrict",
+        "overlay",
+        "source",
+        "weight",
+        "private",
+        "immutable",
+        "pinned",
+        "ephemeral",
+        "external_io",
         "attractors",
         "attract",
         "repel",
@@ -500,8 +514,8 @@ fn fuzz_regression_lmnk_dsl_deep_mutations() {
     ];
     let mut rng = XorShift64::new(0x3377_99BB_DDFF_0003);
 
-    for iter in 0..600_usize {
-        let base = seeds[iter & 1];
+    for iter in 0..750_usize {
+        let base = seeds[iter % seeds.len()];
         let mut s = base.to_string();
         match iter % 6 {
             0 => {

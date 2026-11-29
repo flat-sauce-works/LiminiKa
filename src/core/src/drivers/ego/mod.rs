@@ -10,6 +10,8 @@
 
 pub mod differential;
 pub mod intent;
+pub mod symmetry;
 
 pub use self::differential::*;
 pub use self::intent::*;
+pub use self::symmetry::*;

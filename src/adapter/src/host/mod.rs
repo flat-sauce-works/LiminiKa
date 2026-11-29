@@ -11,6 +11,7 @@ pub mod equilibrium;
 pub mod integrity;
 pub mod pager;
 pub mod path_guard;
+pub mod space_runtime;
 
 pub use equilibrium::{
     DEFAULT_EQUILIBRIUM_DECAY, DEFAULT_EVAPORATION_FLOOR, DEFAULT_MAX_BACKING_ANCHORS,
@@ -33,4 +34,8 @@ pub use pager::{
 pub use path_guard::{
     MAX_ARCHIVE_PATH_BYTES, PathGuardError, is_windows_reserved_device_name,
     validate_archive_relative_path, validate_local_output_path, validate_windows_style_output_path,
+};
+pub use space_runtime::{
+    HostSpaceRuntime, SpaceRuntimeError, compile_space_plan_to_map, lower_space_kind_flags,
+    lower_space_restrict_mask,
 };

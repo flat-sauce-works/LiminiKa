@@ -5,15 +5,20 @@
 
 pub mod ast;
 pub mod compiler;
+pub mod mermaid;
 pub mod parser;
 
 pub use ast::{
-    AttractRule, AttractorsBlock, Declaration, PersonaDecl, RepelRule, SessionDecl, TargetDecl,
+    AttractRule, AttractorsBlock, Declaration, PersonaDecl, RepelRule, SessionDecl, SpaceDecl,
+    SpaceKind, SpaceRestrict, TargetDecl,
 };
-pub use compiler::{CompiledDslProgram, compile_lmnk_declarations};
+pub use compiler::{
+    CompiledDslProgram, CompiledSpacePlan, CompiledSpaceSlot, compile_lmnk_declarations,
+};
+pub use mermaid::{SpaceMapDigestFooter, render_space_plan_mermaid};
 pub use parser::{
     LMNK_DSL_MAX_DECLARATIONS, LMNK_DSL_MAX_INPUT_BYTES, LMNK_DSL_MAX_RULES_PER_PERSONA,
-    LMNK_DSL_MAX_TOKENS, parse_lmnk_program,
+    LMNK_DSL_MAX_SPACE_DEPTH, LMNK_DSL_MAX_SPACES_PER_MAP, LMNK_DSL_MAX_TOKENS, parse_lmnk_program,
 };
 
 /// Returns the `liminika-dsl` crate version string from `Cargo.toml`.
@@ -217,5 +222,162 @@ mod tests {
             }
         }
         assert!(rejected_count >= min_rejected);
+    }
+
+    #[test]
+    fn parses_and_normalizes_composite_demo_space_and_renders_mermaid() {
+        let src = include_str!("../../../examples/dsl/composite_demo.lmnk");
+        let prog = parse_and_validate_lmnk(src).expect("composite_demo.lmnk should validate");
+        assert_eq!(prog.spaces.len(), 1);
+        let plan = &prog.spaces[0];
+        assert_eq!(plan.root_name, "answer");
+        assert_eq!(plan.space_count, 5);
+        assert_eq!(plan.public_count, 4);
+        assert_eq!(plan.slots[0].name, "answer");
+        assert_eq!(plan.slots[1].name, "llm");
+        assert_eq!(plan.slots[2].name, "db_fact");
+        assert_eq!(plan.slots[3].name, "web_search");
+        assert_eq!(plan.slots[4].name, "history_local");
+        assert_eq!(plan.slots[2].initial_weight_q7, 128);
+        assert_eq!(plan.slots[3].initial_weight_q7, 128);
+        assert!(plan.slots[4].is_local());
+        assert!(
+            plan.slots[4]
+                .effective_restricts
+                .contains(&SpaceRestrict::NoEgress)
+        );
+        assert_eq!(plan.slots[4].overlay_base_plus1, 3);
+        assert_eq!(
+            plan.slots[4].overlay_target_name.as_deref(),
+            Some("db_fact")
+        );
+
+        let diagram = render_space_plan_mermaid(
+            plan,
+            Some(SpaceMapDigestFooter {
+                public_base_crc32: 0x1122_3344,
+                active_map_crc32: 0x5566_7788,
+                ephemeral_launch: false,
+                detached_local: false,
+            }),
+        );
+        assert!(diagram.contains("flowchart TD"));
+        assert!(diagram.contains("subgraph PUBLIC"));
+        assert!(diagram.contains("subgraph LOCAL"));
+        assert!(diagram.contains("S4 -. \"overlay\" .-> S2"));
+        assert!(diagram.contains("public_base_crc32=0x11223344"));
+
+        let detached = plan.detach_local_slots().expect("detach local");
+        assert_eq!(detached.space_count, 4);
+        assert_eq!(detached.public_count, 4);
+    }
+
+    #[test]
+    fn normalizes_interleaved_local_and_public_children_and_validates_constraints() {
+        // Local child declared BEFORE public child must be canonically sorted to local suffix
+        // while keeping valid parent/overlay indices and downward restrict inheritance.
+        let interleaved = r#"
+            space root {
+                kind = composite | source
+                space priv_box {
+                    kind = composite | mutable | source
+                    restrict = private
+                    overlay = base_facts
+                    source = "local/user_overlay.lmnkl"
+                    space priv_leaf {
+                        kind = source
+                        restrict = ephemeral
+                    }
+                }
+                space base_facts {
+                    kind = source
+                    restrict = immutable | pinned
+                    source = "facts/base.lmnkd"
+                    weight = 0.5
+                }
+            }
+        "#;
+        let prog =
+            parse_and_validate_lmnk(interleaved).expect("interleaved space should normalize");
+        let plan = &prog.spaces[0];
+        assert_eq!(plan.space_count, 4);
+        assert_eq!(plan.public_count, 2);
+        assert_eq!(plan.slots[0].name, "root");
+        assert_eq!(plan.slots[1].name, "base_facts");
+        assert_eq!(plan.slots[1].initial_weight_q7, 64);
+        assert_eq!(plan.slots[2].name, "priv_box");
+        assert_eq!(plan.slots[2].overlay_base_plus1, 2); // slot 1 (`base_facts`) + 1
+        assert_eq!(plan.slots[3].name, "priv_leaf");
+        assert_eq!(plan.slots[3].parent_idx_plus1, 3); // slot 2 (`priv_box`) + 1
+        // Monotonic downward inheritance: `priv_leaf` inherits `local_only | no_egress` + `ephemeral`.
+        assert!(
+            plan.slots[3]
+                .effective_restricts
+                .contains(&SpaceRestrict::LocalOnly)
+        );
+        assert!(
+            plan.slots[3]
+                .effective_restricts
+                .contains(&SpaceRestrict::NoEgress)
+        );
+        assert!(
+            plan.slots[3]
+                .effective_restricts
+                .contains(&SpaceRestrict::Ephemeral)
+        );
+
+        // Rejects: mutable + immutable conflict
+        assert!(
+            parse_and_validate_lmnk("space r { kind = mutable | source restrict = immutable }")
+                .is_err()
+        );
+        // Rejects: overlay targeting non-immutable public space
+        assert!(
+            parse_and_validate_lmnk(
+                "space r { kind = composite space a { kind = source } space b { kind = source overlay = a } }"
+            )
+            .is_err()
+        );
+        // Rejects: overlay targeting self or local space
+        assert!(
+            parse_and_validate_lmnk(
+                "space r { kind = composite space a { kind = source restrict = immutable overlay = a } }"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_and_validate_lmnk(
+                "space r { kind = composite space a { kind = source restrict = private | immutable } space b { kind = source overlay = a } }"
+            )
+            .is_err()
+        );
+        // Rejects: child without parent `composite` kind
+        assert!(
+            parse_and_validate_lmnk("space r { kind = source space c { kind = source } }").is_err()
+        );
+        // Rejects: unsafe source paths (absolute, traversal, backslash, control)
+        assert!(
+            parse_and_validate_lmnk("space r { kind = source source = \"/abs/path.lmnkd\" }")
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_lmnk("space r { kind = source source = \"../escape.lmnkd\" }")
+                .is_err()
+        );
+        assert!(
+            parse_and_validate_lmnk("space r { kind = source source = \"a\\\\b.lmnkd\" }").is_err()
+        );
+        assert!(
+            parse_and_validate_lmnk("space r { kind = source source = \"C:ads.lmnkd\" }").is_err()
+        );
+        // Rejects: out-of-range weight and > 16 spaces
+        assert!(parse_and_validate_lmnk("space r { kind = source weight = 1.5 }").is_err());
+        assert!(parse_and_validate_lmnk("space r { kind = source weight = -0.1 }").is_err());
+        let mut too_many = String::from("space r { kind = composite\n");
+        for i in 0..16 {
+            too_many.push_str(&format!("  space c{i} {{ kind = source }}\n"));
+        }
+        too_many.push_str("}\n");
+        assert!(parse_and_validate_lmnk(&too_many).is_err());
     }
 }

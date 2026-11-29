@@ -22,7 +22,7 @@ use crate::{
     StratumProbeTelemetry, TextAttractorEntry, TrajectoryManifoldSnapshot,
 };
 use liminika_core::abi::lmnk_q7_t;
-use liminika_core::liminal::{LacunaPartition8, LmnkResult, MAX_ATTENTION_HEADS};
+use liminika_core::liminal::{BoundaryPulse, LacunaPartition8, LmnkResult, MAX_ATTENTION_HEADS};
 use liminika_core::runtime::{
     CognitiveCircuitThresholdPolicy, EpistemicHorizonReading, GatewayFrame, GuardPhaseAnchor,
     ObjectiveFact, RamPhaseKvGopCache, RamPhaseKvStepOutcome, SubjectivePersona,
@@ -759,5 +759,104 @@ impl TurnOrchestrator {
             bank.reinforce_bank(&crit.layer_activation, converged);
         }
         adapter.set_active_circuit(bank.to_consolidated_ledger());
+    }
+}
+
+/// Per-slot baked Q7 phase anchor descriptor supplied to [`project_board_pulse_to_steering_anchors`].
+#[derive(Debug, Clone, Copy)]
+pub struct CompositeSlotPhaseAnchor<'a> {
+    /// Composite slot index (`0..16`).
+    pub slot_idx: usize,
+    /// Stable anchor identifier (`1..`).
+    pub anchor_id: u32,
+    /// Per-layer 64-head Q7 phase signatures (`num_layers` entries).
+    pub per_layer_q7: &'a [[lmnk_q7_t; MAX_ATTENTION_HEADS]],
+    /// Base attraction or repulsion energy before `BoundaryPulse::applied_scale_q7` scaling.
+    pub base_energy: f32,
+}
+
+/// Sealed per-layer steering anchor projection derived strictly from a resolved [`BoundaryPulse`].
+#[derive(Debug, Clone)]
+pub struct CompositePulseSteeringProjection {
+    /// Per-layer `ObjectiveFact` anchors synthesized for slots active in `pulse.pull_space_mask`.
+    pub pull_facts_per_layer: Vec<Vec<ObjectiveFact<[lmnk_q7_t; MAX_ATTENTION_HEADS]>>>,
+    /// Per-layer `GuardPhaseAnchor` anti-phase poles synthesized for slots active in `pulse.reject_space_mask`.
+    pub reject_guards_per_layer: Vec<Vec<GuardPhaseAnchor>>,
+    /// Effective normalized amplitude scale (`applied_scale_q7 / 128.0`) applied to both channels.
+    pub applied_scale_f32: f32,
+}
+
+/// Pure function bridging a resolved composite [`BoundaryPulse`] onto existing per-layer
+/// `ObjectiveFact` (`pull_space_mask`) and `GuardPhaseAnchor` (`reject_space_mask`) steering
+/// channels without modifying `TurnSteeringPlan` or prompt strings.
+///
+/// - When `pulse.applied_scale_q7 == 0` (Mode 1 unresolved conflict or OOD `Unmarked`) or a slot
+///   was cleared by `Envelope` (`envelope_vetoed_mask`), zero anchors are emitted for that slot.
+/// - Both pull energy and guard obstruction scale proportionally with `pulse.applied_scale_q7 / 128.0`,
+///   allowing Mode 3b Envelope contraction to smoothly attenuate steering excursion.
+#[must_use]
+pub fn project_board_pulse_to_steering_anchors(
+    pulse: &BoundaryPulse,
+    slot_anchors: &[CompositeSlotPhaseAnchor<'_>],
+    num_layers: usize,
+) -> CompositePulseSteeringProjection {
+    let scale = (f32::from(pulse.applied_scale_q7) / 128.0_f32).clamp(0.0, 1.0);
+    let mut pull_facts_per_layer = vec![Vec::new(); num_layers];
+    let mut reject_guards_per_layer = vec![Vec::new(); num_layers];
+
+    if scale <= 0.0 || num_layers == 0 {
+        return CompositePulseSteeringProjection {
+            pull_facts_per_layer,
+            reject_guards_per_layer,
+            applied_scale_f32: 0.0,
+        };
+    }
+
+    for anchor in slot_anchors {
+        if anchor.slot_idx >= liminika_core::liminal::MAX_COMPOSITE_SPACES {
+            continue;
+        }
+        let bit = 1u16 << anchor.slot_idx;
+        let is_pull = (pulse.pull_space_mask & bit) != 0;
+        let is_reject = (pulse.reject_space_mask & bit) != 0;
+        if !is_pull && !is_reject {
+            continue;
+        }
+        let scaled_energy = (anchor.base_energy * scale).max(0.05);
+        for l in 0..num_layers {
+            let Some(&q7) = anchor.per_layer_q7.get(l) else {
+                continue;
+            };
+            if is_pull {
+                pull_facts_per_layer[l].push(ObjectiveFact::new(
+                    q7,
+                    scaled_energy,
+                    0,
+                    anchor.anchor_id,
+                ));
+            }
+            if is_reject {
+                // Scale anti-phase Q7 magnitude monotonically with Envelope `applied_scale_q7`
+                // while preserving sign so single-negation Guard repulsion tracks contraction.
+                let scaled_q7 = if scale < 0.99 {
+                    crate::corpus_recall::attenuate_guard_q7_soft(q7, scale)
+                } else {
+                    q7
+                };
+                let obstruction = (0.85_f32 * scale).clamp(0.10, 1.0);
+                let energy = (anchor.base_energy * scale).clamp(0.10, 1.0);
+                reject_guards_per_layer[l].push(GuardPhaseAnchor::new(
+                    scaled_q7,
+                    energy,
+                    obstruction,
+                ));
+            }
+        }
+    }
+
+    CompositePulseSteeringProjection {
+        pull_facts_per_layer,
+        reject_guards_per_layer,
+        applied_scale_f32: scale,
     }
 }
