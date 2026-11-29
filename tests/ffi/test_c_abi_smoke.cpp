@@ -649,9 +649,8 @@ void test_stamp_space_map_crc32(lmnk_space_map_t* map) {
     write_le32(pub_buf + 8U, map->core_topology_crc32);
     write_le32(pub_buf + 12U, map->parent_map_crc32);
     pub_buf[16U] = map->public_count;
-    const uint16_t pub_mask = (map->public_count >= 16U)
-                                  ? 0xFFFFU
-                                  : static_cast<uint16_t>((1U << map->public_count) - 1U);
+    const uint16_t pub_mask = static_cast<uint16_t>(
+        (map->public_count >= 16U) ? 0xFFFFU : ((1U << map->public_count) - 1U));
     write_le16(pub_buf + 17U, static_cast<uint16_t>(map->pinned_space_mask & pub_mask));
     size_t pos = 19U;
     for (uint8_t i = 0U; i < map->public_count; ++i) {
