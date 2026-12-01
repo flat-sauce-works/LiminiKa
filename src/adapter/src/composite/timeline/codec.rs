@@ -7,7 +7,6 @@ use std::io::Read;
 use std::path::Path;
 
 use liminika_core::Pod;
-use liminika_core::drivers::EgoIntentAxes;
 use liminika_core::liminal::{
     LMNK_ABI_VERSION_STRING, LMNK_ERR_ALIGNMENT, LMNK_ERR_TOPOLOGY_MISMATCH, LmnkStatus,
     MAX_ATTENTION_HEADS,
@@ -15,15 +14,15 @@ use liminika_core::liminal::{
 use liminika_core::runtime::{
     CORE_TOPOLOGY, LMNK_CONTAINER_FLAG_COMPILED_CACHE, LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
     LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_SECTION_BLOOM_FILTER,
-    LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_LOGICAL_PFRAMES,
-    LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_RECALL_METADATA,
-    LMNK_SECTION_RUNTIME_SNAPSHOT, LmnkContainerHeader, LmnkContainerView, LmnkSectionInput,
-    required_container_byte_len, write_container_sections_to_bytes,
+    LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_PHASE_ANCHORS,
+    LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT,
+    LmnkContainerHeader, LmnkContainerView, LmnkSectionInput, required_container_byte_len,
+    write_container_sections_to_bytes,
 };
 
 use super::{
     GopFrameKind, GopTimelineFrame, LMNK_TIMELINE_FORMAT_VERSION, LmnkTimeline, LmnkTimelineError,
-    MAX_LOGICAL_PFRAME_TOPOLOGY, MAX_TIMELINE_FRAMES, SourceTextRecord,
+    MAX_TIMELINE_FRAMES, SourceTextRecord,
 };
 use crate::host::{
     IntegrityPolicy, LMNKP_ENTRY_COMPILED, LMNKP_ENTRY_SOURCE, LMNKP_MAX_PACKAGE_BYTES,
@@ -31,7 +30,6 @@ use crate::host::{
     verify_lmnkc_integrity,
 };
 use crate::llm::corpus_recall::{AttractorRole, RecallPolicy};
-use crate::llm::model_adapter::LogicalPFrameDescriptor;
 
 struct ByteCursor<'a> {
     bytes: &'a [u8],
@@ -64,14 +62,6 @@ impl<'a> ByteCursor<'a> {
             .read_exact(1)?
             .first()
             .ok_or_else(|| LmnkTimelineError::Corrupted("missing u8".to_string()))?)
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16, LmnkTimelineError> {
-        let s = self.read_exact(2)?;
-        let arr: [u8; 2] = s
-            .try_into()
-            .map_err(|_| LmnkTimelineError::Corrupted("u16 read failed".to_string()))?;
-        Ok(u16::from_le_bytes(arr))
     }
 
     fn read_u32_le(&mut self) -> Result<u32, LmnkTimelineError> {
@@ -315,100 +305,6 @@ impl LmnkTimeline {
         Ok((model_fingerprint, frames, seek_index))
     }
 
-    fn encode_logical_pframes_payload(&self) -> Result<Vec<u8>, LmnkTimelineError> {
-        if self.logical_pframe_topology.len() > MAX_LOGICAL_PFRAME_TOPOLOGY {
-            return Err(LmnkTimelineError::Corrupted(format!(
-                "logical P-Frame topology count {} exceeds {MAX_LOGICAL_PFRAME_TOPOLOGY}",
-                self.logical_pframe_topology.len()
-            )));
-        }
-        let count_u32 = self.logical_pframe_topology.len() as u32;
-        let mut out = Vec::with_capacity(4 + self.logical_pframe_topology.len() * 32);
-        out.extend_from_slice(&count_u32.to_le_bytes());
-        for d in &self.logical_pframe_topology {
-            out.extend_from_slice(&d.node_id.to_le_bytes());
-            out.extend_from_slice(&d.anchor_ref_id.to_le_bytes());
-            out.extend_from_slice(&d.next_hop_idx.to_le_bytes());
-            out.push(d.hop_depth);
-            out.push(d.lacuna_trigger_mask);
-            out.push(d.scope_region_selector);
-            out.push(d.pheromone_q7);
-            out.push(d.gain_q7);
-            out.push(d.intent_delta.autonomy_q7 as u8);
-            out.push(d.intent_delta.boundary_crossing_q7 as u8);
-            out.push(d.intent_delta.devotion_q7 as u8);
-            out.push(d.intent_delta.logic_q7 as u8);
-            out.push(d.intent_delta.caution_q7 as u8);
-            out.push(d.intent_delta.defiance_q7 as u8);
-            out.push(d.intent_delta.synergy_q7 as u8);
-            out.push(d.intent_delta.vitality_q7 as u8);
-            out.push(d.intent_delta.preferred_slot_mask);
-            out.push(d.intent_delta.active_granule_bias_mask);
-            out.push(d.intent_delta.confidence_q7);
-            out.push(d.intent_delta.flags);
-            out.extend_from_slice(&d.intent_delta.signature_hash.to_le_bytes());
-        }
-        Ok(out)
-    }
-
-    fn decode_logical_pframes_payload(
-        bytes: &[u8],
-    ) -> Result<Vec<LogicalPFrameDescriptor>, LmnkTimelineError> {
-        let mut cur = ByteCursor::new(bytes);
-        let topo_count = cur.read_u32_le()? as usize;
-        if topo_count > MAX_LOGICAL_PFRAME_TOPOLOGY {
-            return Err(LmnkTimelineError::Corrupted(format!(
-                "excessive logical P-Frame topology count: {topo_count}"
-            )));
-        }
-        let mut out = Vec::with_capacity(topo_count);
-        for _ in 0..topo_count {
-            let node_id = cur.read_u32_le()?;
-            let anchor_ref_id = cur.read_u32_le()?;
-            let next_hop_idx = cur.read_u16_le()?;
-            let hop_depth = cur.read_u8()?;
-            let lacuna_trigger_mask = cur.read_u8()?;
-            let scope_region_selector = cur.read_u8()?;
-            let pheromone_q7 = cur.read_u8()?;
-            let gain_q7 = cur.read_u8()?;
-            let ax = cur.read_exact(12)?;
-            let sig_hash = cur.read_u32_le()?;
-            let intent_delta = EgoIntentAxes {
-                autonomy_q7: *ax.first().unwrap_or(&0) as i8,
-                boundary_crossing_q7: *ax.get(1).unwrap_or(&0) as i8,
-                devotion_q7: *ax.get(2).unwrap_or(&0) as i8,
-                logic_q7: *ax.get(3).unwrap_or(&0) as i8,
-                caution_q7: *ax.get(4).unwrap_or(&0) as i8,
-                defiance_q7: *ax.get(5).unwrap_or(&0) as i8,
-                synergy_q7: *ax.get(6).unwrap_or(&0) as i8,
-                vitality_q7: *ax.get(7).unwrap_or(&0) as i8,
-                preferred_slot_mask: *ax.get(8).unwrap_or(&0),
-                active_granule_bias_mask: *ax.get(9).unwrap_or(&0),
-                confidence_q7: *ax.get(10).unwrap_or(&0),
-                flags: *ax.get(11).unwrap_or(&0),
-                signature_hash: sig_hash,
-            };
-            out.push(LogicalPFrameDescriptor {
-                node_id,
-                anchor_ref_id,
-                next_hop_idx,
-                hop_depth,
-                lacuna_trigger_mask,
-                scope_region_selector,
-                pheromone_q7,
-                gain_q7,
-                intent_delta,
-            });
-        }
-        if cur.remaining() != 0 {
-            return Err(LmnkTimelineError::Corrupted(format!(
-                "trailing {} unparsed bytes in logical P-Frame section",
-                cur.remaining()
-            )));
-        }
-        Ok(out)
-    }
-
     /// Serializes this timeline directly into a unified `"LMNK"` `.lmnkc` binary container
     /// (`LmnkContainerHeader` + `LmnkSectionEntry` directory). Empty optional sections are omitted
     /// so every emitted section entry satisfies `length > 0`.
@@ -485,14 +381,9 @@ impl LmnkTimeline {
             None
         };
 
-        let pframes_sec = if self.logical_pframe_topology.is_empty() {
-            None
-        } else {
-            Some(self.encode_logical_pframes_payload()?)
-        };
         let recall_meta_sec = self.encode_recall_metadata_payload()?;
 
-        let mut sections: Vec<LmnkSectionInput<'_>> = Vec::with_capacity(8);
+        let mut sections: Vec<LmnkSectionInput<'_>> = Vec::with_capacity(7);
         let mut effective_flags = container_flags;
         if let Some(ref bytes) = snap_sec {
             effective_flags |= LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT;
@@ -533,13 +424,6 @@ impl LmnkTimeline {
         if let Some(ref bytes) = prov_sec {
             sections.push(LmnkSectionInput {
                 kind: LMNK_SECTION_CAUSAL_PROVENANCE,
-                flags: 0,
-                payload: bytes,
-            });
-        }
-        if let Some(ref bytes) = pframes_sec {
-            sections.push(LmnkSectionInput {
-                kind: LMNK_SECTION_LOGICAL_PFRAMES,
                 flags: 0,
                 payload: bytes,
             });
@@ -779,13 +663,6 @@ impl LmnkTimeline {
         let (model_fingerprint, frames, seek_index) =
             Self::decode_recall_metadata_payload(meta_bytes)?;
 
-        let logical_pframe_topology =
-            if let Some(pframe_bytes) = view.section_bytes(LMNK_SECTION_LOGICAL_PFRAMES) {
-                Self::decode_logical_pframes_payload(pframe_bytes)?
-            } else {
-                Vec::new()
-            };
-
         let persona_circuit = view
             .cognitive_trajectory_ledger()
             .or_else(|| Self::extract_circuit_from_frames(&frames));
@@ -795,7 +672,6 @@ impl LmnkTimeline {
             frames,
             seek_index,
             persona_circuit,
-            logical_pframe_topology,
         })
     }
 }

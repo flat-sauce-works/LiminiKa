@@ -8,22 +8,21 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use liminika_core::abi::{
-    LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT, LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_OK,
-    LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE,
-    LmnkContextHandle, lmnk_abi_info, lmnk_abi_info_t, lmnk_boundary_emit_params_t,
-    lmnk_boundary_pulse_t, lmnk_config_init_default, lmnk_config_t, lmnk_container_find_section,
-    lmnk_container_section_view_t, lmnk_container_verify, lmnk_container_verify_report_t,
-    lmnk_container_write, lmnk_container_write_params_t, lmnk_context_begin_turn,
-    lmnk_context_configure_policy, lmnk_context_create, lmnk_context_deinit_in_place,
-    lmnk_context_destroy, lmnk_context_emit_boundary_pulse, lmnk_context_get_state,
-    lmnk_context_init_in_place, lmnk_context_reset, lmnk_context_step_decode,
-    lmnk_decode_step_params_t, lmnk_decode_step_report_t, lmnk_envelope_feedback_t,
-    lmnk_envelope_state_t, lmnk_envelope_step, lmnk_envelope_step_params_t, lmnk_gateway_steer,
-    lmnk_gateway_steer_params_t, lmnk_lacuna_eval_params_t, lmnk_lacuna_partition_eval,
-    lmnk_lacuna_partition_t, lmnk_pointer_trail_t, lmnk_rank1_eval, lmnk_rank1_eval_params_t,
-    lmnk_rope_steer_params_t, lmnk_rope_steer_q, lmnk_runtime_policy_t, lmnk_runtime_state_view_t,
-    lmnk_section_input_t, lmnk_spine_decode_input_t, lmnk_system_pressure_reading_t,
-    lmnk_turn_begin_params_t,
+    LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_OK, LMNK_POLICY_FLAG_COMPUTE_POOL,
+    LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE, LmnkContextHandle, lmnk_abi_info,
+    lmnk_abi_info_t, lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t, lmnk_config_init_default,
+    lmnk_config_t, lmnk_container_find_section, lmnk_container_section_view_t,
+    lmnk_container_verify, lmnk_container_verify_report_t, lmnk_container_write,
+    lmnk_container_write_params_t, lmnk_context_begin_turn, lmnk_context_configure_policy,
+    lmnk_context_create, lmnk_context_deinit_in_place, lmnk_context_destroy,
+    lmnk_context_emit_boundary_pulse, lmnk_context_get_state, lmnk_context_init_in_place,
+    lmnk_context_reset, lmnk_context_step_decode, lmnk_decode_step_params_t,
+    lmnk_decode_step_report_t, lmnk_envelope_feedback_t, lmnk_envelope_state_t, lmnk_envelope_step,
+    lmnk_envelope_step_params_t, lmnk_gateway_steer, lmnk_gateway_steer_params_t,
+    lmnk_lacuna_eval_params_t, lmnk_lacuna_partition_eval, lmnk_lacuna_partition_t,
+    lmnk_pointer_trail_t, lmnk_rank1_eval, lmnk_rank1_eval_params_t, lmnk_rope_steer_params_t,
+    lmnk_rope_steer_q, lmnk_runtime_policy_t, lmnk_runtime_state_view_t, lmnk_section_input_t,
+    lmnk_spine_decode_input_t, lmnk_system_pressure_reading_t, lmnk_turn_begin_params_t,
 };
 use liminika_core::foundation::{
     AlignedBuffer16, AlignedBuffer32, ArenaSpan, DEFAULT_PHASE_CLAMP_MAX_RAD, Pod,
@@ -266,7 +265,7 @@ fn test_zero_alloc_in_place_context_lifecycle() {
         assert_eq!(lmnk_context_get_state(ctx_handle, &mut state_view), LMNK_OK);
         assert!(state_view.envelope_baseline_pressure_q15 > 0);
         let emit_in = lmnk_boundary_emit_params_t {
-            flags: LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT,
+            flags: 0,
             pressure_q15: 10_000,
             chatter_q7: 8,
             epoch_id: 1,
@@ -329,7 +328,7 @@ fn test_zero_alloc_in_place_context_lifecycle() {
         let mut written = 0usize;
         let wp = lmnk_container_write_params_t {
             container_flags: liminika_core::LMNK_CONTAINER_FLAG_COMPILED_CACHE,
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             section_count: 1,
             sections: &sec,
             out_bytes: container_buf.0.as_mut_ptr(),
@@ -362,12 +361,12 @@ fn test_zero_alloc_in_place_context_lifecycle() {
 
 #[test]
 fn test_runtime_context_pierce_and_slide_in_zero_alloc() {
-    use liminika_core::drivers::EGO_TRIGGER_BOUNDARY_CHATTER;
     use liminika_core::foundation::{RopeGeometryDescriptor, RopePairLayout, RopeSteeringTarget};
     use liminika_core::runtime::{
-        CoreStateStack, GatewayFrame, HorizonTriggerInput, LatentHorizonSlot, ObjectiveFact,
-        SubjectivePersona, SystemConstraint,
+        GatewayFrame, HorizonTriggerInput, LatentHorizonSlot, ObjectiveFact, SubjectivePersona,
+        SystemConstraint,
     };
+    use liminika_core::stigmergy::CorePrimitiveState;
     use liminika_core::{Config, RuntimeContext};
 
     struct TestGeom;
@@ -391,10 +390,10 @@ fn test_runtime_context_pierce_and_slide_in_zero_alloc() {
         fn on_slide_in_modulate(
             &mut self,
             frame: &mut GatewayFrame,
-            stack: &mut CoreStateStack,
+            primitives: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
-            stack.liminal.active_aperture_mask |= 1 << 5;
+            primitives.liminal.active_aperture_mask |= 1 << 5;
             frame.phase_deltas[0] = 16;
         }
     }
@@ -412,8 +411,8 @@ fn test_runtime_context_pierce_and_slide_in_zero_alloc() {
 
     ENFORCE_ZERO_ALLOC.with(|flag| flag.set(true));
     for step in 0..32 {
-        ctx.core_layers_mut().ego.last_intervened_mask = if (step & 1) == 0 {
-            EGO_TRIGGER_BOUNDARY_CHATTER
+        ctx.last_boundary_pulse_mut().pulse_flags = if (step & 1) == 0 {
+            liminika_core::liminal::PULSE_FLAG_INTERVENED
         } else {
             0
         };
@@ -435,7 +434,7 @@ fn test_runtime_context_pierce_and_slide_in_zero_alloc() {
     let mut spillover = liminika_core::ResidualSpilloverHorizonSlot::<4>::new();
     let mut no_esc2 = ();
     for _ in 0..8 {
-        ctx.core_layers_mut().ego.last_intervened_mask = EGO_TRIGGER_BOUNDARY_CHATTER;
+        ctx.last_boundary_pulse_mut().pulse_flags = liminika_core::liminal::PULSE_FLAG_INTERVENED;
         let res = ctx.pierce_and_orchestrate_step(
             &signal,
             &TestGeom,
@@ -555,22 +554,17 @@ fn test_runtime_context_pierce_and_slide_in_zero_alloc() {
     assert_eq!(part.exterior_mask, 0b0011_0000);
     let mut tension = liminika_core::DistortionTension::new(true);
     tension.step_hot_path_branchless(40, part.boundary_sensitivity_q7, 32, 16, false);
-    let envelope = liminika_core::EnvelopeState::new();
-    let ego = liminika_core::LiminalEgoState::from_preset(liminika_core::LiminalEgoPreset::Medium);
-    let net = liminika_core::EgoDifferentialNet::from_ego_state_and_axes(
-        &ego,
-        &ego.extract_intent_axes(),
-        3,
-    );
-    let stig = liminika_core::StigmergicGranuleState::new();
-    let mut pframe_target = liminika_core::GatewayFrame::default();
-    let _ = net.evaluate_pframe_chain_branchless(
-        &ego,
-        &envelope,
-        &part,
-        &stig,
-        &tension,
-        &mut pframe_target,
+    let _ego_cfg = liminika_core::EgoSymmetryConfig::enabled(0x1234_5678, 64);
+    let slot_profiles = [[16i8; 64]; 16];
+    let weights = [128u8; 16];
+    let _composed = liminika_core::foundation::branchless_q7_compose_signed_slots_16x64(
+        &slot_profiles,
+        &weights,
+        2,
+        0x0003,
+        0x0001,
+        0x0002,
+        128,
     );
     let solo_guard = liminika_core::runtime::GuardPhaseAnchor::new([i8::MIN; 64], 0.85, 0.50);
     let solo_rep_frame =

@@ -8,20 +8,18 @@ use std::path::PathBuf;
 
 use crate::eval::{
     CircuitProfileMode, EgoProfileMode, FairBenchCondition, HorizonAblationMode, LayerMaskSpec,
-    PressureSimMode, ReflectMode, parse_bench_trials, parse_chat_template, parse_circuit_mode,
-    parse_ego_max_hops, parse_ego_mode, parse_fair_bench_conditions, parse_fixture_path,
-    parse_guard_hold_tokens, parse_horizon_mode, parse_kv_min_res, parse_layer_mask_spec,
-    parse_logits_observe_stride, parse_long_doc_bench_path, parse_max_tokens, parse_model_arch,
-    parse_model_path, parse_phase_clamp_rad, parse_prefill_chunk_size, parse_pressure_sim_mode,
-    parse_probe_frame, parse_quant_mode, parse_reflect_mode, parse_rng_seed, parse_temperature,
-    parse_tokenizer_path,
+    PressureSimMode, parse_bench_trials, parse_chat_template, parse_circuit_mode, parse_ego_mode,
+    parse_fair_bench_conditions, parse_fixture_path, parse_guard_hold_tokens, parse_horizon_mode,
+    parse_kv_min_res, parse_layer_mask_spec, parse_logits_observe_stride,
+    parse_long_doc_bench_path, parse_max_tokens, parse_model_arch, parse_model_path,
+    parse_phase_clamp_rad, parse_prefill_chunk_size, parse_pressure_sim_mode, parse_probe_frame,
+    parse_quant_mode, parse_rng_seed, parse_temperature, parse_tokenizer_path,
 };
 use crate::model::{
     ChatTemplate, ChatTemplateArg, ModelArchArg, ModelConfig, ProbeCoordinateFrame,
 };
 use candle_core::quantized::GgmlDType;
 use liminika_core::abi::lmnk_q7_t;
-use liminika_core::drivers::LiminalEgoPreset;
 
 pub(crate) struct EvalCliConfig {
     pub(crate) model_path: Option<PathBuf>,
@@ -31,11 +29,8 @@ pub(crate) struct EvalCliConfig {
     pub(crate) smoke_test: bool,
     pub(crate) recall_only: bool,
     pub(crate) use_base_prior: bool,
-    pub(crate) no_reflect: bool,
-    pub(crate) reflect_mode: ReflectMode,
     pub(crate) enable_pre_bypass: bool,
     pub(crate) ablate_dual_axis: bool,
-    pub(crate) ego_max_hops: u8,
     pub(crate) temperature: f32,
     pub(crate) rng_seed: u64,
     pub(crate) logits_observe_stride: usize,
@@ -63,7 +58,7 @@ pub(crate) struct EvalCliConfig {
     pub(crate) ablate_ego: bool,
     pub(crate) horizon_mode: HorizonAblationMode,
     pub(crate) ablate_horizon: bool,
-    pub(crate) fair_bench_conditions: Option<Vec<(FairBenchCondition, bool, Option<bool>)>>,
+    pub(crate) fair_bench_conditions: Option<Vec<(FairBenchCondition, Option<bool>)>>,
     pub(crate) pressure_sim_mode: PressureSimMode,
     pub(crate) step2_only: bool,
     pub(crate) persona_lmnk_in: Option<PathBuf>,
@@ -136,8 +131,6 @@ pub(crate) fn print_help() {
     println!(
         "  --no-base-prior                    Disable startup base-model prior calibration (A/B opt-out)"
     );
-    println!("  --no-reflect                       Disable reflection critique retries");
-    println!("  --reflect-mode=<off|conditional|always>");
     println!("  --no-pre-bypass                    Disable whole-token pre-inference bypass");
     println!(
         "  --logits-observe-stride=<N>        Dynamic GPU->CPU logits observe max stride (default: 1, clamp 0->1)"
@@ -202,7 +195,6 @@ pub(crate) fn print_help() {
     );
     println!("  --circuit=<analytical|integrative|hybrid[:N]>");
     println!("  --ego=<off|low|medium|high>");
-    println!("  --ego-max-hops=<1..4>              Maximum Ego P-Frame hop count (default: 1)");
     println!("  --temp=<f32>                       Sampling temperature (default: 0.0 greedy)");
     println!(
         "  --seed=<u64>                       PRNG seed for non-greedy sampling (default: 42)"
@@ -214,10 +206,10 @@ pub(crate) fn print_help() {
     println!("  --ablate-horizon                   Run Core3 vs Spillover vs SlowLoop ablation");
     println!("  --horizon-mode=<core3|spillover|slow-loop>");
     println!(
-        "  --fair-bench                       Run all Fair Benchmark conditions (A, B, C-off, C-on, D)"
+        "  --fair-bench                       Run all Fair Benchmark conditions (A, B, C-byp-off, C-byp-on, D)"
     );
     println!(
-        "  --bench-cond=<list>                Comma-separated conditions: a,b,c,c-byp-off,c-byp-on,c-reflect,d,all"
+        "  --bench-cond=<list>                Comma-separated conditions: a,b,c,c-byp-off,c-byp-on,d,all"
     );
     println!("  --pressure-sim=<off|elevated|surge>");
     println!(
@@ -236,7 +228,6 @@ pub(crate) fn find_unrecognized_args<'a>(args: impl IntoIterator<Item = &'a str>
         "--recall-only",
         "--base-prior",
         "--no-base-prior",
-        "--no-reflect",
         "--no-pre-bypass",
         "--ablate-dual-axis",
         "--multi-turn",
@@ -257,8 +248,6 @@ pub(crate) fn find_unrecognized_args<'a>(args: impl IntoIterator<Item = &'a str>
         "--model-arch=",
         "--tokenizer=",
         "--chat-template=",
-        "--reflect-mode=",
-        "--ego-max-hops=",
         "--temp=",
         "--seed=",
         "--logits-observe-stride=",
@@ -305,11 +294,8 @@ impl EvalCliConfig {
                 use_base_prior = true;
             }
         }
-        let no_reflect = cli_args.iter().any(|a| a == "--no-reflect");
-        let reflect_mode = parse_reflect_mode(cli_args.iter().map(String::as_str));
         let enable_pre_bypass = !cli_args.iter().any(|a| a == "--no-pre-bypass");
         let ablate_dual_axis = cli_args.iter().any(|a| a == "--ablate-dual-axis");
-        let ego_max_hops = parse_ego_max_hops(cli_args.iter().map(String::as_str));
         let temperature = parse_temperature(cli_args.iter().map(String::as_str));
         let rng_seed = parse_rng_seed(cli_args.iter().map(String::as_str));
         let logits_observe_stride =
@@ -339,7 +325,7 @@ impl EvalCliConfig {
         let horizon_mode = parse_horizon_mode(cli_args.iter().map(String::as_str));
         let ablate_horizon = cli_args.iter().any(|a| a == "--ablate-horizon");
         let fair_bench_conditions =
-            parse_fair_bench_conditions(cli_args.iter().map(String::as_str), no_reflect);
+            parse_fair_bench_conditions(cli_args.iter().map(String::as_str));
         let pressure_sim_mode = parse_pressure_sim_mode(cli_args.iter().map(String::as_str));
         let step2_only = cli_args.iter().any(|a| a == "--step2-only")
             || recall_only
@@ -363,11 +349,8 @@ impl EvalCliConfig {
             smoke_test,
             recall_only,
             use_base_prior,
-            no_reflect,
-            reflect_mode,
             enable_pre_bypass,
             ablate_dual_axis,
-            ego_max_hops,
             temperature,
             rng_seed,
             logits_observe_stride,
@@ -417,10 +400,8 @@ pub(crate) struct Step2RunSpec {
     pub(crate) label: String,
     pub(crate) axis: u8,
     pub(crate) ego_mode: EgoProfileMode,
-    pub(crate) ego_max_hops: u8,
     pub(crate) horizon_mode: HorizonAblationMode,
     pub(crate) cond: FairBenchCondition,
-    pub(crate) reflect_mode: ReflectMode,
     pub(crate) enable_pre_bypass: bool,
     pub(crate) temperature: f32,
     pub(crate) rng_seed: u64,
@@ -429,7 +410,6 @@ pub(crate) struct Step2RunSpec {
 pub(crate) struct Step2PassResult {
     pub(crate) label: String,
     pub(crate) axis: u8,
-    pub(crate) ego_max_hops: u8,
     pub(crate) cond: FairBenchCondition,
     pub(crate) exp_hits: usize,
     pub(crate) exp_total: usize,
@@ -449,7 +429,6 @@ pub(crate) struct Step2PassResult {
     pub(crate) whole_bypass_pct: f64,
     pub(crate) passive_pct: f32,
     pub(crate) ego_delta_norm_q7: u8,
-    pub(crate) reflect_skipped: usize,
     pub(crate) ext_rescues: usize,
     pub(crate) replies: Vec<String>,
 }
@@ -688,9 +667,7 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
     let ablate_horizon = cli.ablate_horizon;
     let fair_bench_conditions = &cli.fair_bench_conditions;
     let horizon_mode = cli.horizon_mode;
-    let ego_mode = &cli.ego_mode;
-    let ego_max_hops = cli.ego_max_hops;
-    let reflect_mode = cli.reflect_mode;
+    let ego_mode = cli.ego_mode;
     let enable_pre_bypass = cli.enable_pre_bypass;
     let temperature = cli.temperature;
     let rng_seed = cli.rng_seed;
@@ -699,11 +676,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "A:Vanilla+FullRAG".to_string(),
                 axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::VanillaFullRag,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: false,
                 temperature: 0.0,
                 rng_seed: 42,
@@ -711,59 +686,29 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "B:Vanilla+MinRAG".to_string(),
                 axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::VanillaMinRag,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: false,
                 temperature: 0.0,
                 rng_seed: 42,
             },
             Step2RunSpec {
-                label: "C:Hybrid(ref=off,byp=off)".to_string(),
+                label: "C:Hybrid(byp=off)".to_string(),
                 axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: false,
                 temperature: 0.0,
                 rng_seed: 42,
             },
             Step2RunSpec {
-                label: "C:Hybrid(ref=off,byp=on)".to_string(),
+                label: "C:Hybrid(byp=on)".to_string(),
                 axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
-                enable_pre_bypass: true,
-                temperature: 0.0,
-                rng_seed: 42,
-            },
-            Step2RunSpec {
-                label: "C:Hybrid(ref=cond,byp=on)".to_string(),
-                axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
-                horizon_mode,
-                cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Conditional,
-                enable_pre_bypass: true,
-                temperature: 0.0,
-                rng_seed: 42,
-            },
-            Step2RunSpec {
-                label: "C:Hybrid(ref=on,byp=on)".to_string(),
-                axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
-                horizon_mode,
-                cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Always,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
@@ -771,71 +716,39 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "Ego=off(f_sys)#2".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
             },
             Step2RunSpec {
-                label: "Ego=med(1-hop)#1".to_string(),
+                label: "Ego=med#1".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Preset(LiminalEgoPreset::Medium),
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Medium,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
             },
             Step2RunSpec {
-                label: "Ego=med(1-hop)#2".to_string(),
+                label: "Ego=med#2".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Preset(LiminalEgoPreset::Medium),
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Medium,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
             },
             Step2RunSpec {
-                label: "Ego=med(3-hop)#1".to_string(),
+                label: "Ego=high".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Preset(LiminalEgoPreset::Medium),
-                ego_max_hops: 3,
+                ego_mode: EgoProfileMode::High,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
-                enable_pre_bypass: true,
-                temperature: 0.0,
-                rng_seed: 42,
-            },
-            Step2RunSpec {
-                label: "Ego=med(3-hop)#2".to_string(),
-                axis: 2,
-                ego_mode: EgoProfileMode::Preset(LiminalEgoPreset::Medium),
-                ego_max_hops: 3,
-                horizon_mode,
-                cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
-                enable_pre_bypass: true,
-                temperature: 0.0,
-                rng_seed: 42,
-            },
-            Step2RunSpec {
-                label: "Ego=high(1-hop)".to_string(),
-                axis: 2,
-                ego_mode: EgoProfileMode::Preset(LiminalEgoPreset::High),
-                ego_max_hops: 1,
-                horizon_mode,
-                cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
@@ -843,11 +756,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "RandCtrl(T=0.8,s42)".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.8,
                 rng_seed: 42,
@@ -855,11 +766,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "RandCtrl(T=0.8,s43)".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.8,
                 rng_seed: 43,
@@ -867,11 +776,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: "D:ZeroCtx(byp=on)".to_string(),
                 axis: 1,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops: 1,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaZeroContext,
-                reflect_mode: ReflectMode::Off,
                 enable_pre_bypass: true,
                 temperature: 0.0,
                 rng_seed: 42,
@@ -880,17 +787,11 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
     } else if let Some(conds) = fair_bench_conditions {
         conds
             .iter()
-            .map(|&(cond, cond_no_reflect, byp_override)| {
-                let run_ref_mode = if cond_no_reflect {
-                    ReflectMode::Off
-                } else {
-                    reflect_mode
-                };
+            .map(|&(cond, byp_override)| {
                 let run_pre_bypass = byp_override.unwrap_or(enable_pre_bypass);
                 let lbl = if matches!(cond, FairBenchCondition::LiminiKaHybrid) {
                     format!(
-                        "C:Hybrid(ref={},byp={})",
-                        run_ref_mode.label(),
+                        "C:Hybrid(byp={})",
                         if run_pre_bypass { "on" } else { "off" }
                     )
                 } else {
@@ -899,11 +800,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
                 Step2RunSpec {
                     label: lbl,
                     axis: 1,
-                    ego_mode: ego_mode.clone(),
-                    ego_max_hops,
+                    ego_mode,
                     horizon_mode,
                     cond,
-                    reflect_mode: run_ref_mode,
                     enable_pre_bypass: run_pre_bypass,
                     temperature,
                     rng_seed,
@@ -915,11 +814,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: format!("{:?}:Core3", ego_mode),
                 axis: 0,
-                ego_mode: ego_mode.clone(),
-                ego_max_hops,
+                ego_mode,
                 horizon_mode: HorizonAblationMode::Core3,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode,
                 enable_pre_bypass,
                 temperature,
                 rng_seed,
@@ -927,11 +824,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: format!("{:?}:Spillover", ego_mode),
                 axis: 0,
-                ego_mode: ego_mode.clone(),
-                ego_max_hops,
+                ego_mode,
                 horizon_mode: HorizonAblationMode::Spillover,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode,
                 enable_pre_bypass,
                 temperature,
                 rng_seed,
@@ -939,30 +834,26 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
             Step2RunSpec {
                 label: format!("{:?}:SlowLoop", ego_mode),
                 axis: 0,
-                ego_mode: ego_mode.clone(),
-                ego_max_hops,
+                ego_mode,
                 horizon_mode: HorizonAblationMode::SlowLoop,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode,
                 enable_pre_bypass,
                 temperature,
                 rng_seed,
             },
         ]
     } else if ablate_ego {
-        let active_ego = match &ego_mode {
-            EgoProfileMode::Custom => EgoProfileMode::Preset(LiminalEgoPreset::Medium),
-            other => (*other).clone(),
+        let active_ego = match ego_mode {
+            EgoProfileMode::Off => EgoProfileMode::Medium,
+            other => other,
         };
         vec![
             Step2RunSpec {
                 label: "NoEgo".to_string(),
                 axis: 2,
-                ego_mode: EgoProfileMode::Custom,
-                ego_max_hops,
+                ego_mode: EgoProfileMode::Off,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode,
                 enable_pre_bypass,
                 temperature,
                 rng_seed,
@@ -971,10 +862,8 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
                 label: "Ego".to_string(),
                 axis: 2,
                 ego_mode: active_ego,
-                ego_max_hops,
                 horizon_mode,
                 cond: FairBenchCondition::LiminiKaHybrid,
-                reflect_mode,
                 enable_pre_bypass,
                 temperature,
                 rng_seed,
@@ -984,11 +873,9 @@ pub(crate) fn build_step2_run_specs(cli: &EvalCliConfig) -> Vec<Step2RunSpec> {
         vec![Step2RunSpec {
             label: horizon_mode.label().to_string(),
             axis: 0,
-            ego_mode: ego_mode.clone(),
-            ego_max_hops,
+            ego_mode,
             horizon_mode,
             cond: FairBenchCondition::LiminiKaHybrid,
-            reflect_mode,
             enable_pre_bypass,
             temperature,
             rng_seed,

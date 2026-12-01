@@ -22,9 +22,10 @@ use crate::liminal::{
     MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7, RuntimeConfig, branchless_select_f32,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::horizon::EpistemicHorizonReading;
-use crate::stigmergy::{OverlapDiscoveryReport, PointerTrail, trail_phase_words_ref};
+use crate::stigmergy::{
+    CorePrimitiveState, OverlapDiscoveryReport, PointerTrail, trail_phase_words_ref,
+};
 
 // ===================================================================
 // 7. Blanket `ManifoldGatewaySignal` Implementations for Wrappers, Tuples & Ensembles
@@ -195,38 +196,25 @@ impl<F: ObjectiveFactSignal, P: SubjectivePersonaSignal> ManifoldGatewaySignal f
     #[inline]
     fn synthesize_gateway_with_core_layers(
         &self,
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut combined = combine_fact_persona_aperture_frame_pure(&self.0, &self.1, stack);
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut combined,
-        );
+        let mut combined = combine_fact_persona_aperture_frame_pure(&self.0, &self.1, primitives);
+        primitives.modulate_gateway_frame_branchless(&mut combined, horizon, overlap_report);
         let words = *combined.phase_words_ref();
         (combined, words)
     }
     #[inline]
     fn synthesize_gateway_with_core_layers_readonly(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut combined = combine_fact_persona_aperture_frame_pure(&self.0, &self.1, stack);
-        stack.modulate_gateway_frame_with_ego_readonly(
-            delta,
-            horizon,
-            overlap_report,
-            &mut combined,
-        );
-        let words = *combined.phase_words_ref();
-        (combined, words)
+        self.synthesize_gateway_with_core_layers(primitives, delta, horizon, overlap_report)
     }
 }
 
@@ -275,44 +263,28 @@ impl<S: SystemConstraintSignal, F: ObjectiveFactSignal, P: SubjectivePersonaSign
     #[inline]
     fn synthesize_gateway_with_core_layers(
         &self,
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, stack);
+        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, primitives);
         let mut guarded = apply_sys_and_guard_to_pair_frame::<S, ContradictionGuard<()>>(
             &self.0, None, pair_frame,
         );
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut guarded,
-        );
+        primitives.modulate_gateway_frame_branchless(&mut guarded, horizon, overlap_report);
         let words = *guarded.phase_words_ref();
         (guarded, words)
     }
     #[inline]
     fn synthesize_gateway_with_core_layers_readonly(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, stack);
-        let mut guarded = apply_sys_and_guard_to_pair_frame::<S, ContradictionGuard<()>>(
-            &self.0, None, pair_frame,
-        );
-        stack.modulate_gateway_frame_with_ego_readonly(
-            delta,
-            horizon,
-            overlap_report,
-            &mut guarded,
-        );
-        let words = *guarded.phase_words_ref();
-        (guarded, words)
+        self.synthesize_gateway_with_core_layers(primitives, delta, horizon, overlap_report)
     }
 }
 
@@ -374,40 +346,26 @@ impl<
     #[inline]
     fn synthesize_gateway_with_core_layers(
         &self,
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, stack);
+        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, primitives);
         let mut guarded = apply_sys_and_guard_to_pair_frame(&self.0, Some(&self.3), pair_frame);
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut guarded,
-        );
+        primitives.modulate_gateway_frame_branchless(&mut guarded, horizon, overlap_report);
         let words = *guarded.phase_words_ref();
         (guarded, words)
     }
     #[inline]
     fn synthesize_gateway_with_core_layers_readonly(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let pair_frame = combine_fact_persona_aperture_frame_pure(&self.1, &self.2, stack);
-        let mut guarded = apply_sys_and_guard_to_pair_frame(&self.0, Some(&self.3), pair_frame);
-        stack.modulate_gateway_frame_with_ego_readonly(
-            delta,
-            horizon,
-            overlap_report,
-            &mut guarded,
-        );
-        let words = *guarded.phase_words_ref();
-        (guarded, words)
+        self.synthesize_gateway_with_core_layers(primitives, delta, horizon, overlap_report)
     }
 }
 

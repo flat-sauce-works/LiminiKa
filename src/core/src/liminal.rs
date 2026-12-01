@@ -5,9 +5,10 @@
 //! model-geometry constants and [`RuntimeConfig`].
 //!
 //! Public re-exports are restricted strictly to data-plane PODs, constants, `BitCut<T>`,
-//! 4-state [`Lacuna`] / [`LacunaPartition8`], [`LiminalThresholdState`], [`LiminalSpaceMap`],
-//! and [`BoundaryPulse`]. Boundary typestate wrappers ([`liminika_liminal::axiom::Scoped`],
-//! [`liminika_liminal::axiom::Indivisible`]) remain strictly `pub(crate)` inside `liminika-core`.
+//! 4-state [`Lacuna`] / [`LacunaPartition8`], [`LiminalThresholdState`],
+//! [`liminika_liminal::composite::LiminalSpaceMap`], and [`BoundaryPulse`]. Boundary typestate
+//! wrappers ([`liminika_liminal::axiom::Scoped`], [`liminika_liminal::axiom::Indivisible`])
+//! remain strictly `pub(crate)` inside `liminika-core`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

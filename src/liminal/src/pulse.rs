@@ -604,7 +604,10 @@ pub fn propose_ego_rescope(
 
 /// Applies `Envelope` physical safety clipping and `RESTRICT_PINNED` veto enforcement to an Ego
 /// [`SpeculativeDiscovery<BoundaryPulse>`], converging strictly to [`Indivisible<Active, BoundaryPulse>`]
-/// (never [`crate::liminal::Grounded`]).
+/// (never [`crate::axiom::Grounded`]).
+///
+/// `RESTRICT_PINNED` vetoes only `reject_space_mask` bits on pinned slots; `pull_space_mask`
+/// remains permitted so host-pinned anchors can be pulled without being rejected.
 #[inline]
 #[must_use]
 pub fn apply_envelope_clip(
@@ -614,8 +617,7 @@ pub fn apply_envelope_clip(
 ) -> Indivisible<Active, BoundaryPulse> {
     let mut pulse = proposal.into_inner();
     let pinned_mask = map.effective_pinned_mask();
-    let vetoed = (pulse.pull_space_mask | pulse.reject_space_mask) & pinned_mask;
-    pulse.pull_space_mask &= !vetoed;
+    let vetoed = pulse.reject_space_mask & pinned_mask;
     pulse.reject_space_mask &= !vetoed;
     pulse.envelope_vetoed_mask |= vetoed;
 
@@ -670,3 +672,84 @@ const _: () = {
     assert!(offset_of!(BoundaryPulse, pulse_flags) == 60);
     assert!(offset_of!(BoundaryPulse, reserved) == 62);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composite::{
+        CoreTopologyDigestDomain, RESTRICT_PINNED, SPACE_KIND_COMPOSITE, SPACE_KIND_SOURCE,
+        SpaceNodeDesc,
+    };
+
+    fn sample_pinned_map() -> LiminalSpaceMap {
+        let nodes = [
+            SpaceNodeDesc::new_root(SPACE_KIND_COMPOSITE, 0, 127),
+            SpaceNodeDesc::new_child(0, 1, SPACE_KIND_SOURCE, RESTRICT_PINNED, 0, 96),
+            SpaceNodeDesc::new_child(0, 1, SPACE_KIND_SOURCE, 0, 0, 96),
+        ];
+        LiminalSpaceMap::from_nodes(
+            DomainDigest::<CoreTopologyDigestDomain>::new(0x1234_5678).expect("non-zero digest"),
+            0,
+            &nodes,
+        )
+        .expect("valid sample map")
+    }
+
+    fn active_spine_pulse() -> Indivisible<Active, BoundaryPulse> {
+        let mut seed = BoundaryPulse::zeroed();
+        seed.epoch_id = 1;
+        match evaluate_spine_boundary(seed, true, 64, 16) {
+            ScopedCut::Exterior(spec) => spec.into_active(),
+            _ => panic!("expected Exterior cut for conflict_delta > eps"),
+        }
+    }
+
+    #[test]
+    fn restrict_pinned_allows_pull_and_vetoes_reject() {
+        let map = sample_pinned_map();
+        let pinned_bit = 1u16 << 1;
+        let unpinned_bit = 1u16 << 2;
+
+        // Pulling a pinned slot must be allowed without veto.
+        let pull_proposal = propose_ego_rescope(
+            active_spine_pulse(),
+            EgoRescopeRequest {
+                pull_space_mask: pinned_bit,
+                reject_space_mask: unpinned_bit,
+                repulse_center_q7: 24,
+                requested_scale_q7: 48,
+                trigger_code: PULSE_TRIGGER_SYMMETRY_BREAK,
+                ego_seed_hash: 0xA1B2_C3D4,
+                delta_digest: DomainDigest::<DeltaDigestDomain>::new(0xDEAD_BEEF)
+                    .expect("non-zero digest"),
+            },
+        );
+        let clipped_pull = apply_envelope_clip(&map, pull_proposal, 96).into_inner();
+        assert_eq!(clipped_pull.pull_space_mask, pinned_bit);
+        assert_eq!(clipped_pull.reject_space_mask, unpinned_bit);
+        assert_eq!(clipped_pull.envelope_vetoed_mask, 0);
+        assert_eq!(clipped_pull.pulse_flags & PULSE_FLAG_EXCESS_VETO, 0);
+        assert_eq!(clipped_pull.applied_scale_q7, 48);
+
+        // Rejecting a pinned slot must be vetoed while keeping pinned Pull and unpinned Reject.
+        let reject_proposal = propose_ego_rescope(
+            active_spine_pulse(),
+            EgoRescopeRequest {
+                pull_space_mask: pinned_bit,
+                reject_space_mask: pinned_bit | unpinned_bit,
+                repulse_center_q7: 24,
+                requested_scale_q7: 48,
+                trigger_code: PULSE_TRIGGER_SYMMETRY_BREAK,
+                ego_seed_hash: 0xA1B2_C3D4,
+                delta_digest: DomainDigest::<DeltaDigestDomain>::new(0xDEAD_BEEF)
+                    .expect("non-zero digest"),
+            },
+        );
+        let clipped_reject = apply_envelope_clip(&map, reject_proposal, 96).into_inner();
+        assert_eq!(clipped_reject.pull_space_mask, pinned_bit);
+        assert_eq!(clipped_reject.reject_space_mask, unpinned_bit);
+        assert_eq!(clipped_reject.envelope_vetoed_mask, pinned_bit);
+        assert_ne!(clipped_reject.pulse_flags & PULSE_FLAG_ENVELOPE_CLIPPED, 0);
+        assert_ne!(clipped_reject.pulse_flags & PULSE_FLAG_EXCESS_VETO, 0);
+    }
+}

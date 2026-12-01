@@ -246,6 +246,11 @@ jobs:
               return m
 
           ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("Cargo.toml"), "Cargo.toml version").group(1)
+          core_liminal_ver = must_match(
+              r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/core/Cargo.toml"),
+              "src/core/Cargo.toml liminika-liminal version",
+          ).group(1)
           candle_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("examples/candle_eval/Cargo.toml"), "examples/candle_eval/Cargo.toml version").group(1)
           fuzz_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("fuzz/Cargo.toml"), "fuzz/Cargo.toml version").group(1)
           root_cmake = must_match(r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)', read("CMakeLists.txt"), "CMakeLists.txt project VERSION").group(1)
@@ -253,6 +258,7 @@ jobs:
           abi_h = read("include/liminika/lmnk_abi.h")
 
           checks = [
+              ("src/core/Cargo.toml liminika-liminal", core_liminal_ver == ver),
               ("examples/candle_eval/Cargo.toml", candle_ver == ver),
               ("fuzz/Cargo.toml", fuzz_ver == ver),
               ("CMakeLists.txt", root_cmake == ver),

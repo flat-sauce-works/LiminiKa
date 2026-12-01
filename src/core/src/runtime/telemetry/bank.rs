@@ -4,26 +4,24 @@
 //! Core telemetry bank accumulation, slow-loop self-tuning, and snapshot projection.
 
 use super::*;
-use crate::drivers::{
-    DistortionTension, EGO_TRIGGER_BASIN_CAPTURE, EGO_TRIGGER_BOUNDARY_CHATTER,
-    EGO_TRIGGER_BOUNDARY_STAGNATION, EGO_TRIGGER_INTERNAL_CONFLICT, EGO_TRIGGER_LIMINAL_EXTERIOR,
-    LiminalEgoState,
-};
+use crate::drivers::DistortionTension;
 use crate::foundation::{Pod, branchless_clamp_f32};
 use crate::liminal::{
     EpistemicRegime, LacunaPartition8, NUM_LIMINAL_THRESHOLD_CHANNELS, NUM_STIGMERGIC_GRANULES,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::gateway::signals::ManifoldProbeBaseline;
 use crate::runtime::horizon::EpistemicHorizonReading;
-use crate::stigmergy::{OverlapDiscoveryReport, StigmergicActionDecision, StigmergicThresholds};
+use crate::stigmergy::{
+    CorePrimitiveState, OverlapDiscoveryReport, StigmergicActionDecision, StigmergicThresholds,
+};
 
-/// Standalone `#![no_std]` zero-alloc `3 + System` telemetry bank stored beside compute engines.
+/// Standalone `#![no_std]` zero-alloc telemetry bank (`512 B = 8 CL`, zero implicit padding)
+/// stored beside compute engines.
 ///
 /// Hot `Coarse`-mode control and counters (`policy`, `active_mode`, and `spine.total_steps` /
-/// `spine.qos_throttle_events`) reside in Cache Line 0 (`0..64`), while `detailed` is isolated at
-/// offset `384` (Cache Line 6) to avoid polluting Hot/Warm cache lines.
+/// `spine.qos_throttle_events`) reside in Cache Line 0 (`0..64`), while `detailed` arrays sit
+/// cleanly on Cache Lines 6 and 7 (`384..512`) to avoid polluting Hot/Warm cache lines.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreTelemetryBank {
@@ -38,15 +36,13 @@ pub struct CoreTelemetryBank {
     whole_token_bypass_events: u64,
     immediate_tension_damps: u64,
     slow_tension_excites: u64,
-    pframe_chain_evals: u64,
-    pframe_total_hops: u64,
     exterior_sandbox_stages: u64,
     unobserved_aperture_zeros: u64,
     /// Layer 0 (`Liminal`) counters.
     pub liminal: LiminalTelemetry,
     /// Layer 1 (`Stigmergic`) counters.
     pub stigmergy: StigmergicTelemetry,
-    /// Layer 2 (`Ego`) counters.
+    /// Ego driver counters (`24 B`).
     pub ego: EgoTelemetry,
     /// Consecutive quiescent steps required before retracting from `Detailed` back to `base`.
     pub retract_dwell_threshold: u16,
@@ -59,24 +55,24 @@ pub struct CoreTelemetryBank {
     reserved_warm_pad: u16,
     guard_relaxation_count: u32,
     instability_recovery_count: u32,
-    /// Slide-in detailed counters (untouched unless `active_mode == Detailed`; CL6-isolated).
-    pub detailed: DetailedLayerTelemetry,
     abstract_token_count: u32,
     concrete_token_count: u32,
     boundary_churn_count: u32,
     logits_skip_count: u32,
+    /// Slide-in detailed counters (untouched unless `active_mode == Detailed`; CL6/CL7-aligned).
+    pub detailed: DetailedLayerTelemetry,
 }
 
 const _: () = {
     assert!(core::mem::size_of::<TelemetryCapturePolicy>() == 4);
     assert!(core::mem::align_of::<CoreTelemetryBank>() == 64);
-    assert!(core::mem::size_of::<CoreTelemetryBank>() == 576);
+    assert!(core::mem::size_of::<CoreTelemetryBank>() == 512);
     assert!(core::mem::offset_of!(CoreTelemetryBank, spine) == 8);
-    assert!(core::mem::offset_of!(CoreTelemetryBank, guard_relaxation_count) == 376);
-    assert!(core::mem::offset_of!(CoreTelemetryBank, instability_recovery_count) == 380);
-    assert!(core::mem::offset_of!(CoreTelemetryBank, detailed) == 384);
-    assert!(core::mem::offset_of!(CoreTelemetryBank, abstract_token_count) == 560);
-    assert!(core::mem::offset_of!(CoreTelemetryBank, logits_skip_count) == 572);
+    assert!(core::mem::offset_of!(CoreTelemetryBank, guard_relaxation_count) == 352);
+    assert!(core::mem::offset_of!(CoreTelemetryBank, instability_recovery_count) == 356);
+    assert!(core::mem::offset_of!(CoreTelemetryBank, abstract_token_count) == 360);
+    assert!(core::mem::offset_of!(CoreTelemetryBank, logits_skip_count) == 372);
+    assert!(core::mem::offset_of!(CoreTelemetryBank, detailed) == 376);
 };
 
 impl Default for CoreTelemetryBank {
@@ -97,8 +93,8 @@ pub struct StepTelemetryInput<'a> {
     pub delta: &'a LiminalBoundaryDelta,
     /// Multi-attractor overlap and discovery excursion report.
     pub overlap: &'a OverlapDiscoveryReport,
-    /// Active subjective Ego state snapshot.
-    pub ego: &'a LiminalEgoState,
+    /// Whether an observed counter-rational Ego intervention occurred on this step.
+    pub ego_intervened: bool,
     /// Active entropy controller branch mode (`0`, `1`, `2`).
     pub entropy_gate_mode: u32,
     /// Bitmask of latent horizon slots slid in on this step.
@@ -146,8 +142,6 @@ impl CoreTelemetryBank {
             whole_token_bypass_events: 0,
             immediate_tension_damps: 0,
             slow_tension_excites: 0,
-            pframe_chain_evals: 0,
-            pframe_total_hops: 0,
             exterior_sandbox_stages: 0,
             unobserved_aperture_zeros: 0,
             liminal: LiminalTelemetry {
@@ -165,7 +159,6 @@ impl CoreTelemetryBank {
             },
             ego: EgoTelemetry {
                 intervention_count: 0,
-                tiebreak_count: 0,
                 escalation_swaps: 0,
                 unaligned_intervention_count: 0,
             },
@@ -179,21 +172,20 @@ impl CoreTelemetryBank {
             reserved_warm_pad: 0,
             guard_relaxation_count: 0,
             instability_recovery_count: 0,
-            detailed: DetailedLayerTelemetry {
-                liminal_channel_chatter_counts: [0; NUM_LIMINAL_THRESHOLD_CHANNELS],
-                stigmergic_granule_overlap_hits: [0; NUM_STIGMERGIC_GRANULES],
-                ego_trigger_counts: [0; 5],
-                detailed_captured_steps: 0,
-            },
             abstract_token_count: 0,
             concrete_token_count: 0,
             boundary_churn_count: 0,
             logits_skip_count: 0,
+            detailed: DetailedLayerTelemetry {
+                detailed_captured_steps: 0,
+                liminal_channel_chatter_counts: [0; NUM_LIMINAL_THRESHOLD_CHANNELS],
+                stigmergic_granule_overlap_hits: [0; NUM_STIGMERGIC_GRANULES],
+            },
         }
     }
 
     /// Initializes non-zero fields of [`CoreTelemetryBank`] directly inside an already-zeroed target
-    /// buffer without materializing a 576-byte stack temporary.
+    /// buffer without materializing a 512-byte stack temporary.
     ///
     /// # Safety
     /// Caller guarantees `ptr` points to a valid, properly aligned, all-zero `CoreTelemetryBank`.
@@ -283,8 +275,6 @@ impl CoreTelemetryBank {
         self.whole_token_bypass_events = 0;
         self.immediate_tension_damps = 0;
         self.slow_tension_excites = 0;
-        self.pframe_chain_evals = 0;
-        self.pframe_total_hops = 0;
         self.exterior_sandbox_stages = 0;
         self.unobserved_aperture_zeros = 0;
         self.guard_relaxation_count = 0;
@@ -375,7 +365,7 @@ impl CoreTelemetryBank {
         self.instability_recovery_count
     }
 
-    /// Records lightweight `2 Primitives x 3 Drivers` structural attribution, P-Frame chain hops,
+    /// Records lightweight `2 Primitives x 3 Drivers` structural attribution,
     /// `DistortionTension` events, exterior $O \setminus S$ sandbox staging, and pre-inference bypass hits.
     #[inline]
     pub fn record_two_by_two_step(
@@ -384,7 +374,6 @@ impl CoreTelemetryBank {
         whole_token_bypass: bool,
         lacuna_partition: &LacunaPartition8,
         tension: &DistortionTension,
-        pframe_hops: u8,
     ) {
         let idx = usize::from(tag_raw & 0x07);
         self.attribution_counts[idx] = self.attribution_counts[idx].saturating_add(1);
@@ -396,12 +385,6 @@ impl CoreTelemetryBank {
         }
         if lacuna_partition.is_unobserved_aperture_zero() {
             self.unobserved_aperture_zeros = self.unobserved_aperture_zeros.saturating_add(1);
-        }
-        if pframe_hops > 0 {
-            self.pframe_chain_evals = self.pframe_chain_evals.saturating_add(1);
-            self.pframe_total_hops = self
-                .pframe_total_hops
-                .saturating_add(u64::from(pframe_hops));
         }
         self.immediate_tension_damps = self
             .immediate_tension_damps
@@ -557,7 +540,7 @@ impl CoreTelemetryBank {
             horizon,
             delta,
             overlap,
-            ego,
+            ego_intervened,
             entropy_gate_mode,
             slid_in_bits,
             slid_out_bits,
@@ -611,15 +594,9 @@ impl CoreTelemetryBank {
             self.stigmergy.quorum_core_hits = self.stigmergy.quorum_core_hits.saturating_add(1);
         }
 
-        // Layer 2: Ego & cross-layer distortion accounting
-        if ego.last_intervened_mask != 0 {
+        // Ego & cross-layer distortion accounting
+        if ego_intervened {
             self.ego.intervention_count = self.ego.intervention_count.saturating_add(1);
-            if (ego.last_intervened_mask
-                & (EGO_TRIGGER_INTERNAL_CONFLICT | EGO_TRIGGER_BASIN_CAPTURE))
-                != 0
-            {
-                self.ego.tiebreak_count = self.ego.tiebreak_count.saturating_add(1);
-            }
             let unaligned = matches!(decision, StigmergicActionDecision::RepulsionEscape)
                 || (horizon.is_internal_conflict() && overlap.overlap_core_mask == 0);
             if unaligned {
@@ -645,7 +622,7 @@ impl CoreTelemetryBank {
         }
 
         if matches!(self.active_mode, TelemetryVerbosityMode::Detailed) {
-            self.record_detailed_breakdown(delta, overlap, ego);
+            self.record_detailed_breakdown(delta, overlap);
         }
     }
 
@@ -654,7 +631,6 @@ impl CoreTelemetryBank {
         &mut self,
         delta: &LiminalBoundaryDelta,
         overlap: &OverlapDiscoveryReport,
-        ego: &LiminalEgoState,
     ) {
         self.detailed.detailed_captured_steps =
             self.detailed.detailed_captured_steps.saturating_add(1);
@@ -682,20 +658,6 @@ impl CoreTelemetryBank {
         {
             if ((core_mask >> g) & 1) != 0 {
                 *cnt = cnt.saturating_add(1);
-            }
-        }
-
-        const EGO_FLAGS: [u8; 5] = [
-            EGO_TRIGGER_BASIN_CAPTURE,
-            EGO_TRIGGER_INTERNAL_CONFLICT,
-            EGO_TRIGGER_LIMINAL_EXTERIOR,
-            EGO_TRIGGER_BOUNDARY_CHATTER,
-            EGO_TRIGGER_BOUNDARY_STAGNATION,
-        ];
-        for (idx, &flag) in EGO_FLAGS.iter().enumerate() {
-            if (ego.last_intervened_mask & flag) != 0 {
-                self.detailed.ego_trigger_counts[idx] =
-                    self.detailed.ego_trigger_counts[idx].saturating_add(1);
             }
         }
     }
@@ -754,10 +716,6 @@ impl CoreTelemetryBank {
             .ego
             .intervention_count
             .saturating_add(snap.ego.intervention_count);
-        self.ego.tiebreak_count = self
-            .ego
-            .tiebreak_count
-            .saturating_add(snap.ego.tiebreak_count);
         self.ego.escalation_swaps = self
             .ego
             .escalation_swaps
@@ -814,12 +772,6 @@ impl CoreTelemetryBank {
         self.slow_tension_excites = self
             .slow_tension_excites
             .saturating_add(snap.slow_tension_excites);
-        self.pframe_chain_evals = self
-            .pframe_chain_evals
-            .saturating_add(snap.pframe_chain_evals);
-        self.pframe_total_hops = self
-            .pframe_total_hops
-            .saturating_add(snap.pframe_total_hops);
         self.exterior_sandbox_stages = self
             .exterior_sandbox_stages
             .saturating_add(snap.exterior_sandbox_stages);
@@ -942,13 +894,13 @@ impl CoreTelemetryBank {
         }
     }
 
-    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `3 + System` counters, derived ratios,
-    /// and live `stack` topological state without performing allocations.
+    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `2 Primitives x 3 Drivers`
+    /// counters, derived ratios, and live `primitives` topological state without performing allocations.
     #[inline]
     #[must_use]
     pub fn snapshot(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         horizon: &EpistemicHorizonReading,
         active_anchors: u8,
         spawned_anchors: u8,
@@ -968,7 +920,7 @@ impl CoreTelemetryBank {
         let excursion_cnt =
             self.liminal.regime_counts[1].saturating_add(self.liminal.regime_counts[2]);
         let topology = LiminalTopologyTelemetrySnapshot::capture(
-            &stack.liminal,
+            &primitives.liminal,
             horizon,
             active_anchors,
             spawned_anchors,
@@ -1018,8 +970,6 @@ impl CoreTelemetryBank {
             whole_token_bypass_events: self.whole_token_bypass_events,
             immediate_tension_damps: self.immediate_tension_damps,
             slow_tension_excites: self.slow_tension_excites,
-            pframe_chain_evals: self.pframe_chain_evals,
-            pframe_total_hops: self.pframe_total_hops,
             exterior_sandbox_stages: self.exterior_sandbox_stages,
             unobserved_aperture_zeros: self.unobserved_aperture_zeros,
             abstract_token_count: u64::from(self.abstract_token_count),

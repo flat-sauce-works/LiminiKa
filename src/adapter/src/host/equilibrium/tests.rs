@@ -4,7 +4,7 @@
 //! Unit tests for host equilibrium state and persistence.
 
 use super::*;
-use liminika_core::runtime::{Config, RuntimeContext};
+use liminika_core::runtime::{Config, LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC, RuntimeContext};
 use liminika_core::stigmergy::ATTRACTOR_SLOT_KNOWLEDGE;
 
 fn make_record(anchor_id: u32, seed: u32, mass: f32) -> PhaseAnchorRecord {
@@ -34,7 +34,7 @@ fn make_snapshot_bytes(
 ) -> [u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES] {
     let cfg = Config::new().with_head_dim(64).with_num_heads(8);
     let mut ctx = RuntimeContext::new(cfg).expect("runtime ctx");
-    ctx.apply_host_spine_pin_floor(pin_mask);
+    ctx.apply_host_pin_floor(pin_mask);
     ctx.substrate_mut().step_counter = step_counter;
     let mut buf = [0_u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
     let mut req = 0_usize;
@@ -91,7 +91,7 @@ fn hundred_generations_prevent_thermal_death_and_evaporate_stale_memories() {
 
         // Round-trip through .lmnkc every generation to prove flat persistence parity.
         let bytes = state
-            .to_lmnkc_bytes(1_774_900_000 + generation)
+            .to_lmnkc_bytes(LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + generation)
             .expect("serialize");
         state = EquilibriumState::from_lmnkc_bytes(&bytes, cfg).expect("restore");
     }
@@ -172,7 +172,7 @@ fn hundred_generations_prevent_lock_in_and_keep_size_bounded() {
         assert!(state.pager().is_resident(2));
 
         let bytes = state
-            .to_lmnkc_bytes(1_774_900_000 + generation)
+            .to_lmnkc_bytes(LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + generation)
             .expect("to_lmnkc");
         max_lmnkc_bytes = max_lmnkc_bytes.max(bytes.len());
         for entry in state.pager().backing_entries() {
@@ -284,7 +284,7 @@ fn runtime_snapshot_roundtrip_monotonic_pins_and_legacy_compat() {
     // Restore into a live RuntimeContext with a stronger host pin floor (bit 5).
     let live_cfg = Config::new().with_head_dim(64).with_num_heads(8);
     let mut live_ctx = RuntimeContext::new(live_cfg).expect("live ctx");
-    live_ctx.apply_host_spine_pin_floor(1_u64 << 5);
+    live_ctx.apply_host_pin_floor(1_u64 << 5);
     let snap_640 = restored
         .runtime_snapshot_container_bytes()
         .expect("640B snapshot");
@@ -302,7 +302,7 @@ fn runtime_snapshot_roundtrip_monotonic_pins_and_legacy_compat() {
         AnchorPagerConfig::default(),
     );
     let legacy_bytes = legacy_pager
-        .to_container_bytes(1_774_900_000)
+        .to_container_bytes(LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC)
         .expect("legacy");
     let legacy_eq = EquilibriumState::from_lmnkc_bytes(&legacy_bytes, cfg).expect("load legacy");
     assert_eq!(legacy_eq.generation(), 0);

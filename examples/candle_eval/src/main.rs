@@ -118,7 +118,6 @@ pub(crate) fn configure_trial_adapter(
     cli: &EvalCliConfig,
 ) -> Result<ModelSteeringAdapter, Box<dyn std::error::Error>> {
     let mut adapter = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    adapter.set_ego_max_hops(cli.ego_max_hops);
     adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     apply_ego_mode(&mut adapter, &cli.ego_mode);
     Ok(adapter)
@@ -188,15 +187,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let circuit_mode = cli.circuit_mode;
     let persona_lmnk_in = &cli.persona_lmnk_in;
 
-    if adapter.ego_state().is_active() {
+    if adapter.ego_symmetry().is_enabled() {
+        let ego = adapter.ego_symmetry();
         println!(
-            "[Ego   ] active: basin_res={} escape_floor={} crossing={} defiance={} trigger=0x{:02X} hash=0x{:08X}",
-            adapter.ego_state().basin_resistance_q7,
-            adapter.ego_state().escape_floor_q7,
-            adapter.ego_state().boundary_crossing_q7,
-            adapter.ego_state().irrational_defiance_q7,
-            adapter.ego_state().trigger_mask,
-            adapter.ego_state().ego_signature_hash,
+            "[Ego   ] enabled: scale={} repulse_center={} min_conflict={} flags=0x{:02X} seed=0x{:08X}",
+            ego.requested_scale_q7,
+            ego.repulse_center_q7,
+            ego.min_conflict_delta_q7,
+            ego.config_flags,
+            ego.ego_seed_hash,
         );
     }
 

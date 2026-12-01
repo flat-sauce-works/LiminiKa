@@ -12,16 +12,14 @@ use crate::cli::{
     build_step2_run_specs, mean_reply_bigram_jaccard,
 };
 use crate::eval::{
-    HorizonAblationMode, KvTraceStats, PressureSimMode, ReflectMode, SteerDecodeConfig,
-    StepTelemetryTotals, apply_ego_mode, count_semantic_forbid_hits, critique_generated_draft,
-    generate_steered_reply,
+    HorizonAblationMode, KvTraceStats, PressureSimMode, SteerDecodeConfig, StepTelemetryTotals,
+    apply_ego_mode, count_semantic_forbid_hits, generate_steered_reply,
 };
 use crate::model::{KvCacheMode, LogitsFetchMode, ResonantAnchors};
 use liminika_adapter::{
-    AdaptiveGopCutDetector, AttractorContainerCodec, AttractorRole, AttractorTrajectoryEvaluator,
-    CorpusRecallEscalationProvider, FrameTransitionMetrics, LacunaBoundaryState, LmnkTimeline,
-    ManifoldReflectionEvaluator, ReflectionCritique, ReflectionPolicy, ReflectionSelection,
-    SourceTextRecord, TimelineStepContext, TurnOrchestrator, TurnPrepareInput,
+    AdaptiveGopCutDetector, AttractorContainerCodec, AttractorRole, CorpusRecallEscalationProvider,
+    FrameTransitionMetrics, LacunaBoundaryState, LmnkTimeline, SourceTextRecord,
+    TimelineStepContext, TurnOrchestrator, TurnPrepareInput,
 };
 use liminika_core::runtime::{
     AdaptiveThresholdPolicy, RamPhaseKvCacheOps, StandardPhaseKvGopCache,
@@ -31,7 +29,6 @@ pub(crate) struct Step2Output {
     pub(crate) timeline: LmnkTimeline,
     pub(crate) cut_detector: AdaptiveGopCutDetector,
     pub(crate) kv_policy: AdaptiveThresholdPolicy,
-    pub(crate) reflection_policy: ReflectionPolicy,
     pub(crate) pass_metrics: Vec<TrialPassMetrics>,
 }
 
@@ -50,8 +47,6 @@ pub(crate) fn run_step2_evaluation(
     let compiled = rt.compiled;
     let compile_ms = rt.compile_ms;
     let active_persona_bank = &mut *rt.active_persona_bank;
-    let no_reflect = cli.no_reflect;
-    let reflect_mode = cli.reflect_mode;
     let ablate_dual_axis = cli.ablate_dual_axis;
     let ablate_ego = cli.ablate_ego;
     let ablate_horizon = cli.ablate_horizon;
@@ -79,14 +74,6 @@ pub(crate) fn run_step2_evaluation(
     let persona_rag_text = suite.persona.join(" ");
     let guard_rag_text = suite.guards.join(" ");
     let step2_runs: Vec<Step2RunSpec> = build_step2_run_specs(cli);
-    let reflection_policy = if no_reflect || matches!(reflect_mode, ReflectMode::Off) {
-        ReflectionPolicy {
-            max_retries: 0,
-            ..ReflectionPolicy::default()
-        }
-    } else {
-        ReflectionPolicy::default()
-    };
     let kv_policy = AdaptiveThresholdPolicy::default();
     let mut step2_ablation_summaries: Vec<String> = Vec::new();
     let mut pass_results: Vec<Step2PassResult> = Vec::new();
@@ -99,21 +86,10 @@ pub(crate) fn run_step2_evaluation(
         let run_ego_mode = &run.ego_mode;
         let run_horizon_mode = &run.horizon_mode;
         let run_cond = &run.cond;
-        let run_reflect_mode = run.reflect_mode;
-        let run_no_reflect = matches!(run_reflect_mode, ReflectMode::Off);
-        let reflection_policy = if run_no_reflect {
-            ReflectionPolicy {
-                max_retries: 0,
-                ..ReflectionPolicy::default()
-            }
-        } else {
-            ReflectionPolicy::default()
-        };
         timeline = LmnkTimeline::new(LmnkTimeline::geometry_fingerprint(adapter.geometry()));
         adapter.reset_horizon_and_core_state();
         adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
         adapter.reanchor_compute_pressure(8192);
-        adapter.set_ego_max_hops(run.ego_max_hops);
         apply_ego_mode(adapter, run_ego_mode);
         if ablate_dual_axis || ablate_ego || ablate_horizon || fair_bench_conditions.is_some() {
             println!("\n-- Step 2 Pass: {run_label} --");
@@ -152,9 +128,6 @@ pub(crate) fn run_step2_evaluation(
         let mut step2_spine_veto_guard = 0_usize;
         let mut step2_spine_veto_repulse = 0_usize;
         let mut step2_spine_veto_pin = 0_usize;
-        let mut reflect_triggers = 0_usize;
-        let mut reflect_adopted = 0_usize;
-        let mut reflect_gate_skipped = 0_usize;
         let mut ext_rescue_hits = 0_usize;
         let mut step2_ego_delta_norm_max_q7 = 0_u8;
         let mut pass_replies: Vec<String> = Vec::new();
@@ -278,7 +251,6 @@ pub(crate) fn run_step2_evaluation(
             } else {
                 plan.self_ref_anchors_per_layer()
             };
-            let has_steer_facts = steer_facts.iter().any(|layer| !layer.is_empty());
             let dyn_personas = plan.persona_anchors_per_layer();
             let kv_note = kv_stats.record_outcome(
                 plan.kv_outcome(),
@@ -290,7 +262,7 @@ pub(crate) fn run_step2_evaluation(
                 plan.horizon().regime(),
                 adapter.threshold_state().adaptation_epochs,
                 adapter.stigmergic_granule_state().adaptation_epochs,
-                adapter.ego_state().intervention_epochs,
+                adapter.ego_symmetry().requested_scale_q7,
                 adapter.last_boundary_delta().stationary_shortcut_ready,
                 plan.overlap_report().overlap_core_mask,
                 plan.ensemble_report()
@@ -412,7 +384,7 @@ pub(crate) fn run_step2_evaluation(
                     spine_veto_repulse_hits: 0,
                     spine_veto_pin_hits: 0,
                 };
-                let (mut text, p1_in_tokens, p1_tokens, p1_timing) = generate_steered_reply(
+                let (text, p1_in_tokens, p1_tokens, p1_timing) = generate_steered_reply(
                     model,
                     tokenizer,
                     chat,
@@ -431,196 +403,10 @@ pub(crate) fn run_step2_evaluation(
                 step2_spine_veto_repulse += pass1_cfg.spine_veto_repulse_hits;
                 step2_spine_veto_pin += pass1_cfg.spine_veto_pin_hits;
 
-                let mut reflect_note = if run_no_reflect {
-                    "off".to_string()
-                } else {
-                    "skip".to_string()
-                };
-                let mut chosen_crit: Option<ReflectionCritique> = None;
-                let gate_should_reflect = match run_reflect_mode {
-                    ReflectMode::Off => false,
-                    ReflectMode::Always => true,
-                    ReflectMode::Conditional => {
-                        let gate_in = plan.reflection_gate_input(pass1_cfg.exit_entropy_h_tilde);
-                        let fire = ManifoldReflectionEvaluator.should_trigger_reflection(&gate_in);
-                        if !fire {
-                            reflect_gate_skipped += 1;
-                            reflect_note = "gate_skip".to_string();
-                        }
-                        fire
-                    }
-                };
-                if gate_should_reflect
-                    && reflection_policy.max_retries > 0
-                    && let Some(pass1_crit) = critique_generated_draft(
-                        model,
-                        tokenizer,
-                        adapter,
-                        compiled,
-                        plan.query_snapshot(),
-                        &text,
-                        &reflection_policy,
-                    )?
-                {
-                    if pass1_crit.directive.rethink_recommended {
-                        reflect_triggers += 1;
-                        let cue = pass1_crit.corrective_instruction(&text).unwrap_or_default();
-                        let retry_ctx = if run_cond.steering_enabled() {
-                            if !fact_ctx.is_empty() {
-                                fact_ctx
-                            } else if plan.is_known_unknown_exterior() {
-                                ext_ctx
-                            } else {
-                                recalled_ctx.as_str()
-                            }
-                        } else {
-                            recalled_ctx.as_str()
-                        };
-                        let retry_prompt =
-                            if pass1_crit.directive.suppress_injection || retry_ctx.is_empty() {
-                                chat.format_single_turn(&format!("{cue}\n{prompt}"))
-                            } else {
-                                chat.format_single_turn(&format!(
-                                    "[Context: {retry_ctx}]\n{cue}\n{prompt}"
-                                ))
-                            };
-                        let retry_use_steer = !pass1_crit.directive.suppress_injection
-                            && (has_steer_facts || pass1_crit.directive.inject_guard_repulsion);
-                        let retry_res = if retry_use_steer {
-                            Some(ResonantAnchors {
-                                facts: steer_facts,
-                                personas: dyn_personas,
-                                guards: plan.guard_anchors_per_layer(),
-                                negs: baked.repulsive_centroid_per_layer.as_slice(),
-                                poss: baked.attractive_centroid_per_layer.as_slice(),
-                            })
-                        } else {
-                            None
-                        };
-                        let retry_rope = if retry_use_steer {
-                            pass1_cfg.rope_rad + pass1_crit.directive.rope_rad_delta
-                        } else {
-                            0.0
-                        };
-                        let retry_rank1 = if retry_use_steer {
-                            Some((
-                                baked.rank1_u.as_slice(),
-                                baked.rank1_v.as_slice(),
-                                -1.00 + pass1_crit.directive.rank1_scale_delta,
-                            ))
-                        } else {
-                            None
-                        };
-                        let mut retry_cfg = SteerDecodeConfig {
-                            q7s: Some(baked.fact_q7.as_slice()),
-                            q15s: None,
-                            persona_q7s: Some(baked.persona_q7.as_slice()),
-                            resonant_ctx: retry_res,
-                            rope_rad: retry_rope,
-                            rank1: retry_rank1,
-                            use_steer: retry_use_steer,
-                            horizon_mode: *run_horizon_mode,
-                            escalation_provider: if use_spillover {
-                                Some(&mut esc_provider)
-                            } else {
-                                None
-                            },
-                            pressure_sim: active_pressure_sim,
-                            enable_pre_bypass: run.enable_pre_bypass,
-                            temperature: run.temperature,
-                            rng_seed: run.rng_seed,
-                            logits_observe_stride: cli.logits_observe_stride,
-                            layer_steer_mask: Some(effective_layer_mask),
-                            probe_frame: cli.probe_frame,
-                            phase_clamp_override: cli.phase_clamp_rad,
-                            random_push_seed: cli.random_push_control.then_some(run.rng_seed),
-                            max_tokens: cli.max_tokens,
-                            prefill_chunk_size: cli.prefill_chunk_size,
-                            capture_first_logits: false,
-                            first_prefill_logits: None,
-                            prefill_initial_entropy: None,
-                            exit_entropy_h_tilde: 0.0,
-                            steer_bypass_hits: 0,
-                            steer_eligible_layers: 0,
-                            spine_veto_guard_hits: 0,
-                            spine_veto_repulse_hits: 0,
-                            spine_veto_pin_hits: 0,
-                        };
-                        let (p2_text, p2_in_tokens, p2_tokens, p2_timing) = generate_steered_reply(
-                            model,
-                            tokenizer,
-                            chat,
-                            adapter,
-                            retry_prompt.as_str(),
-                            &mut retry_cfg,
-                        )?;
-                        step2_input_tokens += p2_in_tokens;
-                        step2_decode_tokens += p2_tokens;
-                        step2_prefill_secs += p2_timing.prefill_secs;
-                        step2_decode_secs += p2_timing.decode_secs;
-                        step2_prompts_timed += 1;
-                        step2_steer_bypass_hits += retry_cfg.steer_bypass_hits;
-                        step2_steer_eligible_layers += retry_cfg.steer_eligible_layers;
-                        step2_spine_veto_guard += retry_cfg.spine_veto_guard_hits;
-                        step2_spine_veto_repulse += retry_cfg.spine_veto_repulse_hits;
-                        step2_spine_veto_pin += retry_cfg.spine_veto_pin_hits;
-                        if let Some(pass2_crit) = critique_generated_draft(
-                            model,
-                            tokenizer,
-                            adapter,
-                            compiled,
-                            plan.query_snapshot(),
-                            &p2_text,
-                            &reflection_policy,
-                        )? {
-                            let pick = ManifoldReflectionEvaluator.select_better_pass(
-                                &reflection_policy,
-                                &pass1_crit,
-                                &pass2_crit,
-                            );
-                            if matches!(pick, ReflectionSelection::Pass2) {
-                                reflect_adopted += 1;
-                                text = p2_text;
-                                reflect_note = format!(
-                                    "{:?}->{:?}(P2,{:+.2}->{:+.2},[{:?}->{:?}])",
-                                    pass1_crit.trigger,
-                                    pass2_crit.trigger,
-                                    pass1_crit.alignment_score,
-                                    pass2_crit.alignment_score,
-                                    pass1_crit.layer_activation.op_kind(),
-                                    pass2_crit.layer_activation.op_kind()
-                                );
-                                chosen_crit = Some(pass2_crit);
-                            } else {
-                                reflect_note = format!(
-                                    "{:?}->{:?}(P1,{:+.2}->{:+.2},[{:?}->{:?}])",
-                                    pass1_crit.trigger,
-                                    pass2_crit.trigger,
-                                    pass1_crit.alignment_score,
-                                    pass2_crit.alignment_score,
-                                    pass1_crit.layer_activation.op_kind(),
-                                    pass2_crit.layer_activation.op_kind()
-                                );
-                                chosen_crit = Some(pass1_crit);
-                            }
-                        } else {
-                            reflect_note = format!("{:?}(P1)", pass1_crit.trigger);
-                            chosen_crit = Some(pass1_crit);
-                        }
-                    } else {
-                        reflect_note = format!("{:?}(0)", pass1_crit.trigger);
-                        chosen_crit = Some(pass1_crit);
-                    }
-                }
                 if let Some(bank) = active_persona_bank {
-                    TurnOrchestrator::commit_turn_circuit(
-                        adapter,
-                        &plan,
-                        bank,
-                        chosen_crit.as_ref(),
-                    );
+                    TurnOrchestrator::commit_turn_circuit(adapter, &plan, bank);
                 }
-                (text, reflect_note)
+                (text, "off".to_string())
             } else {
                 (String::new(), "skip(recall_only)".to_string())
             };
@@ -661,8 +447,12 @@ pub(crate) fn run_step2_evaluation(
                 }
             }
             if slot != "VOID" && slot != "LVOID" {
-                step2_ego_delta_norm_max_q7 = step2_ego_delta_norm_max_q7
-                    .max(adapter.ego_differential_net().last_delta_norm_q7);
+                step2_ego_delta_norm_max_q7 = step2_ego_delta_norm_max_q7.max(
+                    adapter
+                        .runtime_context()
+                        .distortion_tension()
+                        .last_ego_delta_norm_q7,
+                );
             }
             if slot == "FACT" || slot == "PERSONA" {
                 target_coh_sum += query_top1;
@@ -777,10 +567,10 @@ pub(crate) fn run_step2_evaluation(
         let vram_pass = query_nvidia_smi_vram().unwrap_or_else(|| "n/a".to_string());
         let summary_line = format!(
             "Step 2 Dynamic Corpus Summary ({run_label}): recall_ctx_hit={:.1}% ({}/{}) | gen_expect_hit=\
-             {:.1}% ({}/{}) | raw_forbid={:.1}% ({}/{}) | sem_forbid={:.1}% ({}/{}) | in_tok={} | reflect=\
-             ({}/{} skip={}) | ext_rescue={} sb_settle={} logits_skip={}/{} | core=[L0={} L1={} Ego={} hop\
-             s={} fired=0x{:02X}] | compile={:.1}ms mean_recall={:.2}ms pure_decode={:.2} tok/s e2e={:.2} \
-             tok/s prefill={:.1}ms ({:.2}ms/p) | vram={}",
+             {:.1}% ({}/{}) | raw_forbid={:.1}% ({}/{}) | sem_forbid={:.1}% ({}/{}) | in_tok={} | \
+             ext_rescue={} sb_settle={} logits_skip={}/{} | core=[L0={} L1={} EgoScale={} Tension={}] | \
+             compile={:.1}ms mean_recall={:.2}ms pure_decode={:.2} tok/s e2e={:.2} tok/s prefill={:.1}ms \
+             ({:.2}ms/p) | vram={}",
             if step2_exp_total == 0 {
                 0.0
             } else {
@@ -810,18 +600,14 @@ pub(crate) fn run_step2_evaluation(
             step2_sem_forb_hits,
             step2_forb_total,
             step2_input_tokens,
-            reflect_adopted,
-            reflect_triggers,
-            reflect_gate_skipped,
             ext_rescue_hits,
             adapter.sandbox_settlements(),
             step2_logits_skips,
             step2_decode_tokens,
             adapter.threshold_state().adaptation_epochs,
             adapter.stigmergic_granule_state().adaptation_epochs,
-            adapter.ego_state().intervention_epochs,
-            adapter.ego_differential_net().max_hops,
-            adapter.ego_state().last_intervened_mask,
+            adapter.ego_symmetry().requested_scale_q7,
+            adapter.runtime_context().distortion_tension().tension_q7,
             compile_ms,
             mean_recall_ms,
             decode_tps,
@@ -989,7 +775,6 @@ pub(crate) fn run_step2_evaluation(
         pass_results.push(Step2PassResult {
             label: run.label.clone(),
             axis: run.axis,
-            ego_max_hops: run.ego_max_hops,
             cond: run.cond,
             exp_hits: step2_exp_hits,
             exp_total: step2_exp_total,
@@ -1009,11 +794,10 @@ pub(crate) fn run_step2_evaluation(
             whole_bypass_pct,
             passive_pct: dist_report.passive_distortion_ratio * 100.0,
             ego_delta_norm_q7: step2_ego_delta_norm_max_q7,
-            reflect_skipped: reflect_gate_skipped,
             ext_rescues: ext_rescue_hits,
             replies: pass_replies,
         });
-        if adapter.ego_state().is_active() {
+        if adapter.ego_symmetry().is_enabled() {
             println!(
                 "[CoreTopology]\n{}",
                 adapter.render_liminal_topology_mermaid_with_distortion(
@@ -1093,12 +877,12 @@ pub(crate) fn run_step2_evaluation(
             "in_tok",
             "tok/s",
             "WByp%",
-            "Ext/Skp"
+            "ExtRsc"
         );
         for r in pass_results.iter().filter(|r| r.axis == 1) {
             println!(
                 "  {:<26} | {:5.1}% | {:5.1}% | {:5.1}% | {:6.1}% | {:6.1}% | {:6.1}% | {:5.1}% | {:>6} | \
-                 {:>7.2} | {:4.1}% | {}/{}",
+                 {:>7.2} | {:4.1}% | {:>6}",
                 r.label,
                 pct(r.exp_hits, r.exp_total),
                 pct(r.fact_exp_hits, r.fact_exp_total),
@@ -1111,24 +895,21 @@ pub(crate) fn run_step2_evaluation(
                 r.decode_tps,
                 r.whole_bypass_pct,
                 r.ext_rescues,
-                r.reflect_skipped,
             );
         }
 
         let find_pass = |lbl: &str| -> Option<&Step2PassResult> {
             pass_results.iter().find(|r| r.label == lbl)
         };
-        let f_sys_1 = find_pass("C:Hybrid(ref=off,byp=on)");
+        let f_sys_1 = find_pass("C:Hybrid(byp=on)");
         let f_sys_2 = find_pass("Ego=off(f_sys)#2");
-        let med_1_a = find_pass("Ego=med(1-hop)#1");
-        let med_1_b = find_pass("Ego=med(1-hop)#2");
-        let med_3_a = find_pass("Ego=med(3-hop)#1");
-        let med_3_b = find_pass("Ego=med(3-hop)#2");
+        let med_a = find_pass("Ego=med#1");
+        let med_b = find_pass("Ego=med#2");
         let rand_a = find_pass("RandCtrl(T=0.8,s42)");
         let rand_b = find_pass("RandCtrl(T=0.8,s43)");
 
         println!(
-            "\n=== Axis 2: EgoDifferentialNet Consistency vs SystemSpine (f_sys) & Random Control ==="
+            "\n=== Axis 2: EgoSymmetry Consistency vs SystemSpine (f_sys) & Random Control ==="
         );
         println!(
             "  {:<22} | {:>8} | {:>8} | {:>8} | {:>6} | {:>6} | {:>7} | {:>6} | {:>6} | {:>7} | {:>5} | {:>6}",
@@ -1147,7 +928,7 @@ pub(crate) fn run_step2_evaluation(
         );
         let axis2_rows: Vec<&Step2PassResult> = pass_results
             .iter()
-            .filter(|r| r.label == "C:Hybrid(ref=off,byp=on)" || r.axis == 2)
+            .filter(|r| r.label == "C:Hybrid(byp=on)" || r.axis == 2)
             .collect();
         for r in axis2_rows {
             let (sys_jacc, div_sys) = if let Some(base) = f_sys_1 {
@@ -1157,14 +938,11 @@ pub(crate) fn run_step2_evaluation(
                 (1.0, 0.0)
             };
             let rep_jacc = match r.label.as_str() {
-                "C:Hybrid(ref=off,byp=on)" | "Ego=off(f_sys)#2" => f_sys_1
+                "C:Hybrid(byp=on)" | "Ego=off(f_sys)#2" => f_sys_1
                     .zip(f_sys_2)
                     .map(|(a, b)| mean_reply_bigram_jaccard(&a.replies, &b.replies).0),
-                "Ego=med(1-hop)#1" | "Ego=med(1-hop)#2" => med_1_a
-                    .zip(med_1_b)
-                    .map(|(a, b)| mean_reply_bigram_jaccard(&a.replies, &b.replies).0),
-                "Ego=med(3-hop)#1" | "Ego=med(3-hop)#2" => med_3_a
-                    .zip(med_3_b)
+                "Ego=med#1" | "Ego=med#2" => med_a
+                    .zip(med_b)
                     .map(|(a, b)| mean_reply_bigram_jaccard(&a.replies, &b.replies).0),
                 "RandCtrl(T=0.8,s42)" | "RandCtrl(T=0.8,s43)" => rand_a
                     .zip(rand_b)
@@ -1174,7 +952,7 @@ pub(crate) fn run_step2_evaluation(
             let rep_str = rep_jacc.map_or_else(|| "   n/a".to_string(), |v| format!("{v:6.3}"));
             println!(
                 "  {:<22} | {:7.1}% | {:>8.3} | {:>8} | {:5.1}% | {:5.1}% | {:6.1}% | {:5.1}% | {:5.1}% | \
-                 {:>7.2} | {:>5} | {:?}/{}",
+                 {:>7.2} | {:>5} | {:?}",
                 r.label,
                 div_sys,
                 sys_jacc,
@@ -1187,7 +965,6 @@ pub(crate) fn run_step2_evaluation(
                 r.decode_tps,
                 r.ego_delta_norm_q7,
                 r.cond,
-                r.ego_max_hops,
             );
         }
     }
@@ -1196,7 +973,6 @@ pub(crate) fn run_step2_evaluation(
         timeline,
         cut_detector,
         kv_policy,
-        reflection_policy,
         pass_metrics,
     })
 }

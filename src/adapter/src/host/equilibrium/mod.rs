@@ -450,22 +450,9 @@ impl EquilibriumState {
         let incoming = validate_snapshot_payload(raw_payload)?;
         self.runtime_snapshot = Some(match self.runtime_snapshot {
             Some(prev) => reconcile_snapshot_payloads(&prev, &incoming, true)?,
-            None => enforce_immutable_spine_floor(incoming)?,
+            None => enforce_immutable_host_pin_floor(incoming)?,
         });
         Ok(())
-    }
-
-    /// Monotonically raises the [`EnvelopeState`] compute pin floor stored inside the embedded
-    /// runtime snapshot (if present) so subsequent restores can never weaken host pin guarantees.
-    pub fn enforce_snapshot_spine_pin_floor(&mut self, required_pinned_compute_mask: u64) {
-        if let Some(payload) = self.runtime_snapshot
-            && let Ok(mut rec) = RuntimeSnapshotRecord::decode_validated_default(&payload)
-        {
-            rec.enforce_host_pin_floor(required_pinned_compute_mask);
-            if let Ok(encoded) = rec.to_payload_bytes() {
-                self.runtime_snapshot = Some(encoded);
-            }
-        }
     }
 
     /// Absorbs a slice of domain-agnostic crystallized [`PhaseAnchorRecord`] entries (e.g.,
@@ -683,8 +670,8 @@ impl EquilibriumState {
         let (next_snapshot, snapshot_updated) =
             match (self.runtime_snapshot, incoming.runtime_snapshot) {
                 (None, None) => (None, false),
-                (Some(cur), None) => (Some(enforce_immutable_spine_floor(cur)?), false),
-                (None, Some(inc)) => (Some(enforce_immutable_spine_floor(inc)?), true),
+                (Some(cur), None) => (Some(enforce_immutable_host_pin_floor(cur)?), false),
+                (None, Some(inc)) => (Some(enforce_immutable_host_pin_floor(inc)?), true),
                 (Some(cur), Some(inc)) => {
                     let prefer_incoming = incoming.generation >= self.generation;
                     let merged = reconcile_snapshot_payloads(&cur, &inc, prefer_incoming)?;
@@ -849,9 +836,9 @@ impl EquilibriumState {
         let topology_crc32 = view.header().topology_crc32;
 
         let runtime_snapshot = match view.section_bytes(LMNK_SECTION_RUNTIME_SNAPSHOT) {
-            Some(raw) => Some(enforce_immutable_spine_floor(validate_snapshot_payload(
-                raw,
-            )?)?),
+            Some(raw) => Some(enforce_immutable_host_pin_floor(
+                validate_snapshot_payload(raw)?,
+            )?),
             None => None,
         };
 
@@ -1032,7 +1019,7 @@ fn validate_snapshot_payload(
     })
 }
 
-fn enforce_immutable_spine_floor(
+fn enforce_immutable_host_pin_floor(
     payload: [u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
 ) -> Result<[u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES], EquilibriumError> {
     let mut record = RuntimeSnapshotRecord::decode_validated_default(&payload).map_err(|_| {

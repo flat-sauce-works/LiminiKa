@@ -36,7 +36,6 @@ pub(crate) trait AttractorRecallProjection {
     fn lacuna_state(&self) -> LacunaBoundaryState;
     fn top1_fact_score(&self) -> f32;
     fn top2_fact_score(&self) -> f32;
-    fn top1_persona_score(&self) -> f32;
     fn guard_conflict_margin(&self) -> f32;
     fn action_decision(&self) -> StigmergicActionDecision;
     fn gateway_frame(&self) -> &GatewayFrame;
@@ -404,10 +403,6 @@ impl AttractorRecallProjection for DynamicAttractorRecall<'_> {
     #[inline]
     fn top2_fact_score(&self) -> f32 {
         self.top2_fact_score
-    }
-    #[inline]
-    fn top1_persona_score(&self) -> f32 {
-        self.top1_persona_score
     }
     #[inline]
     fn guard_conflict_margin(&self) -> f32 {

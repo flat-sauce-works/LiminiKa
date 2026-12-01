@@ -411,6 +411,16 @@ struct RoleCoalitionPair {
     total_decomp_w: f32,
 }
 
+impl RoleCoalitionPair {
+    #[inline]
+    fn is_strictly_bimodal(&self, thresholds: &CoalitionThresholds) -> bool {
+        self.joint_excl >= thresholds.min_joint_excl
+            && self.second_contrib >= thresholds.min_second_contrib
+            && self.second_contrib >= 0.25 * self.joint_excl
+            && (self.joint_excl - self.max_subsumption) >= 0.22 * self.joint_excl
+    }
+}
+
 /// Evaluates role-scoped exclusivity weights and finds the highest-utility 2-attractor
 /// coalition over `token_deposits` for any `AttractorRole` (`Fact` or `Guard`).
 fn evaluate_role_coalition_pair(
@@ -632,15 +642,14 @@ impl StigmergicCoalitionDecomposer for ResidualPeelingStigmergicDecomposer {
         ) else {
             return;
         };
+        let strictly_bimodal = pair.is_strictly_bimodal(&thresholds);
         let RoleCoalitionPair {
             cand_a,
             cand_b,
-            joint_excl,
-            second_contrib,
             pair_chamfer,
-            max_subsumption,
             decomp_weights,
             total_decomp_w,
+            ..
         } = pair;
 
         let (g_fact_top1, g_fact_top1_score) = fact_idxs
@@ -671,10 +680,6 @@ impl StigmergicCoalitionDecomposer for ResidualPeelingStigmergicDecomposer {
             g_fact_top1_score >= ctx.policy.min_coherence * 0.55
                 || raw_joint_q_to_d >= thresholds.min_raw_joint_support_vec
         };
-        let strictly_bimodal = joint_excl >= thresholds.min_joint_excl
-            && second_contrib >= thresholds.min_second_contrib
-            && second_contrib >= 0.25 * joint_excl
-            && (joint_excl - max_subsumption) >= 0.22 * joint_excl;
         let global_chamfer_top1 =
             0.70 * g_top1_excl.max(0.0) + 0.20 * signal.d_to_q_scores[g_fact_top1];
         let outperforms_global_hub = pair_chamfer
@@ -1062,10 +1067,7 @@ impl RecallStratum for LocalTokenResonanceStratum {
                 guard_idxs,
                 thresholds,
             ) {
-                let g_bimodal = g_pair.joint_excl >= thresholds.min_joint_excl
-                    && g_pair.second_contrib >= thresholds.min_second_contrib
-                    && g_pair.second_contrib >= 0.25 * g_pair.joint_excl
-                    && (g_pair.joint_excl - g_pair.max_subsumption) >= 0.22 * g_pair.joint_excl;
+                let g_bimodal = g_pair.is_strictly_bimodal(&thresholds);
                 let best_fact_chamfer = ctx
                     .entries
                     .iter()

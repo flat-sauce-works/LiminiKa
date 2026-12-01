@@ -3,12 +3,10 @@
 
 //! Runtime step execution, lifecycle actions, and latent-horizon orchestration on [`RuntimeContext`].
 
-use super::{
-    CoreStateStack, Result, RuntimeContext, abi_version, abi_version_string, query_capability,
-};
+use super::{Result, RuntimeContext, abi_version, abi_version_string, query_capability};
 use crate::drivers::{
     DistortionTension, ENVELOPE_BREACH_CHATTER, ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE,
-    ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_EMA_INITIALIZED, EgoDifferentialNet,
+    ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_EMA_INITIALIZED, EgoSymmetryConfig,
     EnvelopeFeedback, HOST_IMMUTABLE_PINNED_COMPUTE_MASK, SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID,
     SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT, SPINE_ENTROPY_CALM_THRESH_Q15,
     SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE, SPINE_ENTROPY_REWARD_LOW_THRESH_Q15,
@@ -30,9 +28,9 @@ use crate::liminal::{
     LACUNA_PARTITION_FLAG_HAS_UNDEFINED_BOTTOM, LACUNA_PARTITION_FLAG_SANDBOX_ELIGIBLE,
     LACUNA_PARTITION_FLAG_SELF_ALIGNED, LACUNA_PARTITION_FLAG_UNOBSERVED_APERTURE_ZERO,
     LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY,
-    PrimitiveKind, RuntimeConfig, Scoped, branchless_select_u8, branchless_select_u16,
-    pack_cut_state_code,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_INTERVENED, PULSE_FLAG_OBSERVED,
+    PULSE_FLAG_STATIONARY_READY, PrimitiveKind, RuntimeConfig, Scoped, branchless_select_u8,
+    branchless_select_u16, pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
 use crate::runtime::gateway::{
@@ -44,11 +42,11 @@ use crate::runtime::horizon::{
 };
 use crate::runtime::storage::KvKeyframeHeader;
 use crate::stigmergy::{
-    LEDGER_METRIC_FAST_PATH_HIT, LEDGER_METRIC_PHASE_STEERED, LEDGER_METRIC_REPULSION_APPLIED,
-    LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport, PhaseDeltaSlice,
-    PointerSubstrate, PointerTrail, SandboxLifecycleEvent, StigmergicActionDecision,
-    StigmergicSubstrateOps, WORKBENCH_LANE_FLAG_REPULSION, WorkbenchLanePlacement,
-    trail_phase_words_mut, trail_phase_words_ref,
+    CorePrimitiveState, LEDGER_METRIC_FAST_PATH_HIT, LEDGER_METRIC_PHASE_STEERED,
+    LEDGER_METRIC_REPULSION_APPLIED, LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
+    PhaseDeltaSlice, PointerSubstrate, PointerTrail, SandboxLifecycleEvent,
+    StigmergicActionDecision, StigmergicSubstrateOps, WORKBENCH_LANE_FLAG_REPULSION,
+    WorkbenchLanePlacement, trail_phase_words_mut, trail_phase_words_ref,
 };
 
 // ===================================================================
@@ -101,7 +99,7 @@ impl RuntimeContext {
             mode: u32::from(self.raw_config.ledger_mode),
             ..Default::default()
         };
-        self.core_layers = CoreStateStack::new();
+        self.core_primitives = CorePrimitiveState::new();
         self.last_boundary_delta = LiminalBoundaryDelta::default();
         self.last_horizon = EpistemicHorizonReading::default();
         self.last_overlap_report = OverlapDiscoveryReport::default();
@@ -120,8 +118,8 @@ impl RuntimeContext {
         self.system_spine = reset_spine;
         self.last_boundary_pulse = BoundaryPulse::zeroed();
         self.last_lacuna_partition = LacunaPartition8::default();
-        self.distortion_tension = DistortionTension::new(false);
-        self.ego_differential_net = EgoDifferentialNet::default();
+        self.distortion_tension = DistortionTension::default();
+        self.ego_symmetry = EgoSymmetryConfig::disabled();
         Ok(())
     }
 
@@ -208,6 +206,7 @@ impl RuntimeContext {
         self.system_spine.set_transient_guard_relaxed(false);
         self.system_spine.set_turn_guard_active(guard_turn);
         self.envelope.unobserved_locked = u8::from(unobserved_locked);
+        self.last_boundary_pulse.pulse_flags &= !PULSE_FLAG_INTERVENED;
         let active_mask = self.compute_pool.active_mask;
         if guard_turn {
             self.envelope.arm_transient_guard_pin(active_mask);
@@ -271,6 +270,9 @@ impl RuntimeContext {
         self.telemetry
             .record_decode_residency(step_was_whole_bypass, churn);
 
+        let prev_pulse_intervened =
+            (self.last_boundary_pulse.pulse_flags & PULSE_FLAG_INTERVENED) != 0;
+        let pre_step_tension_q7 = self.distortion_tension.tension_q7.min(127);
         let mut entropy_surge = match lacuna {
             Lacuna::SelfRef | Lacuna::Exterior => {
                 let ent_q15 = signal
@@ -285,9 +287,14 @@ impl RuntimeContext {
                 let exit_entropy_q7 =
                     (((u32::from(ent_above_floor_q15) * 128) + 16_384) >> 15).min(127) as u8;
                 let guard_prox_q7 = if eff_repulsion { 88 } else { sens_q7 >> 2 };
-                let active_overdrive = eff_repulsion && self.core_layers.ego.is_active();
+                let ego_delta_norm_q7 = if prev_pulse_intervened {
+                    self.last_boundary_pulse.applied_scale_q7.min(127)
+                } else {
+                    0
+                };
+                let active_overdrive = eff_repulsion && prev_pulse_intervened;
                 self.distortion_tension.step_hot_path_branchless(
-                    self.ego_differential_net.last_delta_norm_q7,
+                    ego_delta_norm_q7,
                     sens_q7,
                     exit_entropy_q7,
                     guard_prox_q7,
@@ -401,6 +408,8 @@ impl RuntimeContext {
         let prev_baseline_q15 = self.envelope.baseline_pressure_q15;
         let bounds = self.envelope_bounds;
         let env_fb = self.step_envelope(&bounds, &env_pulse, env_irrev);
+        self.last_boundary_pulse.tension_before_q7 = pre_step_tension_q7;
+        self.last_boundary_pulse.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
         let env_breached = env_fb.breach_mask != ENVELOPE_BREACH_NONE;
         let env_pressure_breach = (env_fb.breach_mask & ENVELOPE_BREACH_PRESSURE) != 0;
         let env_relative_surge = env_observed
@@ -500,7 +509,11 @@ impl RuntimeContext {
                 (signal.pressure_reading().irreversible_step != 0)
                     || (self.envelope.irreversible_step_lock != 0),
             );
-            let ego_active_boundary = u8::from(self.core_layers.ego.is_active() && sens_q7 >= 80);
+            let ego_active_boundary = u8::from(
+                prev_pulse_intervened
+                    || (self.last_boundary_pulse.pulse_flags & PULSE_FLAG_INTERVENED) != 0
+                    || self.distortion_tension.is_passive_excitation(),
+            );
             let obs = TokenBypassObservation {
                 irreversible_step,
                 liminal_stationary,
@@ -572,16 +585,20 @@ impl RuntimeContext {
 
         let wall_breached = (feedback.breach_mask & WALL_BREACH_MASK) != 0;
         if wall_breached {
-            self.core_layers.liminal.dampen_unpinned_gains_branchless(
-                feedback.effective_pinned_aperture_mask,
-                feedback.contraction_q7,
-            );
+            self.core_primitives
+                .liminal
+                .dampen_unpinned_gains_branchless(
+                    feedback.effective_pinned_aperture_mask,
+                    feedback.contraction_q7,
+                );
         } else if !breached {
             let rec_step = self.envelope_bounds.recovery_gain_q7.clamp(1, 128);
-            self.core_layers.liminal.recover_unpinned_gains_branchless(
-                feedback.effective_pinned_aperture_mask,
-                rec_step,
-            );
+            self.core_primitives
+                .liminal
+                .recover_unpinned_gains_branchless(
+                    feedback.effective_pinned_aperture_mask,
+                    rec_step,
+                );
         }
     }
 
@@ -660,59 +677,20 @@ impl RuntimeContext {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
 
-        // 1. Compute pure `SystemSpine` I-Frame baseline when Ego is active, then pierce
-        //    `Liminal` -> `Stigmergy` -> `EgoDifferentialNet` and enforce physical `pinned` isolation.
-        let prev_liminal = self.core_layers.liminal;
-        let prev_overlap = self.core_layers.stigmergy.overlap_mask;
-        let (mut frame, pframe_delta_q7, pframe_hops) = if self.core_layers.ego.is_active() {
-            let mut sys_baseline =
-                signal.synthesize_gateway_with_aperture_from_stack(&self.core_layers);
-            self.core_layers.modulate_gateway_frame_branchless(
-                &mut sys_baseline,
-                &self.last_horizon,
-                &self.last_overlap_report,
-            );
-            let (mut ego_frame, _ego_w) = signal.synthesize_gateway_with_core_layers(
-                &mut self.core_layers,
-                &self.last_boundary_delta,
-                &self.last_horizon,
-                &self.last_overlap_report,
-            );
-            self.core_layers.liminal.active_aperture_mask = self.envelope.mask_ego_aperture_edits(
-                prev_liminal.active_aperture_mask,
-                self.core_layers.liminal.active_aperture_mask,
-            );
-            let (d_q7, hops, pframe_matched_mask) = self
-                .ego_differential_net
-                .evaluate_pframe_chain_with_mask_branchless(
-                    &self.core_layers.ego,
-                    &self.envelope,
-                    &self.last_lacuna_partition,
-                    &self.core_layers.stigmergy,
-                    &self.distortion_tension,
-                    &mut ego_frame,
-                );
-            if hops > 0 {
-                self.ego_differential_net
-                    .record_matched_activations(pframe_matched_mask);
-            }
-            self.envelope
-                .enforce_pinned_isolation_branchless(&sys_baseline, &mut ego_frame);
-            (ego_frame, d_q7, hops)
-        } else {
-            let mut base_frame =
-                signal.synthesize_gateway_with_aperture_from_stack(&self.core_layers);
-            self.core_layers.modulate_gateway_frame_branchless(
-                &mut base_frame,
-                &self.last_horizon,
-                &self.last_overlap_report,
-            );
-            (base_frame, 0, 0)
-        };
+        // 1. Synthesize gateway frame through foundational core primitives (`Liminal` + `Stigmergy`).
+        let prev_liminal = self.core_primitives.liminal;
+        let prev_overlap = self.core_primitives.stigmergy.overlap_mask;
+        let mut frame =
+            signal.synthesize_gateway_with_aperture_from_primitives(&self.core_primitives);
+        self.core_primitives.modulate_gateway_frame_branchless(
+            &mut frame,
+            &self.last_horizon,
+            &self.last_overlap_report,
+        );
         let mut frm_w = *frame.phase_words_ref();
         self.last_boundary_delta = LiminalBoundaryDelta::compute_branchless(
             &prev_liminal,
-            &self.core_layers.liminal,
+            &self.core_primitives.liminal,
             prev_overlap,
             self.last_overlap_report.overlap_core_mask,
             &self.last_boundary_delta,
@@ -720,6 +698,7 @@ impl RuntimeContext {
 
         // 2. Evaluate stability / anomaly trigger with dwell hysteresis and slide slots in/out.
         let entropy_st = self.entropy_controller.state();
+        let ego_intervened = (self.last_boundary_pulse.pulse_flags & PULSE_FLAG_INTERVENED) != 0;
         let mut trigger = HorizonTriggerInput {
             entropy_gate_mode: entropy_st.active_branch_mode,
             moving_z_entropy: entropy_st.moving_z_entropy,
@@ -727,7 +706,11 @@ impl RuntimeContext {
             causal_root_cause: frame.root_cause_code,
             epistemic_regime: self.last_horizon.regime_code,
             stationary_shortcut_ready: self.last_boundary_delta.stationary_shortcut_ready != 0,
-            ego_active_triggers: self.core_layers.ego.last_intervened_mask,
+            ego_active_triggers: if ego_intervened {
+                self.last_boundary_pulse.trigger_code.max(1)
+            } else {
+                0
+            },
             unstable_dwell_steps: 0,
             quiescent_dwell_steps: 0,
         };
@@ -742,7 +725,7 @@ impl RuntimeContext {
             &mut self.active_horizon_slots_mask,
             &trigger,
             &mut frame,
-            &mut self.core_layers,
+            &mut self.core_primitives,
         );
         if slid_in != 0 || slid_out != 0 || self.active_horizon_slots_mask != 0 {
             frm_w = *frame.phase_words_ref();
@@ -760,7 +743,7 @@ impl RuntimeContext {
                 0
             },
             layer_scale_q7: 64,
-            desired_aperture_mask: self.core_layers.liminal.active_aperture_mask,
+            desired_aperture_mask: self.core_primitives.liminal.active_aperture_mask,
             current_frame_energy: frame.effective_energy,
         };
         let escalated = self.substrate.apply_horizon_escalation(
@@ -850,24 +833,32 @@ impl RuntimeContext {
             0.0,
             127.0,
         ) as u8;
-        let active_overdrive = matches!(step_decision, StigmergicActionDecision::RepulsionEscape)
-            && self.core_layers.ego.is_active();
+        let active_overdrive =
+            matches!(step_decision, StigmergicActionDecision::RepulsionEscape) && ego_intervened;
+        let ego_delta_q7 = if ego_intervened {
+            self.last_boundary_pulse.applied_scale_q7.min(127)
+        } else {
+            0
+        };
+        let tension_before_q7 = self.distortion_tension.tension_q7.min(127);
         self.distortion_tension.step_hot_path_branchless(
-            pframe_delta_q7,
+            ego_delta_q7,
             self.last_lacuna_partition.boundary_sensitivity_q7,
             exit_ent_q7,
             guard_prox_q7,
             active_overdrive,
         );
+        self.last_boundary_pulse.tension_before_q7 = tension_before_q7;
+        self.last_boundary_pulse.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
         let step_tag = AttributionTag::new(
             if self.last_lacuna_partition.is_sandbox_eligible()
-                || self.core_layers.stigmergy.overlap_mask != 0
+                || self.core_primitives.stigmergy.overlap_mask != 0
             {
                 PrimitiveKind::Stigmergy
             } else {
                 PrimitiveKind::Liminal
             },
-            if pframe_hops > 0 || self.core_layers.ego.last_intervened_mask != 0 {
+            if ego_intervened {
                 DriverKind::Ego
             } else {
                 DriverKind::System
@@ -878,7 +869,6 @@ impl RuntimeContext {
             self.system_spine.whole_token_bypass_active != 0,
             &self.last_lacuna_partition,
             &self.distortion_tension,
-            pframe_hops,
         );
         self.telemetry
             .record_step(crate::runtime::telemetry::StepTelemetryInput {
@@ -886,7 +876,7 @@ impl RuntimeContext {
                 horizon: &self.last_horizon,
                 delta: &self.last_boundary_delta,
                 overlap: &self.last_overlap_report,
-                ego: &self.core_layers.ego,
+                ego_intervened,
                 entropy_gate_mode: entropy_st.active_branch_mode,
                 slid_in_bits: slid_in,
                 slid_out_bits: slid_out,
@@ -911,7 +901,7 @@ impl RuntimeContext {
             &mut self.sandbox_workbench_lane,
             crate::runtime::gateway::SandboxLifecycleInput {
                 decision: step_decision,
-                ego_active: self.core_layers.ego.is_active(),
+                ego_active: self.ego_symmetry.is_enabled(),
                 exterior_granule_mask,
                 candidate_words: trail_phase_words_ref(trail_out),
                 candidate_weight: frame.effective_energy,

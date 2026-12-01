@@ -24,7 +24,6 @@ use crate::liminal::{
     BitCut32, LMNK_ERR_CONTAINER_CORRUPTED, LMNK_ERR_INVALID_ARGUMENT, Lacuna, LmnkResult,
     MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7, branchless_select_f32,
 };
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::gateway::{
     CAUSAL_AXIS_OBJECTIVE_FACT, CausalProvenanceSignal, CognitiveCircuitThresholdPolicy,
     CognitiveGroundingSignal, GatewayFrame, ManifoldGatewaySignal, ObjectiveFactSignal,
@@ -33,7 +32,7 @@ use crate::runtime::gateway::{
 use crate::runtime::storage::KvKeyframePacket;
 use crate::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, CognitiveCircuitActivation, CognitiveTrajectoryLedger,
-    PheromoneDensityOps, swar_mean_u8_le128_x8,
+    CorePrimitiveState, PheromoneDensityOps, swar_mean_u8_le128_x8,
 };
 
 /// 128-byte (2 cache lines, `#[repr(C, align(64))]`, zero implicit padding) host-RAM entry
@@ -1334,11 +1333,11 @@ impl<const N: usize> LatentHorizonSlot for ResidualSpilloverHorizonSlot<N> {
     fn on_slide_in_modulate(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        primitives: &mut CorePrimitiveState,
         _trigger: &HorizonTriggerInput,
     ) {
         if !self.engaged {
-            self.saved_aperture_mask = stack.liminal.active_aperture_mask;
+            self.saved_aperture_mask = primitives.liminal.active_aperture_mask;
             self.engaged = true;
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -1363,7 +1362,7 @@ impl<const N: usize> LatentHorizonSlot for ResidualSpilloverHorizonSlot<N> {
             }
             *frame.phase_words_mut() = frame_w;
             frame.action_mode_flags |= ACTION_MODE_SUBHEAD_ROUTE | ACTION_MODE_RANK1_INJECT;
-            stack.liminal.active_aperture_mask |= 1 << 6;
+            primitives.liminal.active_aperture_mask |= 1 << 6;
             self.last_hit_slot = Some(slot_idx);
             self.cache_hits = self.cache_hits.saturating_add(1);
             return;
@@ -1387,7 +1386,7 @@ impl<const N: usize> LatentHorizonSlot for ResidualSpilloverHorizonSlot<N> {
         }
         *frame.phase_words_mut() = frame_w;
         frame.action_mode_flags |= ACTION_MODE_SUBHEAD_ROUTE;
-        stack.liminal.active_aperture_mask |= 1 << 6;
+        primitives.liminal.active_aperture_mask |= 1 << 6;
         self.has_staged_residual = false;
         self.spillover_modulations = self.spillover_modulations.saturating_add(1);
     }
@@ -1396,11 +1395,11 @@ impl<const N: usize> LatentHorizonSlot for ResidualSpilloverHorizonSlot<N> {
     fn on_slide_out(
         &mut self,
         _frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        primitives: &mut CorePrimitiveState,
         _trigger: &HorizonTriggerInput,
     ) {
         let added = BitCut32::split(1 << 6, self.saved_aperture_mask).outside;
-        stack.liminal.active_aperture_mask &= !added;
+        primitives.liminal.active_aperture_mask &= !added;
         self.engaged = false;
         self.last_hit_slot = None;
         self.has_staged_residual = false;

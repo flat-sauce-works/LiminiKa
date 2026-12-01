@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! C-ABI interface definitions, FFI safety barriers, versioned parameter struct layouts, and the
-//! 32-function C11/C++20 public surface for `LiminiKa` `v0.5.0` (`0x0000_0500`).
+//! 33-function C11/C++20 public surface for `LiminiKa` `v0.6.0` (`0x0000_0600`).
 
 // C-ABI typedef aliases keep their `lmnk_*_t` spelling to mirror `include/liminika/lmnk_types.h`.
 #![allow(non_camel_case_types)]
@@ -84,13 +84,13 @@ mod tests {
     use core::ffi::CStr;
 
     #[test]
-    fn test_v050_handshake_and_config_guards() {
-        assert_eq!(lmnk_abi_version_hex(), 0x0000_0500);
+    fn test_v060_handshake_and_config_guards() {
+        assert_eq!(lmnk_abi_version_hex(), 0x0000_0600);
         // SAFETY: `lmnk_abi_version_string` and `lmnk_status_to_string` return static C strings.
         unsafe {
             assert_eq!(
                 CStr::from_ptr(lmnk_abi_version_string()).to_str().unwrap(),
-                "0.5.0"
+                "0.6.0"
             );
             assert_eq!(
                 CStr::from_ptr(lmnk_status_to_string(LMNK_OK))
@@ -126,9 +126,9 @@ mod tests {
         unsafe {
             assert_eq!(lmnk_abi_info(&mut info), LMNK_OK);
         }
-        assert_eq!(info.abi_version_hex, 0x0000_0500);
+        assert_eq!(info.abi_version_hex, 0x0000_0600);
         assert_eq!(info.context_size as usize, size_of::<RuntimeContext>());
-        assert_eq!(info.context_size, 5248);
+        assert_eq!(info.context_size, 4224);
         assert_eq!(info.context_align as usize, align_of::<RuntimeContext>());
         assert_eq!(
             info.snapshot_max_bytes as usize,
@@ -154,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v050_context_lifecycle_policy_decode_and_snapshot() {
+    fn test_v060_context_lifecycle_policy_decode_and_snapshot() {
         let mut cfg = lmnk_config_t::default();
         let mut ctx: LmnkContextHandle = ptr::null_mut();
         // SAFETY: Stack pointers are valid and aligned.
@@ -164,7 +164,9 @@ mod tests {
             assert!(!ctx.is_null());
 
             let pol = lmnk_runtime_policy_t {
-                flags: LMNK_POLICY_FLAG_SPINE | LMNK_POLICY_FLAG_COMPUTE_POOL,
+                flags: LMNK_POLICY_FLAG_SPINE
+                    | LMNK_POLICY_FLAG_COMPUTE_POOL
+                    | LMNK_POLICY_FLAG_EGO,
                 baseline_pinned_compute_mask: 0x0081,
                 active_compute_mask: 0x0000_FFFF,
                 repulsion_compute_mask: 0x0000_0004,
@@ -173,6 +175,11 @@ mod tests {
                 guard_hold_tokens: 3,
                 max_observe_stride: 4,
                 pre_bypass_enabled: 1,
+                ego_config_flags: EGO_SYMMETRY_FLAG_ENABLED,
+                ego_seed_hash: 0xA11C_E505,
+                ego_requested_scale_q7: 96,
+                ego_repulse_center_q7: 24,
+                ego_min_conflict_delta_q7: 16,
                 ..Default::default()
             };
             assert_eq!(lmnk_context_configure_policy(ctx, &pol), LMNK_OK);
@@ -196,9 +203,10 @@ mod tests {
             assert_eq!(view.max_observe_stride, 4);
             assert_eq!(view.envelope_contraction_q7, 128);
             assert_eq!(view.envelope_breach_mask, ENVELOPE_BREACH_NONE);
+            assert_eq!(view.effective_ego_scale_q7, 96);
 
             let emit_in = lmnk_boundary_emit_params_t {
-                flags: LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT,
+                flags: 0,
                 pressure_q15: 9_600,
                 chatter_q7: 12,
                 epoch_id: 5,
@@ -209,11 +217,46 @@ mod tests {
                 lmnk_context_emit_boundary_pulse(ctx, &emit_in, &mut pulse_out),
                 LMNK_OK
             );
+            // Non-zero emit flags must fail closed (`LMNK_BOUNDARY_EMIT_KNOWN_FLAGS == 0`).
+            let bad_emit = lmnk_boundary_emit_params_t {
+                flags: 1,
+                ..emit_in
+            };
+            assert_eq!(
+                lmnk_context_emit_boundary_pulse(ctx, &bad_emit, &mut pulse_out),
+                LMNK_ERR_INVALID_ARGUMENT
+            );
             assert_eq!(pulse_out.pressure_q15, 9_600);
             assert_eq!(pulse_out.chatter_q7, 12);
             assert_eq!(pulse_out.epoch_id, 5);
             assert_eq!(pulse_out.contraction_q7, 128);
             assert_ne!(pulse_out.pulse_flags & PULSE_FLAG_OBSERVED, 0);
+
+            // 33rd C-ABI export: non-saturating 16-slot Q7/Q15 composition kernel.
+            let mut slot_profiles = [0 as lmnk_q7_t; MAX_COMPOSITE_SPACES * MAX_ATTENTION_HEADS];
+            slot_profiles[2 * MAX_ATTENTION_HEADS..3 * MAX_ATTENTION_HEADS].fill(80);
+            slot_profiles[3 * MAX_ATTENTION_HEADS..4 * MAX_ATTENTION_HEADS].fill(-80);
+            let mut weights_q7 = [0u8; MAX_COMPOSITE_SPACES];
+            weights_q7[2] = 128;
+            weights_q7[3] = 128;
+            let compose_params = lmnk_compose_slots_params_t {
+                struct_size: size_of::<lmnk_compose_slots_params_t>() as u32,
+                flags: 0,
+                source_space_mask: (1 << 2) | (1 << 3),
+                pull_space_mask: 1 << 2,
+                reject_space_mask: 1 << 3,
+                space_count: 4,
+                global_scale_q7: 96,
+                weights_q7,
+                slot_profiles: slot_profiles.as_ptr(),
+            };
+            let mut composed = lmnk_composed_phase_deltas_t::zeroed();
+            assert_eq!(
+                lmnk_compose_signed_slots_16x64(&compose_params, &mut composed),
+                LMNK_OK
+            );
+            assert_eq!(composed.q7, [60i8; MAX_ATTENTION_HEADS]);
+            assert_eq!(composed.q15, [15_360i16; MAX_ATTENTION_HEADS]);
 
             // Tier-1 standalone envelope step with DEFAULT_BOUNDS ignores zeroed bounds.
             let mut env_state = lmnk_envelope_state_t::new();
@@ -425,7 +468,7 @@ mod tests {
                 lmnk_container_verify(container.as_ptr(), written, &mut verify_rep),
                 LMNK_OK
             );
-            assert_eq!(verify_rep.abi_version, 0x0000_0500);
+            assert_eq!(verify_rep.abi_version, 0x0000_0600);
             assert_eq!(verify_rep.section_count, 1);
 
             let mut sec_view = lmnk_container_section_view_t::default();

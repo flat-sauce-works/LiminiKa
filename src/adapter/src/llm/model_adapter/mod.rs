@@ -5,18 +5,18 @@
 //! ([`ModelSteeringAdapter`]) bridging external LLM runtimes to [`liminika_core`].
 
 use liminika_core::abi::{lmnk_entropy_state_t, lmnk_q7_t};
-use liminika_core::drivers::{EntropyController, LiminalEgoState};
+use liminika_core::drivers::EntropyController;
 use liminika_core::foundation::{
     ACTION_MODE_PHASE_REPULSE, RopeGeometryDescriptor, RopePairLayout, RopeSteeringTarget,
 };
 use liminika_core::liminal::{EpistemicRegime, LmnkResult, MAX_ATTENTION_HEADS};
 use liminika_core::runtime::{
-    AdaptiveThresholdPolicy, Config, CoreStateStack, DefaultResidualSpilloverSlot,
-    EpistemicHorizonReading, GatewayFrame, HorizonEscalationProvider, HorizonEscalationRequest,
-    HorizonTriggerInput, LatentHorizonSlot, RuntimeContext, SystemConstraint,
+    AdaptiveThresholdPolicy, Config, DefaultResidualSpilloverSlot, EpistemicHorizonReading,
+    GatewayFrame, HorizonEscalationProvider, HorizonEscalationRequest, HorizonTriggerInput,
+    LatentHorizonSlot, RuntimeContext, SystemConstraint,
 };
 use liminika_core::stigmergy::{
-    PhaseAnchorRecord, ResidualAdapterEngine, StigmergicFragmentEnsembleReport,
+    CorePrimitiveState, PhaseAnchorRecord, ResidualAdapterEngine, StigmergicFragmentEnsembleReport,
     StigmergicThresholds, WORKBENCH_LANE_FLAG_REPULSION, WorkbenchPreset,
 };
 
@@ -33,7 +33,7 @@ pub use layer_selection::{
     clip_layer_mask, ratio_band_layer_mask, select_adaptive_layer_mask, top_half_layer_mask,
 };
 pub use steering::LayerRopeStepInput;
-pub use telemetry::{LiminalBoundaryFlowSummary, LogicalPFrameDescriptor};
+pub use telemetry::LiminalBoundaryFlowSummary;
 
 /// Memory pairing convention used by an LLM's Rotary Position Embedding (RoPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,14 +286,14 @@ impl LatentHorizonSlot for CoherenceHorizonGuardSlot {
     fn on_slide_in_modulate(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        primitives: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     ) {
         if self.activations == self.retractions {
-            self.saved_aperture_mask = stack.liminal.active_aperture_mask;
+            self.saved_aperture_mask = primitives.liminal.active_aperture_mask;
             self.activations = self.activations.saturating_add(1);
         }
-        stack.liminal.active_aperture_mask |= self.guard_aperture_bits;
+        primitives.liminal.active_aperture_mask |= self.guard_aperture_bits;
         if trigger.repulsion_severity > 0.25 {
             frame.action_mode_flags |= ACTION_MODE_PHASE_REPULSE;
         }
@@ -303,11 +303,11 @@ impl LatentHorizonSlot for CoherenceHorizonGuardSlot {
     fn on_slide_out(
         &mut self,
         _frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        primitives: &mut CorePrimitiveState,
         _trigger: &HorizonTriggerInput,
     ) {
         let added_only = self.guard_aperture_bits & !self.saved_aperture_mask;
-        stack.liminal.active_aperture_mask &= !added_only;
+        primitives.liminal.active_aperture_mask &= !added_only;
         self.retractions = self.retractions.saturating_add(1);
     }
 }
@@ -429,7 +429,6 @@ pub struct ModelSteeringAdapter {
     system_constraint: SystemConstraint<()>,
     threshold_policy: AdaptiveThresholdPolicy,
     calibrated_base_thresholds: StigmergicThresholds,
-    configured_ego: LiminalEgoState,
     last_ensemble_report: Option<StigmergicFragmentEnsembleReport>,
     coherence_guard_slot: CoherenceHorizonGuardSlot,
     residual_spillover: Box<DefaultResidualSpilloverSlot>,
@@ -445,7 +444,6 @@ pub struct ModelSteeringAdapter {
 impl Drop for ModelSteeringAdapter {
     fn drop(&mut self) {
         self.ctx.zeroize_in_place();
-        self.configured_ego = LiminalEgoState::new();
         self.residual_adapter = ResidualAdapterEngine::default();
         self.coherence_guard_slot = CoherenceHorizonGuardSlot::default();
         *self.residual_spillover = DefaultResidualSpilloverSlot::default();
@@ -561,7 +559,6 @@ impl ModelSteeringAdapter {
             system_constraint,
             threshold_policy,
             calibrated_base_thresholds,
-            configured_ego: LiminalEgoState::new(),
             last_ensemble_report: None,
             coherence_guard_slot: CoherenceHorizonGuardSlot::default(),
             residual_spillover: Box::default(),

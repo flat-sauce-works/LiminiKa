@@ -409,9 +409,10 @@ impl ResidualAdapterEngine {
     /// \mathrm{diag}(\mathbf{g})\mathbf{u}(\mathbf{v}^T \mathbf{x})$)
     /// gated by an [`Indivisible<Active, _>`] sealed closure certificate.
     ///
-    /// Statically excludes [`crate::liminal::Unmarked`], [`crate::liminal::Bottom`], and
-    /// unclassified origins from injecting Rank-1 hidden-state residuals while keeping the
-    /// underlying AVX2/scalar kernel non-generic (`0 B` L1I duplication).
+    /// Statically excludes [`liminika_liminal::axiom::Unmarked`],
+    /// [`liminika_liminal::axiom::Bottom`], and unclassified origins from injecting Rank-1
+    /// hidden-state residuals while keeping the underlying AVX2/scalar kernel non-generic
+    /// (`0 B` L1I duplication).
     ///
     /// # Errors
     /// Propagates any validation or numerical singularity error from [`eval_rank1_slices_fused`].

@@ -8,7 +8,7 @@ use liminika_core::abi::{lmnk_entropy_state_t, lmnk_pointer_trail_t, lmnk_q7_t};
 use liminika_core::foundation::{
     AlignedSlice16, AlignedSlice32, AlignedSliceMut16, AlignedSliceMut32, PhaseSteeringGeometryExt,
 };
-use liminika_core::liminal::{BitCut8, NUM_STIGMERGIC_GRANULES};
+use liminika_core::liminal::{BitCut8, NUM_STIGMERGIC_GRANULES, PULSE_FLAG_INTERVENED};
 use liminika_core::runtime::{
     CausalProvenanceReport, GatewayFrame, GatewayPhaseSteeringExt, HorizonEscalationProvider,
     HorizonEscalationRequest, HorizonTriggerInput, LatentHorizonSlot, ManifoldGatewaySignal,
@@ -418,6 +418,8 @@ impl ModelSteeringAdapter {
                 layer_idx,
                 this.geometry.num_layers.max(1),
             );
+            let pulse_intervened =
+                (this.ctx.last_boundary_pulse().pulse_flags & PULSE_FLAG_INTERVENED) != 0;
             let pre_trigger = HorizonTriggerInput {
                 entropy_gate_mode: this.ctx.entropy_controller().state().active_branch_mode,
                 moving_z_entropy: entropy_h_tilde,
@@ -426,7 +428,7 @@ impl ModelSteeringAdapter {
                 epistemic_regime: this.ctx.last_horizon().regime_code,
                 stationary_shortcut_ready: this.ctx.last_boundary_delta().stationary_shortcut_ready
                     != 0,
-                ego_active_triggers: this.ctx.core_layers().ego.last_intervened_mask,
+                ego_active_triggers: u8::from(pulse_intervened),
                 unstable_dwell_steps: this.ctx.horizon_dwell().unstable_dwell_steps,
                 quiescent_dwell_steps: this.ctx.horizon_dwell().quiescent_dwell_steps,
             };
@@ -447,7 +449,7 @@ impl ModelSteeringAdapter {
                     0
                 },
                 layer_scale_q7,
-                desired_aperture_mask: this.ctx.core_layers().liminal.active_aperture_mask,
+                desired_aperture_mask: this.ctx.core_primitives().liminal.active_aperture_mask,
                 current_frame_energy: this.ctx.last_horizon().total_memory_support,
             };
             let lane_active = this.ctx.escalated_workbench_lane().is_some_and(|l| {
@@ -514,7 +516,7 @@ impl ModelSteeringAdapter {
                 epistemic_regime: this.ctx.last_horizon().regime_code,
                 stationary_shortcut_ready: this.ctx.last_boundary_delta().stationary_shortcut_ready
                     != 0,
-                ego_active_triggers: this.ctx.core_layers().ego.last_intervened_mask,
+                ego_active_triggers: u8::from(pulse_intervened),
                 unstable_dwell_steps: 0,
                 quiescent_dwell_steps: 0,
             };
@@ -526,16 +528,16 @@ impl ModelSteeringAdapter {
             trigger.quiescent_dwell_steps = q_dwell;
             let (slid_in, slid_out) = {
                 let mut active_mask = this.ctx.active_horizon_slots_mask();
-                let mut stack = *this.ctx.core_layers();
+                let mut primitives = *this.ctx.core_primitives();
                 let res = apply_latent_horizon_slots(
                     horizon_slots,
                     &mut active_mask,
                     &trigger,
                     &mut frame,
-                    &mut stack,
+                    &mut primitives,
                 );
                 *this.ctx.active_horizon_slots_mask_mut() = active_mask;
-                *this.ctx.core_layers_mut() = stack;
+                *this.ctx.core_primitives_mut() = primitives;
                 res
             };
 
@@ -543,7 +545,7 @@ impl ModelSteeringAdapter {
             let last_horizon = *this.ctx.last_horizon();
             let last_delta = *this.ctx.last_boundary_delta();
             let last_overlap = *this.ctx.last_overlap_report();
-            let ego_snapshot = this.ctx.core_layers().ego;
+            let ego_intervened = pulse_intervened;
             let probe_baseline = *this.ctx.probe_baseline();
             {
                 let bank = this.ctx.telemetry_bank_mut();
@@ -553,7 +555,7 @@ impl ModelSteeringAdapter {
                     horizon: &last_horizon,
                     delta: &last_delta,
                     overlap: &last_overlap,
-                    ego: &ego_snapshot,
+                    ego_intervened,
                     entropy_gate_mode: trigger.entropy_gate_mode,
                     slid_in_bits: slid_in,
                     slid_out_bits: slid_out,
@@ -576,7 +578,7 @@ impl ModelSteeringAdapter {
             let sb_event = this.ctx.step_sandbox_hypothesis_lifecycle(
                 liminika_core::runtime::SandboxLifecycleInput {
                     decision,
-                    ego_active: this.configured_ego.is_active(),
+                    ego_active: this.ctx.ego_symmetry().is_enabled(),
                     exterior_granule_mask,
                     candidate_words: liminika_core::stigmergy::trail_phase_words_ref(trail_inout),
                     candidate_weight: frame.effective_energy,
@@ -669,7 +671,7 @@ impl ModelSteeringAdapter {
     }
 
     /// Evaluates a slice of fragmented signals (`fragments`) as a subspace micro-ensemble over
-    /// the live 3-layer [`liminika_core::runtime::CoreStateStack`], updating Ego intervention state in place.
+    /// the live [`liminika_core::stigmergy::CorePrimitiveState`].
     pub fn synthesize_fragment_ensemble<S: ManifoldGatewaySignal>(
         &mut self,
         fragments: &[S],
@@ -683,7 +685,7 @@ impl ModelSteeringAdapter {
         let last_overlap = *self.ctx.last_overlap_report();
         S::synthesize_fragment_ensemble_with_core_layers(
             fragments,
-            self.ctx.core_layers_mut(),
+            self.ctx.core_primitives_mut(),
             &boundary_delta,
             &last_horizon,
             &last_overlap,
@@ -765,45 +767,23 @@ impl ModelSteeringAdapter {
         u_vec: &[f32],
         v_vec: &[f32],
     ) -> Result<(GatewayFrame, f32), String> {
-        let core_layers = self.ctx.core_layers();
+        let primitives = self.ctx.core_primitives();
         let last_horizon = self.ctx.last_horizon();
         let last_overlap = self.ctx.last_overlap_report();
-        let frame = if core_layers.ego.is_active() {
-            let mut sys_baseline = signal.synthesize_gateway_with_aperture_from_stack(core_layers);
-            let mut frame = sys_baseline;
-            core_layers.modulate_gateway_frame_branchless(
+        let frame = if primitives.liminal.adaptation_epochs > 0 {
+            let mut sys_baseline =
+                signal.synthesize_gateway_with_aperture_from_primitives(primitives);
+            primitives.modulate_gateway_frame_branchless(
                 &mut sys_baseline,
                 last_horizon,
                 last_overlap,
             );
-            core_layers.modulate_gateway_frame_with_ego_readonly(
-                self.ctx.last_boundary_delta(),
-                last_horizon,
-                last_overlap,
-                &mut frame,
-            );
-            let _ = self
-                .ctx
-                .ego_differential_net()
-                .evaluate_pframe_chain_branchless(
-                    &core_layers.ego,
-                    self.ctx.envelope(),
-                    self.ctx.last_lacuna_partition(),
-                    &core_layers.stigmergy,
-                    self.ctx.distortion_tension(),
-                    &mut frame,
-                );
+            let mut frame = sys_baseline;
             let cand_w = *frame.phase_words_ref();
             Self::modulate_rank1_circuit_frame(self.active_circuit(), &mut frame, &cand_w);
             self.ctx
                 .envelope()
                 .enforce_pinned_isolation_branchless(&sys_baseline, &mut frame);
-            frame
-        } else if core_layers.liminal.adaptation_epochs > 0 {
-            let mut frame = signal.synthesize_gateway_with_aperture_from_stack(core_layers);
-            core_layers.modulate_gateway_frame_branchless(&mut frame, last_horizon, last_overlap);
-            let cand_w = *frame.phase_words_ref();
-            Self::modulate_rank1_circuit_frame(self.active_circuit(), &mut frame, &cand_w);
             frame
         } else {
             let (mut raw_frame, frm_w) = signal.synthesize_gateway_frame_with_words();
@@ -815,7 +795,7 @@ impl ModelSteeringAdapter {
     }
 
     /// Mutable counterpart to [`Self::apply_rank1_with_gateway`] that evaluates dynamic cognitive
-    /// apertures and persists Core Layer 0/1/2 Ego interventions onto `self.ctx`.
+    /// apertures and applies `Envelope` pinned isolation over `self.ctx`.
     ///
     /// # Errors
     ///
@@ -827,50 +807,7 @@ impl ModelSteeringAdapter {
         u_vec: &[f32],
         v_vec: &[f32],
     ) -> Result<(GatewayFrame, f32), String> {
-        let circuit = self.active_circuit();
-        let ego_active = self.ctx.core_layers().ego.is_active();
-        let adapted = self.ctx.core_layers().liminal.adaptation_epochs > 0;
-        let last_boundary_delta = *self.ctx.last_boundary_delta();
-        let last_horizon = *self.ctx.last_horizon();
-        let last_overlap = *self.ctx.last_overlap_report();
-        let envelope = *self.ctx.envelope();
-        let frame = if ego_active {
-            let mut sys_baseline =
-                signal.synthesize_gateway_with_aperture_from_stack(self.ctx.core_layers());
-            self.ctx.core_layers().modulate_gateway_frame_branchless(
-                &mut sys_baseline,
-                &last_horizon,
-                &last_overlap,
-            );
-            let (mut frame, _ego_w) = signal.synthesize_gateway_with_core_layers(
-                self.ctx.core_layers_mut(),
-                &last_boundary_delta,
-                &last_horizon,
-                &last_overlap,
-            );
-            self.ctx.evaluate_ego_pframe_chain_mut(&mut frame);
-            let cand_w = *frame.phase_words_ref();
-            Self::modulate_rank1_circuit_frame(circuit, &mut frame, &cand_w);
-            envelope.enforce_pinned_isolation_branchless(&sys_baseline, &mut frame);
-            frame
-        } else if adapted {
-            let mut frame =
-                signal.synthesize_gateway_with_aperture_from_stack(self.ctx.core_layers());
-            self.ctx.core_layers().modulate_gateway_frame_branchless(
-                &mut frame,
-                &last_horizon,
-                &last_overlap,
-            );
-            let cand_w = *frame.phase_words_ref();
-            Self::modulate_rank1_circuit_frame(circuit, &mut frame, &cand_w);
-            frame
-        } else {
-            let (mut raw_frame, frm_w) = signal.synthesize_gateway_frame_with_words();
-            Self::modulate_rank1_circuit_frame(circuit, &mut raw_frame, &frm_w);
-            raw_frame
-        };
-        let gain = self.apply_rank1_frame_internal(&frame, hidden_inout, u_vec, v_vec)?;
-        Ok((frame, gain))
+        self.apply_rank1_with_gateway(signal, hidden_inout, u_vec, v_vec)
     }
 
     /// Evaluates Top-2 sparse surrogate entropy via [`liminika_core::drivers::EntropyController::eval_surrogate_and_step`]

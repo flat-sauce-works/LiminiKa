@@ -5,13 +5,13 @@
 //! [`RuntimeContext`] serialization/deserialization (`#![no_std]`, zero heap allocation).
 
 use super::{
-    CoreStateStack, LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES, Result,
-    RuntimeContext,
+    LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES, Result, RuntimeContext,
 };
 use crate::drivers::{
-    EntropyController, EntropyState, EnvelopeBounds, EnvelopeState,
-    HOST_IMMUTABLE_PINNED_COMPUTE_MASK, SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_CONTROL_KNOWN_FLAGS,
-    SPINE_ENTROPY_Q15_ONE, SystemSpineState,
+    DistortionTension, EGO_SYMMETRY_KNOWN_FLAGS, EgoSymmetryConfig, EntropyController,
+    EntropyState, EnvelopeBounds, EnvelopeState, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
+    SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_CONTROL_KNOWN_FLAGS, SPINE_ENTROPY_Q15_ONE,
+    SystemSpineState,
 };
 use crate::foundation::{Pod, RopePairLayout, branchless_is_finite_f32};
 use crate::liminal::{
@@ -22,7 +22,12 @@ use crate::runtime::storage::{
     LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_SECTION_RUNTIME_SNAPSHOT, LmnkContainerView,
     LmnkSectionInput, write_container_sections_to_bytes,
 };
-use crate::stigmergy::{DEFAULT_SUBSTRATE_CAPACITY, LedgerSlot, PhaseSteeringEngine};
+use crate::stigmergy::{
+    CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY, LedgerSlot, PhaseSteeringEngine,
+};
+
+/// Canonical deterministic Unix epoch timestamp stamped into standalone runtime snapshots (`0` wall-clock I/O).
+pub const LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC: u64 = 1_774_900_000;
 
 /// Canonical byte offsets inside a `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`512 B`).
 const OFF_STEP_COUNTER: usize = 0;
@@ -44,11 +49,47 @@ const OFF_ROPE_LAYOUT: usize = 112;
 const OFF_RESERVED_GEOM: usize = 113;
 const RESERVED_GEOM_LEN: usize = 15;
 const OFF_LEDGER_SLOT: usize = 128;
-const OFF_CORE_LAYERS: usize = 192;
+const OFF_CORE_PRIMITIVES: usize = 192;
+const OFF_EGO_SYMMETRY: usize = 256;
+const OFF_DISTORTION_TENSION: usize = 272;
+const OFF_RESERVED_EGO_TAIL: usize = 304;
+const RESERVED_EGO_TAIL_LEN: usize = 16;
 const OFF_SYSTEM_SPINE: usize = 320;
 const OFF_ENVELOPE_STATE: usize = 352;
 const OFF_ENVELOPE_BOUNDS: usize = 416;
 const OFF_LAST_BOUNDARY_PULSE: usize = 448;
+
+#[inline(always)]
+const fn validate_ego_symmetry_invariants(cfg: &EgoSymmetryConfig) -> bool {
+    (cfg.config_flags & !EGO_SYMMETRY_KNOWN_FLAGS) == 0
+        && cfg.requested_scale_q7 <= 127
+        && cfg.repulse_center_q7 <= 127
+        && cfg.min_conflict_delta_q7 <= 127
+        && cfg.reserved[0] == 0
+        && cfg.reserved[1] == 0
+        && cfg.reserved[2] == 0
+        && cfg.reserved[3] == 0
+        && cfg.reserved[4] == 0
+        && cfg.reserved[5] == 0
+}
+
+#[inline(always)]
+const fn validate_distortion_tension_invariants(t: &DistortionTension) -> bool {
+    t.tension_q7 <= 127
+        && t.deadband_low_q7 <= 127
+        && t.deadband_high_q7 <= 127
+        && t.effective_ego_scale_q7 <= 127
+        && t.boundary_sensitivity_q7 <= 127
+        && t.state_code <= 2
+        && t.last_ego_delta_norm_q7 <= 127
+        && t.attribution_tag <= 7
+        && t.guard_proximity_q7 <= 127
+        && t.exit_entropy_q7 <= 127
+        && t.reserved_align[0] == 0
+        && t.reserved_align[1] == 0
+        && t.reserved_align[2] == 0
+        && t.reserved_align[3] == 0
+}
 
 /// Validated, alignment-independent single-source-of-truth representation of a
 /// `LMNK_SECTION_RUNTIME_SNAPSHOT` payload (`512 B`).
@@ -92,8 +133,12 @@ pub struct RuntimeSnapshotRecord {
     pub rope_layout: u8,
     /// Fast-path ledger slot (`offset 128..192`).
     pub ledger_slot: LedgerSlot,
-    /// 128-byte 3-slot core state stack (`offset 192..320`).
-    pub core_layers: CoreStateStack,
+    /// 64-byte foundational core primitive state (`Liminal` + `Stigmergic`, `offset 192..256`).
+    pub core_primitives: CorePrimitiveState,
+    /// 16-byte permanent Ego symmetry-breaking configuration (`offset 256..272`).
+    pub ego_symmetry: EgoSymmetryConfig,
+    /// 32-byte asymmetric homeostatic restoring tension (`offset 272..304`).
+    pub distortion_tension: DistortionTension,
     /// System spine control state (`offset 320..352`).
     pub system_spine: SystemSpineState,
     /// Adaptive safety envelope state (`offset 352..416`).
@@ -127,7 +172,9 @@ impl RuntimeSnapshotRecord {
             rotary_dim: ctx.raw_config.rotary_dim,
             rope_layout: ctx.raw_config.rope_layout,
             ledger_slot: ctx.substrate.ledger_slot,
-            core_layers: ctx.core_layers,
+            core_primitives: ctx.core_primitives,
+            ego_symmetry: ctx.ego_symmetry,
+            distortion_tension: ctx.distortion_tension,
             system_spine: ctx.system_spine,
             envelope: ctx.envelope,
             envelope_bounds: ctx.envelope_bounds,
@@ -228,8 +275,25 @@ impl RuntimeSnapshotRecord {
 
         let ledger_slot = LedgerSlot::read_unaligned_from(raw, OFF_LEDGER_SLOT)
             .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
-        let core_layers = CoreStateStack::read_unaligned_from(raw, OFF_CORE_LAYERS)
+        let core_primitives = CorePrimitiveState::read_unaligned_from(raw, OFF_CORE_PRIMITIVES)
             .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
+        let ego_symmetry = EgoSymmetryConfig::read_unaligned_from(raw, OFF_EGO_SYMMETRY)
+            .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
+        if !validate_ego_symmetry_invariants(&ego_symmetry) {
+            return Err(LMNK_ERR_CONTAINER_CORRUPTED);
+        }
+        let distortion_tension =
+            DistortionTension::read_unaligned_from(raw, OFF_DISTORTION_TENSION)
+                .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
+        if !validate_distortion_tension_invariants(&distortion_tension) {
+            return Err(LMNK_ERR_CONTAINER_CORRUPTED);
+        }
+        let reserved_ego_tail = raw
+            .get(OFF_RESERVED_EGO_TAIL..OFF_RESERVED_EGO_TAIL + RESERVED_EGO_TAIL_LEN)
+            .ok_or(LMNK_ERR_CONTAINER_CORRUPTED)?;
+        if reserved_ego_tail.iter().any(|&b| b != 0) {
+            return Err(LMNK_ERR_CONTAINER_CORRUPTED);
+        }
         let mut system_spine = SystemSpineState::read_unaligned_from(raw, OFF_SYSTEM_SPINE)
             .map_err(|_| LMNK_ERR_CONTAINER_CORRUPTED)?;
 
@@ -282,7 +346,9 @@ impl RuntimeSnapshotRecord {
             rotary_dim,
             rope_layout,
             ledger_slot,
-            core_layers,
+            core_primitives,
+            ego_symmetry,
+            distortion_tension,
             system_spine,
             envelope,
             envelope_bounds,
@@ -305,14 +371,17 @@ impl RuntimeSnapshotRecord {
     ///
     /// # Errors
     /// Returns [`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`] if `last_boundary_pulse` carries
-    /// `RESTRICT_EPHEMERAL`, or [`LMNK_ERR_CONTAINER_CORRUPTED`] if `last_boundary_pulse`
-    /// violates structural invariants.
+    /// `RESTRICT_EPHEMERAL`, or [`LMNK_ERR_CONTAINER_CORRUPTED`] if `ego_symmetry`,
+    /// `distortion_tension`, or `last_boundary_pulse` violates structural invariants.
     #[inline]
     pub fn encode_to_bytes(
         &self,
         dst: &mut [u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
     ) -> Result<()> {
-        if !self.last_boundary_pulse.validate_invariants() {
+        if !validate_ego_symmetry_invariants(&self.ego_symmetry)
+            || !validate_distortion_tension_invariants(&self.distortion_tension)
+            || !self.last_boundary_pulse.validate_invariants()
+        {
             return Err(LMNK_ERR_CONTAINER_CORRUPTED);
         }
         if (self.last_boundary_pulse.taint_restrict_mask & RESTRICT_EPHEMERAL) != 0 {
@@ -349,7 +418,12 @@ impl RuntimeSnapshotRecord {
         dst[OFF_ROPE_LAYOUT] = self.rope_layout;
 
         self.ledger_slot.write_unaligned_to(dst, OFF_LEDGER_SLOT)?;
-        self.core_layers.write_unaligned_to(dst, OFF_CORE_LAYERS)?;
+        self.core_primitives
+            .write_unaligned_to(dst, OFF_CORE_PRIMITIVES)?;
+        self.ego_symmetry
+            .write_unaligned_to(dst, OFF_EGO_SYMMETRY)?;
+        self.distortion_tension
+            .write_unaligned_to(dst, OFF_DISTORTION_TENSION)?;
         self.system_spine
             .write_unaligned_to(dst, OFF_SYSTEM_SPINE)?;
         self.envelope.write_unaligned_to(dst, OFF_ENVELOPE_STATE)?;
@@ -432,7 +506,7 @@ impl RuntimeSnapshotRecord {
         let mut buf = [0u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
         let written = write_container_sections_to_bytes(
             LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT,
-            1_774_900_000,
+            LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             &sections,
             &mut buf,
         )?;
@@ -477,7 +551,7 @@ impl RuntimeContext {
         }];
         let written = write_container_sections_to_bytes(
             LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT,
-            1_774_900_000,
+            LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             &sections,
             buffer,
         )?;
@@ -487,7 +561,7 @@ impl RuntimeContext {
 
     /// Enforces a minimum host-pinned compute mask floor that external containers cannot clear.
     #[inline(always)]
-    pub const fn apply_host_spine_pin_floor(&mut self, required_pinned_mask: u64) {
+    pub const fn apply_host_pin_floor(&mut self, required_pinned_mask: u64) {
         self.envelope.apply_host_pin_floor(required_pinned_mask);
     }
 
@@ -562,7 +636,9 @@ impl RuntimeContext {
 
         self.substrate.last_selected_trail_id = record.last_selected_trail_id;
         self.substrate.ledger_slot = record.ledger_slot;
-        self.core_layers = record.core_layers;
+        self.core_primitives = record.core_primitives;
+        self.ego_symmetry = record.ego_symmetry;
+        self.distortion_tension = record.distortion_tension;
         self.system_spine = record.system_spine;
         self.envelope = record.envelope;
         self.envelope_bounds = record.envelope_bounds;

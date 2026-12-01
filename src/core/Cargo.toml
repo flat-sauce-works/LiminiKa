@@ -34,7 +34,7 @@ sve = ["simd"]
 rvv = ["simd"]
 
 [dependencies]
-liminika-liminal = { version = "0.5.0", path = "../liminal" }
+liminika-liminal = { version = "0.6.0", path = "../liminal" }
 
 [dev-dependencies]
 criterion = { workspace = true }

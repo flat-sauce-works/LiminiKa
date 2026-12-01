@@ -3,15 +3,15 @@
 
 //! Benchmarks for `PhaseSteeringEngine`, sub-head routing, visual co-watching,
 //! and toroidal centroid consolidation kernels, engineered for **zero input overfitting**
-//! and **clean separation of Provisional `.lmnk` Storage Container workloads**:
+//! and **full `.lmnk` Storage Container benchmark coverage**:
 //! - Evaluates aligned (`32B`/`128B`/`256B`/`512B`) query steering, soft-bounded phase
 //!   clamping, soft phase damping, cumulative phase unwrapping, Procrustes alignment,
 //!   logit phase shifting, and step filtering across realistic heterogeneous 64-head profiles.
 //! - Evaluates 8-slot sub-head pseudo-MoE / geodesic ensembles, online toroidal centroid
 //!   merge-and-prune consolidation, 2D/3D bitmask-gated visual patch steering, and edge cases
 //!   (head-dim aspect ratios, Q7 boundary saturation/zero, subnormals, and extreme spikes).
-//! - Isolates provisional pre-v1.0 `.lmnk` zero-copy container steering into the dedicated
-//!   `PhaseSteering_Provisional_LMNK_Container` Criterion group.
+//! - Evaluates `.lmnk` zero-copy container steering in the `PhaseSteering_LMNK_Container`
+//!   Criterion group.
 
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
@@ -34,9 +34,7 @@ use std::hint::black_box;
 use std::time::Duration;
 
 mod common;
-use common::{
-    AlignedHeapBuffer, ScopedFtzdazGuard, configured_noise_threshold, should_run_provisional_lmnk,
-};
+use common::{AlignedHeapBuffer, ScopedFtzdazGuard, configured_noise_threshold};
 
 #[repr(align(64))]
 struct AlignedQ7Buffer<const N: usize>([lmnk_q7_t; N]);
@@ -777,17 +775,12 @@ fn bench_phase_steering_swarm_subhead_and_visual_cowatching(c: &mut Criterion) {
     group.finish();
 }
 
-/// Provisional `.lmnk` / MappedStorage Unified Container Benchmarks (Isolated from Core PhaseSteering Suite).
+/// `.lmnk` / MappedStorage Unified Container Benchmarks.
 ///
-/// Evaluates pre-v1.0 `.lmnk` record crystallization and unified zero-copy byte container mapping.
-/// Skipped by default under `run_benchmarks.py --profile standard` so Core `PhaseSteering`/`EntropyControl` evaluations
-/// remain decoupled from the provisional container layout prior to v1.0 KV-keyframe video-stream memory integration.
-fn bench_phase_steering_provisional_lmnk_container(c: &mut Criterion) {
-    if !should_run_provisional_lmnk() {
-        return;
-    }
+/// Evaluates `.lmnk` record crystallization and unified zero-copy byte container mapping.
+fn bench_phase_steering_lmnk_container(c: &mut Criterion) {
     let _ftz = ScopedFtzdazGuard::new();
-    let mut group = c.benchmark_group("PhaseSteering_Provisional_LMNK_Container");
+    let mut group = c.benchmark_group("PhaseSteering_LMNK_Container");
     group.noise_threshold(configured_noise_threshold());
     group.sampling_mode(SamplingMode::Flat);
     group.sample_size(100);
@@ -803,7 +796,7 @@ fn bench_phase_steering_provisional_lmnk_container(c: &mut Criterion) {
 
     group.throughput(Throughput::Bytes(tensor_bytes as u64));
 
-    // 1. Provisional `.lmnk` (MappedStorage) Zero-Copy Deserialization + Phase-Proximity Gravity Ensemble
+    // 1. `.lmnk` (MappedStorage) Zero-Copy Deserialization + Phase-Proximity Gravity Ensemble
     // Gateway Steering
     let engine = PhaseSteeringEngine::new(head_dim, num_heads)
         .expect("Failed 64-head PhaseSteeringEngine init");
@@ -1088,6 +1081,6 @@ criterion_group!(
     bench_phase_steering_long_context_and_procrustes,
     bench_phase_steering_swarm_subhead_and_visual_cowatching,
     bench_phase_steering_extreme_and_edge_cases,
-    bench_phase_steering_provisional_lmnk_container
+    bench_phase_steering_lmnk_container
 );
 criterion_main!(benches);

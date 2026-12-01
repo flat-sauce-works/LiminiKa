@@ -8,10 +8,8 @@ use crate::host::{
     IntegrityPolicy, LMNKP_ENTRY_COMPILED, LmnkPackageView, SigningKeyPair, sign_lmnkc_container,
     sign_lmnkp_package,
 };
-use liminika_core::drivers::LiminalEgoPreset;
-use liminika_core::runtime::{
-    LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_RECALL_METADATA, LmnkContainerHeader,
-};
+use liminika_core::drivers::EgoSymmetryConfig;
+use liminika_core::runtime::{LMNK_SECTION_RECALL_METADATA, LmnkContainerHeader};
 
 struct DummyEncoder {
     layers: usize,
@@ -105,7 +103,9 @@ fn unified_lmnkc_and_lmnkp_roundtrip_rebake_and_topology_mismatch() {
         layer_rope_mask: 0x0F,
     };
     let mut adapter_src = ModelSteeringAdapter::new(geom_src.clone()).expect("src adapter");
-    adapter_src.configure_ego_from_preset(LiminalEgoPreset::Medium);
+    adapter_src
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xCAFE_1234, 64))
+        .expect("ego config");
     let policy = RecallPolicy::default();
     let detector = AdaptiveGopCutDetector::default();
     let mut enc_src = DummyEncoder {
@@ -135,9 +135,8 @@ fn unified_lmnkc_and_lmnkp_roundtrip_rebake_and_topology_mismatch() {
         centroid_layers: &[],
         up_to_frame: None,
     };
-    let (mut tl, _) =
+    let (tl, _) =
         LmnkTimeline::bake_from_subtitle_records(&records, &ctx_src, &mut enc_src).expect("bake");
-    tl.set_logical_pframe_topology(adapter_src.export_logical_pframe_topology());
 
     // 1. Unified .lmnkc container roundtrip & inner LmnkContainerView verification.
     let mut bytes = tl
@@ -145,23 +144,8 @@ fn unified_lmnkc_and_lmnkp_roundtrip_rebake_and_topology_mismatch() {
         .expect("to_container_bytes");
     let view = LmnkContainerView::parse(&bytes).expect("LmnkContainerView::parse");
     assert!(view.section_bytes(LMNK_SECTION_RECALL_METADATA).is_some());
-    assert!(view.section_bytes(LMNK_SECTION_LOGICAL_PFRAMES).is_some());
     let decoded = LmnkTimeline::from_bytes(&bytes).expect("from_bytes");
     assert_eq!(decoded, tl);
-
-    // 2. Empty optional sections cleanly omitted (topology = empty, no persona circuit).
-    let mut tl_min = tl.clone();
-    tl_min.set_logical_pframe_topology(Vec::new());
-    let min_bytes = tl_min
-        .to_container_bytes(LMNK_CONTAINER_FLAG_COMPILED_CACHE)
-        .expect("min container");
-    let min_view = LmnkContainerView::parse(&min_bytes).expect("min parse");
-    assert!(
-        min_view
-            .section_bytes(LMNK_SECTION_LOGICAL_PFRAMES)
-            .is_none()
-    );
-    assert_eq!(LmnkTimeline::from_bytes(&min_bytes).unwrap(), tl_min);
 
     // 3. .lmnkp 64B-aligned Store ZIP roundtrip.
     let pkg_bytes = tl

@@ -4,7 +4,6 @@
 //! Recall synchronization, workbench presets, probe calibration, and Mermaid diagnostics on [`ModelSteeringAdapter`].
 
 use liminika_core::abi::{lmnk_pointer_trail_t, lmnk_q7_t};
-use liminika_core::drivers::EGO_TRIGGER_BOUNDARY_STAGNATION;
 #[cfg(test)]
 use liminika_core::drivers::EntropyController;
 use liminika_core::foundation::{SWAR_SPLAT_BYTE_64, swar_q7_circular_add_x8};
@@ -12,8 +11,8 @@ use liminika_core::liminal::{
     EpistemicRegime, LmnkResult, MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES,
 };
 use liminika_core::runtime::{
-    AdaptiveThresholdPolicy, EpistemicHorizonReading, GatewayFrame, LayerDistortionReport,
-    LiminalBoundaryDelta, LiminalTopologyTelemetrySnapshot, ManifoldProbeBaseline, ObjectiveFact,
+    AdaptiveThresholdPolicy, EpistemicHorizonReading, LayerDistortionReport, LiminalBoundaryDelta,
+    LiminalTopologyTelemetrySnapshot, ManifoldProbeBaseline, ObjectiveFact,
     StigmergicThresholdPolicy, SystemConstraint,
 };
 #[cfg(test)]
@@ -30,35 +29,32 @@ use crate::llm::corpus_recall::{
 };
 
 impl ModelSteeringAdapter {
-    /// Updates Core Layer 0 (`Liminal`), Layer 1 (`Stigmergic`), and Layer 2 (`Ego`)
-    /// branchlessly, leveraging `LiminalBoundaryDelta::stationary_shortcut_ready` to skip
-    /// redundant adaptation churn when boundaries are quiescent without stagnation triggers.
-    pub(crate) fn adapt_core_layers(
+    /// Updates the two core primitives (`Liminal` + `Stigmergy`) branchlessly, leveraging
+    /// `LiminalBoundaryDelta::stationary_shortcut_ready` to skip redundant adaptation churn when
+    /// boundaries are quiescent.
+    pub(crate) fn adapt_core_primitives(
         &mut self,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) {
-        let stagnation_drive =
-            (self.ctx.core_layers().ego.trigger_mask & EGO_TRIGGER_BOUNDARY_STAGNATION) != 0;
-        let can_shortcut = self.ctx.core_layers().liminal.adaptation_epochs > 0
+        let can_shortcut = self.ctx.core_primitives().liminal.adaptation_epochs > 0
             && self.ctx.last_boundary_delta().stationary_shortcut_ready == 1
             && self.ctx.last_horizon().regime_code == horizon.regime_code
             && overlap_report.discovery_triggered == 0
-            && self.ctx.last_overlap_report().overlap_core_mask == overlap_report.overlap_core_mask
-            && !stagnation_drive;
+            && self.ctx.last_overlap_report().overlap_core_mask == overlap_report.overlap_core_mask;
         *self.ctx.last_horizon_mut() = *horizon;
         *self.ctx.last_overlap_report_mut() = *overlap_report;
         if can_shortcut {
             return;
         }
 
-        let prev_layer0 = self.ctx.core_layers().liminal;
-        let prev_overlap = self.ctx.core_layers().stigmergy.overlap_mask;
+        let prev_layer0 = self.ctx.core_primitives().liminal;
+        let prev_overlap = self.ctx.core_primitives().stigmergy.overlap_mask;
         let ledger = self.active_circuit().unwrap_or_default();
         self.ctx
-            .core_layers_mut()
+            .core_primitives_mut()
             .adapt_layers_branchless(&ledger, horizon, overlap_report);
-        let next_layer0 = self.ctx.core_layers().liminal;
+        let next_layer0 = self.ctx.core_primitives().liminal;
         let prev_delta = *self.ctx.last_boundary_delta();
         *self.ctx.last_boundary_delta_mut() = LiminalBoundaryDelta::compute_branchless(
             &prev_layer0,
@@ -67,27 +63,12 @@ impl ModelSteeringAdapter {
             overlap_report.overlap_core_mask,
             &prev_delta,
         );
-        if self.ctx.core_layers().ego.is_active() {
-            let boundary_delta = *self.ctx.last_boundary_delta();
-            let mut preview = GatewayFrame {
-                effective_energy: horizon.total_memory_support,
-                ..GatewayFrame::default()
-            };
-            self.ctx
-                .core_layers_mut()
-                .intervene_ego_and_modulate_frame_branchless(
-                    &boundary_delta,
-                    horizon,
-                    overlap_report,
-                    &mut preview,
-                );
-        }
     }
 
-    /// Synchronizes all three core layers (`Liminal`, `Stigmergic`, `Ego`), temporal boundary
-    /// delta (`LiminalBoundaryDelta`), and fragmented micro-ensemble consensus directly from any
-    /// recall projection (borrowed [`DynamicAttractorRecall`] or owned [`OwnedAttractorRecall`]).
-    pub(crate) fn sync_core_layers_from_recall<R: AttractorRecallProjection + ?Sized>(
+    /// Synchronizes the two core primitives (`Liminal`, `Stigmergy`), temporal boundary delta
+    /// (`LiminalBoundaryDelta`), and fragmented micro-ensemble consensus directly from any recall
+    /// projection (borrowed [`DynamicAttractorRecall`] or owned [`OwnedAttractorRecall`]).
+    pub(crate) fn sync_core_primitives_from_recall<R: AttractorRecallProjection + ?Sized>(
         &mut self,
         recall: &R,
         query_words_opt: Option<&[u64; NUM_STIGMERGIC_GRANULES]>,
@@ -115,7 +96,7 @@ impl ModelSteeringAdapter {
             && guard_tier.mode == GuardLayerMode::None;
         self.begin_turn_spine_policy(guard_turn, unobserved_locked);
         *self.ctx.last_lacuna_partition_mut() = recall.lacuna_partition();
-        if !is_hard_guard && self.configured_ego.is_active() {
+        if !is_hard_guard && self.ctx.ego_symmetry().is_enabled() {
             let tension = self.ctx.distortion_tension_mut();
             tension.effective_ego_scale_q7 = tension.effective_ego_scale_q7.max(48);
             tension.suppression_cooldown_steps = 0;
@@ -160,7 +141,11 @@ impl ModelSteeringAdapter {
             .unwrap_or(*gateway_frame.phase_words_ref());
         let mut drifted_words = q_words;
         for (g, w) in drifted_words.iter_mut().enumerate() {
-            let tol = self.ctx.core_layers().stigmergy.granule_noise_tolerance_q7[g];
+            let tol = self
+                .ctx
+                .core_primitives()
+                .stigmergy
+                .granule_noise_tolerance_q7[g];
             let nudge = u64::from(tol.min(16)).wrapping_mul(SWAR_SPLAT_BYTE_64);
             *w = swar_q7_circular_add_x8(*w, nudge);
         }
@@ -181,22 +166,22 @@ impl ModelSteeringAdapter {
         }
 
         let aperture_floor =
-            f32::from(self.ctx.core_layers().liminal.threshold_floor_q7[1]) * (1.0 / 127.0);
+            f32::from(self.ctx.core_primitives().liminal.threshold_floor_q7[1]) * (1.0 / 127.0);
         let overlap_report = evaluate_stigmergic_overlap_and_discovery_words_64(
             &fact_fragments,
             &q_words,
             &drifted_words,
             aperture_floor,
-            self.ctx.core_layers().stigmergy.discovery_floor_q7,
+            self.ctx.core_primitives().stigmergy.discovery_floor_q7,
         );
 
-        self.adapt_core_layers(&horizon, &overlap_report);
+        self.adapt_core_primitives(&horizon, &overlap_report);
         let ensemble_report = if fact_fragments.len() >= 2 {
             let (_frame, _words, rep) = self.synthesize_fragment_ensemble(&fact_fragments);
             let agreed_or_tie = rep.quorum_agreed_granule_mask | rep.ego_tiebreak_granule_mask;
             for (g, ph) in self
                 .ctx
-                .core_layers_mut()
+                .core_primitives_mut()
                 .stigmergy
                 .granule_pheromone_q7
                 .iter_mut()
@@ -346,10 +331,6 @@ impl ModelSteeringAdapter {
         {
             *self.ctx.escalated_workbench_lane_mut() = None;
         }
-        if self.ctx.core_layers().ego.is_active() {
-            let mut p_frame = gateway_frame;
-            self.ctx.evaluate_ego_pframe_chain_mut(&mut p_frame);
-        }
         self.active_workbench_preset = preset;
         Ok((horizon, overlap_report, ensemble_report))
     }
@@ -393,9 +374,9 @@ impl ModelSteeringAdapter {
     }
 
     /// Captures the live [`LiminalTopologyTelemetrySnapshot`] and renders a self-introspecting
-    /// 3-layer Mermaid `flowchart TD` diagram covering Core Layer 0 (`Liminal`), Core Layer 1
-    /// (`StigmergicGranuleState`), Core Layer 2 (`LiminalEgoState`), cognitive aperture masks,
-    /// and anchor populations.
+    /// Mermaid `flowchart TD` diagram covering Core Primitives (`Liminal`,
+    /// `StigmergicGranuleState`), [`liminika_core::drivers::EgoSymmetryConfig`], cognitive
+    /// aperture masks, and anchor populations.
     #[must_use]
     pub fn render_liminal_topology_mermaid(
         &self,
@@ -410,7 +391,7 @@ impl ModelSteeringAdapter {
         )
     }
 
-    /// Renders the live 3-layer Mermaid `flowchart TD` diagram using an explicit
+    /// Renders the live Mermaid `flowchart TD` diagram using an explicit
     /// [`LayerDistortionReport`] (such as a multi-probe cumulative report).
     #[must_use]
     pub fn render_liminal_topology_mermaid_with_distortion(
@@ -419,16 +400,22 @@ impl ModelSteeringAdapter {
         spawned_anchors: u8,
         distortion: &LayerDistortionReport,
     ) -> String {
-        let core_layers = self.ctx.core_layers();
+        let primitives = self.ctx.core_primitives();
         let snap = LiminalTopologyTelemetrySnapshot::capture(
-            &core_layers.liminal,
+            &primitives.liminal,
             self.ctx.last_horizon(),
             active_anchors,
             spawned_anchors,
         );
+        let ego_opt = self
+            .ctx
+            .ego_symmetry()
+            .is_enabled()
+            .then_some(self.ctx.ego_symmetry());
         let mut buf = [0u8; 2048];
         let written = snap.format_core_topology_mermaid_with_distortion(
-            core_layers,
+            primitives,
+            ego_opt,
             self.ctx.last_overlap_report(),
             Some(distortion),
             &mut buf,

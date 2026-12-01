@@ -29,11 +29,10 @@ const ADAPTER_MUT_BACKDOORS: &[&str] = &[
 
 const CORE_MUTABLE_TYPES: &[&str] = &[
     "RuntimeContext",
-    "CoreStateStack",
+    "CorePrimitiveState",
     "SystemSpineState",
     "AnonymousComputePool",
     "EntropyController",
-    "EgoDifferentialNet",
     "EnvelopeState",
     "DistortionTension",
     "PhaseSteeringEngine",
@@ -94,12 +93,10 @@ const ADAPTER_GATE_METHODS: &[&str] = &[
     "measure_entropy_state",
     "step_entropy_logits",
     "set_layer_rope_mask",
-    "set_ego_max_hops",
     "set_guard_hold_tokens",
     "set_max_observe_stride",
     "set_pre_bypass_enabled",
-    "configure_ego_from_preset",
-    "bake_logical_pframe_topology",
+    "configure_ego_symmetry",
     "drain_crystallized_anchors",
     "restore_runtime_snapshot",
     "sync_equilibrium_state",
@@ -257,17 +254,19 @@ fn find_core_mutable_engine_refs(code: &str) -> Vec<usize> {
                 && let Some((ty, _)) = read_ident(code, after_l + 2)
             {
                 let forbidden = match layer {
-                    "runtime" => matches!(ty, "RuntimeContext" | "CoreStateStack"),
+                    "runtime" => matches!(ty, "RuntimeContext"),
                     "drivers" => matches!(
                         ty,
                         "SystemSpineState"
                             | "AnonymousComputePool"
                             | "EntropyController"
-                            | "EgoDifferentialNet"
                             | "EnvelopeState"
                             | "DistortionTension"
                     ),
-                    "stigmergy" => matches!(ty, "PhaseSteeringEngine" | "ResidualAdapterEngine"),
+                    "stigmergy" => matches!(
+                        ty,
+                        "CorePrimitiveState" | "PhaseSteeringEngine" | "ResidualAdapterEngine"
+                    ),
                     _ => false,
                 };
                 if forbidden {

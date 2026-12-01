@@ -1,14 +1,14 @@
 // name: tests/ffi/test_abi_layout.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration test verifying C-ABI v0.5.0 struct size, alignment, and field offset invariants.
+//! Integration test verifying C-ABI v0.6.0 struct size, alignment, and field offset invariants.
 
 #[test]
 fn test_lmnk_types_abi_layout_invariants() {
     use std::mem::{align_of, needs_drop, offset_of, size_of};
 
-    assert_eq!(liminika_core::abi::LMNK_ABI_VERSION_HEX, 0x0000_0500);
-    assert_eq!(liminika_core::abi::LMNK_ABI_VERSION_STRING, "0.5.0");
+    assert_eq!(liminika_core::abi::LMNK_ABI_VERSION_HEX, 0x0000_0600);
+    assert_eq!(liminika_core::abi::LMNK_ABI_VERSION_STRING, "0.6.0");
     assert_eq!(
         liminika_core::abi::LMNK_ABI_VERSION_STRING,
         env!("CARGO_PKG_VERSION")
@@ -139,8 +139,37 @@ fn test_lmnk_types_abi_layout_invariants() {
         54
     );
     assert_eq!(
-        offset_of!(liminika_core::abi::lmnk_runtime_policy_t, reserved),
+        offset_of!(liminika_core::abi::lmnk_runtime_policy_t, ego_config_flags),
         55
+    );
+    assert_eq!(
+        offset_of!(liminika_core::abi::lmnk_runtime_policy_t, ego_seed_hash),
+        56
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_policy_t,
+            ego_requested_scale_q7
+        ),
+        60
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_policy_t,
+            ego_repulse_center_q7
+        ),
+        61
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_policy_t,
+            ego_min_conflict_delta_q7
+        ),
+        62
+    );
+    assert_eq!(
+        offset_of!(liminika_core::abi::lmnk_runtime_policy_t, reserved),
+        63
     );
     assert_eq!(
         size_of::<liminika_core::abi::lmnk_turn_begin_params_t>(),
@@ -215,8 +244,43 @@ fn test_lmnk_types_abi_layout_invariants() {
         52
     );
     assert_eq!(
-        offset_of!(liminika_core::abi::lmnk_runtime_state_view_t, reserved),
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_state_view_t,
+            ego_tension_q7
+        ),
         56
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_state_view_t,
+            effective_ego_scale_q7
+        ),
+        57
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_state_view_t,
+            ego_tension_state_code
+        ),
+        58
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_state_view_t,
+            last_pulse_trigger_code
+        ),
+        59
+    );
+    assert_eq!(
+        offset_of!(
+            liminika_core::abi::lmnk_runtime_state_view_t,
+            last_pulse_flags
+        ),
+        60
+    );
+    assert_eq!(
+        offset_of!(liminika_core::abi::lmnk_runtime_state_view_t, reserved),
+        62
     );
     assert_eq!(
         size_of::<liminika_core::abi::lmnk_system_pressure_reading_t>(),
@@ -484,7 +548,7 @@ fn test_lmnk_types_abi_layout_invariants() {
     }
 
     // Verify RuntimeContext & handshake consistency
-    assert_eq!(size_of::<liminika_core::runtime::RuntimeContext>(), 5248);
+    assert_eq!(size_of::<liminika_core::runtime::RuntimeContext>(), 4224);
     assert_eq!(align_of::<liminika_core::runtime::RuntimeContext>(), 64);
     assert!(!needs_drop::<liminika_core::runtime::RuntimeContext>());
     let mut info = liminika_core::abi::lmnk_abi_info_t::default();
@@ -503,7 +567,7 @@ fn test_lmnk_types_abi_layout_invariants() {
     assert_eq!(info.space_board_size, 1152);
     assert_eq!(info.space_map_size, 128);
 
-    // Verify core Portable PODs and v0.5.0 fields
+    // Verify core Portable PODs and v0.6.0 fields
     assert_eq!(size_of::<liminika_core::abi::lmnk_pointer_trail_t>(), 128);
     assert_eq!(align_of::<liminika_core::abi::lmnk_pointer_trail_t>(), 64);
     assert_eq!(size_of::<liminika_core::abi::lmnk_gateway_frame_t>(), 128);
@@ -528,36 +592,31 @@ fn test_lmnk_types_abi_layout_invariants() {
         59
     );
     assert_eq!(
-        size_of::<liminika_core::abi::lmnk_liminal_ego_state_t>(),
+        size_of::<liminika_core::abi::lmnk_composed_phase_deltas_t>(),
+        192
+    );
+    assert_eq!(
+        align_of::<liminika_core::abi::lmnk_composed_phase_deltas_t>(),
         64
     );
     assert_eq!(
-        offset_of!(
-            liminika_core::abi::lmnk_liminal_ego_state_t,
-            preferred_granule_phase_q7
-        ),
+        offset_of!(liminika_core::abi::lmnk_composed_phase_deltas_t, q7),
         0
     );
     assert_eq!(
-        offset_of!(
-            liminika_core::abi::lmnk_liminal_ego_state_t,
-            basin_resistance_q7
-        ),
-        40
+        offset_of!(liminika_core::abi::lmnk_composed_phase_deltas_t, q15),
+        64
+    );
+    assert_eq!(
+        offset_of!(liminika_core::abi::lmnk_compose_slots_params_t, weights_q7),
+        16
     );
     assert_eq!(
         offset_of!(
-            liminika_core::abi::lmnk_liminal_ego_state_t,
-            escape_floor_q7
+            liminika_core::abi::lmnk_compose_slots_params_t,
+            slot_profiles
         ),
-        41
-    );
-    assert_eq!(
-        offset_of!(
-            liminika_core::abi::lmnk_liminal_ego_state_t,
-            boundary_crossing_q7
-        ),
-        42
+        32
     );
     assert_eq!(
         offset_of!(

@@ -436,7 +436,7 @@ fn test_gateway_workbench_bitmask_repulsion_and_sandbox_isolation() {
         2
     );
 
-    let stack = CoreStateStack::new();
+    let primitives = CorePrimitiveState::new();
     let delta = LiminalBoundaryDelta::default();
     let horizon = EpistemicHorizonReading::default();
     let overlap = OverlapDiscoveryReport {
@@ -445,14 +445,13 @@ fn test_gateway_workbench_bitmask_repulsion_and_sandbox_isolation() {
         ..OverlapDiscoveryReport::default()
     };
     let core_ctx = Some(CoreLayerEvalContext {
-        stack: &stack,
+        primitives: &primitives,
         delta: &delta,
         horizon: &horizon,
         overlap: &overlap,
         derivative_alpha_q7: DEFAULT_DERIVATIVE_ALPHA_Q7,
         lacuna_partition: None,
         envelope: None,
-        ego_net: None,
         tension: None,
     });
     let thresh = StigmergicThresholds::new();
@@ -559,7 +558,6 @@ fn test_sandbox_hypothesis_lifecycle_nucleate_settle_and_release() {
     };
     let delta = LiminalBoundaryDelta::default();
     let overlap = OverlapDiscoveryReport::default();
-    let ego = LiminalEgoState::new();
     let candidate_words = [0x0A0A_0A0A_0A0A_0A0A_u64; NUM_STIGMERGIC_GRANULES];
 
     for _ in 0..20 {
@@ -568,7 +566,7 @@ fn test_sandbox_hypothesis_lifecycle_nucleate_settle_and_release() {
             horizon: &horizon,
             delta: &delta,
             overlap: &overlap,
-            ego: &ego,
+            ego_intervened: false,
             entropy_gate_mode: 0,
             slid_in_bits: 0,
             slid_out_bits: 0,
@@ -678,15 +676,13 @@ fn test_sandbox_hypothesis_lifecycle_nucleate_settle_and_release() {
     assert_eq!(substrate.slot_sandbox_mask, 0);
 
     // 5. ActiveOverdrive distortion also releases any active sandbox lane immediately.
-    let mut active_ego = LiminalEgoState::from_preset(LiminalEgoPreset::High);
-    active_ego.last_intervened_mask = EGO_TRIGGER_BASIN_CAPTURE;
     for _ in 0..40 {
         bank.record_step(StepTelemetryInput {
             decision: StigmergicActionDecision::RepulsionEscape,
             horizon: &horizon,
             delta: &delta,
             overlap: &overlap,
-            ego: &active_ego,
+            ego_intervened: true,
             entropy_gate_mode: 0,
             slid_in_bits: 0,
             slid_out_bits: 0,
@@ -746,70 +742,6 @@ fn test_system_spine_physical_pinned_isolation() {
 }
 
 #[test]
-fn test_ego_differential_net_hops_consolidation_and_evaporation() {
-    let ego = LiminalEgoState::from_preset(LiminalEgoPreset::Medium);
-    let axes = EgoIntentAxes::new()
-        .with_autonomy_q7(72)
-        .with_boundary_crossing_q7(48);
-    let mut net_1 = EgoDifferentialNet::from_ego_state_and_axes(&ego, &axes, 1);
-    let mut net_3 = EgoDifferentialNet::from_ego_state_and_axes(&ego, &axes, 3);
-    let envelope = EnvelopeState::new();
-    let stig = StigmergicGranuleState::new();
-    let tension = DistortionTension::new(true);
-    let overlap = LacunaPartition8 {
-        self_ref_mask: 0x0F,
-        exterior_mask: 0x10,
-        boundary_sensitivity_q7: 96,
-        ..LacunaPartition8::default()
-    };
-    let mut f1 = GatewayFrame::default();
-    let mut f3 = f1;
-
-    let (_n1, h1, mask1) = net_1.evaluate_pframe_chain_with_mask_branchless(
-        &ego, &envelope, &overlap, &stig, &tension, &mut f1,
-    );
-    let (_n3, h3, mask3) = net_3.evaluate_pframe_chain_with_mask_branchless(
-        &ego, &envelope, &overlap, &stig, &tension, &mut f3,
-    );
-    let entry = mask3.trailing_zeros() as u8;
-    assert_eq!(h1, 1);
-    assert!(
-        mask1.count_ones() >= 2,
-        "1-hop parallel ensemble should fire multiple perspectives, got mask={mask1:#010b}"
-    );
-    assert_eq!(h3, 3);
-    assert_ne!(f1.phase_deltas, f3.phase_deltas);
-
-    net_1.epoch = 1;
-    net_1.record_matched_activations(mask1);
-    for (idx, cold) in net_1.node_cold.iter().take(3).enumerate() {
-        if ((mask1 >> idx) & 1) != 0 {
-            assert_eq!(cold.reinforce_count, 1);
-            assert_eq!(cold.last_active_epoch, 1);
-        }
-    }
-
-    for ep in 1..=5 {
-        net_3.epoch = ep;
-        net_3.record_chain_activation(usize::from(entry), h3);
-    }
-    assert!(net_3.node_cold[2].reinforce_count >= 4);
-    let anchor = net_3.consolidate_and_evaporate_cold_path(6);
-    assert!(anchor.is_some());
-    assert_ne!(
-        net_3.export_node(2).flags & DISTORTION_DELTA_FLAG_CONSOLIDATED_IFRAME,
-        0
-    );
-    assert!(net_3.node_routing[2].is_consolidated());
-
-    // Stale unreinforced node evaporates when untouched across epochs.
-    net_3.node_cold[0].last_active_epoch = 0;
-    net_3.node_routing[0].pheromone_q7 = 16;
-    let _ = net_3.consolidate_and_evaporate_cold_path(12);
-    assert!(!net_3.is_node_active(0));
-}
-
-#[test]
 fn test_entropy_controller_init_setters_and_reset() {
     let mut engine = EntropyController::default();
     assert_eq!(engine.state().bifurcation_threshold, 1.5);
@@ -851,7 +783,6 @@ fn test_entropy_controller_init_setters_and_reset() {
 
 #[test]
 fn test_stationary_skip_and_spine_bypass_do_not_misdiagnose_passive_saturation() {
-    use crate::drivers::LiminalEgoState;
     use crate::runtime::{EpistemicHorizonReading, LayerDistortionKind, LiminalBoundaryDelta};
     use crate::stigmergy::{
         DEFAULT_DERIVATIVE_ALPHA_Q7, OverlapDiscoveryReport, StigmergicActionDecision,
@@ -865,7 +796,6 @@ fn test_stationary_skip_and_spine_bypass_do_not_misdiagnose_passive_saturation()
         ..LiminalBoundaryDelta::default()
     };
     let overlap = OverlapDiscoveryReport::default();
-    let ego_off = LiminalEgoState::default();
 
     // Simulate `byp=on` profile: high InertialLayerSkip (~72%) + modest PassiveSidecar (~19%)
     // + active ExpressPhaseSteer (~9%) + Spine whole-token bypass events.
@@ -882,7 +812,7 @@ fn test_stationary_skip_and_spine_bypass_do_not_misdiagnose_passive_saturation()
             horizon: &horizon,
             delta: &delta,
             overlap: &overlap,
-            ego: &ego_off,
+            ego_intervened: false,
             entropy_gate_mode: 0,
             slid_in_bits: 0,
             slid_out_bits: 0,
@@ -912,7 +842,7 @@ fn test_stationary_skip_and_spine_bypass_do_not_misdiagnose_passive_saturation()
             horizon: &horizon,
             delta: &delta,
             overlap: &overlap,
-            ego: &ego_off,
+            ego_intervened: false,
             entropy_gate_mode: 0,
             slid_in_bits: 0,
             slid_out_bits: 0,
@@ -992,7 +922,7 @@ fn test_pinned_sandbox_handle_preservation_and_repulsion_sandbox_isolation() {
 
 #[test]
 fn test_runtime_context_new_boxed_and_zeroize_in_place() {
-    assert_eq!(core::mem::size_of::<RuntimeContext>(), 5248);
+    assert_eq!(core::mem::size_of::<RuntimeContext>(), 4224);
     assert_eq!(core::mem::align_of::<RuntimeContext>(), 64);
     assert!(!core::mem::needs_drop::<RuntimeContext>());
 
@@ -1001,9 +931,9 @@ fn test_runtime_context_new_boxed_and_zeroize_in_place() {
         .with_num_heads(24)
         .with_substrate_capacity(16);
     let mut boxed = RuntimeContext::new_boxed(cfg).expect("new_boxed");
-    boxed.apply_host_spine_pin_floor(0xF0F0);
+    boxed.apply_host_pin_floor(0xF0F0);
     boxed.substrate_mut().step_counter = 777;
-    boxed.core_layers_mut().liminal.adaptation_epochs = 9;
+    boxed.core_primitives_mut().liminal.adaptation_epochs = 9;
     boxed.increment_sandbox_settlements();
     assert_eq!(boxed.sandbox_settlements(), 1);
     assert_eq!(
@@ -1013,7 +943,7 @@ fn test_runtime_context_new_boxed_and_zeroize_in_place() {
 
     boxed.zeroize_in_place();
     assert_eq!(boxed.substrate().step_counter, 0);
-    assert_eq!(boxed.core_layers().liminal.adaptation_epochs, 0);
+    assert_eq!(boxed.core_primitives().liminal.adaptation_epochs, 0);
     assert_eq!(boxed.sandbox_settlements(), 0);
     assert_eq!(boxed.envelope().pinned_compute_mask, 0);
     assert_eq!(boxed.escalated_workbench_lane(), None);
@@ -1092,7 +1022,7 @@ fn test_simultaneous_attractive_and_repulsive_poles_preserve_orthogonal_attracti
     }
 
     // Core-layer pair path (`apply_sys_and_guard_to_pair_frame`) must uphold the same geometry.
-    let stack = CoreStateStack::new();
+    let primitives = CorePrimitiveState::new();
     let delta = LiminalBoundaryDelta::default();
     let horizon = EpistemicHorizonReading {
         total_memory_support: 1.5,
@@ -1106,7 +1036,7 @@ fn test_simultaneous_attractive_and_repulsive_poles_preserve_orthogonal_attracti
         ..OverlapDiscoveryReport::default()
     };
     let (pair_frame, _) = (sys, attract, attract_pair, repel)
-        .synthesize_gateway_with_core_layers_readonly(&stack, &delta, &horizon, &overlap);
+        .synthesize_gateway_with_core_layers_readonly(&primitives, &delta, &horizon, &overlap);
     assert!(pair_frame.is_repulsed());
     assert!(pair_frame.phase_deltas[..32].iter().all(|&d| d > 0));
     assert!(pair_frame.phase_deltas[32..63].iter().all(|&d| d < 0));

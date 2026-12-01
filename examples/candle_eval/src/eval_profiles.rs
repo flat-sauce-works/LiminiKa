@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use candle_core::quantized::GgmlDType;
 use liminika_adapter::{LmnkTimeline, ModelSteeringAdapter};
 use liminika_core::abi::lmnk_q7_t;
-use liminika_core::drivers::LiminalEgoPreset;
+use liminika_core::drivers::EgoSymmetryConfig;
 use liminika_core::stigmergy::{
     CognitiveOpKind, CognitiveStepOp, CognitiveTrajectoryLedger, StigmergicScaleGranularity,
 };
@@ -161,37 +161,47 @@ pub(crate) fn parse_circuit_mode<'a>(
     CircuitProfileMode::None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EgoProfileMode {
-    Custom,
-    Preset(LiminalEgoPreset),
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl EgoProfileMode {
+    pub(crate) const fn to_symmetry_config(self) -> EgoSymmetryConfig {
+        match self {
+            Self::Off => EgoSymmetryConfig::disabled(),
+            Self::Low => EgoSymmetryConfig::enabled(0xE600_0020, 32),
+            Self::Medium => EgoSymmetryConfig::enabled(0xE600_0040, 64),
+            Self::High => EgoSymmetryConfig::enabled(0xE600_0060, 96),
+        }
+    }
 }
 
 pub(crate) fn parse_ego_mode<'a>(args: impl IntoIterator<Item = &'a str>) -> EgoProfileMode {
     for arg in args {
         if let Some(val) = arg.strip_prefix("--ego=") {
-            if val.eq_ignore_ascii_case("custom") || val.eq_ignore_ascii_case("off") {
-                return EgoProfileMode::Custom;
+            if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("custom") {
+                return EgoProfileMode::Off;
             }
             if val.eq_ignore_ascii_case("low") {
-                return EgoProfileMode::Preset(LiminalEgoPreset::Low);
+                return EgoProfileMode::Low;
             }
-            if val.eq_ignore_ascii_case("medium") {
-                return EgoProfileMode::Preset(LiminalEgoPreset::Medium);
+            if val.eq_ignore_ascii_case("medium") || val.eq_ignore_ascii_case("on") {
+                return EgoProfileMode::Medium;
             }
             if val.eq_ignore_ascii_case("high") {
-                return EgoProfileMode::Preset(LiminalEgoPreset::High);
+                return EgoProfileMode::High;
             }
         }
     }
-    EgoProfileMode::Custom
+    EgoProfileMode::Off
 }
 
 pub(crate) fn apply_ego_mode(adapter: &mut ModelSteeringAdapter, mode: &EgoProfileMode) {
-    match mode {
-        EgoProfileMode::Custom => adapter.configure_ego_from_preset(LiminalEgoPreset::Custom),
-        EgoProfileMode::Preset(p) => adapter.configure_ego_from_preset(*p),
-    }
+    let _ = adapter.configure_ego_symmetry(mode.to_symmetry_config());
 }
 
 pub(crate) fn parse_kv_min_res<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<lmnk_q7_t> {
@@ -203,59 +213,6 @@ pub(crate) fn parse_kv_min_res<'a>(args: impl IntoIterator<Item = &'a str>) -> O
         }
     }
     None
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ReflectMode {
-    Off,
-    Conditional,
-    #[default]
-    Always,
-}
-
-impl ReflectMode {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Conditional => "cond",
-            Self::Always => "on",
-        }
-    }
-}
-
-pub(crate) fn parse_reflect_mode<'a>(args: impl IntoIterator<Item = &'a str>) -> ReflectMode {
-    let mut no_reflect = false;
-    for arg in args {
-        if arg == "--no-reflect" {
-            no_reflect = true;
-        } else if let Some(val) = arg.strip_prefix("--reflect-mode=") {
-            if val.eq_ignore_ascii_case("off") {
-                return ReflectMode::Off;
-            }
-            if val.eq_ignore_ascii_case("conditional") || val.eq_ignore_ascii_case("cond") {
-                return ReflectMode::Conditional;
-            }
-            if val.eq_ignore_ascii_case("always") || val.eq_ignore_ascii_case("on") {
-                return ReflectMode::Always;
-            }
-        }
-    }
-    if no_reflect {
-        ReflectMode::Off
-    } else {
-        ReflectMode::Always
-    }
-}
-
-pub(crate) fn parse_ego_max_hops<'a>(args: impl IntoIterator<Item = &'a str>) -> u8 {
-    for arg in args {
-        if let Some(val) = arg.strip_prefix("--ego-max-hops=")
-            && let Ok(parsed) = val.parse::<u8>()
-        {
-            return parsed.clamp(1, 4);
-        }
-    }
-    1
 }
 
 pub(crate) fn parse_temperature<'a>(args: impl IntoIterator<Item = &'a str>) -> f32 {
@@ -555,10 +512,9 @@ impl FairBenchCondition {
 
 pub(crate) fn parse_fair_bench_conditions<'a>(
     args: impl IntoIterator<Item = &'a str>,
-    default_no_reflect: bool,
-) -> Option<Vec<(FairBenchCondition, bool, Option<bool>)>> {
+) -> Option<Vec<(FairBenchCondition, Option<bool>)>> {
     let mut fair_all = false;
-    let mut selected: Vec<(FairBenchCondition, bool, Option<bool>)> = Vec::new();
+    let mut selected: Vec<(FairBenchCondition, Option<bool>)> = Vec::new();
     for arg in args {
         if arg == "--fair-bench" {
             fair_all = true;
@@ -566,30 +522,22 @@ pub(crate) fn parse_fair_bench_conditions<'a>(
             for tok in val.split(',').map(str::trim) {
                 match tok.to_ascii_lowercase().as_str() {
                     "a" | "vanilla-full" => {
-                        selected.push((FairBenchCondition::VanillaFullRag, true, Some(false)))
+                        selected.push((FairBenchCondition::VanillaFullRag, Some(false)))
                     }
                     "b" | "vanilla-min" => {
-                        selected.push((FairBenchCondition::VanillaMinRag, true, Some(false)))
+                        selected.push((FairBenchCondition::VanillaMinRag, Some(false)))
                     }
-                    "c" | "hybrid" => selected.push((
-                        FairBenchCondition::LiminiKaHybrid,
-                        default_no_reflect,
-                        None,
-                    )),
-                    "c-noreflect" | "c-off" => {
-                        selected.push((FairBenchCondition::LiminiKaHybrid, true, None))
+                    "c" | "hybrid" | "c-off" => {
+                        selected.push((FairBenchCondition::LiminiKaHybrid, None))
                     }
                     "c-byp-off" | "c(byp=off)" => {
-                        selected.push((FairBenchCondition::LiminiKaHybrid, true, Some(false)))
+                        selected.push((FairBenchCondition::LiminiKaHybrid, Some(false)))
                     }
                     "c-byp-on" | "c(byp=on)" => {
-                        selected.push((FairBenchCondition::LiminiKaHybrid, true, Some(true)))
-                    }
-                    "c-reflect" | "c-on" => {
-                        selected.push((FairBenchCondition::LiminiKaHybrid, false, None))
+                        selected.push((FairBenchCondition::LiminiKaHybrid, Some(true)))
                     }
                     "d" | "zero-ctx" => {
-                        selected.push((FairBenchCondition::LiminiKaZeroContext, true, None))
+                        selected.push((FairBenchCondition::LiminiKaZeroContext, None))
                     }
                     "all" => fair_all = true,
                     _ => {}
@@ -599,11 +547,11 @@ pub(crate) fn parse_fair_bench_conditions<'a>(
     }
     if fair_all {
         Some(vec![
-            (FairBenchCondition::VanillaFullRag, true, Some(false)),
-            (FairBenchCondition::VanillaMinRag, true, Some(false)),
-            (FairBenchCondition::LiminiKaHybrid, true, None),
-            (FairBenchCondition::LiminiKaHybrid, false, None),
-            (FairBenchCondition::LiminiKaZeroContext, true, None),
+            (FairBenchCondition::VanillaFullRag, Some(false)),
+            (FairBenchCondition::VanillaMinRag, Some(false)),
+            (FairBenchCondition::LiminiKaHybrid, Some(false)),
+            (FairBenchCondition::LiminiKaHybrid, Some(true)),
+            (FairBenchCondition::LiminiKaZeroContext, None),
         ])
     } else if !selected.is_empty() {
         Some(selected)

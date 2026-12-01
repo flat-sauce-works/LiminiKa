@@ -3,11 +3,11 @@
 
 //! Thin accessors, workbench slot controls, and helper methods on [`RuntimeContext`].
 
-use super::{Config, CoreStateStack, OrchestratorStatusSnapshot, Result, RuntimeContext};
+use super::{Config, OrchestratorStatusSnapshot, Result, RuntimeContext};
 use crate::drivers::{
-    AnonymousComputePool, ComputeDispatchMask, DistortionTension, EgoDifferentialNet,
-    EntropyController, EnvelopeBounds, EnvelopeFeedback, EnvelopeState, SpinePinSnapshot,
-    SystemPressureReading, SystemSpineState, TokenBypassObservation,
+    AnonymousComputePool, ComputeDispatchMask, DistortionTension, EGO_SYMMETRY_KNOWN_FLAGS,
+    EgoSymmetryConfig, EntropyController, EnvelopeBounds, EnvelopeFeedback, EnvelopeState,
+    SpinePinSnapshot, SystemPressureReading, SystemSpineState, TokenBypassObservation,
 };
 use crate::foundation::{AlignedSlice16, AlignedSliceMut16, load_q7_words_64};
 #[cfg(test)]
@@ -30,14 +30,12 @@ use crate::liminal::{
     pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::gateway::{
-    CoreLayerEvalContext, GatewayFrame, ManifoldProbeBaseline, SandboxLifecycleInput,
-};
+use crate::runtime::gateway::{CoreLayerEvalContext, ManifoldProbeBaseline, SandboxLifecycleInput};
 use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
 use crate::runtime::telemetry::{CoreTelemetryBank, CoreTelemetrySnapshot, TelemetryCapturePolicy};
 use crate::stigmergy::{
-    ContrastivePhaseBloomFilter, LedgerSlot, OverlapDiscoveryReport, PhaseSteeringEngine,
-    SandboxLifecycleEvent, StigmergicSubstrate, StigmergicThresholds,
+    ContrastivePhaseBloomFilter, CorePrimitiveState, LedgerSlot, OverlapDiscoveryReport,
+    PhaseSteeringEngine, SandboxLifecycleEvent, StigmergicSubstrate, StigmergicThresholds,
 };
 #[cfg(test)]
 use crate::stigmergy::{MAX_ATTRACTOR_PULL_FORCE, PointerTrail, trail_phase_words_ref};
@@ -62,19 +60,19 @@ pub struct ContextRebindParams {
 }
 
 impl RuntimeContext {
-    /// Returns an immutable reference to the 128-byte 3-slot [`CoreStateStack`]
-    /// (`Slot 0: Liminal`, `Slot 1: Stigmergic`, `Slot 2: Ego`).
+    /// Returns an immutable reference to the 64-byte [`CorePrimitiveState`]
+    /// (`Slot 0: Liminal`, `Slot 1: Stigmergic`).
     #[inline(always)]
     #[must_use]
-    pub const fn core_layers(&self) -> &CoreStateStack {
-        &self.core_layers
+    pub const fn core_primitives(&self) -> &CorePrimitiveState {
+        &self.core_primitives
     }
 
-    /// Returns a mutable reference to the 128-byte 3-slot [`CoreStateStack`].
+    /// Returns a mutable reference to the 64-byte [`CorePrimitiveState`].
     #[inline(always)]
     #[must_use]
-    pub fn core_layers_mut(&mut self) -> &mut CoreStateStack {
-        &mut self.core_layers
+    pub fn core_primitives_mut(&mut self) -> &mut CorePrimitiveState {
+        &mut self.core_primitives
     }
 
     /// Returns an immutable reference to the latest Core Stack Slot 0 [`LiminalBoundaryDelta`].
@@ -370,6 +368,7 @@ impl RuntimeContext {
         pulse: &BoundaryPulse,
         irreversible_intent: bool,
     ) -> EnvelopeFeedback {
+        let tension_before = self.distortion_tension.tension_q7.min(127);
         let fb = self.envelope.step(bounds, pulse, irreversible_intent);
         self.apply_envelope_anti_windup(&fb);
         let trigger = branchless_select_u8(
@@ -379,6 +378,7 @@ impl RuntimeContext {
         );
         let mut recorded = *pulse;
         recorded.contraction_q7 = fb.contraction_q7.min(128);
+        recorded.tension_before_q7 = tension_before;
         recorded.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
         recorded.trigger_code = trigger;
         recorded.reserved = [0; 2];
@@ -517,18 +517,37 @@ impl RuntimeContext {
         &mut self.distortion_tension
     }
 
-    /// Returns a shared reference to the inline [`EgoDifferentialNet`] P-Frame chain.
+    /// Returns a shared reference to the live [`EgoSymmetryConfig`] (`16 B`).
     #[inline(always)]
     #[must_use]
-    pub const fn ego_differential_net(&self) -> &EgoDifferentialNet {
-        &self.ego_differential_net
+    pub const fn ego_symmetry(&self) -> &EgoSymmetryConfig {
+        &self.ego_symmetry
     }
 
-    /// Returns a mutable reference to the inline [`EgoDifferentialNet`] P-Frame chain.
+    /// Returns a mutable reference to the live [`EgoSymmetryConfig`] (`16 B`).
     #[inline(always)]
     #[must_use]
-    pub fn ego_differential_net_mut(&mut self) -> &mut EgoDifferentialNet {
-        &mut self.ego_differential_net
+    pub fn ego_symmetry_mut(&mut self) -> &mut EgoSymmetryConfig {
+        &mut self.ego_symmetry
+    }
+
+    /// Validates and updates [`RuntimeContext::ego_symmetry`] atomically (`0 alloc`).
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] without modifying internal state if flags, Q0.7
+    /// fields (`<= 127`), or zero-reserved bytes fail validation.
+    #[inline(always)]
+    pub fn configure_ego_symmetry(&mut self, cfg: EgoSymmetryConfig) -> Result<()> {
+        if (cfg.config_flags & !EGO_SYMMETRY_KNOWN_FLAGS) != 0
+            || cfg.requested_scale_q7 > 127
+            || cfg.repulse_center_q7 > 127
+            || cfg.min_conflict_delta_q7 > 127
+            || cfg.reserved != [0; 6]
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        self.ego_symmetry = cfg;
+        Ok(())
     }
 
     /// Evaluates external `+ System` Gauge-Zero pressure and emits a pre-execution
@@ -607,13 +626,13 @@ impl RuntimeContext {
         self.telemetry.reset();
     }
 
-    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `3 + System` counters, derived
-    /// ratios, and live Core Stack Slot 0 topological state.
+    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `2 Primitives x 3 Drivers` counters,
+    /// derived ratios, and live Core Primitive topological state.
     #[inline]
     #[must_use]
     pub fn telemetry_snapshot(&self) -> CoreTelemetrySnapshot {
         self.telemetry.snapshot(
-            &self.core_layers,
+            &self.core_primitives,
             &self.last_horizon,
             self.substrate.slot_enabled_mask.count_ones() as u8,
             0,
@@ -622,7 +641,7 @@ impl RuntimeContext {
     }
 
     /// Returns a single-glance [`OrchestratorStatusSnapshot`] summarizing concrete core engines,
-    /// 3-slot core stack state, and dynamically active horizon slots.
+    /// foundational core primitives, Ego symmetry state, and dynamically active horizon slots.
     #[inline(always)]
     #[must_use]
     pub fn orchestrator_status(&self) -> OrchestratorStatusSnapshot {
@@ -635,10 +654,11 @@ impl RuntimeContext {
             slot_pinned_mask: self.substrate.slot_pinned_mask,
             slot_repulsion_mask: self.substrate.slot_repulsion_mask,
             slot_sandbox_mask: self.substrate.slot_sandbox_mask,
-            liminal_threshold_mask: self.core_layers.liminal.active_aperture_mask,
-            stigmergic_overlap_core_mask: self.core_layers.stigmergy.overlap_mask,
-            ego_active: self.core_layers.ego.is_active(),
-            ego_intervention_epochs: self.core_layers.ego.intervention_epochs,
+            liminal_threshold_mask: self.core_primitives.liminal.active_aperture_mask,
+            stigmergic_overlap_core_mask: self.core_primitives.stigmergy.overlap_mask,
+            ego_active: self.ego_symmetry.is_enabled(),
+            ego_intervention_epochs: u32::try_from(self.telemetry.ego.intervention_count)
+                .unwrap_or(u32::MAX),
             stationary_shortcut_ready: self.last_boundary_delta.stationary_shortcut_ready != 0,
             active_horizon_slots_mask: self.active_horizon_slots_mask,
             unstable_dwell_steps: self.horizon_dwell.unstable_dwell_steps,
@@ -874,22 +894,20 @@ impl RuntimeContext {
         Ok(())
     }
 
-    /// Builds a read-only [`CoreLayerEvalContext`] when Core Stack Slot 0 or Slot 2 is active.
+    /// Builds a read-only [`CoreLayerEvalContext`] when Core Primitive Slot 0 has adapted.
     #[inline]
     #[must_use]
     pub fn build_core_layer_eval_context(&self) -> Option<CoreLayerEvalContext<'_>> {
-        (self.core_layers.liminal.adaptation_epochs > 0 || self.core_layers.ego.is_active())
-            .then_some(CoreLayerEvalContext {
-                stack: &self.core_layers,
-                delta: &self.last_boundary_delta,
-                horizon: &self.last_horizon,
-                overlap: &self.last_overlap_report,
-                derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
-                lacuna_partition: Some(&self.last_lacuna_partition),
-                envelope: Some(&self.envelope),
-                ego_net: Some(&self.ego_differential_net),
-                tension: Some(&self.distortion_tension),
-            })
+        (self.core_primitives.liminal.adaptation_epochs > 0).then_some(CoreLayerEvalContext {
+            primitives: &self.core_primitives,
+            delta: &self.last_boundary_delta,
+            horizon: &self.last_horizon,
+            overlap: &self.last_overlap_report,
+            derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
+            lacuna_partition: Some(&self.last_lacuna_partition),
+            envelope: Some(&self.envelope),
+            tension: Some(&self.distortion_tension),
+        })
     }
 
     /// Returns a field-disjoint split borrow pairing an optional read-only [`CoreLayerEvalContext`],
@@ -903,19 +921,17 @@ impl RuntimeContext {
         &ManifoldProbeBaseline,
         &mut StigmergicSubstrate,
     ) {
-        let core_ctx = (self.core_layers.liminal.adaptation_epochs > 0
-            || self.core_layers.ego.is_active())
-        .then_some(CoreLayerEvalContext {
-            stack: &self.core_layers,
-            delta: &self.last_boundary_delta,
-            horizon: &self.last_horizon,
-            overlap: &self.last_overlap_report,
-            derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
-            lacuna_partition: Some(&self.last_lacuna_partition),
-            envelope: Some(&self.envelope),
-            ego_net: Some(&self.ego_differential_net),
-            tension: Some(&self.distortion_tension),
-        });
+        let core_ctx =
+            (self.core_primitives.liminal.adaptation_epochs > 0).then_some(CoreLayerEvalContext {
+                primitives: &self.core_primitives,
+                delta: &self.last_boundary_delta,
+                horizon: &self.last_horizon,
+                overlap: &self.last_overlap_report,
+                derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
+                lacuna_partition: Some(&self.last_lacuna_partition),
+                envelope: Some(&self.envelope),
+                tension: Some(&self.distortion_tension),
+            });
         (core_ctx, &self.probe_baseline, &mut self.substrate)
     }
 
@@ -943,29 +959,6 @@ impl RuntimeContext {
             self.telemetry.record_whole_token_bypass();
         }
         veto
-    }
-
-    /// Evaluates the embedded [`EgoDifferentialNet`] P-Frame chain against current core state,
-    /// mutates `frame` in-place, and records matched activations.
-    #[inline]
-    pub fn evaluate_ego_pframe_chain_mut(&mut self, frame: &mut GatewayFrame) -> (u8, u8, u8) {
-        let (d_norm, hops, matched_mask) = self
-            .ego_differential_net
-            .evaluate_pframe_chain_with_mask_branchless(
-                &self.core_layers.ego,
-                &self.envelope,
-                &self.last_lacuna_partition,
-                &self.core_layers.stigmergy,
-                &self.distortion_tension,
-                frame,
-            );
-        self.ego_differential_net.last_delta_norm_q7 = d_norm;
-        self.ego_differential_net.last_hops_traversed = hops;
-        if hops > 0 {
-            self.ego_differential_net
-                .record_matched_activations(matched_mask);
-        }
-        (d_norm, hops, matched_mask)
     }
 
     /// Advances the isolated exterior-only sandbox workbench lifecycle in [`StigmergicSubstrate`]

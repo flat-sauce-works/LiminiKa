@@ -1,17 +1,15 @@
 // name: examples/candle_eval/src/eval.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! KV-cache statistics, steered decoding, and reflection critique.
+//! KV-cache statistics and steered decoding.
 
 use std::time::Instant;
 
 use candle_core::Tensor;
 use liminika_adapter::{
-    AttractorTrajectoryEvaluator, CompiledTokenCorpus, CorpusRecallEscalationProvider,
-    ManifoldReflectionEvaluator, ModelSteeringAdapter, ReflectionCritique, ReflectionPolicy,
-    SPINE_BYPASS_VETO_GUARD_ACTIVE, SPINE_BYPASS_VETO_PINNED_LOCK,
-    SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_SENTINEL_AUTO_U8, SpineDecodeInput,
-    SpineLogitsObserveMode, SystemPressureReading, TrajectoryManifoldSnapshot,
+    CorpusRecallEscalationProvider, ModelSteeringAdapter, SPINE_BYPASS_VETO_GUARD_ACTIVE,
+    SPINE_BYPASS_VETO_PINNED_LOCK, SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_SENTINEL_AUTO_U8,
+    SpineDecodeInput, SpineLogitsObserveMode, SystemPressureReading,
 };
 use liminika_core::abi::{lmnk_pointer_trail_t, lmnk_q7_t};
 use liminika_core::foundation::ACTION_MODE_PHASE_REPULSE;
@@ -839,49 +837,6 @@ pub(crate) fn generate_steered_reply(
     )?;
     let gen_tokens = all_ids.len().saturating_sub(prompt_ids_len);
     Ok((text, prompt_ids_len, gen_tokens, timing))
-}
-
-pub(crate) fn critique_generated_draft(
-    model: &mut CausalLmModel,
-    tokenizer: &Tokenizer,
-    adapter: &ModelSteeringAdapter,
-    compiled: &CompiledTokenCorpus,
-    query_snap: &TrajectoryManifoldSnapshot,
-    draft_text: &str,
-    reflection_policy: &ReflectionPolicy,
-) -> Result<Option<ReflectionCritique>, Box<dyn std::error::Error>> {
-    let trimmed = draft_text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let draft_ids = tokenizer
-        .encode(trimmed, false)
-        .map_err(|e| format!("draft encode error: {e}"))?
-        .get_ids()
-        .to_vec();
-    if draft_ids.is_empty() {
-        return Ok(None);
-    }
-    let (_, draft_tok_qs, _) = model.forward_tokens(
-        &draft_ids,
-        0,
-        None,
-        false,
-        true,
-        LogitsFetchMode::FullLogits,
-        KvCacheMode::IsolatedProbe,
-    )?;
-    let draft_recall = compiled.recall_token_sequence(adapter, &draft_tok_qs, draft_ids.len())?;
-    let draft_snap = TrajectoryManifoldSnapshot::from_recall(&draft_recall);
-    Ok(Some(
-        ManifoldReflectionEvaluator.assess_trajectory_with_ego(
-            query_snap,
-            &draft_snap,
-            &compiled.recall_policy,
-            reflection_policy,
-            adapter.ego_state(),
-        ),
-    ))
 }
 
 #[cfg(test)]

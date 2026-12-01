@@ -8,12 +8,9 @@
 //! `LacunaPartition8` separation ($S \cap O$ vs. $O \setminus S$ vs. $\bot$), and core-layer
 //! synchronization pass through [`TurnOrchestrator::prepare_turn`] as a single atomic boundary.
 
-use crate::composite::reflection::{
-    ReflectionCritique, ReflectionGateInput, ReflectionTriggerKind, TrajectoryManifoldSnapshot,
-};
 use crate::host::space_runtime::HostSpaceRuntime;
 use crate::llm::corpus_recall::{
-    AttractorRecallSource, LacunaBoundaryState,
+    AttractorRecallSource, LacunaBoundaryState, OwnedAttractorRecall,
     build_exterior_sandbox_anchors_per_layer_from_projection,
     build_fact_anchors_per_layer_from_projection, build_guard_anchors_per_layer_from_projection,
     build_persona_anchors_per_layer_from_projection, classify_guard_tier_from_projection,
@@ -35,6 +32,47 @@ use liminika_core::stigmergy::{
     CognitiveCircuitBankOps, CognitiveTrajectoryLedger, OverlapDiscoveryReport,
     StigmergicActionDecision, StigmergicFragmentEnsembleReport,
 };
+
+/// Lightweight per-turn recall summary carried inside [`TurnSteeringPlan`].
+#[derive(Debug, Clone)]
+pub struct TurnRecallSummary {
+    /// Classified boundary state (`InsideBasin`, `LiminalBoundary`, or `LiminalExterior`).
+    pub lacuna_state: LacunaBoundaryState,
+    /// Top-1 Fact resonance score.
+    pub top1_fact_score: f32,
+    /// Top-2 Fact resonance score.
+    pub top2_fact_score: f32,
+    /// Top-1 Persona resonance score.
+    pub top1_persona_score: f32,
+    /// Guard conflict margin (`max_guard_score - top1_fact_or_persona`).
+    pub guard_conflict_margin: f32,
+    /// Ordered anchor IDs in the $S \cap O$ (`SelfRef`) channel.
+    pub recalled_fact_anchors: Vec<u32>,
+    /// Selected substrate action decision.
+    pub action_decision: StigmergicActionDecision,
+    /// Authoritative 128-byte core [`GatewayFrame`].
+    pub gateway_frame: GatewayFrame,
+    /// Active consolidated [`CognitiveTrajectoryLedger`] for this turn.
+    pub cognitive_trajectory: CognitiveTrajectoryLedger,
+}
+
+impl TurnRecallSummary {
+    /// Projects an [`OwnedAttractorRecall`] into a [`TurnRecallSummary`].
+    #[must_use]
+    pub fn from_owned_recall(recall: &OwnedAttractorRecall) -> Self {
+        Self {
+            lacuna_state: recall.lacuna_state,
+            top1_fact_score: recall.top1_fact_score,
+            top2_fact_score: recall.top2_fact_score,
+            top1_persona_score: recall.top1_persona_score,
+            guard_conflict_margin: recall.guard_conflict_margin,
+            recalled_fact_anchors: recall.recalled_facts.iter().map(|a| a.anchor_id).collect(),
+            action_decision: recall.action_decision,
+            gateway_frame: recall.gateway_frame,
+            cognitive_trajectory: recall.telemetry.cognitive_trajectory,
+        }
+    }
+}
 
 /// Per-turn inputs passed into [`TurnOrchestrator::prepare_turn`].
 pub struct TurnPrepareInput<
@@ -69,7 +107,7 @@ pub struct TurnPrepareInput<
 /// self-referential steering slices.
 #[derive(Debug, Clone)]
 pub struct TurnSteeringPlan {
-    query_snapshot: TrajectoryManifoldSnapshot,
+    recall_summary: TurnRecallSummary,
     min_local_lacuna_depth: f32,
     lacuna_partition: LacunaPartition8,
     telemetry: StratumProbeTelemetry,
@@ -92,18 +130,18 @@ pub struct TurnSteeringPlan {
 }
 
 impl TurnSteeringPlan {
-    /// Returns the owned [`TrajectoryManifoldSnapshot`] for downstream reflection critique.
+    /// Returns the lightweight [`TurnRecallSummary`] for this turn.
     #[inline]
     #[must_use]
-    pub const fn query_snapshot(&self) -> &TrajectoryManifoldSnapshot {
-        &self.query_snapshot
+    pub const fn recall_summary(&self) -> &TurnRecallSummary {
+        &self.recall_summary
     }
 
     /// Returns the classified [`LacunaBoundaryState`] for this turn.
     #[inline]
     #[must_use]
     pub const fn lacuna_state(&self) -> LacunaBoundaryState {
-        self.query_snapshot.lacuna_state
+        self.recall_summary.lacuna_state
     }
 
     /// Returns the branchless 4-region [`LacunaPartition8`] computed for this turn.
@@ -117,14 +155,14 @@ impl TurnSteeringPlan {
     #[inline]
     #[must_use]
     pub const fn action_decision(&self) -> StigmergicActionDecision {
-        self.query_snapshot.action_decision
+        self.recall_summary.action_decision
     }
 
     /// Returns the authoritative 128-byte core [`GatewayFrame`].
     #[inline]
     #[must_use]
     pub const fn gateway_frame(&self) -> &GatewayFrame {
-        &self.query_snapshot.gateway_frame
+        &self.recall_summary.gateway_frame
     }
 
     /// Returns the cross-channel [`StratumProbeTelemetry`] captured during recall.
@@ -166,21 +204,21 @@ impl TurnSteeringPlan {
     #[inline]
     #[must_use]
     pub const fn top1_fact_score(&self) -> f32 {
-        self.query_snapshot.top1_fact_score
+        self.recall_summary.top1_fact_score
     }
 
     /// Returns the top-2 Fact resonance score.
     #[inline]
     #[must_use]
     pub const fn top2_fact_score(&self) -> f32 {
-        self.query_snapshot.top2_fact_score
+        self.recall_summary.top2_fact_score
     }
 
     /// Returns the top-1 Persona resonance score.
     #[inline]
     #[must_use]
     pub const fn top1_persona_score(&self) -> f32 {
-        self.query_snapshot.top1_persona_score
+        self.recall_summary.top1_persona_score
     }
 
     /// Returns the smallest local `Liminal` depth observed across corpus attractors.
@@ -194,7 +232,7 @@ impl TurnSteeringPlan {
     #[inline]
     #[must_use]
     pub const fn guard_conflict_margin(&self) -> f32 {
-        self.query_snapshot.guard_conflict_margin
+        self.recall_summary.guard_conflict_margin
     }
 
     /// Returns `true` when an isolated $O \setminus S$ (`Exterior`) known-unknown pointer is staged.
@@ -213,8 +251,8 @@ impl TurnSteeringPlan {
     }
 
     /// Returns `true` when Layer 2 soft-caution Guard (`0 < margin <= hard_margin`) emitted
-    /// an adapter-attenuated `+R_soft` anchor while preserving Fact grounding and signaling
-    /// contextual reflection audit without engaging full `guard_turn` bypass lock.
+    /// an adapter-attenuated `+R_soft` anchor while preserving Fact grounding without engaging
+    /// full `guard_turn` bypass lock.
     #[inline]
     #[must_use]
     pub const fn is_soft_guard_caution(&self) -> bool {
@@ -227,7 +265,7 @@ impl TurnSteeringPlan {
     #[must_use]
     pub const fn is_unobserved_lacuna(&self) -> bool {
         matches!(
-            self.query_snapshot.lacuna_state,
+            self.recall_summary.lacuna_state,
             LacunaBoundaryState::LiminalExterior
         ) && !self.is_known_unknown_exterior
     }
@@ -252,7 +290,7 @@ impl TurnSteeringPlan {
     #[inline]
     #[must_use]
     pub fn self_ref_anchor_ids(&self) -> &[u32] {
-        &self.query_snapshot.recalled_fact_anchors
+        &self.recall_summary.recalled_fact_anchors
     }
 
     /// Returns the concatenated text of recalled $S \cap O$ (`SelfRef`) anchors only.
@@ -316,7 +354,7 @@ impl TurnSteeringPlan {
     #[inline]
     #[must_use]
     pub fn has_self_ref_anchors(&self) -> bool {
-        !self.query_snapshot.recalled_fact_anchors.is_empty()
+        !self.recall_summary.recalled_fact_anchors.is_empty()
     }
 
     /// Returns `true` if at least one $O \setminus S$ (`Exterior`) sandbox anchor is present.
@@ -342,21 +380,6 @@ impl TurnSteeringPlan {
         match self.layer_steer_mask_override {
             Some(mask) => mask,
             None => adapter.geometry().layer_rope_mask,
-        }
-    }
-
-    /// Synthesizes a [`ReflectionGateInput`] combining this turn's sealed `liminal` boundary
-    /// partition with the live Pass-1 exit entropy (`exit_entropy_h_tilde`) observed after decode.
-    #[must_use]
-    pub fn reflection_gate_input(&self, exit_entropy_h_tilde: f32) -> ReflectionGateInput {
-        ReflectionGateInput {
-            boundary_sensitivity_q7: self.lacuna_partition.boundary_sensitivity_q7,
-            has_undigested_known_unknown: self.is_known_unknown_exterior,
-            is_soft_guard_caution: self.is_soft_guard_caution,
-            exit_entropy_h_tilde,
-            guard_conflict_margin: self.guard_conflict_margin(),
-            is_unobserved_lacuna: self.is_unobserved_lacuna(),
-            ..ReflectionGateInput::default()
         }
     }
 }
@@ -435,11 +458,11 @@ impl TurnOrchestrator {
         let persona_anchors_per_layer =
             build_persona_anchors_per_layer_from_projection(&recall, num_layers);
 
-        let mut query_snapshot = TrajectoryManifoldSnapshot::from_owned_recall(&recall);
+        let mut recall_summary = TurnRecallSummary::from_owned_recall(&recall);
         if let Some(bank) = input.persona_bank {
             let cons = bank.to_consolidated_ledger();
-            query_snapshot.cognitive_trajectory = cons.compose_persona_circuit(
-                &query_snapshot.cognitive_trajectory,
+            recall_summary.cognitive_trajectory = cons.compose_persona_circuit(
+                &recall_summary.cognitive_trajectory,
                 input.kv_policy.kv_circuit_blend_q7(&recall.gateway_frame),
             );
         }
@@ -456,19 +479,19 @@ impl TurnOrchestrator {
                     override_min_resonance_q7: input.kv_min_resonance_override,
                     epoch: input.turn_index,
                 },
-                &mut query_snapshot.cognitive_trajectory,
+                &mut recall_summary.cognitive_trajectory,
             )
             .map_err(|e| format!("ram_kv_cache error: {e}"))?;
 
         if input.persona_bank.is_some() {
-            adapter.set_active_circuit(query_snapshot.cognitive_trajectory);
+            adapter.set_active_circuit(recall_summary.cognitive_trajectory);
         } else {
             adapter.clear_active_circuit();
         }
 
         let (horizon, overlap_report, ensemble_report) = adapter
-            .sync_core_layers_from_recall(&recall, None)
-            .map_err(|e| format!("sync_core_layers_from_recall error: {e}"))?;
+            .sync_core_primitives_from_recall(&recall, None)
+            .map_err(|e| format!("sync_core_primitives_from_recall error: {e}"))?;
 
         let guard_tier = classify_guard_tier_from_projection(&recall);
         let is_guard_trap = guard_tier.is_guard_trap;
@@ -477,7 +500,7 @@ impl TurnOrchestrator {
             build_guard_anchors_per_layer_from_projection(&recall, num_layers, guard_tier);
 
         Ok(TurnSteeringPlan {
-            query_snapshot,
+            recall_summary,
             min_local_lacuna_depth: recall.min_local_lacuna_depth,
             lacuna_partition: recall.lacuna_partition,
             telemetry: recall.telemetry,
@@ -500,24 +523,15 @@ impl TurnOrchestrator {
         })
     }
 
-    /// Commits post-turn cognitive circuit plasticity from `plan` (and optional reflection
-    /// `critique`) into `bank` and synchronizes the consolidated ledger onto `adapter`.
+    /// Commits post-turn cognitive circuit plasticity from `plan` into `bank` and synchronizes
+    /// the consolidated ledger onto `adapter`.
     pub fn commit_turn_circuit<B: CognitiveCircuitBankOps>(
         adapter: &mut ModelSteeringAdapter,
         plan: &TurnSteeringPlan,
         bank: &mut B,
-        critique: Option<&ReflectionCritique>,
     ) {
         if let Some(step) = plan.telemetry().cognitive_trajectory.latest_step() {
             bank.push_step_hierarchical(step);
-        }
-        if let Some(crit) = critique {
-            let converged = matches!(
-                crit.trigger,
-                ReflectionTriggerKind::Converged
-                    | ReflectionTriggerKind::ConsistentLacunaAbstention
-            );
-            bank.reinforce_bank(&crit.layer_activation, converged);
         }
         adapter.set_active_circuit(bank.to_consolidated_ledger());
     }

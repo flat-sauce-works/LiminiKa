@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Core Engine C-ABI v0.5.0 (`0x00000500`) Public Functional Interface (32 exports).
+ * @brief LiminiKa Core Engine C-ABI v0.6.0 (`0x00000600`) Public Functional Interface (33 exports).
  *
  * Exposes an exact 1:1, versioned parameter struct (`struct_size`), `float*`-only (`0 void*`)
  * C11/C++20 surface for `liminika-core`:
@@ -15,7 +15,8 @@
  *   safety-envelope stepping (`lmnk_envelope_step`)
  * - Generic zero-copy `.lmnk` container write, verify, and section lookup (`lmnk_container_*`)
  * - Flattened composite-space map verification, shared stigmergic space board orchestration,
- *   and fail-closed external I/O aperture projection (`lmnk_space_*`)
+ *   fail-closed external I/O aperture projection, and non-saturating 16-slot Q7/Q15 phase
+ *   composition (`lmnk_space_*`, `lmnk_compose_signed_slots_16x64`)
  */
 
 #ifndef LIMINIKA_LMNK_ABI_H
@@ -153,7 +154,7 @@ lmnk_container_find_section(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len,
                             lmnk_container_section_view_t* LMNK_RESTRICT view_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 5. Composite Space Map & Shared Stigmergic Board (5 functions)             */
+/* 5. Composite Space Map, Shared Board & 16-Slot Composition (6 functions)   */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -197,6 +198,15 @@ lmnk_space_board_step(lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_project_external_io(
     const lmnk_composite_space_board_t* LMNK_RESTRICT board, uint16_t slot_idx,
     lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
+
+/**
+ * Composes up to 16 signed Q0.7 slot phase profiles (64 heads each) into a 192-byte
+ * non-saturating `lmnk_composed_phase_deltas_t` (Q0.7 + sub-LSB Q0.15, `0 alloc`, `0 fdiv`).
+ * Caller must set `params->struct_size = sizeof(lmnk_compose_slots_params_t)`.
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_compose_signed_slots_16x64(const lmnk_compose_slots_params_t* LMNK_RESTRICT params,
+                                lmnk_composed_phase_deltas_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 LMNK_EXTERN_C_END
 

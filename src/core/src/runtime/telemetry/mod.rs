@@ -9,7 +9,7 @@
 #![warn(clippy::missing_safety_doc)]
 #![warn(clippy::missing_errors_doc)]
 
-use crate::drivers::LiminalEgoState;
+use crate::drivers::EgoSymmetryConfig;
 use crate::foundation::{branchless_clamp_f32, branchless_is_finite_f32};
 use crate::liminal::{
     EpistemicRegime, LiminalThresholdState, NUM_LIMINAL_THRESHOLD_CHANNELS,
@@ -18,9 +18,10 @@ use crate::liminal::{
     THRESHOLD_RELATIVE_COUPLING, THRESHOLD_STIGMERGIC_CONSENSUS, THRESHOLD_STIGMERGY_WIDE,
     THRESHOLD_SUBJECTIVE_PERSONA, THRESHOLD_SYSTEM_CONSTRAINT,
 };
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::horizon::EpistemicHorizonReading;
-use crate::stigmergy::{OverlapDiscoveryReport, StigmergicGranuleState, StigmergicThresholds};
+use crate::stigmergy::{
+    CorePrimitiveState, OverlapDiscoveryReport, StigmergicGranuleState, StigmergicThresholds,
+};
 
 /// Classification of cross-layer geometric/control distortion relative to Layer 2 Ego alignment.
 #[repr(u8)]
@@ -271,7 +272,7 @@ impl LiminalTopologyTelemetrySnapshot {
     fn format_mermaid_flowchart_core(
         &self,
         layer1_opt: Option<(&StigmergicGranuleState, &OverlapDiscoveryReport)>,
-        layer2_opt: Option<&LiminalEgoState>,
+        ego_opt: Option<&EgoSymmetryConfig>,
         buf: &mut [u8],
     ) -> usize {
         let mut cur = BufCursor { buf, pos: 0 };
@@ -302,16 +303,14 @@ impl LiminalTopologyTelemetrySnapshot {
             }
         }
 
-        if let Some(ego) = layer2_opt {
-            cur.write_str("    EGO[\"LiminalEgoState | Thrust:");
-            cur.write_u8_dec(ego.basin_resistance_q7);
-            cur.write_str("/127 | Transgress:");
-            cur.write_i8_dec(ego.boundary_crossing_q7);
-            cur.write_str(" | Fired:");
-            cur.write_hex_u8(ego.last_intervened_mask);
-            cur.write_str(" | Epochs:");
-            cur.write_u8_dec((ego.intervention_epochs & 0xFF) as u8);
-            cur.write_str("\"]\n");
+        if let Some(ego) = ego_opt {
+            cur.write_str("    EGO[\"EgoSymmetryConfig | Enabled:");
+            cur.write_u8_dec(u8::from(ego.is_enabled()));
+            cur.write_str(" | Scale:");
+            cur.write_u8_dec(ego.requested_scale_q7);
+            cur.write_str("/127 | Repulse:");
+            cur.write_u8_dec(ego.repulse_center_q7);
+            cur.write_str("/127\"]\n");
         }
 
         let mut i = 0usize;
@@ -359,8 +358,8 @@ impl LiminalTopologyTelemetrySnapshot {
 
         cur.write_str("    LIM -. \"Liminal Cut\" .-> N0 & N1 & N2 & N3 & N4 & N5 & N6\n");
         cur.write_str("    LIM <-->|\"Cross-Layer Feedback\"| STIG\n");
-        if layer2_opt.is_some() {
-            cur.write_str("    EGO -. \"Top-Down Intervention\" .-> LIM & STIG\n");
+        if ego_opt.is_some() {
+            cur.write_str("    EGO -. \"Symmetry Break\" .-> LIM & STIG\n");
             cur.write_str("    EGO -->|\"Counter-Basin / Defiance\"| GW\n");
         }
         cur.write_str("    N0 & N1 & N2 & N3 & N4 & N5 & N6 --> GW\n");
@@ -369,32 +368,35 @@ impl LiminalTopologyTelemetrySnapshot {
         cur.pos
     }
 
-    /// Renders all three autonomous core layers (`Liminal` Layer 0, `StigmergicGranuleState`
-    /// Layer 1, and `LiminalEgoState` Layer 2) alongside overlap & discovery telemetry as a
-    /// `#![no_std]` zero-allocation Mermaid `flowchart TD` diagram directly into `buf`.
+    /// Renders both foundational core primitives (`Liminal` + `StigmergicGranuleState`) and
+    /// optional [`EgoSymmetryConfig`] alongside overlap & discovery telemetry as a `#![no_std]`
+    /// zero-allocation Mermaid `flowchart TD` diagram directly into `buf`.
     #[inline]
     pub fn format_core_topology_mermaid(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
+        ego_opt: Option<&EgoSymmetryConfig>,
         overlap: &OverlapDiscoveryReport,
         buf: &mut [u8],
     ) -> usize {
-        self.format_core_topology_mermaid_with_distortion(stack, overlap, None, buf)
+        self.format_core_topology_mermaid_with_distortion(primitives, ego_opt, overlap, None, buf)
     }
 
-    /// Renders all three autonomous core layers plus optional cross-layer [`LayerDistortionReport`]
-    /// diagnostics (`Aligned` / `PassiveSaturation` / `ActiveOverdrive`) into `buf`.
+    /// Renders core primitives, optional [`EgoSymmetryConfig`], and optional cross-layer
+    /// [`LayerDistortionReport`] diagnostics (`Aligned` / `PassiveSaturation` / `ActiveOverdrive`)
+    /// into `buf`.
     #[inline]
     pub fn format_core_topology_mermaid_with_distortion(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
+        ego_opt: Option<&EgoSymmetryConfig>,
         overlap: &OverlapDiscoveryReport,
         distortion_opt: Option<&LayerDistortionReport>,
         buf: &mut [u8],
     ) -> usize {
         let base_len = self.format_mermaid_flowchart_core(
-            Some((&stack.stigmergy, overlap)),
-            Some(&stack.ego),
+            Some((&primitives.stigmergy, overlap)),
+            ego_opt,
             buf,
         );
         let Some(dist) = distortion_opt else {
@@ -525,14 +527,12 @@ pub struct StigmergicTelemetry {
     pub quorum_core_hits: u64,
 }
 
-/// Layer 2 (`Ego`) telemetry domain: top-down interventions, tie-breaks, and cold-path escalations.
+/// Ego driver telemetry domain (`24 B`): observed counter-rational interventions and escalations.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EgoTelemetry {
-    /// Steps where Layer 2 Ego actively intervened (`last_intervened_mask != 0`).
+    /// Steps where observed counter-rational Ego intervention occurred.
     pub intervention_count: u64,
-    /// Steps where Ego resolved boundary conflict or basin capture.
-    pub tiebreak_count: u64,
     /// Steps where cold-path escalation swapped external phases into a working lane.
     pub escalation_swaps: u64,
     /// Steps where Ego intervened yet ended in repulsion or unaligned conflict without overlap quorum.
@@ -575,19 +575,16 @@ pub struct SystemSpineTelemetry {
 }
 
 /// Optional/slide-in fine-grained telemetry captured exclusively while active mode is
-/// [`TelemetryVerbosityMode::Detailed`].
+/// [`TelemetryVerbosityMode::Detailed`] (`136 B`, zero implicit padding).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DetailedLayerTelemetry {
-    /// Per-channel Layer 0 boundary chatter counts (`0..8`).
-    pub liminal_channel_chatter_counts: [u64; NUM_LIMINAL_THRESHOLD_CHANNELS],
-    /// Per-granule stigmergic granule overlap activation counts (`0..8`).
-    pub stigmergic_granule_overlap_hits: [u64; NUM_STIGMERGIC_GRANULES],
-    /// Per-flag Layer 2 Ego trigger breakdown:
-    /// `[0]=BasinCapture, [1]=InternalConflict, [2]=LiminalExterior, [3]=BoundaryChatter, [4]=BoundaryStagnation`.
-    pub ego_trigger_counts: [u64; 5],
-    /// Steps captured while [`TelemetryVerbosityMode::Detailed`] was slid in.
+    /// Steps captured while [`TelemetryVerbosityMode::Detailed`] was slid in (`offset 0..8`).
     pub detailed_captured_steps: u64,
+    /// Per-channel Layer 0 boundary chatter counts (`0..8`, `offset 8..72`).
+    pub liminal_channel_chatter_counts: [u64; NUM_LIMINAL_THRESHOLD_CHANNELS],
+    /// Per-granule stigmergic granule overlap activation counts (`0..8`, `offset 72..136`).
+    pub stigmergic_granule_overlap_hits: [u64; NUM_STIGMERGIC_GRANULES],
 }
 
 /// Result returned by Slow-Loop epoch evaluation over continuous `Standard`/`Detailed` counters.
@@ -661,10 +658,6 @@ pub struct CoreTelemetrySnapshot {
     pub immediate_tension_damps: u64,
     /// Cumulative [`crate::drivers::DistortionTension`] Slow-Loop stagnation excitation events.
     pub slow_tension_excites: u64,
-    /// Cumulative P-Frame chain evaluations with `>= 1` hop traversed.
-    pub pframe_chain_evals: u64,
-    /// Cumulative P-Frame hops traversed across [`crate::drivers::EgoDifferentialNet`].
-    pub pframe_total_hops: u64,
     /// Cumulative steps where validated $O \setminus S$ staged an isolated non-copy sandbox lane.
     pub exterior_sandbox_stages: u64,
     /// Cumulative steps where Unobserved ($\overline{S \cup O}$) locked aperture to `0`.

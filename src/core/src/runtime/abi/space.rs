@@ -231,7 +231,7 @@ pub unsafe extern "C" fn lmnk_space_board_step(
             epoch_id: p.epoch_id,
         };
         let resolved = board
-            .evaluate_composite_step(&input, ego_opt, &eff_bounds, &mut env)
+            .evaluate_composite_step(&input, ego_opt, &eff_bounds, &mut env, None)
             .map_err(map_space_error)?;
         *out = resolved;
         Ok(LMNK_OK)
@@ -287,5 +287,72 @@ pub unsafe extern "C" fn lmnk_space_board_project_external_io(
                 Err(LMNK_ERR_EGRESS_BLOCKED)
             }
         }
+    })
+}
+
+/// Composes up to `16` per-slot 64-lane Q0.7 phase profiles using non-saturating,
+/// source-weight-normalized signed $\mathfrak{so}(2)$ arithmetic (`0 alloc`, `0 fdiv`, `0 idiv`),
+/// emitting both `Q7` (`[-127, 127]`) and sub-LSB `Q15` (`[-32_512, 32_512]`, `256 = 1 Q7 LSB`)
+/// phase deltas into `out`.
+///
+/// Caller must initialize `params->struct_size = sizeof(lmnk_compose_slots_params_t)`, set
+/// `params->flags = 0`, pass `space_count <= 16` and `global_scale_q7 <= 128`, and supply a
+/// non-null `params->slot_profiles` buffer holding `16 * 64 = 1,024` `lmnk_q7_t` elements.
+///
+/// # Safety
+/// `params`, `params->slot_profiles` (`1,024` readable bytes), and `out` (`192` writable bytes,
+/// 64B aligned) must be non-null, naturally aligned, and disjoint from `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
+    params: *const lmnk_compose_slots_params_t,
+    out: *mut lmnk_composed_phase_deltas_t,
+) -> LmnkStatus {
+    ffi_boundary!({
+        validate_ptr(params)?;
+        validate_ptr(out)?;
+        check_disjoint_rw(
+            &[(out.addr(), size_of::<lmnk_composed_phase_deltas_t>())],
+            &[(params.addr(), size_of::<lmnk_compose_slots_params_t>())],
+        )?;
+        // SAFETY: `params` and `out` are verified non-null, aligned, and disjoint above.
+        let (p, mut dst) = unsafe {
+            (
+                FfiHandleRef::from_raw(params)?,
+                FfiHandleMut::from_raw(out)?,
+            )
+        };
+        validate_param_struct_size::<lmnk_compose_slots_params_t>(p.struct_size)?;
+        if p.flags != 0
+            || usize::from(p.space_count) > MAX_COMPOSITE_SPACES
+            || p.global_scale_q7 > 128
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        const TOTAL_ELEMS: usize = MAX_COMPOSITE_SPACES * MAX_ATTENTION_HEADS;
+        validate_raw_slice_bounds(p.slot_profiles, TOTAL_ELEMS)?;
+        check_disjoint_rw(
+            &[(out.addr(), size_of::<lmnk_composed_phase_deltas_t>())],
+            &[(p.slot_profiles.addr(), TOTAL_ELEMS)],
+        )?;
+        // SAFETY: `p.slot_profiles` is verified non-null, disjoint from `out`, and bounds-checked
+        // for `TOTAL_ELEMS` (`1,024`) `i8` elements (1-byte alignment).
+        let flat = unsafe { slice::from_raw_parts(p.slot_profiles, TOTAL_ELEMS) };
+        let mut profiles = [[0 as PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+        let mut k = 0usize;
+        while k < MAX_COMPOSITE_SPACES {
+            let base = k * MAX_ATTENTION_HEADS;
+            profiles[k].copy_from_slice(&flat[base..base + MAX_ATTENTION_HEADS]);
+            k += 1;
+        }
+        *dst = crate::foundation::branchless_q7_compose_signed_slots_16x64(
+            &profiles,
+            &p.weights_q7,
+            p.space_count,
+            p.source_space_mask,
+            p.pull_space_mask,
+            p.reject_space_mask,
+            p.global_scale_q7,
+        );
+        Ok(LMNK_OK)
     })
 }

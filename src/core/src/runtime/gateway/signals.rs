@@ -18,11 +18,10 @@ use crate::liminal::{
     THRESHOLD_SUBJECTIVE_PERSONA, THRESHOLD_SYSTEM_CONSTRAINT, branchless_select_f32,
     branchless_select_i32, branchless_select_u8, branchless_select_u32,
 };
-use crate::runtime::context::CoreStateStack;
 use crate::stigmergy::{
-    CognitiveTrajectoryLedger, ContrastivePhaseBloomFilter, DEFAULT_FACT_PHASE_CLAMP_RAD,
-    DEFAULT_PERSONA_PHASE_CLAMP_RAD, PointerTrail, StigmergicScaleGranularity,
-    StigmergicThresholds,
+    CognitiveTrajectoryLedger, ContrastivePhaseBloomFilter, CorePrimitiveState,
+    DEFAULT_FACT_PHASE_CLAMP_RAD, DEFAULT_PERSONA_PHASE_CLAMP_RAD, PointerTrail,
+    StigmergicScaleGranularity, StigmergicThresholds,
 };
 
 pub(super) const INV_FACT_PHASE_CLAMP_RAD: f32 = 1.0 / DEFAULT_FACT_PHASE_CLAMP_RAD;
@@ -141,13 +140,11 @@ pub trait CausalProvenanceSignal {
     }
 
     /// Branchlessly resolves this signal's live dynamic cognitive aperture
-    /// `(active_granule_mask, effective_gain_q7, phase_shift_q7)` across all three sheets of
-    /// [`CoreStateStack`] (`Layer 0: Liminal`, `Layer 1: Stigmergic`, `Layer 2: Ego`).
+    /// `(active_granule_mask, effective_gain_q7, phase_shift_q7)` across both foundational
+    /// primitives of [`CorePrimitiveState`] (`Liminal` and `Stigmergic`).
     #[inline]
-    fn resolve_dynamic_core_aperture(&self, stack: &CoreStateStack) -> (u8, u8, i8) {
+    fn resolve_dynamic_core_aperture(&self, primitives: &CorePrimitiveState) -> (u8, u8, i8) {
         let bits = self.causal_provenance_bits();
-        let ego_active = stack.ego.is_active();
-        let ego_trans_pos = ego_active & (stack.ego.boundary_crossing_q7 > 0);
         let mut active_granule_mask = 0u8;
         let mut weighted_gain_sum = 0u32;
         let mut weighted_shift_sum = 0i32;
@@ -156,33 +153,20 @@ pub trait CausalProvenanceSignal {
         let mut ch = 0usize;
         while ch < 4 {
             let axis_on = ((bits >> ch) & 1) != 0;
-            let base_floor = i32::from(stack.liminal.threshold_floor_q7[ch]);
-            let base_gain = i32::from(stack.liminal.aperture_gain_q7[ch]);
-            let ego_floor_bias =
-                branchless_select_i32(ego_active, i32::from(stack.ego.trait_floor_bias_q7[ch]), 0);
-            let ego_gain_bias =
-                branchless_select_i32(ego_active, i32::from(stack.ego.trait_gain_bias_q7[ch]), 0);
-            let eff_floor = (base_floor + ego_floor_bias).clamp(4, 127) as u8;
-            let eff_gain = (base_gain + ego_gain_bias).clamp(16, 127) as u8;
-            let ap_open = ((stack.liminal.active_aperture_mask >> ch) & 1) != 0;
+            let eff_floor = primitives.liminal.threshold_floor_q7[ch].clamp(4, 127);
+            let eff_gain = primitives.liminal.aperture_gain_q7[ch].clamp(16, 127);
+            let ap_open = ((primitives.liminal.active_aperture_mask >> ch) & 1) != 0;
 
             let mut ch_mask = 0u8;
             let mut g = 0usize;
             while g < NUM_STIGMERGIC_GRANULES {
                 let bit = 1u8 << g;
-                let pher = stack.stigmergy.granule_pheromone_q7[g];
-                let in_overlap_core = (stack.stigmergy.overlap_mask & bit) != 0;
-                let in_discovery = (stack.stigmergy.discovery_excursion_mask & bit) != 0;
-                let ego_auto = stack.ego.granule_autonomy_q7[g];
+                let pher = primitives.stigmergy.granule_pheromone_q7[g];
+                let in_overlap_core = (primitives.stigmergy.overlap_mask & bit) != 0;
+                let in_discovery = (primitives.stigmergy.discovery_excursion_mask & bit) != 0;
 
                 let overlap_bonus = branchless_select_u8(in_overlap_core, 24, 0);
-                let ch_accepts_ego_transgress = (ch == 2) | (stack.ego.trait_floor_bias_q7[ch] < 0);
-                let ego_bonus = branchless_select_u8(
-                    ego_trans_pos & ch_accepts_ego_transgress & (ego_auto >= 24),
-                    ego_auto >> 1,
-                    0,
-                );
-                let eff_density = pher.saturating_add(overlap_bonus).saturating_add(ego_bonus);
+                let eff_density = pher.saturating_add(overlap_bonus);
 
                 let req_floor = branchless_select_u8(
                     ch == 2,
@@ -197,27 +181,28 @@ pub trait CausalProvenanceSignal {
             active_granule_mask |= branchless_select_u8(axis_on, ch_mask, 0);
             weighted_gain_sum += branchless_select_u32(axis_on, u32::from(eff_gain), 0);
             weighted_shift_sum +=
-                branchless_select_i32(axis_on, i32::from(stack.liminal.phase_shift_q7[ch]), 0);
+                branchless_select_i32(axis_on, i32::from(primitives.liminal.phase_shift_q7[ch]), 0);
             active_axis_count += u32::from(axis_on);
             ch += 1;
         }
 
         let unattributed = active_axis_count == 0;
-        let has_layer1_mask =
-            (stack.stigmergy.overlap_mask | stack.stigmergy.discovery_excursion_mask) != 0;
-        let fallback_mask = stack.stigmergy.overlap_mask
-            | stack.stigmergy.discovery_excursion_mask
-            | branchless_select_u8(ego_trans_pos | !has_layer1_mask, 0xFF, 0);
+        let has_layer1_mask = (primitives.stigmergy.overlap_mask
+            | primitives.stigmergy.discovery_excursion_mask)
+            != 0;
+        let fallback_mask = primitives.stigmergy.overlap_mask
+            | primitives.stigmergy.discovery_excursion_mask
+            | branchless_select_u8(!has_layer1_mask, 0xFF, 0);
         let out_mask = branchless_select_u8(unattributed, fallback_mask, active_granule_mask);
         let out_gain = match active_axis_count {
-            0 => stack.liminal.aperture_gain_q7[7],
+            0 => primitives.liminal.aperture_gain_q7[7],
             1 => weighted_gain_sum.min(127) as u8,
             2 => (weighted_gain_sum >> 1).min(127) as u8,
             3 => ((weighted_gain_sum * 43) >> 7).min(127) as u8,
             _ => (weighted_gain_sum >> 2).min(127) as u8,
         };
         let out_shift = match active_axis_count {
-            0 => stack.liminal.phase_shift_q7[7],
+            0 => primitives.liminal.phase_shift_q7[7],
             1 => weighted_shift_sum.clamp(-127, 127) as i8,
             2 => (weighted_shift_sum >> 1).clamp(-127, 127) as i8,
             3 => ((weighted_shift_sum * 43) >> 7).clamp(-127, 127) as i8,
@@ -237,8 +222,8 @@ impl<T: CausalProvenanceSignal + ?Sized> CausalProvenanceSignal for &T {
         (**self).causal_anomaly_severity()
     }
     #[inline(always)]
-    fn resolve_dynamic_core_aperture(&self, stack: &CoreStateStack) -> (u8, u8, i8) {
-        (**self).resolve_dynamic_core_aperture(stack)
+    fn resolve_dynamic_core_aperture(&self, primitives: &CorePrimitiveState) -> (u8, u8, i8) {
+        (**self).resolve_dynamic_core_aperture(primitives)
     }
 }
 

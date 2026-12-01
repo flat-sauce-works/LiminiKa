@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use liminika_core::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState};
+use liminika_core::drivers::{DistortionTension, EgoSymmetryConfig, EnvelopeBounds, EnvelopeState};
 use liminika_core::foundation::{ComposedPhaseDeltas64, Pod};
 use liminika_core::liminal::{
     BoundaryPulse, LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION,
@@ -280,6 +280,7 @@ pub struct HostSpaceRuntime {
     board: CompositeSpaceBoard,
     envelope_bounds: EnvelopeBounds,
     envelope_state: EnvelopeState,
+    distortion_tension: DistortionTension,
     detached_local: bool,
 }
 
@@ -312,6 +313,7 @@ impl HostSpaceRuntime {
             board,
             envelope_bounds: EnvelopeBounds::new(),
             envelope_state: EnvelopeState::new(),
+            distortion_tension: DistortionTension::default(),
             detached_local: false,
         })
     }
@@ -331,6 +333,7 @@ impl HostSpaceRuntime {
             board,
             envelope_bounds: self.envelope_bounds,
             envelope_state: EnvelopeState::new(),
+            distortion_tension: DistortionTension::default(),
             detached_local: self.detached_local,
         })
     }
@@ -358,6 +361,7 @@ impl HostSpaceRuntime {
             board,
             envelope_bounds: self.envelope_bounds,
             envelope_state: EnvelopeState::new(),
+            distortion_tension: DistortionTension::default(),
             detached_local: true,
         })
     }
@@ -405,6 +409,7 @@ impl HostSpaceRuntime {
             board,
             envelope_bounds: self.envelope_bounds,
             envelope_state: EnvelopeState::new(),
+            distortion_tension: DistortionTension::default(),
             detached_local: self.detached_local,
         })
     }
@@ -444,6 +449,13 @@ impl HostSpaceRuntime {
         &self.envelope_state
     }
 
+    /// Returns the live [`DistortionTension`] controller mediating Ego/Envelope homeostasis.
+    #[inline]
+    #[must_use]
+    pub const fn distortion_tension(&self) -> &DistortionTension {
+        &self.distortion_tension
+    }
+
     /// Updates [`EnvelopeBounds`] after validating numeric invariants.
     ///
     /// # Errors
@@ -456,10 +468,12 @@ impl HostSpaceRuntime {
         Ok(())
     }
 
-    /// Resets transient pulse slots and `EnvelopeState` while preserving permanent pin floors.
+    /// Resets transient pulse slots, `EnvelopeState`, and `DistortionTension` while preserving
+    /// permanent pin floors.
     pub fn reset_board_and_envelope(&mut self) {
         self.board.reset_pulses();
         self.envelope_state.reset_preserving_pin_floor();
+        self.distortion_tension = DistortionTension::default();
     }
 
     /// Resolves a slot index (`0..space_count`) by its declared `.lmnk` name.
@@ -526,6 +540,7 @@ impl HostSpaceRuntime {
                 ego_cfg,
                 &self.envelope_bounds,
                 &mut self.envelope_state,
+                Some(&mut self.distortion_tension),
             )
             .map_err(SpaceRuntimeError::SpaceMap)
     }

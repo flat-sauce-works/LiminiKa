@@ -116,10 +116,6 @@ impl AttractorRecallProjection for OwnedAttractorRecall {
         self.top2_fact_score
     }
     #[inline]
-    fn top1_persona_score(&self) -> f32 {
-        self.top1_persona_score
-    }
-    #[inline]
     fn guard_conflict_margin(&self) -> f32 {
         self.guard_conflict_margin
     }

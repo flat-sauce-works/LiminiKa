@@ -12,7 +12,7 @@ use crate::foundation::{
     TAG_ACTION_MODE_MASK, TaggedPtr, branchless_clamp_f32, branchless_flush_subnormal_f32,
     branchless_lerp_f32, branchless_max_f32, branchless_min_f32, branchless_rad_to_phase_step_u8,
     branchless_relu_f32, coherence_from_word_arrays_with_both_uniform_flags_64,
-    fast_inv_pos_normal_f32, is_word_array_uniform_64, pack_action_slot_tag, swar_q7_avg_round_x8,
+    fast_inv_pos_normal_f32, is_word_array_uniform_64, pack_action_slot_tag,
     swar_q7_circular_add_x8, swar_q7_mean_i8_from_words_64,
     swar_q7_mean_i8_from_words_with_uniform_flag_64, swar_q7_scale_le128_with_bias_x8,
     swar_slerp_words_with_uniform_flag_64, swar_words_equal_64, swar_words_nonzero_64,
@@ -24,11 +24,10 @@ use crate::liminal::{
     branchless_select_u8, branchless_select_u32, branchless_select_u64,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::horizon::EpistemicHorizonReading;
 use crate::stigmergy::{
-    ATTRACTOR_SLOT_SYSTEM_BASELINE, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
-    StigmergicFragmentEnsembleReport,
+    ATTRACTOR_SLOT_SYSTEM_BASELINE, CorePrimitiveState, MAX_ATTRACTOR_PULL_FORCE,
+    OverlapDiscoveryReport, StigmergicFragmentEnsembleReport,
 };
 
 /// **The Single Composite Manifold Gateway Trait (`ManifoldGatewaySignal: CausalProvenanceSignal`)**.
@@ -92,50 +91,44 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
         fold_gateway_slice_with_query_words_core(slice, None)
     }
 
-    /// Evaluates this signal through its live dynamic cognitive aperture against all three core
-    /// layers (`Liminal` + `Stigmergic` + `Ego`) prior to final frame synthesis, gating out-of-window
-    /// SWAR granules and applying in-place three-layer Ego modulation.
+    /// Evaluates this signal through its live dynamic cognitive aperture against both foundational
+    /// core primitives (`Liminal` + `Stigmergic`) prior to final frame synthesis, gating
+    /// out-of-window SWAR granules and applying in-place modulation.
     #[inline]
     fn synthesize_gateway_with_core_layers(
         &self,
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut frame = self.synthesize_gateway_with_aperture_from_stack(stack);
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut frame,
-        );
+        let mut frame = self.synthesize_gateway_with_aperture_from_primitives(primitives);
+        primitives.modulate_gateway_frame_branchless(&mut frame, horizon, overlap_report);
         let out_words = *frame.phase_words_ref();
         (frame, out_words)
     }
 
     /// Read-only counterpart to [`Self::synthesize_gateway_with_core_layers`] for per-layer
-    /// Hot-Path RoPE steering: resolves the dynamic trait cognitive aperture and modulates `frame`
-    /// across all three core layers (`Liminal` + `Stigmergic` + `Ego`) without mutating `stack`.
+    /// Hot-Path RoPE steering.
     #[inline]
     fn synthesize_gateway_with_core_layers_readonly(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut frame = self.synthesize_gateway_with_aperture_from_stack(stack);
-        stack.modulate_gateway_frame_with_ego_readonly(delta, horizon, overlap_report, &mut frame);
-        let out_words = *frame.phase_words_ref();
-        (frame, out_words)
+        self.synthesize_gateway_with_core_layers(primitives, delta, horizon, overlap_report)
     }
 
-    /// Shared helper resolving `self`'s dynamic cognitive aperture against `stack` and shaping
+    /// Shared helper resolving `self`'s dynamic cognitive aperture against `primitives` and shaping
     /// the base synthesized [`GatewayFrame`].
     #[inline(always)]
-    fn synthesize_gateway_with_aperture_from_stack(&self, stack: &CoreStateStack) -> GatewayFrame {
-        let (dyn_mask, dyn_gain_q7, dyn_shift_q7) = self.resolve_dynamic_core_aperture(stack);
+    fn synthesize_gateway_with_aperture_from_primitives(
+        &self,
+        primitives: &CorePrimitiveState,
+    ) -> GatewayFrame {
+        let (dyn_mask, dyn_gain_q7, dyn_shift_q7) = self.resolve_dynamic_core_aperture(primitives);
         let (mut frame, mut words) = self.synthesize_gateway_frame_with_words();
         apply_dynamic_aperture_to_frame_and_words(
             &mut frame,
@@ -148,61 +141,48 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
     }
 
     /// Dynamically routes and combines `self` (`A`) and `other` (`B`) across the 8 SWAR granules
-    /// according to their live core-layer cognitive apertures:
+    /// according to their live core-primitive cognitive apertures:
     /// - `mask_a & !mask_b`: exclusive routing to `A`
     /// - `!mask_a & mask_b`: exclusive routing to `B`
-    /// - `mask_a & mask_b`: aperture overlap cooperative fusion or Layer 2 Ego conflict tie-breaking
+    /// - `mask_a & mask_b`: aperture overlap cooperative fusion or energy tie-breaking
     /// - `!mask_a & !mask_b`: gated to `Liminal` exterior (`0`)
     #[inline]
     fn combine_pair_with_core_layers<B: ManifoldGatewaySignal + ?Sized>(
         &self,
         other: &B,
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut combined = combine_pair_aperture_frame_pure(self, other, stack);
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut combined,
-        );
+        let mut combined = combine_pair_aperture_frame_pure(self, other, primitives);
+        primitives.modulate_gateway_frame_branchless(&mut combined, horizon, overlap_report);
         let final_words = *combined.phase_words_ref();
         (combined, final_words)
     }
 
     /// Read-only counterpart to [`Self::combine_pair_with_core_layers`] for per-layer
-    /// Hot-Path steering without mutating `stack`.
+    /// Hot-Path steering.
     #[inline]
     fn combine_pair_with_core_layers_readonly<B: ManifoldGatewaySignal + ?Sized>(
         &self,
         other: &B,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        let mut combined = combine_pair_aperture_frame_pure(self, other, stack);
-        stack.modulate_gateway_frame_with_ego_readonly(
-            delta,
-            horizon,
-            overlap_report,
-            &mut combined,
-        );
-        let final_words = *combined.phase_words_ref();
-        (combined, final_words)
+        self.combine_pair_with_core_layers(other, primitives, delta, horizon, overlap_report)
     }
 
     /// Aggregates a slice of fragmented signal experts (`fragments`) across the 8 SWAR granules
-    /// using per-fragment dynamic core apertures, quorum agreement amplification, Layer 0
-    /// uncertainty damping, and Layer 2 Ego tie-breaking (`0` heap allocations).
+    /// using per-fragment dynamic core apertures, quorum agreement amplification, and Layer 0
+    /// uncertainty damping (`0` heap allocations).
     #[inline]
     fn synthesize_fragment_ensemble_with_core_layers(
         fragments: &[Self],
-        stack: &mut CoreStateStack,
-        delta: &LiminalBoundaryDelta,
+        primitives: &CorePrimitiveState,
+        _delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (
@@ -251,7 +231,7 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
                 continue;
             }
             let (frag_mask, frag_gain_q7, frag_shift_q7) =
-                frag.resolve_dynamic_core_aperture(stack);
+                frag.resolve_dynamic_core_aperture(primitives);
             let (f, fw) = frag.synthesize_gateway_ensemble_item();
             let raw_e = branchless_flush_subnormal_f32(branchless_relu_f32(f.effective_energy));
             let f_e = raw_e * ((f32::from(frag_gain_q7) + 32.0) * (1.0 / 128.0));
@@ -322,11 +302,9 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
             idx += 1;
         }
 
-        let ego_active = stack.ego.is_active();
         let mut out_words = [0u64; NUM_STIGMERGIC_GRANULES];
         let mut quorum_agreed_mask = 0u8;
         let mut split_contested_mask = 0u8;
-        let mut ego_tiebreak_mask = 0u8;
         let mut consensus_energy = 0.0_f32;
         let mut active_granule_mask = 0u8;
 
@@ -345,36 +323,20 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
             quorum_agreed_mask |= branchless_select_u8(agreed, bit, 0);
             split_contested_mask |= branchless_select_u8(contested, bit, 0);
 
-            let ego_can_break = ego_active & (stack.ego.granule_autonomy_q7[g] >= 16);
-            let ego_tie = contested & ego_can_break;
-            ego_tiebreak_mask |= branchless_select_u8(ego_tie, bit, 0);
-
-            let ego_pref_pos = stack.ego.preferred_granule_phase_q7[g] >= 0;
             let e_pref_pos = pos_energy[g] >= neg_energy[g];
-            let choose_pos = branchless_select_u8(
-                contested,
-                branchless_select_u8(ego_can_break, u8::from(ego_pref_pos), u8::from(e_pref_pos)),
-                u8::from((pv > nv) | ((pv == nv) & e_pref_pos)),
-            ) != 0;
+            let choose_pos = (pv > nv) | ((pv == nv) & e_pref_pos);
 
             let chosen_w = branchless_select_u64(choose_pos, pos_words[g], neg_words[g]);
-            let ego_word = (stack.ego.preferred_granule_phase_q7[g] as u8 as u64)
-                .wrapping_mul(SWAR_SPLAT_BYTE_64);
             let damped_contested = swar_q7_scale_le128_with_bias_x8(
                 chosen_w,
                 64,
                 64u64.wrapping_mul(SWAR_SPLAT_BYTE_64),
             );
-            let ego_resolved = swar_q7_avg_round_x8(chosen_w, ego_word);
 
             let gw = branchless_select_u64(
                 !has_any,
                 0,
-                branchless_select_u64(
-                    ego_tie,
-                    ego_resolved,
-                    branchless_select_u64(contested, damped_contested, chosen_w),
-                ),
+                branchless_select_u64(contested, damped_contested, chosen_w),
             );
             out_words[g] = gw;
 
@@ -383,7 +345,7 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
             let g_contrib = branchless_select_f32(
                 agreed,
                 win_e * ag_mult,
-                branchless_select_f32(contested & !ego_can_break, win_e * 0.5, win_e),
+                branchless_select_f32(contested, win_e * 0.5, win_e),
             );
             consensus_energy += g_contrib * (1.0 / (NUM_STIGMERGIC_GRANULES as f32));
             g += 1;
@@ -393,10 +355,7 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
         let mut best_slot_score = -1.0_f32;
         let mut s = 0usize;
         while s < MAX_ATTRACTOR_DOMAINS {
-            let mut sc = slot_votes[s];
-            if ego_active {
-                sc += f32::from(stack.ego.slot_affinity_bias_q7[s].max(0)) * (1.0 / 64.0);
-            }
+            let sc = slot_votes[s];
             if sc > best_slot_score {
                 best_slot_score = sc;
                 dom_slot = s as u8;
@@ -431,19 +390,14 @@ pub trait ManifoldGatewaySignal: CausalProvenanceSignal {
         out_frame.tagged_ptr =
             TaggedPtr::pack(out_frame.mapped_section_offset48, ptr_tag, tag_q7).raw();
 
-        stack.intervene_ego_and_modulate_frame_branchless(
-            delta,
-            horizon,
-            overlap_report,
-            &mut out_frame,
-        );
+        primitives.modulate_gateway_frame_branchless(&mut out_frame, horizon, overlap_report);
         let final_words = *out_frame.phase_words_ref();
         let report = StigmergicFragmentEnsembleReport {
             ensemble_consensus_energy: out_frame.effective_energy,
             ensemble_diversity_gain: diversity_gain,
             quorum_agreed_granule_mask: quorum_agreed_mask,
             split_contested_granule_mask: split_contested_mask,
-            ego_tiebreak_granule_mask: ego_tiebreak_mask,
+            ego_tiebreak_granule_mask: 0,
             active_fragment_count: active_frag_count,
             dominant_fragment_slot: out_frame.dominant_slot & ATTRACTOR_SLOT_ID_MASK,
             reserved: [0; 3],
@@ -899,46 +853,51 @@ impl<T: ManifoldGatewaySignal + ?Sized> ManifoldGatewaySignal for &T {
     #[inline]
     fn synthesize_gateway_with_core_layers(
         &self,
-        stack: &mut CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        (**self).synthesize_gateway_with_core_layers(stack, delta, horizon, overlap_report)
+        (**self).synthesize_gateway_with_core_layers(primitives, delta, horizon, overlap_report)
     }
     #[inline]
     fn synthesize_gateway_with_core_layers_readonly(
         &self,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        (**self).synthesize_gateway_with_core_layers_readonly(stack, delta, horizon, overlap_report)
+        (**self).synthesize_gateway_with_core_layers_readonly(
+            primitives,
+            delta,
+            horizon,
+            overlap_report,
+        )
     }
     #[inline]
     fn combine_pair_with_core_layers<B: ManifoldGatewaySignal + ?Sized>(
         &self,
         other: &B,
-        stack: &mut CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
-        (**self).combine_pair_with_core_layers(other, stack, delta, horizon, overlap_report)
+        (**self).combine_pair_with_core_layers(other, primitives, delta, horizon, overlap_report)
     }
     #[inline]
     fn combine_pair_with_core_layers_readonly<B: ManifoldGatewaySignal + ?Sized>(
         &self,
         other: &B,
-        stack: &CoreStateStack,
+        primitives: &CorePrimitiveState,
         delta: &LiminalBoundaryDelta,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
     ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
         (**self).combine_pair_with_core_layers_readonly(
             other,
-            stack,
+            primitives,
             delta,
             horizon,
             overlap_report,

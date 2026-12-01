@@ -33,7 +33,7 @@ const CORE_PRIMITIVE_WORDS: &[&str] = &[
     "EnvelopeState",
     "BoundaryPulse",
     "DistortionTension",
-    "EgoDifferentialNet",
+    "EgoSymmetryConfig",
     "CoreTelemetryBank",
     "StigmergicSubstrate",
     "PhaseAnchorRecord",
@@ -55,9 +55,6 @@ const CRITICAL_RETURN_METHODS: &[&str] = &[
     "prepare_turn",
     "apply_slow_loop_telemetry_epoch",
     "evaluate_slow_loop_telemetry",
-    "evaluate_pframe_chain_branchless",
-    "evaluate_pframe_chain_with_mask_branchless",
-    "evaluate_ego_pframe_chain_mut",
     "step_sandbox_hypothesis_lifecycle",
     "apply_preset_lanes",
     "evaluate_policy",
@@ -93,7 +90,7 @@ const DOWNWARD_SIGNAL_WORDS: &[&str] = &[
     "SpineStepPlan",
     "ComputeDispatchMask",
     "GatewayFrame",
-    "CoreStateStack",
+    "CorePrimitiveState",
     "LacunaPartition8",
     "RecallPolicy",
     "CompiledTokenCorpus",
@@ -110,8 +107,7 @@ const UPWARD_FEEDBACK_WORDS: &[&str] = &[
     "apply_slow_loop_telemetry_epoch",
     "drain_crystallized_anchors",
     "record_step",
-    "sync_core_layers_from_recall",
-    "evaluate_ego_pframe_chain_mut",
+    "sync_core_primitives_from_recall",
     "consolidate_and_evaporate_cold_path",
     "step_sandbox_hypothesis_lifecycle",
     "reinforce_active_circuit_with_bank",
@@ -197,10 +193,15 @@ fn count_float_threshold_cmps(code: &str) -> usize {
                 j += 1;
             }
             if j > d2_start {
+                let d1_all_zero = bytes[d1_start..(d2_start - 1)].iter().all(|&b| b == b'0');
+                let d2_all_zero = bytes[d2_start..j].iter().all(|&b| b == b'0');
                 if code[j..].starts_with("_f32") || code[j..].starts_with("_f64") {
                     j += 4;
                 }
-                count += 1;
+                // Pure sign / non-negativity checks against `0.0` are not tuned heuristic thresholds.
+                if !(d1_all_zero && d2_all_zero) {
+                    count += 1;
+                }
                 i = j;
                 continue;
             }

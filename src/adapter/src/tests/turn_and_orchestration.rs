@@ -142,11 +142,11 @@ fn turn_orchestrator_mock_source_separates_self_ref_and_exterior_and_syncs_circu
     assert_eq!(*adapter.last_lacuna_partition(), partition);
     assert_eq!(plan.layer_steer_mask_override(), Some(0x0000_000C));
     assert_eq!(plan.effective_layer_steer_mask(&adapter), 0x0000_000C);
-    assert_eq!(plan.query_snapshot().top_guard_q7, None);
+    assert!(!plan.is_guard_trap());
     assert!(adapter.active_circuit().is_some());
 
     // 3. Post-turn circuit commit reinforces bank and updates adapter active circuit.
-    TurnOrchestrator::commit_turn_circuit(&mut adapter, &plan, &mut bank, None);
+    TurnOrchestrator::commit_turn_circuit(&mut adapter, &plan, &mut bank);
     assert!(adapter.active_circuit().is_some());
 
     // 4. Preparing a turn without persona_bank clears the active circuit on adapter.
@@ -174,7 +174,7 @@ fn turn_orchestrator_mock_source_separates_self_ref_and_exterior_and_syncs_circu
 }
 
 #[test]
-fn turn_steering_plan_reflection_gate_input_respects_live_entropy_and_lacuna_regions() {
+fn turn_steering_plan_separates_unobserved_lacuna_and_known_unknown_regions() {
     use liminika_core::runtime::{AdaptiveThresholdPolicy, StandardPhaseKvGopCache};
     use liminika_core::stigmergy::StandardCognitiveBank;
 
@@ -234,20 +234,11 @@ fn turn_steering_plan_reflection_gate_input_respects_live_entropy_and_lacuna_reg
     )
     .expect("ood plan");
     assert!(ood_plan.is_unobserved_lacuna());
+    assert!(!ood_plan.is_known_unknown_exterior());
     assert!(!ood_plan.steering_eligible());
 
-    let calm_gate = ood_plan.reflection_gate_input(0.25);
-    assert!(calm_gate.is_unobserved_lacuna);
-    assert!(!calm_gate.has_undigested_known_unknown);
-    assert!((calm_gate.exit_entropy_h_tilde - 0.25).abs() < 1e-6);
-    assert!(!ManifoldReflectionEvaluator.should_trigger_reflection(&calm_gate));
-
-    let spike_gate = ood_plan.reflection_gate_input(0.75);
-    assert!((spike_gate.exit_entropy_h_tilde - 0.75).abs() < 1e-6);
-    assert!(ManifoldReflectionEvaluator.should_trigger_reflection(&spike_gate));
-
-    // Case B: Validated Known Unknown (`O \ S`, `is_known_unknown_exterior = true`) triggers even
-    // under calm live entropy while leaving `self_ref_anchors_per_layer` strictly empty.
+    // Case B: Validated Known Unknown (`O \ S`, `is_known_unknown_exterior = true`) enables
+    // exterior sandbox steering while leaving `self_ref_anchors_per_layer` strictly empty.
     let ext_part =
         evaluate_lacuna_partition_branchless(0x0F, &[64, 64, 0, 0, 80, 0, 0, 0], &[8; 8], 28);
     let ext_source = StaticSource(OwnedAttractorRecall {
@@ -304,15 +295,11 @@ fn turn_steering_plan_reflection_gate_input_respects_live_entropy_and_lacuna_reg
     assert!(ext_plan.has_exterior_sandbox_anchors());
     assert!(ext_plan.self_ref_context().is_empty());
     assert_eq!(ext_plan.exterior_context(), "Known unknown target");
+    assert!((ext_plan.recall_summary().top1_fact_score - 0.31).abs() < 1e-6);
     assert_eq!(
-        ext_plan.query_snapshot().top_guard_q7,
-        Some([19_i8; MAX_ATTENTION_HEADS])
+        ext_plan.exterior_sandbox_anchors_per_layer()[0][0].anchor_id,
+        55
     );
-
-    let ext_gate = ext_plan.reflection_gate_input(0.20);
-    assert!(!ext_gate.is_unobserved_lacuna);
-    assert!(ext_gate.has_undigested_known_unknown);
-    assert!(ManifoldReflectionEvaluator.should_trigger_reflection(&ext_gate));
 }
 
 #[test]
@@ -515,79 +502,6 @@ fn adapter_reanchor_compute_pressure_and_reset_turn_decode_state_preserve_guard_
 }
 
 #[test]
-fn slow_loop_crystallized_anchors_are_captured_in_bounded_fifo_and_drainable() {
-    let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("adapter");
-    adapter.configure_ego_from_preset(LiminalEgoPreset::High);
-    adapter.set_ego_max_hops(3);
-    assert!(adapter.crystallized_anchors().is_empty());
-
-    // Push more than `MAX_CRYSTALLIZED_ANCHOR_BUFFER` epochs with a consolidation-eligible
-    // 3-hop P-Frame node so we verify both live Slow-Loop capture and bounded FIFO eviction.
-    let total_to_crystallize = ModelSteeringAdapter::MAX_CRYSTALLIZED_ANCHOR_BUFFER + 5;
-    for i in 0..total_to_crystallize {
-        let mut node =
-            liminika_core::drivers::DistortionDelta::new_empty((i + 1) as u32, (i + 100) as u32);
-        node.hop_depth = 3;
-        node.reinforce_count = 6;
-        node.gain_q7 = 96;
-        node.pheromone_q7 = 96;
-        node.delta_phase_q7 = [24_i8; 64];
-        node.flags = liminika_core::drivers::DISTORTION_DELTA_FLAG_ACTIVE
-            | liminika_core::drivers::DISTORTION_DELTA_FLAG_BAKED_PHASE_VALID;
-        {
-            let net = adapter.runtime_context_mut().ego_differential_net_mut();
-            net.consolidation_hop_limit = 2;
-            net.set_node(0, node);
-        }
-        // Populate >= 4 telemetry samples so `apply_slow_loop_telemetry_epoch(4)` triggers.
-        let horizon = EpistemicHorizonReading::default();
-        let delta = LiminalBoundaryDelta::default();
-        let overlap = OverlapDiscoveryReport::default();
-        let ego = *adapter.ego_state();
-        for _ in 0..4 {
-            adapter
-                .runtime_context_mut()
-                .telemetry_bank_mut()
-                .record_step(liminika_core::runtime::StepTelemetryInput {
-                    decision: StigmergicActionDecision::FullOrchestration,
-                    horizon: &horizon,
-                    delta: &delta,
-                    overlap: &overlap,
-                    ego: &ego,
-                    entropy_gate_mode: 0,
-                    slid_in_bits: 0,
-                    slid_out_bits: 0,
-                    escalated: false,
-                    qos_throttled: false,
-                });
-        }
-        let adj = adapter.apply_slow_loop_telemetry_epoch(4);
-        assert!(adj.applied, "epoch {i} should apply slow-loop maintenance");
-    }
-
-    let buffered = adapter.crystallized_anchors();
-    assert_eq!(
-        buffered.len(),
-        ModelSteeringAdapter::MAX_CRYSTALLIZED_ANCHOR_BUFFER
-    );
-    // Oldest 5 records (`anchor_ref_id` 100..105) were evicted in FIFO order.
-    assert_eq!(buffered[0].anchor_id, 105);
-    assert_eq!(
-        buffered[buffered.len() - 1].anchor_id,
-        (total_to_crystallize - 1 + 100) as u32
-    );
-    assert!(buffered[0].verify_integrity());
-
-    let drained = adapter.drain_crystallized_anchors();
-    assert_eq!(
-        drained.len(),
-        ModelSteeringAdapter::MAX_CRYSTALLIZED_ANCHOR_BUFFER
-    );
-    assert_eq!(drained[0].anchor_id, 105);
-    assert!(adapter.crystallized_anchors().is_empty());
-}
-
-#[test]
 fn pure_guard_trap_fires_repulsion_escape_with_single_antiphase_rotation_and_no_double_negation() {
     use liminika_core::runtime::ResonantSignalSlice;
     let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("adapter");
@@ -638,12 +552,12 @@ fn pure_guard_trap_fires_repulsion_escape_with_single_antiphase_rotation_and_no_
 
     // Verify core `apply_sys_and_guard_to_pair_frame` path (via `synthesize_gateway_with_core_layers`)
     // emits non-zero anti-phase (`-R`) with positive energy and zero double-negation.
-    let mut stack = *adapter.core_layer_stack();
+    let stack = *adapter.core_primitives();
     let delta = *adapter.runtime_context().last_boundary_delta();
     let horizon = *adapter.last_horizon();
     let overlap = *adapter.last_overlap_report();
     let (core_frame, _) =
-        composite.synthesize_gateway_with_core_layers(&mut stack, &delta, &horizon, &overlap);
+        composite.synthesize_gateway_with_core_layers(&stack, &delta, &horizon, &overlap);
     assert!(core_frame.is_repulsed());
     assert!(
         core_frame.effective_energy >= 0.55,
@@ -1057,29 +971,17 @@ fn short_query_finite_sample_shrinkage_attenuates_loo_contrast_and_two_axis_isol
 }
 
 #[test]
-fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and_drains_fifo() {
+fn adapter_equilibrium_sync_restores_snapshot_preserves_host_pin_floor_and_ego_symmetry() {
     let geom = sample_gqa_partial_rope();
     let mut session1 = ModelSteeringAdapter::new(geom.clone()).expect("session1");
-    session1.configure_ego_from_preset(LiminalEgoPreset::Medium);
+    session1
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xCAFE_BEEF, 64))
+        .expect("configure ego symmetry");
 
-    // Trigger Slow-Loop crystallization into the bounded FIFO buffer.
-    let mut node = liminika_core::drivers::DistortionDelta::new_empty(7, 707);
-    node.hop_depth = 3;
-    node.reinforce_count = 6;
-    node.gain_q7 = 96;
-    node.pheromone_q7 = 96;
-    node.delta_phase_q7 = [32_i8; 64];
-    node.flags = liminika_core::drivers::DISTORTION_DELTA_FLAG_ACTIVE
-        | liminika_core::drivers::DISTORTION_DELTA_FLAG_BAKED_PHASE_VALID;
-    {
-        let net = session1.runtime_context_mut().ego_differential_net_mut();
-        net.consolidation_hop_limit = 2;
-        net.set_node(0, node);
-    }
+    // Populate >= 4 telemetry samples so `apply_slow_loop_telemetry_epoch(4)` triggers.
     let horizon = EpistemicHorizonReading::default();
     let delta = LiminalBoundaryDelta::default();
     let overlap = OverlapDiscoveryReport::default();
-    let ego = *session1.ego_state();
     for _ in 0..4 {
         session1
             .runtime_context_mut()
@@ -1089,7 +991,7 @@ fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and
                 horizon: &horizon,
                 delta: &delta,
                 overlap: &overlap,
-                ego: &ego,
+                ego_intervened: true,
                 entropy_gate_mode: 0,
                 slid_in_bits: 0,
                 slid_out_bits: 0,
@@ -1099,8 +1001,6 @@ fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and
     }
     let adj = session1.apply_slow_loop_telemetry_epoch(4);
     assert!(adj.applied);
-    assert_eq!(session1.crystallized_anchors().len(), 1);
-    assert_eq!(session1.crystallized_anchors()[0].anchor_id, 707);
 
     // Sync into EquilibriumState and persist to .lmnkc.
     let cfg = EquilibriumConfig::default();
@@ -1108,23 +1008,22 @@ fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and
     let report = session1
         .sync_equilibrium_state(&mut eq)
         .expect("sync_equilibrium_state");
-    assert_eq!(report.inserted_anchors, 1);
-    assert!(session1.crystallized_anchors().is_empty());
-    assert!(eq.pager().is_resident(707));
+    assert_eq!(report.inserted_anchors, 0);
     assert!(eq.runtime_snapshot_payload().is_some());
 
-    let lmnkc_bytes = eq.to_lmnkc_bytes(1_774_901_000).expect("to_lmnkc_bytes");
+    let lmnkc_bytes = eq
+        .to_lmnkc_bytes(LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 1_000)
+        .expect("to_lmnkc_bytes");
     let expected_host_pin_floor = session1.envelope().baseline_pinned_compute_mask;
     drop(session1);
 
     // Restore into a completely fresh session2 instance and verify host Envelope pin floor immunity.
     let restored_eq = EquilibriumState::from_lmnkc_bytes(&lmnkc_bytes, cfg).expect("from_lmnkc");
-    assert!(restored_eq.pager().is_resident(707));
     let mut session2 = ModelSteeringAdapter::new(geom).expect("session2");
     // Extra host-side pin bit on session2 must never be cleared by deserialized snapshot.
     session2
         .runtime_context_mut()
-        .apply_host_spine_pin_floor(1_u64 << 10);
+        .apply_host_pin_floor(1_u64 << 10);
     let restored_snap = session2
         .restore_from_equilibrium(&restored_eq)
         .expect("restore_from_equilibrium");
@@ -1138,7 +1037,8 @@ fn adapter_equilibrium_sync_restores_snapshot_preserves_host_spine_pin_floor_and
         0,
         "deserialized snapshot must never weaken host Envelope pin floor"
     );
-    assert!(session2.ego_state().is_active());
+    assert!(session2.ego_symmetry().is_enabled());
+    assert_eq!(session2.ego_symmetry().ego_seed_hash, 0xCAFE_BEEF);
 }
 
 #[test]
@@ -1187,14 +1087,14 @@ fn lmnkp_immutable_source_discipline_survives_multi_gen_equilibrium_and_topology
     let records = vec![
         SourceTextRecord {
             frame_index: 0,
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             role: AttractorRole::Fact,
             text: "LiminiKa keeps core zero-alloc and non-invasive.".to_string(),
             energy: 2.0,
         },
         SourceTextRecord {
             frame_index: 1,
-            timestamp_epoch_sec: 1_774_900_010,
+            timestamp_epoch_sec: LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 10,
             role: AttractorRole::Fact,
             text: "Immutable source truth lives strictly in .lmnkp archives.".to_string(),
             energy: 1.8,
@@ -1255,7 +1155,10 @@ fn lmnkp_immutable_source_discipline_survives_multi_gen_equilibrium_and_topology
         let rep = eq.join(&pulse).expect("eq join");
         assert_eq!(rep.generation, generation);
         let _ = eq
-            .save_lmnkc_to_path(&lmnkc_path, 1_774_900_000 + generation)
+            .save_lmnkc_to_path(
+                &lmnkc_path,
+                LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + generation,
+            )
             .expect("save .lmnkc");
         eq = EquilibriumState::load_lmnkc_from_path(&lmnkc_path, eq_cfg).expect("load .lmnkc");
     }

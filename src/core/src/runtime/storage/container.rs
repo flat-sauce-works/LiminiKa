@@ -570,7 +570,12 @@ impl<'a> LmnkContainerView<'a> {
                 .ok_or(LMNK_ERR_CONTAINER_CORRUPTED)?;
             let entry = LmnkSectionEntry::from_le_bytes(entry_slice)?;
 
-            if entry.length == 0 || entry.flags != 0 {
+            let is_custom_host_section = (0x0100..=0xFEFF).contains(&entry.kind);
+            if entry.length == 0
+                || entry.flags != 0
+                || (!is_custom_host_section
+                    && super::LmnkSectionKind::from_u16(entry.kind).is_none())
+            {
                 return Err(LMNK_ERR_CONTAINER_CORRUPTED);
             }
             let mut prev_idx = 0usize;

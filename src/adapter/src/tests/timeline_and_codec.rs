@@ -1,37 +1,9 @@
 // name: src/adapter/src/tests/timeline_and_codec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Timeline, GOP seek, container codec, and reflection tests.
+//! Timeline, GOP seek, and container codec tests.
 
 use super::*;
-
-#[test]
-fn container_v2_logical_pframe_topology_roundtrip_and_cross_model_rebake() {
-    let mut src_adapter =
-        ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("src adapter");
-    src_adapter.configure_ego_from_preset(LiminalEgoPreset::Medium);
-    let topo = src_adapter.export_logical_pframe_topology();
-    assert_eq!(topo.len(), 3);
-
-    let mut tl = LmnkTimeline::new(LmnkTimeline::geometry_fingerprint(src_adapter.geometry()));
-    tl.set_logical_pframe_topology(topo.clone());
-
-    let encoded = tl.to_bytes();
-    let decoded = LmnkTimeline::from_bytes(&encoded).expect("decode v2");
-    assert_eq!(decoded.logical_pframe_topology(), topo.as_slice());
-
-    let mut alt_geom = sample_gqa_partial_rope();
-    alt_geom.head_dim = 128;
-    alt_geom.rotary_dim = 128;
-    let mut alt_adapter = ModelSteeringAdapter::new(alt_geom).expect("alt adapter");
-    alt_adapter.bake_logical_pframe_topology(decoded.logical_pframe_topology());
-    assert_eq!(
-        alt_adapter.ego_differential_net().active_node_mask & 0x07,
-        0x07
-    );
-    assert!(alt_adapter.ego_differential_net().is_node_baked_active(0));
-    assert!(alt_adapter.ego_differential_net().is_node_baked_active(2));
-}
 
 #[test]
 fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
@@ -40,8 +12,10 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
     use liminika_core::stigmergy::OverlapDiscoveryReport;
 
     let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("init");
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Low);
-    adapter.adapt_core_layers(
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0x1234, 64))
+        .expect("configure ego symmetry");
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 1.0,
             peak_positive_affinity: 1.0,
@@ -131,7 +105,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
 
     // Calm non-guard recall must preserve baseline head/tail pins without clearing to 0.
     let _ = adapter
-        .sync_core_layers_from_recall(&calm_recall, None)
+        .sync_core_primitives_from_recall(&calm_recall, None)
         .expect("sync calm recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -178,7 +152,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
         ..calm_recall.clone()
     };
     let _ = adapter
-        .sync_core_layers_from_recall(&guard_recall, None)
+        .sync_core_primitives_from_recall(&guard_recall, None)
         .expect("sync guard recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -188,7 +162,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
     assert!(!adapter.evaluate_whole_token_bypass(calm_obs, &mut d_guard));
 
     let _ = adapter
-        .sync_core_layers_from_recall(&calm_recall, None)
+        .sync_core_primitives_from_recall(&calm_recall, None)
         .expect("sync calm recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -206,10 +180,10 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
 }
 
 #[test]
-fn adapter_embeds_boxed_runtime_context_with_drop_and_spine_pin_floor() {
+fn adapter_embeds_boxed_runtime_context_with_drop_and_host_pin_floor() {
     use liminika_core::runtime::RuntimeContext;
 
-    assert_eq!(core::mem::size_of::<RuntimeContext>(), 5248);
+    assert_eq!(core::mem::size_of::<RuntimeContext>(), 4224);
     assert_eq!(core::mem::align_of::<RuntimeContext>(), 64);
     assert!(!core::mem::needs_drop::<RuntimeContext>());
     assert!(core::mem::needs_drop::<ModelSteeringAdapter>());
@@ -227,11 +201,11 @@ fn adapter_embeds_boxed_runtime_context_with_drop_and_spine_pin_floor() {
         adapter.runtime_context().envelope().pinned_compute_mask
     );
 
-    // Verify `apply_host_spine_pin_floor` is enforced monotonically on the embedded context.
+    // Verify `apply_host_pin_floor` is enforced monotonically on the embedded context.
     adapter.runtime_context_mut().set_baseline_pin_mask(0);
     adapter
         .runtime_context_mut()
-        .apply_host_spine_pin_floor(baseline_pins);
+        .apply_host_pin_floor(baseline_pins);
     assert_eq!(
         adapter.runtime_context().envelope().pinned_compute_mask,
         baseline_pins
@@ -363,7 +337,7 @@ fn adapter_transient_guard_relaxation_and_closed_loop_reescalation() {
     // Slide in CoherenceHorizonGuardSlot so static `guard_slot_slid_in && conflict_severity > 0.25`
     // is active alongside `turn_guard_active` without activating `RepulsionEscape` (verifies Trap-2 resolution).
     let _ = adapter
-        .sync_core_layers_from_recall(&guard_recall, None)
+        .sync_core_primitives_from_recall(&guard_recall, None)
         .expect("sync guard recall");
     let mut trail = lmnk_pointer_trail_t::default();
     let sig = ObjectiveFact::new([18i8; 64], 1.5, 0, 1);
@@ -479,7 +453,7 @@ fn adapter_transient_guard_relaxation_and_closed_loop_reescalation() {
         ..guard_recall
     };
     let _ = adapter
-        .sync_core_layers_from_recall(&repulse_recall, None)
+        .sync_core_primitives_from_recall(&repulse_recall, None)
         .expect("sync repulse recall");
     let _ = adapter
         .orchestrate_layer_rope_with_substrate(
@@ -747,7 +721,7 @@ fn guard_repulsion_boundary_writes_nonzero_antiphase_to_auto_repulsion_lane() {
     assert!(recall.gateway_frame.phase_deltas.iter().any(|&v| v != 0));
 
     let _ = adapter
-        .sync_core_layers_from_recall(&recall, None)
+        .sync_core_primitives_from_recall(&recall, None)
         .expect("sync recall");
     let rep_mask = adapter.substrate().repulsion_lane_mask();
     assert_ne!(
@@ -762,9 +736,8 @@ fn guard_repulsion_boundary_writes_nonzero_antiphase_to_auto_repulsion_lane() {
         "auto_repulsion lane must store non-zero anti-phase `-guard` without double negation"
     );
 
-    // TrajectoryManifoldSnapshot::from_recall captures observed `top_guard_q7` directly.
-    let snap = TrajectoryManifoldSnapshot::from_recall(&recall);
-    assert_eq!(snap.top_guard_q7, Some(guard_q7));
+    // Observed `top_guard` retains the positive guard pole directly.
+    assert_eq!(recall.top_guard.unwrap().0.per_layer_q7[0], guard_q7);
 }
 
 #[test]

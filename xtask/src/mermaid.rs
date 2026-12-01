@@ -209,7 +209,10 @@ pub fn render_mermaid(core_src: &Path) -> String {
         ),
         format!(
             "        L3_ego[\"{}\"]",
-            node_label("drivers::ego", "drivers/ego (Intent & EgoDifferentialNet)")
+            node_label(
+                "drivers::ego",
+                "drivers/ego (EgoSymmetryConfig & DistortionTension)"
+            )
         ),
         format!(
             "        L3_envelope[\"{}\"]",
@@ -649,10 +652,7 @@ pub fn collect_liminal_map_metrics(core_src: &Path) -> LiminalMapMetrics {
                 ) {
                     m.exterior_sandbox_refs += 1;
                 }
-                if matches!(
-                    ident,
-                    "DistortionDelta" | "EgoDifferentialNet" | "DistortionTension"
-                ) {
+                if matches!(ident, "EgoSymmetryConfig" | "DistortionTension") {
                     m.pframe_ego_refs += 1;
                 }
                 if matches!(
@@ -707,7 +707,7 @@ pub fn render_liminal_map(core_src: &Path) -> String {
             m.active_concretion_refs
         ),
         format!(
-            "        CON_EGO[\"EgoDifferentialNet P-Frame + DistortionTension ({} refs)\"]",
+            "        CON_EGO[\"EgoSymmetryConfig + DistortionTension ({} refs)\"]",
             m.pframe_ego_refs
         ),
         format!(
@@ -746,9 +746,9 @@ pub fn render_liminal_map(core_src: &Path) -> String {
             concat!(
                 "| `Indivisible(Grounded)` I-Frame `PhaseAnchorRecord` | ",
                 "`seal` / `rescope_from_boundary` / `CORE_TOPOLOGY` | ",
-                "`EgoDifferentialNet` P-Frame `DistortionDelta` | ",
-                "{} grounded refs <-> {} P-Frame/tension refs | ",
-                "`pframe_chain_evals`, `pframe_total_hops`, `ego.intervention_count` |"
+                "`EgoSymmetryConfig` + `DistortionTension` | ",
+                "{} grounded refs <-> {} ego/tension refs | ",
+                "`ego.intervention_count`, `immediate_tension_damps`, `slow_tension_excites` |"
             ),
             m.grounded_iframe_refs, m.pframe_ego_refs
         ),

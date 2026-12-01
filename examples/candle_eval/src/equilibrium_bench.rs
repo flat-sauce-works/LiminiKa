@@ -242,7 +242,6 @@ pub(crate) fn run_equilibrium_benchmark(
     // Step 1: Session 1 live turn + EquilibriumState + .lmnkc persist
     // ------------------------------------------------------------------
     let mut session1 = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    session1.set_ego_max_hops(cli.ego_max_hops);
     session1.set_guard_hold_tokens(cli.guard_hold_tokens);
     session1.set_layer_rope_mask(active_layer_mask);
     apply_ego_mode(&mut session1, &cli.ego_mode);
@@ -293,9 +292,13 @@ pub(crate) fn run_equilibrium_benchmark(
     eq.insert_anchor(ext_anchor, Lacuna::Exterior, false)?;
 
     let sync_report = session1.sync_equilibrium_state(&mut eq)?;
-    let lmnkc_written = eq.save_lmnkc_to_path(&lmnkc_path, 1_774_900_001)?;
+    let lmnkc_written = eq.save_lmnkc_to_path(
+        &lmnkc_path,
+        liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 1,
+    )?;
     let s1_pin_mask = session1.envelope().baseline_pinned_compute_mask;
-    let s1_ego_hash = session1.ego_state().ego_signature_hash;
+    let s1_ego_hash = session1.ego_symmetry().ego_seed_hash;
+    let s1_ego_enabled = session1.ego_symmetry().is_enabled();
     let s1_resident_ids: Vec<u32> = eq
         .pager()
         .resident_entries()
@@ -350,7 +353,9 @@ pub(crate) fn run_equilibrium_benchmark(
         pulse.insert_anchor(core_pulse_rec, Lacuna::SelfRef, false)?;
         let rep = eq_100.join(&pulse)?;
         evap_total += rep.evaporated_anchors;
-        let bytes = eq_100.to_lmnkc_bytes(1_774_900_100 + generation)?;
+        let bytes = eq_100.to_lmnkc_bytes(
+            liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 100 + generation,
+        )?;
         max_gen_bytes = max_gen_bytes.max(bytes.len());
         eq_100 = EquilibriumState::from_lmnkc_bytes(&bytes, eq_cfg)?;
     }
@@ -393,7 +398,6 @@ pub(crate) fn run_equilibrium_benchmark(
     // ------------------------------------------------------------------
     let mut restored_eq = EquilibriumState::load_lmnkc_from_path(&lmnkc_path, eq_cfg)?;
     let mut session2 = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    session2.set_ego_max_hops(cli.ego_max_hops);
     session2.set_guard_hold_tokens(cli.guard_hold_tokens);
     session2.set_layer_rope_mask(active_layer_mask);
     let snap_restored = session2.restore_from_equilibrium(&restored_eq)?;
@@ -401,7 +405,8 @@ pub(crate) fn run_equilibrium_benchmark(
 
     let s2_pin_mask = session2.envelope().baseline_pinned_compute_mask;
     let pin_floor_intact = (s2_pin_mask & s1_pin_mask) == s1_pin_mask;
-    let ego_restored = session2.ego_state().ego_signature_hash == s1_ego_hash;
+    let ego_restored = session2.ego_symmetry().ego_seed_hash == s1_ego_hash
+        && session2.ego_symmetry().is_enabled() == s1_ego_enabled;
     let s2_resident_ids: Vec<u32> = restored_eq
         .pager()
         .resident_entries()
@@ -549,7 +554,7 @@ pub(crate) fn run_equilibrium_benchmark(
     let sub_records = vec![
         SourceTextRecord {
             frame_index: 0,
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             role: AttractorRole::Fact,
             text: "GCSO stands for Geometric Cellular Sheaf Orchestrator.".to_string(),
             energy: 2.0,

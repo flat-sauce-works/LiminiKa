@@ -15,7 +15,7 @@ use liminika_adapter::{
     SubtitleActivationEncoder, format_package_manifest_json, validate_archive_relative_path,
     verify_lmnkc_integrity, verify_lmnkp_integrity,
 };
-use liminika_core::drivers::LiminalEgoPreset;
+use liminika_core::drivers::EgoSymmetryConfig;
 use liminika_core::foundation::compute_crc32_ieee;
 use liminika_core::liminal::{Lacuna, MAX_ATTENTION_HEADS};
 use liminika_core::runtime::{
@@ -120,9 +120,14 @@ fn build_valid_equilibrium_seeds() -> (Vec<u8>, Vec<u8>, SigningKeyPair) {
     eq.insert_anchor(rec, Lacuna::SelfRef, true)
         .expect("insert anchor");
 
-    let unsigned = eq.to_lmnkc_bytes(1_774_900_000).expect("unsigned lmnkc");
+    let unsigned = eq
+        .to_lmnkc_bytes(liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC)
+        .expect("unsigned lmnkc");
     let signed = eq
-        .to_signed_lmnkc_bytes(1_774_900_000, &keypair)
+        .to_signed_lmnkc_bytes(
+            liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
+            &keypair,
+        )
         .expect("signed lmnkc");
     (unsigned, signed, keypair)
 }
@@ -621,7 +626,9 @@ fn build_valid_timeline_v2_seed() -> Vec<u8> {
         layer_rope_mask: 0x0F,
     };
     let mut adapter = ModelSteeringAdapter::new(geom.clone()).expect("adapter");
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Medium);
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xF00D_1234, 64))
+        .expect("configure ego symmetry");
     let policy = RecallPolicy::default();
     let detector = AdaptiveGopCutDetector::default();
     let mut encoder = DeterministicDummyEncoder {
@@ -658,9 +665,8 @@ fn build_valid_timeline_v2_seed() -> Vec<u8> {
         centroid_layers: &[],
         up_to_frame: None,
     };
-    let (mut timeline, _) =
+    let (timeline, _) =
         LmnkTimeline::bake_from_subtitle_records(&records, &ctx, &mut encoder).expect("bake");
-    timeline.set_logical_pframe_topology(adapter.export_logical_pframe_topology());
     timeline
         .to_container_bytes(LMNK_CONTAINER_FLAG_COMPILED_CACHE)
         .expect("serialize timeline v2")

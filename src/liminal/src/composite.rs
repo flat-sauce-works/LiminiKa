@@ -58,7 +58,7 @@ pub const RESTRICT_LOCAL_ONLY: u8 = 1 << 0;
 pub const RESTRICT_NO_EGRESS: u8 = 1 << 1;
 /// Monotonic restriction bit `2`: space content is immutable and rejects incoming mutations.
 pub const RESTRICT_IMMUTABLE: u8 = 1 << 2;
-/// Monotonic restriction bit `3`: space is host-pinned against Ego pull/reject overrides.
+/// Monotonic restriction bit `3`: space is host-pinned against Ego reject overrides (`Pull` remains allowed).
 pub const RESTRICT_PINNED: u8 = 1 << 3;
 /// Monotonic restriction bit `4`: space and derived artifacts cannot be persisted to disk.
 pub const RESTRICT_EPHEMERAL: u8 = 1 << 4;

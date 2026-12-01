@@ -181,7 +181,7 @@ fn test_online_toroidal_kmeans_dp_means_consolidation_and_unified_container_view
             bloom: Some(&bloom),
             ledger: Some(&ledger),
             provenance_reports: &[],
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
         },
         &mut container_buf.data,
     )
@@ -197,7 +197,7 @@ fn test_online_toroidal_kmeans_dp_means_consolidation_and_unified_container_view
             bloom: Some(&bloom),
             ledger: Some(&ledger),
             provenance_reports: &reports_arr,
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
         },
         &mut container_buf.data,
     )
@@ -504,21 +504,7 @@ fn test_synaptic_transitions_cross_trajectory_and_adaptive_cascade() {
     assert!(p_td > p_bu);
     assert!(p_vel < 0);
 
-    // 2. Cross-trajectory activation catches omitted decomposition in a shallow draft.
-    let mut shallow_draft = CognitiveTrajectoryLedger::new();
-    shallow_draft.push_step(CognitiveStepOp::pack(
-        StigmergicScaleGranularity::MacroCoalition,
-        CognitiveOpKind::Observe,
-        3,
-    ));
-    let q_words = load_q7_words_64(&[24i8; MAX_ATTENTION_HEADS]);
-    let d_words = load_q7_words_64(&[20i8; MAX_ATTENTION_HEADS]);
-    let cross =
-        peel_streak.evaluate_cross_trajectory_activation(&shallow_draft, &q_words, &d_words);
-    assert_eq!(cross.op_kind(), CognitiveOpKind::DecomposePeel);
-    assert!(cross.peel_gate_q7 >= 80);
-
-    // 3. Adaptive early-exit skips redundant deeper layers when residual energy is low and
+    // 2. Adaptive early-exit skips redundant deeper layers when residual energy is low and
     //    fuse_gate_q7 is already saturated.
     let mut substrate = crate::stigmergy::substrate::StigmergicSubstrate::new();
     let mut early_slot = LedgerSlot::default();

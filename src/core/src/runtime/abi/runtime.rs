@@ -332,6 +332,30 @@ pub unsafe extern "C" fn lmnk_context_configure_policy(
             None
         };
 
+        let candidate_ego = if (pol.flags & LMNK_POLICY_FLAG_EGO) != 0 {
+            if (pol.ego_config_flags & !EGO_SYMMETRY_KNOWN_FLAGS) != 0
+                || pol.ego_requested_scale_q7 > 127
+                || pol.ego_repulse_center_q7 > 127
+                || pol.ego_min_conflict_delta_q7 > 127
+                || pol.reserved != [0; 1]
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            let cur = *ctx.ego_symmetry();
+            Some(EgoSymmetryConfig {
+                ego_seed_hash: pol.ego_seed_hash,
+                requested_scale_q7: pol.ego_requested_scale_q7,
+                repulse_center_q7: pol.ego_repulse_center_q7,
+                min_conflict_delta_q7: pol.ego_min_conflict_delta_q7,
+                immutable_bonus_q7: cur.immutable_bonus_q7,
+                external_io_penalty_q7: cur.external_io_penalty_q7,
+                config_flags: pol.ego_config_flags,
+                reserved: [0; 6],
+            })
+        } else {
+            None
+        };
+
         if (pol.flags & LMNK_POLICY_FLAG_SPINE) != 0 {
             ctx.configure_spine(
                 pol.baseline_pinned_compute_mask,
@@ -350,6 +374,9 @@ pub unsafe extern "C" fn lmnk_context_configure_policy(
         }
         if let Some(bounds) = candidate_bounds {
             ctx.configure_envelope_bounds(bounds)?;
+        }
+        if let Some(ego_cfg) = candidate_ego {
+            ctx.configure_ego_symmetry(ego_cfg)?;
         }
         Ok(LMNK_OK)
     })
@@ -475,6 +502,8 @@ pub unsafe extern "C" fn lmnk_context_get_state(
         let spine = ctx.system_spine();
         let envelope = ctx.envelope();
         let pool = ctx.compute_pool();
+        let tension = ctx.distortion_tension();
+        let pulse = ctx.last_boundary_pulse();
         *out = lmnk_runtime_state_view_t {
             struct_size: size_of::<lmnk_runtime_state_view_t>() as u32,
             control_flags: spine.control_flags,
@@ -496,7 +525,12 @@ pub unsafe extern "C" fn lmnk_context_get_state(
             envelope_baseline_pressure_q15: envelope.baseline_pressure_q15,
             envelope_lock_flags: envelope.lock_flags(),
             envelope_ema_resume_dwell: envelope.ema_resume_dwell,
-            reserved: [0; 8],
+            ego_tension_q7: tension.tension_q7,
+            effective_ego_scale_q7: tension.effective_ego_scale_q7,
+            ego_tension_state_code: tension.state_code,
+            last_pulse_trigger_code: pulse.trigger_code,
+            last_pulse_flags: pulse.pulse_flags,
+            reserved: [0; 2],
         };
         Ok(LMNK_OK)
     })

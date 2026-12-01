@@ -162,7 +162,8 @@ pub struct TokenBypassObservation {
     pub repulsion_active: u8,
     /// Non-zero when exit logit entropy surged above baseline threshold.
     pub exit_entropy_rising: u8,
-    /// Non-zero when active `EgoDifferentialNet` requires boundary modulation on this token.
+    /// Non-zero when observed Ego counter-rational intervention or passive excitation requires
+    /// boundary modulation on this token.
     pub ego_active_boundary: u8,
     /// Minimum consecutive calm decode tokens required before re-engaging whole-token bypass (`>= 1`).
     pub min_calm_dwell: u8,

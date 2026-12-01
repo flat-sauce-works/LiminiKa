@@ -249,7 +249,6 @@ fn run_axis1_persistent_kv_drift(
     rt.adapter.reset_horizon_and_core_state();
     rt.adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     rt.adapter.reanchor_compute_pressure(8192);
-    rt.adapter.set_ego_max_hops(cli.ego_max_hops);
     apply_ego_mode(rt.adapter, &cli.ego_mode);
 
     let layer_mask_override = cli.resolve_layer_mask_override(rt.cfg.num_hidden_layers);

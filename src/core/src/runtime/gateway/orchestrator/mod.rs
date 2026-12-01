@@ -5,7 +5,7 @@
 //! [`SubstrateGatewayExt`], [`ScaleLayerOrchestrator`], [`HybridScaleCircuit`], and [`StigmergicScaleLayer`]).
 
 use super::*;
-use crate::drivers::{DistortionTension, EgoDifferentialNet, EnvelopeState};
+use crate::drivers::{DistortionTension, EnvelopeState};
 use crate::foundation::{
     ACTION_MODE_LAYER_SKIP, ACTION_MODE_PHASE_REPULSE, ACTION_MODE_SUBHEAD_ROUTE,
     ATTRACTOR_SLOT_ID_MASK, AlignedBuffer16, AlignedSlice16, AlignedSlice32, AlignedSliceMut32,
@@ -23,11 +23,11 @@ use crate::liminal::{
     NUM_STIGMERGIC_GRANULES, Scoped, branchless_select_u8, branchless_select_u32,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::horizon::EpistemicHorizonReading;
 use crate::stigmergy::{
-    CognitiveTrajectoryLedger, ContrastivePhaseBloomFilter, LEDGER_FLAG_COGNITIVE_TRAJECTORY,
-    LEDGER_METRIC_FAST_PATH_HIT, LEDGER_METRIC_LAYER_SKIP_COMPENSATED, LEDGER_METRIC_PHASE_STEERED,
+    CognitiveTrajectoryLedger, ContrastivePhaseBloomFilter, CorePrimitiveState,
+    LEDGER_FLAG_COGNITIVE_TRAJECTORY, LEDGER_METRIC_FAST_PATH_HIT,
+    LEDGER_METRIC_LAYER_SKIP_COMPENSATED, LEDGER_METRIC_PHASE_STEERED,
     LEDGER_METRIC_RANK1_INJECTED, LEDGER_METRIC_REPULSION_APPLIED,
     LEDGER_METRIC_SLOT_SYNERGY_ACTIVE, LedgerSlot, MAX_ATTRACTOR_PULL_FORCE,
     MAX_STIGMERGIC_DENSITY, OverlapDiscoveryReport, PhaseDeltaSlice, PhaseSteeringActiveExt,
@@ -273,8 +273,8 @@ pub(super) fn filter_and_damp_gateway_words(
 /// per-layer Hot-Path RoPE steering and substrate orchestration.
 #[derive(Debug, Clone, Copy)]
 pub struct CoreLayerEvalContext<'a> {
-    /// Unified 3-layer autonomous core stack (`128 B`).
-    pub stack: &'a CoreStateStack,
+    /// Unified 64-byte foundational core primitives (`Liminal` + `Stigmergic`).
+    pub primitives: &'a CorePrimitiveState,
     /// Temporal boundary velocity between consecutive Layer 0 epochs.
     pub delta: &'a LiminalBoundaryDelta,
     /// Latest epistemic horizon reading (`KnownCoherent`, `InternalConflict`, or `Liminal`).
@@ -287,9 +287,7 @@ pub struct CoreLayerEvalContext<'a> {
     pub lacuna_partition: Option<&'a LacunaPartition8>,
     /// Optional [`EnvelopeState`] physical `pinned` isolation barrier.
     pub envelope: Option<&'a EnvelopeState>,
-    /// Optional P-Frame differential chain [`EgoDifferentialNet`].
-    pub ego_net: Option<&'a EgoDifferentialNet>,
-    /// Optional [`DistortionTension`] scaling the P-Frame delta amplitude.
+    /// Optional [`DistortionTension`] homeostatic tension state.
     pub tension: Option<&'a DistortionTension>,
 }
 
@@ -299,50 +297,11 @@ fn synthesize_signal_with_optional_core_layers<S: ManifoldGatewaySignal + ?Sized
     core_ctx: Option<CoreLayerEvalContext<'_>>,
 ) -> (GatewayFrame, [u64; NUM_STIGMERGIC_GRANULES]) {
     if let Some(ctx) = core_ctx
-        && (ctx.stack.liminal.adaptation_epochs > 0 || ctx.stack.ego.is_active())
+        && ctx.primitives.liminal.adaptation_epochs > 0
     {
-        let mut frame = signal.synthesize_gateway_with_aperture_from_stack(ctx.stack);
-        if ctx.stack.ego.is_active() {
-            // Compute the pure I-Frame baseline BEFORE `LiminalEgoState` and `EgoDifferentialNet`
-            // mutate the frame so `pinned` isolation always anchors to pre-Ego state.
-            let mut sys_baseline = frame;
-            ctx.stack.modulate_gateway_frame_branchless(
-                &mut sys_baseline,
-                ctx.horizon,
-                ctx.overlap,
-            );
-            ctx.stack.modulate_gateway_frame_with_ego_readonly(
-                ctx.delta,
-                ctx.horizon,
-                ctx.overlap,
-                &mut frame,
-            );
-            if let (Some(envelope), Some(vp), Some(net), Some(tension)) =
-                (ctx.envelope, ctx.lacuna_partition, ctx.ego_net, ctx.tension)
-            {
-                let _ = net.evaluate_pframe_chain_branchless(
-                    &ctx.stack.ego,
-                    envelope,
-                    vp,
-                    &ctx.stack.stigmergy,
-                    tension,
-                    &mut frame,
-                );
-                envelope.enforce_pinned_isolation_branchless(&sys_baseline, &mut frame);
-                let w = *frame.phase_words_ref();
-                return (frame, w);
-            }
-            if let Some(envelope) = ctx.envelope {
-                envelope.enforce_pinned_isolation_branchless(&sys_baseline, &mut frame);
-                let w = *frame.phase_words_ref();
-                return (frame, w);
-            }
-        } else {
-            // Non-Ego fast path: modulate in-place without cloning `sys_baseline` or
-            // enforcing pinned isolation when `ego` is inactive.
-            ctx.stack
-                .modulate_gateway_frame_branchless(&mut frame, ctx.horizon, ctx.overlap);
-        }
+        let mut frame = signal.synthesize_gateway_with_aperture_from_primitives(ctx.primitives);
+        ctx.primitives
+            .modulate_gateway_frame_branchless(&mut frame, ctx.horizon, ctx.overlap);
         let w = *frame.phase_words_ref();
         return (frame, w);
     }
@@ -1026,7 +985,7 @@ pub trait SubstrateGatewayExt: StigmergicSubstrateOps {
         let (alpha_q7, noise_tol_q7) = match core_ctx {
             Some(c) => (
                 c.derivative_alpha_q7,
-                c.stack.stigmergy.mean_noise_tolerance_q7(),
+                c.primitives.stigmergy.mean_noise_tolerance_q7(),
             ),
             None => (0, 4),
         };

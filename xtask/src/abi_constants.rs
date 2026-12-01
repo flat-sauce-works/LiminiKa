@@ -16,9 +16,21 @@ use crate::scanner::strip_comments_preserve_lines;
 /// [`expected_abi_constants`]. Adding a new macro under any of these prefixes without adding its
 /// Rust parity entry fails `cargo xtask --check` automatically.
 const COVERED_MACRO_PREFIXES: &[&str] = &[
+    "LMNK_ABI_",
+    "LMNK_CAP_",
     "LMNK_ERR_",
     "LMNK_CONTAINER_FLAG_",
     "LMNK_SECTION_",
+    "LMNK_DAG_FLAG_",
+    "LMNK_POLICY_",
+    "LMNK_TURN_",
+    "LMNK_DECODE_STEP_",
+    "LMNK_ROPE_STEER_",
+    "LMNK_RANK1_",
+    "LMNK_ENVELOPE_STEP_",
+    "LMNK_BOUNDARY_EMIT_",
+    "LMNK_SPACE_OBS_",
+    "LMNK_SPACE_STEP_",
     "LMNK_SPACE_KIND_",
     "LMNK_SPACE_RESTRICT_",
     "LMNK_SPACE_MAP_",
@@ -272,10 +284,6 @@ pub fn expected_abi_constants() -> Vec<(&'static str, i128)> {
             i128::from(abi::LMNK_SECTION_CAUSAL_PROVENANCE),
         ),
         (
-            "LMNK_SECTION_LOGICAL_PFRAMES",
-            i128::from(abi::LMNK_SECTION_LOGICAL_PFRAMES),
-        ),
-        (
             "LMNK_SECTION_RECALL_METADATA",
             i128::from(abi::LMNK_SECTION_RECALL_METADATA),
         ),
@@ -291,6 +299,31 @@ pub fn expected_abi_constants() -> Vec<(&'static str, i128)> {
             "LMNK_SECTION_SIGNATURE",
             i128::from(abi::LMNK_SECTION_SIGNATURE),
         ),
+        // 3b. Topology DAG flags (6)
+        (
+            "LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT",
+            i128::from(abi::LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT),
+        ),
+        (
+            "LMNK_DAG_FLAG_SPINE_EGO_ISOLATED",
+            i128::from(abi::LMNK_DAG_FLAG_SPINE_EGO_ISOLATED),
+        ),
+        (
+            "LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL",
+            i128::from(abi::LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL),
+        ),
+        (
+            "LMNK_DAG_FLAG_NO_STD_CORE",
+            i128::from(abi::LMNK_DAG_FLAG_NO_STD_CORE),
+        ),
+        (
+            "LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED",
+            i128::from(abi::LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED),
+        ),
+        (
+            "LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL",
+            i128::from(abi::LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL),
+        ),
         // 4. Versioned parameter struct option flags (24)
         (
             "LMNK_POLICY_FLAG_SPINE",
@@ -303,6 +336,10 @@ pub fn expected_abi_constants() -> Vec<(&'static str, i128)> {
         (
             "LMNK_POLICY_FLAG_ENVELOPE",
             i128::from(abi::LMNK_POLICY_FLAG_ENVELOPE),
+        ),
+        (
+            "LMNK_POLICY_FLAG_EGO",
+            i128::from(abi::LMNK_POLICY_FLAG_EGO),
         ),
         (
             "LMNK_POLICY_KNOWN_FLAGS",
@@ -355,10 +392,6 @@ pub fn expected_abi_constants() -> Vec<(&'static str, i128)> {
         (
             "LMNK_ENVELOPE_STEP_KNOWN_FLAGS",
             i128::from(abi::LMNK_ENVELOPE_STEP_KNOWN_FLAGS),
-        ),
-        (
-            "LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT",
-            i128::from(abi::LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT),
         ),
         (
             "LMNK_BOUNDARY_EMIT_KNOWN_FLAGS",
@@ -928,6 +961,7 @@ pub fn check_abi_constant_parity_in_source(header_src: &str, header_label: &str)
     let mut registered_names = BTreeSet::new();
 
     // Verify ABI version string literal parity.
+    registered_names.insert("LMNK_ABI_VERSION_STRING");
     match parsed.string_values.get("LMNK_ABI_VERSION_STRING") {
         Some(c_ver) if c_ver == abi::LMNK_ABI_VERSION_STRING => {}
         Some(c_ver) => violations.push(format!(

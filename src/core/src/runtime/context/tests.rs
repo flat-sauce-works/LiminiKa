@@ -4,7 +4,8 @@
 use super::*;
 use crate::liminal::{
     BASELINE_LIMINAL_APERTURE_GAIN_Q7, BoundaryPulse, LMNK_ERR_CONTAINER_CORRUPTED,
-    MIN_LIMINAL_APERTURE_GAIN_Q7, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED,
+    MIN_LIMINAL_APERTURE_GAIN_Q7, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
+    PULSE_FLAG_INTERVENED, PULSE_FLAG_OBSERVED,
 };
 use crate::*;
 
@@ -104,11 +105,11 @@ fn test_runtime_context_lifecycle_and_serialization() {
     );
 
     // Host-pinned Spine bits must survive untrusted snapshot deserialization intact.
-    ctx.apply_host_spine_pin_floor(0b0101_0000);
+    ctx.apply_host_pin_floor(0b0101_0000);
     assert!(ctx.reset().is_ok());
     assert_eq!(ctx.step_counter(), 0);
     assert_eq!(ctx.slot_enabled_mask(), 0x00);
-    ctx.apply_host_spine_pin_floor(0b0101_0000);
+    ctx.apply_host_pin_floor(0b0101_0000);
     assert!(ctx.deserialize_from_bytes(&buffer).is_ok());
     assert_eq!(ctx.step_counter(), 1);
     assert_eq!(ctx.substrate().repulsion_threshold, 3);
@@ -155,7 +156,6 @@ fn test_runtime_context_capabilities_and_mapped_storage() {
 
 #[test]
 fn test_runtime_context_vertical_piercing_and_dynamic_slide_in_out() {
-    use crate::drivers::EGO_TRIGGER_BOUNDARY_CHATTER;
     use crate::foundation::rope::{RopeGeometryDescriptor, RopePairLayout, RopeSteeringTarget};
     use crate::prelude::{AlignedBuffer32, ObjectiveFact, SubjectivePersona, SystemConstraint};
 
@@ -182,11 +182,11 @@ fn test_runtime_context_vertical_piercing_and_dynamic_slide_in_out() {
         fn on_slide_in_modulate(
             &mut self,
             frame: &mut GatewayFrame,
-            stack: &mut CoreStateStack,
+            primitives: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
             self.invoked_count += 1;
-            stack.liminal.active_aperture_mask |= 1 << 7;
+            primitives.liminal.active_aperture_mask |= 1 << 7;
             frame.phase_deltas.fill(24);
         }
     }
@@ -236,8 +236,8 @@ fn test_runtime_context_vertical_piercing_and_dynamic_slide_in_out() {
     assert_eq!(ctx.escalated_workbench_lane(), None);
     assert_eq!(ctx.slot_enabled_mask(), 0);
 
-    // 2. Destabilize via Core Stack Slot 2 Ego trigger -> slot slides in & external escalator leases an anonymous lane.
-    ctx.core_layers_mut().ego.last_intervened_mask = EGO_TRIGGER_BOUNDARY_CHATTER;
+    // 2. Destabilize via observed boundary pulse intervention -> slot slides in & escalator leases a lane.
+    ctx.last_boundary_pulse_mut().pulse_flags |= PULSE_FLAG_INTERVENED;
     let (f2, _r2, in2, out2, esc2) = ctx
         .pierce_and_orchestrate_step(
             &signal,
@@ -263,7 +263,7 @@ fn test_runtime_context_vertical_piercing_and_dynamic_slide_in_out() {
     assert_eq!(ctx.active_horizon_slots_mask(), 1 << 3);
 
     // 3. Stabilize -> slot automatically retracts (slides out) and leased lane returns to free pool.
-    ctx.core_layers_mut().ego.last_intervened_mask = 0;
+    ctx.last_boundary_pulse_mut().pulse_flags &= !PULSE_FLAG_INTERVENED;
     ctx.last_boundary_delta_mut().stationary_shortcut_ready = 1;
     let (_f3, _r3, in3, out3, esc3) = ctx
         .pierce_and_orchestrate_step(
@@ -287,7 +287,7 @@ fn test_runtime_context_vertical_piercing_and_dynamic_slide_in_out() {
 #[test]
 fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     use {
-        CoreStateStack, GatewayFrame, HorizonDwellState, HorizonTriggerInput,
+        CorePrimitiveState, GatewayFrame, HorizonDwellState, HorizonTriggerInput,
         apply_latent_horizon_slots,
     };
 
@@ -306,7 +306,7 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
         fn on_slide_in_modulate(
             &mut self,
             frame: &mut GatewayFrame,
-            _stack: &mut CoreStateStack,
+            _primitives: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
             frame.phase_deltas[1] = 32;
@@ -315,7 +315,7 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
         fn on_slide_out(
             &mut self,
             frame: &mut GatewayFrame,
-            _stack: &mut CoreStateStack,
+            _primitives: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
             self.slid_out_calls += 1;
@@ -342,11 +342,11 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
         fn on_slide_in_modulate(
             &mut self,
             frame: &mut GatewayFrame,
-            stack: &mut CoreStateStack,
+            primitives: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
             self.modulate_calls += 1;
-            stack.liminal.active_aperture_mask |= 1 << 4;
+            primitives.liminal.active_aperture_mask |= 1 << 4;
             frame.phase_deltas[4] = 48;
         }
     }
@@ -358,7 +358,7 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     let mut active_mask = 0u32;
     let mut dwell = HorizonDwellState::default();
     let mut frame = GatewayFrame::default();
-    let mut stack = CoreStateStack::new();
+    let mut primitives = CorePrimitiveState::new();
 
     // Step 1: Destabilized (step 1 of dwell, high repulsion) -> only FastSlot slides in.
     let mut t1 = HorizonTriggerInput {
@@ -368,8 +368,13 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     let (u1, q1) = dwell.step_branchless(t1.is_destabilized(), t1.stationary_shortcut_ready);
     t1.unstable_dwell_steps = u1;
     t1.quiescent_dwell_steps = q1;
-    let (in1, out1) =
-        apply_latent_horizon_slots(&mut pair, &mut active_mask, &t1, &mut frame, &mut stack);
+    let (in1, out1) = apply_latent_horizon_slots(
+        &mut pair,
+        &mut active_mask,
+        &t1,
+        &mut frame,
+        &mut primitives,
+    );
     assert_eq!(in1, 1 << 1);
     assert_eq!(out1, 0);
     assert_eq!(active_mask, 1 << 1);
@@ -383,8 +388,13 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     let (u2, q2) = dwell.step_branchless(t2.is_destabilized(), t2.stationary_shortcut_ready);
     t2.unstable_dwell_steps = u2;
     t2.quiescent_dwell_steps = q2;
-    let (in2, out2) =
-        apply_latent_horizon_slots(&mut pair, &mut active_mask, &t2, &mut frame, &mut stack);
+    let (in2, out2) = apply_latent_horizon_slots(
+        &mut pair,
+        &mut active_mask,
+        &t2,
+        &mut frame,
+        &mut primitives,
+    );
     assert_eq!(in2, 1 << 4);
     assert_eq!(out2, 0);
     assert_eq!(active_mask, (1 << 1) | (1 << 4));
@@ -398,8 +408,13 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     let (u3, q3) = dwell.step_branchless(t3.is_destabilized(), t3.stationary_shortcut_ready);
     t3.unstable_dwell_steps = u3;
     t3.quiescent_dwell_steps = q3;
-    let (in3, out3) =
-        apply_latent_horizon_slots(&mut pair, &mut active_mask, &t3, &mut frame, &mut stack);
+    let (in3, out3) = apply_latent_horizon_slots(
+        &mut pair,
+        &mut active_mask,
+        &t3,
+        &mut frame,
+        &mut primitives,
+    );
     assert_eq!(in3, 0);
     assert_eq!(out3, 1 << 1);
     assert_eq!(active_mask, 1 << 4);
@@ -414,8 +429,13 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
     let (u4, q4) = dwell.step_branchless(t4.is_destabilized(), t4.stationary_shortcut_ready);
     t4.unstable_dwell_steps = u4;
     t4.quiescent_dwell_steps = q4;
-    let (in4, out4) =
-        apply_latent_horizon_slots(&mut pair, &mut active_mask, &t4, &mut frame, &mut stack);
+    let (in4, out4) = apply_latent_horizon_slots(
+        &mut pair,
+        &mut active_mask,
+        &t4,
+        &mut frame,
+        &mut primitives,
+    );
     assert_eq!(in4, 0);
     assert_eq!(out4, 1 << 4);
     assert_eq!(active_mask, 0);
@@ -423,7 +443,6 @@ fn test_latent_horizon_slot_tuple_isolation_dwell_and_slide_out_cleanup() {
 
 #[test]
 fn test_residual_spillover_slot_cache_promotion_eviction_and_escalation() {
-    use crate::drivers::EGO_TRIGGER_INTERNAL_CONFLICT;
     use crate::foundation::rope::{RopeGeometryDescriptor, RopePairLayout, RopeSteeringTarget};
     use crate::prelude::{
         AlignedBuffer32, DefaultResidualSpilloverSlot, ObjectiveFact, SubjectivePersona,
@@ -456,7 +475,7 @@ fn test_residual_spillover_slot_cache_promotion_eviction_and_escalation() {
     spillover.stage_residual_phases(&[0x12_i8; 64]);
 
     // 1. Step 1 destabilized -> held back by slide_in_dwell (2).
-    ctx.core_layers_mut().ego.last_intervened_mask = EGO_TRIGGER_INTERNAL_CONFLICT;
+    ctx.last_boundary_pulse_mut().pulse_flags |= PULSE_FLAG_INTERVENED;
     let (_f1, _, in1, _, _) = ctx
         .pierce_and_orchestrate_step(
             &signal,
@@ -865,7 +884,7 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
 
     // 1. Calm observed step and OOD unobserved step are bit-exact no-ops on mutable tension/gains.
     let tension_before = *ctx.distortion_tension();
-    let liminal_before = ctx.core_layers().liminal;
+    let liminal_before = ctx.core_primitives().liminal;
 
     let calm_pulse = BoundaryPulse {
         pressure_q15: 10_000,
@@ -878,14 +897,14 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     assert_eq!(fb_calm.contraction_q7, 128);
     assert_eq!(fb_calm.breach_mask, ENVELOPE_BREACH_NONE);
     assert_eq!(*ctx.distortion_tension(), tension_before);
-    assert_eq!(ctx.core_layers().liminal, liminal_before);
+    assert_eq!(ctx.core_primitives().liminal, liminal_before);
 
     let ood_pulse = BoundaryPulse::zeroed();
     let fb_ood = ctx.step_envelope(&bounds, &ood_pulse, false);
     assert_eq!(fb_ood.contraction_q7, 128);
     assert_eq!(fb_ood.breach_mask, ENVELOPE_BREACH_NONE);
     assert_eq!(*ctx.distortion_tension(), tension_before);
-    assert_eq!(ctx.core_layers().liminal, liminal_before);
+    assert_eq!(ctx.core_primitives().liminal, liminal_before);
 
     // 1b. EXTERIOR-only excursion dampens DistortionTension without eroding grounding channel gains.
     let exterior_only_pulse = BoundaryPulse {
@@ -904,7 +923,15 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     assert!(
         ctx.distortion_tension().effective_ego_scale_q7 < tension_before.effective_ego_scale_q7
     );
-    assert_eq!(ctx.core_layers().liminal, liminal_before);
+    assert_eq!(ctx.core_primitives().liminal, liminal_before);
+    assert_eq!(
+        ctx.last_boundary_pulse().tension_before_q7,
+        tension_before.tension_q7.min(127)
+    );
+    assert_eq!(
+        ctx.last_boundary_pulse().tension_after_q7,
+        ctx.distortion_tension().tension_q7.min(127)
+    );
 
     // Restore tension before testing physical-wall breaches (PRESSURE / CHATTER / UNDEFINED_FAULT).
     ctx.distortion_tension_mut().effective_ego_scale_q7 = 96;
@@ -932,14 +959,14 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     );
     // Pinned aperture channels (`0` and `3`) are never attenuated.
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(0),
+        ctx.core_primitives().liminal.channel_gain_q7(0),
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(3),
+        ctx.core_primitives().liminal.channel_gain_q7(3),
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
-    assert!(ctx.core_layers().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
+    assert!(ctx.core_primitives().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
 
     // 3. Finite calm steps restore Envelope contraction and unpinned gains cleanly to baseline.
     for ep in 4..=24u32 {
@@ -949,7 +976,7 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     }
     assert_eq!(ctx.envelope().contraction_q7, 128);
     assert_eq!(
-        ctx.core_layers().liminal.aperture_gain_q7,
+        ctx.core_primitives().liminal.aperture_gain_q7,
         [BASELINE_LIMINAL_APERTURE_GAIN_Q7; NUM_LIMINAL_THRESHOLD_CHANNELS]
     );
 
@@ -964,9 +991,9 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     };
     let fb_chatter = ctx.step_envelope(&bounds, &chatter_pulse, false);
     assert_ne!(fb_chatter.breach_mask & ENVELOPE_BREACH_CHATTER, 0);
-    assert!(ctx.core_layers().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
+    assert!(ctx.core_primitives().liminal.channel_gain_q7(1) < BASELINE_LIMINAL_APERTURE_GAIN_Q7);
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(0),
+        ctx.core_primitives().liminal.channel_gain_q7(0),
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
 
@@ -979,17 +1006,112 @@ fn test_single_space_anti_windup_calm_ood_noop_and_breach_recovery() {
     assert_ne!(fb_fault.breach_mask & ENVELOPE_BREACH_UNDEFINED_FAULT, 0);
     assert_eq!(fb_fault.contraction_q7, 0);
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(1),
+        ctx.core_primitives().liminal.channel_gain_q7(1),
         MIN_LIMINAL_APERTURE_GAIN_Q7
     );
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(0),
+        ctx.core_primitives().liminal.channel_gain_q7(0),
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
     assert_eq!(
-        ctx.core_layers().liminal.channel_gain_q7(3),
+        ctx.core_primitives().liminal.channel_gain_q7(3),
         BASELINE_LIMINAL_APERTURE_GAIN_Q7
     );
+}
+
+#[test]
+fn test_snapshot_persists_ego_symmetry_and_tension_and_rejects_nonzero_reserved_tail() {
+    let mut ctx = RuntimeContext::new(Config::new()).unwrap();
+    let mut cfg = EgoSymmetryConfig::enabled(0xCAFE_BEEF, 96);
+    cfg.repulse_center_q7 = 28;
+    cfg.min_conflict_delta_q7 = 18;
+    ctx.configure_ego_symmetry(cfg).unwrap();
+    ctx.distortion_tension_mut().effective_ego_scale_q7 = 80;
+    ctx.distortion_tension_mut().excitation_potential_u8 = 42;
+    ctx.distortion_tension_mut().suppression_cooldown_steps = 3;
+
+    let mut snap = [0u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
+    let mut req = 0usize;
+    ctx.serialize_to_bytes(&mut snap, &mut req).unwrap();
+    assert_eq!(req, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES);
+
+    let mut restored = RuntimeContext::new(Config::new()).unwrap();
+    restored.deserialize_from_bytes(&snap).unwrap();
+    assert_eq!(*restored.ego_symmetry(), cfg);
+    assert_eq!(restored.distortion_tension().effective_ego_scale_q7, 80);
+    assert_eq!(restored.distortion_tension().excitation_potential_u8, 42);
+    assert_eq!(restored.distortion_tension().suppression_cooldown_steps, 3);
+
+    // Mutating the reserved tail (`payload[304..320]`) and recomputing container CRC32 must still
+    // fail closed under strict zero validation.
+    let header_len = core::mem::size_of::<LmnkContainerHeader>();
+    let mut tampered = snap;
+    tampered[header_len + 304] = 1;
+    let payload_crc = crate::foundation::compute_crc32_ieee(
+        &tampered[header_len..header_len + LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
+    );
+    tampered[40..44].copy_from_slice(&payload_crc.to_le_bytes());
+    let header_crc = crate::foundation::compute_crc32_ieee(&tampered[0..60]);
+    tampered[60..64].copy_from_slice(&header_crc.to_le_bytes());
+    assert_eq!(
+        restored.deserialize_from_bytes(&tampered),
+        Err(LMNK_ERR_CONTAINER_CORRUPTED)
+    );
+}
+
+#[test]
+fn test_ego_bypass_veto_gates_on_observed_intervention_not_presence() {
+    let mut ctx = RuntimeContext::new(Config::new()).unwrap();
+    let active = 0x00FF_u64;
+    let host_base = 0x0081_u64;
+    let rev = BitCut64::split(active, host_base).outside;
+    ctx.compute_pool_mut().reanchor_baseline_pressure(8_000);
+    ctx.compute_pool_mut()
+        .set_slot_masks(active, host_base, 0, rev);
+    ctx.set_baseline_pin_mask(host_base);
+    ctx.system_spine_mut().set_max_observe_stride(4);
+    ctx.system_spine_mut().guard_hold_tokens = 1;
+    // Enable permanent Ego symmetry while remaining calm (no intervention).
+    ctx.configure_ego_symmetry(EgoSymmetryConfig::enabled(0x1234_5678, 64))
+        .unwrap();
+    ctx.begin_turn_spine_policy(false, false);
+
+    let pressure = SystemPressureReading {
+        frame_time_pressure_q15: 8_000,
+        bandwidth_pressure_q15: 8_000,
+        l3_load_pressure_q15: 4_000,
+        irreversible_step: 0,
+        _pad: 0,
+    };
+
+    // Calm turns with permanent Ego enabled still enter whole-token bypass cleanly.
+    let _ = ctx.step_decode_control(
+        &SpineDecodeInput::from_observed_entropy_f32(pressure, 0, 0.30, 8, false, true),
+        false,
+    );
+    let calm_plan = ctx.step_decode_control(
+        &SpineDecodeInput::from_observed_entropy_f32(pressure, 1, 0.30, 8, false, true),
+        false,
+    );
+    assert!(calm_plan.is_whole_token_bypass());
+
+    // Setting `PULSE_FLAG_INTERVENED` vetoes whole-token bypass on the next step.
+    ctx.last_boundary_pulse_mut().pulse_flags |= PULSE_FLAG_INTERVENED;
+    let intervened_plan = ctx.step_decode_control(
+        &SpineDecodeInput::from_observed_entropy_f32(pressure, 2, 0.30, 8, false, true),
+        false,
+    );
+    assert!(!intervened_plan.is_whole_token_bypass());
+
+    // PassiveExcitation state also vetoes whole-token bypass even without `PULSE_FLAG_INTERVENED`.
+    ctx.last_boundary_pulse_mut().pulse_flags &= !PULSE_FLAG_INTERVENED;
+    ctx.distortion_tension_mut().state_code =
+        crate::drivers::DistortionTensionStateCode::PassiveExcitation as u8;
+    let excited_plan = ctx.step_decode_control(
+        &SpineDecodeInput::from_observed_entropy_f32(pressure, 3, 0.30, 8, false, true),
+        false,
+    );
+    assert!(!excited_plan.is_whole_token_bypass());
 }
 
 #[test]

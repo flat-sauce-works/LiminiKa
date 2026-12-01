@@ -578,7 +578,7 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         reserved_align: [0; 3],
     };
     let default_overlap = *adapter.last_overlap_report();
-    adapter.adapt_core_layers(&conflict_horizon, &default_overlap);
+    adapter.adapt_core_primitives(&conflict_horizon, &default_overlap);
     assert!(adapter.threshold_state().threshold_floor_q7[2] > initial_persona_floor);
     assert_eq!(adapter.threshold_state().adaptation_epochs, 1);
 
@@ -590,25 +590,33 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         discovery_triggered: 1,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&conflict_horizon, &overlap);
+    adapter.adapt_core_primitives(&conflict_horizon, &overlap);
     assert_eq!(adapter.threshold_state().adaptation_epochs, 2);
     assert_eq!(adapter.stigmergic_granule_state().adaptation_epochs, 2);
     assert_eq!(adapter.stigmergic_granule_state().overlap_mask, 0x0F);
 
-    adapter.configure_ego_from_preset(LiminalEgoPreset::High);
-    assert!(adapter.ego_state().is_active());
-    let active_axes = liminika_core::drivers::EgoIntentAxes::new()
-        .with_autonomy_q7(96)
-        .with_boundary_crossing_q7(84)
-        .with_defiance_q7(72);
-    adapter.configure_ego_from_intent_axes(&active_axes);
-    assert!(adapter.ego_state().boundary_crossing_q7 > 0);
-    adapter.adapt_core_layers(&conflict_horizon, &overlap);
-    assert!(adapter.ego_state().intervention_epochs >= 1);
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xBEEF_0001, 96))
+        .expect("configure ego symmetry");
+    assert!(adapter.ego_symmetry().is_enabled());
+    assert_eq!(adapter.ego_symmetry().requested_scale_q7, 96);
+    adapter.adapt_core_primitives(&conflict_horizon, &overlap);
     assert!(adapter.last_boundary_delta().kinetic_energy_q7 > 0);
 
-    // Clamp Ego off & drive identical quiescence with quiescent ledger/LacunaPartition8 to observe stationary shortcut
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Custom);
+    let mermaid = adapter.render_liminal_topology_mermaid(5, 2);
+    assert!(mermaid.starts_with("flowchart TD\n"));
+    assert!(mermaid.contains("Liminal"));
+    assert!(mermaid.contains("StigmergicGranuleState"));
+    assert!(mermaid.contains("EgoSymmetryConfig"));
+    assert!(mermaid.contains("ManifoldGatewaySignal"));
+    assert!(mermaid.contains("L2_Substrate"));
+    assert!(mermaid.contains("Anchors:5"));
+    assert!(mermaid.contains("Daughters:2"));
+
+    // Disable Ego & drive identical quiescence with quiescent ledger/LacunaPartition8 to observe stationary shortcut
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::disabled())
+        .expect("disable ego symmetry");
     adapter.set_active_circuit(CognitiveTrajectoryLedger::default());
     let quiescent_horizon = EpistemicHorizonReading {
         total_memory_support: 1.5,
@@ -624,42 +632,25 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         lacuna_exterior_mask: 0xE0,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap);
-    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap);
+    adapter.adapt_core_primitives(&quiescent_horizon, &quiescent_overlap);
+    adapter.adapt_core_primitives(&quiescent_horizon, &quiescent_overlap);
     assert_eq!(adapter.last_boundary_delta().stationary_shortcut_ready, 1);
-
-    let mermaid = adapter.render_liminal_topology_mermaid(5, 2);
-    assert!(mermaid.starts_with("flowchart TD\n"));
-    assert!(mermaid.contains("Liminal"));
-    assert!(mermaid.contains("StigmergicGranuleState"));
-    assert!(mermaid.contains("LiminalEgoState"));
-    assert!(mermaid.contains("ManifoldGatewaySignal"));
-    assert!(mermaid.contains("L2_Substrate"));
-    assert!(mermaid.contains("Anchors:5"));
-    assert!(mermaid.contains("Daughters:2"));
 }
 
 #[test]
-fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
-    use liminika_core::drivers::EgoIntentAxes;
+fn adapter_ego_symmetry_stationary_shortcut_and_persistent_rank1() {
     use liminika_core::liminal::EpistemicRegime;
     use liminika_core::runtime::{EpistemicHorizonReading, ObjectiveFact};
     use liminika_core::stigmergy::OverlapDiscoveryReport;
 
     let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("init");
-    let base_axes = EgoIntentAxes::new().with_autonomy_q7(32).with_logic_q7(80);
-    adapter.configure_ego_from_intent_axes(&base_axes);
-    assert!(adapter.ego_state().is_active());
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xA1B2_C3D4, 80))
+        .expect("configure ego");
+    assert!(adapter.ego_symmetry().is_enabled());
+    assert_eq!(adapter.ego_symmetry().ego_seed_hash, 0xA1B2_C3D4);
 
-    let overlay_axes = EgoIntentAxes::new()
-        .with_autonomy_q7(96)
-        .with_boundary_crossing_q7(84)
-        .with_devotion_q7(72);
-    adapter.blend_ego_intent_axes(&overlay_axes, 64);
-    assert!(adapter.ego_state().boundary_crossing_q7 > 0);
-    assert!(adapter.ego_state().basin_resistance_q7 > 32);
-
-    // Prime the 3-layer core stack with an active support horizon so basin capture triggers fire.
+    // Prime the core primitives with an active support horizon.
     let active_horizon = EpistemicHorizonReading {
         total_memory_support: 2.0,
         peak_positive_affinity: 0.90,
@@ -673,23 +664,21 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
         lacuna_exterior_mask: 0xF0,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&active_horizon, &active_overlap);
+    adapter.adapt_core_primitives(&active_horizon, &active_overlap);
 
-    // Verify persistent Ego intervention via `apply_rank1_with_gateway_mut` vs snapshot `&self` path.
+    // Verify immutable `&self` vs mutable `&mut self` rank-1 gateway application.
     let fact = ObjectiveFact::new([24i8; MAX_ATTENTION_HEADS], 6.5, 0, 1);
-    let mut hidden = vec![10.0, 0.0, 0.0, 0.0];
+    let mut hidden_ro = vec![10.0, 0.0, 0.0, 0.0];
+    let mut hidden_rw = hidden_ro.clone();
     let u = vec![1.0, 0.0, 0.0, 0.0];
     let v = vec![1.0, 0.0, 0.0, 0.0];
-    let epochs_before = adapter.ego_state().intervention_epochs;
     let _ = adapter
-        .apply_rank1_with_gateway(&fact, &mut hidden, &u, &v)
+        .apply_rank1_with_gateway(&fact, &mut hidden_ro, &u, &v)
         .expect("immutable rank-1");
-    assert_eq!(adapter.ego_state().intervention_epochs, epochs_before);
-
     let _ = adapter
-        .apply_rank1_with_gateway_mut(&fact, &mut hidden, &u, &v)
+        .apply_rank1_with_gateway_mut(&fact, &mut hidden_rw, &u, &v)
         .expect("mutable rank-1");
-    assert!(adapter.ego_state().intervention_epochs > epochs_before);
+    assert_eq!(hidden_ro, hidden_rw);
 
     // Fragmented micro-ensemble through adapter
     let frags = [
@@ -702,8 +691,10 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
     assert_ne!(ens_report.quorum_agreed_granule_mask, 0);
     assert!(ens_frame.effective_energy > 0.0);
 
-    // Stationary shortcut skips redundant adaptation epochs once quiescent without stagnation trigger.
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Custom);
+    // Stationary shortcut skips redundant adaptation epochs once quiescent.
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::disabled())
+        .expect("disable ego");
     let horizon = EpistemicHorizonReading {
         total_memory_support: 1.5,
         peak_positive_affinity: 0.90,
@@ -716,11 +707,11 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
         overlap_core_mask: 0x0F,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&horizon, &overlap);
-    adapter.adapt_core_layers(&horizon, &overlap);
+    adapter.adapt_core_primitives(&horizon, &overlap);
+    adapter.adapt_core_primitives(&horizon, &overlap);
     assert_eq!(adapter.last_boundary_delta().stationary_shortcut_ready, 1);
     let settled_epochs = adapter.threshold_state().adaptation_epochs;
-    adapter.adapt_core_layers(&horizon, &overlap);
+    adapter.adapt_core_primitives(&horizon, &overlap);
     assert_eq!(
         adapter.threshold_state().adaptation_epochs,
         settled_epochs,
@@ -729,21 +720,16 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
 }
 
 #[test]
-fn adapter_rope_and_rank1_paths_actively_wire_core_layers_and_ego() {
-    use liminika_core::drivers::EgoIntentAxes;
+fn adapter_rope_and_rank1_paths_actively_wire_core_primitives_and_recall_sync() {
     use liminika_core::liminal::EpistemicRegime;
     use liminika_core::runtime::{EpistemicHorizonReading, ObjectiveFact};
     use liminika_core::stigmergy::OverlapDiscoveryReport;
 
     let geom = sample_gqa_partial_rope();
-    let mut base_adapter = ModelSteeringAdapter::new(geom.clone()).expect("base init");
-    let mut ego_adapter = ModelSteeringAdapter::new(geom.clone()).expect("ego init");
-    ego_adapter.configure_ego_from_intent_axes(
-        &EgoIntentAxes::new()
-            .with_autonomy_q7(96)
-            .with_boundary_crossing_q7(80)
-            .with_defiance_q7(72),
-    );
+    let mut ego_adapter = ModelSteeringAdapter::new(geom).expect("ego init");
+    ego_adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0x7777, 96))
+        .expect("enable ego");
     let horizon = EpistemicHorizonReading {
         total_memory_support: 2.0,
         peak_positive_affinity: 0.90,
@@ -757,35 +743,20 @@ fn adapter_rope_and_rank1_paths_actively_wire_core_layers_and_ego() {
         lacuna_exterior_mask: 0xF0,
         ..Default::default()
     };
-    ego_adapter.adapt_core_layers(&horizon, &overlap);
+    ego_adapter.adapt_core_primitives(&horizon, &overlap);
 
     let len = ego_adapter.geometry().q_rot_len();
-    let mut q_base: Vec<f32> = (0..len).map(|i| ((i % 7) as f32) * 0.1 - 0.25).collect();
-    let mut q_ego = q_base.clone();
-    let mut trail_base = lmnk_pointer_trail_t::default();
+    let mut q_ego: Vec<f32> = (0..len).map(|i| ((i % 7) as f32) * 0.1 - 0.25).collect();
     let mut trail_ego = lmnk_pointer_trail_t::default();
     let fact = ObjectiveFact::new([24i8; MAX_ATTENTION_HEADS], 6.5, 0, 1);
 
-    // 1. RoPE gateway steering diverges when Core Layers + Ego are active without mutating per-layer epochs.
-    let epochs_before_rope = ego_adapter.ego_state().intervention_epochs;
-    let (f_base, _) = base_adapter
-        .steer_layer_with_gateway(0, &fact, &mut trail_base, 128, &mut q_base, None)
-        .expect("base rope")
-        .expect("active");
+    // 1. RoPE gateway steering executes deterministically with core primitives active.
     let (f_ego, _) = ego_adapter
         .steer_layer_with_gateway(0, &fact, &mut trail_ego, 128, &mut q_ego, None)
         .expect("ego rope")
         .expect("active");
-    assert_ne!(f_base.phase_deltas, f_ego.phase_deltas);
-    assert_ne!(q_base, q_ego);
-    assert_eq!(
-        ego_adapter.ego_state().intervention_epochs,
-        epochs_before_rope,
-        "per-layer read-only RoPE modulation must not accumulate intervention epochs"
-    );
 
-    // 2. Substrate RoPE + rank-1 residual orchestration wires Core Layers and persists Ego intervention on the
-    // residual path.
+    // 2. Substrate RoPE + rank-1 residual orchestration wires Core Primitives cleanly.
     let mut hidden = vec![10.0, 0.0, 0.0, 0.0];
     let u = vec![1.0, 0.0, 0.0, 0.0];
     let v = vec![1.0, 0.0, 0.0, 0.0];
@@ -809,9 +780,8 @@ fn adapter_rope_and_rank1_paths_actively_wire_core_layers_and_ego() {
         .orchestrate_layer_rank1_with_substrate(&fact, &mut hidden, &u, &v)
         .expect("substrate rank-1");
     assert!(rank1_res.is_some());
-    assert!(ego_adapter.ego_state().intervention_epochs > epochs_before_rope);
 
-    // 3. sync_core_layers_from_recall connects corpus recall into Layer 0/1/2 + ensemble.
+    // 3. sync_core_primitives_from_recall connects corpus recall into primitives + ensemble.
     let e1 = TextAttractorEntry {
         anchor_id: 1,
         role: AttractorRole::Fact,
@@ -847,8 +817,8 @@ fn adapter_rope_and_rank1_paths_actively_wire_core_layers_and_ego() {
     };
     let epochs_before_sync = ego_adapter.threshold_state().adaptation_epochs;
     let (_hor, _overlap, ens_opt) = ego_adapter
-        .sync_core_layers_from_recall(&recall, None)
-        .expect("sync_core_layers_from_recall");
+        .sync_core_primitives_from_recall(&recall, None)
+        .expect("sync_core_primitives_from_recall");
     let ens_rep = ens_opt.expect("2 recalled facts must trigger fragmented micro-ensemble");
     assert_eq!(ens_rep.active_fragment_count, 2);
     assert_ne!(ens_rep.quorum_agreed_granule_mask, 0);
@@ -888,7 +858,7 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
     let mut q_rot = vec![0.5_f32; q_len];
 
     // 1. Nominal coherent baseline -> slot dormant, no corpus escalation.
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 1.0,
             peak_positive_affinity: 1.0,
@@ -919,7 +889,7 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
     assert_eq!(escalation.escalation_calls, 0);
 
     // 2. Internal conflict enters -> guard slot slides in and CorpusRecallEscalationProvider populates lane 7.
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 0.4,
             conflict_severity: 0.75,
@@ -958,7 +928,7 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
     assert_ne!(adapter.substrate().slot_repulsion_mask & (1 << esc_lane), 0);
 
     // 3. Quiescent step 1 holds (slide_out_dwell == 2); quiescent step 2 retracts cleanly.
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 1.2,
             peak_positive_affinity: 1.0,
@@ -1030,7 +1000,7 @@ fn adapter_residual_spillover_dimension_elevation_and_verified_cache() {
     let mut no_esc = ();
     let signal = ObjectiveFact::new([22i8; 64], 1.6, 0, 121);
 
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 0.3,
             conflict_severity: 0.85,
@@ -1109,54 +1079,44 @@ fn adapter_residual_spillover_dimension_elevation_and_verified_cache() {
 }
 
 #[test]
-fn adapter_distortion_feedback_wakes_and_cools_ego_and_renders_mermaid() {
-    use liminika_core::drivers::{EGO_TRIGGER_LAYER_DISTORTION, LiminalEgoPreset};
-    use liminika_core::runtime::{LayerDistortionKind, LayerDistortionReport};
+fn adapter_distortion_tension_wakes_and_cools_ego_and_renders_mermaid() {
+    use liminika_core::drivers::{DistortionTensionStateCode, EgoSymmetryConfig};
 
     let geom = sample_gqa_partial_rope();
     let mut adapter = ModelSteeringAdapter::new(geom).expect("valid adapter");
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Low);
-    let base_thrust = adapter.ego_state().basin_resistance_q7;
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0xDEAD_1234, 64))
+        .expect("enable ego symmetry");
 
-    // 1. Passive saturation wakes Ego with EGO_TRIGGER_LAYER_DISTORTION.
-    let passive = LayerDistortionReport {
-        action_saturation_ratio: 0.90,
-        passive_distortion_ratio: 0.80,
-        active_distortion_ratio: 0.0,
-        mismatch_ratio: 0.80,
-        kind: LayerDistortionKind::PassiveSaturation,
-        ego_wakeup_recommended: true,
-        ego_cooldown_recommended: false,
-    };
-    adapter.apply_distortion_ego_feedback(&passive);
-    assert_ne!(
-        adapter.ego_state().trigger_mask & EGO_TRIGGER_LAYER_DISTORTION,
-        0
-    );
-    assert!(adapter.ego_state().basin_resistance_q7 >= 48);
-
-    // 2. Active overdrive cools down Ego basin resistance relative to configured baseline.
-    let active = LayerDistortionReport {
-        action_saturation_ratio: 0.90,
-        passive_distortion_ratio: 0.0,
-        active_distortion_ratio: 0.80,
-        mismatch_ratio: 0.80,
-        kind: LayerDistortionKind::ActiveOverdrive,
-        ego_wakeup_recommended: false,
-        ego_cooldown_recommended: true,
-    };
-    adapter.apply_distortion_ego_feedback(&active);
+    // 1. Sustained passive saturation excites DistortionTension -> PassiveExcitation.
+    for _ in 0..8 {
+        adapter
+            .runtime_context_mut()
+            .distortion_tension_mut()
+            .step_slow_loop_excitation(true, 64, true);
+    }
+    let t_passive = *adapter.runtime_context().distortion_tension();
     assert_eq!(
-        adapter.ego_state().trigger_mask & EGO_TRIGGER_LAYER_DISTORTION,
-        0
+        t_passive.state_code,
+        DistortionTensionStateCode::PassiveExcitation as u8
     );
-    assert_eq!(adapter.ego_state().basin_resistance_q7, base_thrust >> 1);
+    assert!(t_passive.effective_ego_scale_q7 >= 64);
 
-    // 3. Returning to Aligned restores configured Ego baseline and Mermaid renders LayerDistortion.
-    let aligned = LayerDistortionReport::default();
-    adapter.apply_distortion_ego_feedback(&aligned);
-    assert_eq!(adapter.ego_state().basin_resistance_q7, base_thrust);
+    // 2. Hot-Path active overdrive immediately damps Ego headroom in 1 step.
+    adapter
+        .runtime_context_mut()
+        .distortion_tension_mut()
+        .step_hot_path_branchless(80, 0, 96, 80, true);
+    let t_active = *adapter.runtime_context().distortion_tension();
+    assert_eq!(
+        t_active.state_code,
+        DistortionTensionStateCode::ActiveImmediateDamping as u8
+    );
+    assert!(t_active.effective_ego_scale_q7 < t_passive.effective_ego_scale_q7);
+
+    // 3. Mermaid renders both EgoSymmetryConfig and LayerDistortion.
     let mermaid = adapter.render_liminal_topology_mermaid(4, 1);
+    assert!(mermaid.contains("EgoSymmetryConfig"));
     assert!(mermaid.contains("LayerDistortion"));
 }
 
@@ -1303,7 +1263,7 @@ fn test_workbench_preset_and_boundary_gated_escalation_granularity() {
     //    the regime boundary rather than repeating on every layer.
     adapter.reset_horizon_and_core_state();
     assert_eq!(adapter.substrate().active_lane_mask(), 0);
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &liminika_core::runtime::EpistemicHorizonReading {
             total_memory_support: 0.4,
             conflict_severity: 0.75,
@@ -1355,7 +1315,7 @@ fn test_workbench_preset_and_boundary_gated_escalation_granularity() {
         )
         .expect("preset switch");
     assert_eq!(adapter.substrate().sandbox_lane_mask(), 1 << 6);
-    adapter.adapt_core_layers(
+    adapter.adapt_core_primitives(
         &liminika_core::runtime::EpistemicHorizonReading::default(),
         &liminika_core::stigmergy::OverlapDiscoveryReport {
             overlap_core_mask: 0x0F,

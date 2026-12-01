@@ -415,7 +415,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "liminika-adapter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "liminika-adapter",
  "liminika-core",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "liminika-liminal",
@@ -444,11 +444,11 @@ dependencies = [
 
 [[package]]
 name = "liminika-dsl"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "liminika-liminal"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "memchr"
@@ -911,7 +911,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "liminika-core",
 ]

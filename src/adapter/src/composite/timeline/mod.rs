@@ -25,15 +25,12 @@ use crate::host::{
 use crate::llm::corpus_recall::{
     AttractorRole, LacunaBoundaryState, RecallPolicy, TextAttractorCorpus,
 };
-use crate::llm::model_adapter::{
-    LogicalPFrameDescriptor, ModelSteeringAdapter, RopeGeometry, RopeLayout,
-};
+use crate::llm::model_adapter::{ModelSteeringAdapter, RopeGeometry, RopeLayout};
 
 /// Timeline metadata payload format version (`v2`) stored inside
 /// [`liminika_core::runtime::LMNK_SECTION_RECALL_METADATA`].
 pub const LMNK_TIMELINE_FORMAT_VERSION: u32 = 2;
 
-const MAX_LOGICAL_PFRAME_TOPOLOGY: usize = 64;
 const MAX_TIMELINE_FRAMES: usize = 16_384;
 
 /// Structured errors returned when building, loading, or rebaking an [`LmnkTimeline`].
@@ -352,7 +349,6 @@ pub struct LmnkTimeline {
     frames: Vec<GopTimelineFrame>,
     seek_index: Vec<usize>,
     persona_circuit: Option<CognitiveTrajectoryLedger>,
-    logical_pframe_topology: Vec<LogicalPFrameDescriptor>,
 }
 
 mod codec;
@@ -390,19 +386,7 @@ impl LmnkTimeline {
             frames: Vec::new(),
             seek_index: Vec::new(),
             persona_circuit: None,
-            logical_pframe_topology: Vec::new(),
         }
-    }
-
-    /// Attaches model-agnostic logical P-Frame topology descriptors for unified container persistence.
-    pub fn set_logical_pframe_topology(&mut self, topology: Vec<LogicalPFrameDescriptor>) {
-        self.logical_pframe_topology = topology;
-    }
-
-    /// Returns persisted model-agnostic logical P-Frame topology descriptors.
-    #[must_use]
-    pub fn logical_pframe_topology(&self) -> &[LogicalPFrameDescriptor] {
-        &self.logical_pframe_topology
     }
 
     /// Attaches a [`CognitiveTrajectoryLedger`] (stigmergic persona reasoning circuit) to be
@@ -745,7 +729,6 @@ impl LmnkTimeline {
         let subtitles = self.export_subtitle_track(ctx.up_to_frame);
         let (mut rebaked_timeline, rebaked_corpus) =
             Self::bake_from_subtitle_records(&subtitles, ctx, encoder)?;
-        rebaked_timeline.set_logical_pframe_topology(self.logical_pframe_topology.clone());
         if let Some(circuit) = self.persona_circuit() {
             rebaked_timeline.set_persona_circuit(circuit);
         }

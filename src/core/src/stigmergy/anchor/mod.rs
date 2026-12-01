@@ -798,10 +798,10 @@ impl PhaseAnchorRecord {
     /// centroid on $SO(2)^{64}$, updates $(\bar{R}_c, \kappa_c, M_{\mathrm{grav}})$, and stamps
     /// `checksum_crc32`.
     ///
-    /// Statically excludes [`crate::liminal::Unmarked`], [`crate::liminal::Bottom`],
-    /// [`crate::liminal::BoundaryViolation`], and unbridged
-    /// [`crate::liminal::SpeculativeDiscovery`] from crystallizing into persistent
-    /// attractor memory without monomorphizing the absorption body.
+    /// Statically excludes [`liminika_liminal::axiom::Unmarked`],
+    /// [`liminika_liminal::axiom::Bottom`], [`liminika_liminal::axiom::BoundaryViolation`], and
+    /// unbridged [`liminika_liminal::axiom::SpeculativeDiscovery`] from crystallizing into
+    /// persistent attractor memory without monomorphizing the absorption body.
     #[inline]
     pub fn absorb_sample_point_64(
         &mut self,

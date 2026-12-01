@@ -233,13 +233,13 @@ fn scenario5_envelope_attribution_tags_count_cleanly_without_driver_pollution() 
     let mut bank = CoreTelemetryBank::default();
     let part = evaluate_lacuna_partition_branchless(0x03, &[64, 60, 0, 0, 0, 0, 0, 0], &[8; 8], 32);
     let tension = liminika_core::drivers::DistortionTension::default();
-    bank.record_two_by_two_step(lim_env.raw(), false, &part, &tension, 0);
-    bank.record_two_by_two_step(lim_env.raw(), false, &part, &tension, 0);
-    bank.record_two_by_two_step(stig_env.raw(), false, &part, &tension, 0);
+    bank.record_two_by_two_step(lim_env.raw(), false, &part, &tension);
+    bank.record_two_by_two_step(lim_env.raw(), false, &part, &tension);
+    bank.record_two_by_two_step(stig_env.raw(), false, &part, &tension);
 
-    let stack = liminika_core::runtime::CoreStateStack::new();
+    let primitives = liminika_core::stigmergy::CorePrimitiveState::new();
     let horizon = liminika_core::runtime::EpistemicHorizonReading::default();
-    let snap = bank.snapshot(&stack, &horizon, 0, 0, 0);
+    let snap = bank.snapshot(&primitives, &horizon, 0, 0, 0);
     assert_eq!(snap.attribution_counts[0], 0);
     assert_eq!(snap.attribution_counts[1], 0);
     assert_eq!(snap.attribution_counts[2], 0);

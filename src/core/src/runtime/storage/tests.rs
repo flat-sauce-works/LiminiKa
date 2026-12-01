@@ -482,4 +482,22 @@ fn test_unified_container_space_map_flags_and_fail_closed_invariants() {
         ),
         Err(LMNK_ERR_SPACE_MAP_INVALID)
     );
+
+    // 6. Unknown / retired section kind (including legacy kind == 7) fails closed on parse.
+    let unknown_sec = [LmnkSectionInput {
+        kind: 7,
+        flags: 0,
+        payload: &[0xAAu8; 64],
+    }];
+    let unknown_written = write_container_sections_to_bytes(
+        LMNK_CONTAINER_FLAG_COMPILED_CACHE,
+        1_774_900_500,
+        &unknown_sec,
+        &mut buf,
+    )
+    .expect("writer encodes raw test fixture");
+    assert_eq!(
+        LmnkContainerView::parse(&buf[..unknown_written]),
+        Err(LMNK_ERR_CONTAINER_CORRUPTED)
+    );
 }

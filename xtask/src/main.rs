@@ -382,7 +382,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
             core_dag::scan_driver_isolation_in_source(bad_spine, "envelope").len(),
             1
         );
-        let bad_env_ego = "use super::ego::EgoDifferentialNet;\n";
+        let bad_env_ego = "use super::ego::EgoSymmetryConfig;\n";
         assert_eq!(
             core_dag::scan_driver_isolation_in_source(bad_env_ego, "ego").len(),
             1

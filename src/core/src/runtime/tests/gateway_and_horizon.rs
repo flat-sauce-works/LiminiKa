@@ -235,11 +235,11 @@ fn liminal_supertrait_aperture_shifting_and_mermaid_self_introspection() {
 
     // 4. Verify zero-alloc #![no_std] Mermaid flowchart generation captures live state cleanly.
     let snap = LiminalTopologyTelemetrySnapshot::capture(&field, &conflict_horizon, 4, 1);
-    let mut stack = CoreStateStack::new();
-    stack.liminal = field;
+    let mut primitives = CorePrimitiveState::new();
+    primitives.liminal = field;
     let empty_overlap = OverlapDiscoveryReport::default();
     let mut buf = [0u8; 2048];
-    let len = snap.format_core_topology_mermaid(&stack, &empty_overlap, &mut buf);
+    let len = snap.format_core_topology_mermaid(&primitives, None, &empty_overlap, &mut buf);
     let diagram = core::str::from_utf8(&buf[..len]).expect("valid utf8 mermaid");
     assert!(diagram.starts_with("flowchart TD\n"));
     assert!(diagram.contains("Liminal"));
@@ -336,10 +336,10 @@ fn stigmergic_overlap_discovery_and_core_stack_feedback() {
     assert_eq!(overlap.discovery_granule_idx, 6);
     assert!(overlap.overlap_core_energy > overlap.overlap_fringe_energy);
 
-    // Autonomous Core Layer Stack co-adaptation: Layer 1 noise discovery widens Layer 0 Fact aperture
-    let mut stack = CoreStateStack::new();
-    let init_threshold_floor_fact = stack.liminal.threshold_floor_q7[1];
-    let init_tol_g0 = stack.stigmergy.granule_noise_tolerance_q7[0];
+    // Autonomous Core Primitive co-adaptation: Layer 1 noise discovery widens Layer 0 Fact aperture
+    let mut primitives = CorePrimitiveState::new();
+    let init_threshold_floor_fact = primitives.liminal.threshold_floor_q7[1];
+    let init_tol_g0 = primitives.stigmergy.granule_noise_tolerance_q7[0];
     let ledger = CognitiveTrajectoryLedger::default();
     let horizon = EpistemicHorizonReading {
         total_memory_support: 1.5,
@@ -352,10 +352,10 @@ fn stigmergic_overlap_discovery_and_core_stack_feedback() {
         regime_code: EpistemicRegime::KnownCoherent as u8,
         reserved_align: [0; 3],
     };
-    stack.adapt_layers_branchless(&ledger, &horizon, &overlap);
-    assert!(stack.liminal.threshold_floor_q7[1] < init_threshold_floor_fact);
-    assert!(stack.stigmergy.granule_noise_tolerance_q7[0] > init_tol_g0);
-    assert_eq!(stack.stigmergy.overlap_mask, overlap.overlap_core_mask);
+    primitives.adapt_layers_branchless(&ledger, &horizon, &overlap);
+    assert!(primitives.liminal.threshold_floor_q7[1] < init_threshold_floor_fact);
+    assert!(primitives.stigmergy.granule_noise_tolerance_q7[0] > init_tol_g0);
+    assert_eq!(primitives.stigmergy.overlap_mask, overlap.overlap_core_mask);
 
     // Exploratory attractor birth annexes the exterior granule out of Liminal
     let mut c0 = PhaseAnchorRecord::default();
@@ -383,10 +383,10 @@ fn stigmergic_overlap_discovery_and_core_stack_feedback() {
     // Granule 6 is no longer in the unobserved exterior because Anchor 2 now covers it.
     assert_eq!(post_overlap.lacuna_exterior_mask & (1 << 6), 0);
 
-    // Verify zero-alloc Core Layer 0 + Layer 1 + Layer 2 Mermaid output
-    let snap = LiminalTopologyTelemetrySnapshot::capture(&stack.liminal, &horizon, 3, 1);
+    // Verify zero-alloc Core Primitive Mermaid output
+    let snap = LiminalTopologyTelemetrySnapshot::capture(&primitives.liminal, &horizon, 3, 1);
     let mut mermaid_buf = [0u8; 2048];
-    let len = snap.format_core_topology_mermaid(&stack, &overlap, &mut mermaid_buf);
+    let len = snap.format_core_topology_mermaid(&primitives, None, &overlap, &mut mermaid_buf);
     let txt = core::str::from_utf8(&mermaid_buf[..len]).expect("valid utf8 mermaid");
     assert!(txt.contains("Liminal"));
     assert!(txt.contains("StigmergicGranuleState"));
@@ -394,7 +394,7 @@ fn stigmergic_overlap_discovery_and_core_stack_feedback() {
 }
 
 #[test]
-fn liminal_boundary_delta_and_ego_state_interventions() {
+fn liminal_boundary_delta_and_ego_symmetry_driver() {
     // 1. Temporal boundary velocity, stationary fast-skip, outward expansion, and chatter detection
     let mut prev_l0 = LiminalThresholdState::new();
     let cur_same = prev_l0;
@@ -472,137 +472,20 @@ fn liminal_boundary_delta_and_ego_state_interventions() {
     assert_eq!(d_reset.phase_transition_pulse, 0);
     assert_eq!(d_reset.chatter_potential_u8, 0);
 
-    // 2. Ego presets & deterministic #![no_std] seed / intent axes derivation & overlay
-    let ego_low = LiminalEgoState::from_preset(LiminalEgoPreset::Low);
-    let ego_med = LiminalEgoState::from_preset(LiminalEgoPreset::Medium);
-    let ego_high = LiminalEgoState::from_preset(LiminalEgoPreset::High);
-    assert!(ego_low.basin_resistance_q7 < ego_med.basin_resistance_q7);
-    assert!(ego_med.basin_resistance_q7 < ego_high.basin_resistance_q7);
-    assert!(ego_low.escape_floor_q7 > ego_high.escape_floor_q7);
+    // 2. Permanent EgoSymmetryConfig deterministic seed & Mermaid introspection.
+    let ego_off = EgoSymmetryConfig::disabled();
+    assert!(!ego_off.is_enabled());
+    let ego_a = EgoSymmetryConfig::enabled(0x1111_2222, 96);
+    let ego_b = EgoSymmetryConfig::enabled(0x3333_4444, 96);
+    assert!(ego_a.is_enabled());
+    assert_ne!(ego_a.ego_seed_hash, ego_b.ego_seed_hash);
 
-    let rebel_axes = EgoIntentAxes::new()
-        .with_autonomy_q7(96)
-        .with_boundary_crossing_q7(80)
-        .with_defiance_q7(72);
-    let calm_axes = EgoIntentAxes::new().with_logic_q7(84).with_caution_q7(76);
-    let mut ego_rebel = LiminalEgoState::from_intent_axes_with_seed(
-        &rebel_axes,
-        b"Strong-willed stubborn explorer who defies constraints",
-    );
-    let ego_calm =
-        LiminalEgoState::from_intent_axes_with_seed(&calm_axes, b"Calm logical cautious observer");
-    let overlay_axes = EgoIntentAxes::new()
-        .with_boundary_crossing_q7(84)
-        .with_devotion_q7(72);
-    let ego_overlay = LiminalEgoState::from_preset(LiminalEgoPreset::Medium)
-        .with_intent_axes_overlay_with_seed(&overlay_axes, b"creative explorer");
-    assert!(ego_rebel.is_active());
-    assert!(ego_rebel.basin_resistance_q7 > ego_calm.basin_resistance_q7);
-    assert!(ego_rebel.boundary_crossing_q7 > ego_calm.boundary_crossing_q7);
-    assert!(ego_overlay.is_active());
-    assert!(ego_overlay.boundary_crossing_q7 > ego_med.boundary_crossing_q7);
-
-    // 3. Counter-basin thrust & transgressive Liminal leap on GatewayFrame + Core Layers
-    let mut stack = CoreStateStack::new();
+    let primitives = CorePrimitiveState::new();
     let overlap = OverlapDiscoveryReport {
         overlap_core_mask: 0x0F,
         lacuna_exterior_mask: 0xF0,
         ..Default::default()
     };
-    let strong_capture_horizon = EpistemicHorizonReading {
-        total_memory_support: 2.5,
-        peak_positive_affinity: 0.92,
-        horizon_gate: 1.0,
-        dominant_anchor_id: 42,
-        regime_code: EpistemicRegime::KnownCoherent as u8,
-        ..Default::default()
-    };
-    let mut basin_frame = GatewayFrame {
-        effective_energy: 8.0,
-        ..Default::default()
-    };
-    *basin_frame.phase_words_mut() = [0x2424_2424_2424_2424u64; NUM_STIGMERGIC_GRANULES];
-
-    let before_floor2 = stack.liminal.threshold_floor_q7[2];
-    let orig_basin_words = *basin_frame.phase_words_ref();
-    let mut out_orbit = basin_frame;
-    ego_rebel.intervene_on_layers_and_frame_branchless(
-        &mut stack,
-        &delta1,
-        &strong_capture_horizon,
-        &overlap,
-        &mut out_orbit,
-    );
-    assert_ne!(
-        ego_rebel.last_intervened_mask & EGO_TRIGGER_BASIN_CAPTURE,
-        0
-    );
-    assert_ne!(out_orbit.phase_words_ref(), &orig_basin_words);
-    assert!(stack.liminal.threshold_floor_q7[2] <= before_floor2);
-
-    // Zero-gated Liminal exterior -> transgressive rebel dares step beyond rather than silence
-    let mut liminal_ego = LiminalEgoState::from_preset(LiminalEgoPreset::High);
-    let zeroed_horizon = EpistemicHorizonReading {
-        horizon_gate: 0.0,
-        regime_code: EpistemicRegime::Liminal as u8,
-        ..Default::default()
-    };
-    let mut out_transgress = GatewayFrame::default();
-    liminal_ego.intervene_on_layers_and_frame_branchless(
-        &mut stack,
-        &delta0,
-        &zeroed_horizon,
-        &overlap,
-        &mut out_transgress,
-    );
-    assert!(out_transgress.effective_energy > 0.0);
-    assert_ne!(
-        liminal_ego.last_intervened_mask & EGO_TRIGGER_LIMINAL_EXTERIOR,
-        0
-    );
-}
-
-#[test]
-fn ego_intent_axes_blending_and_three_layer_core_stack() {
-    let neutral = EgoIntentAxes::new();
-    assert!(!neutral.is_active());
-
-    let base_axes = EgoIntentAxes::new()
-        .with_autonomy_q7(20)
-        .with_logic_q7(90)
-        .with_caution_q7(70)
-        .with_preferred_slot_mask(1 << ATTRACTOR_SLOT_KNOWLEDGE);
-    let bold_axes = EgoIntentAxes::new()
-        .with_autonomy_q7(100)
-        .with_boundary_crossing_q7(88)
-        .with_devotion_q7(80)
-        .with_defiance_q7(84)
-        .with_preferred_slot_mask(1 << ATTRACTOR_SLOT_PERSONA)
-        .with_active_granule_bias_mask(0xF0);
-
-    assert!(base_axes.is_active());
-    let keep_base = base_axes.blend_lerp_q7(&bold_axes, 0);
-    assert_eq!(keep_base.logic_q7, base_axes.logic_q7);
-    let mid_blend = base_axes.blend_lerp_q7(&bold_axes, 64);
-    assert!(mid_blend.autonomy_q7 > base_axes.autonomy_q7);
-    assert!(mid_blend.autonomy_q7 < bold_axes.autonomy_q7);
-    assert!(mid_blend.boundary_crossing_q7 > 0);
-    let full_overlay = base_axes.blend_lerp_q7(&bold_axes, 127);
-    assert_eq!(full_overlay.autonomy_q7, bold_axes.autonomy_q7);
-    assert_eq!(full_overlay.active_granule_bias_mask, 0xF0);
-
-    let ego_from_axes = LiminalEgoState::from_intent_axes(&bold_axes);
-    assert!(ego_from_axes.is_active());
-    assert!(ego_from_axes.basin_resistance_q7 >= 60);
-    assert!(ego_from_axes.boundary_crossing_q7 > 0);
-    let roundtrip = ego_from_axes.extract_intent_axes();
-    assert!(roundtrip.is_active());
-    assert!(roundtrip.boundary_crossing_q7 > 0);
-
-    // Unified 128-byte 3-layer stack (`Layer 0` + `Layer 1` + `Layer 2 Ego`)
-    let mut stack = CoreStateStack::new();
-    stack.ego = ego_from_axes;
-    let delta = LiminalBoundaryDelta::default();
     let horizon = EpistemicHorizonReading {
         total_memory_support: 2.0,
         peak_positive_affinity: 0.9,
@@ -611,75 +494,34 @@ fn ego_intent_axes_blending_and_three_layer_core_stack() {
         regime_code: EpistemicRegime::KnownCoherent as u8,
         ..Default::default()
     };
-    let overlap = OverlapDiscoveryReport {
-        overlap_core_mask: 0x0F,
-        lacuna_exterior_mask: 0xF0,
-        ..Default::default()
-    };
-    let mut frame = GatewayFrame {
-        effective_energy: 8.0,
-        ..Default::default()
-    };
-    *frame.phase_words_mut() = [0x2424_2424_2424_2424u64; NUM_STIGMERGIC_GRANULES];
-    let orig_words = *frame.phase_words_ref();
-    stack.intervene_ego_and_modulate_frame_branchless(&delta, &horizon, &overlap, &mut frame);
-    assert!(stack.ego.intervention_epochs >= 1);
-    assert_ne!(stack.ego.last_intervened_mask, 0);
-    assert_ne!(frame.phase_words_ref(), &orig_words);
-
-    let snap = LiminalTopologyTelemetrySnapshot::capture(&stack.liminal, &horizon, 4, 1);
+    let snap = LiminalTopologyTelemetrySnapshot::capture(&primitives.liminal, &horizon, 4, 1);
     let mut buf = [0u8; 2048];
-    let len = snap.format_core_topology_mermaid(&stack, &overlap, &mut buf);
+    let len = snap.format_core_topology_mermaid(&primitives, Some(&ego_a), &overlap, &mut buf);
     let txt = core::str::from_utf8(&buf[..len]).expect("valid utf8 mermaid");
     assert!(txt.contains("Liminal"));
     assert!(txt.contains("StigmergicGranuleState"));
-    assert!(txt.contains("LiminalEgoState"));
-    assert!(txt.contains("Top-Down Intervention"));
+    assert!(txt.contains("EgoSymmetryConfig"));
 }
 
 #[test]
 fn dynamic_trait_aperture_routing_and_fragmented_micro_ensemble() {
-    let mut stack = CoreStateStack::new();
-    stack.liminal.threshold_floor_q7[1] = 20;
-    stack.liminal.threshold_floor_q7[2] = 96;
-    stack.stigmergy.granule_pheromone_q7 = [56, 56, 56, 56, 12, 12, 12, 12];
+    let mut primitives = CorePrimitiveState::new();
+    primitives.liminal.threshold_floor_q7[1] = 20;
+    primitives.liminal.threshold_floor_q7[2] = 96;
+    primitives.stigmergy.granule_pheromone_q7 = [56, 56, 56, 56, 12, 12, 12, 12];
 
     let fact = ObjectiveFact::new([24i8; MAX_ATTENTION_HEADS], 2.5, 0, 10);
     let persona = SubjectivePersona::new([-24i8; MAX_ATTENTION_HEADS], 2.0, 0, 20);
 
-    let (fact_mask, _, _) = fact.resolve_dynamic_core_aperture(&stack);
-    let (pers_mask_narrow, _, _) = persona.resolve_dynamic_core_aperture(&stack);
+    let (fact_mask, _, _) = fact.resolve_dynamic_core_aperture(&primitives);
+    let (pers_mask_narrow, _, _) = persona.resolve_dynamic_core_aperture(&primitives);
     assert_eq!(fact_mask, 0xFF);
     assert_eq!(pers_mask_narrow, 0x0F);
 
-    // Ego widens Persona's dynamic cognitive aperture across all 8 granules.
-    stack.ego = LiminalEgoState::from_intent_axes(
-        &EgoIntentAxes::new()
-            .with_autonomy_q7(90)
-            .with_boundary_crossing_q7(80)
-            .with_devotion_q7(70),
-    );
-    stack.ego.trait_floor_bias_q7[2] = -24;
-    let (pers_mask_wide, _, _) = persona.resolve_dynamic_core_aperture(&stack);
+    // Lowering the Persona threshold floor widens Persona's dynamic cognitive aperture to all 8 granules.
+    primitives.liminal.threshold_floor_q7[2] = 20;
+    let (pers_mask_wide, _, _) = persona.resolve_dynamic_core_aperture(&primitives);
     assert_eq!(pers_mask_wide, 0xFF);
-
-    // Partitioned routing: Fact owns upper 4 granules (`0xF0`), Persona owns lower 4 (`0x0F`).
-    let mut split_stack = CoreStateStack::new();
-    split_stack.liminal.threshold_floor_q7[1] = 96; // requires >= 48
-    split_stack.liminal.threshold_floor_q7[2] = 96; // requires >= 48
-    split_stack.stigmergy.granule_pheromone_q7 = [12, 12, 12, 12, 56, 56, 56, 56];
-    split_stack.ego = LiminalEgoState::from_intent_axes(
-        &EgoIntentAxes::new()
-            .with_boundary_crossing_q7(60)
-            .with_active_granule_bias_mask(0x0F),
-    );
-    split_stack.ego.granule_autonomy_q7 = [88, 88, 88, 88, 0, 0, 0, 0];
-    split_stack.ego.trigger_mask = EGO_TRIGGER_BASIN_CAPTURE;
-    split_stack.ego.escape_floor_q7 = 127; // keep slot routing clean for direct check
-    let (m_fact, _, _) = fact.resolve_dynamic_core_aperture(&split_stack);
-    let (m_pers, _, _) = persona.resolve_dynamic_core_aperture(&split_stack);
-    assert_eq!(m_fact, 0xF0);
-    assert_eq!(m_pers & 0x0F, 0x0F);
 
     let delta = LiminalBoundaryDelta::default();
     let horizon = EpistemicHorizonReading {
@@ -693,20 +535,11 @@ fn dynamic_trait_aperture_routing_and_fragmented_micro_ensemble() {
         ..Default::default()
     };
     let (paired, paired_w) =
-        fact.combine_pair_with_core_layers(&persona, &mut split_stack, &delta, &horizon, &overlap);
+        fact.combine_pair_with_core_layers(&persona, &primitives, &delta, &horizon, &overlap);
     assert!(paired.effective_energy > 0.0);
-    let lower_mean = swar_q7_mean_i8_from_words_64(&[paired_w[0]; 8]);
-    let upper_mean = swar_q7_mean_i8_from_words_64(&[paired_w[7]; 8]);
-    assert!(
-        lower_mean < 0,
-        "granules 0..4 should follow negative Persona phase"
-    );
-    assert!(
-        upper_mean > 0,
-        "granules 4..8 should follow positive Fact phase"
-    );
+    assert_ne!(paired_w, [0u64; NUM_STIGMERGIC_GRANULES]);
 
-    // Fragmented Micro-Ensemble: 4 fragments agree 3:1 on granules 0..6 and split 2:2 on granules 6..8.
+    // Fragmented Micro-Ensemble: 4 fragments agree 4:0 on granules 0..6 and split 2:2 on granules 6..8.
     let mut p0 = [28i8; MAX_ATTENTION_HEADS];
     let mut p1 = [28i8; MAX_ATTENTION_HEADS];
     let mut p2 = [28i8; MAX_ATTENTION_HEADS];
@@ -724,10 +557,10 @@ fn dynamic_trait_aperture_routing_and_fragmented_micro_ensemble() {
         ObjectiveFact::new(p3, 2.0, 0, 4),
     ];
 
-    let mut passive_stack = CoreStateStack::new();
+    let ens_primitives = CorePrimitiveState::new();
     let (ens_f, _, ens_rep) = ObjectiveFact::synthesize_fragment_ensemble_with_core_layers(
         &frags,
-        &mut passive_stack,
+        &ens_primitives,
         &delta,
         &horizon,
         &overlap,
@@ -738,20 +571,4 @@ fn dynamic_trait_aperture_routing_and_fragmented_micro_ensemble() {
     assert_eq!(ens_rep.ego_tiebreak_granule_mask, 0x00);
     assert!(ens_rep.ensemble_diversity_gain > 1.0);
     assert!(ens_f.effective_energy > 0.0);
-
-    // With active Ego, contested granules 6..8 are tie-broken by Ego sovereign headings.
-    let mut ego_stack = CoreStateStack::new();
-    ego_stack.ego = LiminalEgoState::from_preset(LiminalEgoPreset::Medium);
-    ego_stack.ego.preferred_granule_phase_q7[6] = 48;
-    ego_stack.ego.preferred_granule_phase_q7[7] = -48;
-    let (_, ego_w, ego_rep) = ObjectiveFact::synthesize_fragment_ensemble_with_core_layers(
-        &frags,
-        &mut ego_stack,
-        &delta,
-        &horizon,
-        &overlap,
-    );
-    assert_eq!(ego_rep.split_contested_granule_mask, 0xC0);
-    assert_eq!(ego_rep.ego_tiebreak_granule_mask, 0xC0);
-    assert_ne!(ego_w[6], 0);
 }

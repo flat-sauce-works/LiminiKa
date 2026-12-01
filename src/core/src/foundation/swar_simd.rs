@@ -1192,6 +1192,17 @@ impl Default for ComposedPhaseDeltas64 {
     }
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<ComposedPhaseDeltas64>() == 192);
+    assert!(core::mem::align_of::<ComposedPhaseDeltas64>() == 64);
+    assert!(core::mem::offset_of!(ComposedPhaseDeltas64, q7) == 0);
+    assert!(core::mem::offset_of!(ComposedPhaseDeltas64, q15) == 64);
+};
+
+// SAFETY: `ComposedPhaseDeltas64` is `#[repr(C, align(64))]`, exact size 192 bytes, composed
+// exclusively of primitive integer arrays (`[i8; 64]` + `[i16; 64]`) with zero padding.
+unsafe impl crate::foundation::Pod for ComposedPhaseDeltas64 {}
+
 /// Portable branchless scalar/SWAR inner kernel for [`branchless_q7_compose_signed_slots_16x64`].
 #[inline]
 #[must_use]

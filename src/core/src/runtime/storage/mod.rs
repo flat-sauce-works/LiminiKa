@@ -73,8 +73,6 @@ pub const LMNK_SECTION_BLOOM_FILTER: u16 = 4;
 pub const LMNK_SECTION_LEDGER_SLOT: u16 = 5;
 /// Section kind ID for `CausalProvenanceReport` arrays (`6`).
 pub const LMNK_SECTION_CAUSAL_PROVENANCE: u16 = 6;
-/// Section kind ID for logical P-Frame descriptors (`7`).
-pub const LMNK_SECTION_LOGICAL_PFRAMES: u16 = 7;
 /// Section kind ID for recall policy and metadata (`8`).
 pub const LMNK_SECTION_RECALL_METADATA: u16 = 8;
 /// Section kind ID for flattened 128-byte [`crate::liminal::LiminalSpaceMap`] (`9`).
@@ -100,8 +98,6 @@ pub enum LmnkSectionKind {
     LedgerSlot = LMNK_SECTION_LEDGER_SLOT,
     /// Array of 16 B `CausalProvenanceReport` entries (`6`).
     CausalProvenance = LMNK_SECTION_CAUSAL_PROVENANCE,
-    /// Logical P-Frame trajectory descriptor stream (`7`).
-    LogicalPFrames = LMNK_SECTION_LOGICAL_PFRAMES,
     /// Corpus recall policy / metadata payload (`8`).
     RecallMetadata = LMNK_SECTION_RECALL_METADATA,
     /// Flattened 128 B `LiminalSpaceMap` composite topology (`9`).
@@ -131,7 +127,6 @@ impl LmnkSectionKind {
             LMNK_SECTION_BLOOM_FILTER => Some(Self::BloomFilter),
             LMNK_SECTION_LEDGER_SLOT => Some(Self::LedgerSlot),
             LMNK_SECTION_CAUSAL_PROVENANCE => Some(Self::CausalProvenance),
-            LMNK_SECTION_LOGICAL_PFRAMES => Some(Self::LogicalPFrames),
             LMNK_SECTION_RECALL_METADATA => Some(Self::RecallMetadata),
             LMNK_SECTION_SPACE_MAP => Some(Self::SpaceMap),
             LMNK_SECTION_CONTENT_HASH => Some(Self::ContentHash),

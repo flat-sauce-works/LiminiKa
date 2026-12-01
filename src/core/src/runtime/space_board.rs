@@ -13,15 +13,19 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use crate::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState, propose_symmetry_break};
+use crate::drivers::{
+    DistortionTension, ENVELOPE_BREACH_UNDEFINED_FAULT, EgoSymmetryConfig, EnvelopeBounds,
+    EnvelopeState, propose_symmetry_break,
+};
 use crate::foundation::{
     ComposedPhaseDeltas64, Pod, branchless_q7_compose_signed_slots_16x64, compute_crc32_ieee,
 };
 use crate::liminal::{
     ActiveMapDigestDomain, BoundaryPulse, DomainDigest, LiminalSpaceMap, MAX_ATTENTION_HEADS,
-    MAX_COMPOSITE_SPACES, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PhaseQ7, PublicBaseDigestDomain,
-    RESTRICT_UPWARD_TAINT_MASK, ScopedCut, SpaceMapError, TaintRestrict, apply_envelope_clip,
-    evaluate_spine_boundary, project_pulse_for_external_io, propose_ego_rescope,
+    MAX_COMPOSITE_SPACES, PULSE_FLAG_EXCESS_VETO, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PhaseQ7,
+    PublicBaseDigestDomain, RESTRICT_UPWARD_TAINT_MASK, ScopedCut, SpaceMapError, TaintRestrict,
+    apply_envelope_clip, evaluate_spine_boundary, project_pulse_for_external_io,
+    propose_ego_rescope,
 };
 use crate::runtime::space_map::{
     compute_delta_digest, compute_spine_state_digest, verify_space_map_crc32,
@@ -195,8 +199,8 @@ impl CompositeSpaceBoard {
 
     /// Executes one full Lv.4 arbitration step (`Spine` boundary cut -> optional Lv.3 `Ego`
     /// `rescope_from_delta()` symmetry breaking -> Lv.3 `Envelope` physical wall/pin clip ->
-    /// two-pass upward taint propagation) and writes the resulting [`BoundaryPulse`] onto
-    /// `input.parent_slot` (`0 alloc`, `0 fdiv`).
+    /// optional [`DistortionTension`] stamping -> two-pass upward taint propagation) and writes
+    /// the resulting [`BoundaryPulse`] onto `input.parent_slot` (`0 alloc`, `0 fdiv`).
     ///
     /// # Errors
     /// Returns [`SpaceMapError`] if the embedded map fails verification or `parent_slot` is out of bounds.
@@ -207,12 +211,20 @@ impl CompositeSpaceBoard {
         ego_cfg: Option<&EgoSymmetryConfig>,
         envelope_bounds: &EnvelopeBounds,
         envelope_state: &mut EnvelopeState,
+        mut tension: Option<&mut DistortionTension>,
     ) -> Result<BoundaryPulse, SpaceMapError> {
         let _ = self.verify_map()?;
         let count = usize::from(self.map.space_count).min(MAX_COMPOSITE_SPACES);
         if input.parent_slot >= count {
             return Err(SpaceMapError::InvalidSpaceCount);
         }
+
+        let tension_before_q7 = match tension.as_deref() {
+            Some(t) => t.tension_q7.min(127),
+            None => self.pulses[input.parent_slot].tension_after_q7.min(127),
+        };
+        let exit_ent_q7 = (input.pressure_q15 >> 8).min(127) as u8;
+        let chatter_clamped_q7 = input.chatter_q7.min(127);
 
         // Canonical pre-intervention Spine state digest for bit-exact replay.
         let mut spine_buf = [0u8; 24];
@@ -238,6 +250,8 @@ impl CompositeSpaceBoard {
         base.pressure_q15 = input.pressure_q15;
         base.pressure_delta_q15 = input.pressure_delta_q15;
         base.chatter_q7 = input.chatter_q7;
+        base.tension_before_q7 = tension_before_q7;
+        base.tension_after_q7 = tension_before_q7;
         if let Some(eff) = self.map.effective_restrict_at(input.parent_slot)
             && input.observed
         {
@@ -265,6 +279,15 @@ impl CompositeSpaceBoard {
             ScopedCut::SelfRef(aligned) => {
                 let mut p = aligned.into_grounded().into_inner();
                 p.contraction_q7 = envelope_state.contraction_q7;
+                p.tension_before_q7 = tension_before_q7;
+                if let Some(t) = tension {
+                    t.step_hot_path_branchless(0, chatter_clamped_q7, exit_ent_q7, 0, false);
+                    p.tension_after_q7 = t.tension_q7.min(127);
+                } else {
+                    p.tension_after_q7 = (exit_ent_q7 >> 2)
+                        .saturating_sub(chatter_clamped_q7 >> 3)
+                        .min(127);
+                }
                 p
             }
             ScopedCut::Exterior(violation) => {
@@ -310,6 +333,35 @@ impl CompositeSpaceBoard {
                         let mut active =
                             apply_envelope_clip(&self.map, proposal, max_scale).into_inner();
                         active.contraction_q7 = env_fb.contraction_q7;
+                        active.tension_before_q7 = tension_before_q7;
+                        let guard_prox_q7 = if active.envelope_vetoed_mask != 0 {
+                            96
+                        } else {
+                            0
+                        };
+                        let active_overdrive = (active.pulse_flags & PULSE_FLAG_EXCESS_VETO) != 0;
+                        if let Some(t) = tension.as_deref_mut() {
+                            t.step_hot_path_branchless(
+                                active.applied_scale_q7,
+                                chatter_clamped_q7,
+                                exit_ent_q7,
+                                guard_prox_q7,
+                                active_overdrive,
+                            );
+                            t.apply_envelope_anti_windup_branchless(
+                                env_fb.contraction_q7,
+                                env_fb.breach_mask,
+                            );
+                            active.tension_after_q7 = t.tension_q7.min(127);
+                        } else {
+                            let sens_relief = chatter_clamped_q7 >> 3;
+                            active.tension_after_q7 = active
+                                .applied_scale_q7
+                                .saturating_add(guard_prox_q7 >> 1)
+                                .saturating_add(exit_ent_q7 >> 2)
+                                .saturating_sub(sens_relief)
+                                .min(127);
+                        }
                         out_pulse = Some(active);
                     }
                 }
@@ -318,6 +370,21 @@ impl CompositeSpaceBoard {
                     None => {
                         let mut p = violation.into_active().into_inner();
                         p.contraction_q7 = envelope_state.contraction_q7;
+                        p.tension_before_q7 = tension_before_q7;
+                        if let Some(t) = tension {
+                            t.step_hot_path_branchless(
+                                0,
+                                chatter_clamped_q7,
+                                exit_ent_q7,
+                                0,
+                                false,
+                            );
+                            p.tension_after_q7 = t.tension_q7.min(127);
+                        } else {
+                            p.tension_after_q7 = (exit_ent_q7 >> 2)
+                                .saturating_sub(chatter_clamped_q7 >> 3)
+                                .min(127);
+                        }
                         p
                     }
                 }
@@ -329,6 +396,13 @@ impl CompositeSpaceBoard {
                     ..BoundaryPulse::zeroed()
                 };
                 let _ = envelope_state.step(envelope_bounds, &fault_pulse, false);
+                if let Some(t) = tension {
+                    t.apply_envelope_anti_windup_branchless(0, ENVELOPE_BREACH_UNDEFINED_FAULT);
+                    p.tension_after_q7 = t.tension_q7.min(127);
+                } else {
+                    p.tension_after_q7 = tension_before_q7;
+                }
+                p.tension_before_q7 = tension_before_q7;
                 p.pulse_flags |= PULSE_FLAG_FAULT;
                 p.contraction_q7 = 0;
                 p
@@ -543,7 +617,7 @@ mod tests {
         let mut b1 = CompositeSpaceBoard::from_stamped_map(map).unwrap();
         let mut env1 = EnvelopeState::new();
         let p_m1 = b1
-            .evaluate_composite_step(&conflict_input, None, &bounds, &mut env1)
+            .evaluate_composite_step(&conflict_input, None, &bounds, &mut env1, None)
             .unwrap();
         assert_ne!(p_m1.pulse_flags & PULSE_FLAG_CONFLICT_UNRESOLVED, 0);
         assert_eq!(p_m1.pull_space_mask, 0);
@@ -556,7 +630,7 @@ mod tests {
             ..conflict_input
         };
         let p_ood = b1
-            .evaluate_composite_step(&ood_input, None, &bounds, &mut env1)
+            .evaluate_composite_step(&ood_input, None, &bounds, &mut env1, None)
             .unwrap();
         assert_eq!(unpack_cut_region(p_ood.cut_state_code), CUT_REGION_UNMARKED);
         assert_eq!(p_ood.pulse_flags & PULSE_FLAG_OBSERVED, 0);
@@ -567,12 +641,12 @@ mod tests {
         let mut b2a = CompositeSpaceBoard::from_stamped_map(map).unwrap();
         let mut env2a = EnvelopeState::new();
         let p_m2a = b2a
-            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env2a)
+            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env2a, None)
             .unwrap();
         let mut b2b = CompositeSpaceBoard::from_stamped_map(map).unwrap();
         let mut env2b = EnvelopeState::new();
         let p_m2b = b2b
-            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env2b)
+            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env2b, None)
             .unwrap();
 
         assert_eq!(p_m2a, p_m2b);
@@ -612,7 +686,7 @@ mod tests {
         let mut b3a = CompositeSpaceBoard::from_stamped_map(pinned_map).unwrap();
         let mut env3a = EnvelopeState::new();
         let p_m3a = b3a
-            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env3a)
+            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env3a, None)
             .unwrap();
         assert_eq!(p_m3a.pull_space_mask, 1 << 2);
         assert_eq!(p_m3a.reject_space_mask, 0);
@@ -638,6 +712,7 @@ mod tests {
                 Some(&ego_cfg),
                 &overload_bounds,
                 &mut env3b,
+                None,
             )
             .unwrap();
         assert!(p_m3b.applied_scale_q7 < p_m3b.requested_scale_q7);
@@ -699,8 +774,83 @@ mod tests {
         let mut b_eph = CompositeSpaceBoard::from_stamped_map(eph_map).unwrap();
         let mut env_eph = EnvelopeState::new();
         let p_eph = b_eph
-            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env_eph)
+            .evaluate_composite_step(&conflict_input, Some(&ego_cfg), &bounds, &mut env_eph, None)
             .unwrap();
         assert!(p_eph.taint_restrict().contains(RESTRICT_EPHEMERAL));
+    }
+
+    #[test]
+    fn test_composite_board_restrict_pinned_pull_allowed_and_tension_stamping() {
+        // Pin slot 2 (`db_fact`, which Ego pulls) while leaving slot 3 (`web_search`) unpinned.
+        let nodes = [
+            SpaceNodeDesc::new_root(
+                SPACE_KIND_COMPOSITE | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+                0,
+                128,
+            ),
+            SpaceNodeDesc::new_child(
+                0,
+                1,
+                SPACE_KIND_NEURAL | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+                0,
+                0,
+                128,
+            ),
+            SpaceNodeDesc::new_child(
+                0,
+                1,
+                SPACE_KIND_SOURCE,
+                RESTRICT_IMMUTABLE | RESTRICT_PINNED,
+                0,
+                128,
+            ),
+            SpaceNodeDesc::new_child(
+                0,
+                1,
+                SPACE_KIND_EXTERNAL_IO | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+                0,
+                0,
+                128,
+            ),
+        ];
+        let mut map =
+            LiminalSpaceMap::from_nodes(canonical_core_topology_digest(), 0, &nodes).unwrap();
+        let _ = stamp_space_map_crc32(&mut map).unwrap();
+
+        let mut board = CompositeSpaceBoard::from_stamped_map(map).unwrap();
+        let bounds = EnvelopeBounds::new();
+        let mut env = EnvelopeState::new();
+        let mut tension = DistortionTension::default();
+        let ego_cfg = EgoSymmetryConfig::enabled(0xA11C_E505, 96);
+        let input = CompositeStepInput {
+            parent_slot: 0,
+            source_space_mask: (1 << 2) | (1 << 3),
+            observed: true,
+            conflict_delta_q7: 96,
+            eps_self_q7: 12,
+            pressure_q15: 12_000,
+            pressure_delta_q15: 256,
+            chatter_q7: 8,
+            epoch_id: 1,
+        };
+
+        let pulse = board
+            .evaluate_composite_step(
+                &input,
+                Some(&ego_cfg),
+                &bounds,
+                &mut env,
+                Some(&mut tension),
+            )
+            .unwrap();
+        // Pinned slot 2 Pull is permitted without veto; unpinned slot 3 Reject proceeds.
+        assert_eq!(pulse.pull_space_mask, 1 << 2);
+        assert_eq!(pulse.reject_space_mask, 1 << 3);
+        assert_eq!(pulse.envelope_vetoed_mask, 0);
+        assert_eq!(pulse.pulse_flags & PULSE_FLAG_EXCESS_VETO, 0);
+        // Tension before/after is stamped from the live DistortionTension step.
+        assert_eq!(pulse.tension_before_q7, 0);
+        assert_eq!(pulse.tension_after_q7, tension.tension_q7);
+        assert!(pulse.tension_after_q7 > 0);
     }
 }

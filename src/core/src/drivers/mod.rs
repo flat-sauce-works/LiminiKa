@@ -42,7 +42,7 @@ pub enum DistortionTensionStateCode {
 }
 
 /// Asymmetric homeostatic restoring tension (`32 B`, `#[repr(C, align(16))]`) mediating the tug-of-war
-/// between [`SystemSpineState`] convergence and [`EgoDifferentialNet`] deviation.
+/// between [`SystemSpineState`] convergence and [`EgoSymmetryConfig`] deviation.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistortionTension {
@@ -52,7 +52,7 @@ pub struct DistortionTension {
     pub deadband_low_q7: u8,
     /// Upper Deadband torsion ceiling in Q0.7 above which immediate damping fires (`offset 2`).
     pub deadband_high_q7: u8,
-    /// Effective multiplicative Q0.7 scale applied to [`DistortionDelta`] amplitudes (`offset 3`).
+    /// Effective multiplicative Q0.7 scale applied to Ego intervention amplitudes (`offset 3`).
     pub effective_ego_scale_q7: u8,
     /// Slow-Loop accumulator (`0..=255`) driving gradual Ego excitation (`offset 4`).
     pub excitation_potential_u8: u8,
@@ -85,13 +85,13 @@ pub struct DistortionTension {
 impl Default for DistortionTension {
     #[inline(always)]
     fn default() -> Self {
-        Self::new(false)
+        Self::new(true)
     }
 }
 
 impl DistortionTension {
-    /// Constructs a neutral [`DistortionTension`] controller (`effective_ego_scale_q7 = 0` when `!ego_enabled`,
-    /// or `96` with Deadband `[16, 84]` when `ego_enabled`).
+    /// Constructs a neutral [`DistortionTension`] controller (`effective_ego_scale_q7 = 96` with
+    /// Deadband `[16, 84]` when `ego_enabled`, or `0` when explicitly disabled).
     #[inline(always)]
     #[must_use]
     pub const fn new(ego_enabled: bool) -> Self {
@@ -114,6 +114,13 @@ impl DistortionTension {
             step_epochs: 0,
             reserved_align: [0; 4],
         }
+    }
+
+    /// Returns `true` when the controller is actively in [`DistortionTensionStateCode::PassiveExcitation`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_passive_excitation(&self) -> bool {
+        self.state_code == DistortionTensionStateCode::PassiveExcitation as u8
     }
 
     /// Executes 1 Hot-Path tension step (`0 alloc`, `0 fdiv`, `0` data-dependent branches).
@@ -160,7 +167,7 @@ impl DistortionTension {
         let damped_scale = branchless_select_u8(severe_guard, 0, mild_floor);
         let cooled = self.suppression_cooldown_steps.saturating_sub(1);
         let healthy_recover = branchless_select_u8(
-            (cooled == 0) & (self.effective_ego_scale_q7 > 0),
+            cooled == 0,
             self.effective_ego_scale_q7.saturating_add(8).min(96),
             self.effective_ego_scale_q7,
         );
@@ -325,5 +332,35 @@ mod tests {
         assert_eq!(t.excitation_potential_u8, 0);
         assert_eq!(t.effective_ego_scale_q7, 0);
         assert!(t.suppression_cooldown_steps >= 3);
+    }
+
+    #[test]
+    fn test_distortion_tension_recovers_after_severe_guard_cooldown() {
+        let mut t = DistortionTension::default();
+        assert_eq!(t.effective_ego_scale_q7, 96);
+
+        // Severe guard proximity attenuates effective Ego scale to zero and arms cooldown = 3.
+        t.step_hot_path_branchless(64, 32, 40, 100, false);
+        assert_eq!(t.effective_ego_scale_q7, 0);
+        assert_eq!(t.suppression_cooldown_steps, 3);
+
+        // First two calm steps drain cooldown (3 -> 2 -> 1) without premature recovery.
+        t.step_hot_path_branchless(0, 16, 10, 0, false);
+        assert_eq!(t.suppression_cooldown_steps, 2);
+        assert_eq!(t.effective_ego_scale_q7, 0);
+
+        t.step_hot_path_branchless(0, 16, 10, 0, false);
+        assert_eq!(t.suppression_cooldown_steps, 1);
+        assert_eq!(t.effective_ego_scale_q7, 0);
+
+        // Third calm step clears cooldown (1 -> 0) and begins monotonic headroom recovery.
+        t.step_hot_path_branchless(0, 16, 10, 0, false);
+        assert_eq!(t.suppression_cooldown_steps, 0);
+        assert_eq!(t.effective_ego_scale_q7, 8);
+
+        for _ in 0..16 {
+            t.step_hot_path_branchless(0, 16, 10, 0, false);
+        }
+        assert_eq!(t.effective_ego_scale_q7, 96);
     }
 }

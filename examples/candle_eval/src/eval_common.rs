@@ -304,7 +304,6 @@ pub(crate) fn reset_clean_probe_adapter(
     adapter.reset_horizon_and_core_state();
     adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     adapter.reanchor_compute_pressure(8192);
-    adapter.set_ego_max_hops(cli.ego_max_hops);
     apply_ego_mode(adapter, &cli.ego_mode);
 }
 

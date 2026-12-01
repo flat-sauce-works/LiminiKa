@@ -295,8 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         use liminika_core::liminal::LMNK_ERR_TOPOLOGY_MISMATCH;
         use liminika_core::runtime::{
-            CORE_TOPOLOGY, LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS,
-            LmnkContainerHeader, LmnkContainerView,
+            CORE_TOPOLOGY, LMNK_SECTION_PHASE_ANCHORS, LmnkContainerHeader, LmnkContainerView,
         };
 
         let mut pubkey_arg: Option<String> = None;
@@ -427,7 +426,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 view.find_section(LMNK_SECTION_PHASE_ANCHORS).is_some()
-                    || view.find_section(LMNK_SECTION_LOGICAL_PFRAMES).is_some()
             }
             Err(status) if status == LMNK_ERR_TOPOLOGY_MISMATCH => {
                 let hdr = LmnkContainerHeader::from_le_bytes(container_bytes)
@@ -1120,8 +1118,12 @@ fn run_pack_space_lmnkp(
     }
 
     let public_dsl = rt.render_public_dsl_source()?;
-    let space_map_lmnkd =
-        rt.to_space_container_bytes(SpaceArtifactKind::ImmutableData, true, 1_774_900_000, &[])?;
+    let space_map_lmnkd = rt.to_space_container_bytes(
+        SpaceArtifactKind::ImmutableData,
+        true,
+        liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
+        &[],
+    )?;
     let public_base_crc32 = rt.map().public_base_crc32;
 
     let manifest = format_package_manifest_json(
@@ -1347,9 +1349,13 @@ fn run_bake_space_artifact(
     let req = required_container_byte_len(&sections)
         .map_err(|s| format!("baked space container sizing failed: {s}"))?;
     let mut raw_out = vec![0_u8; req];
-    let written =
-        write_container_sections_to_bytes(container_flags, 1_774_900_000, &sections, &mut raw_out)
-            .map_err(|s| format!("baked space container write failed: {s}"))?;
+    let written = write_container_sections_to_bytes(
+        container_flags,
+        liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
+        &sections,
+        &mut raw_out,
+    )
+    .map_err(|s| format!("baked space container write failed: {s}"))?;
     raw_out.truncate(written);
 
     let final_bytes = if let Some(kf) = key_file {

@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_types.h
- * @brief LiminiKa v0.5.0 (`0x00000500`) canonical ABI types, versioned parameter structs, POD
+ * @brief LiminiKa v0.6.0 (`0x00000600`) canonical ABI types, versioned parameter structs, POD
  *        layouts, status codes, and `static inline` tagged-pointer helpers.
  *
  * Portable Wire & Device Contract:
@@ -12,17 +12,17 @@
  *   `lmnk_pointer_trail_t`, `lmnk_gateway_frame_t`, `lmnk_phase_anchor_record_t`,
  *   `lmnk_lacuna_partition_t`, `lmnk_space_node_desc_t`, `lmnk_space_map_t`,
  *   `lmnk_boundary_pulse_t`, `lmnk_ego_symmetry_config_t`, `lmnk_composite_space_board_t`,
- *   `lmnk_envelope_bounds_t`, `lmnk_envelope_feedback_t`, `lmnk_envelope_state_t`,
- *   `lmnk_container_header_t`, etc.) use fixed-width primitives only, carry zero raw pointers,
- *   have zero implicit compiler padding, and do NOT carry `struct_size`.
+ *   `lmnk_composed_phase_deltas_t`, `lmnk_envelope_bounds_t`, `lmnk_envelope_feedback_t`,
+ *   `lmnk_envelope_state_t`, `lmnk_container_header_t`, etc.) use fixed-width primitives only,
+ *   carry zero raw pointers, have zero implicit compiler padding, and do NOT carry `struct_size`.
  * - Versioned Parameter & Report Structs (`lmnk_config_t`, `lmnk_abi_info_t`,
  *   `lmnk_runtime_policy_t`, `lmnk_turn_begin_params_t`, `lmnk_decode_step_params_t`,
  *   `lmnk_decode_step_report_t`, `lmnk_runtime_state_view_t`, `lmnk_lacuna_eval_params_t`,
  *   `lmnk_envelope_step_params_t`, `lmnk_boundary_emit_params_t`,
  *   `lmnk_space_observation_params_t`, `lmnk_space_board_step_params_t`,
- *   `lmnk_container_verify_report_t`, and transient pointer-carrying `*_params_t` / `*_view_t` /
- *   `lmnk_section_input_t`) carry a leading `uint32_t struct_size` field validated fail-closed
- *   across the C-ABI boundary.
+ *   `lmnk_compose_slots_params_t`, `lmnk_container_verify_report_t`, and transient pointer-carrying
+ *   `*_params_t` / `*_view_t` / `lmnk_section_input_t`) carry a leading `uint32_t struct_size`
+ *   field validated fail-closed across the C-ABI boundary.
  * - Transient pointer-carrying host parameter structs are strictly in-memory call descriptors and
  *   are NEVER persisted or hashed. All tensor buffer pointers are strongly typed `float*` (`0
  * void*`).
@@ -48,12 +48,12 @@ LMNK_EXTERN_C_BEGIN
 /* Version & capability constants                                             */
 /* -------------------------------------------------------------------------- */
 #define LMNK_ABI_VERSION_MAJOR 0U
-#define LMNK_ABI_VERSION_MINOR 5U
+#define LMNK_ABI_VERSION_MINOR 6U
 #define LMNK_ABI_VERSION_PATCH 0U
-#define LMNK_ABI_VERSION_HEX 0x00000500U
+#define LMNK_ABI_VERSION_HEX 0x00000600U
 #define LMNK_ABI_COMPAT_MASK 0xFFFFFF00U
 #define LMNK_ABI_COMPAT_VERSION_HEX (LMNK_ABI_VERSION_HEX & LMNK_ABI_COMPAT_MASK)
-#define LMNK_ABI_VERSION_STRING "0.5.0"
+#define LMNK_ABI_VERSION_STRING "0.6.0"
 
 #define LMNK_CAP_SWAR_BASELINE (1ULL << 0)
 #define LMNK_CAP_SIMD_AVX2 (1ULL << 1)
@@ -76,7 +76,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_TOPOLOGY_MAGIC 0x504F544CU     /* "LTOP" in Little-Endian ASCII */
 #define LMNK_PHASE_ANCHOR_MAGIC 0x524B4E4CU /* "LNKR" in Little-Endian ASCII */
 #define LMNK_SPACE_MAP_MAGIC 0x504D534CU    /* "LSMP" in Little-Endian ASCII */
-#define LMNK_PHASE_ANCHOR_VERSION 0x00000500U
+#define LMNK_PHASE_ANCHOR_VERSION 0x00000600U
 #define LMNK_CONTAINER_HEADER_BYTES 64U
 #define LMNK_SECTION_ENTRY_BYTES 16U
 #define LMNK_MAX_CONTAINER_SECTIONS 32U
@@ -96,7 +96,6 @@ typedef int32_t lmnk_status_t;
 #define LMNK_SECTION_BLOOM_FILTER 4U
 #define LMNK_SECTION_LEDGER_SLOT 5U
 #define LMNK_SECTION_CAUSAL_PROVENANCE 6U
-#define LMNK_SECTION_LOGICAL_PFRAMES 7U
 #define LMNK_SECTION_RECALL_METADATA 8U
 #define LMNK_SECTION_SPACE_MAP 9U
 #define LMNK_SECTION_CONTENT_HASH 0xFF01U
@@ -104,14 +103,14 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_TOPOLOGY_LAYER_COUNT 5U
 #define LMNK_TOPOLOGY_CHANNEL_COUNT 8U
-#define LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS (1U << 0)
+#define LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT (1U << 0)
 #define LMNK_DAG_FLAG_SPINE_EGO_ISOLATED (1U << 1)
 #define LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL (1U << 2)
 #define LMNK_DAG_FLAG_NO_STD_CORE (1U << 3)
 #define LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED (1U << 4)
-#define LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL                                       \
-    (LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS | LMNK_DAG_FLAG_SPINE_EGO_ISOLATED | \
-     LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL | LMNK_DAG_FLAG_NO_STD_CORE |    \
+#define LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL                                           \
+    (LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT | LMNK_DAG_FLAG_SPINE_EGO_ISOLATED | \
+     LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL | LMNK_DAG_FLAG_NO_STD_CORE |        \
      LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED)
 #define LMNK_TOPOLOGY_PINNED_CHANNEL_MASK ((uint8_t)((1U << 0) | (1U << 3)))
 #define LMNK_TOPOLOGY_SANDBOX_CHANNEL_MASK ((uint8_t)(1U << 7))
@@ -166,13 +165,15 @@ typedef int32_t lmnk_status_t;
 #define LMNK_FAILED(status) ((status) != LMNK_OK)
 
 /* -------------------------------------------------------------------------- */
-/* Versioned parameter struct option flags (v0.5.0)                           */
+/* Versioned parameter struct option flags (v0.6.0)                           */
 /* -------------------------------------------------------------------------- */
 #define LMNK_POLICY_FLAG_SPINE (1U << 0)
 #define LMNK_POLICY_FLAG_COMPUTE_POOL (1U << 1)
 #define LMNK_POLICY_FLAG_ENVELOPE (1U << 2)
-#define LMNK_POLICY_KNOWN_FLAGS \
-    (LMNK_POLICY_FLAG_SPINE | LMNK_POLICY_FLAG_COMPUTE_POOL | LMNK_POLICY_FLAG_ENVELOPE)
+#define LMNK_POLICY_FLAG_EGO (1U << 3)
+#define LMNK_POLICY_KNOWN_FLAGS                                                           \
+    (LMNK_POLICY_FLAG_SPINE | LMNK_POLICY_FLAG_COMPUTE_POOL | LMNK_POLICY_FLAG_ENVELOPE | \
+     LMNK_POLICY_FLAG_EGO)
 
 #define LMNK_TURN_FLAG_GUARD_ACTIVE (1U << 0)
 #define LMNK_TURN_FLAG_UNOBSERVED_LOCKED (1U << 1)
@@ -192,8 +193,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_ENVELOPE_STEP_KNOWN_FLAGS \
     (LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS | LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT)
 
-#define LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT (1U << 0)
-#define LMNK_BOUNDARY_EMIT_KNOWN_FLAGS LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT
+#define LMNK_BOUNDARY_EMIT_KNOWN_FLAGS 0U
 
 #define LMNK_SPACE_OBS_FLAG_OBSERVED (1U << 0)
 #define LMNK_SPACE_OBS_KNOWN_FLAGS LMNK_SPACE_OBS_FLAG_OBSERVED
@@ -370,19 +370,6 @@ typedef int32_t lmnk_status_t;
 #define LMNK_CAUSAL_CAUSE_COHOMOLOGY_REPULSION (1U << 11)
 #define LMNK_CAUSAL_CAUSE_ATTRACTOR_CRYSTALLIZED (1U << 12)
 
-#define LMNK_EGO_PRESET_CUSTOM 0U
-#define LMNK_EGO_PRESET_LOW 1U
-#define LMNK_EGO_PRESET_MEDIUM 2U
-#define LMNK_EGO_PRESET_HIGH 3U
-
-#define LMNK_EGO_TRIGGER_BASIN_CAPTURE (1U << 0)
-#define LMNK_EGO_TRIGGER_INTERNAL_CONFLICT (1U << 1)
-#define LMNK_EGO_TRIGGER_LIMINAL_EXTERIOR (1U << 2)
-#define LMNK_EGO_TRIGGER_BOUNDARY_CHATTER (1U << 3)
-#define LMNK_EGO_TRIGGER_BOUNDARY_STAGNATION (1U << 4)
-#define LMNK_EGO_TRIGGER_LAYER_DISTORTION (1U << 5)
-#define LMNK_EGO_TRIGGER_ALL_DEFAULT 0x1FU
-
 #define LMNK_HOST_IMMUTABLE_PINNED_COMPUTE_MASK (1ULL << 0)
 
 #define LMNK_SPINE_BYPASS_VETO_NONE 0x00U
@@ -409,7 +396,6 @@ typedef int32_t lmnk_status_t;
 #define LMNK_SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING (1U << 1)
 #define LMNK_SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED (1U << 2)
 #define LMNK_SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE (1U << 3)
-#define LMNK_SPINE_DECODE_FLAG_REWARD_OVERRIDE LMNK_SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE
 
 #define LMNK_SPINE_LOGITS_OBSERVE_FULL 0U
 #define LMNK_SPINE_LOGITS_SKIP_TO_DEVICE_ARGMAX 1U
@@ -771,27 +757,6 @@ struct LMNK_ALIGN_PREFIX(16) lmnk_overlap_discovery_report {
 } LMNK_ALIGN_SUFFIX(16);
 typedef struct lmnk_overlap_discovery_report lmnk_overlap_discovery_report_t;
 
-struct LMNK_ALIGN_PREFIX(64) lmnk_liminal_ego_state {
-    lmnk_q7_t preferred_granule_phase_q7[8];
-    int8_t trait_floor_bias_q7[8];
-    int8_t trait_gain_bias_q7[8];
-    int8_t slot_affinity_bias_q7[8];
-    uint8_t granule_autonomy_q7[8];
-    uint8_t basin_resistance_q7;
-    uint8_t escape_floor_q7;
-    int8_t boundary_crossing_q7;
-    uint8_t irrational_defiance_q7;
-    uint8_t trigger_mask;
-    uint8_t forced_action_mode_or_mask;
-    uint8_t suppressed_action_mode_mask;
-    uint8_t preset_code;
-    uint32_t ego_signature_hash;
-    uint32_t intervention_epochs;
-    uint8_t last_intervened_mask;
-    uint8_t reserved[7];
-} LMNK_ALIGN_SUFFIX(64);
-typedef struct lmnk_liminal_ego_state lmnk_liminal_ego_state_t;
-
 struct LMNK_ALIGN_PREFIX(16) lmnk_fragment_ensemble_report {
     float ensemble_consensus_energy;
     float ensemble_diversity_gain;
@@ -803,13 +768,6 @@ struct LMNK_ALIGN_PREFIX(16) lmnk_fragment_ensemble_report {
     uint8_t reserved[3];
 } LMNK_ALIGN_SUFFIX(16);
 typedef struct lmnk_fragment_ensemble_report lmnk_fragment_ensemble_report_t;
-
-struct LMNK_ALIGN_PREFIX(64) lmnk_core_state_stack {
-    lmnk_liminal_threshold_state_t liminal;
-    lmnk_stigmergic_granule_state_t stigmergy;
-    lmnk_liminal_ego_state_t ego;
-} LMNK_ALIGN_SUFFIX(64);
-typedef struct lmnk_core_state_stack lmnk_core_state_stack_t;
 
 struct LMNK_ALIGN_PREFIX(16) lmnk_topology_snapshot {
     uint8_t threshold_floor_q7[8];
@@ -993,6 +951,12 @@ struct LMNK_ALIGN_PREFIX(64) lmnk_composite_space_board {
 } LMNK_ALIGN_SUFFIX(64);
 typedef struct lmnk_composite_space_board lmnk_composite_space_board_t;
 
+struct LMNK_ALIGN_PREFIX(64) lmnk_composed_phase_deltas {
+    lmnk_q7_t q7[64];
+    int16_t q15[64];
+} LMNK_ALIGN_SUFFIX(64);
+typedef struct lmnk_composed_phase_deltas lmnk_composed_phase_deltas_t;
+
 struct LMNK_ALIGN_PREFIX(32) lmnk_envelope_bounds {
     uint64_t immutable_compute_pin_mask;
     uint16_t pressure_ceiling_q15;
@@ -1046,7 +1010,7 @@ struct LMNK_ALIGN_PREFIX(64) lmnk_envelope_state {
 typedef struct lmnk_envelope_state lmnk_envelope_state_t;
 
 /* -------------------------------------------------------------------------- */
-/* Versioned v0.5.0 Fixed-Width Parameter & View Structs (leading struct_size)*/
+/* Versioned v0.6.0 Fixed-Width Parameter & View Structs (leading struct_size)*/
 /* -------------------------------------------------------------------------- */
 
 typedef struct lmnk_abi_info {
@@ -1079,7 +1043,12 @@ typedef struct lmnk_runtime_policy {
     uint16_t envelope_pressure_ceiling_q15;
     uint16_t envelope_pressure_floor_q15;
     uint8_t envelope_ema_shift;
-    uint8_t reserved[9];
+    uint8_t ego_config_flags;
+    uint32_t ego_seed_hash;
+    uint8_t ego_requested_scale_q7;
+    uint8_t ego_repulse_center_q7;
+    uint8_t ego_min_conflict_delta_q7;
+    uint8_t reserved[1];
 } lmnk_runtime_policy_t;
 
 typedef struct lmnk_turn_begin_params {
@@ -1126,7 +1095,12 @@ typedef struct lmnk_runtime_state_view {
     uint16_t envelope_baseline_pressure_q15; /* EnvelopeState adaptive baseline pressure */
     uint8_t envelope_lock_flags;
     uint8_t envelope_ema_resume_dwell;
-    uint8_t reserved[8];
+    uint8_t ego_tension_q7;
+    uint8_t effective_ego_scale_q7;
+    uint8_t ego_tension_state_code;
+    uint8_t last_pulse_trigger_code;
+    uint16_t last_pulse_flags;
+    uint8_t reserved[2];
 } lmnk_runtime_state_view_t;
 
 struct LMNK_ALIGN_PREFIX(64) lmnk_envelope_step_params {
@@ -1299,6 +1273,18 @@ typedef struct lmnk_container_section_view {
     const uint8_t* payload_ptr;
 } lmnk_container_section_view_t;
 
+typedef struct lmnk_compose_slots_params {
+    uint32_t struct_size;
+    uint32_t flags;
+    uint16_t source_space_mask;
+    uint16_t pull_space_mask;
+    uint16_t reject_space_mask;
+    uint8_t space_count;
+    uint8_t global_scale_q7;
+    uint8_t weights_q7[LMNK_MAX_COMPOSITE_SPACES];
+    const lmnk_q7_t* slot_profiles;
+} lmnk_compose_slots_params_t;
+
 /* -------------------------------------------------------------------------- */
 /* Opaque stateful runtime context handle                                     */
 /* -------------------------------------------------------------------------- */
@@ -1363,7 +1349,17 @@ LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, envelope_pressure_floor_q15) 
                    "lmnk_runtime_policy_t envelope_pressure_floor_q15 offset mismatch");
 LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, envelope_ema_shift) == 54,
                    "lmnk_runtime_policy_t envelope_ema_shift offset mismatch");
-LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, reserved) == 55,
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, ego_config_flags) == 55,
+                   "lmnk_runtime_policy_t ego_config_flags offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, ego_seed_hash) == 56,
+                   "lmnk_runtime_policy_t ego_seed_hash offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, ego_requested_scale_q7) == 60,
+                   "lmnk_runtime_policy_t ego_requested_scale_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, ego_repulse_center_q7) == 61,
+                   "lmnk_runtime_policy_t ego_repulse_center_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, ego_min_conflict_delta_q7) == 62,
+                   "lmnk_runtime_policy_t ego_min_conflict_delta_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_policy_t, reserved) == 63,
                    "lmnk_runtime_policy_t reserved offset mismatch");
 LMNK_STATIC_ASSERT(sizeof(lmnk_turn_begin_params_t) == 16,
                    "lmnk_turn_begin_params_t must be 16 bytes");
@@ -1391,7 +1387,17 @@ LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, envelope_violation_epochs
                    "lmnk_runtime_state_view_t envelope_violation_epochs offset mismatch");
 LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, envelope_baseline_pressure_q15) == 52,
                    "lmnk_runtime_state_view_t envelope_baseline_pressure_q15 offset mismatch");
-LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, reserved) == 56,
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, ego_tension_q7) == 56,
+                   "lmnk_runtime_state_view_t ego_tension_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, effective_ego_scale_q7) == 57,
+                   "lmnk_runtime_state_view_t effective_ego_scale_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, ego_tension_state_code) == 58,
+                   "lmnk_runtime_state_view_t ego_tension_state_code offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, last_pulse_trigger_code) == 59,
+                   "lmnk_runtime_state_view_t last_pulse_trigger_code offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, last_pulse_flags) == 60,
+                   "lmnk_runtime_state_view_t last_pulse_flags offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_runtime_state_view_t, reserved) == 62,
                    "lmnk_runtime_state_view_t reserved offset mismatch");
 
 LMNK_STATIC_ASSERT(sizeof(lmnk_system_pressure_reading_t) == 8,
@@ -1438,6 +1444,14 @@ LMNK_STATIC_ASSERT(offsetof(lmnk_composite_space_board_t, map) == 0,
                    "lmnk_composite_space_board_t map offset mismatch");
 LMNK_STATIC_ASSERT(offsetof(lmnk_composite_space_board_t, pulses) == 128,
                    "lmnk_composite_space_board_t pulses offset mismatch");
+LMNK_STATIC_ASSERT(sizeof(lmnk_composed_phase_deltas_t) == 192,
+                   "lmnk_composed_phase_deltas_t must be 192 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_composed_phase_deltas_t) == 64,
+                   "lmnk_composed_phase_deltas_t must be 64-byte aligned");
+LMNK_STATIC_ASSERT(offsetof(lmnk_composed_phase_deltas_t, q7) == 0,
+                   "lmnk_composed_phase_deltas_t q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_composed_phase_deltas_t, q15) == 64,
+                   "lmnk_composed_phase_deltas_t q15 offset mismatch");
 LMNK_STATIC_ASSERT(sizeof(lmnk_envelope_bounds_t) == 32, "lmnk_envelope_bounds_t must be 32 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_envelope_bounds_t) == 32,
                    "lmnk_envelope_bounds_t must be 32-byte aligned");
@@ -1513,6 +1527,10 @@ LMNK_STATIC_ASSERT(offsetof(lmnk_container_write_params_t, sections) == 24,
                    "lmnk_container_write_params_t sections offset mismatch");
 LMNK_STATIC_ASSERT(offsetof(lmnk_container_section_view_t, payload_ptr) == 24,
                    "lmnk_container_section_view_t payload_ptr offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_compose_slots_params_t, weights_q7) == 16,
+                   "lmnk_compose_slots_params_t weights_q7 offset mismatch");
+LMNK_STATIC_ASSERT(offsetof(lmnk_compose_slots_params_t, slot_profiles) == 32,
+                   "lmnk_compose_slots_params_t slot_profiles offset mismatch");
 
 LMNK_STATIC_ASSERT(sizeof(lmnk_pointer_trail_t) == 128, "lmnk_pointer_trail_t must be 128 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pointer_trail_t) == 64,
@@ -1527,12 +1545,6 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_phase_anchor_record_t) == 128,
                    "lmnk_phase_anchor_record_t must be 128 bytes");
 LMNK_STATIC_ASSERT(offsetof(lmnk_phase_anchor_record_t, root_cause_code) == 59,
                    "lmnk_phase_anchor_record_t root_cause_code offset mismatch");
-LMNK_STATIC_ASSERT(sizeof(lmnk_liminal_ego_state_t) == 64,
-                   "lmnk_liminal_ego_state_t must be 64 bytes");
-LMNK_STATIC_ASSERT(offsetof(lmnk_liminal_ego_state_t, basin_resistance_q7) == 40,
-                   "lmnk_liminal_ego_state_t basin_resistance_q7 offset mismatch");
-LMNK_STATIC_ASSERT(offsetof(lmnk_liminal_ego_state_t, escape_floor_q7) == 41,
-                   "lmnk_liminal_ego_state_t escape_floor_q7 offset mismatch");
 LMNK_STATIC_ASSERT(offsetof(lmnk_topology_snapshot_t, spawned_anchors) == 31,
                    "lmnk_topology_snapshot_t spawned_anchors offset mismatch");
 LMNK_STATIC_ASSERT(sizeof(lmnk_lacuna_partition_t) == 16,

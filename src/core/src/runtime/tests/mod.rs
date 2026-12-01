@@ -8,8 +8,7 @@ use core::mem::size_of;
 
 use super::*;
 use crate::drivers::{
-    DEFAULT_HYSTERESIS_BAND, DEFAULT_TAU_FLUX, DISTORTION_DELTA_FLAG_CONSOLIDATED_IFRAME,
-    ENTROPY_GATE_MODE_PHASE_CONJUGATE_REPULSION,
+    DEFAULT_HYSTERESIS_BAND, DEFAULT_TAU_FLUX, ENTROPY_GATE_MODE_PHASE_CONJUGATE_REPULSION,
 };
 use crate::foundation::{RopeGeometryDescriptor, RopePairLayout, RopeSteeringTarget};
 use crate::prelude::*;

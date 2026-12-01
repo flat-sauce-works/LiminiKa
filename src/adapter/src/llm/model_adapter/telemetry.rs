@@ -5,22 +5,19 @@
 
 use liminika_core::abi::{lmnk_pointer_trail_t, lmnk_q7_t};
 use liminika_core::drivers::{
-    AnonymousComputePool, ComputeDispatchMask, DISTORTION_DELTA_FLAG_ACTIVE,
-    DISTORTION_DELTA_FLAG_BAKED_PHASE_VALID, DistortionDelta, DistortionTension,
-    EGO_TRIGGER_BASIN_CAPTURE, EGO_TRIGGER_INTERNAL_CONFLICT, EGO_TRIGGER_LAYER_DISTORTION,
-    EgoDifferentialNet, EgoIntentAxes, LiminalEgoPreset, LiminalEgoState, SpineDecodeSignal,
-    SpineStepPlan, SystemPressureReading, SystemSpineState, TokenBypassObservation,
+    AnonymousComputePool, ComputeDispatchMask, DistortionTension, EgoSymmetryConfig,
+    SpineDecodeSignal, SpineStepPlan, SystemPressureReading, SystemSpineState,
+    TokenBypassObservation,
 };
 use liminika_core::liminal::{
     EpistemicRegime, LacunaPartition8, LiminalThresholdState, MAX_ATTENTION_HEADS,
     NUM_STIGMERGIC_GRANULES,
 };
 use liminika_core::runtime::{
-    CoreStateStack, CoreTelemetryBank, CoreTelemetrySnapshot, DefaultResidualSpilloverSlot,
+    CoreTelemetryBank, CoreTelemetrySnapshot, DefaultResidualSpilloverSlot,
     EpistemicHorizonReading, HorizonDwellState, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES,
-    LayerDistortionReport, LiminalBoundaryDelta, ManifoldProbeBaseline, RuntimeContext,
-    SlowLoopTelemetryAdjustment, StigmergicThresholdPolicy, SystemConstraint,
-    TelemetryCapturePolicy,
+    LiminalBoundaryDelta, ManifoldProbeBaseline, RuntimeContext, SlowLoopTelemetryAdjustment,
+    StigmergicThresholdPolicy, SystemConstraint, TelemetryCapturePolicy,
 };
 use liminika_core::stigmergy::{
     CognitiveCircuitActivation, CognitiveCircuitBankOps, CognitiveTrajectoryLedger,
@@ -32,35 +29,10 @@ use liminika_core::stigmergy::{
 use super::{CoherenceHorizonGuardSlot, ModelSteeringAdapter, RopeGeometry};
 use crate::host::{EquilibriumJoinReport, EquilibriumState};
 
-/// Model-agnostic logical P-Frame node descriptor persisted in unified `.lmnkc` / `.lmnkp`
-/// containers so portable [`EgoDifferentialNet`] chains can be re-baked to any target model's
-/// 64-head Q7 space upon load without modifying base weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogicalPFrameDescriptor {
-    /// Logical P-Frame node identifier (`1..`).
-    pub node_id: u32,
-    /// Reference logical I-Frame anchor identifier.
-    pub anchor_ref_id: u32,
-    /// Next hop index (`0..8`, or `0xFFFF` if terminal).
-    pub next_hop_idx: u16,
-    /// Hop depth along the chain (`1..=4`).
-    pub hop_depth: u8,
-    /// 8-granule lacuna trigger bitmask.
-    pub lacuna_trigger_mask: u8,
-    /// Scope overlap region selector bitmask (`SCOPE_REGION_*`).
-    pub scope_region_selector: u8,
-    /// Stigmergic pheromone density in Q0.7 (`0..=127`).
-    pub pheromone_q7: u8,
-    /// Directed delta scaling gain in Q0.7 (`0..=127`).
-    pub gain_q7: u8,
-    /// Model-agnostic semantic Ego intent axes transition (`16 B`).
-    pub intent_delta: EgoIntentAxes,
-}
-
 /// Runtime observability summary projecting [`CoreTelemetrySnapshot`] counters onto
 /// the `liminal` Abstraction <-> Concretion coordinate system.
 ///
-/// Every counter maps directly onto `v0.5.0` [`CoreTelemetryBank`] fields via [`CoreTelemetrySnapshot`].
+/// Every counter maps directly onto [`CoreTelemetryBank`] fields via [`CoreTelemetrySnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LiminalBoundaryFlowSummary {
     /// Total monotonic runtime steps (`spine.total_steps`).
@@ -91,12 +63,8 @@ pub struct LiminalBoundaryFlowSummary {
     pub slide_out_count: u64,
     /// Boundary gate transitions: chatter events (`liminal.chatter_events`).
     pub chatter_events: u64,
-    /// Concrete excited-state steps: Layer 2 Ego interventions (`ego.intervention_count`).
+    /// Concrete excited-state steps: Ego symmetry-breaking interventions (`ego.intervention_count`).
     pub ego_interventions: u64,
-    /// Concrete excited-state steps: P-Frame differential chain evaluations (`pframe_chain_evals`).
-    pub pframe_chain_evals: u64,
-    /// Concrete excited-state steps: cumulative P-Frame hops traversed (`pframe_total_hops`).
-    pub pframe_total_hops: u64,
     /// Concrete excited-state steps: `Lacuna::Exterior` sandbox lane stagings (`exterior_sandbox_stages`).
     pub exterior_sandbox_stages: u64,
     /// Concrete-to-Abstract settlements: verified sandbox settlements (`sandbox_settlements()`).
@@ -130,13 +98,13 @@ fn safe_clamped_ratio(numerator: u64, denominator: u64) -> f32 {
 }
 
 impl ModelSteeringAdapter {
-    /// Returns a shared reference to the embedded 5,248-byte [`RuntimeContext`].
+    /// Returns a shared reference to the embedded 4,224-byte [`RuntimeContext`].
     #[must_use]
     pub fn runtime_context(&self) -> &RuntimeContext {
         &self.ctx
     }
 
-    /// Returns a mutable reference to the embedded 5,248-byte [`RuntimeContext`].
+    /// Returns a mutable reference to the embedded 4,224-byte [`RuntimeContext`].
     #[cfg(test)]
     pub(crate) fn runtime_context_mut(&mut self) -> &mut RuntimeContext {
         &mut self.ctx
@@ -169,12 +137,11 @@ impl ModelSteeringAdapter {
         self.ctx.substrate_mut().last_entropy_h_tilde = 0.35;
     }
 
-    /// Resets core layers, horizon dwell/slots, spillover cache, thresholds, and `2 Primitives x 3 Drivers`
-    /// telemetry back to clean defaults for fair ablation pass isolation.
+    /// Resets core primitives, horizon dwell/slots, spillover cache, thresholds, and
+    /// `2 Primitives x 3 Drivers` telemetry back to clean defaults for fair ablation pass isolation.
     pub fn reset_horizon_and_core_state(&mut self) {
-        let saved_hops = self.ctx.ego_differential_net().max_hops;
-        *self.ctx.core_layers_mut() = CoreStateStack::new();
-        self.configured_ego = LiminalEgoState::new();
+        *self.ctx.core_primitives_mut() = CorePrimitiveState::new();
+        *self.ctx.ego_symmetry_mut() = EgoSymmetryConfig::disabled();
         *self.ctx.last_boundary_delta_mut() = LiminalBoundaryDelta::default();
         *self.ctx.last_horizon_mut() = EpistemicHorizonReading {
             regime_code: EpistemicRegime::KnownCoherent as u8,
@@ -209,8 +176,7 @@ impl ModelSteeringAdapter {
         fresh_spine.set_pre_bypass_enabled(preserved_pre_bypass);
         *self.ctx.system_spine_mut() = fresh_spine;
         *self.ctx.last_lacuna_partition_mut() = LacunaPartition8::default();
-        *self.ctx.distortion_tension_mut() = DistortionTension::new(false);
-        *self.ctx.ego_differential_net_mut() = EgoDifferentialNet::new_empty(saved_hops);
+        *self.ctx.distortion_tension_mut() = DistortionTension::default();
         self.sandbox_settlement_streak = 0;
         self.prev_sandbox_coherence = 0.0;
         self.prev_sandbox_assim_drift = 1.0;
@@ -237,7 +203,7 @@ impl ModelSteeringAdapter {
     /// Returns the 64-byte unified [`CorePrimitiveState`] (`Liminal` + `Stigmergy`).
     #[must_use]
     pub fn core_primitive_state(&self) -> CorePrimitiveState {
-        self.ctx.core_layers().core_primitive_state()
+        *self.ctx.core_primitives()
     }
 
     /// Returns a shared reference to the mechanical [`SystemSpineState`].
@@ -264,10 +230,20 @@ impl ModelSteeringAdapter {
         self.ctx.distortion_tension()
     }
 
-    /// Returns a shared reference to the P-Frame differential chain [`EgoDifferentialNet`].
+    /// Returns a shared reference to the live permanent [`EgoSymmetryConfig`].
     #[must_use]
-    pub fn ego_differential_net(&self) -> &EgoDifferentialNet {
-        self.ctx.ego_differential_net()
+    pub fn ego_symmetry(&self) -> &EgoSymmetryConfig {
+        self.ctx.ego_symmetry()
+    }
+
+    /// Validates and updates the live permanent [`EgoSymmetryConfig`].
+    ///
+    /// # Errors
+    /// Returns an error if `cfg` fails core validation (`flags`, Q0.7 bounds, or reserved bytes).
+    pub fn configure_ego_symmetry(&mut self, cfg: EgoSymmetryConfig) -> Result<(), String> {
+        self.ctx
+            .configure_ego_symmetry(cfg)
+            .map_err(|e| format!("configure_ego_symmetry failed: {e}"))
     }
 
     /// Returns cumulative multi-turn Known Unknown ($O \setminus S$) sandbox settlements.
@@ -276,22 +252,15 @@ impl ModelSteeringAdapter {
         u64::from(self.ctx.sandbox_settlements())
     }
 
-    /// Updates the maximum hop bound (`1..=4`) of [`EgoDifferentialNet`] and rebuilds active P-Frame nodes.
-    pub fn set_ego_max_hops(&mut self, max_hops: u8) {
-        self.ctx.ego_differential_net_mut().max_hops = max_hops.clamp(1, 4);
-        if self.configured_ego.is_active() {
-            self.sync_ego_differential_net_from_configured();
-        }
-    }
-
-    /// Advances 1 Hot-Path [`DistortionTension`] step using the latest P-Frame delta norm and boundary sensitivity.
+    /// Advances 1 Hot-Path [`DistortionTension`] step using the latest boundary sensitivity and
+    /// Ego intervention norm.
     pub fn step_distortion_tension_hot_path(
         &mut self,
         exit_entropy_q7: u8,
         guard_proximity_q7: u8,
         active_overdrive: bool,
     ) {
-        let delta_norm_q7 = self.ctx.ego_differential_net().last_delta_norm_q7;
+        let delta_norm_q7 = self.ctx.last_boundary_pulse().applied_scale_q7.min(127);
         let sens_q7 = self.ctx.last_lacuna_partition().boundary_sensitivity_q7;
         self.ctx.distortion_tension_mut().step_hot_path_branchless(
             delta_norm_q7,
@@ -472,99 +441,6 @@ impl ModelSteeringAdapter {
         veto_mask == 0 && dispatch.whole_token_steering_bypass != 0
     }
 
-    /// Exports active [`EgoDifferentialNet`] P-Frame nodes as model-agnostic
-    /// [`LogicalPFrameDescriptor`]s for unified container persistence.
-    #[must_use]
-    pub fn export_logical_pframe_topology(&self) -> Vec<LogicalPFrameDescriptor> {
-        let net = self.ctx.ego_differential_net();
-        let mut out = Vec::new();
-        for (idx, (routing, cold)) in net
-            .node_routing
-            .iter()
-            .zip(net.node_cold.iter())
-            .enumerate()
-        {
-            if ((net.active_node_mask >> idx) & 1) != 0 && routing.is_active() {
-                out.push(LogicalPFrameDescriptor {
-                    node_id: cold.node_id,
-                    anchor_ref_id: cold.anchor_ref_id,
-                    next_hop_idx: routing.next_hop_idx,
-                    hop_depth: routing.hop_depth,
-                    lacuna_trigger_mask: routing.lacuna_trigger_mask,
-                    scope_region_selector: routing.scope_region_selector,
-                    pheromone_q7: routing.pheromone_q7,
-                    gain_q7: routing.gain_q7,
-                    intent_delta: cold.intent_delta,
-                });
-            }
-        }
-        out
-    }
-
-    /// Re-bakes persisted [`LogicalPFrameDescriptor`]s into this model's 64-head Q7
-    /// [`EgoDifferentialNet`] upon unified container load or cross-model transcoding.
-    pub fn bake_logical_pframe_topology(&mut self, descriptors: &[LogicalPFrameDescriptor]) {
-        let mut net = EgoDifferentialNet::new_empty(self.ctx.ego_differential_net().max_hops);
-        for (slot, desc) in descriptors
-            .iter()
-            .take(liminika_core::drivers::MAX_EGO_PFRAME_NODES)
-            .enumerate()
-        {
-            let local_ego = if desc.intent_delta.is_active() {
-                LiminalEgoState::from_intent_axes(&desc.intent_delta)
-            } else {
-                self.configured_ego
-            };
-            let shift_base = local_ego.boundary_crossing_q7;
-            let mut phases = [0 as lmnk_q7_t; MAX_ATTENTION_HEADS];
-            for (g, &gv_q7) in local_ego
-                .preferred_granule_phase_q7
-                .iter()
-                .enumerate()
-                .take(NUM_STIGMERGIC_GRANULES)
-            {
-                let gv = i32::from(gv_q7);
-                let signed = if (desc.hop_depth & 1) == 0 && ((g & 1) == 1) {
-                    -gv
-                } else {
-                    gv
-                };
-                let head_shift = match desc.hop_depth {
-                    1 => 4_i32,
-                    2 => i32::from(shift_base >> 2),
-                    _ => -i32::from(shift_base >> 2),
-                };
-                let base_s = (signed + head_shift).clamp(-127, 127);
-                let base_h = g << 3;
-                for k in 0..8 {
-                    let mod_off = ((k as i32) - 3) * (head_shift >> 4);
-                    phases[base_h + k] = (base_s + mod_off).clamp(-127, 127) as lmnk_q7_t;
-                }
-            }
-            let mut node = DistortionDelta::new_empty(desc.node_id, desc.anchor_ref_id);
-            node.next_hop_idx = desc.next_hop_idx;
-            node.hop_depth = desc.hop_depth;
-            node.lacuna_trigger_mask = desc.lacuna_trigger_mask;
-            node.scope_region_selector = desc.scope_region_selector;
-            node.pheromone_q7 = desc.pheromone_q7;
-            node.gain_q7 = desc.gain_q7;
-            node.intent_delta = desc.intent_delta;
-            node.delta_phase_q7 = phases;
-            node.flags = DISTORTION_DELTA_FLAG_ACTIVE | DISTORTION_DELTA_FLAG_BAKED_PHASE_VALID;
-            net.set_node(slot, node);
-        }
-        *self.ctx.ego_differential_net_mut() = net;
-    }
-
-    fn sync_ego_differential_net_from_configured(&mut self) {
-        let axes = self.configured_ego.extract_intent_axes();
-        let max_hops = self.ctx.ego_differential_net().max_hops;
-        *self.ctx.ego_differential_net_mut() =
-            EgoDifferentialNet::from_ego_state_and_axes(&self.configured_ego, &axes, max_hops);
-        *self.ctx.distortion_tension_mut() =
-            DistortionTension::new(self.configured_ego.is_active());
-    }
-
     /// Evaluates external `+ System` Gauge-Zero pressure jointly with [`SystemSpineState`]
     /// physical `pinned` / guard / repulsion vetoes and emits a pre-execution
     /// [`ComputeDispatchMask`] for this adapter's anonymous compute slots.
@@ -639,15 +515,8 @@ impl ModelSteeringAdapter {
             .evaluate_slow_loop_epoch(&base, min_samples)
     }
 
-    fn push_crystallized_anchor(&mut self, record: PhaseAnchorRecord) {
-        if self.crystallized_anchors.len() >= Self::MAX_CRYSTALLIZED_ANCHOR_BUFFER {
-            self.crystallized_anchors.remove(0);
-        }
-        self.crystallized_anchors.push(record);
-    }
-
-    /// Returns Cold-Path [`PhaseAnchorRecord`]s consolidated by [`EgoDifferentialNet`] during
-    /// Slow-Loop epochs (bounded FIFO up to [`Self::MAX_CRYSTALLIZED_ANCHOR_BUFFER`]).
+    /// Returns Cold-Path [`PhaseAnchorRecord`]s buffered for equilibrium reconciliation
+    /// (bounded FIFO up to [`Self::MAX_CRYSTALLIZED_ANCHOR_BUFFER`]).
     #[must_use]
     pub fn crystallized_anchors(&self) -> &[PhaseAnchorRecord] {
         &self.crystallized_anchors
@@ -682,7 +551,7 @@ impl ModelSteeringAdapter {
 
     /// Restores [`RuntimeContext`] state from a 640-byte snapshot container (or multi-section
     /// `.lmnkc` containing `LMNK_SECTION_RUNTIME_SNAPSHOT`) while strictly enforcing this host's
-    /// monotonic `Envelope` pin floor (`apply_host_spine_pin_floor`) so deserialized bytes can never
+    /// monotonic `Envelope` pin floor (`apply_host_pin_floor`) so deserialized bytes can never
     /// weaken irreversible boundary pins.
     ///
     /// # Errors
@@ -694,16 +563,12 @@ impl ModelSteeringAdapter {
         self.ctx
             .deserialize_from_bytes(bytes)
             .map_err(|e| format!("RuntimeContext::deserialize_from_bytes failed: {e}"))?;
-        self.ctx.apply_host_spine_pin_floor(host_pin_floor);
+        self.ctx.apply_host_pin_floor(host_pin_floor);
         let final_pinned = self.ctx.envelope().baseline_pinned_compute_mask & active_slots;
         let reversible = active_slots & !final_pinned;
         self.ctx
             .compute_pool_mut()
             .set_slot_masks(active_slots, final_pinned, 0, reversible);
-        self.configured_ego = self.ctx.core_layers().ego;
-        if self.configured_ego.is_active() {
-            self.sync_ego_differential_net_from_configured();
-        }
         Ok(())
     }
 
@@ -748,9 +613,9 @@ impl ModelSteeringAdapter {
         Ok(true)
     }
 
-    /// Evaluates bounded Slow-Loop epoch adjustments and applies them to [`liminika_core::runtime::AdaptiveThresholdPolicy`],
-    /// [`StigmergicSubstrate`] thresholds, [`DistortionTension`], and [`EgoDifferentialNet`] GOP
-    /// maintenance when `applied == true`.
+    /// Evaluates bounded Slow-Loop epoch adjustments and applies them to
+    /// [`liminika_core::runtime::AdaptiveThresholdPolicy`], [`StigmergicSubstrate`] thresholds,
+    /// and [`DistortionTension`] when `applied == true`.
     #[must_use]
     pub fn apply_slow_loop_telemetry_epoch(
         &mut self,
@@ -772,7 +637,6 @@ impl ModelSteeringAdapter {
             self.ctx.substrate_mut().thresholds = resolved;
             let next_dwell = (2_i16 + i16::from(adj.suggested_slide_out_dwell_delta)).clamp(1, 8);
             self.coherence_guard_slot.slide_out_dwell = next_dwell as u16;
-            self.apply_distortion_ego_feedback(&adj.distortion);
             let passive_sat = adj.distortion.ego_wakeup_recommended
                 || matches!(
                     adj.distortion.kind,
@@ -783,53 +647,16 @@ impl ModelSteeringAdapter {
                 spine.passive_saturation_probe_steps = spine.passive_saturation_probe_steps.max(2);
             }
             let chatter = self.ctx.last_boundary_delta().chatter_potential_u8;
-            let ego_active = self.configured_ego.is_active();
+            let ego_active = self.ctx.ego_symmetry().is_enabled();
             self.ctx.distortion_tension_mut().step_slow_loop_excitation(
                 passive_sat,
                 chatter,
                 ego_active,
             );
-            let next_epoch = {
-                let spine = self.ctx.system_spine_mut();
-                spine.slow_loop_epoch = spine.slow_loop_epoch.saturating_add(1);
-                spine.slow_loop_epoch
-            };
-            if let Some(anchor) = self
-                .ctx
-                .ego_differential_net_mut()
-                .consolidate_and_evaporate_cold_path(next_epoch)
-            {
-                self.push_crystallized_anchor(anchor);
-            }
+            let spine = self.ctx.system_spine_mut();
+            spine.slow_loop_epoch = spine.slow_loop_epoch.saturating_add(1);
         }
         adj
-    }
-
-    /// Applies closed-loop `Distortion <-> Ego` homeostatic control:
-    /// wakes Ego with `EGO_TRIGGER_LAYER_DISTORTION` on passive stalls/saturation, cools down
-    /// Ego basin resistance and boundary crossing on active overdrive, and restores configured baselines when aligned.
-    pub fn apply_distortion_ego_feedback(&mut self, report: &LayerDistortionReport) {
-        if !self.configured_ego.is_active() {
-            return;
-        }
-        let ego = &mut self.ctx.core_layers_mut().ego;
-        if report.ego_wakeup_recommended {
-            ego.trigger_mask |= EGO_TRIGGER_LAYER_DISTORTION | EGO_TRIGGER_BASIN_CAPTURE;
-            ego.basin_resistance_q7 = ego.basin_resistance_q7.max(48);
-            if ego.boundary_crossing_q7.abs() < 24 {
-                ego.boundary_crossing_q7 = 24;
-            }
-        } else if report.ego_cooldown_recommended {
-            ego.trigger_mask &= !(EGO_TRIGGER_LAYER_DISTORTION | EGO_TRIGGER_INTERNAL_CONFLICT);
-            ego.basin_resistance_q7 = self.configured_ego.basin_resistance_q7 >> 1;
-            ego.irrational_defiance_q7 = self.configured_ego.irrational_defiance_q7 >> 1;
-        } else {
-            let epochs = ego.intervention_epochs;
-            let last_mask = ego.last_intervened_mask;
-            *ego = self.configured_ego;
-            ego.intervention_epochs = epochs;
-            ego.last_intervened_mask = last_mask;
-        }
     }
 
     /// Returns a shared reference to the embedded [`StigmergicSubstrate`].
@@ -895,7 +722,7 @@ impl ModelSteeringAdapter {
 
     /// Evaluates `bank` against `(bias_words, input_words)` at `scale`, applies homeostatic
     /// plasticity (`reinforce_bank`), and pushes the consolidated ledger back into the adapter's
-    /// live Hot-Path ledger slot while co-adapting both Core Layer 0 (`Liminal`) and Core Layer 1 (`Stigmergic`).
+    /// live Hot-Path ledger slot while co-adapting both Core Primitives (`Liminal` + `Stigmergy`).
     pub fn reinforce_active_circuit_with_bank<B: CognitiveCircuitBankOps>(
         &mut self,
         bank: &mut B,
@@ -911,28 +738,28 @@ impl ModelSteeringAdapter {
         let horizon = *self.ctx.last_horizon();
         let overlap = *self.ctx.last_overlap_report();
         self.ctx
-            .core_layers_mut()
+            .core_primitives_mut()
             .adapt_layers_branchless(&ledger, &horizon, &overlap);
         act
     }
 
-    /// Returns a shared reference to the live Core Layer 0 [`LiminalThresholdState`] governing
+    /// Returns a shared reference to the live Core Primitive 0 [`LiminalThresholdState`] governing
     /// dynamic `Liminal` channel thresholds and cognitive window gains.
     #[must_use]
     pub fn threshold_state(&self) -> &LiminalThresholdState {
-        &self.ctx.core_layers().liminal
+        &self.ctx.core_primitives().liminal
     }
 
-    /// Returns a shared reference to the live Core Layer 1 [`StigmergicGranuleState`].
+    /// Returns a shared reference to the live Core Primitive 1 [`StigmergicGranuleState`].
     #[must_use]
     pub fn stigmergic_granule_state(&self) -> &StigmergicGranuleState {
-        &self.ctx.core_layers().stigmergy
+        &self.ctx.core_primitives().stigmergy
     }
 
-    /// Returns a shared reference to the unified 3-layer [`CoreStateStack`].
+    /// Returns a shared reference to the unified 64-byte [`CorePrimitiveState`].
     #[must_use]
-    pub fn core_layer_stack(&self) -> &CoreStateStack {
-        self.ctx.core_layers()
+    pub fn core_primitives(&self) -> &CorePrimitiveState {
+        self.ctx.core_primitives()
     }
 
     /// Returns the most recently observed [`EpistemicHorizonReading`].
@@ -945,46 +772,6 @@ impl ModelSteeringAdapter {
     #[must_use]
     pub fn last_overlap_report(&self) -> &OverlapDiscoveryReport {
         self.ctx.last_overlap_report()
-    }
-
-    /// Returns a shared reference to the live 64-byte Core Layer 2 [`LiminalEgoState`].
-    #[must_use]
-    pub fn ego_state(&self) -> &LiminalEgoState {
-        &self.ctx.core_layers().ego
-    }
-
-    /// Replaces the adapter's active Core Layer 2 [`LiminalEgoState`].
-    pub fn set_ego_state(&mut self, ego: LiminalEgoState) {
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
-    }
-
-    /// Configures Core Layer 2 [`LiminalEgoState`] from a coarse [`LiminalEgoPreset`] (`Custom`, `Low`,
-    /// `Medium`, `High`).
-    pub fn configure_ego_from_preset(&mut self, preset: LiminalEgoPreset) {
-        let ego = LiminalEgoState::from_preset(preset);
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
-    }
-
-    /// Configures Core Layer 2 [`LiminalEgoState`] from intermediate normalized [`EgoIntentAxes`].
-    pub fn configure_ego_from_intent_axes(&mut self, axes: &EgoIntentAxes) {
-        let ego = LiminalEgoState::from_intent_axes(axes);
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
-    }
-
-    /// Smoothly blends an [`EgoIntentAxes`] overlay onto the current Ego state (`weight_q7` in `0..=127`).
-    pub fn blend_ego_intent_axes(&mut self, overlay: &EgoIntentAxes, weight_q7: u8) {
-        let base_axes = self.ctx.core_layers().ego.extract_intent_axes();
-        let blended = base_axes.blend_lerp_q7(overlay, weight_q7);
-        let ego = LiminalEgoState::from_intent_axes(&blended);
-        self.ctx.core_layers_mut().ego = ego;
-        self.configured_ego = ego;
-        self.sync_ego_differential_net_from_configured();
     }
 
     /// Returns the most recent temporal [`LiminalBoundaryDelta`] between aperture epochs.
@@ -1081,8 +868,6 @@ impl ModelSteeringAdapter {
             slide_out_count: snap.liminal.slide_out_count,
             chatter_events: snap.liminal.chatter_events,
             ego_interventions: snap.ego.intervention_count,
-            pframe_chain_evals: snap.pframe_chain_evals,
-            pframe_total_hops: snap.pframe_total_hops,
             exterior_sandbox_stages: snap.exterior_sandbox_stages,
             sandbox_settlements: settlements,
             immediate_tension_damps: snap.immediate_tension_damps,
@@ -1144,11 +929,9 @@ impl ModelSteeringAdapter {
         let _ = writeln!(out, "    subgraph CON[\"Concrete Realm (Excited State)\"]");
         let _ = writeln!(
             out,
-            "        CON_EGO[\"Ego P-Frame: interv={} ({:.1}%) evals={} hops={}\"]",
+            "        CON_EGO[\"Ego Symmetry: interv={} ({:.1}%)\"]",
             s.ego_interventions,
             s.ego_excitation_ratio * 100.0,
-            s.pframe_chain_evals,
-            s.pframe_total_hops
         );
         let _ = writeln!(
             out,
@@ -1205,10 +988,7 @@ impl ModelSteeringAdapter {
         );
         let _ = writeln!(
             out,
-            "| Concrete Ego P-Frame | `ego.intervention_count` (`pframe_chain_evals={}`, `pframe_total_hop\
-             s={}`) | {} / {} | {:.1}% |",
-            s.pframe_chain_evals,
-            s.pframe_total_hops,
+            "| Concrete Ego Symmetry | `ego.intervention_count` | {} / {} | {:.1}% |",
             s.ego_interventions,
             s.continuous_standard_steps,
             s.ego_excitation_ratio * 100.0

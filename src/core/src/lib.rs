@@ -1,18 +1,18 @@
 // name: src/core/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Core execution engine library for `LiminiKa` (`v0.5.0`, `0x0000_0500`).
+//! Core execution engine library for `LiminiKa` (`v0.6.0`, `0x0000_0600`).
 //!
 //! This crate serves as the primary `#![no_std]` runtime engine for `LiminiKa`, implementing
-//! non-invasive LLM steering and low-VRAM (2-4 GB) orchestration across a Y-shaped 5-layer
-//! unidirectional DAG (`liminal` || `foundation` -> `stigmergy` -> `drivers/{spine,ego,envelope}` -> `runtime`).
+//! non-invasive LLM steering and low-VRAM (2-4 GB) orchestration across a 5-layer unidirectional
+//! DAG (`liminal` -> `foundation` -> `stigmergy` -> `drivers/{spine,ego,envelope}` -> `runtime`).
 //!
 //! # Architecture: `2 Primitives x 3 Drivers` over the 5-Layer DAG
 //! - **Level 0 — `liminal` ([`crate::liminal`])**: Boundary axiom (`liminal::axiom`),
 //!   4-state `Lacuna` classification (`LacunaPartition8`), `BitCut<T>`, and
 //!   `LiminalThresholdState` gating out-of-horizon steering cleanly to zero without data-dependent branches.
 //! - **Level 1 — `foundation` ([`crate::foundation`])**: Environment-agnostic pure geometry,
-//!   Portable Little-Endian POD layouts (`0` implicit padding, `16 B..=128 B`, `u32x16`/`u64x8`
+//!   Portable Little-Endian POD layouts (`0` implicit padding, `16 B..=192 B`, `u32x16`/`u64x8`
 //!   device-ready phase profiles), aligned-slice wrappers, SWAR baseline and AVX2 leaf kernels,
 //!   CRC32/trig lookup tables, RoPE phase steering, Rank-1 residual injection, LoRA phase
 //!   projection, and matrix-free sheaf cohomology kernels.
@@ -23,13 +23,13 @@
 //!   widest threshold mask (`THRESHOLD_STIGMERGY_WIDE`).
 //! - **Level 3 — `drivers` ([`crate::drivers`])**: Three mutually isolated driver siblings —
 //!   `spine` (`SystemSpineState`, `EntropyController`, `AnonymousComputePool`), `ego`
-//!   (`EgoDifferentialNet`, `LiminalEgoState`, `EgoSymmetryConfig`), and `envelope`
+//!   (`EgoSymmetryConfig`, `propose_symmetry_break`), and `envelope`
 //!   (`EnvelopeState`, `EnvelopeBounds`, `EnvelopeFeedback`) — mediated via `DistortionTension` /
 //!   `BoundaryPulse`.
 //! - **Level 4 — `runtime` ([`crate::runtime`])**: Single orchestrator facade (`RuntimeContext`,
 //!   `#[repr(C, align(64))]`, caller-owned `in_place` initialization), Manifold Gateway
 //!   (`ManifoldGatewaySignal`, `GatewayFrame`), Latent Horizon (`LatentHorizonSlot`),
-//!   `.lmnk` snapshot storage, telemetry, and the C11/C++20 `v0.5.0` (`lmnk_*`) C-ABI firewall (`abi`).
+//!   `.lmnk` snapshot storage, telemetry, and the C11/C++20 `v0.6.0` (`lmnk_*`) C-ABI firewall (`abi`).
 //!
 //! # Core Mathematical & Systems Design Principles
 //! 1. **Sequential Conditional Transition Probability x Attention Phase Interference**:
@@ -88,7 +88,7 @@ pub mod drivers;
 /// Latent Horizon, `.lmnk` storage, and C-ABI translation firewall (`abi`).
 pub mod runtime;
 
-/// C-ABI `v0.5.0` (`0x0000_0500`) bindings, FFI safety barriers, binary layout contracts, and status codes.
+/// C-ABI `v0.6.0` (`0x0000_0600`) bindings, FFI safety barriers, binary layout contracts, and status codes.
 pub use crate::runtime::abi;
 
 // ===================================================================
@@ -243,37 +243,34 @@ pub use crate::stigmergy::{
 
 pub use crate::drivers::{
     AnonymousComputePool, ComputeDispatchMask, ComputePoolConfig, ComputePressureRegime,
+    DEFAULT_EGO_EXTERNAL_IO_PENALTY_Q7, DEFAULT_EGO_IMMUTABLE_BONUS_Q7,
     DEFAULT_ENVELOPE_MAX_BASELINE_PRESSURE_Q15, DEFAULT_ENVELOPE_PRESSURE_CEILING_Q15,
-    DEFAULT_ENVELOPE_PRESSURE_FLOOR_Q15, DistortionDelta, DistortionTension,
-    DistortionTensionStateCode, EGO_TRIGGER_ALL_DEFAULT, EGO_TRIGGER_BASIN_CAPTURE,
-    EGO_TRIGGER_BOUNDARY_CHATTER, EGO_TRIGGER_BOUNDARY_STAGNATION, EGO_TRIGGER_INTERNAL_CONFLICT,
-    EGO_TRIGGER_LAYER_DISTORTION, EGO_TRIGGER_LIMINAL_EXTERIOR, ENVELOPE_BREACH_CHATTER,
-    ENVELOPE_BREACH_EXTERIOR, ENVELOPE_BREACH_KNOWN_MASK, ENVELOPE_BREACH_NONE,
-    ENVELOPE_BREACH_PRESSURE, ENVELOPE_BREACH_UNDEFINED_FAULT, ENVELOPE_FLAG_CONTRACTED,
-    ENVELOPE_FLAG_EMA_INITIALIZED, ENVELOPE_FLAG_EMA_PAUSED, ENVELOPE_FLAG_KNOWN_MASK,
-    ENVELOPE_FLAG_RECOVERY_ACTIVE, ENVELOPE_LOCK_EMA_PAUSED, ENVELOPE_LOCK_FAULT_ISOLATED,
-    ENVELOPE_LOCK_IRREVERSIBLE, ENVELOPE_LOCK_UNOBSERVED, EgoDifferentialNet, EgoIntentAxes,
-    EntropyController, EntropyState, EnvelopeBounds, EnvelopeFeedback, EnvelopeState,
-    FrameDirective, FrameKind, LacunaPointerInput, LiminalEgoPreset, LiminalEgoState,
-    PFrameColdMeta, PFrameRoutingMeta, SPINE_BYPASS_VETO_GUARD_ACTIVE,
+    DEFAULT_ENVELOPE_PRESSURE_FLOOR_Q15, DistortionTension, DistortionTensionStateCode,
+    EGO_SYMMETRY_FLAG_ENABLED, EGO_SYMMETRY_FLAG_IGNORE_STRUCTURAL_PRIOR, EGO_SYMMETRY_KNOWN_FLAGS,
+    ENVELOPE_BREACH_CHATTER, ENVELOPE_BREACH_EXTERIOR, ENVELOPE_BREACH_KNOWN_MASK,
+    ENVELOPE_BREACH_NONE, ENVELOPE_BREACH_PRESSURE, ENVELOPE_BREACH_UNDEFINED_FAULT,
+    ENVELOPE_FLAG_CONTRACTED, ENVELOPE_FLAG_EMA_INITIALIZED, ENVELOPE_FLAG_EMA_PAUSED,
+    ENVELOPE_FLAG_KNOWN_MASK, ENVELOPE_FLAG_RECOVERY_ACTIVE, ENVELOPE_LOCK_EMA_PAUSED,
+    ENVELOPE_LOCK_FAULT_ISOLATED, ENVELOPE_LOCK_IRREVERSIBLE, ENVELOPE_LOCK_UNOBSERVED,
+    EgoSymmetryConfig, EntropyController, EntropyState, EnvelopeBounds, EnvelopeFeedback,
+    EnvelopeState, FrameDirective, FrameKind, LacunaPointerInput, SPINE_BYPASS_VETO_GUARD_ACTIVE,
     SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_BYPASS_VETO_NONE, SPINE_BYPASS_VETO_PINNED_LOCK,
     SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_CONTROL_FLAG_PRE_BYPASS_ENABLED,
     SPINE_CONTROL_FLAG_PREV_RESIDENCY_VALID, SPINE_CONTROL_FLAG_PREV_WAS_ABSTRACT,
     SPINE_CONTROL_FLAG_TRANSIENT_GUARD_RELAXED, SPINE_CONTROL_FLAG_TURN_GUARD_ACTIVE,
-    SPINE_CONTROL_KNOWN_FLAGS, SPINE_DECODE_FLAG_REWARD_OVERRIDE,
-    SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING, SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED,
-    SPINE_DECODE_INPUT_FLAG_REPULSION_ACTIVE, SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE,
-    SPINE_ENTROPY_CALM_THRESH_Q15, SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE,
-    SPINE_ENTROPY_REWARD_LOW_THRESH_Q15, SPINE_ENTROPY_SURGE_THRESH_Q15,
-    SPINE_ENTROPY_TENSION_FLOOR_Q15, SPINE_MIN_DYNAMIC_OBSERVE_STRIDE, SPINE_SENTINEL_AUTO_U8,
-    SPINE_STEP_EVENT_BOUNDARY_CHURN, SPINE_STEP_EVENT_GUARD_REESCALATED,
-    SPINE_STEP_EVENT_INSTABILITY_RECOVERY, SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED,
-    SPINE_STEP_EVENT_NONE, SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED,
-    SPINE_TRANSITION_FLAG_GUARD_REPULSION, SPINE_TRANSITION_FLAG_IRREVERSIBLE,
-    SPINE_TRANSITION_FLAG_NEW_BASIN_SPAWNED, SPINE_TRANSITION_FLAG_STATIONARY_BYPASS_READY,
-    SpineDecodeInput, SpineDecodeSignal, SpineFrameTransitionInput, SpineLogitsObserveMode,
-    SpinePinSnapshot, SpineStepPlan, SurrogateEntropyInput, SystemPressureReading,
-    SystemSpineState, TokenBypassObservation,
+    SPINE_CONTROL_KNOWN_FLAGS, SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING,
+    SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED, SPINE_DECODE_INPUT_FLAG_REPULSION_ACTIVE,
+    SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE, SPINE_ENTROPY_CALM_THRESH_Q15,
+    SPINE_ENTROPY_GUARD_RELAX_MAX_Q15, SPINE_ENTROPY_Q15_ONE, SPINE_ENTROPY_REWARD_LOW_THRESH_Q15,
+    SPINE_ENTROPY_SURGE_THRESH_Q15, SPINE_ENTROPY_TENSION_FLOOR_Q15,
+    SPINE_MIN_DYNAMIC_OBSERVE_STRIDE, SPINE_SENTINEL_AUTO_U8, SPINE_STEP_EVENT_BOUNDARY_CHURN,
+    SPINE_STEP_EVENT_GUARD_REESCALATED, SPINE_STEP_EVENT_INSTABILITY_RECOVERY,
+    SPINE_STEP_EVENT_LOGITS_OBSERVE_SKIPPED, SPINE_STEP_EVENT_NONE,
+    SPINE_STEP_EVENT_TRANSIENT_GUARD_RELAXED, SPINE_TRANSITION_FLAG_GUARD_REPULSION,
+    SPINE_TRANSITION_FLAG_IRREVERSIBLE, SPINE_TRANSITION_FLAG_NEW_BASIN_SPAWNED,
+    SPINE_TRANSITION_FLAG_STATIONARY_BYPASS_READY, SpineDecodeInput, SpineDecodeSignal,
+    SpineFrameTransitionInput, SpineLogitsObserveMode, SpinePinSnapshot, SpineStepPlan,
+    SurrogateEntropyInput, SystemPressureReading, SystemSpineState, TokenBypassObservation,
 };
 
 pub use crate::runtime::{
@@ -284,8 +281,8 @@ pub use crate::runtime::{
     CAUSAL_CAUSE_SYSTEM_QOS_THROTTLE, CHATTER_FIRE_THRESHOLD_U8, CORE_TOPOLOGY,
     CausalProvenanceReport, CausalProvenanceSignal, CognitiveCircuitThresholdPolicy,
     CognitiveGroundingSignal, Config, ContextRebindParams, ContradictionGuard,
-    ContradictionGuardSignal, CoreLayerEvalContext, CoreStateStack, CoreTelemetryBank,
-    CoreTelemetrySnapshot, DEFAULT_BLOOM_REPULSION_SCALE_U7, DEFAULT_BLOOM_REPULSION_THRESHOLD,
+    ContradictionGuardSignal, CoreLayerEvalContext, CoreTelemetryBank, CoreTelemetrySnapshot,
+    DEFAULT_BLOOM_REPULSION_SCALE_U7, DEFAULT_BLOOM_REPULSION_THRESHOLD,
     DEFAULT_ENTROPY_GATE_BIFURCATION_THRESHOLD, DEFAULT_ENTROPY_GATE_HYSTERESIS_BAND,
     DEFAULT_ENTROPY_GATE_TAU_FLUX, DEFAULT_PAGED_BLOCK_SIZE, DEFAULT_PERSONA_FACT_COLLISION_THRESH,
     DEFAULT_SLOT_WEIGHTS, DefaultResidualSpilloverSlot, DetailedLayerTelemetry, EgoTelemetry,
@@ -298,26 +295,27 @@ pub use crate::runtime::{
     LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS,
     LMNK_CONTAINER_MAGIC, LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL, LMNK_DAG_FLAG_NO_STD_CORE,
     LMNK_DAG_FLAG_SPINE_EGO_ISOLATED, LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED,
-    LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS, LMNK_LIMINAL_HORIZON_TOPOLOGY, LMNK_MAX_CONTAINER_BYTES,
-    LMNK_MAX_CONTAINER_SECTIONS, LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES,
-    LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES, LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE,
-    LMNK_SECTION_CONTENT_HASH, LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT,
-    LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS,
-    LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT, LMNK_SECTION_SIGNATURE,
-    LMNK_TOPOLOGY_CHANNEL_COUNT, LMNK_TOPOLOGY_DAG_EDGE_MATRIX, LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL,
-    LMNK_TOPOLOGY_LAYER_COUNT, LMNK_TOPOLOGY_MAGIC, LMNK_TOPOLOGY_PINNED_CHANNEL_MASK,
-    LMNK_TOPOLOGY_SANDBOX_CHANNEL_MASK, LatentHorizonSlot, LayerDistortionKind,
-    LayerDistortionReport, LiminalBoundaryDelta, LiminalHorizonNodeDescriptor, LiminalTelemetry,
-    LiminalThresholdHorizonExt, LiminalTopologyMatrix, LiminalTopologyTelemetrySnapshot,
-    LmnkContainerHeader, LmnkContainerView, LmnkSectionEntry, LmnkSectionInput, LmnkSectionKind,
-    LowSpecPhaseKvCache, LowSpecPhaseKvGopCache, ManifoldGatewaySignal, ManifoldProbeBaseline,
-    MappedStorage, MappedStorageEngine, ObjectiveFact, ObjectiveFactSignal,
-    OrchestratorStatusSnapshot, ROOT_CAUSE_COHOMOLOGY_REPULSION, ROOT_CAUSE_FACT_RETRIEVAL_MISS,
-    ROOT_CAUSE_NOMINAL, ROOT_CAUSE_PERSONA_FACT_COLLISION, ROOT_CAUSE_SYSTEM_QOS_THROTTLE,
-    RamPhaseKvCache, RamPhaseKvCacheOps, RamPhaseKvEntry, RamPhaseKvGopCache,
-    RamPhaseKvStepOutcome, Rank1HiddenSlices, ResidualSpilloverHorizonSlot, ResonantSignalSlice,
-    Result, RuntimeContext, SLOT_PHASE_BANK_LEN, SandboxLifecycleInput, ScaleCascadeInput,
-    ScaleLayerNode, ScaleLayerOrchestrator, ScaleLayerProjection, SlowLoopTelemetryAdjustment,
+    LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT, LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
+    LMNK_LIMINAL_HORIZON_TOPOLOGY, LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS,
+    LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES,
+    LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_CONTENT_HASH,
+    LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_PHASE_ANCHORS,
+    LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT,
+    LMNK_SECTION_SIGNATURE, LMNK_TOPOLOGY_CHANNEL_COUNT, LMNK_TOPOLOGY_DAG_EDGE_MATRIX,
+    LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL, LMNK_TOPOLOGY_LAYER_COUNT, LMNK_TOPOLOGY_MAGIC,
+    LMNK_TOPOLOGY_PINNED_CHANNEL_MASK, LMNK_TOPOLOGY_SANDBOX_CHANNEL_MASK, LatentHorizonSlot,
+    LayerDistortionKind, LayerDistortionReport, LiminalBoundaryDelta, LiminalHorizonNodeDescriptor,
+    LiminalTelemetry, LiminalThresholdHorizonExt, LiminalTopologyMatrix,
+    LiminalTopologyTelemetrySnapshot, LmnkContainerHeader, LmnkContainerView, LmnkSectionEntry,
+    LmnkSectionInput, LmnkSectionKind, LowSpecPhaseKvCache, LowSpecPhaseKvGopCache,
+    ManifoldGatewaySignal, ManifoldProbeBaseline, MappedStorage, MappedStorageEngine,
+    ObjectiveFact, ObjectiveFactSignal, OrchestratorStatusSnapshot,
+    ROOT_CAUSE_COHOMOLOGY_REPULSION, ROOT_CAUSE_FACT_RETRIEVAL_MISS, ROOT_CAUSE_NOMINAL,
+    ROOT_CAUSE_PERSONA_FACT_COLLISION, ROOT_CAUSE_SYSTEM_QOS_THROTTLE, RamPhaseKvCache,
+    RamPhaseKvCacheOps, RamPhaseKvEntry, RamPhaseKvGopCache, RamPhaseKvStepOutcome,
+    Rank1HiddenSlices, ResidualSpilloverHorizonSlot, ResonantSignalSlice, Result, RuntimeContext,
+    SLOT_PHASE_BANK_LEN, SandboxLifecycleInput, ScaleCascadeInput, ScaleLayerNode,
+    ScaleLayerOrchestrator, ScaleLayerProjection, SlowLoopTelemetryAdjustment,
     StandardPhaseKvCache, StandardPhaseKvGopCache, StandardSectionsInput, StepTelemetryInput,
     StigmergicReceptor, StigmergicScaleLayer, StigmergicTelemetry, StigmergicThresholdPolicy,
     SubjectivePersona, SubjectivePersonaSignal, SubstrateGatewayExt, SystemConstraint,
@@ -333,38 +331,37 @@ pub use crate::runtime::{
 };
 
 pub use crate::runtime::abi::{
-    FfiHandleMut, FfiHandleRef, LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT,
-    LMNK_BOUNDARY_EMIT_KNOWN_FLAGS, LMNK_DECODE_STEP_FLAG_EXTERNAL_GUARD,
-    LMNK_DECODE_STEP_KNOWN_FLAGS, LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
-    LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT, LMNK_ENVELOPE_STEP_KNOWN_FLAGS,
-    LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE,
-    LMNK_POLICY_KNOWN_FLAGS, LMNK_RANK1_FLAG_FUSED, LMNK_RANK1_KNOWN_FLAGS,
-    LMNK_ROPE_STEER_FLAG_UNCLAMPED, LMNK_ROPE_STEER_KNOWN_FLAGS, LMNK_SPACE_OBS_FLAG_OBSERVED,
-    LMNK_SPACE_OBS_KNOWN_FLAGS, LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS,
-    LMNK_SPACE_STEP_FLAG_ENABLE_EGO, LMNK_SPACE_STEP_FLAG_OBSERVED, LMNK_SPACE_STEP_KNOWN_FLAGS,
-    LMNK_TURN_FLAG_GUARD_ACTIVE, LMNK_TURN_FLAG_UNOBSERVED_LOCKED, LMNK_TURN_KNOWN_FLAGS,
-    LmnkContextHandle, LmnkContextOpaque, lmnk_abi_info_t, lmnk_action_decision_t,
-    lmnk_arena_span_t, lmnk_attribution_tag_t, lmnk_bloom_filter_t, lmnk_boundary_delta_t,
-    lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t, lmnk_capability_flags_t,
-    lmnk_causal_report_t, lmnk_cognitive_ledger_t, lmnk_composite_space_board_t,
+    FfiHandleMut, FfiHandleRef, LMNK_BOUNDARY_EMIT_KNOWN_FLAGS,
+    LMNK_DECODE_STEP_FLAG_EXTERNAL_GUARD, LMNK_DECODE_STEP_KNOWN_FLAGS,
+    LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT,
+    LMNK_ENVELOPE_STEP_KNOWN_FLAGS, LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_EGO,
+    LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE, LMNK_POLICY_KNOWN_FLAGS,
+    LMNK_RANK1_FLAG_FUSED, LMNK_RANK1_KNOWN_FLAGS, LMNK_ROPE_STEER_FLAG_UNCLAMPED,
+    LMNK_ROPE_STEER_KNOWN_FLAGS, LMNK_SPACE_OBS_FLAG_OBSERVED, LMNK_SPACE_OBS_KNOWN_FLAGS,
+    LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_SPACE_STEP_FLAG_ENABLE_EGO,
+    LMNK_SPACE_STEP_FLAG_OBSERVED, LMNK_SPACE_STEP_KNOWN_FLAGS, LMNK_TURN_FLAG_GUARD_ACTIVE,
+    LMNK_TURN_FLAG_UNOBSERVED_LOCKED, LMNK_TURN_KNOWN_FLAGS, LmnkContextHandle, LmnkContextOpaque,
+    lmnk_abi_info_t, lmnk_action_decision_t, lmnk_arena_span_t, lmnk_attribution_tag_t,
+    lmnk_bloom_filter_t, lmnk_boundary_delta_t, lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t,
+    lmnk_capability_flags_t, lmnk_causal_report_t, lmnk_cognitive_ledger_t,
+    lmnk_compose_slots_params_t, lmnk_composed_phase_deltas_t, lmnk_composite_space_board_t,
     lmnk_compute_dispatch_mask_t, lmnk_config_t, lmnk_container_header_t,
     lmnk_container_section_view_t, lmnk_container_verify_report_t, lmnk_container_write_params_t,
-    lmnk_core_primitive_state_t, lmnk_core_state_stack_t, lmnk_decode_step_params_t,
-    lmnk_decode_step_report_t, lmnk_distortion_tension_t, lmnk_ego_symmetry_config_t,
-    lmnk_entropy_state_t, lmnk_envelope_bounds_t, lmnk_envelope_feedback_t, lmnk_envelope_state_t,
+    lmnk_core_primitive_state_t, lmnk_decode_step_params_t, lmnk_decode_step_report_t,
+    lmnk_distortion_tension_t, lmnk_ego_symmetry_config_t, lmnk_entropy_state_t,
+    lmnk_envelope_bounds_t, lmnk_envelope_feedback_t, lmnk_envelope_state_t,
     lmnk_envelope_step_params_t, lmnk_epistemic_horizon_t, lmnk_fragment_ensemble_report_t,
     lmnk_gateway_frame_t, lmnk_gateway_steer_params_t, lmnk_kv_keyframe_header_t,
     lmnk_lacuna_eval_params_t, lmnk_lacuna_partition_t, lmnk_ledger_slot_t,
-    lmnk_liminal_ego_state_t, lmnk_liminal_threshold_state_t, lmnk_overlap_discovery_report_t,
-    lmnk_paged_bitmask_t, lmnk_phase_anchor_record_t, lmnk_pointer_trail_t, lmnk_q7_t,
-    lmnk_rank1_descriptor_t, lmnk_rank1_eval_params_t, lmnk_reconstitution_report_t,
-    lmnk_rope_procrustes_params_t, lmnk_rope_steer_params_t, lmnk_runtime_policy_t,
-    lmnk_runtime_state_view_t, lmnk_section_entry_t, lmnk_section_input_t,
-    lmnk_space_board_step_params_t, lmnk_space_map_t, lmnk_space_node_desc_t,
-    lmnk_space_observation_params_t, lmnk_spine_decode_input_t, lmnk_status_t,
-    lmnk_stigmergic_granule_state_t, lmnk_stigmergic_thresholds_t, lmnk_subhead_config_t,
-    lmnk_system_pressure_reading_t, lmnk_tagged_ptr_t, lmnk_topology_matrix_t,
-    lmnk_topology_snapshot_t, lmnk_turn_begin_params_t,
+    lmnk_liminal_threshold_state_t, lmnk_overlap_discovery_report_t, lmnk_paged_bitmask_t,
+    lmnk_phase_anchor_record_t, lmnk_pointer_trail_t, lmnk_q7_t, lmnk_rank1_descriptor_t,
+    lmnk_rank1_eval_params_t, lmnk_reconstitution_report_t, lmnk_rope_procrustes_params_t,
+    lmnk_rope_steer_params_t, lmnk_runtime_policy_t, lmnk_runtime_state_view_t,
+    lmnk_section_entry_t, lmnk_section_input_t, lmnk_space_board_step_params_t, lmnk_space_map_t,
+    lmnk_space_node_desc_t, lmnk_space_observation_params_t, lmnk_spine_decode_input_t,
+    lmnk_status_t, lmnk_stigmergic_granule_state_t, lmnk_stigmergic_thresholds_t,
+    lmnk_subhead_config_t, lmnk_system_pressure_reading_t, lmnk_tagged_ptr_t,
+    lmnk_topology_matrix_t, lmnk_topology_snapshot_t, lmnk_turn_begin_params_t,
 };
 
 // ===================================================================
@@ -434,39 +431,38 @@ pub mod prelude {
     };
     pub use crate::liminal::*;
     pub use crate::runtime::abi::{
-        FfiHandleMut, FfiHandleRef, LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT,
-        LMNK_BOUNDARY_EMIT_KNOWN_FLAGS, LMNK_DECODE_STEP_FLAG_EXTERNAL_GUARD,
-        LMNK_DECODE_STEP_KNOWN_FLAGS, LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS,
-        LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT, LMNK_ENVELOPE_STEP_KNOWN_FLAGS,
-        LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE,
-        LMNK_POLICY_KNOWN_FLAGS, LMNK_RANK1_FLAG_FUSED, LMNK_RANK1_KNOWN_FLAGS,
-        LMNK_ROPE_STEER_FLAG_UNCLAMPED, LMNK_ROPE_STEER_KNOWN_FLAGS, LMNK_SPACE_OBS_FLAG_OBSERVED,
-        LMNK_SPACE_OBS_KNOWN_FLAGS, LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS,
-        LMNK_SPACE_STEP_FLAG_ENABLE_EGO, LMNK_SPACE_STEP_FLAG_OBSERVED,
-        LMNK_SPACE_STEP_KNOWN_FLAGS, LMNK_TURN_FLAG_GUARD_ACTIVE, LMNK_TURN_FLAG_UNOBSERVED_LOCKED,
-        LMNK_TURN_KNOWN_FLAGS, LmnkContextHandle, LmnkContextOpaque, lmnk_abi_info_t,
-        lmnk_action_decision_t, lmnk_arena_span_t, lmnk_attribution_tag_t, lmnk_bloom_filter_t,
-        lmnk_boundary_delta_t, lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t,
-        lmnk_capability_flags_t, lmnk_causal_report_t, lmnk_cognitive_ledger_t,
-        lmnk_composite_space_board_t, lmnk_compute_dispatch_mask_t, lmnk_config_t,
-        lmnk_container_header_t, lmnk_container_section_view_t, lmnk_container_verify_report_t,
-        lmnk_container_write_params_t, lmnk_core_primitive_state_t, lmnk_core_state_stack_t,
+        FfiHandleMut, FfiHandleRef, LMNK_BOUNDARY_EMIT_KNOWN_FLAGS,
+        LMNK_DECODE_STEP_FLAG_EXTERNAL_GUARD, LMNK_DECODE_STEP_KNOWN_FLAGS,
+        LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_ENVELOPE_STEP_FLAG_IRREVERSIBLE_INTENT,
+        LMNK_ENVELOPE_STEP_KNOWN_FLAGS, LMNK_POLICY_FLAG_COMPUTE_POOL, LMNK_POLICY_FLAG_EGO,
+        LMNK_POLICY_FLAG_ENVELOPE, LMNK_POLICY_FLAG_SPINE, LMNK_POLICY_KNOWN_FLAGS,
+        LMNK_RANK1_FLAG_FUSED, LMNK_RANK1_KNOWN_FLAGS, LMNK_ROPE_STEER_FLAG_UNCLAMPED,
+        LMNK_ROPE_STEER_KNOWN_FLAGS, LMNK_SPACE_OBS_FLAG_OBSERVED, LMNK_SPACE_OBS_KNOWN_FLAGS,
+        LMNK_SPACE_STEP_FLAG_DEFAULT_BOUNDS, LMNK_SPACE_STEP_FLAG_ENABLE_EGO,
+        LMNK_SPACE_STEP_FLAG_OBSERVED, LMNK_SPACE_STEP_KNOWN_FLAGS, LMNK_TURN_FLAG_GUARD_ACTIVE,
+        LMNK_TURN_FLAG_UNOBSERVED_LOCKED, LMNK_TURN_KNOWN_FLAGS, LmnkContextHandle,
+        LmnkContextOpaque, lmnk_abi_info_t, lmnk_action_decision_t, lmnk_arena_span_t,
+        lmnk_attribution_tag_t, lmnk_bloom_filter_t, lmnk_boundary_delta_t,
+        lmnk_boundary_emit_params_t, lmnk_boundary_pulse_t, lmnk_capability_flags_t,
+        lmnk_causal_report_t, lmnk_cognitive_ledger_t, lmnk_compose_slots_params_t,
+        lmnk_composed_phase_deltas_t, lmnk_composite_space_board_t, lmnk_compute_dispatch_mask_t,
+        lmnk_config_t, lmnk_container_header_t, lmnk_container_section_view_t,
+        lmnk_container_verify_report_t, lmnk_container_write_params_t, lmnk_core_primitive_state_t,
         lmnk_decode_step_params_t, lmnk_decode_step_report_t, lmnk_distortion_tension_t,
         lmnk_ego_symmetry_config_t, lmnk_entropy_state_t, lmnk_envelope_bounds_t,
         lmnk_envelope_feedback_t, lmnk_envelope_state_t, lmnk_envelope_step_params_t,
         lmnk_epistemic_horizon_t, lmnk_fragment_ensemble_report_t, lmnk_gateway_frame_t,
         lmnk_gateway_steer_params_t, lmnk_kv_keyframe_header_t, lmnk_lacuna_eval_params_t,
-        lmnk_lacuna_partition_t, lmnk_ledger_slot_t, lmnk_liminal_ego_state_t,
-        lmnk_liminal_threshold_state_t, lmnk_overlap_discovery_report_t, lmnk_paged_bitmask_t,
-        lmnk_phase_anchor_record_t, lmnk_pointer_trail_t, lmnk_q7_t, lmnk_rank1_descriptor_t,
-        lmnk_rank1_eval_params_t, lmnk_reconstitution_report_t, lmnk_rope_procrustes_params_t,
-        lmnk_rope_steer_params_t, lmnk_runtime_policy_t, lmnk_runtime_state_view_t,
-        lmnk_section_entry_t, lmnk_section_input_t, lmnk_space_board_step_params_t,
-        lmnk_space_map_t, lmnk_space_node_desc_t, lmnk_space_observation_params_t,
-        lmnk_spine_decode_input_t, lmnk_status_t, lmnk_stigmergic_granule_state_t,
-        lmnk_stigmergic_thresholds_t, lmnk_subhead_config_t, lmnk_system_pressure_reading_t,
-        lmnk_tagged_ptr_t, lmnk_topology_matrix_t, lmnk_topology_snapshot_t,
-        lmnk_turn_begin_params_t,
+        lmnk_lacuna_partition_t, lmnk_ledger_slot_t, lmnk_liminal_threshold_state_t,
+        lmnk_overlap_discovery_report_t, lmnk_paged_bitmask_t, lmnk_phase_anchor_record_t,
+        lmnk_pointer_trail_t, lmnk_q7_t, lmnk_rank1_descriptor_t, lmnk_rank1_eval_params_t,
+        lmnk_reconstitution_report_t, lmnk_rope_procrustes_params_t, lmnk_rope_steer_params_t,
+        lmnk_runtime_policy_t, lmnk_runtime_state_view_t, lmnk_section_entry_t,
+        lmnk_section_input_t, lmnk_space_board_step_params_t, lmnk_space_map_t,
+        lmnk_space_node_desc_t, lmnk_space_observation_params_t, lmnk_spine_decode_input_t,
+        lmnk_status_t, lmnk_stigmergic_granule_state_t, lmnk_stigmergic_thresholds_t,
+        lmnk_subhead_config_t, lmnk_system_pressure_reading_t, lmnk_tagged_ptr_t,
+        lmnk_topology_matrix_t, lmnk_topology_snapshot_t, lmnk_turn_begin_params_t,
     };
     pub use crate::runtime::{
         AdaptiveThresholdPolicy, CAUSAL_AXIS_CONTRADICTION_GUARD, CAUSAL_AXIS_OBJECTIVE_FACT,
@@ -476,8 +472,8 @@ pub mod prelude {
         CAUSAL_CAUSE_SYSTEM_QOS_THROTTLE, CHATTER_FIRE_THRESHOLD_U8, CORE_TOPOLOGY,
         CausalProvenanceReport, CausalProvenanceSignal, CognitiveCircuitThresholdPolicy,
         CognitiveGroundingSignal, Config, ContextRebindParams, ContradictionGuard,
-        ContradictionGuardSignal, CoreLayerEvalContext, CoreStateStack, CoreTelemetryBank,
-        CoreTelemetrySnapshot, DEFAULT_PAGED_BLOCK_SIZE, DEFAULT_PERSONA_FACT_COLLISION_THRESH,
+        ContradictionGuardSignal, CoreLayerEvalContext, CoreTelemetryBank, CoreTelemetrySnapshot,
+        DEFAULT_PAGED_BLOCK_SIZE, DEFAULT_PERSONA_FACT_COLLISION_THRESH,
         DefaultResidualSpilloverSlot, DetailedLayerTelemetry, EgoTelemetry,
         EpistemicHorizonReading, EpistemicManifoldOps, GatewayFrame, GatewayLayerInput,
         GatewayLayerTargets, GatewayPhaseSteeringExt, GatewayPolicyContext, GatewaySteerInput,
@@ -489,11 +485,11 @@ pub mod prelude {
         LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_MAGIC,
         LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL, LMNK_DAG_FLAG_NO_STD_CORE,
         LMNK_DAG_FLAG_SPINE_EGO_ISOLATED, LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED,
-        LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS, LMNK_LIMINAL_HORIZON_TOPOLOGY,
-        LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS, LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES,
-        LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES, LMNK_SECTION_BLOOM_FILTER,
-        LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_CONTENT_HASH, LMNK_SECTION_ENTRY_BYTES,
-        LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS,
+        LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT, LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
+        LMNK_LIMINAL_HORIZON_TOPOLOGY, LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS,
+        LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES,
+        LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_CONTENT_HASH,
+        LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_PHASE_ANCHORS,
         LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT,
         LMNK_SECTION_SIGNATURE, LMNK_TOPOLOGY_CHANNEL_COUNT, LMNK_TOPOLOGY_DAG_EDGE_MATRIX,
         LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL, LMNK_TOPOLOGY_LAYER_COUNT, LMNK_TOPOLOGY_MAGIC,
