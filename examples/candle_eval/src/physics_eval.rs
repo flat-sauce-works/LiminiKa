@@ -325,6 +325,7 @@ fn run_axis1_persistent_kv_drift(
         let eff_mask = plan.effective_layer_steer_mask(rt.adapter);
         let mut cfg = SteerDecodeConfig {
             q7s: Some(baked.fact_q7.as_slice()),
+            q15s: None,
             persona_q7s: Some(baked.persona_q7.as_slice()),
             resonant_ctx: if use_steer {
                 Some(ResonantAnchors {

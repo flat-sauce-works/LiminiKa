@@ -411,3 +411,243 @@ fn test_branchless_q7_weighted_ensemble_words_64() {
         );
     }
 }
+
+#[test]
+fn test_compose_signed_slots_16x64_normalization_extremes_and_parity() {
+    use crate::liminal::MAX_COMPOSITE_SPACES;
+
+    let zero_profiles = [[0i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+    let zero_weights = [0u8; MAX_COMPOSITE_SPACES];
+
+    // 1. Fail-closed zero cases: 0 slots, denom == 0, scale == 0, empty masks.
+    assert_eq!(
+        branchless_q7_compose_signed_slots_16x64(
+            &zero_profiles,
+            &[128u8; MAX_COMPOSITE_SPACES],
+            0,
+            0xFFFF,
+            0x0001,
+            0x0002,
+            128,
+        ),
+        ComposedPhaseDeltas64::zeroed()
+    );
+    assert_eq!(
+        branchless_q7_compose_signed_slots_16x64(
+            &[[64i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+            &zero_weights,
+            16,
+            0xFFFF,
+            0x0001,
+            0x0002,
+            128,
+        ),
+        ComposedPhaseDeltas64::zeroed()
+    );
+    assert_eq!(
+        branchless_q7_compose_signed_slots_16x64(
+            &[[64i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+            &[128u8; MAX_COMPOSITE_SPACES],
+            16,
+            0xFFFF,
+            0x0001,
+            0x0002,
+            0,
+        ),
+        ComposedPhaseDeltas64::zeroed()
+    );
+
+    // 2. Antipodal 2-slot exact monotonic ratios: Mode 2 (0.875) > Mode 3a (0.4375) > Mode 3b (0.25) > Mode 1 (0),
+    //    verified in both Q7 and sub-LSB Q15 (including |d| = 1, 2 where Q7 alone would underflow).
+    let mut profiles = [[0i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+    let mut weights = [0u8; MAX_COMPOSITE_SPACES];
+    weights[2] = 128;
+    weights[3] = 128;
+    let test_vals: [i8; 8] = [0, 1, -2, 16, -64, 80, 127, -127];
+    for h in 0..MAX_ATTENTION_HEADS {
+        let d = test_vals[h % test_vals.len()];
+        profiles[2][h] = d;
+        profiles[3][h] = -d;
+    }
+    let src_mask = (1u16 << 2) | (1u16 << 3);
+    let m1 = branchless_q7_compose_signed_slots_16x64(&profiles, &weights, 5, src_mask, 0, 0, 0);
+    let m2 = branchless_q7_compose_signed_slots_16x64(
+        &profiles,
+        &weights,
+        5,
+        src_mask,
+        1 << 2,
+        1 << 3,
+        112,
+    );
+    let m3a =
+        branchless_q7_compose_signed_slots_16x64(&profiles, &weights, 5, src_mask, 1 << 2, 0, 112);
+    let m3b = branchless_q7_compose_signed_slots_16x64(
+        &profiles,
+        &weights,
+        5,
+        src_mask,
+        1 << 2,
+        1 << 3,
+        32,
+    );
+
+    assert_eq!(m1, ComposedPhaseDeltas64::zeroed());
+    for h in 0..MAX_ATTENTION_HEADS {
+        let d = i32::from(profiles[2][h]);
+        let expect_m2 = ((d * 7) + if d >= 0 { 4 } else { -4 }) / 8;
+        let expect_m3a = ((d * 7) + if d >= 0 { 8 } else { -8 }) / 16;
+        let expect_m3b = (d + if d >= 0 { 2 } else { -2 }) / 4;
+        assert_eq!(
+            i32::from(m2.q7[h]),
+            expect_m2,
+            "Mode 2 Q7 mismatch at head {h}"
+        );
+        assert_eq!(
+            i32::from(m3a.q7[h]),
+            expect_m3a,
+            "Mode 3a Q7 mismatch at head {h}"
+        );
+        assert_eq!(
+            i32::from(m3b.q7[h]),
+            expect_m3b,
+            "Mode 3b Q7 mismatch at head {h}"
+        );
+        assert_eq!(
+            i32::from(m2.q15[h]),
+            d * 224,
+            "Mode 2 Q15 mismatch at head {h}"
+        );
+        assert_eq!(
+            i32::from(m3a.q15[h]),
+            d * 112,
+            "Mode 3a Q15 mismatch at head {h}"
+        );
+        assert_eq!(
+            i32::from(m3b.q15[h]),
+            d * 64,
+            "Mode 3b Q15 mismatch at head {h}"
+        );
+        if d != 0 {
+            assert!(m2.q15[h].abs() > m3a.q15[h].abs());
+            assert!(m3a.q15[h].abs() > m3b.q15[h].abs());
+            assert!(m3b.q15[h].abs() > 0);
+        }
+    }
+
+    // 3. Overlapping pull & reject cancel to zero; out-of-range bits (>= space_count) ignored.
+    let overlap_cancel = branchless_q7_compose_signed_slots_16x64(
+        &profiles,
+        &weights,
+        5,
+        src_mask,
+        (1 << 2) | (1 << 3),
+        (1 << 2) | (1 << 3),
+        128,
+    );
+    assert_eq!(overlap_cancel, ComposedPhaseDeltas64::zeroed());
+
+    profiles[7] = [100i8; MAX_ATTENTION_HEADS];
+    weights[7] = 255;
+    let out_of_range_ignored = branchless_q7_compose_signed_slots_16x64(
+        &profiles,
+        &weights,
+        5,
+        src_mask | (1 << 7),
+        (1 << 2) | (1 << 7),
+        1 << 3,
+        112,
+    );
+    assert_eq!(out_of_range_ignored, m2);
+
+    // 4. Fail-closed W_active > W_source: even with source_space_mask == 0, denom = W_active.
+    let fail_closed =
+        branchless_q7_compose_signed_slots_16x64(&profiles, &weights, 5, 0, 1 << 2, 1 << 3, 128);
+    for h in 0..MAX_ATTENTION_HEADS {
+        assert_eq!(fail_closed.q7[h], profiles[2][h]);
+        assert_eq!(fail_closed.q15[h], i16::from(profiles[2][h]) * 256);
+    }
+
+    // 5. Full 16-slot extremes (weight=255, +127, -127, and i8::MIN sanitized to -127) with scale=255.
+    let mut full16 = [[0i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+    for (k, slot) in full16.iter_mut().enumerate() {
+        for (h, lane) in slot.iter_mut().enumerate() {
+            *lane = match h % 4 {
+                0 => 127,
+                1 => -127,
+                2 => i8::MIN,
+                _ => {
+                    if k % 2 == 0 {
+                        127
+                    } else {
+                        i8::MIN
+                    }
+                }
+            };
+        }
+    }
+    let max_weights = [255u8; MAX_COMPOSITE_SPACES];
+    let composed_16 = branchless_q7_compose_signed_slots_16x64(
+        &full16,
+        &max_weights,
+        16,
+        0xFFFF,
+        0x5555,
+        0xAAAA,
+        255,
+    );
+    for h in 0..MAX_ATTENTION_HEADS {
+        match h % 4 {
+            // 8 pull (+127) and 8 reject (+127) cancel exactly to 0.
+            0..=2 => {
+                assert_eq!(composed_16.q7[h], 0, "cancel Q7 mismatch at head {h}");
+                assert_eq!(composed_16.q15[h], 0, "cancel Q15 mismatch at head {h}");
+            }
+            // 8 pull (+127) and 8 reject (i8::MIN -> -127) reinforce to exact +127 without overflow.
+            _ => {
+                assert_eq!(composed_16.q7[h], 127, "reinforce Q7 mismatch at head {h}");
+                assert_eq!(
+                    composed_16.q15[h], 32_512,
+                    "reinforce Q15 mismatch at head {h}"
+                );
+            }
+        }
+    }
+    let all_pull_min = branchless_q7_compose_signed_slots_16x64(
+        &[[i8::MIN; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+        &max_weights,
+        16,
+        0xFFFF,
+        0xFFFF,
+        0,
+        128,
+    );
+    assert_eq!(all_pull_min.q7, [-127i8; MAX_ATTENTION_HEADS]);
+    assert_eq!(all_pull_min.q15, [-32_512i16; MAX_ATTENTION_HEADS]);
+
+    // 6. Bit-exact parity between scalar and AVX2 inner kernels when AVX2 is enabled.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use crate::foundation::swar_simd::{
+            avx2_compose_signed_slots_16x64_core, scalar_compose_signed_slots_16x64_core,
+        };
+        let mut varied = [[0i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+        let mut sw = [0i32; MAX_COMPOSITE_SPACES];
+        for (k, (row, w)) in varied.iter_mut().zip(sw.iter_mut()).enumerate() {
+            *w = if k % 2 == 0 {
+                (k as i32 + 1) * 15
+            } else {
+                -((k as i32 + 1) * 13)
+            };
+            for (h, cell) in row.iter_mut().enumerate() {
+                let raw = ((k * 37 + h * 19) % 256) as u8 as i8;
+                *cell = raw;
+            }
+        }
+        let mult = 1_517;
+        assert_eq!(
+            avx2_compose_signed_slots_16x64_core(&varied, &sw, mult),
+            scalar_compose_signed_slots_16x64_core(&varied, &sw, mult)
+        );
+    }
+}

@@ -14,12 +14,14 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState, propose_symmetry_break};
-use crate::foundation::{Pod, compute_crc32_ieee};
+use crate::foundation::{
+    ComposedPhaseDeltas64, Pod, branchless_q7_compose_signed_slots_16x64, compute_crc32_ieee,
+};
 use crate::liminal::{
-    ActiveMapDigestDomain, BoundaryPulse, DomainDigest, LiminalSpaceMap, MAX_COMPOSITE_SPACES,
-    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PublicBaseDigestDomain, RESTRICT_UPWARD_TAINT_MASK,
-    ScopedCut, SpaceMapError, TaintRestrict, apply_envelope_clip, evaluate_spine_boundary,
-    project_pulse_for_external_io, propose_ego_rescope,
+    ActiveMapDigestDomain, BoundaryPulse, DomainDigest, LiminalSpaceMap, MAX_ATTENTION_HEADS,
+    MAX_COMPOSITE_SPACES, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PhaseQ7, PublicBaseDigestDomain,
+    RESTRICT_UPWARD_TAINT_MASK, ScopedCut, SpaceMapError, TaintRestrict, apply_envelope_clip,
+    evaluate_spine_boundary, project_pulse_for_external_io, propose_ego_rescope,
 };
 use crate::runtime::space_map::{
     compute_delta_digest, compute_spine_state_digest, verify_space_map_crc32,
@@ -415,6 +417,43 @@ impl CompositeSpaceBoard {
     pub fn board_replay_crc32(&self) -> u32 {
         compute_crc32_ieee(self.as_bytes())
     }
+
+    /// Composes per-slot 64-lane Q7 phase profiles according to `pulse` and this board's static
+    /// `LiminalSpaceMap` weights using non-saturating, source-weight-normalized signed arithmetic
+    /// (`0` allocations, `0 fdiv`, `0 idiv`).
+    ///
+    /// Fails closed to all zeros if the board map fails verification, `pulse` is unobserved or
+    /// faulted, or `pulse.applied_scale_q7 == 0`.
+    #[inline]
+    #[must_use]
+    pub fn compose_pulse_phase_deltas_64(
+        &self,
+        pulse: &BoundaryPulse,
+        slot_profiles: &[[PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+    ) -> ComposedPhaseDeltas64 {
+        if self.verify_map().is_err()
+            || (pulse.pulse_flags & PULSE_FLAG_OBSERVED) == 0
+            || (pulse.pulse_flags & PULSE_FLAG_FAULT) != 0
+            || pulse.applied_scale_q7 == 0
+        {
+            return ComposedPhaseDeltas64::zeroed();
+        }
+        let mut weights_q7 = [0u8; MAX_COMPOSITE_SPACES];
+        let mut k = 0usize;
+        while k < MAX_COMPOSITE_SPACES {
+            weights_q7[k] = self.map.nodes[k].initial_weight_q7;
+            k += 1;
+        }
+        branchless_q7_compose_signed_slots_16x64(
+            slot_profiles,
+            &weights_q7,
+            self.map.space_count,
+            pulse.source_space_mask,
+            pulse.pull_space_mask,
+            pulse.reject_space_mask,
+            pulse.applied_scale_q7,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +644,54 @@ mod tests {
         assert_eq!(p_m3b.applied_scale_q7, 64);
         assert_eq!(p_m3b.contraction_q7, 64);
         assert_ne!(p_m3b.pulse_flags & PULSE_FLAG_ENVELOPE_CLIPPED, 0);
+
+        // Non-saturating 16-slot Q7/Q15 composition across Mode 1 / OOD / Mode 2 / Mode 3a / Mode 3b.
+        let mut slot_profiles = [[0i8; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+        slot_profiles[2] = [80i8; MAX_ATTENTION_HEADS];
+        slot_profiles[3] = [-80i8; MAX_ATTENTION_HEADS];
+        assert_eq!(
+            b1.compose_pulse_phase_deltas_64(&p_m1, &slot_profiles),
+            ComposedPhaseDeltas64::zeroed()
+        );
+        assert_eq!(
+            b1.compose_pulse_phase_deltas_64(&p_ood, &slot_profiles),
+            ComposedPhaseDeltas64::zeroed()
+        );
+        // Mode 2 (scale=96, pull+reject): 96/128 * 80 = 60 (Q15: 60 * 256 = 15_360)
+        let c_m2 = b2a.compose_pulse_phase_deltas_64(&p_m2a, &slot_profiles);
+        assert_eq!(c_m2.q7, [60i8; MAX_ATTENTION_HEADS]);
+        assert_eq!(c_m2.q15, [15_360i16; MAX_ATTENTION_HEADS]);
+        // Mode 3a (scale=96, pull only): 96/128 * 0.5 * 80 = 30 (Q15: 7_680)
+        let c_m3a = b3a.compose_pulse_phase_deltas_64(&p_m3a, &slot_profiles);
+        assert_eq!(c_m3a.q7, [30i8; MAX_ATTENTION_HEADS]);
+        assert_eq!(c_m3a.q15, [7_680i16; MAX_ATTENTION_HEADS]);
+        // Mode 3b (scale=64, pull+reject): 64/128 * 80 = 40 (Q15: 10_240)
+        let c_m3b = b3b.compose_pulse_phase_deltas_64(&p_m3b, &slot_profiles);
+        assert_eq!(c_m3b.q7, [40i8; MAX_ATTENTION_HEADS]);
+        assert_eq!(c_m3b.q15, [10_240i16; MAX_ATTENTION_HEADS]);
+        // Sub-LSB test: |d| = 1 preserves exact distinct Q15 ratios without dead-zone collapse.
+        slot_profiles[2] = [1i8; MAX_ATTENTION_HEADS];
+        slot_profiles[3] = [-1i8; MAX_ATTENTION_HEADS];
+        assert_eq!(
+            b2a.compose_pulse_phase_deltas_64(&p_m2a, &slot_profiles)
+                .q15[0],
+            192
+        );
+        assert_eq!(
+            b3a.compose_pulse_phase_deltas_64(&p_m3a, &slot_profiles)
+                .q15[0],
+            96
+        );
+        assert_eq!(
+            b3b.compose_pulse_phase_deltas_64(&p_m3b, &slot_profiles)
+                .q15[0],
+            128
+        );
+        // Zeroed board fails closed to all zeros.
+        assert_eq!(
+            CompositeSpaceBoard::zeroed().compose_pulse_phase_deltas_64(&p_m2a, &slot_profiles),
+            ComposedPhaseDeltas64::zeroed()
+        );
 
         // Ephemeral launch stamps `RESTRICT_EPHEMERAL` onto active pulses via Pass 2.
         let mut eph_map = map.with_ephemeral_launch();

@@ -142,6 +142,60 @@ impl ModelSteeringAdapter {
         Ok(())
     }
 
+    /// Applies soft-bounded (`PhaseClamp`) phase steering to a single token's rotated query slice
+    /// (`num_q_heads * rotary_dim`) using sub-LSB signed Q15 phase deltas (`256 = 1 Q7 LSB`).
+    ///
+    /// Layers disabled in `geometry.layer_rope_mask` (NoPE layers) are skipped in O(1).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if slice lengths mismatch or `liminika-core` rejects the inputs.
+    pub fn steer_layer_q_rot_q15(
+        &self,
+        layer_idx: usize,
+        q_rot_inout: &mut [f32],
+        q15_deltas: &[i16],
+        max_rad: f32,
+    ) -> Result<(), String> {
+        if max_rad <= 0.0 || !max_rad.is_finite() || !self.geometry.is_rope_layer(layer_idx) {
+            return Ok(());
+        }
+        let expected = self.geometry.q_rot_len();
+        if q_rot_inout.len() != expected {
+            return Err(format!(
+                "expected q_rot_inout length {}, got {}",
+                expected,
+                q_rot_inout.len()
+            ));
+        }
+        if q15_deltas.len() != self.geometry.num_q_heads {
+            return Err(format!(
+                "expected {} q15 deltas, got {}",
+                self.geometry.num_q_heads,
+                q15_deltas.len()
+            ));
+        }
+
+        let mut work_buf = AlignedF32Buffer32::new_zeroed(expected);
+        work_buf.as_mut_slice().copy_from_slice(q_rot_inout);
+        {
+            let mut tensor_mut = AlignedSliceMut32::new(work_buf.as_mut_slice())
+                .map_err(|e| format!("AlignedSliceMut32 error: {e}"))?;
+            self.ctx
+                .phase_steering()
+                .apply_phase_steering_for_geometry_safe_q15(
+                    &self.geometry,
+                    &mut tensor_mut,
+                    q15_deltas,
+                    max_rad,
+                )
+                .map_err(|e| format!("apply_phase_steering_for_geometry_safe_q15 error: {e}"))?;
+        }
+        q_rot_inout.copy_from_slice(work_buf.as_slice());
+
+        Ok(())
+    }
+
     fn marshal_q_rot_and_logits<R, F>(
         &mut self,
         layer_idx: usize,

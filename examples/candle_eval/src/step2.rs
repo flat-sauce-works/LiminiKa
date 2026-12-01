@@ -379,6 +379,7 @@ pub(crate) fn run_step2_evaluation(
                 let effective_layer_mask = plan.effective_layer_steer_mask(adapter);
                 let mut pass1_cfg = SteerDecodeConfig {
                     q7s: Some(baked.fact_q7.as_slice()),
+                    q15s: None,
                     persona_q7s: Some(baked.persona_q7.as_slice()),
                     resonant_ctx: res_ctx,
                     rope_rad,
@@ -512,6 +513,7 @@ pub(crate) fn run_step2_evaluation(
                         };
                         let mut retry_cfg = SteerDecodeConfig {
                             q7s: Some(baked.fact_q7.as_slice()),
+                            q15s: None,
                             persona_q7s: Some(baked.persona_q7.as_slice()),
                             resonant_ctx: retry_res,
                             rope_rad: retry_rope,

@@ -253,6 +253,7 @@ pub(crate) fn run_multi_turn_and_step3(
                     let effective_layer_mask = plan.effective_layer_steer_mask(adapter);
                     let mut turn_cfg = SteerDecodeConfig {
                         q7s: Some(baked.fact_q7.as_slice()),
+                        q15s: None,
                         persona_q7s: Some(baked.persona_q7.as_slice()),
                         resonant_ctx: res_ctx,
                         rope_rad: if use_steer { -2.00 } else { 0.00 },
@@ -365,6 +366,7 @@ pub(crate) fn run_multi_turn_and_step3(
                                 && (has_steer_facts || p1_crit.directive.inject_guard_repulsion);
                             let mut retry_cfg = SteerDecodeConfig {
                                 q7s: Some(baked.fact_q7.as_slice()),
+                                q15s: None,
                                 persona_q7s: Some(baked.persona_q7.as_slice()),
                                 resonant_ctx: if retry_use_steer {
                                     Some(ResonantAnchors {

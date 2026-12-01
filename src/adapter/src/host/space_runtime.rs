@@ -11,13 +11,14 @@ use std::io::Read;
 use std::path::Path;
 
 use liminika_core::drivers::{EgoSymmetryConfig, EnvelopeBounds, EnvelopeState};
-use liminika_core::foundation::Pod;
+use liminika_core::foundation::{ComposedPhaseDeltas64, Pod};
 use liminika_core::liminal::{
     BoundaryPulse, LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION,
-    LiminalSpaceMap, MAX_COMPOSITE_SPACES, RESTRICT_EPHEMERAL, RESTRICT_IMMUTABLE,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, SPACE_KIND_COMPOSITE,
-    SPACE_KIND_EXTERNAL_IO, SPACE_KIND_MUTABLE, SPACE_KIND_NEURAL, SPACE_KIND_SINK,
-    SPACE_KIND_SOURCE, SPACE_MAP_FLAG_EPHEMERAL_LAUNCH, SpaceMapError, SpaceNodeDesc,
+    LiminalSpaceMap, MAX_ATTENTION_HEADS, MAX_COMPOSITE_SPACES, PhaseQ7, RESTRICT_EPHEMERAL,
+    RESTRICT_IMMUTABLE, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
+    SPACE_KIND_COMPOSITE, SPACE_KIND_EXTERNAL_IO, SPACE_KIND_MUTABLE, SPACE_KIND_NEURAL,
+    SPACE_KIND_SINK, SPACE_KIND_SOURCE, SPACE_MAP_FLAG_EPHEMERAL_LAUNCH, SpaceMapError,
+    SpaceNodeDesc,
 };
 use liminika_core::runtime::{
     CompositeSpaceBoard, CompositeStepInput, LMNK_CONTAINER_FLAG_COMPILED_CACHE,
@@ -542,6 +543,20 @@ impl HostSpaceRuntime {
     #[must_use]
     pub fn replay_audit_crc32(&self) -> u32 {
         self.board.board_replay_crc32()
+    }
+
+    /// Composes per-slot 64-lane Q7 phase profiles according to a resolved [`BoundaryPulse`]
+    /// using non-saturating, source-weight-normalized signed arithmetic (`0 alloc`, `0 fdiv`),
+    /// returning both Q7 and sub-LSB Q15 deltas in [`ComposedPhaseDeltas64`].
+    #[inline]
+    #[must_use]
+    pub fn compose_pulse_phase_deltas_64(
+        &self,
+        pulse: &BoundaryPulse,
+        slot_profiles: &[[PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+    ) -> ComposedPhaseDeltas64 {
+        self.board
+            .compose_pulse_phase_deltas_64(pulse, slot_profiles)
     }
 
     /// Returns `true` when any `RESTRICT_LOCAL_ONLY` suffix slot is attached.

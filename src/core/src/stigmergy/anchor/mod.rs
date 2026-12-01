@@ -147,68 +147,6 @@ pub mod sample_steering;
 pub use self::routing::CoarseToFineParams;
 pub use self::sample_steering::*;
 
-/// Outcome emitted by branchless dissipative overflow, residual scatter, and autonomous
-/// daughter-attractor birth (`PhaseAnchorRecord::step_dissipative_overflow_scatter_or_spawn_64`).
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DissipativeOverflowReport {
-    /// Peeled 64-head SWAR residual phase words (`sample_w - primary_w`) propagated on overflow.
-    pub residual_words: [u64; NUM_STIGMERGIC_GRANULES],
-    /// Anchor ID of `primary_idx`.
-    pub primary_anchor_id: u32,
-    /// Anchor ID of `landed_idx`.
-    pub landed_anchor_id: u32,
-    /// Raw phase coherence against `primary_idx`.
-    pub primary_coherence: f32,
-    /// Residual phase coherence against the best secondary scatter candidate.
-    pub scatter_coherence: f32,
-    /// Saturation/dispersion pressure subtracted from `primary_coherence` (`(1 - r_bar) * 0.35 + ln(1 + count)
-    /// * 0.06`).
-    pub overflow_pressure: f32,
-    /// Updated phase-gravity mass of `landed_idx`.
-    pub updated_gravity_mass: f32,
-    /// Nearest primary attractor slot index evaluated before overflow pressure.
-    pub primary_idx: u16,
-    /// Slot index where the sample or its peeled residual settled (`primary_idx`, secondary scatter target, or
-    /// spawned daughter).
-    pub landed_idx: u16,
-    /// `true` when `primary_idx` overflowed its capacity/coherence bound.
-    pub overflowed: bool,
-    /// `true` when the overflow residual settled onto an existing secondary attractor (`landed_idx != primary_idx`).
-    pub scattered: bool,
-    /// `true` when unsettled overflow autonomously spawned a new daughter attractor.
-    pub spawned_new: bool,
-    /// Explicit trailing byte padding to preserve a packed 96-byte layout.
-    pub _reserved: u8,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<DissipativeOverflowReport>() == 96);
-    assert!(core::mem::align_of::<DissipativeOverflowReport>() == 32);
-    assert!(core::mem::offset_of!(DissipativeOverflowReport, residual_words) == 0);
-};
-
-impl Default for DissipativeOverflowReport {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            residual_words: [0u64; NUM_STIGMERGIC_GRANULES],
-            primary_anchor_id: 0,
-            landed_anchor_id: 0,
-            primary_coherence: 0.0,
-            scatter_coherence: 0.0,
-            overflow_pressure: 0.0,
-            updated_gravity_mass: 0.0,
-            primary_idx: 0,
-            landed_idx: 0,
-            overflowed: false,
-            scattered: false,
-            spawned_new: false,
-            _reserved: 0,
-        }
-    }
-}
-
 /// 128-byte (`#[repr(C, align(64))]`) [`Pod`] record representing a bottom-up crystallized
 /// macro attractor centroid on $SO(2)^{64}$ persisted inside `.lmnk` (mapped-storage) containers.
 #[repr(C, align(64))]

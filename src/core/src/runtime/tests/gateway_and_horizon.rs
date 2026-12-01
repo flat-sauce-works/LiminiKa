@@ -116,75 +116,6 @@ fn relative_coupling_flips_repulsion_by_active_perspective_across_ten_nodes() {
 }
 
 #[test]
-fn dissipative_overflow_peels_residual_scatters_and_spawns_daughter_with_relative_coupling() {
-    let mut pool = [PhaseAnchorRecord::new_empty(0, ATTRACTOR_SLOT_KNOWLEDGE, 0); 4];
-    pool[0] = PhaseAnchorRecord::new_empty(11, ATTRACTOR_SLOT_KNOWLEDGE, 0x0010_0000);
-    pool[0].phase_profile = [0i8; MAX_ATTENTION_HEADS];
-    pool[0].sample_count = 32;
-    pool[0].base_energy = 2.0;
-    pool[0].phase_gravity_mass = 2.0;
-    pool[0].resultant_r_bar = 0.25;
-    pool[0].stamp_crc32();
-
-    // Secondary existing attractor captures scattered heterogeneous residuals when aligned.
-    pool[1] = PhaseAnchorRecord::new_empty(22, ATTRACTOR_SLOT_KNOWLEDGE, 0x0020_0000);
-    pool[1].phase_profile = [48i8; MAX_ATTENTION_HEADS];
-    pool[1].sample_count = 4;
-    pool[1].base_energy = 1.0;
-    pool[1].phase_gravity_mass = 1.0;
-    pool[1].resultant_r_bar = 0.90;
-    pool[1].stamp_crc32();
-
-    let mut coupling = RelativeCouplingMatrix::<4>::new();
-    let mut trail = PointerTrail::default();
-
-    // Case A: Closest to slot #0 (`|22-0| < |48-22|`), yet under high dispersion/saturation pressure,
-    // the peeled residual (`22 - 0 = 22`) matches slot #1 (`48`) and scatters onto slot #1.
-    let fact_scatter = ObjectiveFact::new([22i8; MAX_ATTENTION_HEADS], 1.5, 0x0030_0000, 90);
-    let (f_scatter, w_scatter) = fact_scatter.synthesize_gateway_frame_with_words();
-    let report_scatter = PhaseAnchorRecord::step_dissipative_overflow_scatter_or_spawn_64(
-        &mut pool,
-        &f_scatter,
-        &w_scatter,
-        0.65,
-        Some(&mut trail),
-    );
-    assert!(report_scatter.overflowed);
-    assert!(report_scatter.scattered);
-    assert!(!report_scatter.spawned_new);
-    assert_eq!(report_scatter.primary_idx, 0);
-    assert_eq!(report_scatter.landed_idx, 1);
-    assert!(pool[0].verify_integrity());
-    assert!(pool[1].verify_integrity());
-    coupling.record_dissipative_transition_branchless(&report_scatter, 64);
-    assert_eq!(
-        coupling.row(usize::from(report_scatter.primary_idx))
-            [usize::from(report_scatter.landed_idx)],
-        64
-    );
-
-    // Case B: Saturated basin cannot absorb an orthogonal sample into any existing node -> autonomous daughter birth.
-    let fact_orphan = ObjectiveFact::new([-96i8; MAX_ATTENTION_HEADS], 1.8, 0x0040_0000, 91);
-    let (f_orphan, w_orphan) = fact_orphan.synthesize_gateway_frame_with_words();
-    let report_birth = PhaseAnchorRecord::step_dissipative_overflow_scatter_or_spawn_64(
-        &mut pool,
-        &f_orphan,
-        &w_orphan,
-        0.65,
-        Some(&mut trail),
-    );
-    assert!(report_birth.overflowed);
-    assert!(report_birth.spawned_new);
-    assert_eq!(report_birth.landed_idx, 2);
-    assert!(pool[usize::from(report_birth.landed_idx)].verify_integrity());
-    coupling.record_dissipative_transition_branchless(&report_birth, 96);
-    assert!(
-        coupling.row(usize::from(report_birth.primary_idx))[usize::from(report_birth.landed_idx)]
-            < 0
-    );
-}
-
-#[test]
 fn liminal_supertrait_aperture_shifting_and_mermaid_self_introspection() {
     // 1. Verify type-level cognitive aperture and unobserved lacuna complement hierarchy.
     assert_eq!(
@@ -269,7 +200,7 @@ fn liminal_supertrait_aperture_shifting_and_mermaid_self_introspection() {
         regime_code: EpistemicRegime::InternalConflict as u8,
         reserved_align: [0; 3],
     };
-    field.adapt_from_circuit_and_overflow_branchless(&peel_ledger, &conflict_horizon, None);
+    field.adapt_from_circuit_branchless(&peel_ledger, &conflict_horizon);
     assert!(field.threshold_floor_q7[2] > init_p2);
     assert!(field.threshold_floor_q7[1] < init_f1);
     assert!(field.threshold_floor_q7[3] < init_g3);
@@ -277,7 +208,7 @@ fn liminal_supertrait_aperture_shifting_and_mermaid_self_introspection() {
     assert!(field.aperture_gain_q7[3] > init_gain_g3);
     assert_eq!(field.adaptation_epochs, 1);
 
-    // 3. Verify SynthesizeFuse + scattered overflow widens RelativeCoupling & shifts focal phase.
+    // 3. Verify SynthesizeFuse widens RelativeCoupling under coherent horizon.
     let init_rel6 = field.threshold_floor_q7[6];
     let mut fuse_ledger = CognitiveTrajectoryLedger::default();
     for _ in 0..4 {
@@ -298,29 +229,8 @@ fn liminal_supertrait_aperture_shifting_and_mermaid_self_introspection() {
         regime_code: EpistemicRegime::KnownCoherent as u8,
         reserved_align: [0; 3],
     };
-    let res_words = load_q7_words_64(&[24i8; MAX_ATTENTION_HEADS]);
-    let scatter_report = DissipativeOverflowReport {
-        residual_words: res_words,
-        primary_anchor_id: 1,
-        landed_anchor_id: 2,
-        primary_coherence: 0.70,
-        scatter_coherence: 0.88,
-        overflow_pressure: 0.45,
-        updated_gravity_mass: 1.5,
-        primary_idx: 0,
-        landed_idx: 1,
-        overflowed: true,
-        scattered: true,
-        spawned_new: false,
-        _reserved: 0,
-    };
-    field.adapt_from_circuit_and_overflow_branchless(
-        &fuse_ledger,
-        &coherent_horizon,
-        Some(&scatter_report),
-    );
+    field.adapt_from_circuit_branchless(&fuse_ledger, &coherent_horizon);
     assert!(field.threshold_floor_q7[6] < init_rel6);
-    assert!(field.phase_shift_q7[6] > 0);
     assert_eq!(field.adaptation_epochs, 2);
 
     // 4. Verify zero-alloc #![no_std] Mermaid flowchart generation captures live state cleanly.
@@ -442,7 +352,7 @@ fn stigmergic_overlap_discovery_and_core_stack_feedback() {
         regime_code: EpistemicRegime::KnownCoherent as u8,
         reserved_align: [0; 3],
     };
-    stack.adapt_layers_branchless(&ledger, &horizon, &overlap, None);
+    stack.adapt_layers_branchless(&ledger, &horizon, &overlap);
     assert!(stack.liminal.threshold_floor_q7[1] < init_threshold_floor_fact);
     assert!(stack.stigmergy.granule_noise_tolerance_q7[0] > init_tol_g0);
     assert_eq!(stack.stigmergy.overlap_mask, overlap.overlap_core_mask);

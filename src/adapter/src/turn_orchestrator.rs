@@ -17,12 +17,14 @@ use crate::corpus_recall::{
     join_fact_context_from_projection, join_persona_context_from_projection,
 };
 use crate::{
-    AttractorRole, CompiledTokenCorpus, DynamicAttractorRecall, LacunaBoundaryState,
-    ModelSteeringAdapter, ReflectionCritique, ReflectionGateInput, ReflectionTriggerKind,
-    StratumProbeTelemetry, TextAttractorEntry, TrajectoryManifoldSnapshot,
+    AttractorRole, CompiledTokenCorpus, DynamicAttractorRecall, HostSpaceRuntime,
+    LacunaBoundaryState, ModelSteeringAdapter, ReflectionCritique, ReflectionGateInput,
+    ReflectionTriggerKind, StratumProbeTelemetry, TextAttractorEntry, TrajectoryManifoldSnapshot,
 };
 use liminika_core::abi::lmnk_q7_t;
-use liminika_core::liminal::{BoundaryPulse, LacunaPartition8, LmnkResult, MAX_ATTENTION_HEADS};
+use liminika_core::liminal::{
+    BoundaryPulse, LacunaPartition8, LmnkResult, MAX_ATTENTION_HEADS, MAX_COMPOSITE_SPACES,
+};
 use liminika_core::runtime::{
     CognitiveCircuitThresholdPolicy, EpistemicHorizonReading, GatewayFrame, GuardPhaseAnchor,
     ObjectiveFact, RamPhaseKvGopCache, RamPhaseKvStepOutcome, SubjectivePersona,
@@ -762,101 +764,90 @@ impl TurnOrchestrator {
     }
 }
 
-/// Per-slot baked Q7 phase anchor descriptor supplied to [`project_board_pulse_to_steering_anchors`].
+/// Default model-agnostic base `PhaseClamp` radius (radians) for direct non-saturating composite
+/// Q7/Q15 steering. Contraction (`BoundaryPulse::applied_scale_q7 / 128`) is applied once inside
+/// the 16-slot composer and must not be re-multiplied into this radius.
+pub const DEFAULT_COMPOSITE_PHASE_CLAMP_RAD: f32 = 0.24_f32;
+
+/// Per-slot baked Q7 phase anchor descriptor supplied to [`compose_board_pulse_steering_q7`].
 #[derive(Debug, Clone, Copy)]
 pub struct CompositeSlotPhaseAnchor<'a> {
     /// Composite slot index (`0..16`).
     pub slot_idx: usize,
-    /// Stable anchor identifier (`1..`).
-    pub anchor_id: u32,
     /// Per-layer 64-head Q7 phase signatures (`num_layers` entries).
     pub per_layer_q7: &'a [[lmnk_q7_t; MAX_ATTENTION_HEADS]],
-    /// Base attraction or repulsion energy before `BoundaryPulse::applied_scale_q7` scaling.
-    pub base_energy: f32,
 }
 
-/// Sealed per-layer steering anchor projection derived strictly from a resolved [`BoundaryPulse`].
+/// Sealed per-layer non-saturating composed Q7/Q15 steering deltas derived strictly from a
+/// resolved [`BoundaryPulse`] via [`HostSpaceRuntime::compose_pulse_phase_deltas_64`].
 #[derive(Debug, Clone)]
-pub struct CompositePulseSteeringProjection {
-    /// Per-layer `ObjectiveFact` anchors synthesized for slots active in `pulse.pull_space_mask`.
-    pub pull_facts_per_layer: Vec<Vec<ObjectiveFact<[lmnk_q7_t; MAX_ATTENTION_HEADS]>>>,
-    /// Per-layer `GuardPhaseAnchor` anti-phase poles synthesized for slots active in `pulse.reject_space_mask`.
-    pub reject_guards_per_layer: Vec<Vec<GuardPhaseAnchor>>,
-    /// Effective normalized amplitude scale (`applied_scale_q7 / 128.0`) applied to both channels.
+pub struct CompositePulseComposedSteering {
+    /// Per-layer signed Q7 phase deltas (`num_layers x num_heads`).
+    pub composed_q7_per_layer: Vec<Vec<lmnk_q7_t>>,
+    /// Per-layer sub-LSB signed Q15 phase deltas (`num_layers x num_heads`, `256 = 1 Q7 LSB`)
+    /// ready for direct RoPE steering without small-angle quantization dead zones.
+    pub composed_q15_per_layer: Vec<Vec<i16>>,
+    /// Effective normalized amplitude scale (`applied_scale_q7 / 128.0`) already folded once into
+    /// the composed deltas.
     pub applied_scale_f32: f32,
+    /// `true` when at least one layer contains a non-zero Q15 phase delta.
+    pub has_nonzero_delta: bool,
 }
 
-/// Pure function bridging a resolved composite [`BoundaryPulse`] onto existing per-layer
-/// `ObjectiveFact` (`pull_space_mask`) and `GuardPhaseAnchor` (`reject_space_mask`) steering
-/// channels without modifying `TurnSteeringPlan` or prompt strings.
+/// Pure function bridging a resolved composite [`BoundaryPulse`] onto direct per-layer Q7/Q15
+/// phase deltas via [`HostSpaceRuntime::compose_pulse_phase_deltas_64`] without intermediate
+/// saturating anchor addition or prompt-string rewriting.
 ///
-/// - When `pulse.applied_scale_q7 == 0` (Mode 1 unresolved conflict or OOD `Unmarked`) or a slot
-///   was cleared by `Envelope` (`envelope_vetoed_mask`), zero anchors are emitted for that slot.
-/// - Both pull energy and guard obstruction scale proportionally with `pulse.applied_scale_q7 / 128.0`,
-///   allowing Mode 3b Envelope contraction to smoothly attenuate steering excursion.
+/// - When `pulse.applied_scale_q7 == 0` (Mode 1 unresolved conflict or OOD `Unmarked`), or a slot
+///   was cleared by `Envelope` (`envelope_vetoed_mask`), that slot contributes zero delta while
+///   preserving source-weight normalization (`max(W_source, W_active)`).
+/// - Contraction (`applied_scale_q7 / 128`) is folded once inside the core composer so callers
+///   pass a fixed base `PhaseClamp` radius without squaring the contraction factor.
 #[must_use]
-pub fn project_board_pulse_to_steering_anchors(
+pub fn compose_board_pulse_steering_q7(
+    runtime: &HostSpaceRuntime,
     pulse: &BoundaryPulse,
     slot_anchors: &[CompositeSlotPhaseAnchor<'_>],
     num_layers: usize,
-) -> CompositePulseSteeringProjection {
+    num_heads: usize,
+) -> CompositePulseComposedSteering {
+    let heads = num_heads.min(MAX_ATTENTION_HEADS);
     let scale = (f32::from(pulse.applied_scale_q7) / 128.0_f32).clamp(0.0, 1.0);
-    let mut pull_facts_per_layer = vec![Vec::new(); num_layers];
-    let mut reject_guards_per_layer = vec![Vec::new(); num_layers];
-
-    if scale <= 0.0 || num_layers == 0 {
-        return CompositePulseSteeringProjection {
-            pull_facts_per_layer,
-            reject_guards_per_layer,
+    if scale <= 0.0 || num_layers == 0 || heads == 0 {
+        return CompositePulseComposedSteering {
+            composed_q7_per_layer: vec![vec![0; heads]; num_layers],
+            composed_q15_per_layer: vec![vec![0; heads]; num_layers],
             applied_scale_f32: 0.0,
+            has_nonzero_delta: false,
         };
     }
 
-    for anchor in slot_anchors {
-        if anchor.slot_idx >= liminika_core::liminal::MAX_COMPOSITE_SPACES {
-            continue;
-        }
-        let bit = 1u16 << anchor.slot_idx;
-        let is_pull = (pulse.pull_space_mask & bit) != 0;
-        let is_reject = (pulse.reject_space_mask & bit) != 0;
-        if !is_pull && !is_reject {
-            continue;
-        }
-        let scaled_energy = (anchor.base_energy * scale).max(0.05);
-        for l in 0..num_layers {
-            let Some(&q7) = anchor.per_layer_q7.get(l) else {
-                continue;
-            };
-            if is_pull {
-                pull_facts_per_layer[l].push(ObjectiveFact::new(
-                    q7,
-                    scaled_energy,
-                    0,
-                    anchor.anchor_id,
-                ));
-            }
-            if is_reject {
-                // Scale anti-phase Q7 magnitude monotonically with Envelope `applied_scale_q7`
-                // while preserving sign so single-negation Guard repulsion tracks contraction.
-                let scaled_q7 = if scale < 0.99 {
-                    crate::corpus_recall::attenuate_guard_q7_soft(q7, scale)
-                } else {
-                    q7
-                };
-                let obstruction = (0.85_f32 * scale).clamp(0.10, 1.0);
-                let energy = (anchor.base_energy * scale).clamp(0.10, 1.0);
-                reject_guards_per_layer[l].push(GuardPhaseAnchor::new(
-                    scaled_q7,
-                    energy,
-                    obstruction,
-                ));
+    let mut composed_q7_per_layer = Vec::with_capacity(num_layers);
+    let mut composed_q15_per_layer = Vec::with_capacity(num_layers);
+    let mut has_nonzero_delta = false;
+    for l in 0..num_layers {
+        let mut slot_profiles = [[0 as lmnk_q7_t; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES];
+        for anchor in slot_anchors {
+            if anchor.slot_idx < MAX_COMPOSITE_SPACES
+                && let Some(&q7) = anchor.per_layer_q7.get(l)
+            {
+                slot_profiles[anchor.slot_idx] = q7;
             }
         }
+        let composed = runtime.compose_pulse_phase_deltas_64(pulse, &slot_profiles);
+        let layer_q7 = composed.q7[..heads].to_vec();
+        let layer_q15 = composed.q15[..heads].to_vec();
+        if layer_q15.iter().any(|&v| v != 0) {
+            has_nonzero_delta = true;
+        }
+        composed_q7_per_layer.push(layer_q7);
+        composed_q15_per_layer.push(layer_q15);
     }
 
-    CompositePulseSteeringProjection {
-        pull_facts_per_layer,
-        reject_guards_per_layer,
+    CompositePulseComposedSteering {
+        composed_q7_per_layer,
+        composed_q15_per_layer,
         applied_scale_f32: scale,
+        has_nonzero_delta,
     }
 }

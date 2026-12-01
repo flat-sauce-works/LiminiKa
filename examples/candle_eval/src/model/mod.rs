@@ -380,6 +380,10 @@ impl CausalLmModel {
                                 adapter: &mut *st.adapter,
                                 layer_idx,
                                 q7_deltas: q7.as_slice(),
+                                q15_deltas: st
+                                    .q15s
+                                    .and_then(|q15s| q15s.get(layer_idx))
+                                    .map(Vec::as_slice),
                                 persona_opt: st
                                     .persona_q7s
                                     .and_then(|ps| ps.get(layer_idx))
@@ -557,7 +561,7 @@ impl CausalLmModel {
                     && let Some(st) = steer
                 {
                     let ad = &mut *st.adapter;
-                    if st.rope_rad <= -1.5 {
+                    if st.rope_rad <= -1.5 || st.q15s.is_some() {
                         let _ = ad
                             .measure_entropy_state(&logits)
                             .map_err(candle_core::Error::Msg)?;

@@ -58,6 +58,7 @@ pub(crate) struct LayerSteer<'a, 'c, 'e> {
     pub(crate) adapter: &'a mut ModelSteeringAdapter,
     pub(crate) layer_idx: usize,
     pub(crate) q7_deltas: &'a [lmnk_q7_t],
+    pub(crate) q15_deltas: Option<&'a [i16]>,
     pub(crate) persona_opt: Option<&'a [lmnk_q7_t]>,
     pub(crate) resonant_opt: Option<LayerResonantSlices<'a>>,
     pub(crate) max_rad: f32,
@@ -73,6 +74,7 @@ pub(crate) struct LayerSteer<'a, 'c, 'e> {
 pub(crate) struct ForwardSteer<'a, 'c, 'e> {
     pub(crate) adapter: &'a mut ModelSteeringAdapter,
     pub(crate) q7s: Option<&'a [Vec<lmnk_q7_t>]>,
+    pub(crate) q15s: Option<&'a [Vec<i16>]>,
     pub(crate) persona_q7s: Option<&'a [Vec<lmnk_q7_t>]>,
     pub(crate) resonant_ctx: Option<ResonantAnchors<'a>>,
     pub(crate) rope_rad: f32,
@@ -520,6 +522,7 @@ impl RotaryCache {
             adapter,
             layer_idx,
             q7_deltas,
+            q15_deltas,
             persona_opt,
             resonant_opt,
             max_rad,
@@ -661,21 +664,32 @@ impl RotaryCache {
             }
         } else {
             let eff_max_rad = phase_clamp_override.unwrap_or(max_rad);
-            let rand_deltas = random_push_seed.map(|seed| {
-                let mut ref_arr = [0_i8; MAX_ATTENTION_HEADS];
-                let n = q7_deltas.len().min(MAX_ATTENTION_HEADS);
-                ref_arr[..n].copy_from_slice(&q7_deltas[..n]);
-                generate_norm_matched_random_q7(&ref_arr, n, seed, layer_idx)
-            });
-            let active_deltas = match rand_deltas.as_ref() {
-                Some(r) => &r[..q7_deltas.len().min(MAX_ATTENTION_HEADS)],
-                None => q7_deltas,
-            };
-            for tok in 0..seq_len {
-                let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
-                adapter
-                    .steer_layer_q_rot(layer_idx, slice, active_deltas, eff_max_rad)
-                    .map_err(candle_core::Error::Msg)?;
+            if random_push_seed.is_none()
+                && let Some(q15) = q15_deltas
+            {
+                for tok in 0..seq_len {
+                    let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
+                    adapter
+                        .steer_layer_q_rot_q15(layer_idx, slice, q15, eff_max_rad)
+                        .map_err(candle_core::Error::Msg)?;
+                }
+            } else {
+                let rand_deltas = random_push_seed.map(|seed| {
+                    let mut ref_arr = [0_i8; MAX_ATTENTION_HEADS];
+                    let n = q7_deltas.len().min(MAX_ATTENTION_HEADS);
+                    ref_arr[..n].copy_from_slice(&q7_deltas[..n]);
+                    generate_norm_matched_random_q7(&ref_arr, n, seed, layer_idx)
+                });
+                let active_deltas = match rand_deltas.as_ref() {
+                    Some(r) => &r[..q7_deltas.len().min(MAX_ATTENTION_HEADS)],
+                    None => q7_deltas,
+                };
+                for tok in 0..seq_len {
+                    let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
+                    adapter
+                        .steer_layer_q_rot(layer_idx, slice, active_deltas, eff_max_rad)
+                        .map_err(candle_core::Error::Msg)?;
+                }
             }
         }
         Tensor::from_vec(flat, (1, seq_len, num_heads, rot), rot_tensor.device())?

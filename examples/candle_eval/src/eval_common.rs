@@ -340,6 +340,7 @@ pub(crate) fn make_decode_cfg<'a>(
     };
     SteerDecodeConfig {
         q7s,
+        q15s: None,
         persona_q7s,
         resonant_ctx,
         rope_rad: if opts.use_steer { -2.00 } else { 0.00 },

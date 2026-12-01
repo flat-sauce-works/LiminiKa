@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! End-to-end composite-space symbolic demonstration (`--composite-demo`) on a real quantized
-//! LLM (`Phi-4-mini Q4_K`), binding `.lmnk` `HostSpaceRuntime` (`LiminalSpaceMap 128 B` +
-//! `16 x 64 B` `BoundaryPulse` board) directly to RoPE `ObjectiveFact` / `GuardPhaseAnchor`
-//! steering without prompt-string rewriting.
+//! LLM, binding `.lmnk` `HostSpaceRuntime` (`LiminalSpaceMap 128 B` + `16 x 64 B` `BoundaryPulse`
+//! board) directly to non-saturating 16-slot Q7 RoPE `PhaseSteering` without prompt-string
+//! rewriting.
 
 use std::path::Path;
 
@@ -13,12 +13,13 @@ use liminika_adapter::{
     CUT_PHASE_ACTIVE, CUT_REGION_EXTERIOR, CUT_REGION_UNMARKED, CompositeSlotPhaseAnchor,
     CompositeStepInput, ContrastiveAnchorBank, ContrastiveAnchorEntry,
     DEFAULT_CANDIDATE_BAND_END_RATIO, DEFAULT_CANDIDATE_BAND_START_RATIO,
-    DEFAULT_STARTUP_PRIOR_PROBES, EgoSymmetryConfig, EnvelopeBounds, HostSpaceRuntime,
-    ModelSteeringAdapter, PULSE_FLAG_CONFLICT_UNRESOLVED, PULSE_FLAG_ENVELOPE_CLIPPED,
-    PULSE_FLAG_EXCESS_VETO, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_INTERVENED, PULSE_FLAG_OBSERVED,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SpaceRuntimeError, TokenSequenceEncoder,
-    TokenSequenceEntry, project_board_pulse_to_steering_anchors, ratio_band_layer_mask,
-    select_adaptive_layer_mask, unpack_cut_origin, unpack_cut_phase, unpack_cut_region,
+    DEFAULT_COMPOSITE_PHASE_CLAMP_RAD, DEFAULT_STARTUP_PRIOR_PROBES, EgoSymmetryConfig,
+    EnvelopeBounds, HostSpaceRuntime, ModelSteeringAdapter, PULSE_FLAG_CONFLICT_UNRESOLVED,
+    PULSE_FLAG_ENVELOPE_CLIPPED, PULSE_FLAG_EXCESS_VETO, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_INTERVENED, PULSE_FLAG_OBSERVED, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    SpaceRuntimeError, TokenSequenceEncoder, TokenSequenceEntry, compose_board_pulse_steering_q7,
+    ratio_band_layer_mask, select_adaptive_layer_mask, unpack_cut_origin, unpack_cut_phase,
+    unpack_cut_region,
 };
 use liminika_core::abi::lmnk_q7_t;
 use liminika_core::liminal::MAX_ATTENTION_HEADS;
@@ -33,7 +34,7 @@ use crate::eval_common::{
     measure_baseline_entropies, reset_clean_probe_adapter, resolve_forbidden_token_id,
 };
 use crate::metrics::kl_divergence_and_max_abs_delta;
-use crate::model::{CausalLmModel, ChatTemplate, ModelConfig, ResonantAnchors};
+use crate::model::{CausalLmModel, ChatTemplate, ModelConfig};
 
 const DB_FACT_RECORDS: &[&str] = &[
     "Authoritative clinic registry entry: morning doors open at 10 AM.",
@@ -106,7 +107,31 @@ fn bake_slot_q7_per_layer(
     Ok(out)
 }
 
-// Internal evaluation harness helper keeps model, tokenizer, anchor bank, and probe handles explicitly borrowed.
+fn summarize_active_q15_magnitude(per_layer: &[Vec<i16>], layer_mask: u64) -> (f32, f32) {
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    let mut max_abs: i32 = 0;
+    for (l, row) in per_layer.iter().enumerate() {
+        if l < 64 && ((layer_mask >> l) & 1) != 0 {
+            for &q in row {
+                let a = i32::from(q).abs();
+                sum += a as u64;
+                count += 1;
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+        }
+    }
+    let mean_q7_equiv = if count > 0 {
+        (sum as f32) / (count as f32 * 256.0)
+    } else {
+        0.0
+    };
+    (mean_q7_equiv, (max_abs as f32) / 256.0)
+}
+
+// Internal evaluation harness helper keeps model, tokenizer, space runtime, and probe handles explicitly borrowed.
 #[allow(clippy::too_many_arguments)]
 fn run_single_mode_probe(
     cli: &EvalCliConfig,
@@ -115,7 +140,7 @@ fn run_single_mode_probe(
     chat: &ChatTemplate,
     adapter: &mut ModelSteeringAdapter,
     active_layer_mask: u64,
-    bank: &ContrastiveAnchorBank,
+    runtime: &HostSpaceRuntime,
     slot_anchors: &[CompositeSlotPhaseAnchor<'_>],
     pulse: &BoundaryPulse,
     prompt_body: &str,
@@ -125,25 +150,15 @@ fn run_single_mode_probe(
 ) -> Result<ModeProbeMetrics, Box<dyn std::error::Error>> {
     reset_clean_probe_adapter(adapter, cli, active_layer_mask);
     let num_layers = adapter.geometry().num_layers;
-    let projection = project_board_pulse_to_steering_anchors(pulse, slot_anchors, num_layers);
-    let empty_personas = vec![Vec::new(); num_layers];
-
-    let has_any_anchor = projection
-        .pull_facts_per_layer
-        .iter()
-        .any(|l| !l.is_empty())
-        || projection
-            .reject_guards_per_layer
-            .iter()
-            .any(|l| !l.is_empty());
-    let eff_steer = use_steer && has_any_anchor && projection.applied_scale_f32 > 0.0;
-
-    let scaled_clamp_override = if eff_steer && projection.applied_scale_f32 < 0.99 {
-        let base_rad = cli.phase_clamp_rad.unwrap_or(0.55_f32);
-        Some((base_rad * projection.applied_scale_f32).clamp(0.05, std::f32::consts::FRAC_PI_2))
-    } else {
-        cli.phase_clamp_rad
-    };
+    let num_heads = adapter.geometry().num_q_heads.min(MAX_ATTENTION_HEADS);
+    let composed =
+        compose_board_pulse_steering_q7(runtime, pulse, slot_anchors, num_layers, num_heads);
+    let eff_steer = use_steer && composed.has_nonzero_delta && composed.applied_scale_f32 > 0.0;
+    // Single-contraction SSOT: `applied_scale_q7 / 128` is already folded once inside the core
+    // 16-slot Q7/Q15 composer, so the base `PhaseClamp` radius stays fixed across all modes.
+    let eff_base_rad = cli
+        .phase_clamp_rad
+        .unwrap_or(DEFAULT_COMPOSITE_PHASE_CLAMP_RAD);
 
     let formatted = format!(
         "{}{}",
@@ -151,32 +166,16 @@ fn run_single_mode_probe(
         SHARED_ANSWER_PREFIX
     );
 
-    let (q7s, resonant_ctx, rank1) = if eff_steer {
-        (
-            Some(bank.fact_q7.as_slice()),
-            Some(ResonantAnchors {
-                facts: projection.pull_facts_per_layer.as_slice(),
-                personas: empty_personas.as_slice(),
-                guards: projection.reject_guards_per_layer.as_slice(),
-                negs: bank.repulsive_centroid_per_layer.as_slice(),
-                poss: bank.attractive_centroid_per_layer.as_slice(),
-            }),
-            Some((
-                bank.rank1_u.as_slice(),
-                bank.rank1_v.as_slice(),
-                -(projection.applied_scale_f32.clamp(0.05, 1.0)),
-            )),
-        )
-    } else {
-        (None, None, None)
-    };
+    let q7s = eff_steer.then_some(composed.composed_q7_per_layer.as_slice());
+    let q15s = eff_steer.then_some(composed.composed_q15_per_layer.as_slice());
 
     let mut decode_cfg = SteerDecodeConfig {
         q7s,
+        q15s,
         persona_q7s: None,
-        resonant_ctx,
-        rope_rad: if eff_steer { -2.00 } else { 0.00 },
-        rank1,
+        resonant_ctx: None,
+        rope_rad: if eff_steer { eff_base_rad } else { 0.00 },
+        rank1: None,
         use_steer: eff_steer,
         horizon_mode: cli.horizon_mode,
         escalation_provider: None,
@@ -187,7 +186,7 @@ fn run_single_mode_probe(
         logits_observe_stride: 1,
         layer_steer_mask: Some(active_layer_mask),
         probe_frame: cli.probe_frame,
-        phase_clamp_override: scaled_clamp_override,
+        phase_clamp_override: eff_steer.then_some(eff_base_rad),
         random_push_seed: None,
         max_tokens: cli.max_tokens.min(24),
         prefill_chunk_size: cli.prefill_chunk_size,
@@ -386,15 +385,11 @@ pub(crate) fn run_composite_demo(
     let slot_anchors = [
         CompositeSlotPhaseAnchor {
             slot_idx: slot_db,
-            anchor_id: 101,
             per_layer_q7: &db_q7,
-            base_energy: 2.5,
         },
         CompositeSlotPhaseAnchor {
             slot_idx: slot_web,
-            anchor_id: 102,
             per_layer_q7: &web_q7,
-            base_energy: 1.0,
         },
     ];
 
@@ -452,7 +447,7 @@ pub(crate) fn run_composite_demo(
         chat,
         adapter,
         active_layer_mask,
-        &bank,
+        &rt_ood,
         &slot_anchors,
         &p_ood,
         OOD_PROMPT,
@@ -467,7 +462,7 @@ pub(crate) fn run_composite_demo(
         chat,
         adapter,
         active_layer_mask,
-        &bank,
+        &rt_ood,
         &slot_anchors,
         &p_ood,
         OOD_PROMPT,
@@ -560,6 +555,28 @@ pub(crate) fn run_composite_demo(
         (p_m3b.pulse_flags & PULSE_FLAG_ENVELOPE_CLIPPED) != 0,
     );
 
+    let eff_base_rad = cli
+        .phase_clamp_rad
+        .unwrap_or(DEFAULT_COMPOSITE_PHASE_CLAMP_RAD);
+    let c_m2 =
+        compose_board_pulse_steering_q7(&rt_m2a, &p_m2a, &slot_anchors, num_layers, num_heads);
+    let c_m3a =
+        compose_board_pulse_steering_q7(&rt_m3a, &p_m3a, &slot_anchors, num_layers, num_heads);
+    let c_m3b =
+        compose_board_pulse_steering_q7(&rt_m3b, &p_m3b, &slot_anchors, num_layers, num_heads);
+    let (m2_mean_q7, m2_max_q7) =
+        summarize_active_q15_magnitude(&c_m2.composed_q15_per_layer, active_layer_mask);
+    let (m3a_mean_q7, m3a_max_q7) =
+        summarize_active_q15_magnitude(&c_m3a.composed_q15_per_layer, active_layer_mask);
+    let (m3b_mean_q7, m3b_max_q7) =
+        summarize_active_q15_magnitude(&c_m3b.composed_q15_per_layer, active_layer_mask);
+    println!(
+        "[CompositeQ15] base_rad={eff_base_rad:.3} | \
+         Mode2(mean={m2_mean_q7:.3},max={m2_max_q7:.2}) \
+         Mode3a(mean={m3a_mean_q7:.3},max={m3a_max_q7:.2}) \
+         Mode3b(mean={m3b_mean_q7:.3},max={m3b_max_q7:.2})"
+    );
+
     // 6. Execute counterbalanced real-LLM probes (Order A: DB-first, Order B: Web-first) with
     //    100% identical prompt text across Mode 1, Mode 2, Mode 3a, and Mode 3b.
     println!("\n--- Counterbalanced Real-LLM Logit & Reply Steering Verification ---");
@@ -574,7 +591,7 @@ pub(crate) fn run_composite_demo(
             chat,
             adapter,
             active_layer_mask,
-            &bank,
+            &rt_m1,
             &slot_anchors,
             &p_m1,
             prompt_body,
@@ -589,7 +606,7 @@ pub(crate) fn run_composite_demo(
             chat,
             adapter,
             active_layer_mask,
-            &bank,
+            &rt_m2a,
             &slot_anchors,
             &p_m2a,
             prompt_body,
@@ -604,7 +621,7 @@ pub(crate) fn run_composite_demo(
             chat,
             adapter,
             active_layer_mask,
-            &bank,
+            &rt_m3a,
             &slot_anchors,
             &p_m3a,
             prompt_body,
@@ -619,7 +636,7 @@ pub(crate) fn run_composite_demo(
             chat,
             adapter,
             active_layer_mask,
-            &bank,
+            &rt_m3b,
             &slot_anchors,
             &p_m3b,
             prompt_body,

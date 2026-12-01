@@ -154,6 +154,7 @@ fn run_single_empty_kv_probe(
     let use_steer = plan.steering_eligible();
     let mut steer_cfg = SteerDecodeConfig {
         q7s: Some(baked.fact_q7.as_slice()),
+        q15s: None,
         persona_q7s: Some(baked.persona_q7.as_slice()),
         resonant_ctx: if use_steer {
             Some(ResonantAnchors {

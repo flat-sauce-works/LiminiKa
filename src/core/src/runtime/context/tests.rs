@@ -429,7 +429,6 @@ fn test_residual_spillover_slot_cache_promotion_eviction_and_escalation() {
         AlignedBuffer32, DefaultResidualSpilloverSlot, ObjectiveFact, SubjectivePersona,
         SystemConstraint,
     };
-    use crate::stigmergy::DissipativeOverflowReport;
 
     struct Geom;
     impl RopeSteeringTarget for Geom {
@@ -454,11 +453,7 @@ fn test_residual_spillover_slot_cache_promotion_eviction_and_escalation() {
 
     let mut spillover = DefaultResidualSpilloverSlot::default();
     let mut fallback_esc = ();
-    spillover.stage_overflow_report(&DissipativeOverflowReport {
-        overflowed: true,
-        residual_words: [0x1212_1212_1212_1212; 8],
-        ..DissipativeOverflowReport::default()
-    });
+    spillover.stage_residual_phases(&[0x12_i8; 64]);
 
     // 1. Step 1 destabilized -> held back by slide_in_dwell (2).
     ctx.core_layers_mut().ego.last_intervened_mask = EGO_TRIGGER_INTERNAL_CONFLICT;

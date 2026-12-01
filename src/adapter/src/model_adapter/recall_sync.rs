@@ -18,7 +18,6 @@ impl ModelSteeringAdapter {
         &mut self,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
-        overflow_opt: Option<&DissipativeOverflowReport>,
     ) {
         let stagnation_drive =
             (self.ctx.core_layers().ego.trigger_mask & EGO_TRIGGER_BOUNDARY_STAGNATION) != 0;
@@ -27,7 +26,6 @@ impl ModelSteeringAdapter {
             && self.ctx.last_horizon().regime_code == horizon.regime_code
             && overlap_report.discovery_triggered == 0
             && self.ctx.last_overlap_report().overlap_core_mask == overlap_report.overlap_core_mask
-            && overflow_opt.is_none()
             && !stagnation_drive;
         *self.ctx.last_horizon_mut() = *horizon;
         *self.ctx.last_overlap_report_mut() = *overlap_report;
@@ -38,12 +36,9 @@ impl ModelSteeringAdapter {
         let prev_layer0 = self.ctx.core_layers().liminal;
         let prev_overlap = self.ctx.core_layers().stigmergy.overlap_mask;
         let ledger = self.active_circuit().unwrap_or_default();
-        self.ctx.core_layers_mut().adapt_layers_branchless(
-            &ledger,
-            horizon,
-            overlap_report,
-            overflow_opt,
-        );
+        self.ctx
+            .core_layers_mut()
+            .adapt_layers_branchless(&ledger, horizon, overlap_report);
         let next_layer0 = self.ctx.core_layers().liminal;
         let prev_delta = *self.ctx.last_boundary_delta();
         *self.ctx.last_boundary_delta_mut() = LiminalBoundaryDelta::compute_branchless(
@@ -176,7 +171,7 @@ impl ModelSteeringAdapter {
             self.ctx.core_layers().stigmergy.discovery_floor_q7,
         );
 
-        self.adapt_core_layers(&horizon, &overlap_report, None);
+        self.adapt_core_layers(&horizon, &overlap_report);
         let ensemble_report = if fact_fragments.len() >= 2 {
             let (_frame, _words, rep) = self.synthesize_fragment_ensemble(&fact_fragments);
             let agreed_or_tie = rep.quorum_agreed_granule_mask | rep.ego_tiebreak_granule_mask;

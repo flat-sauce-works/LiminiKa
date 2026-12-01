@@ -861,7 +861,7 @@ impl ModelSteeringAdapter {
         let overlap = *self.ctx.last_overlap_report();
         self.ctx
             .core_layers_mut()
-            .adapt_layers_branchless(&ledger, &horizon, &overlap, None);
+            .adapt_layers_branchless(&ledger, &horizon, &overlap);
         act
     }
 
@@ -976,11 +976,6 @@ impl ModelSteeringAdapter {
     /// Returns a mutable reference to the auxiliary [`DefaultResidualSpilloverSlot`] experience cache.
     pub fn residual_spillover_mut(&mut self) -> &mut DefaultResidualSpilloverSlot {
         &mut self.residual_spillover
-    }
-
-    /// Stages peeled 64-head residual phases from a saturated [`DissipativeOverflowReport`].
-    pub fn stage_overflow_residual(&mut self, report: &DissipativeOverflowReport) {
-        self.residual_spillover.stage_overflow_report(report);
     }
 
     /// Records verified post-step spillover outcome (`resolved && coherence > 0.0`) into the

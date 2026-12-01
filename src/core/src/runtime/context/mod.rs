@@ -33,9 +33,9 @@ use crate::runtime::gateway::{
 use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
 use crate::runtime::telemetry::{CoreTelemetryBank, TelemetryCapturePolicy};
 use crate::stigmergy::{
-    CognitiveTrajectoryLedger, CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY,
-    DissipativeOverflowReport, MAX_PHASE_ANCHORS, OverlapDiscoveryReport, PhaseSteeringEngine,
-    SandboxLifecycleEvent, StigmergicGranuleState, StigmergicSubstrate, StigmergicSubstrateOps,
+    CognitiveTrajectoryLedger, CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY, MAX_PHASE_ANCHORS,
+    OverlapDiscoveryReport, PhaseSteeringEngine, SandboxLifecycleEvent, StigmergicGranuleState,
+    StigmergicSubstrate, StigmergicSubstrateOps,
 };
 
 mod accessors;
@@ -222,10 +222,8 @@ impl CoreStateStack {
         ledger: &CognitiveTrajectoryLedger,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
-        overflow_opt: Option<&DissipativeOverflowReport>,
     ) {
-        self.liminal
-            .adapt_from_circuit_and_overflow_branchless(ledger, horizon, overflow_opt);
+        self.liminal.adapt_from_circuit_branchless(ledger, horizon);
         let discovered = overlap_report.discovery_triggered != 0;
         self.liminal.threshold_floor_q7[1] = branchless_select_u8(
             discovered,

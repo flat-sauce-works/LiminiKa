@@ -348,6 +348,7 @@ impl StepTelemetryTotals {
 
 pub(crate) struct SteerDecodeConfig<'a, 'c, 'e> {
     pub(crate) q7s: Option<&'a [Vec<lmnk_q7_t>]>,
+    pub(crate) q15s: Option<&'a [Vec<i16>]>,
     pub(crate) persona_q7s: Option<&'a [Vec<lmnk_q7_t>]>,
     pub(crate) resonant_ctx: Option<ResonantAnchors<'a>>,
     pub(crate) rope_rad: f32,
@@ -559,6 +560,7 @@ fn generate_steered_reply_core(
         let mut steer = ForwardSteer {
             adapter,
             q7s: cfg.q7s,
+            q15s: cfg.q15s,
             persona_q7s: cfg.persona_q7s,
             resonant_ctx: cfg.resonant_ctx,
             rope_rad: cfg.rope_rad,

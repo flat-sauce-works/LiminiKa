@@ -61,7 +61,7 @@ use crate::foundation::scalar_math::{
     branchless_inv_pos_f32, branchless_is_finite_f32, branchless_min_f32, branchless_q7_add_sat,
     branchless_q7_fold_s1_geodesic, branchless_q7_scale_u7, branchless_rad_to_phase_step_u8,
     branchless_sincos_f32, branchless_sincos_half_pi_f32, branchless_sincos_q7_phase_clamp_preinv,
-    fast_inv_len_f32, fast_inv_pos_normal_f32,
+    branchless_sincos_q15_phase_clamp_preinv, fast_inv_len_f32, fast_inv_pos_normal_f32,
 };
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use crate::foundation::simd_stats::avx2_rotate_so2_block32;

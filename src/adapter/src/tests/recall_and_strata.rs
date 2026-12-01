@@ -578,7 +578,7 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         reserved_align: [0; 3],
     };
     let default_overlap = *adapter.last_overlap_report();
-    adapter.adapt_core_layers(&conflict_horizon, &default_overlap, None);
+    adapter.adapt_core_layers(&conflict_horizon, &default_overlap);
     assert!(adapter.threshold_state().threshold_floor_q7[2] > initial_persona_floor);
     assert_eq!(adapter.threshold_state().adaptation_epochs, 1);
 
@@ -590,7 +590,7 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         discovery_triggered: 1,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&conflict_horizon, &overlap, None);
+    adapter.adapt_core_layers(&conflict_horizon, &overlap);
     assert_eq!(adapter.threshold_state().adaptation_epochs, 2);
     assert_eq!(adapter.stigmergic_granule_state().adaptation_epochs, 2);
     assert_eq!(adapter.stigmergic_granule_state().overlap_mask, 0x0F);
@@ -603,7 +603,7 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         .with_defiance_q7(72);
     adapter.configure_ego_from_intent_axes(&active_axes);
     assert!(adapter.ego_state().boundary_crossing_q7 > 0);
-    adapter.adapt_core_layers(&conflict_horizon, &overlap, None);
+    adapter.adapt_core_layers(&conflict_horizon, &overlap);
     assert!(adapter.ego_state().intervention_epochs >= 1);
     assert!(adapter.last_boundary_delta().kinetic_energy_q7 > 0);
 
@@ -624,8 +624,8 @@ fn model_steering_adapter_adapts_liminal_aperture_and_renders_mermaid_topology()
         lacuna_exterior_mask: 0xE0,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap, None);
-    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap, None);
+    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap);
+    adapter.adapt_core_layers(&quiescent_horizon, &quiescent_overlap);
     assert_eq!(adapter.last_boundary_delta().stationary_shortcut_ready, 1);
 
     let mermaid = adapter.render_liminal_topology_mermaid(5, 2);
@@ -673,7 +673,7 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
         lacuna_exterior_mask: 0xF0,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&active_horizon, &active_overlap, None);
+    adapter.adapt_core_layers(&active_horizon, &active_overlap);
 
     // Verify persistent Ego intervention via `apply_rank1_with_gateway_mut` vs snapshot `&self` path.
     let fact = ObjectiveFact::new([24i8; MAX_ATTENTION_HEADS], 6.5, 0, 1);
@@ -716,11 +716,11 @@ fn adapter_ego_intent_axes_stationary_shortcut_and_persistent_rank1() {
         overlap_core_mask: 0x0F,
         ..Default::default()
     };
-    adapter.adapt_core_layers(&horizon, &overlap, None);
-    adapter.adapt_core_layers(&horizon, &overlap, None);
+    adapter.adapt_core_layers(&horizon, &overlap);
+    adapter.adapt_core_layers(&horizon, &overlap);
     assert_eq!(adapter.last_boundary_delta().stationary_shortcut_ready, 1);
     let settled_epochs = adapter.threshold_state().adaptation_epochs;
-    adapter.adapt_core_layers(&horizon, &overlap, None);
+    adapter.adapt_core_layers(&horizon, &overlap);
     assert_eq!(
         adapter.threshold_state().adaptation_epochs,
         settled_epochs,
@@ -757,7 +757,7 @@ fn adapter_rope_and_rank1_paths_actively_wire_core_layers_and_ego() {
         lacuna_exterior_mask: 0xF0,
         ..Default::default()
     };
-    ego_adapter.adapt_core_layers(&horizon, &overlap, None);
+    ego_adapter.adapt_core_layers(&horizon, &overlap);
 
     let len = ego_adapter.geometry().q_rot_len();
     let mut q_base: Vec<f32> = (0..len).map(|i| ((i % 7) as f32) * 0.1 - 0.25).collect();
@@ -897,7 +897,6 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
             ..EpistemicHorizonReading::default()
         },
         &OverlapDiscoveryReport::default(),
-        None,
     );
     let (_, _, _) = adapter
         .orchestrate_layer_rope_with_horizon_slots(
@@ -928,7 +927,6 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
             ..EpistemicHorizonReading::default()
         },
         &OverlapDiscoveryReport::default(),
-        None,
     );
     let (frame_conflict, _, _) = adapter
         .orchestrate_layer_rope_with_horizon_slots(
@@ -969,7 +967,6 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
             ..EpistemicHorizonReading::default()
         },
         &OverlapDiscoveryReport::default(),
-        None,
     );
     let _ = adapter
         .orchestrate_layer_rope_with_horizon_slots(
@@ -1025,7 +1022,6 @@ fn adapter_dynamic_horizon_guard_slot_and_corpus_escalation() {
 #[test]
 fn adapter_residual_spillover_dimension_elevation_and_verified_cache() {
     use liminika_core::runtime::{EpistemicHorizonReading, ObjectiveFact};
-    use liminika_core::stigmergy::DissipativeOverflowReport;
 
     let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("init");
     let q_len = adapter.geometry().q_rot_len();
@@ -1042,13 +1038,10 @@ fn adapter_residual_spillover_dimension_elevation_and_verified_cache() {
             ..EpistemicHorizonReading::default()
         },
         &OverlapDiscoveryReport::default(),
-        None,
     );
-    adapter.stage_overflow_residual(&DissipativeOverflowReport {
-        overflowed: true,
-        residual_words: [0x1414_1414_1414_1414; 8],
-        ..DissipativeOverflowReport::default()
-    });
+    adapter
+        .residual_spillover_mut()
+        .stage_residual_phases(&[0x14_i8; 64]);
 
     // Step 1: CoherenceHorizonGuardSlot (dwell 1) enters; ResidualSpillover waits for dwell 2.
     let _ = adapter
@@ -1318,7 +1311,6 @@ fn test_workbench_preset_and_boundary_gated_escalation_granularity() {
             ..liminika_core::runtime::EpistemicHorizonReading::default()
         },
         &liminika_core::stigmergy::OverlapDiscoveryReport::default(),
-        None,
     );
     let mut esc = CorpusRecallEscalationProvider::new(&corpus);
     let mut trail = lmnk_pointer_trail_t::default();
@@ -1370,7 +1362,6 @@ fn test_workbench_preset_and_boundary_gated_escalation_granularity() {
             lacuna_exterior_mask: 0xF0,
             ..liminika_core::stigmergy::OverlapDiscoveryReport::default()
         },
-        None,
     );
     let mut trail_overlap = lmnk_pointer_trail_t::default();
     let _ = adapter

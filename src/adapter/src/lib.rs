@@ -44,12 +44,12 @@ use liminika_core::runtime::{
 use liminika_core::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA, ATTRACTOR_SLOT_REPULSION,
     CognitiveCircuitActivation, CognitiveCircuitBankOps, CognitiveTrajectoryLedger,
-    DissipativeOverflowReport, LEDGER_FLAG_COGNITIVE_TRAJECTORY, OverlapDiscoveryReport,
-    PhaseAnchorRecord, PhaseDeltaSlice, RelativeAttractorNode, ResidualAdapterEngine,
-    ResidualScale, SandboxLifecycleEvent, StigmergicActionDecision,
-    StigmergicFragmentEnsembleReport, StigmergicGranuleState, StigmergicReconstitutionReport,
-    StigmergicScaleGranularity, StigmergicSubstrate, StigmergicThresholds,
-    WORKBENCH_LANE_FLAG_REPULSION, evaluate_stigmergic_overlap_and_discovery_words_64,
+    LEDGER_FLAG_COGNITIVE_TRAJECTORY, OverlapDiscoveryReport, PhaseAnchorRecord, PhaseDeltaSlice,
+    RelativeAttractorNode, ResidualAdapterEngine, ResidualScale, SandboxLifecycleEvent,
+    StigmergicActionDecision, StigmergicFragmentEnsembleReport, StigmergicGranuleState,
+    StigmergicReconstitutionReport, StigmergicScaleGranularity, StigmergicSubstrate,
+    StigmergicThresholds, WORKBENCH_LANE_FLAG_REPULSION,
+    evaluate_stigmergic_overlap_and_discovery_words_64,
 };
 
 pub mod host;

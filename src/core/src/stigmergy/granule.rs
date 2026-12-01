@@ -25,7 +25,7 @@ use crate::liminal::{
     branchless_select_u32, branchless_select_u64, branchless_select_usize,
 };
 use crate::stigmergy::DEFAULT_STIGMERGIC_QUORUM_THRESHOLD;
-use crate::stigmergy::anchor::{DissipativeOverflowReport, PhaseAnchorRecord};
+use crate::stigmergy::anchor::PhaseAnchorRecord;
 use crate::stigmergy::circuit::{CognitiveOpKind, CognitiveTrajectoryLedger};
 use crate::stigmergy::pheromone::StigmergicReconstitutionReport;
 use crate::stigmergy::trail::{PagedBitmask, PointerTrail, TaggedPtr, trail_phase_words_ref};
@@ -775,27 +775,6 @@ impl<const N: usize> RelativeCouplingMatrix<N> {
         let final_w = branchless_select_i8(valid, updated, self.weights_q7[safe_i][safe_j]);
         self.weights_q7[safe_i][safe_j] = final_w;
         self.weights_q7[safe_j][safe_i] = final_w;
-    }
-
-    /// Self-organizes relative couplings directly from a [`DissipativeOverflowReport`] without
-    /// branches:
-    /// - Overflow scatter (`report.scattered`) strengthens positive bridge synergy between
-    ///   `primary_idx` and `landed_idx`.
-    /// - Autonomous daughter birth (`report.spawned_new && report.overflowed`) establishes
-    ///   negative lateral differentiation between parent `primary_idx` and daughter `landed_idx`.
-    #[inline]
-    pub fn record_dissipative_transition_branchless(
-        &mut self,
-        report: &DissipativeOverflowReport,
-        step_q7: u8,
-    ) {
-        let primary_idx = usize::from(report.primary_idx);
-        let landed_idx = usize::from(report.landed_idx);
-        let edge_active = (report.scattered | (report.spawned_new & report.overflowed))
-            & (primary_idx != landed_idx);
-        let eff_step = branchless_select_u8(edge_active, step_q7, 0);
-        let is_opposed = report.spawned_new & report.overflowed;
-        self.reinforce_relation_branchless(primary_idx, landed_idx, is_opposed, eff_step);
     }
 }
 

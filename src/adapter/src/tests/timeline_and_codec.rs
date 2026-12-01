@@ -55,7 +55,6 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
             lacuna_exterior_mask: 0xF0,
             ..OverlapDiscoveryReport::default()
         },
-        None,
     );
     assert_eq!(adapter.sandbox_settlements(), 0);
 

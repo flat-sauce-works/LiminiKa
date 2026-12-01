@@ -500,6 +500,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut steer = ForwardSteer {
                         adapter: &mut adapter,
                         q7s: Some(q7_primary),
+                        q15s: None,
                         persona_q7s: q7_persona,
                         resonant_ctx: res_ctx,
                         rope_rad,
@@ -753,6 +754,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut steer = ForwardSteer {
                         adapter: &mut adapter,
                         q7s: Some(q7_primary),
+                        q15s: None,
                         persona_q7s: q7_persona,
                         resonant_ctx: res_ctx,
                         rope_rad,

@@ -19,9 +19,9 @@ use crate::foundation::scalar_math::{
     eval_phase_clamp_theta_rad_preinv, sincos_reduced_pi,
 };
 use crate::liminal::{
-    MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7, branchless_select_f32,
-    branchless_select_i8, branchless_select_i32, branchless_select_u8, branchless_select_u32,
-    branchless_select_u64, branchless_select_usize,
+    MAX_ATTENTION_HEADS, MAX_COMPOSITE_SPACES, NUM_STIGMERGIC_GRANULES, PhaseQ7,
+    branchless_select_f32, branchless_select_i8, branchless_select_i32, branchless_select_u8,
+    branchless_select_u32, branchless_select_u64, branchless_select_usize,
 };
 
 /// Packs 8 `PhaseQ7` lanes into a single 64-bit little-endian SWAR word.
@@ -1127,4 +1127,261 @@ pub(crate) const fn fast_mean_q7_tag_from_words_64(
 ) -> PhaseQ7 {
     let raw = swar_q7_mean_i8_from_words_64(words);
     branchless_select_i8(raw == -128, -127, raw)
+}
+
+/// Computes `round((min(scale_q7, 128) * 2^15) / denom)` using a branchless 23-step restoring
+/// binary division (`0 fdiv`, `0 idiv`, bit-identical across all targets).
+///
+/// The returned `Q22` multiplier satisfies `M / 2^22 == scale / (128 * denom)` to within `0.5` ULP
+/// for all `scale_q7 in 0..=128` and `denom in 1..=(16 * 255)`.
+#[inline]
+#[must_use]
+const fn restoring_div_round_q22(scale_q7: u8, denom: u32) -> u32 {
+    let s = if scale_q7 > 128 { 128 } else { scale_q7 as u32 };
+    if denom == 0 || s == 0 {
+        return 0;
+    }
+    // Max numerator: 128 * 32_768 + 2_040 = 4_196_344 < 2^23.
+    let num = (s << 15) + (denom >> 1);
+    let mut rem: u32 = 0;
+    let mut quot: u32 = 0;
+    let mut shift: u32 = 23;
+    while shift > 0 {
+        shift -= 1;
+        rem = (rem << 1) | ((num >> shift) & 1);
+        let ge = rem >= denom;
+        let mask = (ge as u32).wrapping_neg();
+        rem -= denom & mask;
+        quot = (quot << 1) | (ge as u32);
+    }
+    quot
+}
+
+/// Dual-precision output of [`branchless_q7_compose_signed_slots_16x64`] (`192 B`, `align(64)`).
+///
+/// Both fields are derived in a single branchless pass from the exact wide `i32` Q22 accumulator:
+/// - `q7`: signed Q7 phase deltas in `[-127, 127]` (`1 LSB = pi / 128 rad`).
+/// - `q15`: sub-LSB signed Q15 phase deltas in `[-32_512, 32_512]` (`256 = 1 Q7 LSB = pi / 128 rad`),
+///   preventing quantization-to-zero dead zones when small per-slot Q7 inputs (`|q| <= 2`) are
+///   scaled by fractional source weights or Envelope contractions.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposedPhaseDeltas64 {
+    /// Signed Q7 phase deltas (`[-127, 127]`, `offset 0..64`).
+    pub q7: [PhaseQ7; MAX_ATTENTION_HEADS],
+    /// Sub-LSB signed Q15 phase deltas (`[-32_512, 32_512]`, `256 = 1 Q7 LSB`, `offset 64..192`).
+    pub q15: [i16; MAX_ATTENTION_HEADS],
+}
+
+impl ComposedPhaseDeltas64 {
+    /// Returns an all-zero [`ComposedPhaseDeltas64`] (fail-closed inert delta).
+    #[inline(always)]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            q7: [0 as PhaseQ7; MAX_ATTENTION_HEADS],
+            q15: [0i16; MAX_ATTENTION_HEADS],
+        }
+    }
+}
+
+impl Default for ComposedPhaseDeltas64 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Portable branchless scalar/SWAR inner kernel for [`branchless_q7_compose_signed_slots_16x64`].
+#[inline]
+#[must_use]
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "avx2"), allow(dead_code))]
+pub(crate) const fn scalar_compose_signed_slots_16x64_core(
+    profiles: &[[PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+    signed_weights: &[i32; MAX_COMPOSITE_SPACES],
+    mult_q22: i32,
+) -> ComposedPhaseDeltas64 {
+    let mut out = ComposedPhaseDeltas64::zeroed();
+    let mut h = 0usize;
+    while h < MAX_ATTENTION_HEADS {
+        let mut acc: i32 = 0;
+        let mut k = 0usize;
+        while k < MAX_COMPOSITE_SPACES {
+            let raw = profiles[k][h];
+            let q = branchless_select_i8(raw == i8::MIN, -127, raw) as i32;
+            acc = acc.wrapping_add(signed_weights[k].wrapping_mul(q));
+            k += 1;
+        }
+        // Guaranteed `|acc * mult_q22| <= 533_194_768 < i32::MAX` for all valid inputs.
+        let prod = acc.wrapping_mul(mult_q22);
+        let sign = prod >> 31;
+        let abs_p = (prod ^ sign).wrapping_sub(sign);
+        let mag_q7 = (abs_p + (1 << 21)) >> 22;
+        let rounded_q7 = (mag_q7 ^ sign).wrapping_sub(sign);
+        let clamped_q7_lo = branchless_select_i32(rounded_q7 < -127, -127, rounded_q7);
+        let clamped_q7 = branchless_select_i32(clamped_q7_lo > 127, 127, clamped_q7_lo);
+        out.q7[h] = clamped_q7 as PhaseQ7;
+
+        let mag_q15 = (abs_p + (1 << 13)) >> 14;
+        let rounded_q15 = (mag_q15 ^ sign).wrapping_sub(sign);
+        let clamped_q15_lo = branchless_select_i32(rounded_q15 < -32_512, -32_512, rounded_q15);
+        let clamped_q15 = branchless_select_i32(clamped_q15_lo > 32_512, 32_512, clamped_q15_lo);
+        out.q15[h] = clamped_q15 as i16;
+        h += 1;
+    }
+    out
+}
+
+/// AVX2 8-head-at-a-time inner kernel bit-identical to [`scalar_compose_signed_slots_16x64_core`].
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+pub(crate) fn avx2_compose_signed_slots_16x64_core(
+    profiles: &[[PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+    signed_weights: &[i32; MAX_COMPOSITE_SPACES],
+    mult_q22: i32,
+) -> ComposedPhaseDeltas64 {
+    use core::arch::x86_64::{
+        __m256i, _mm_cvtsi64_si128, _mm256_add_epi32, _mm256_cvtepi8_epi32, _mm256_max_epi32,
+        _mm256_min_epi32, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_setzero_si256,
+        _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi32, _mm256_xor_epi32,
+    };
+
+    let mut out = ComposedPhaseDeltas64::zeroed();
+    // SAFETY: `target_feature = "avx2"` is enabled at compile time; all loads read fixed 8-byte
+    // slices from `profiles[k][base..base + 8]` and stores write an 8-element stack `[i32; 8]`.
+    unsafe {
+        let min127 = _mm256_set1_epi32(-127);
+        let max127 = _mm256_set1_epi32(127);
+        let min_q15 = _mm256_set1_epi32(-32_512);
+        let max_q15 = _mm256_set1_epi32(32_512);
+        let m_vec = _mm256_set1_epi32(mult_q22);
+        let half_q7 = _mm256_set1_epi32(1 << 21);
+        let half_q15 = _mm256_set1_epi32(1 << 13);
+
+        let mut chunk = 0usize;
+        while chunk < 8 {
+            let base = chunk * 8;
+            let mut acc = _mm256_setzero_si256();
+            let mut k = 0usize;
+            while k < MAX_COMPOSITE_SPACES {
+                let p = &profiles[k];
+                let packed = i64::from_le_bytes([
+                    p[base] as u8,
+                    p[base + 1] as u8,
+                    p[base + 2] as u8,
+                    p[base + 3] as u8,
+                    p[base + 4] as u8,
+                    p[base + 5] as u8,
+                    p[base + 6] as u8,
+                    p[base + 7] as u8,
+                ]);
+                let q_raw = _mm256_cvtepi8_epi32(_mm_cvtsi64_si128(packed));
+                let q_san = _mm256_max_epi32(q_raw, min127);
+                let w_vec = _mm256_set1_epi32(signed_weights[k]);
+                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(q_san, w_vec));
+                k += 1;
+            }
+            let prod = _mm256_mullo_epi32(acc, m_vec);
+            let sign = _mm256_srai_epi32(prod, 31);
+            let abs_p = _mm256_sub_epi32(_mm256_xor_epi32(prod, sign), sign);
+
+            let mag_q7 = _mm256_srai_epi32(_mm256_add_epi32(abs_p, half_q7), 22);
+            let rounded_q7 = _mm256_sub_epi32(_mm256_xor_epi32(mag_q7, sign), sign);
+            let clamped_q7 = _mm256_min_epi32(_mm256_max_epi32(rounded_q7, min127), max127);
+
+            let mag_q15 = _mm256_srai_epi32(_mm256_add_epi32(abs_p, half_q15), 14);
+            let rounded_q15 = _mm256_sub_epi32(_mm256_xor_epi32(mag_q15, sign), sign);
+            let clamped_q15 = _mm256_min_epi32(_mm256_max_epi32(rounded_q15, min_q15), max_q15);
+
+            let mut lanes_q7 = [0i32; 8];
+            let mut lanes_q15 = [0i32; 8];
+            _mm256_storeu_si256(lanes_q7.as_mut_ptr().cast::<__m256i>(), clamped_q7);
+            _mm256_storeu_si256(lanes_q15.as_mut_ptr().cast::<__m256i>(), clamped_q15);
+            let mut j = 0usize;
+            while j < 8 {
+                out.q7[base + j] = lanes_q7[j] as PhaseQ7;
+                out.q15[base + j] = lanes_q15[j] as i16;
+                j += 1;
+            }
+            chunk += 1;
+        }
+    }
+    out
+}
+
+/// Composes up to `16` slot Q7 phase profiles (`16 x 64`) on signed $\mathfrak{so}(2)$ coordinates
+/// without intermediate `i8` saturation (`0` allocations, `0 fdiv`, `0 idiv`, branchless inner loop),
+/// returning both `Q7` (`[-127, 127]`) and sub-LSB `Q15` (`[-32_512, 32_512]`, `256 = 1 Q7 LSB`)
+/// phase deltas in [`ComposedPhaseDeltas64`].
+///
+/// # Normalization & Fail-Closed Invariants
+/// - Slots at indices `>= min(space_count, 16)` are ignored without shift overflow (`space_count == 16`
+///   yields `valid_mask = 0xFFFF`).
+/// - Overlapping bits in `pull_space_mask & reject_space_mask` cancel to zero before accumulation.
+/// - Total normalization denominator is `denom = max(W_source, W_active)`, where `W_source` sums
+///   `weights_q7[k]` over `source_space_mask & valid_mask` and `W_active` sums `weights_q7[k]` over
+///   `(eff_pull | eff_reject)`.
+/// - Returns all zeros if `denom == 0`, `global_scale_q7 == 0`, or no active pull/reject slot exists.
+/// - Input `i8::MIN` (`-128`) entries are sanitized to `-127` before wide `i32` accumulation, and
+///   final values are symmetrically rounded half-up away from zero and clamped to their symmetric bounds.
+#[inline]
+#[must_use]
+pub fn branchless_q7_compose_signed_slots_16x64(
+    profiles: &[[PhaseQ7; MAX_ATTENTION_HEADS]; MAX_COMPOSITE_SPACES],
+    weights_q7: &[u8; MAX_COMPOSITE_SPACES],
+    space_count: u8,
+    source_space_mask: u16,
+    pull_space_mask: u16,
+    reject_space_mask: u16,
+    global_scale_q7: u8,
+) -> ComposedPhaseDeltas64 {
+    let valid_mask: u16 = if space_count >= MAX_COMPOSITE_SPACES as u8 {
+        0xFFFF
+    } else if space_count == 0 {
+        0
+    } else {
+        (1u16 << space_count) - 1
+    };
+
+    let eff_pull = (pull_space_mask & !reject_space_mask) & valid_mask;
+    let eff_reject = (reject_space_mask & !pull_space_mask) & valid_mask;
+    let active_mask = eff_pull | eff_reject;
+    if active_mask == 0 || global_scale_q7 == 0 {
+        return ComposedPhaseDeltas64::zeroed();
+    }
+
+    let eff_source = source_space_mask & valid_mask;
+    let mut w_source: u32 = 0;
+    let mut w_active: u32 = 0;
+    let mut signed_weights = [0i32; MAX_COMPOSITE_SPACES];
+    let mut k = 0usize;
+    while k < MAX_COMPOSITE_SPACES {
+        let bit = 1u16 << k;
+        let w = u32::from(weights_q7[k]);
+        let in_source = (eff_source & bit) != 0;
+        let is_pull = (eff_pull & bit) != 0;
+        let is_reject = (eff_reject & bit) != 0;
+        w_source += branchless_select_u32(in_source, w, 0);
+        w_active += branchless_select_u32(is_pull | is_reject, w, 0);
+        let w_i32 = w as i32;
+        signed_weights[k] =
+            branchless_select_i32(is_pull, w_i32, branchless_select_i32(is_reject, -w_i32, 0));
+        k += 1;
+    }
+
+    let denom = branchless_select_u32(w_source >= w_active, w_source, w_active);
+    if denom == 0 {
+        return ComposedPhaseDeltas64::zeroed();
+    }
+
+    let mult_q22 = restoring_div_round_q22(global_scale_q7, denom) as i32;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        avx2_compose_signed_slots_16x64_core(profiles, &signed_weights, mult_q22)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        scalar_compose_signed_slots_16x64_core(profiles, &signed_weights, mult_q22)
+    }
 }

@@ -33,7 +33,7 @@ use crate::runtime::gateway::{
 use crate::runtime::storage::KvKeyframePacket;
 use crate::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, CognitiveCircuitActivation, CognitiveTrajectoryLedger,
-    DissipativeOverflowReport, PheromoneDensityOps, swar_mean_u8_le128_x8,
+    PheromoneDensityOps, swar_mean_u8_le128_x8,
 };
 
 /// 128-byte (2 cache lines, `#[repr(C, align(64))]`, zero implicit padding) host-RAM entry
@@ -1225,16 +1225,6 @@ impl<const N: usize> ResidualSpilloverHorizonSlot<N> {
             saved_aperture_mask: 0,
             engaged: false,
             has_staged_residual: false,
-        }
-    }
-
-    /// Stages peeled 64-head residual words from a [`DissipativeOverflowReport`] when a primary
-    /// attractor lane saturated.
-    #[inline]
-    pub fn stage_overflow_report(&mut self, report: &DissipativeOverflowReport) {
-        if report.overflowed {
-            self.active_spillover_residual_q7 = words_to_q7_array_64(&report.residual_words);
-            self.has_staged_residual = true;
         }
     }
 
