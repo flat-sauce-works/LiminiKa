@@ -54,6 +54,7 @@ jobs:
           filters: |
             cpp:
               - 'include/**'
+              - 'src/liminal/**'
               - 'src/core/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -650,18 +651,20 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-      - name: Run cargo check/clippy (no_std core, default, and all-features) (Unix)
+      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Unix)
         if: runner.os != 'Windows'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked >/dev/null
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run cargo check/clippy (no_std core, default, and all-features) (Windows)
+      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -670,6 +673,8 @@ jobs:
           cargo metadata --format-version 1 --locked > $null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -763,11 +768,12 @@ jobs:
           restore-keys: |
             miri-sysroot-${{ runner.os }}-nightly-2026-11-20-
 
-      - name: Run Miri on liminika-core, liminika-dsl, and path_guard
+      - name: Run Miri on liminika-liminal, liminika-core, liminika-dsl, and path_guard
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
         run: |
           cargo miri setup
+          cargo miri test --locked -p liminika-liminal --lib
           cargo miri test --locked -p liminika-core --lib
           cargo miri test --locked -p liminika-core --test test_abi_layout
           cargo miri test --locked -p liminika-core --test test_zero_alloc
@@ -801,8 +807,9 @@ jobs:
         with:
           key: msrv-1.100.0-linux
 
-      - name: Verify MSRV 1.100.0 across no_std core and full workspace
+      - name: Verify MSRV 1.100.0 across no_std liminal/core and full workspace
         run: |
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features

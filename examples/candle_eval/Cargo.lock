@@ -906,9 +906,16 @@ dependencies = [
 [[package]]
 name = "liminika-core"
 version = "0.5.0"
+dependencies = [
+ "liminika-liminal",
+]
 
 [[package]]
 name = "liminika-dsl"
+version = "0.5.0"
+
+[[package]]
+name = "liminika-liminal"
 version = "0.5.0"
 
 [[package]]

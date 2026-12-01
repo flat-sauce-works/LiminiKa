@@ -31,12 +31,20 @@ pub fn bucket_for_path(core_src: &Path, rs_file: &Path) -> Option<&'static str> 
         };
     }
     match top {
-        "liminal" => Some("liminal"),
+        "liminal" | "liminal.rs" => Some("liminal"),
         "foundation" => Some("foundation"),
         "stigmergy" => Some("stigmergy"),
         "runtime" => Some("runtime"),
         _ => None,
     }
+}
+
+fn liminal_crate_src_dir(core_src: &Path) -> std::path::PathBuf {
+    core_src
+        .parent()
+        .and_then(Path::parent)
+        .map(|src_root| src_root.join("liminal/src"))
+        .unwrap_or_else(|| core_src.join("../liminal/src"))
 }
 
 fn find_crate_layer_targets(code: &str) -> Vec<&'static str> {
@@ -110,6 +118,16 @@ pub fn collect_dag_metrics(
                         .or_insert(0) += 1;
                 }
             }
+        }
+    }
+
+    let liminal_src = liminal_crate_src_dir(core_src);
+    if liminal_src.is_dir() {
+        for rs_file in walk_rs_files(&liminal_src) {
+            let text = fs::read_to_string(&rs_file).expect("read liminal file");
+            let lines: Vec<&str> = text.lines().collect();
+            *files_per_node.entry("liminal".to_string()).or_insert(0) += 1;
+            *loc_per_node.entry("liminal".to_string()).or_insert(0) += lines.len();
         }
     }
 
@@ -427,44 +445,55 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
 /// Formats top core source files by non-test LOC, unsafe tokens, raw bitmask ops, and axiom surface.
 pub fn format_hotspots(core_src: &Path, top_n: usize) -> String {
     let mut rows: Vec<(usize, usize, usize, usize, usize, String)> = Vec::new();
-    for rs_file in walk_rs_files(core_src) {
-        if is_test_path(&rs_file) {
-            continue;
+    let mut scan_hotspot_root = |root: &Path, prefix: &str| {
+        if !root.is_dir() {
+            return;
         }
-        let text = fs::read_to_string(&rs_file).expect("read core file");
-        let lines: Vec<&str> = text.lines().collect();
-        let total_loc = lines.len();
-        let non_test = strip_cfg_test_tail(&lines);
-        let prod_loc = non_test.len();
-        let mut unsafe_hits = 0usize;
-        let mut raw_mask_hits = 0usize;
-        let mut scoped_refs = 0usize;
-        for (_lineno, line) in non_test {
-            let code = line.split("//").next().unwrap_or("");
-            let idents = iter_idents(code);
-            if idents.iter().any(|(_, w)| *w == "unsafe") {
-                unsafe_hits += 1;
+        for rs_file in walk_rs_files(root) {
+            if is_test_path(&rs_file) {
+                continue;
             }
-            if code.contains("& !") {
-                raw_mask_hits += 1;
+            let text = fs::read_to_string(&rs_file).expect("read core/liminal file");
+            let lines: Vec<&str> = text.lines().collect();
+            let total_loc = lines.len();
+            let non_test = strip_cfg_test_tail(&lines);
+            let prod_loc = non_test.len();
+            let mut unsafe_hits = 0usize;
+            let mut raw_mask_hits = 0usize;
+            let mut scoped_refs = 0usize;
+            for (_lineno, line) in non_test {
+                let code = line.split("//").next().unwrap_or("");
+                let idents = iter_idents(code);
+                if idents.iter().any(|(_, w)| *w == "unsafe") {
+                    unsafe_hits += 1;
+                }
+                if code.contains("& !") {
+                    raw_mask_hits += 1;
+                }
+                if idents
+                    .iter()
+                    .any(|(_, w)| matches!(*w, "Scoped" | "Indivisible"))
+                {
+                    scoped_refs += 1;
+                }
             }
-            if idents
-                .iter()
-                .any(|(_, w)| matches!(*w, "Scoped" | "Indivisible"))
-            {
-                scoped_refs += 1;
-            }
+            let rel = if prefix.is_empty() {
+                rel_posix(root, &rs_file)
+            } else {
+                format!("{prefix}{}", rel_posix(root, &rs_file))
+            };
+            rows.push((
+                prod_loc,
+                total_loc,
+                unsafe_hits,
+                raw_mask_hits,
+                scoped_refs,
+                rel,
+            ));
         }
-        let rel = rel_posix(core_src, &rs_file);
-        rows.push((
-            prod_loc,
-            total_loc,
-            unsafe_hits,
-            raw_mask_hits,
-            scoped_refs,
-            rel,
-        ));
-    }
+    };
+    scan_hotspot_root(core_src, "");
+    scan_hotspot_root(&liminal_crate_src_dir(core_src), "liminal/");
 
     rows.sort_by(|a, b| b.cmp(a));
     let shown = top_n.min(rows.len());
@@ -520,16 +549,29 @@ pub struct LiminalMapMetrics {
     pub runtime_gate_refs: usize,
 }
 
-/// Scans live `src/core/src` production files for Abstraction <-> Concretion metrics.
+/// Scans live `src/liminal/src` and `src/core/src` production files for Abstraction <-> Concretion metrics.
 pub fn collect_liminal_map_metrics(core_src: &Path) -> LiminalMapMetrics {
     let mut m = LiminalMapMetrics::default();
-
+    let liminal_src = liminal_crate_src_dir(core_src);
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     for rs_file in walk_rs_files(core_src) {
-        if is_test_path(&rs_file) {
-            continue;
+        if !is_test_path(&rs_file) {
+            files.push((rel_posix(core_src, &rs_file), rs_file));
         }
-        let rel = rel_posix(core_src, &rs_file);
-        let text = fs::read_to_string(&rs_file).expect("read core file");
+    }
+    if liminal_src.is_dir() {
+        for rs_file in walk_rs_files(&liminal_src) {
+            if !is_test_path(&rs_file) {
+                files.push((
+                    format!("liminal/{}", rel_posix(&liminal_src, &rs_file)),
+                    rs_file,
+                ));
+            }
+        }
+    }
+
+    for (rel, rs_file) in files {
+        let text = fs::read_to_string(&rs_file).expect("read core/liminal file");
         let lines: Vec<&str> = text.lines().collect();
         let non_test = strip_cfg_test_tail(&lines);
         if rel.starts_with("foundation/") {

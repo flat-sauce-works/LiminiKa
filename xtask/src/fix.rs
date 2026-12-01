@@ -141,7 +141,8 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with("docs/paper/")
+    if trimmed == "deny.toml"
+        || trimmed.starts_with("docs/paper/")
         || trimmed.starts_with("tests/fixtures/")
         || trimmed == "CITATION.cff"
     {
@@ -304,9 +305,7 @@ pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome
     }
 
     let mut rebuilt = lines.join("\n");
-    if ends_with_newline || header_reason.is_some() {
-        rebuilt.push('\n');
-    }
+    rebuilt.push('\n');
     let out_bytes = rebuilt.into_bytes();
     if out_bytes == raw {
         FileHygieneOutcome::Unchanged
@@ -678,6 +677,7 @@ mod tests {
 
     #[test]
     fn skips_protected_paths_and_binaries() {
+        assert!(should_skip_rel_path("deny.toml"));
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
         assert!(should_skip_rel_path("tests/fixtures/gcso_eval_samples.txt"));
         assert!(should_skip_rel_path("CITATION.cff"));
@@ -692,6 +692,22 @@ mod tests {
         assert!(!should_skip_rel_path("xtask/src/fix.rs"));
         assert!(!should_skip_rel_path(".github/workflows/autofix.yml"));
         assert!(!should_skip_rel_path("CONTRIBUTING.md"));
+    }
+
+    #[test]
+    fn repairs_missing_trailing_newline_on_header_valid_toml() {
+        let no_eof =
+            b"# name: Cargo.toml\n# SPDX-License-Identifier: MIT OR Apache-2.0\n\n[workspace]";
+        let out = normalize_file_hygiene("Cargo.toml", no_eof);
+        let FileHygieneOutcome::Updated(bytes, reason) = out else {
+            panic!("expected trailing newline fix");
+        };
+        assert_eq!(reason, "normalized trailing newline");
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(
+            normalize_file_hygiene("Cargo.toml", &bytes),
+            FileHygieneOutcome::Unchanged
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ use liminika_core::foundation::{
 use liminika_core::runtime::GatewayPhaseSteeringExt;
 use liminika_core::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA, ATTRACTOR_SLOT_SYSTEM_BASELINE,
-    PhaseAnchorRecord, PhaseProfileRef64, PhaseSteeringEngine,
+    PhaseAnchorRecord, PhaseSteeringEngine,
 };
 use std::hint::black_box;
 use std::time::Duration;
@@ -605,10 +605,7 @@ fn bench_phase_steering_swarm_subhead_and_visual_cowatching(c: &mut Criterion) {
                     2.5f32 + (i as f32) * 0.2
                 };
                 let sample = make_heterogeneous_q7_phases_with_offset(shift);
-                let _ = rec.absorb_sample_point_64(
-                    liminika_core::Scoped::interior(PhaseProfileRef64(&sample)).into_grounded(),
-                    mass,
-                );
+                let _ = rec.absorb_sample_profile_64(&sample, mass);
                 rec
             });
 
@@ -826,10 +823,7 @@ fn bench_phase_steering_provisional_lmnk_container(c: &mut Criterion) {
                     0x0018_0000 + ((i as u64) << 12),
                 );
                 let sample = make_heterogeneous_q7_phases_with_offset(22 + (i as i8) * 3);
-                let _ = rec.absorb_sample_point_64(
-                    liminika_core::Scoped::interior(PhaseProfileRef64(&sample)).into_grounded(),
-                    2.5 + (i as f32) * 0.5,
-                );
+                let _ = rec.absorb_sample_profile_64(&sample, 2.5 + (i as f32) * 0.5);
                 rec
             });
             let mut storage_buf = AlignedBuffer64::<u8, 512>::new([0u8; 512]);

@@ -347,12 +347,32 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
 
     #[test]
     fn detects_host_llm_isolation_violations() {
-        let bad_host = "use crate::pooling::Encoder;\npub fn step(logits: &[f32]) {}\n";
+        let bad_host = "use crate::llm::pooling::Encoder;\npub fn step(logits: &[f32]) {}\n";
         let code = scanner::extract_non_test_code(bad_host);
         let lines: Vec<&str> = bad_host.lines().collect();
         let hits = workspace_gates::scan_host_llm_isolation_in_source(&code, "host/bad.rs", &lines);
-        assert!(hits.iter().any(|h| h.contains("crate::pooling")));
+        assert!(hits.iter().any(|h| h.contains("crate::llm")));
         assert!(hits.iter().any(|h| h.contains("logits")));
+    }
+
+    #[test]
+    fn detects_adapter_three_tier_dag_and_glob_violations() {
+        let bad_llm = "use super::*;\nuse crate::composite::TurnOrchestrator;\n";
+        let code = scanner::extract_non_test_code(bad_llm);
+        let hits = workspace_gates::scan_adapter_tier_violations_in_source(
+            &code,
+            "src/adapter/src/llm/bad.rs",
+            &["composite"],
+        );
+        assert!(hits.iter().any(|h| h.contains("use super::*")));
+        assert!(hits.iter().any(|h| h.contains("crate::composite")));
+    }
+
+    #[test]
+    fn liminal_direct_dep_and_adapter_tier_gates_pass_on_workspace() {
+        let root = repo_root();
+        assert!(workspace_gates::check_liminika_liminal_direct_dep_gate(&root).is_empty());
+        assert!(workspace_gates::check_adapter_three_tier_dag(&root).is_empty());
     }
 
     #[test]

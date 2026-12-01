@@ -9,6 +9,7 @@
 
 pub mod equilibrium;
 pub mod integrity;
+pub mod package;
 pub mod pager;
 pub mod path_guard;
 pub mod space_runtime;
@@ -25,6 +26,14 @@ pub use integrity::{
     attach_lmnkc_content_hash, compute_archive_entries_content_hash, compute_lmnkc_content_hash,
     decode_hex_exact, encode_hex_lower, sign_archive_content_hash, sign_lmnkc_container,
     verify_archive_entries_integrity, verify_lmnkc_integrity,
+};
+pub use package::{
+    LMNKP_ALIGN_EXTRA_HEADER_ID, LMNKP_ENTRY_COMPILED, LMNKP_ENTRY_CONTENT_HASH,
+    LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SIGNATURE, LMNKP_ENTRY_SOURCE, LMNKP_ENTRY_SPACE_MAP,
+    LMNKP_MAX_ENTRIES, LMNKP_MAX_NAME_BYTES, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageBuilder,
+    LmnkPackageEntry, LmnkPackageError, LmnkPackageOwned, LmnkPackageView,
+    attach_lmnkp_content_hash, format_package_manifest_json, sign_lmnkp_package,
+    validate_package_entry_name, verify_lmnkp_integrity,
 };
 pub use pager::{
     AnchorPagerConfig, AnchorPagerStats, AnchorSlotEntry, AnchorWorkingSetPager,

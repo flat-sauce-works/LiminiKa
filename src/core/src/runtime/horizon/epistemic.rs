@@ -552,11 +552,30 @@ pub trait EpistemicManifoldOps: RelativeAttractorNode {
 
 impl<T: RelativeAttractorNode + ?Sized> EpistemicManifoldOps for T {}
 
-impl LiminalThresholdState {
+/// Level 4 horizon extension trait adding branchless circuit adaptation and gateway modulation
+/// onto Level 0 [`LiminalThresholdState`] without violating Rust's crate orphan rule.
+pub trait LiminalThresholdHorizonExt {
     /// Branchlessly adapts each channel's dynamic `Liminal` boundary from `ledger` and `horizon`
     /// without heap allocation or data-dependent branches.
+    fn adapt_from_circuit_branchless(
+        &mut self,
+        ledger: &CognitiveTrajectoryLedger,
+        horizon: &EpistemicHorizonReading,
+    );
+
+    /// Branchlessly modulates `frame` in-place with this [`LiminalThresholdState`] and `horizon`:
+    /// enforces the dynamic Fact `Liminal` floor, scales Fact/Logic/Explore sub-head gains,
+    /// and applies channel `7`'s focal phase shift when inside the horizon.
+    fn modulate_gateway_frame_branchless(
+        &self,
+        frame: &mut GatewayFrame,
+        horizon: &EpistemicHorizonReading,
+    );
+}
+
+impl LiminalThresholdHorizonExt for LiminalThresholdState {
     #[inline]
-    pub fn adapt_from_circuit_branchless(
+    fn adapt_from_circuit_branchless(
         &mut self,
         ledger: &CognitiveTrajectoryLedger,
         horizon: &EpistemicHorizonReading,
@@ -677,11 +696,8 @@ impl LiminalThresholdState {
         self.adaptation_epochs = self.adaptation_epochs.wrapping_add(1);
     }
 
-    /// Branchlessly modulates `frame` in-place with this [`LiminalThresholdState`] and `horizon`:
-    /// enforces the dynamic Fact `Liminal` floor, scales Fact/Logic/Explore sub-head gains,
-    /// and applies channel `7`'s focal phase shift when inside the horizon.
     #[inline(always)]
-    pub fn modulate_gateway_frame_branchless(
+    fn modulate_gateway_frame_branchless(
         &self,
         frame: &mut GatewayFrame,
         horizon: &EpistemicHorizonReading,

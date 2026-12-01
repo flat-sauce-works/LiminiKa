@@ -547,7 +547,7 @@ fn dual_track_timeline_records_gop_seeks_zero_forward_and_roundtrips() {
 
 #[test]
 fn dual_track_timeline_persists_composes_and_updates_persona_circuit() {
-    use crate::reflection::{
+    use crate::composite::reflection::{
         AttractorTrajectoryEvaluator, ManifoldReflectionEvaluator, ReflectionPolicy,
         TrajectoryManifoldSnapshot,
     };

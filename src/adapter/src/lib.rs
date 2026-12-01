@@ -1,62 +1,19 @@
 // name: src/adapter/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Model connection, RoPE geometry mapping, and optimization adapter over [`liminika_core`].
+//! Model connection, RoPE geometry mapping, and composite orchestration adapter over
+//! [`liminika_core`].
 //!
-//! Keeps [`liminika_core`] strictly `#![no_std]` and model-agnostic while providing a
-//! unified pure-Rust bridge (with minimal audited cryptographic dependencies) for external
-//! LLM runtimes (Candle, `llama.cpp`, and CLI evaluation harnesses).
+//! Organized into three strictly unidirectional tiers (`host -> llm -> composite`):
+//! - [`host`]: Domain-agnostic host substrate (zero LLM vocabulary).
+//! - [`llm`]: Language-model steering, pooling, corpus recall, and recall strata.
+//! - [`composite`]: Top-level turn orchestration, timeline persistence, and trajectory critique.
 
-use liminika_core::abi::{lmnk_entropy_state_t, lmnk_pointer_trail_t, lmnk_q7_t};
-use liminika_core::drivers::{
-    DISTORTION_DELTA_FLAG_ACTIVE, DISTORTION_DELTA_FLAG_BAKED_PHASE_VALID,
-    EGO_TRIGGER_BASIN_CAPTURE, EGO_TRIGGER_BOUNDARY_STAGNATION, EGO_TRIGGER_INTERNAL_CONFLICT,
-    EGO_TRIGGER_LAYER_DISTORTION, EntropyController, LiminalEgoPreset, LiminalEgoState,
-};
-use liminika_core::foundation::{
-    ACTION_MODE_PHASE_REPULSE, AlignedSlice16, AlignedSlice32, AlignedSliceMut16,
-    AlignedSliceMut32, PhaseSteeringGeometryExt, RopeGeometryDescriptor, RopePairLayout,
-    RopeSteeringTarget, SWAR_SPLAT_BYTE_64, load_q7_words_64, swar_q7_circular_add_x8,
-};
-use liminika_core::liminal::{
-    BitCut8, EpistemicRegime, LMNK_ABI_VERSION_STRING, LMNK_ERR_ALIGNMENT,
-    LMNK_ERR_TOPOLOGY_MISMATCH, LiminalThresholdState, LmnkResult, LmnkStatus, MAX_ATTENTION_HEADS,
-    NUM_STIGMERGIC_GRANULES,
-};
-use liminika_core::runtime::{
-    AdaptiveThresholdPolicy, CAUSAL_AXIS_CONTRADICTION_GUARD, CAUSAL_AXIS_OBJECTIVE_FACT,
-    CAUSAL_AXIS_SUBJECTIVE_PERSONA, CORE_TOPOLOGY, CausalProvenanceReport, CausalProvenanceSignal,
-    Config, CoreStateStack, CoreTelemetryBank, CoreTelemetrySnapshot, DefaultResidualSpilloverSlot,
-    EpistemicHorizonReading, GatewayFrame, GatewayPhaseSteeringExt, GuardPhaseAnchor,
-    HorizonDwellState, HorizonEscalationProvider, HorizonEscalationRequest, HorizonTriggerInput,
-    LMNK_CONTAINER_FLAG_COMPILED_CACHE, LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
-    LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT, LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES,
-    LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_LEDGER_SLOT,
-    LMNK_SECTION_LOGICAL_PFRAMES, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS,
-    LMNK_SECTION_RECALL_METADATA, LMNK_SECTION_RUNTIME_SNAPSHOT, LatentHorizonSlot,
-    LayerDistortionReport, LiminalBoundaryDelta, LiminalTopologyTelemetrySnapshot,
-    LmnkContainerHeader, LmnkContainerView, LmnkSectionInput, ManifoldGatewaySignal,
-    ManifoldProbeBaseline, ObjectiveFact, ROOT_CAUSE_NOMINAL, ROOT_CAUSE_SYSTEM_QOS_THROTTLE,
-    RuntimeContext, SlowLoopTelemetryAdjustment, StigmergicThresholdPolicy, SubjectivePersona,
-    SubstrateGatewayExt, SystemConstraint, TelemetryCapturePolicy, apply_latent_horizon_slots,
-    required_container_byte_len, write_container_sections_to_bytes,
-};
-use liminika_core::stigmergy::{
-    ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA, ATTRACTOR_SLOT_REPULSION,
-    CognitiveCircuitActivation, CognitiveCircuitBankOps, CognitiveTrajectoryLedger,
-    LEDGER_FLAG_COGNITIVE_TRAJECTORY, OverlapDiscoveryReport, PhaseAnchorRecord, PhaseDeltaSlice,
-    RelativeAttractorNode, ResidualAdapterEngine, ResidualScale, SandboxLifecycleEvent,
-    StigmergicActionDecision, StigmergicFragmentEnsembleReport, StigmergicGranuleState,
-    StigmergicReconstitutionReport, StigmergicScaleGranularity, StigmergicSubstrate,
-    StigmergicThresholds, WORKBENCH_LANE_FLAG_REPULSION,
-    evaluate_stigmergic_overlap_and_discovery_words_64,
-};
-
+pub mod composite;
 pub mod host;
-pub mod pooling;
-pub mod reflection;
-pub mod stratum;
+pub mod llm;
 
+pub use composite::*;
 pub use host::*;
 pub use liminika_core::drivers::{
     AnonymousComputePool, ComputeDispatchMask, ComputePoolConfig, ComputePressureRegime,
@@ -90,22 +47,7 @@ pub use liminika_core::runtime::CompositeStepInput;
 pub use liminika_core::stigmergy::{
     CorePrimitiveState, WorkbenchLanePlacement, WorkbenchPreset, WorkbenchSlotSpec,
 };
-pub use pooling::*;
-pub use reflection::*;
-pub use stratum::*;
-
-pub mod corpus_recall;
-mod corpus_recall_cache;
-pub mod model_adapter;
-pub mod package;
-pub mod timeline;
-pub mod turn_orchestrator;
-
-pub use corpus_recall::*;
-pub use model_adapter::*;
-pub use package::*;
-pub use timeline::*;
-pub use turn_orchestrator::*;
+pub use llm::*;
 
 #[cfg(test)]
 mod tests;

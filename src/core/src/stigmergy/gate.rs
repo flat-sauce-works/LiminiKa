@@ -247,6 +247,28 @@ impl PhaseSteeringEngine {
             max_rad,
         )
     }
+
+    /// Boundary-checked wrapper performing the internal `Lacuna` cut inside `liminika-core`
+    /// before delegating to [`Self::apply_phase_steering_for_geometry_safe_active`].
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if geometry or slice lengths are invalid.
+    #[inline(always)]
+    pub fn apply_phase_steering_for_geometry_checked<G: RopeSteeringTarget + ?Sized>(
+        &self,
+        geometry: &G,
+        tensor: &mut AlignedSliceMut32<'_, f32>,
+        phase_deltas: AlignedSlice16<'_, PhaseQ7>,
+        max_rad: f32,
+    ) -> LmnkResult<()> {
+        let Some(active_q7) = crate::liminal::Scoped::from_boundary(PhaseDeltaSlice(phase_deltas))
+            .cut_by_lacuna(max_rad.is_finite() && max_rad > 0.0, max_rad, 0.0)
+            .into_active()
+        else {
+            return Ok(());
+        };
+        self.apply_phase_steering_for_geometry_safe_active(geometry, tensor, active_q7, max_rad)
+    }
 }
 
 /// Blanket extension trait adding [`Indivisible<Active, PhaseDeltaSlice<'_>>`] gated RoPE
@@ -411,6 +433,36 @@ impl ResidualAdapterEngine {
             gain_vec,
             scale_factor.as_ref().0,
         )
+    }
+
+    /// Boundary-checked Rank-1 residual injection performing the internal `Lacuna` cut inside
+    /// `liminika-core` before delegating to [`Self::eval_rank1_slices_fused_active`].
+    ///
+    /// Returns `Ok(())` as a zero-aperture no-op when `scale_factor == 0.0` and rejects
+    /// non-finite `scale_factor` with [`LMNK_ERR_INVALID_ARGUMENT`].
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] on non-finite `scale_factor` or slice mismatch.
+    #[inline(always)]
+    pub fn eval_rank1_slices_fused_checked(
+        &self,
+        y_inout: &mut AlignedSliceMut32<'_, f32>,
+        x_in: &AlignedSlice32<'_, f32>,
+        u_vec: &AlignedSlice32<'_, f32>,
+        v_vec: &AlignedSlice32<'_, f32>,
+        gain_vec: Option<&AlignedSlice32<'_, f32>>,
+        scale_factor: f32,
+    ) -> LmnkResult<()> {
+        let active_scale = match crate::liminal::Scoped::from_boundary(ResidualScale(scale_factor))
+            .cut_by_lacuna(scale_factor != 0.0, scale_factor, 0.0)
+        {
+            crate::liminal::ScopedCut::Bottom(_) => return Err(LMNK_ERR_INVALID_ARGUMENT),
+            cut => match cut.into_active() {
+                Some(active) => active,
+                None => return Ok(()),
+            },
+        };
+        self.eval_rank1_slices_fused_active(y_inout, x_in, u_vec, v_vec, gain_vec, active_scale)
     }
 
     /// Applies a binary persona phase modulation patch (`patch_data`) onto this engine's scale factor.

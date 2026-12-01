@@ -37,11 +37,46 @@ const RETIRED_LEGACY_PATHS: &[&str] = &[
 ];
 
 const REQUIRED_CANONICAL_PATHS: &[&str] = &[
+    "liminal.rs",
     "foundation/phase_ops/mod.rs",
     "stigmergy/substrate/mod.rs",
     "stigmergy/anchor/mod.rs",
     "runtime/topology.rs",
 ];
+
+const LIMINAL_CRATE_BANNED_LLM_IDENTS: &[&str] = &[
+    "RuntimeConfig",
+    "MAX_ATTENTION_HEADS",
+    "HEADS_PER_STIGMERGIC_GRANULE",
+    "THRESHOLD_KV_PHASE_CACHE",
+    "THRESHOLD_SUBHEAD_ROUTING",
+    "THRESHOLD_RANK1_RESIDUAL",
+];
+
+const LIMINAL_CRATE_BANNED_LLM_TOKENS: &[&str] = &[
+    "candle",
+    "tokenizer",
+    "tokenizers",
+    "prompt",
+    "prompts",
+    "logit",
+    "logits",
+    "vocab",
+    "rotary",
+    "rope",
+    "phi4",
+    "phi3",
+    "gguf",
+    "safetensors",
+];
+
+fn liminal_src_dir(core_src: &Path) -> std::path::PathBuf {
+    core_src
+        .parent()
+        .and_then(Path::parent)
+        .map(|src_root| src_root.join("liminal/src"))
+        .unwrap_or_else(|| core_src.join("../liminal/src"))
+}
 
 /// Banned legacy declared-identifier tokens in `liminika-core`.
 pub const BANNED_LEGACY_DECL_TOKENS: &[&str] = &[
@@ -261,85 +296,143 @@ fn format_hit(label: &str, file: &Path, text: &str, offset: usize) -> String {
 
 fn check_dag_and_axiom_rules(core_src: &Path) -> Vec<String> {
     let mut violations = Vec::new();
+    let liminal_src = liminal_src_dir(core_src);
 
-    let mut run_rule = |label: &str, sub: &str, finder: &dyn Fn(&str) -> Vec<usize>| {
-        let sub_path = core_src.join(sub);
-        let rs_files = if sub_path.is_file() {
-            vec![sub_path.clone()]
-        } else if sub_path.is_dir() {
-            walk_rs_files(&sub_path)
-        } else {
-            Vec::new()
-        };
-        if rs_files.is_empty() {
-            violations.push(format!(
-                "{label}: path {} is missing or contains no .rs files",
-                sub_path.to_string_lossy().replace('\\', "/")
-            ));
-            return;
-        }
-        for rs_file in rs_files {
-            let text = fs::read_to_string(&rs_file).expect("read rs file");
-            for offset in finder(&text) {
-                violations.push(format_hit(label, &rs_file, &text, offset));
+    let mut run_rule_at =
+        |base: &Path, label: &str, sub: &str, finder: &dyn Fn(&str) -> Vec<usize>| {
+            let sub_path = if sub.is_empty() {
+                base.to_path_buf()
+            } else {
+                base.join(sub)
+            };
+            let rs_files = if sub_path.is_file() {
+                vec![sub_path.clone()]
+            } else if sub_path.is_dir() {
+                walk_rs_files(&sub_path)
+            } else {
+                Vec::new()
+            };
+            if rs_files.is_empty() {
+                violations.push(format!(
+                    "{label}: path {} is missing or contains no .rs files",
+                    sub_path.to_string_lossy().replace('\\', "/")
+                ));
+                return;
             }
-        }
-    };
+            for rs_file in rs_files {
+                let text = fs::read_to_string(&rs_file).expect("read rs file");
+                for offset in finder(&text) {
+                    violations.push(format_hit(label, &rs_file, &text, offset));
+                }
+            }
+        };
 
-    run_rule("Lv.0 liminal -> Lv.1..4", "liminal", &|t| {
-        find_prefixed_module_refs(
-            t,
-            "crate::",
-            true,
-            &["foundation", "stigmergy", "drivers", "runtime"],
-        )
-    });
-    run_rule("Lv.1 foundation -> Lv.2..4", "foundation", &|t| {
+    run_rule_at(
+        &liminal_src,
+        "Lv.0 liminika-liminal -> liminika-core",
+        "",
+        &|t| {
+            iter_idents(&extract_non_test_code(t))
+                .into_iter()
+                .filter(|(_, w)| *w == "liminika_core")
+                .map(|(off, _)| off)
+                .collect()
+        },
+    );
+    run_rule_at(
+        &liminal_src,
+        "Lv.0 liminika-liminal LLM vocabulary ban",
+        "",
+        &|t| {
+            let code = extract_non_test_code(t);
+            let mut hits = Vec::new();
+            for (off, ident) in iter_idents(&code) {
+                if LIMINAL_CRATE_BANNED_LLM_IDENTS.contains(&ident) {
+                    hits.push(off);
+                    continue;
+                }
+                let lower = ident.to_ascii_lowercase();
+                if lower.starts_with("lmnk_err_") {
+                    continue;
+                }
+                if crate::scanner::split_ident_tokens(ident)
+                    .iter()
+                    .any(|tok| LIMINAL_CRATE_BANNED_LLM_TOKENS.contains(&tok.as_str()))
+                {
+                    hits.push(off);
+                }
+            }
+            hits
+        },
+    );
+    run_rule_at(
+        core_src,
+        "Lv.0 core/liminal.rs -> Lv.1..4",
+        "liminal.rs",
+        &|t| {
+            find_prefixed_module_refs(
+                t,
+                "crate::",
+                true,
+                &["foundation", "stigmergy", "drivers", "runtime"],
+            )
+        },
+    );
+    run_rule_at(core_src, "Lv.1 foundation -> Lv.2..4", "foundation", &|t| {
         find_prefixed_module_refs(t, "crate::", true, &["stigmergy", "drivers", "runtime"])
     });
-    run_rule(
+    run_rule_at(
+        core_src,
         "Lv.1 foundation -> liminal::axiom / Scoped",
         "foundation",
         &find_foundation_axiom_refs,
     );
-    run_rule("Lv.0 liminal/axiom -> bitcut", "liminal/axiom", &|t| {
-        iter_idents(t)
-            .into_iter()
-            .filter(|(_, w)| AXIOM_BITCUT_WORDS.contains(w))
-            .map(|(off, _)| off)
-            .collect()
-    });
-    run_rule("Lv.2 stigmergy -> Lv.3..4", "stigmergy", &|t| {
+    run_rule_at(
+        &liminal_src,
+        "Lv.0 liminal/axiom -> bitcut",
+        "axiom",
+        &|t| {
+            iter_idents(t)
+                .into_iter()
+                .filter(|(_, w)| AXIOM_BITCUT_WORDS.contains(w))
+                .map(|(off, _)| off)
+                .collect()
+        },
+    );
+    run_rule_at(core_src, "Lv.2 stigmergy -> Lv.3..4", "stigmergy", &|t| {
         find_prefixed_module_refs(t, "crate::", true, &["drivers", "runtime"])
     });
-    run_rule("Lv.3 drivers -> Lv.4", "drivers", &|t| {
+    run_rule_at(core_src, "Lv.3 drivers -> Lv.4", "drivers", &|t| {
         find_prefixed_module_refs(t, "crate::", true, &["runtime"])
     });
     for &(src_driver, dst_driver) in DRIVER_ISOLATION_PAIRS {
         let label = format!("drivers/{src_driver} -> drivers/{dst_driver}");
         let sub = format!("drivers/{src_driver}");
-        run_rule(&label, &sub, &|t| {
+        run_rule_at(core_src, &label, &sub, &|t| {
             scan_driver_isolation_in_source(t, dst_driver)
         });
     }
-    run_rule(
+    run_rule_at(
+        &liminal_src,
         "Lv.0 axiom/cut -> axiom/lacuna",
-        "liminal/axiom/cut.rs",
+        "axiom/cut.rs",
         &|t| find_case_insensitive_substring(t, "lacuna"),
     );
-    run_rule(
+    run_rule_at(
+        &liminal_src,
         "Lv.0 axiom/lacuna -> axiom/cut",
-        "liminal/axiom/lacuna.rs",
+        "axiom/lacuna.rs",
         &find_lacuna_cut_refs,
     );
 
     violations
 }
 
-/// Verifies `AbstractDomain` open trait contract and unconstrained `Indivisible<C, T>`.
+/// Verifies `AbstractDomain` open trait contract, unconstrained `Indivisible<C, T>`, and
+/// `Indivisible<Unmarked, T>` non-cuttable axiom purity.
 pub fn check_abstract_domain_invariant(core_src: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    let cut_rs = core_src.join("liminal/axiom/cut.rs");
+    let cut_rs = liminal_src_dir(core_src).join("axiom/cut.rs");
     let cut_display = cut_rs.to_string_lossy().replace('\\', "/");
     if !cut_rs.is_file() {
         return vec![format!("AbstractDomain check: missing {cut_display}")];
@@ -353,6 +446,21 @@ pub fn check_abstract_domain_invariant(core_src: &Path) -> Vec<String> {
     if !text.contains("pub const fn domain_id(&self) -> &'static str") {
         violations.push(format!(
             "AbstractDomain missing `Indivisible::domain_id` in {cut_display}"
+        ));
+    }
+    if text.contains("impl Cuttable for Unmarked") {
+        violations.push(format!(
+            "Unmarked axiom violation: `Unmarked` must NOT implement `Cuttable` ({cut_display})"
+        ));
+    }
+    if !text.contains("impl IndivisiblePhase for Unmarked") {
+        violations.push(format!(
+            "Unmarked axiom violation: missing `impl IndivisiblePhase for Unmarked` ({cut_display})"
+        ));
+    }
+    if !text.contains("pub fn interpret_from_delta(self) -> Scoped<FromDelta, T>") {
+        violations.push(format!(
+            "Unmarked axiom violation: missing `Indivisible<Unmarked, T>::interpret_from_delta` ({cut_display})"
         ));
     }
     match text.find("pub struct Indivisible<") {
@@ -599,7 +707,8 @@ pub fn scan_vocabulary_ownership_in_source(source: &str, rel_path: &str) -> Vec<
     violations
 }
 
-/// Verifies vocabulary ownership across all non-test production files in `liminika-core`.
+/// Verifies vocabulary ownership across all non-test production files in `liminika-core`
+/// and `liminika-liminal`.
 pub fn check_vocabulary_ownership(core_src: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for rs_file in walk_rs_files(core_src) {
@@ -609,6 +718,17 @@ pub fn check_vocabulary_ownership(core_src: &Path) -> Vec<String> {
         let rel = rel_posix(core_src, &rs_file);
         let source = fs::read_to_string(&rs_file).expect("read rs file");
         violations.extend(scan_vocabulary_ownership_in_source(&source, &rel));
+    }
+    let liminal_src = liminal_src_dir(core_src);
+    if liminal_src.is_dir() {
+        for rs_file in walk_rs_files(&liminal_src) {
+            if is_test_path(&rs_file) {
+                continue;
+            }
+            let rel = format!("liminal/{}", rel_posix(&liminal_src, &rs_file));
+            let source = fs::read_to_string(&rs_file).expect("read liminal rs file");
+            violations.extend(scan_vocabulary_ownership_in_source(&source, &rel));
+        }
     }
     violations
 }
@@ -691,7 +811,7 @@ pub fn check_xtask_zero_external_deps(repo_root: &Path) -> Vec<String> {
                 continue;
             };
             let dep = key.trim();
-            if dep != "liminika-core" || !val.contains("path") {
+            if !matches!(dep, "liminika-core" | "liminika-liminal") || !val.contains("path") {
                 violations.push(format!(
                     "xtask zero-external-dep invariant: xtask/Cargo.toml:{lineno}: \
                      disallowed dependency `{dep}`"
@@ -730,6 +850,25 @@ pub fn run_core_checks(core_src: &Path) -> Vec<String> {
             violations.push(format!(
                 "Missing required canonical path: {}",
                 canon.to_string_lossy().replace('\\', "/")
+            ));
+        }
+    }
+    if core_src.join("liminal").is_dir() {
+        violations.push(format!(
+            "Deprecated inline liminal directory exists: {}",
+            core_src
+                .join("liminal")
+                .to_string_lossy()
+                .replace('\\', "/")
+        ));
+    }
+    let liminal_src = liminal_src_dir(core_src);
+    for rel in ["lib.rs", "axiom/mod.rs", "axiom/cut.rs", "axiom/lacuna.rs"] {
+        let p = liminal_src.join(rel);
+        if !p.is_file() {
+            violations.push(format!(
+                "Missing required liminika-liminal file: {}",
+                p.to_string_lossy().replace('\\', "/")
             ));
         }
     }

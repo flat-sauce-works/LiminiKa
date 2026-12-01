@@ -30,7 +30,9 @@ use crate::runtime::gateway::{
     CausalProvenanceSignal, GatewayFrame, GatewayPhaseSteeringExt, ManifoldGatewaySignal,
     ManifoldProbeBaseline, SubstrateGatewayExt, SystemConstraintSignal,
 };
-use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
+use crate::runtime::horizon::{
+    EpistemicHorizonReading, HorizonDwellState, LiminalThresholdHorizonExt,
+};
 use crate::runtime::telemetry::{CoreTelemetryBank, TelemetryCapturePolicy};
 use crate::stigmergy::{
     CognitiveTrajectoryLedger, CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY, MAX_PHASE_ANCHORS,

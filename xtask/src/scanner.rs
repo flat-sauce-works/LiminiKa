@@ -48,14 +48,6 @@ pub fn walk_rs_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Recursively collects all `.py` files under `dir` (skipping `__pycache__`), sorted by POSIX path.
-pub fn walk_py_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    walk_ext_recursive(dir, "py", true, &mut out);
-    out.sort_by_key(|a| rel_posix(dir, a));
-    out
-}
-
 fn walk_ext_recursive(dir: &Path, ext: &str, skip_pycache: bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;

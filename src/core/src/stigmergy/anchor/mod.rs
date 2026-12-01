@@ -825,6 +825,20 @@ impl PhaseAnchorRecord {
         mass
     }
 
+    /// Absorbs an interior-grounded 64-head sample profile slice into this centroid, sealing the
+    /// `Grounded` typestate transition inside `liminika-core`.
+    #[inline]
+    pub fn absorb_sample_profile_64(
+        &mut self,
+        sample_phases: &[PhaseQ7; MAX_ATTENTION_HEADS],
+        sample_energy: f32,
+    ) -> f32 {
+        self.absorb_sample_point_64(
+            Scoped::interior(PhaseProfileRef64(sample_phases)).into_grounded(),
+            sample_energy,
+        )
+    }
+
     /// Non-generic [`Indivisible<Grounded, _>`] closure constructor crystallizing a verified phase
     /// profile into a CRC32-stamped I-Frame [`PhaseAnchorRecord`].
     #[inline(always)]

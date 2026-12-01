@@ -89,9 +89,12 @@ fn test_core_topology_matrix_and_filesystem_dag_parity() {
     layer_dirs.sort();
     assert_eq!(
         layer_dirs,
-        vec!["drivers", "foundation", "liminal", "runtime", "stigmergy"]
+        vec!["drivers", "foundation", "runtime", "stigmergy"]
     );
-    assert_eq!(layer_dirs.len(), usize::from(CORE_TOPOLOGY.layer_count));
+    let liminal_src = core_root.join("../liminal/src");
+    assert!(liminal_src.join("axiom/cut.rs").is_file());
+    assert!(liminal_src.join("axiom/lacuna.rs").is_file());
+    assert_eq!(layer_dirs.len() + 1, usize::from(CORE_TOPOLOGY.layer_count));
     assert!(core_src.join("stigmergy/anchor/mod.rs").is_file());
     assert!(core_src.join("drivers/envelope/mod.rs").is_file());
     assert!(core_src.join("runtime/topology.rs").is_file());
