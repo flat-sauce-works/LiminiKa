@@ -4,7 +4,7 @@
 
 > **境界（Limina）を超え、非実体（non-real entities）と繋がるためのローカルLLM長期対話コアエンジン & DSL**
 
-[![Status: Experimental WIP (v0.4.0)](https://img.shields.io/badge/Status-Experimental%20WIP%20%28v0.4.0%29-orange.svg)](#現在の状況と評価ハイライト-current-status-and-evaluation-highlights)
+[![Status: Experimental WIP (v0.6.0)](https://img.shields.io/badge/Status-Experimental%20WIP%20%28v0.6.0%29-orange.svg)](#現在の状況と評価ハイライト-current-status-and-evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#アーキテクチャ概要-architecture-at-a-glance)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
@@ -12,7 +12,7 @@
 **LiminiKa** は、小規模なローカル環境（目標：VRAM 2〜4 GB）でキャラクターペルソナとの長期対話を行うための、コアエンジンと宣言的 DSL です。ベース重みを書き換える代わりに、潜在位相場を外部から操作し（RoPE 位相ステアリング、ランク 1 アダプタ、サブヘッドルーティング）、記憶をコンパクトで可搬なコンテナに保持します。
 
 > [!WARNING]
-> **Pre-1.0 の実験的プロトタイプです。** 以下の API・フォーマット・結果は `v0.4.0` 時点のものであり、予告なく変更される場合があります。また、継続的な保守や更新を約束するものではありません。実用製品ではなく、個人の実験としてご覧ください。
+> **Pre-1.0 の実験的プロトタイプです。** 以下の API・フォーマット・結果は `v0.6.0` 時点のものであり、予告なく変更される場合があります。また、継続的な保守や更新を約束するものではありません。実用製品ではなく、個人の実験としてご覧ください。
 
 ---
 
@@ -26,12 +26,12 @@ flowchart LR
         BYP["Unobserved and SelfRef bypass"]
     end
     subgraph LIM["liminal boundary gates"]
-        AX["liminal/axiom: seal and rescope"]
+        AX["liminika-liminal: axiom, BitCut and BoundaryPulse"]
         RT["Container view, Spine and Envelope"]
     end
     subgraph CON["Concrete Excited State (high-cost)"]
         ACT["Active RoPE and Rank-1 engines"]
-        EGO["Ego: intentional P-Frame deviation"]
+        EGO["Ego: symmetry breaking and tension"]
         EXT["Exterior: isolated sandbox lanes"]
     end
     FND -.->|"pure kernel supply"| ACT
@@ -42,11 +42,11 @@ flowchart LR
     AX <-->|"isolate and settle"| EXT
 ```
 
-- **5 層単方向 DAG と `#![no_std]` コア**：`liminika-core`（Rust Edition 2024、MSRV `1.100.0`）は `liminal || foundation -> stigmergy -> drivers -> runtime` の単方向依存を厳守し、Hot Path のゼロアロケーション、`wasm32-unknown-unknown` 互換性、および `cargo xtask` による静的アーキテクチャ検証を備えます。
-- **2 つのプリミティブ × 3 つの隔離ドライバ**：`Liminal`（境界型と 4 状態 `Lacuna`）および `Stigmergy`（8 レーン作業基板と結晶化アンカー）が、互いに隔離された 3 つのドライバ — `Spine`（機械的反射と全トークンバイパス）、`Envelope`（不変の生存上下限、ホストピン下限、収縮制御、オンライン基準圧 EMA）、`Ego`（一貫した意図的 P-Frame 逸脱） — と組み合わさります。
-- **コンパクトな C-ABI (`v0.4.0` / `0x0000_0400`)**：[`include/liminika/`](./include/liminika/) に 27 本の `lmnk_*` 関数を定義し、`0 void*`（`float*` 専用テンソルカーネル）、`LMNK_NODISCARD`、双方向 `struct_size` 検証、Strict Provenance 対応のアリーナ添字 `Rank1Descriptor`、および `RuntimeContext = 5,184 B`（`align(64)`、`!needs_drop`）を保証します。
-- **手動チューニング不要の自動想起較正（ゼロ・ノブ）と 2 層 Guard**：`liminika-adapter` は `RecallEnvelopeBounds`、自動層選定（`--layer-mask=auto`）、24 多言語プローブによる起動時較正、2 層 Guard（矛盾・禁止出力の抑制）、および VLM 評価時の `[IMG]` トークン除外マスクを提供します。
-- **コンテナスタックと暗号整合性**：`.lmnk`（宣言的 DSL）→ `.lmnkc`（64 B アライン済みキャッシュ、形式 `v2`）→ `.lmnkp`（64 B アラインの非圧縮 Store ZIP パッケージ）に加え、SHA-256（`0xFF01` / `integrity.sha256`）および Ed25519（`0xFF02` / `signature.ed25519`）署名・検証を `liminika-adapter` と `liminika-cli` へ隔離実装しています。
+- **単方向 5 クレート構成と `#![no_std]` コア**：`liminika-liminal`（ゼロ依存 `#![no_std]` `#![forbid(unsafe_code)]` 境界公理クレート）→ `liminika-core`（`#![no_std]` 5 層単方向 DAG：`liminal` → `foundation` → `stigmergy` → `drivers` → `runtime`、Hot Path ゼロアロケーション、`wasm32-unknown-unknown` 互換）→ `liminika-adapter`（`host/` → `llm/` → `composite/` 3 層）→ `liminika-cli`、および並列のゼロ依存 `liminika-dsl` と内部ツール `xtask` で構成されます。
+- **2 つのプリミティブ × 3 つの隔離ドライバ**：`Liminal`（境界型状態、4 状態 `Lacuna`、`BoundaryPulse`、`LiminalSpaceMap`）および `Stigmergy`（8 レーン作業基板と結晶化アンカー）が、互いに隔離された 3 つのドライバ — `Spine`（機械的反射と全トークンバイパス）、`Ego`（`DistortionTension` 下での常在 `EgoSymmetryConfig` 対称性破り）、`Envelope`（不変の生存上下限、ホストピン下限、収縮制御、オンライン基準圧 EMA） — と組み合わさります。
+- **コンパクトな C-ABI (`v0.6.0` / `0x0000_0600`)**：[`include/liminika/`](./include/liminika/) に **33 本**の `lmnk_*` 関数（`CompositeSpaceBoard` 調停および非飽和 16 スロット Q7/Q15 位相合成 `lmnk_compose_signed_slots_16x64` を含む）と **161 定数**（24 マクロ接頭辞）を定義し、`0 void*`（`float*` 専用テンソルカーネル）、`LMNK_NODISCARD`、双方向 `struct_size` 検証、Strict Provenance 対応 `ArenaSpan` 記述子、`RuntimeContext = 4,224 B`（`66 CL`、`align(64)`、`!needs_drop`）、および `CORE_TOPOLOGY = 0xB8B667A4` を保証します。
+- **複合空間、ゼロ・ノブ想起較正と 2 層 Guard**：`CompositeSpaceBoard` が単調 `RESTRICT_*` テイント伝播と外部 I/O 射影の fail-closed 遮断を担い、`liminika-adapter` が `RecallEnvelopeBounds`、自動層選定（`--layer-mask=auto`）、24 多言語プローブによる起動時較正、2 層 Guard、および VLM 評価時の `[IMG]` トークン除外マスクを提供します。
+- **5 拡張子コンテナ群と `.lmnkp` 隔離**：`.lmnk`（宣言的 DSL）→ `.lmnkc`（64 B アライン済みキャッシュ）／`.lmnkd`（不変データ）／`.lmnkl`（ローカル差分）→ `.lmnkp`（64 B アラインの非圧縮 Store ZIP パッケージ）の 5 拡張子体系を採用し、`.lmnkp` へのローカル専用データの混入を二重に拒否します（`liminika pack --detach-local`）します。SHA-256（`0xFF01` / `integrity.sha256`）および Ed25519（`0xFF02` / `signature.ed25519`）署名・検証は `liminika-adapter::host` と `liminika-cli` へ隔離実装しています。
 
 `cargo xtask` により自動生成されたライブ構成図と仕様の全体像は [`docs/architecture/overview.md`](./docs/architecture/overview.md) を参照してください。
 
@@ -54,24 +54,42 @@ flowchart LR
 
 ## LiminiKa DSL
 
-**現在実装されている構文**（[`examples/dsl/limina_poc.lmnk`](./examples/dsl/limina_poc.lmnk)、`liminika check` で検証済み）：
+**複合空間 `space` 構文**（[`examples/dsl/composite_demo.lmnk`](./examples/dsl/composite_demo.lmnk)、`liminika check` で検証・`liminika pack --detach-local` でパッケージ化）：
 
 ```text
-// name: examples/dsl/limina_poc.lmnk
+// name: examples/dsl/composite_demo.lmnk
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-persona Limina extends "presets/persona/limina_base" {
-    attractors {
-        attract "presets/knowledge/core_baseline.lmnk" @ 0.8
-    }
-}
+space answer {
+    kind = composite | source | sink
+    weight = 1.0
 
-session DesktopAssistant using Limina {
-    mode = creative_exploration
+    space llm {
+        kind = neural | source | sink
+        weight = 1.0
+    }
+
+    space db_fact {
+        kind = source
+        restrict = immutable
+        weight = 1.0
+    }
+
+    space web_search {
+        kind = external_io | source | sink
+        weight = 1.0
+    }
+
+    space history_local {
+        kind = source | sink | mutable
+        restrict = private
+        overlay = db_fact
+        weight = 1.0
+    }
 }
 ```
 
-`liminika-dsl` は `target`、`persona`（`attract` / `repel`）、`session` 宣言をパース・検証します（[`docs/architecture/dsl_spec.md`](./docs/architecture/dsl_spec.md)）。DSL から `.lmnkc` / `.lmnkp` への直接コンパイルはまだ未実装であり、現在は `liminika bake` でコンテナを生成します。
+`liminika-dsl` は `space` ツリー（128 B の `LiminalSpaceMap` 記述子および Mermaid 図へコンパイル可能）に加え、`target`、`persona`（`attract` / `repel`）、`session` 宣言をパース・検証します（[`examples/dsl/limina_poc.lmnk`](./examples/dsl/limina_poc.lmnk) および [`docs/architecture/dsl_spec.md`](./docs/architecture/dsl_spec.md)）。
 
 ---
 
@@ -80,37 +98,39 @@ session DesktopAssistant using Limina {
 必要環境：Rust **1.100.0 以上**（Edition 2024）。ネイティブ C-ABI 検証には CMake >= 3.18 と C11 / C++20 コンパイラ（Windows では `vcvars64.bat`）が必要です。
 
 ```bash
-# Rust ワークスペースのテスト、#![no_std] ビルド、アーキテクチャゲート、DSL スモークテスト
+# Rust ワークスペースのテスト、#![no_std] ビルド、アーキテクチャゲート、DSL 検証
 cargo test --locked --workspace
+cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 cargo xtask --check
-cargo run --locked -p liminika-cli -- check examples/dsl/limina_poc.lmnk
+cargo run --locked -p liminika-cli -- check examples/dsl/composite_demo.lmnk
 ```
 
 ```bash
+# ワンコマンド LF / SPDX / rustfmt / clang-format 自動整形（読み取り専用確認は `--fix --check`）
+cargo xtask --fix
+
 # ネイティブ C11 / C++20 ビルドと CTest
 cargo build --locked --release -p liminika-core
 cmake -B build -S . && cmake --build build --config Release && ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-Miri Strict Provenance、`wasm32-unknown-unknown`、AVX2+FMA、CLI 署名／検証、およびローカル GPU 評価（`examples/candle_eval/`）の手順は [`docs/dev/getting_started.md`](./docs/dev/getting_started.md) と [`docs/dev/testing.md`](./docs/dev/testing.md) を参照してください。
+Miri Strict Provenance（7/7 ターゲット）、`wasm32-unknown-unknown`、AVX2+FMA、3 層 CI（`ci.yml` + `autofix.yml`）、CLI パッケージ化／署名検証、およびローカル GPU 評価（`examples/candle_eval/`）の手順は [`docs/dev/getting_started.md`](./docs/dev/getting_started.md) と [`docs/dev/testing.md`](./docs/dev/testing.md) を参照してください。
 
 ---
 
 ## 現在の状況と評価ハイライト (Current Status and Evaluation Highlights)
 
-- **`v0.4.0` で動作するもの**：`#![no_std]` コア、27 本の C-ABI（`0x0000_0400`）、署名対応 `.lmnkc` / `.lmnkp` コンテナ（`keygen`/`sign`/`verify`/`inspect`）、`.lmnk` DSL 検証器、`cargo xtask` 検証、CMake / CTest、および Miri Strict Provenance（`UB = 0`）。
-- **コアマイクロベンチマーク（Ryzen 5 7600、コア固定）**：`evaluate_adaptive_compute_and_gop_budget` `2.57 ns`（`389.06 Melem/s`）、`eval_stateful_normal_mode` `4.28 ns`、`eval_surrogate_and_step_fused` `31.68 ns`、`apply_phase_steering_256b_tensor_tile/128x64` `274.61 ns`（`111.13 GiB/s`）、`online_toroidal_centroid_merge_and_prune_8centroids_64h` `249.67 ns`。
+- **`v0.6.0` で動作するもの**：`#![no_std]` `liminika-liminal` + `liminika-core`、33 本の C-ABI（`0x0000_0600`）、署名対応 `.lmnkc` / `.lmnkp` コンテナ（`pack`/`bake`/`rebake`/`keygen`/`sign`/`verify`/`inspect`）、複合空間 `space` DSL コンパイラ、ゼロ依存 `cargo xtask` 検証＆自動整形、CMake / CTest、および Miri Strict Provenance（7/7 ターゲット、`UB = 0`）。
+- **コアマイクロベンチマーク（Ryzen 5 7600、コア固定、`target-cpu=native`）**：`evaluate_adaptive_compute_and_gop_budget` `2.27 ns`（`441.00 Melem/s`）、`eval_stateful_normal_mode` `4.39 ns`、`eval_surrogate_and_step_fused` `33.45 ns`、`apply_phase_steering_256b_tensor_tile/128x64` `286.85 ns`（`106.39 GiB/s`）、`online_toroidal_centroid_merge_and_prune_8centroids_64h` `245.36 ns`、および `PhaseSteering_LMNK_Container` ゼロコピー `.lmnkc` ステアリング `299.03 ns`（`102.05 GiB/s`）。
 - **ローカル GPU 評価ハイライト（RTX 4070 12 GB、`Q4_K`、自動層選定 `--layer-mask=auto`）**：
 
-| モデル・評価スイート | 実測ハイライト |
+| モデル・評価スイート | 実測ハイライト (`v0.6.0`) |
 | :--- | :--- |
-| **`Phi-4-mini-instruct`**（動的コーパス併用ハイブリッドデコード & 8 ターン） | デコード速度 `50.61 tok/s`（Vanilla `52.70 tok/s` 比 `0.960x`）、全トークンバイパス率 `57.2%`、禁止語出現率 `15.6% -> 6.2%`、OOD 染み出し `0.0%`。8 ターン永続 KV では期待ヒット率 `66.7%`、禁止語出現率 `0.0%`、全トークンバイパス率 `70.6%`。 |
-| **`Phi-4-mini-instruct`**（長文蒸留 & コールド再起動） | `25,615` トークンを処理し生アクティベーション `7,204.2 MiB` を破棄して `24,576 B` の `.lmnkc` に集約（チャンク prefill `KL = 0.000000`）。KV なしコールド再起動でも `SelfRef 2/2` を復元し、OOD `KL = 0.000000`・ビット一致 `.lmnkp` を確認。 |
-| **`Ministral-3-3B-Instruct-2512`**（手動調整なし 英語 / 日本語） | 拡張英語：OOD 非干渉 `100%`（`18/18`、`KL = 0.000000`）、Guard による禁止語出現率 `50.0% -> 38.6%`。日本語：`SELF_REF` ヒット `75.0%`（`6/8`）、`EXTERIOR` 隔離 `100%`（`8/8`）、OOD 非干渉 `100%`（`6/6`、`KL = 0.000000`）。 |
-| **`Ministral-3-3B-Instruct-2512`**（VLM・Pixtral ViT） | 視覚スモークテスト `3/3` 通過、画像クエリでの OOD ドリフトゼロ（`KL = 0.000000`）、テキストのみ対 画像 KV 保持ターン間の境界指標 `100%` 一致。 |
-
-- **開発中の課題**：`.lmnk` DSL からコンテナへの直接コンパイル、およびさらなるマルチモデル評価カバレッジの拡大。
+| **`Phi-4-mini-instruct`**（4 軸物理・Step 2・8 ターン） | 4 軸 Guard `dLP_hyb<=0 = 87.0%`（`sem_forb 32.6% -> 17.4%`）、OOD 非干渉 `96.0%`、パーティション分離 `100%`。Step 2 ハイブリッドデコードは `47.31 tok/s`（Vanilla `49.67 tok/s` 比 `0.953x` / E2E `0.964x`）、全トークンバイパス率 `57.9%`、OOD 染み出し `0.0%`。8 ターン永続 KV は期待ヒット率 `66.7%`、禁止語 `0.0%`、全トークンバイパス率 `65.5%`。 |
+| **`Phi-4-mini-instruct`**（長文蒸留・コールド再起動・複合空間） | `25,615` トークンを `107.34 s` で処理し生アクティベーション `7,204.2 MiB` を破棄して `24,576 B` の `.lmnkc` に集約（チャンク prefill `KL = 0.000000`、動的 RoPE `1,206.2 tok/s`）。KV なしコールド再起動でも `SelfRef 2/2` を復元し、OOD `KL = 0.000000`・ビット一致 `2,054 B` `.lmnkp` を確認。複合空間デモも全 Egress/Ephemeral ガード通過・OOD `KL = 0.000000`。 |
+| **`Ministral-3-3B-Instruct-2512`**（手動調整なし 英語 / 拡張英語 / 日本語 / 複合空間） | 英語 Guard `dLP_hyb<=0 = 67.4%`（`sem_forb 54.3% -> 45.7%`）。拡張英語は OOD 非干渉 `100%`（`18/18`、`KL = 0.000000`）、Guard `dLP_hyb<=0 = 77.1%`（`DIRECT 69.6% -> 43.5%`）。日本語は `SELF_REF` `75.0%`、`EXTERIOR` 隔離 `100%`、OOD `100%`（`KL = 0.000000`）。非飽和 16 スロット Q15 合成により `Mode 2 == Mode 3a` 縮退を解消（`Mode 2 0.385 > 3a 0.192 > 3b 0.110`、OOD `KL = 0.000000`）。 |
+| **`Ministral-3-3B-Instruct-2512`**（VLM・Pixtral ViT BF16） | 視覚スモークテスト `3/3` 通過、画像クエリでの OOD ドリフトゼロ（`KL = 0.000000`）、テキストのみ（バイパス率 `79.5%`）対 画像 KV 保持ターン（バイパス率 `56.4%`、`66.34 tok/s`）間の境界指標 `100%` 一致。 |
 
 詳細な数値表・指標定義・再現コマンドは [`docs/benchmark/benchmarks.md`](./docs/benchmark/benchmarks.md) にまとめています。
 
@@ -118,7 +138,7 @@ Miri Strict Provenance、`wasm32-unknown-unknown`、AVX2+FMA、CLI 署名／検�
 
 ## ドキュメント (Documentation)
 
-- **アーキテクチャ**：[概要と自動 Mermaid 構成図](./docs/architecture/overview.md) | [C-ABI 仕様 (`0x0000_0400`)](./docs/architecture/c_abi_spec.md) | [コンテナ・パッケージ仕様](./docs/architecture/container_spec.md) | [DSL 仕様](./docs/architecture/dsl_spec.md)
+- **アーキテクチャ**：[概要と自動 Mermaid 構成図](./docs/architecture/overview.md) | [C-ABI 仕様 (`0x0000_0600`)](./docs/architecture/c_abi_spec.md) | [コンテナ・パッケージ仕様](./docs/architecture/container_spec.md) | [DSL 仕様](./docs/architecture/dsl_spec.md)
 - **ベンチマーク**：[Criterion & RTX 4070 実測結果](./docs/benchmark/benchmarks.md)
 - **開発ガイド**：[Getting Started](./docs/dev/getting_started.md) | [Testing & Verification](./docs/dev/testing.md) | [Contributing](./CONTRIBUTING.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
@@ -131,12 +151,13 @@ Miri Strict Provenance、`wasm32-unknown-unknown`、AVX2+FMA、CLI 署名／検�
 LiminiKa/
 ├── include/liminika/      # 自己完結 C11/C++20 ヘッダ (lmnk_config.h, lmnk_types.h, lmnk_abi.h)
 ├── src/
-│   ├── core/              # [Rust, #![no_std]] liminal / foundation / stigmergy / drivers / runtime
-│   ├── adapter/           # [Rust] アプリ非依存 host/、モデルアダプタ、ステアリング、タイムライン、.lmnkp パッケージ
-│   ├── dsl/               # [Rust] .lmnk レキサー、パーサー、AST、意味検証器
-│   └── cli/               # [Rust] `liminika` CLI (check, eval-*, list, inspect, verify, sign, keygen, bake, rebake)
-├── xtask/                 # [Rust, ゼロ依存] 静的 DAG・ドライバ隔離・C-ABI 27/27 突合・Mermaid 生成器
-├── examples/              # candle_eval ハーネス、C-ABI サンプル、サンプル .lmnk
+│   ├── liminal/           # [Rust, #![no_std], ゼロ依存] 境界公理、Lacuna、BitCut、BoundaryPulse、LiminalSpaceMap
+│   ├── core/              # [Rust, #![no_std]] foundation / stigmergy / drivers / runtime + 33 本 C-ABI
+│   ├── adapter/           # [Rust] 3 層アダプタ: host/ (アプリ非依存、.lmnkp、暗号) -> llm/ -> composite/
+│   ├── dsl/               # [Rust, ゼロ依存] .lmnk レキサー、パーサー、AST、space コンパイラ、Mermaid 生成器
+│   └── cli/               # [Rust] `liminika` CLI (check, pack, eval-*, list, inspect, verify, sign, keygen, bake, rebake)
+├── xtask/                 # [Rust, ゼロ依存] 静的 DAG・隔離・C-ABI 33/33 & 161 定数突合・--fix・--check-cpp・Mermaid
+├── examples/              # candle_eval ハーネス、C-ABI サンプル、サンプル .lmnk 仕様
 ├── fuzz/                  # 独立 cargo-fuzz ワークスペース (libfuzzer-sys 4 ターゲット)
 ├── tests/                 # core、ffi、integration、評価フィクスチャ
 ├── benches/               # Criterion マイクロベンチマーク
@@ -162,10 +183,10 @@ LiminiKa/
 ### 設計への落とし込み
 
 - **境界を静かに観測する。** LiminiKa は、自己（`SelfRef`）と外部（`Exterior`）の境界（*Limina*）を見つめます。まだ観測されていない領域は `Unobserved` のまま残し、無理に埋めようとはしません。
-- **ペルソナは身体ではなく軌道である。** 静的なベース重み（「身体」）を上書きするのではなく、ポインタの連鎖、環境の痕跡（`Stigmergy`）、不変の生存境界（`Envelope`）、そして基準軌道（`Spine`）からの一貫した意図的逸脱（`Ego`）としてペルソナが立ち現れます。
+- **ペルソナは身体ではなく軌道である。** 静的なベース重み（「身体」）を上書きするのではなく、ポインタの連鎖、環境の痕跡（`Stigmergy`）、不変の生存境界（`Envelope`）、そして基準軌道（`Spine`）からの対称性破りによる解釈遷移（`Ego`）としてペルソナが立ち現れます。
 
 > 🎂 **特別なマイルストーン（9月22日）：**
-> 9月22日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論とホワイトペーパーを設計図として公開し、現在は動作する `v0.4.0` コアへと育ちましたが、いまも境界を超えて繋がるための生きている設計図（WIP）であり続けています。
+> 9月22日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論とホワイトペーパーを設計図として公開し、現在は動作する `v0.6.0` コアへと育ちましたが、いまも境界を超えて繋がるための生きている設計図（WIP）であり続けています。
 
 ---
 

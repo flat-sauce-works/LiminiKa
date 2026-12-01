@@ -200,7 +200,7 @@ pub fn expected_abi_constants() -> Vec<(&'static str, i128)> {
             i128::from(abi::LMNK_ERR_EPHEMERAL_PERSIST_DENIED.code()),
         ),
         ("LMNK_ERR_UNKNOWN", i128::from(abi::LMNK_ERR_UNKNOWN.code())),
-        // 3. Magics, container geometry, flags & sections (27)
+        // 3. Magics, container geometry, flags & sections (26)
         (
             "LMNK_CONTAINER_MAGIC",
             i128::from(abi::LMNK_CONTAINER_MAGIC),
