@@ -18,13 +18,11 @@ use crate::liminal::{
 use crate::runtime::gateway::{
     CausalProvenanceSignal, GatewayFrame, ManifoldGatewaySignal, SystemConstraintSignal,
 };
-use crate::runtime::storage::{
-    KvKeyframeCache, KvKeyframeHeader, LMNK_CONTAINER_HEADER_BYTES, MappedStorage,
-};
+use crate::runtime::storage::{KvKeyframeCache, LMNK_CONTAINER_HEADER_BYTES, MappedStorage};
 use crate::stigmergy::{
     ATTRACTOR_SLOT_PERSONA, FastPathLedger, LEDGER_HISTORY_LEN, LedgerSlot,
-    MAX_ATTRACTOR_PULL_FORCE, PagedBitmask, PointerSubstrate, PointerTrail,
-    SUBSTRATE_INLINE_TRAILS, StigmergicSubstrate, WorkbenchSlotSpec,
+    MAX_ATTRACTOR_PULL_FORCE, PointerSubstrate, PointerTrail, SUBSTRATE_INLINE_TRAILS,
+    StigmergicSubstrate, WorkbenchSlotSpec,
 };
 
 // ===================================================================
@@ -179,24 +177,6 @@ impl FastPathLedger for RuntimeContext {
 }
 
 impl RuntimeContext {
-    /// Updates local cellular swarm cell state across PagedBlock token chunk boundaries.
-    ///
-    /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `chunk_len == 0`.
-    #[inline]
-    pub fn step_chunk(&mut self, _mask: &PagedBitmask, chunk_len: u32) -> Result<()> {
-        if chunk_len == 0 {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        self.substrate.step_counter = self
-            .substrate
-            .step_counter
-            .wrapping_add(u64::from(chunk_len));
-        Ok(())
-    }
-}
-
-impl RuntimeContext {
     /// Injects a phase-conjugate repulsion pattern into the Bloom filter and workbench lane.
     ///
     /// # Errors
@@ -323,14 +303,7 @@ impl RuntimeContext {
     }
 }
 
-impl KvKeyframeCache for RuntimeContext {
-    #[inline]
-    fn seek_to_token(&mut self, token_index: u32, header_out: &mut KvKeyframeHeader) -> Result<()> {
-        header_out.token_index = token_index;
-        header_out.frame_type = 0;
-        Ok(())
-    }
-}
+impl KvKeyframeCache for RuntimeContext {}
 
 impl MappedStorage for RuntimeContext {
     #[inline]

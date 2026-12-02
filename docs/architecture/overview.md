@@ -60,17 +60,17 @@ cargo xtask --mermaid --mermaid-workspace --liminal-map
 ```mermaid
 flowchart TD
     L0_liminal["Lv.0 liminal<br/>Boundary Axioms & AbstractDomain<br/>12 files / 4,887 LOC"]
-    L1_foundation["Lv.1 foundation<br/>Pure SWAR, RoPE & Cohomology<br/>28 files / 18,316 LOC"]
-    L2_stigmergy["Lv.2 stigmergy<br/>Substrate & PhaseAnchors<br/>21 files / 14,120 LOC"]
+    L1_foundation["Lv.1 foundation<br/>Pure SWAR, RoPE & Cohomology<br/>26 files / 16,989 LOC"]
+    L2_stigmergy["Lv.2 stigmergy<br/>Substrate & PhaseAnchors<br/>21 files / 14,054 LOC"]
     subgraph L3_drivers["Lv.3 drivers (Orthogonal Axes & Tension)"]
         L3_spine["drivers/spine<br/>Reflex & EntropyController<br/>7 files / 3,884 LOC"]
         L3_ego["drivers/ego<br/>EgoSymmetryConfig & Symmetry<br/>2 files / 353 LOC"]
         L3_envelope["drivers/envelope<br/>Bounds & EnvelopeState<br/>1 file / 938 LOC"]
         L3_drivers_hub["drivers/mod<br/>DistortionTension<br/>1 file / 366 LOC"]
     end
-    L4_runtime["Lv.4 runtime<br/>Context, Gateway, Horizon, ABI<br/>45 files / 30,498 LOC"]
+    L4_runtime["Lv.4 runtime<br/>Context, Gateway, Horizon, ABI<br/>45 files / 30,404 LOC"]
 
-    L0_liminal -->|23 refs| L1_foundation
+    L0_liminal -->|21 refs| L1_foundation
     L0_liminal -->|26 refs| L2_stigmergy
     L1_foundation -->|63 refs| L2_stigmergy
     L0_liminal -->|8 refs| L3_spine
@@ -103,15 +103,15 @@ flowchart TD
     end
     subgraph WS_CORE["liminika-core (#![no_std] 5-Layer Unidirectional DAG)"]
         L0_liminal["Lv.0 liminal<br/>Axioms & Lacuna<br/>12 files / 4,887 LOC"]
-        L1_foundation["Lv.1 foundation<br/>SWAR, RoPE, Pod<br/>28 files / 18,316 LOC"]
-        L2_stigmergy["Lv.2 stigmergy<br/>Substrate & Anchors<br/>21 files / 14,120 LOC"]
+        L1_foundation["Lv.1 foundation<br/>SWAR, RoPE, Pod<br/>26 files / 16,989 LOC"]
+        L2_stigmergy["Lv.2 stigmergy<br/>Substrate & Anchors<br/>21 files / 14,054 LOC"]
         subgraph WS_L3["Lv.3 drivers (Orthogonal Axes & Tension)"]
             L3_spine["Lv.3 drivers/spine<br/>Spine SSOT<br/>7 files / 3,884 LOC"]
             L3_ego["Lv.3 drivers/ego<br/>Ego Symmetry<br/>2 files / 353 LOC"]
             L3_envelope["Lv.3 drivers/envelope<br/>Safety Envelope<br/>1 file / 938 LOC"]
             L3_drivers_hub["Lv.3 drivers/mod<br/>DistortionTension<br/>1 file / 366 LOC"]
         end
-        L4_runtime["Lv.4 runtime<br/>Context, Gateway, ABI<br/>45 files / 30,498 LOC"]
+        L4_runtime["Lv.4 runtime<br/>Context, Gateway, ABI<br/>45 files / 30,404 LOC"]
     end
 
     W_cli -.->|"Value/AST (1 ref)"| W_dsl
@@ -127,7 +127,7 @@ flowchart TD
     W_adapter -.->|"Value/Trait (9 refs)"| L1_foundation
     W_adapter -.->|"Value/Trait (26 refs)"| L2_stigmergy
     W_adapter -.->|"Value/Pod (12 refs)"| L3_spine
-    L0_liminal -->|23 refs| L1_foundation
+    L0_liminal -->|21 refs| L1_foundation
     L0_liminal -->|26 refs| L2_stigmergy
     L1_foundation -->|63 refs| L2_stigmergy
     L0_liminal -->|8 refs| L3_spine
@@ -153,7 +153,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph ABS["Abstract Realm (Low-Cost Ground State)"]
-        ABS_FND["Lv.1 foundation/ Pure Compute<br/>25 files / 17,361 prod LOC"]
+        ABS_FND["Lv.1 foundation/ Pure Compute<br/>23 files / 16,059 prod LOC"]
         ABS_IFR["Indivisible(Grounded) I-Frame<br/>PhaseAnchorRecord (113 refs)"]
         ABS_BYP["Lacuna::Unobserved & SelfRef Bypass<br/>40 refs"]
     end
@@ -178,7 +178,7 @@ flowchart LR
 
 | Abstract Realm (Ground State) | `liminal` Boundary Gate / Op | Concrete Realm (Excited State) | Live `src/core/src` Counts | `CoreTelemetryBank` Counter |
 | :--- | :--- | :--- | ---: | :--- |
-| Lv.1 `foundation/` non-`Scoped` pure compute | Direct pure kernel call (no `liminal/axiom` import) | Lv.2+ `Indivisible(Active)` RoPE / Rank-1 engines | 25 files / 17,361 LOC -> 84 active refs | `stigmergy.decision_counts[0..7]` |
+| Lv.1 `foundation/` non-`Scoped` pure compute | Direct pure kernel call (no `liminal/axiom` import) | Lv.2+ `Indivisible(Active)` RoPE / Rank-1 engines | 23 files / 16,059 LOC -> 84 active refs | `stigmergy.decision_counts[0..7]` |
 | `Indivisible(Grounded)` I-Frame `PhaseAnchorRecord` | `seal` / `rescope_from_boundary` / `CORE_TOPOLOGY` | `EgoSymmetryConfig` + `DistortionTension` | 113 grounded refs <-> 67 ego/tension refs | `ego.intervention_count`, `immediate_tension_damps`, `slow_tension_excites` |
 | `Lacuna::SelfRef` stationary bypass | `SystemSpineState` + `pinned_compute_mask` | `DistortionTension` damped/excited steering | 40 bypass refs <-> 111 spine/container refs | `whole_token_bypass_events`, `liminal.stationary_shortcut_hits`, `immediate_tension_damps`, `slow_tension_excites` |
 | `Lacuna::Unobserved` zero-aperture | `cut_by_lacuna` / `LacunaPartition8` | `Lacuna::Exterior` sandbox (`slot_sandbox_mask`) | 200 axiom gate refs <-> 65 sandbox refs | `unobserved_aperture_zeros`, `exterior_sandbox_stages`, `liminal.slide_in_count`, `liminal.slide_out_count` |

@@ -19,16 +19,16 @@ use crate::foundation::{
     swar_u8_mean_round_x8,
 };
 use crate::liminal::{
-    DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT, LiminalThresholdState, LmnkResult,
-    MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7, THRESHOLD_RELATIVE_COUPLING,
-    branchless_select_f32, branchless_select_i8, branchless_select_i32, branchless_select_u8,
-    branchless_select_u32, branchless_select_u64, branchless_select_usize,
+    DEFAULT_ENTROPY_EPS, LiminalThresholdState, MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES,
+    PhaseQ7, THRESHOLD_RELATIVE_COUPLING, branchless_select_f32, branchless_select_i8,
+    branchless_select_i32, branchless_select_u8, branchless_select_u32, branchless_select_u64,
+    branchless_select_usize,
 };
 use crate::stigmergy::DEFAULT_STIGMERGIC_QUORUM_THRESHOLD;
 use crate::stigmergy::anchor::PhaseAnchorRecord;
 use crate::stigmergy::circuit::{CognitiveOpKind, CognitiveTrajectoryLedger};
 use crate::stigmergy::pheromone::StigmergicReconstitutionReport;
-use crate::stigmergy::trail::{PagedBitmask, PointerTrail, TaggedPtr, trail_phase_words_ref};
+use crate::stigmergy::trail::{PointerTrail, TaggedPtr, trail_phase_words_ref};
 
 /// 64-byte cacheline-aligned Plain Old Data (`Pod`) state engine for the 8-granule SWAR
 /// stigmergic approximation-and-reconstitution field and QDPT/CPT hierarchical pointer cascade.
@@ -143,21 +143,6 @@ impl StigmergicGranuleEngine {
             tolerance_q7,
             quorum_threshold,
         )
-    }
-}
-
-impl StigmergicGranuleEngine {
-    /// Updates local cellular swarm cell state across PagedBlock token chunk boundaries.
-    ///
-    /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `chunk_len == 0`.
-    #[inline(always)]
-    pub fn step_chunk(&mut self, mask: &PagedBitmask, chunk_len: u32) -> LmnkResult<()> {
-        if chunk_len == 0 {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        let _active_bits = mask.popcount();
-        Ok(())
     }
 }
 

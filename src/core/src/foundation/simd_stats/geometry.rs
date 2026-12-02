@@ -1,7 +1,7 @@
 // name: src/core/src/foundation/simd_stats/geometry.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Constant-time $SO(2)$ slice rotation and fused Hodge obstruction / dual pairing kernels.
+//! Constant-time $SO(2)$ slice rotation and residual difference-norm kernels.
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use core::arch::x86_64::*;
@@ -9,17 +9,6 @@ use core::arch::x86_64::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use crate::foundation::phase_ops::avx2_hsum_ps;
 use crate::foundation::scalar_math::branchless_rotate_so2_pair;
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-unsafe fn avx2_hsum3_ps(
-    v0: core::arch::x86_64::__m256,
-    v1: core::arch::x86_64::__m256,
-    v2: core::arch::x86_64::__m256,
-) -> (f32, f32, f32) {
-    // SAFETY: Caller guarantees `target_feature = "avx2"`.
-    unsafe { (avx2_hsum_ps(v0), avx2_hsum_ps(v1), avx2_hsum_ps(v2)) }
-}
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
@@ -297,137 +286,5 @@ pub(crate) fn diff_norm_sq_f32_unrolled4(a: &[f32], b: &[f32]) -> f32 {
             total += d * d;
         }
         total
-    }
-}
-
-/// Computes $(\|\mathbf{r} - \mathbf{p}\|_2^2, \langle \mathbf{r} - \mathbf{p}, \boldsymbol{\gamma} \rangle,
-/// \|\boldsymbol{\gamma}\|_2^2)$
-/// in a single fused AVX2 memory pass while keeping peak live YMM usage `<= 5`
-/// (`0` Windows x64 `xmm6..xmm15` stack saves/restores).
-#[inline]
-#[must_use]
-pub(crate) fn hodge_obstruction_and_dual_pairing_f32(
-    r_slice: &[f32],
-    p_slice: &[f32],
-    g_slice: &[f32],
-) -> (f32, f32, f32) {
-    let n = r_slice.len().min(p_slice.len()).min(g_slice.len());
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        let pr = r_slice.as_ptr();
-        let pp = p_slice.as_ptr();
-        let pg = g_slice.as_ptr();
-        // SAFETY: `target_feature = "avx2"` is enabled at compile time, and pointer offsets are bounds-checked
-        // against `n`.
-        // Using 3 accumulator YMMs (`obs_all, dot_all, gam_all`) + 2 scratch YMMs (`d, g`) keeps peak live YMMs
-        // at 5 (`ymm0..ymm4`), eliminating 8 `vmovaps` stack saves/restores of `xmm6..xmm13` on Windows x64 ABI
-        // and cutting `hodge_obstruction_and_dual_homology_pairing_64` variance and latency.
-        unsafe {
-            let mut obs_all = _mm256_setzero_ps();
-            let mut dot_all = _mm256_setzero_ps();
-            let mut gam_all = _mm256_setzero_ps();
-            let mut i = 0usize;
-            while i + 32 <= n {
-                let d0 = _mm256_sub_ps(_mm256_loadu_ps(pr.add(i)), _mm256_loadu_ps(pp.add(i)));
-                let g0 = _mm256_loadu_ps(pg.add(i));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d0, d0));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d0, g0));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g0, g0));
-
-                let d1 = _mm256_sub_ps(
-                    _mm256_loadu_ps(pr.add(i + 8)),
-                    _mm256_loadu_ps(pp.add(i + 8)),
-                );
-                let g1 = _mm256_loadu_ps(pg.add(i + 8));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d1, d1));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d1, g1));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g1, g1));
-
-                let d2 = _mm256_sub_ps(
-                    _mm256_loadu_ps(pr.add(i + 16)),
-                    _mm256_loadu_ps(pp.add(i + 16)),
-                );
-                let g2 = _mm256_loadu_ps(pg.add(i + 16));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d2, d2));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d2, g2));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g2, g2));
-
-                let d3 = _mm256_sub_ps(
-                    _mm256_loadu_ps(pr.add(i + 24)),
-                    _mm256_loadu_ps(pp.add(i + 24)),
-                );
-                let g3 = _mm256_loadu_ps(pg.add(i + 24));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d3, d3));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d3, g3));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g3, g3));
-                i += 32;
-            }
-            let rem = n - i;
-            if (rem & 16) != 0 {
-                let d0 = _mm256_sub_ps(_mm256_loadu_ps(pr.add(i)), _mm256_loadu_ps(pp.add(i)));
-                let g0 = _mm256_loadu_ps(pg.add(i));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d0, d0));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d0, g0));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g0, g0));
-
-                let d1 = _mm256_sub_ps(
-                    _mm256_loadu_ps(pr.add(i + 8)),
-                    _mm256_loadu_ps(pp.add(i + 8)),
-                );
-                let g1 = _mm256_loadu_ps(pg.add(i + 8));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d1, d1));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d1, g1));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g1, g1));
-                i += 16;
-            }
-            if (rem & 8) != 0 {
-                let d = _mm256_sub_ps(_mm256_loadu_ps(pr.add(i)), _mm256_loadu_ps(pp.add(i)));
-                let g = _mm256_loadu_ps(pg.add(i));
-                obs_all = _mm256_add_ps(obs_all, _mm256_mul_ps(d, d));
-                dot_all = _mm256_add_ps(dot_all, _mm256_mul_ps(d, g));
-                gam_all = _mm256_add_ps(gam_all, _mm256_mul_ps(g, g));
-                i += 8;
-            }
-            let (mut obs_sq, mut pair_dot, mut gam_sq) = avx2_hsum3_ps(obs_all, dot_all, gam_all);
-            while i < n {
-                let r_obs = *pr.add(i) - *pp.add(i);
-                let gv = *pg.add(i);
-                obs_sq += r_obs * r_obs;
-                pair_dot += r_obs * gv;
-                gam_sq += gv * gv;
-                i += 1;
-            }
-            (obs_sq, pair_dot, gam_sq)
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut s_obs = [0.0_f32; 4];
-        let mut s_dot = [0.0_f32; 4];
-        let mut s_gam = [0.0_f32; 4];
-
-        let (r_c, r_rem) = r_slice[..n].as_chunks::<4>();
-        let (p_c, p_rem) = p_slice[..n].as_chunks::<4>();
-        let (g_c, g_rem) = g_slice[..n].as_chunks::<4>();
-
-        for ((rc, pc), gc) in r_c.iter().zip(p_c.iter()).zip(g_c.iter()) {
-            for k in 0..4 {
-                let r_obs = rc[k] - pc[k];
-                let gv = gc[k];
-                s_obs[k] += r_obs * r_obs;
-                s_dot[k] += r_obs * gv;
-                s_gam[k] += gv * gv;
-            }
-        }
-        let mut obs_sq = (s_obs[0] + s_obs[1]) + (s_obs[2] + s_obs[3]);
-        let mut pair_dot = (s_dot[0] + s_dot[1]) + (s_dot[2] + s_dot[3]);
-        let mut gam_sq = (s_gam[0] + s_gam[1]) + (s_gam[2] + s_gam[3]);
-        for ((&rv, &pv), &gv) in r_rem.iter().zip(p_rem.iter()).zip(g_rem.iter()) {
-            let r_obs = rv - pv;
-            obs_sq += r_obs * r_obs;
-            pair_dot += r_obs * gv;
-            gam_sq += gv * gv;
-        }
-        (obs_sq, pair_dot, gam_sq)
     }
 }

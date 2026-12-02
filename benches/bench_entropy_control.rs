@@ -1,12 +1,12 @@
 // name: benches/bench_entropy_control.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Benchmarks for `EntropyController` and cohomology/QDPT kernels, engineered for **zero
+//! Benchmarks for `EntropyController` and stigmergic/QDPT kernels, engineered for **zero
 //! input overfitting**:
 //! - Covers stateful entropy mode transitions, sparse surrogate Taylor-Horner paths,
 //!   dyadic vector evaluation, continuous and long-dialogue stream simulations,
-//!   contrastive Bloom filter self-normalization, Chebyshev spectral filtering,
-//!   Hodge obstruction pairing, and non-finite / odd-remainder boundary cases.
+//!   contrastive Bloom filter self-normalization, stigmergic block degrees,
+//!   QDPT pointer cascading, and non-finite / odd-remainder boundary cases.
 
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
@@ -18,11 +18,7 @@ use liminika_core::drivers::spine::entropy::{
     EntropyController, compute_moving_z_score_entropy, compute_sparse_surrogate_entropy,
     eval_barrier_pitchfork,
 };
-use liminika_core::foundation::{
-    ACTION_PRESET_EXPRESS_PHASE, AlignedBuffer32, AlignedSlice32,
-    compute_tikhonov_chebyshev_coeffs_deg3, eval_chebyshev_spectral_filter_deg3,
-    evaluate_hodge_obstruction_and_dual_pairing,
-};
+use liminika_core::foundation::{ACTION_PRESET_EXPRESS_PHASE, AlignedBuffer32, AlignedSlice32};
 use liminika_core::liminal::{DEFAULT_ENTROPY_EPS, MAX_ATTENTION_HEADS};
 use liminika_core::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA, ContrastivePhaseBloomFilter,
@@ -33,22 +29,6 @@ use std::time::Duration;
 
 mod common;
 use common::{AlignedHeapBuffer, ScopedFtzdazGuard, configured_noise_threshold};
-
-/// Generates a deterministic 64-supernode f32 field with non-zero spatial coboundary gradients
-/// across adjacent supernodes so Sheaf Cohomology and Hodge Obstruction kernels evaluate genuine
-/// non-zero coboundary residuals rather than flat constant vectors.
-#[inline(always)]
-const fn make_heterogeneous_supernode_profile_64(base_val: f32, spread: f32) -> [f32; 64] {
-    let offsets: [f32; 8] = [-0.45, 0.30, -0.15, 0.50, -0.35, 0.25, -0.20, 0.40];
-    let mut out = [0.0f32; 64];
-    let mut i = 0usize;
-    while i < 64 {
-        let cell_bias = ((i >> 3) as f32 - 3.5f32) * 0.06f32;
-        out[i] = base_val + spread * (offsets[i & 7] + cell_bias);
-        i += 1;
-    }
-    out
-}
 
 /// Restores `dst` from `src` using [`EntropyController::restore_from`] (width-matched scalar stores),
 /// preventing the 256-bit `vmovaps` YMM store-to-scalar-load STLF pipeline stall inside `b.iter`.
@@ -558,73 +538,30 @@ fn bench_entropy_control_pointer_tunneling_and_cohomology(c: &mut Criterion) {
         });
     });
 
-    // 2. Matrix-Free Stigmergic Block Degrees & 3rd-Order Chebyshev Filter
+    // 2. Matrix-Free Stigmergic Block Degrees
     group.throughput(Throughput::Elements(16));
-    group.bench_function(
-        "matrix_free_stigmergic_block_degrees_and_chebyshev_deg3",
-        |b| {
-            let masks: [lmnk_paged_bitmask_t; 16] =
-                core::array::from_fn(|i| lmnk_paged_bitmask_t {
-                    bits: [
-                        0xFFFF_0000_FFFF_0000u64.rotate_left(i as u32),
-                        0x00FF_00FF_00FF_00FFu64.rotate_right(i as u32),
-                        0xF0F0_F0F0_F0F0_F0F0u64,
-                        0xAAAA_5555_AAAA_5555u64,
-                    ],
-                });
-            let mut deg_buf = AlignedBuffer32::new([0.0f32; 16]);
-            let mut filt_buf = AlignedBuffer32::new([0.0f32; 16]);
-
-            b.iter(|| {
-                let lambda_max = eval_stigmergic_block_degrees(
-                    black_box(&masks),
-                    black_box(&mut deg_buf.as_aligned_slice_mut()),
-                )
-                .unwrap();
-                let coeffs = compute_tikhonov_chebyshev_coeffs_deg3(
-                    black_box(lambda_max.max(1.0)),
-                    black_box(0.05f32),
-                )
-                .unwrap();
-                let deg_slice = deg_buf.as_aligned_slice();
-                let mut filt_slice = filt_buf.as_aligned_slice_mut();
-                eval_chebyshev_spectral_filter_deg3(
-                    black_box(&deg_slice),
-                    black_box(&mut filt_slice),
-                    black_box(lambda_max.max(1.0)),
-                    black_box(&coeffs),
-                )
-                .unwrap();
-                black_box(filt_slice.as_slice()[0]);
-            });
-        },
-    );
-
-    // 3. Hodge Obstruction Residual & Dual Cellular Sheaf Homology Pairing (64 Supernodes)
-    group.throughput(Throughput::Bytes(
-        (64 * 3 * core::mem::size_of::<f32>()) as u64,
-    ));
-    group.bench_function("hodge_obstruction_and_dual_homology_pairing_64", |b| {
-        let r_buf = AlignedBuffer32::new(make_heterogeneous_supernode_profile_64(1.25f32, 0.35f32));
-        let p_buf = AlignedBuffer32::new(make_heterogeneous_supernode_profile_64(0.45f32, 0.20f32));
-        let g_buf = AlignedBuffer32::new(make_heterogeneous_supernode_profile_64(0.80f32, 0.28f32));
-        let r_s = r_buf.as_aligned_slice();
-        let p_s = p_buf.as_aligned_slice();
-        let g_s = g_buf.as_aligned_slice();
+    group.bench_function("matrix_free_stigmergic_block_degrees", |b| {
+        let masks: [lmnk_paged_bitmask_t; 16] = core::array::from_fn(|i| lmnk_paged_bitmask_t {
+            bits: [
+                0xFFFF_0000_FFFF_0000u64.rotate_left(i as u32),
+                0x00FF_00FF_00FF_00FFu64.rotate_right(i as u32),
+                0xF0F0_F0F0_F0F0_F0F0u64,
+                0xAAAA_5555_AAAA_5555u64,
+            ],
+        });
+        let mut deg_buf = AlignedBuffer32::new([0.0f32; 16]);
 
         b.iter(|| {
-            let res = evaluate_hodge_obstruction_and_dual_pairing(
-                black_box(&r_s),
-                black_box(&p_s),
-                black_box(&g_s),
-                black_box(0.25f32),
+            let lambda_max = eval_stigmergic_block_degrees(
+                black_box(&masks),
+                black_box(&mut deg_buf.as_aligned_slice_mut()),
             )
             .unwrap();
-            black_box(res);
+            black_box((lambda_max, deg_buf.data[0]));
         });
     });
 
-    // 4. 256-Bit Dyadic Pseudo-Ultrametric QDPT Resolution & Pointer Cascading
+    // 3. 256-Bit Dyadic Pseudo-Ultrametric QDPT Resolution & Pointer Cascading
     group.throughput(Throughput::Elements(1));
     group.bench_function("resolve_dyadic_qdpt_and_cascade_tagged_ptr", |b| {
         let parent_ptr = lmnk_tagged_ptr_t::pack_action(

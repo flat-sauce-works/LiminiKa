@@ -5,7 +5,6 @@ use core::f32::consts::PI;
 
 use super::*;
 use crate::foundation::lut_crc32::{CRC32_UNIFORM56_PAD8_ZERO_SEED_REF, crc32_step_block64_words};
-use crate::foundation::rope::visual::rotate_so2_3d_txy_slice_simd;
 use crate::foundation::simd_stats::{
     norm_l2_underflow_resilient_f32, rotate_so2_slice_unrolled16, scale_f32_slice_unrolled8,
     sincos_f32_x8_simd,
@@ -153,7 +152,7 @@ fn test_unified_manifold_fold_gravity_fold_toroidal_centroid_step_and_limina_log
 }
 
 #[test]
-fn test_avx2_sincos_x8_3d_txy_lockstep_qkv_and_subnormal_norm_rescue() {
+fn test_avx2_sincos_x8_lockstep_qkv_and_subnormal_norm_rescue() {
     let angles = [-3.0_f32, -1.5, -0.5, 0.0, 0.5, 1.2, 2.4, 3.1];
     let mut sin_out = [0.0_f32; 8];
     let mut cos_out = [0.0_f32; 8];
@@ -164,16 +163,7 @@ fn test_avx2_sincos_x8_3d_txy_lockstep_qkv_and_subnormal_norm_rescue() {
         assert!((cos_out[i] - c_ref).abs() < 1.0e-4);
     }
 
-    let mut grid_3d = [1.0_f32; 48];
     let (st, ct) = branchless_sincos_q7(16);
-    let (sx, cx) = branchless_sincos_q7(32);
-    let (sy, cy) = branchless_sincos_q7(-16);
-    rotate_so2_3d_txy_slice_simd(&mut grid_3d, st, ct, sx, cx, sy, cy);
-    for hex in grid_3d.as_chunks::<6>().0 {
-        assert!(((hex[0] * hex[0] + hex[1] * hex[1]) - 2.0).abs() < 1.0e-5);
-        assert!(((hex[2] * hex[2] + hex[3] * hex[3]) - 2.0).abs() < 1.0e-5);
-        assert!(((hex[4] * hex[4] + hex[5] * hex[5]) - 2.0).abs() < 1.0e-5);
-    }
 
     let mut q = [1.0_f32; 64];
     let mut k = [1.0_f32; 64];

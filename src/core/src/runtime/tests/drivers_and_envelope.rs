@@ -93,10 +93,6 @@ fn test_canonical_modules_and_substrate_composite() {
     mask.set_bit_branchless(7);
     assert!(mask.test_bit_branchless(7));
 
-    let deg = AlignedBuffer32::new([1.0f32, 3.0, 2.0, 0.5]);
-    let lmax = eval_gershgorin_lambda_max(&deg.as_aligned_slice()).unwrap();
-    assert!((lmax - 6.0).abs() < 1e-5);
-
     let mut ledger = LedgerSlot::default();
     let bloom = ContrastivePhaseBloomFilter::new();
     let mut q_buf = AlignedBuffer32::new([1.0f32; 16]);
@@ -161,18 +157,9 @@ fn test_phase_steering_closed_loop_gateway_signal() {
 }
 
 #[test]
-fn test_lora_phase_kv_cache_replay_unified_manifold_and_entropy_tunneling() {
+fn test_rank1_phase_kv_cache_replay_unified_manifold_and_entropy_tunneling() {
     struct MockColdSystem;
-    impl KvKeyframeCache for MockColdSystem {
-        fn seek_to_token(
-            &mut self,
-            token_index: u32,
-            header_out: &mut KvKeyframeHeader,
-        ) -> LmnkResult<()> {
-            header_out.token_index = token_index;
-            Ok(())
-        }
-    }
+    impl KvKeyframeCache for MockColdSystem {}
     let sys = MockColdSystem;
     let mut cfg = RuntimeConfig::default();
     init_default_config(&mut cfg).unwrap();
@@ -189,41 +176,25 @@ fn test_lora_phase_kv_cache_replay_unified_manifold_and_entropy_tunneling() {
     let hashed_p = crate::stigmergy::hash_prompt_to_q7_phases("LiminiKa Persona Anchor", 1);
     assert!(hashed_p.iter().any(|&x| x != 0));
 
-    let lora_a = AlignedBuffer32::new([1.0f32; 16]);
-    let lora_b = AlignedBuffer32::new([1.0f32; 16]);
-    let mut rank1_arena = [0.0f32; 24];
-    let mut rank1_desc = Rank1Descriptor::default();
-    let mut prof_out = AlignedBuffer16::new([0i8; 16]);
-    let mut scales_out = AlignedBuffer32::new([0.0f32; 4]);
-    let written_arena = project_lora_with_block_scales(
-        &lora_a.as_aligned_slice(),
-        &lora_b.as_aligned_slice(),
-        crate::foundation::LoraDimensions {
-            rank: 2,
-            dim_in: 8,
-            dim_out: 8,
-        },
-        &mut rank1_arena,
-        &mut rank1_desc,
-        &mut prof_out.as_aligned_slice_mut(),
-        &mut scales_out.as_aligned_slice_mut(),
-    )
-    .unwrap();
-    assert_eq!(written_arena, 24);
-    assert_eq!(rank1_desc.u_span, crate::foundation::ArenaSpan::new(0, 8));
-    assert_eq!(rank1_desc.v_span, crate::foundation::ArenaSpan::new(8, 8));
-    assert_eq!(rank1_desc.gain_offset, 16);
-    assert!((scales_out.data[0] - 2.0).abs() < 1e-5);
-    let mut y_lora = AlignedBuffer32::new([0.0f32; 8]);
-    let x_lora = AlignedBuffer32::new([1.0f32; 8]);
+    let rank1_arena = [0.5f32; 16];
+    let rank1_desc = Rank1Descriptor {
+        u_span: crate::foundation::ArenaSpan::new(0, 8),
+        v_span: crate::foundation::ArenaSpan::new(8, 8),
+        gain_offset: crate::foundation::RANK1_GAIN_UNUSED,
+        rank: 1,
+        scale_factor: 1.0,
+        ..Default::default()
+    };
+    let mut y_rank1 = AlignedBuffer32::new([0.0f32; 8]);
+    let x_rank1 = AlignedBuffer32::new([1.0f32; 8]);
     crate::foundation::eval_rank1(
-        &mut y_lora.as_aligned_slice_mut(),
-        &x_lora.as_aligned_slice(),
+        &mut y_rank1.as_aligned_slice_mut(),
+        &x_rank1.as_aligned_slice(),
         &rank1_arena,
         &rank1_desc,
     )
     .unwrap();
-    assert!(y_lora.data[0] > 1.0);
+    assert!(y_rank1.data[0] > 1.0);
 
     let phases = AlignedBuffer16::new([32i8; 16]);
     let weights = AlignedBuffer32::new([1.0f32; 16]);

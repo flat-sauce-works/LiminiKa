@@ -231,7 +231,7 @@ impl<'a, T, const ALIGN: usize> DisjointMutPair<'a, T, ALIGN> {
 }
 
 /// Type-level `LMNK_RESTRICT` guard holding three aligned, mutually non-overlapping mutable tensor slices
-/// (e.g., Q/K/V fused steering or 3-term Chebyshev polynomial recurrence buffers).
+/// (e.g., Q/K/V fused steering buffers).
 #[derive(Debug, PartialEq, Eq)]
 pub struct DisjointMutTriple<'a, T, const ALIGN: usize = 32> {
     /// First non-overlapping aligned mutable slice.

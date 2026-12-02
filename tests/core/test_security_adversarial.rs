@@ -52,8 +52,8 @@ use liminika_core::drivers::{
 };
 use liminika_core::foundation::{
     ACTION_MODE_PHASE_STEER, AlignedBuffer16, AlignedBuffer32, AlignedBuffer64, ArenaSpan,
-    LoraDimensions, PagedBitmask, Pod, RANK1_GAIN_UNUSED, SubheadConfig, TaggedPtr,
-    compute_crc32_ieee, dispatch_single_pass, eval_rank1, eval_rank1_fused, project_lora,
+    PagedBitmask, Pod, RANK1_GAIN_UNUSED, SubheadConfig, TaggedPtr, compute_crc32_ieee,
+    dispatch_single_pass, eval_rank1, eval_rank1_fused,
 };
 use liminika_core::liminal::{
     LMNK_ERR_ALIGNMENT, LMNK_ERR_ANCHOR_NOT_FOUND, LMNK_ERR_BUFFER_TOO_SMALL,
@@ -821,32 +821,6 @@ fn suite3_hostile_c_abi_v060_guards_and_direct_rust_parity() {
             LMNK_ERR_NOT_IMPLEMENTED
         );
     }
-
-    // Direct Rust LoRA projection with arena packing
-    const RANK: usize = 4;
-    const DIM_IN: usize = 16;
-    const DIM_OUT: usize = 64;
-    let lora_a = AlignedBuffer32::<f32, { RANK * DIM_IN }>::new([0.25; RANK * DIM_IN]);
-    let lora_b = AlignedBuffer32::<f32, { DIM_OUT * RANK }>::new([0.15; DIM_OUT * RANK]);
-    let mut lora_arena = [0.0f32; DIM_OUT + DIM_IN];
-    let mut r1_out = lmnk_rank1_descriptor_t::default();
-    let mut lora_phases = AlignedBuffer16::<lmnk_q7_t, 8>::new([0; 8]);
-    let packed_elems = project_lora(
-        &lora_a.as_aligned_slice(),
-        &lora_b.as_aligned_slice(),
-        LoraDimensions {
-            rank: RANK,
-            dim_in: DIM_IN,
-            dim_out: DIM_OUT,
-        },
-        &mut lora_arena,
-        &mut r1_out,
-        &mut lora_phases.as_aligned_slice_mut(),
-    )
-    .expect("project_lora succeeds");
-    assert_eq!(packed_elems, DIM_OUT + DIM_IN);
-    assert_eq!(r1_out.u_span, ArenaSpan::new(0, DIM_OUT as u32));
-    assert_eq!(r1_out.v_span, ArenaSpan::new(DIM_OUT as u32, DIM_IN as u32));
 
     // 5. Gateway steer, Lacuna eval, Container write hostile checks
     let mut trail_out = lmnk_pointer_trail_t::default();

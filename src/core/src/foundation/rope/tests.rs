@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::foundation::aligned::{AlignedBuffer16, AlignedBuffer32, AlignedBuffer64};
-use crate::foundation::pod::{PagedBitmask, SubheadConfig};
+use crate::foundation::pod::SubheadConfig;
 use crate::foundation::scalar_math::DEFAULT_PHASE_CLAMP_MAX_RAD;
 use crate::liminal::PhaseQ7;
 
@@ -64,7 +64,7 @@ fn test_phase_steering_procrustes_damping_and_autonomous_aperture() {
 }
 
 #[test]
-fn test_subhead_routing_and_visual_mse_bitmask() {
+fn test_subhead_routing_slot_ensemble() {
     let eng = DummyRopeEngine {
         head_dim: 12,
         num_heads: 8,
@@ -100,19 +100,4 @@ fn test_subhead_routing_and_visual_mse_bitmask() {
     .unwrap();
     assert_eq!(&q_subhead.data[0..10], &[1.0_f32; 10]);
     assert!((q_subhead.data[10] - 1.0).abs() > 1.0e-3);
-
-    let mut frame_cur = AlignedBuffer32::new([1.0_f32; 48]);
-    let frame_prv = AlignedBuffer32::new([1.0_f32; 48]);
-    frame_cur.data[0..12].fill(2.0);
-    let mut mask = PagedBitmask::default();
-    let active_patches = detect_frame_mse_bitmask(
-        &frame_cur.as_aligned_slice(),
-        &frame_prv.as_aligned_slice(),
-        4,
-        12,
-        0.1,
-        &mut mask,
-    )
-    .unwrap();
-    assert_eq!(active_patches, 1);
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Level 1 (`Foundation`): Pure geometric, POD, aligned-slice, SWAR/AVX2 SIMD, lookup-table,
-//! RoPE phase-steering, Rank-1 residual, LoRA SVD, and matrix-free cohomology kernels.
+//! RoPE phase-steering, Rank-1 residual, and matrix-free cohomology kernels.
 //!
 //! Depends strictly on `core` and [`crate::liminal`].
 
@@ -13,7 +13,6 @@
 
 pub mod aligned;
 pub mod cohomology;
-pub mod lora;
 pub mod lut_crc32;
 pub mod phase_ops;
 pub mod pod;
@@ -26,7 +25,6 @@ pub mod swar_simd;
 
 pub use self::aligned::*;
 pub use self::cohomology::*;
-pub use self::lora::*;
 pub use self::lut_crc32::*;
 pub(crate) use self::lut_crc32::{
     CRC32_IEEE_SLICE16_REF, Q7_FULL_COS_REF, VON_MISES_KAPPA_AT_MAX_R_BITS,

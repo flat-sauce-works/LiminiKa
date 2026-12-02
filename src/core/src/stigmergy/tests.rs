@@ -4,11 +4,7 @@
 //! Unit tests for Layer 2 stigmergic trails, bitmasks, bloom filters, ledger, and trail cohomology.
 
 use super::*;
-use crate::foundation::{
-    ACTION_PRESET_EXPRESS_PHASE, AlignedBuffer32, compute_tikhonov_chebyshev_coeffs_deg3,
-    eval_chebyshev_spectral_filter_deg3, eval_gershgorin_lambda_max,
-    evaluate_hodge_obstruction_and_dual_pairing, load_q7_words_64,
-};
+use crate::foundation::{ACTION_PRESET_EXPRESS_PHASE, AlignedBuffer32, load_q7_words_64};
 use crate::liminal::{LmnkResult, RuntimeConfig};
 
 #[test]
@@ -265,11 +261,7 @@ fn test_liminal_bridge_order_invariant_unified_manifold_and_bayesian_pointer_rew
 }
 
 #[test]
-fn test_sheaf_cohomology_symmetric_degrees_dual_pairing_and_qdpt() {
-    let degrees = AlignedBuffer32::new([2.0f32, 5.5, 3.0, 1.0, 4.0, 2.5, 1.5, 0.5]);
-    let lambda_max = eval_gershgorin_lambda_max(&degrees.as_aligned_slice()).unwrap();
-    assert!((lambda_max - 11.0).abs() < 1e-5);
-
+fn test_stigmergic_block_degrees_and_qdpt() {
     let mut m0 = PagedBitmask::default();
     let mut m1 = PagedBitmask::default();
     let mut m2 = PagedBitmask::default();
@@ -287,33 +279,6 @@ fn test_sheaf_cohomology_symmetric_degrees_dual_pairing_and_qdpt() {
     assert!((deg_out.data[1] - 1.0).abs() < 1e-4);
     assert_eq!(deg_out.data[2], 0.0);
     assert!((lmax_blocks - 2.0).abs() < 1e-4);
-
-    let coeffs = compute_tikhonov_chebyshev_coeffs_deg3(lambda_max, 0.1).unwrap();
-    let eig_in = AlignedBuffer32::new([0.0f32, 5.5, 11.0, 2.75, 1.0, 2.0, 3.0, 4.0, 8.0, 9.0]);
-    let mut filt_out = AlignedBuffer32::new([0.0f32; 10]);
-    eval_chebyshev_spectral_filter_deg3(
-        &eig_in.as_aligned_slice(),
-        &mut filt_out.as_aligned_slice_mut(),
-        11.0,
-        &coeffs,
-    )
-    .unwrap();
-    assert!(filt_out.data[0] > filt_out.data[2]);
-    assert!(filt_out.data[4] > filt_out.data[9]);
-
-    let r = AlignedBuffer32::new([2.0f32, 2.0, 2.0, 2.0]);
-    let p = AlignedBuffer32::new([0.5f32, 0.5, 0.5, 0.5]);
-    let gamma = AlignedBuffer32::new([1.0f32, 1.0, 1.0, 1.0]);
-    let (mean_obs, dual_pair, obstructed) = evaluate_hodge_obstruction_and_dual_pairing(
-        &r.as_aligned_slice(),
-        &p.as_aligned_slice(),
-        &gamma.as_aligned_slice(),
-        1.0,
-    )
-    .unwrap();
-    assert!(obstructed);
-    assert!((mean_obs - 2.25).abs() < 1e-5);
-    assert!((dual_pair - 1.0).abs() < 1e-5);
 
     let base_ptr = TaggedPtr::pack_action(
         0x1000,

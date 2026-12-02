@@ -6,12 +6,12 @@
 use core::mem::{align_of, offset_of, size_of};
 
 use super::{
-    KvKeyframeCache, KvKeyframeHeader, LMNK_CONTAINER_FLAG_LOCAL,
-    LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE, LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS,
-    LMNK_CONTAINER_MAGIC, LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS,
-    LMNK_SECTION_BLOOM_FILTER, LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_ENTRY_BYTES,
-    LMNK_SECTION_LEDGER_SLOT, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS,
-    LMNK_SECTION_SPACE_MAP, LmnkContainerHeader, LmnkSectionEntry, init_container_header,
+    KvKeyframeCache, LMNK_CONTAINER_FLAG_LOCAL, LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
+    LMNK_CONTAINER_HEADER_BYTES, LMNK_CONTAINER_KNOWN_FLAGS, LMNK_CONTAINER_MAGIC,
+    LMNK_MAX_CONTAINER_BYTES, LMNK_MAX_CONTAINER_SECTIONS, LMNK_SECTION_BLOOM_FILTER,
+    LMNK_SECTION_CAUSAL_PROVENANCE, LMNK_SECTION_ENTRY_BYTES, LMNK_SECTION_LEDGER_SLOT,
+    LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_POINTER_TRAILS, LMNK_SECTION_SPACE_MAP,
+    LmnkContainerHeader, LmnkSectionEntry, init_container_header,
 };
 use crate::foundation::{
     AlignedSlice, Pod, compute_aligned64_payload_crc32_ieee, compute_crc32_ieee,
@@ -213,19 +213,7 @@ impl MappedStorageEngine {
     }
 }
 
-impl KvKeyframeCache for MappedStorageEngine {
-    #[inline]
-    fn seek_to_token(
-        &mut self,
-        token_index: u32,
-        header_out: &mut KvKeyframeHeader,
-    ) -> LmnkResult<()> {
-        header_out.token_index = token_index;
-        header_out.gop_length = 1;
-        header_out.composite_vector_length = 1.0;
-        Ok(())
-    }
-}
+impl KvKeyframeCache for MappedStorageEngine {}
 
 impl MappedStorage for MappedStorageEngine {
     #[inline]

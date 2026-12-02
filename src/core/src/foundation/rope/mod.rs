@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Level 1 RoPE & inline tensor modulation ([`PhaseSteering`] trait plus pure
-//! sub-head routing, Rank-1 residual, and visual attention steering kernels).
+//! sub-head routing and Rank-1 residual steering kernels).
 //!
 //! # Key Optimizations & Architectural Guarantees
 //! - **`PhaseClamp` Upper-Quarter ($d_{\mathrm{head}}/4$) Low-Frequency Slicing**: All `PhaseClamp` soft-clamped
@@ -99,9 +99,6 @@ pub(crate) use subhead_routing::{
     rotate_fused_self_phase_clamp_and_subhead_default_words,
     rotate_fused_self_phase_clamp_subhead_q_and_clamp_k_default_words,
 };
-
-pub(crate) mod visual;
-pub use visual::*;
 
 const _: () = {
     assert!(size_of::<SubheadConfig>() == 32);

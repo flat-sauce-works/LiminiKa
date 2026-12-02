@@ -40,7 +40,6 @@ use crate::runtime::horizon::{
     EpistemicHorizonReading, HorizonEscalationProvider, HorizonEscalationRequest,
     HorizonTriggerInput, LatentHorizonSlot, apply_latent_horizon_slots,
 };
-use crate::runtime::storage::KvKeyframeHeader;
 use crate::stigmergy::{
     CorePrimitiveState, LEDGER_METRIC_FAST_PATH_HIT, LEDGER_METRIC_PHASE_STEERED,
     LEDGER_METRIC_REPULSION_APPLIED, LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
@@ -619,21 +618,6 @@ impl RuntimeContext {
     #[inline]
     pub fn deserialize(&mut self, buffer: &[u8]) -> Result<()> {
         self.deserialize_from_bytes(buffer)
-    }
-
-    /// Seeks to a specific token position in the KV-keyframe cache without forward passes.
-    ///
-    /// # Errors
-    /// Never fails in the default implementation.
-    #[inline]
-    pub fn seek_to_token(
-        &mut self,
-        token_index: u32,
-        header_out: &mut KvKeyframeHeader,
-    ) -> Result<()> {
-        header_out.token_index = token_index;
-        header_out.frame_type = 0;
-        Ok(())
     }
 
     /// Executes a unified vertical orchestration pass that pierces all 3 core stack slots

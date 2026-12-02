@@ -1,14 +1,14 @@
 // name: benches/bench_phase_steering.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Benchmarks for `PhaseSteeringEngine`, sub-head routing, visual co-watching,
-//! and toroidal centroid consolidation kernels, engineered for **zero input overfitting**
-//! and **full `.lmnk` Storage Container benchmark coverage**:
+//! Benchmarks for `PhaseSteeringEngine`, sub-head routing, and toroidal centroid consolidation
+//! kernels, engineered for **zero input overfitting** and **full `.lmnk` Storage Container
+//! benchmark coverage**:
 //! - Evaluates aligned (`32B`/`128B`/`256B`/`512B`) query steering, soft-bounded phase
 //!   clamping, soft phase damping, cumulative phase unwrapping, Procrustes alignment,
 //!   logit phase shifting, and step filtering across realistic heterogeneous 64-head profiles.
 //! - Evaluates 8-slot sub-head pseudo-MoE / geodesic ensembles, online toroidal centroid
-//!   merge-and-prune consolidation, 2D/3D bitmask-gated visual patch steering, and edge cases
+//!   merge-and-prune consolidation, and edge cases
 //!   (head-dim aspect ratios, Q7 boundary saturation/zero, subnormals, and extreme spikes).
 //! - Evaluates `.lmnk` zero-copy container steering in the `PhaseSteering_LMNK_Container`
 //!   Criterion group.
@@ -16,14 +16,11 @@
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use liminika_core::abi::{
-    lmnk_paged_bitmask_t, lmnk_pointer_trail_t, lmnk_q7_t, lmnk_subhead_config_t,
-};
+use liminika_core::abi::{lmnk_pointer_trail_t, lmnk_q7_t, lmnk_subhead_config_t};
 use liminika_core::foundation::{
     AlignedBuffer16, AlignedBuffer32, AlignedBuffer64, AlignedSlice16, AlignedSlice32,
-    AlignedSliceMut16, DEFAULT_PHASE_CLAMP_MAX_RAD, PhaseSteering, detect_frame_delta_bitmask,
-    dispatch_subhead_slot_ensemble, dispatch_subhead_slot_ensemble_geodesic,
-    steer_visual_grid_2d_bitmask_gated, steer_visual_grid_3d_bitmask_gated,
+    AlignedSliceMut16, DEFAULT_PHASE_CLAMP_MAX_RAD, PhaseSteering, dispatch_subhead_slot_ensemble,
+    dispatch_subhead_slot_ensemble_geodesic,
 };
 use liminika_core::runtime::GatewayPhaseSteeringExt;
 use liminika_core::stigmergy::{
@@ -656,121 +653,6 @@ fn bench_phase_steering_swarm_subhead_and_visual_cowatching(c: &mut Criterion) {
             });
         },
     );
-
-    // 4. Real-Time Screen/Video Co-Watching: 16x16 = 256 Patch Bitmask-Gated 2D Phase Steering
-    let num_patches = 256usize;
-    let patch_dim = 64usize;
-    let grid_elems = num_patches * patch_dim;
-    group.throughput(Throughput::Bytes(
-        (grid_elems * core::mem::size_of::<f32>()) as u64,
-    ));
-    group.bench_function("visual_grid_2d_bitmask_gated_256patches", |b| {
-        let mut grid_data = AlignedHeapBuffer::<f32, 32>::new(grid_elems, 1.0f32);
-        let mut grid_slice = grid_data.as_aligned_slice_mut();
-        let prev_mask = lmnk_paged_bitmask_t {
-            bits: [
-                0x0F0F_0F0F_0F0F_0F0Fu64,
-                0x3333_3333_3333_3333u64,
-                0x5555_5555_5555_5555u64,
-                0x00FF_00FF_00FF_00FFu64,
-            ],
-        };
-        let curr_mask = lmnk_paged_bitmask_t {
-            bits: [
-                0x0FFF_03CF_0FFF_3C0Fu64,
-                0x33F3_3C33_3F33_33C3u64,
-                0x55F5_5505_5F55_5055u64,
-                0x0FFF_000F_0F0F_00F0u64,
-            ],
-        };
-
-        let _ftz = ScopedFtzdazGuard::new();
-        for _ in 0..8 {
-            let (delta_mask, _) = detect_frame_delta_bitmask(&prev_mask, &curr_mask);
-            let _ = steer_visual_grid_2d_bitmask_gated(
-                &mut grid_slice,
-                &delta_mask,
-                patch_dim,
-                num_patches,
-                16i8,
-                -16i8,
-            )
-            .unwrap();
-        }
-
-        b.iter(|| {
-            let (delta_mask, _changed) =
-                detect_frame_delta_bitmask(black_box(&prev_mask), black_box(&curr_mask));
-            let steered = steer_visual_grid_2d_bitmask_gated(
-                black_box(&mut grid_slice),
-                black_box(&delta_mask),
-                black_box(patch_dim),
-                black_box(num_patches),
-                black_box(16i8),
-                black_box(-16i8),
-            )
-            .unwrap();
-            black_box((steered, grid_slice.as_slice()[0]));
-        });
-    });
-
-    // 5. 3D Spatiotemporal (t, x, y) Bitmask-Gated Video/Voxel Patch Steering
-    let patch_dim_3d = 72usize;
-    let grid_elems_3d = num_patches * patch_dim_3d;
-    group.throughput(Throughput::Bytes(
-        (grid_elems_3d * core::mem::size_of::<f32>()) as u64,
-    ));
-    group.bench_function("visual_grid_3d_txy_bitmask_gated_256patches", |b| {
-        let mut grid_data = AlignedHeapBuffer::<f32, 32>::new(grid_elems_3d, 1.0f32);
-        let mut grid_slice = grid_data.as_aligned_slice_mut();
-        let prev_mask = lmnk_paged_bitmask_t {
-            bits: [
-                0x0F0F_0F0F_0F0F_0F0Fu64,
-                0x3333_3333_3333_3333u64,
-                0x5555_5555_5555_5555u64,
-                0x00FF_00FF_00FF_00FFu64,
-            ],
-        };
-        let curr_mask = lmnk_paged_bitmask_t {
-            bits: [
-                0x0FFF_03CF_0FFF_3C0Fu64,
-                0x33F3_3C33_3F33_33C3u64,
-                0x55F5_5505_5F55_5055u64,
-                0x0FFF_000F_0F0F_00F0u64,
-            ],
-        };
-
-        let _ftz = ScopedFtzdazGuard::new();
-        for _ in 0..8 {
-            let (delta_mask, _) = detect_frame_delta_bitmask(&prev_mask, &curr_mask);
-            let _ = steer_visual_grid_3d_bitmask_gated(
-                &mut grid_slice,
-                &delta_mask,
-                patch_dim_3d,
-                num_patches,
-                8i8,
-                16i8,
-                -16i8,
-            )
-            .unwrap();
-        }
-
-        b.iter(|| {
-            let (delta_mask, _changed) =
-                detect_frame_delta_bitmask(black_box(&prev_mask), black_box(&curr_mask));
-            let steered = steer_visual_grid_3d_bitmask_gated(
-                black_box(&mut grid_slice),
-                black_box(&delta_mask),
-                black_box(patch_dim_3d),
-                black_box(num_patches),
-                black_box(8i8),
-                black_box(16i8),
-                black_box(-16i8),
-            )
-            .unwrap();
-            black_box((steered, grid_slice.as_slice()[0]));
-        });
-    });
 
     group.finish();
 }

@@ -1,7 +1,7 @@
 // name: src/core/src/foundation/simd_stats/reductions.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Scalar & AVX2 constant-time norm, reduction, scaling, and Chebyshev deg-3 kernels.
+//! Scalar & AVX2 constant-time norm, reduction, and scaling kernels.
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use core::arch::x86_64::*;
@@ -10,8 +10,8 @@ use crate::foundation::lut_crc32::{F32_MIN_POSITIVE_NORMAL, SUBNORMAL_SQ_RISK_FL
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use crate::foundation::phase_ops::{avx2_hsum_ps, avx2_hsum2_ps};
 use crate::foundation::scalar_math::{
-    branchless_abs_f32, branchless_clamp_f32, branchless_flush_subnormal_f32,
-    branchless_is_finite_f32, branchless_max_f32, branchless_relu_f32, branchless_sqrt_f32,
+    branchless_abs_f32, branchless_flush_subnormal_f32, branchless_is_finite_f32,
+    branchless_max_f32, branchless_sqrt_f32,
 };
 use crate::foundation::swar_simd::sanitize_inplace_gain_f32;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -495,78 +495,6 @@ pub(crate) fn sum_sq_scaled_f32_simd8(slice: &[f32], scale: f32) -> f32 {
     }
 }
 
-/// Evaluates $\max(0, \max_i x_i)$ across `slice` using a 32-float (4-YMM) unrolled AVX2 SIMD reduction.
-#[inline(always)]
-pub(crate) fn max_pos_f32_unrolled4(slice: &[f32]) -> f32 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        let len = slice.len();
-        let ptr = slice.as_ptr();
-        // SAFETY: `target_feature = "avx2"` is enabled, and all loads are bounds-checked against `len`.
-        // Staged 2-vector pairs keep peak live YMMs <= 6 (`ymm0..ymm5`, `0` Windows x64 `xmm6..xmm15`
-        // stack saves) while `_CMP_LT_OQ(v & 0x7F80_0000, +Inf)` stays 100% in the FP execution domain.
-        unsafe {
-            let inf_exp_ps = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F80_0000));
-            let mut m0 = _mm256_setzero_ps();
-            let mut m1 = _mm256_setzero_ps();
-            let mut i = 0usize;
-            while i + 32 <= len {
-                let v0 = _mm256_loadu_ps(ptr.add(i));
-                let v1 = _mm256_loadu_ps(ptr.add(i + 8));
-                let fin0 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v0, inf_exp_ps), inf_exp_ps);
-                let fin1 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v1, inf_exp_ps), inf_exp_ps);
-                m0 = _mm256_max_ps(m0, _mm256_and_ps(v0, fin0));
-                m1 = _mm256_max_ps(m1, _mm256_and_ps(v1, fin1));
-
-                let v2 = _mm256_loadu_ps(ptr.add(i + 16));
-                let v3 = _mm256_loadu_ps(ptr.add(i + 24));
-                let fin2 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v2, inf_exp_ps), inf_exp_ps);
-                let fin3 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v3, inf_exp_ps), inf_exp_ps);
-                m0 = _mm256_max_ps(m0, _mm256_and_ps(v2, fin2));
-                m1 = _mm256_max_ps(m1, _mm256_and_ps(v3, fin3));
-                i += 32;
-            }
-            while i + 8 <= len {
-                let v0 = _mm256_loadu_ps(ptr.add(i));
-                let fin0 = _mm256_cmp_ps::<_CMP_LT_OQ>(_mm256_and_ps(v0, inf_exp_ps), inf_exp_ps);
-                m0 = _mm256_max_ps(m0, _mm256_and_ps(v0, fin0));
-                i += 8;
-            }
-            let mall = _mm256_max_ps(m0, m1);
-            let m128 = _mm_max_ps(
-                _mm256_castps256_ps128(mall),
-                _mm256_extractf128_ps::<1>(mall),
-            );
-            let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-            let mut max_val = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps::<0x55>(m64, m64)));
-            while i < len {
-                max_val = branchless_max_f32(max_val, branchless_relu_f32(*ptr.add(i)));
-                i += 1;
-            }
-            max_val
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut m = [0.0_f32; 4];
-        let (chunks, rem) = slice.as_chunks::<4>();
-        for c in chunks {
-            m[0] = branchless_max_f32(m[0], branchless_relu_f32(c[0]));
-            m[1] = branchless_max_f32(m[1], branchless_relu_f32(c[1]));
-            m[2] = branchless_max_f32(m[2], branchless_relu_f32(c[2]));
-            m[3] = branchless_max_f32(m[3], branchless_relu_f32(c[3]));
-        }
-        let mut max_val = branchless_max_f32(
-            branchless_max_f32(m[0], m[1]),
-            branchless_max_f32(m[2], m[3]),
-        );
-        for &v in rem {
-            max_val = branchless_max_f32(max_val, branchless_relu_f32(v));
-        }
-        max_val
-    }
-}
-
 /// Scales `buf` in-place by `scale` in strictly constant time (`0` data-dependent early-return
 /// branches) while flushing any subnormal product (`|y| < F32_MIN_POSITIVE_NORMAL`) to `+0.0`
 /// directly in the AVX2 FP execution domain (`<= 6` live YMMs, `0` FP-to-INT domain-crossing stalls,
@@ -695,139 +623,6 @@ pub(crate) fn scale_f32_slice_unrolled8(buf: &mut [f32], scale: f32) {
     {
         for val in buf.iter_mut() {
             *val = branchless_flush_subnormal_f32(*val * eff_scale);
-        }
-    }
-}
-
-/// Evaluates a 3rd-order Chebyshev Polynomial Spectral Filter $\sum_{k=0}^3 c_k T_k(\tilde{\lambda})$
-/// across `eigenvalues_in` into `filtered_out` using 32-float (4-YMM) unrolled AVX2 Horner evaluation.
-#[inline]
-pub(crate) fn chebyshev_deg3_filter_slice_simd8(
-    eigenvalues_in: &[f32],
-    filtered_out: &mut [f32],
-    inv_half_lmax: f32,
-    k0: f32,
-    k1: f32,
-    k2: f32,
-    k3: f32,
-) {
-    let len = eigenvalues_in.len().min(filtered_out.len());
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        let pin = eigenvalues_in.as_ptr();
-        let pout = filtered_out.as_mut_ptr();
-        // SAFETY: `target_feature = "avx2"` is enabled, and all loads/stores are bounds-checked against `len`.
-        unsafe {
-            let v_scale = _mm256_set1_ps(inv_half_lmax);
-            let v_one = _mm256_set1_ps(1.0_f32);
-            let v_neg_one = _mm256_set1_ps(-1.0_f32);
-            let v_k0 = _mm256_set1_ps(k0);
-            let v_k1 = _mm256_set1_ps(k1);
-            let v_k2 = _mm256_set1_ps(k2);
-            let v_k3 = _mm256_set1_ps(k3);
-            let mut i = 0usize;
-            while i + 32 <= len {
-                let l0 = _mm256_loadu_ps(pin.add(i));
-                let l1 = _mm256_loadu_ps(pin.add(i + 8));
-                let l2 = _mm256_loadu_ps(pin.add(i + 16));
-                let l3 = _mm256_loadu_ps(pin.add(i + 24));
-                let x0 = _mm256_min_ps(
-                    _mm256_max_ps(_mm256_sub_ps(_mm256_mul_ps(l0, v_scale), v_one), v_neg_one),
-                    v_one,
-                );
-                let x1 = _mm256_min_ps(
-                    _mm256_max_ps(_mm256_sub_ps(_mm256_mul_ps(l1, v_scale), v_one), v_neg_one),
-                    v_one,
-                );
-                let x2 = _mm256_min_ps(
-                    _mm256_max_ps(_mm256_sub_ps(_mm256_mul_ps(l2, v_scale), v_one), v_neg_one),
-                    v_one,
-                );
-                let x3 = _mm256_min_ps(
-                    _mm256_max_ps(_mm256_sub_ps(_mm256_mul_ps(l3, v_scale), v_one), v_neg_one),
-                    v_one,
-                );
-                let p0 = _mm256_add_ps(
-                    v_k0,
-                    _mm256_mul_ps(
-                        x0,
-                        _mm256_add_ps(
-                            v_k1,
-                            _mm256_mul_ps(x0, _mm256_add_ps(v_k2, _mm256_mul_ps(v_k3, x0))),
-                        ),
-                    ),
-                );
-                let p1 = _mm256_add_ps(
-                    v_k0,
-                    _mm256_mul_ps(
-                        x1,
-                        _mm256_add_ps(
-                            v_k1,
-                            _mm256_mul_ps(x1, _mm256_add_ps(v_k2, _mm256_mul_ps(v_k3, x1))),
-                        ),
-                    ),
-                );
-                let p2 = _mm256_add_ps(
-                    v_k0,
-                    _mm256_mul_ps(
-                        x2,
-                        _mm256_add_ps(
-                            v_k1,
-                            _mm256_mul_ps(x2, _mm256_add_ps(v_k2, _mm256_mul_ps(v_k3, x2))),
-                        ),
-                    ),
-                );
-                let p3 = _mm256_add_ps(
-                    v_k0,
-                    _mm256_mul_ps(
-                        x3,
-                        _mm256_add_ps(
-                            v_k1,
-                            _mm256_mul_ps(x3, _mm256_add_ps(v_k2, _mm256_mul_ps(v_k3, x3))),
-                        ),
-                    ),
-                );
-                _mm256_storeu_ps(pout.add(i), p0);
-                _mm256_storeu_ps(pout.add(i + 8), p1);
-                _mm256_storeu_ps(pout.add(i + 16), p2);
-                _mm256_storeu_ps(pout.add(i + 24), p3);
-                i += 32;
-            }
-            while i + 8 <= len {
-                let lam = _mm256_loadu_ps(pin.add(i));
-                let raw_x = _mm256_sub_ps(_mm256_mul_ps(lam, v_scale), v_one);
-                let x = _mm256_min_ps(_mm256_max_ps(raw_x, v_neg_one), v_one);
-                let p2 = _mm256_add_ps(v_k2, _mm256_mul_ps(v_k3, x));
-                let p1 = _mm256_add_ps(v_k1, _mm256_mul_ps(x, p2));
-                let p0 = _mm256_add_ps(v_k0, _mm256_mul_ps(x, p1));
-                _mm256_storeu_ps(pout.add(i), p0);
-                i += 8;
-            }
-            while i < len {
-                let x = branchless_clamp_f32(*pin.add(i) * inv_half_lmax - 1.0, -1.0, 1.0);
-                *pout.add(i) = k0 + x * (k1 + x * (k2 + k3 * x));
-                i += 1;
-            }
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut i = 0usize;
-        while i + 4 <= len {
-            let x0 = branchless_clamp_f32(eigenvalues_in[i] * inv_half_lmax - 1.0, -1.0, 1.0);
-            let x1 = branchless_clamp_f32(eigenvalues_in[i + 1] * inv_half_lmax - 1.0, -1.0, 1.0);
-            let x2 = branchless_clamp_f32(eigenvalues_in[i + 2] * inv_half_lmax - 1.0, -1.0, 1.0);
-            let x3 = branchless_clamp_f32(eigenvalues_in[i + 3] * inv_half_lmax - 1.0, -1.0, 1.0);
-            filtered_out[i] = k0 + x0 * (k1 + x0 * (k2 + k3 * x0));
-            filtered_out[i + 1] = k0 + x1 * (k1 + x1 * (k2 + k3 * x1));
-            filtered_out[i + 2] = k0 + x2 * (k1 + x2 * (k2 + k3 * x2));
-            filtered_out[i + 3] = k0 + x3 * (k1 + x3 * (k2 + k3 * x3));
-            i += 4;
-        }
-        while i < len {
-            let x = branchless_clamp_f32(eigenvalues_in[i] * inv_half_lmax - 1.0, -1.0, 1.0);
-            filtered_out[i] = k0 + x * (k1 + x * (k2 + k3 * x));
-            i += 1;
         }
     }
 }

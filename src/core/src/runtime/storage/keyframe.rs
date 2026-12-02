@@ -224,16 +224,6 @@ impl KvKeyframePacket {
 
 /// Mezzo/Cold-path trait for Predictive Phase-Motion & Residual Compensation (KV-keyframe) (**Mezzo / Storage Level**).
 pub trait KvKeyframeCache: Send + Sync {
-    /// Seeks to `token_index` in the KV-keyframe keyframe cache and populates `header_out`.
-    ///
-    /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `token_index` is out of bounds.
-    fn seek_to_token(
-        &mut self,
-        token_index: u32,
-        header_out: &mut KvKeyframeHeader,
-    ) -> LmnkResult<()>;
-
     /// Computes Circular Statistics resultant vector length $\bar{R}_c \in [0, 1]$ and von Mises
     /// concentration $\kappa_c$ using $\mathcal{O}(1)$ 256-entry Q7 lookup (`branchless_sincos_q7`)
     /// and division-free (`0 fdiv`) `branchless_inv_pos_f32` (Section 4.2).
