@@ -13,8 +13,8 @@
 //! - [`constants`]: ABI version/capability constants, status codes (`LmnkStatus`), Q7 fixed-point
 //!   scales, domain-agnostic threshold masks, and `2 Primitives x 3 Drivers` attribution tags.
 //! - [`partition`]: 16-byte 8-granule 4-state `LacunaPartition8` and `EpistemicRegime`.
-//! - [`policy`]: 3-bit `DriverCaps`, 8-bit `SlotAttrClass`, and branchless 16-bit/8-bit TCAM
-//!   policy clauses (`PolicyClause`, `AttrPolicyClause`, `PolicyEvalReport`).
+//! - [`policy`]: 3-bit `DriverCaps`, 8-bit `PolicyTag`, and branchless 16-bit/8-bit TCAM
+//!   policy clauses (`PolicyClause`, `TagClause`, `PolicyEvalReport`).
 //! - [`pulse`]: Unified 64-byte `BoundaryPulse` POD, upward taint propagation, external aperture
 //!   projection, and `axiom::cut` bridge transitions.
 //! - [`select`]: Branchless primitive selectors shared upward.
@@ -34,7 +34,7 @@ pub mod composite;
 pub mod constants;
 /// `EpistemicRegime` and branchless 16-byte 8-granule `LacunaPartition8`.
 pub mod partition;
-/// Branchless 3-bit driver capabilities, 8-bit slot attributes, and TCAM policy clauses.
+/// Branchless 3-bit driver capabilities, 8-bit member policy tags, and TCAM policy clauses.
 pub mod policy;
 /// Unified 64-byte `BoundaryPulse`, taint propagation, and axiom bridge transitions.
 pub mod pulse;
@@ -61,8 +61,8 @@ const _: () = {
     assert!(core::mem::size_of::<LiminalSpaceMap>() == 128);
     assert!(core::mem::size_of::<BoundaryPulse>() == 64);
     assert!(core::mem::size_of::<DriverCaps>() == 1);
-    assert!(core::mem::size_of::<SlotAttrClass>() == 1);
+    assert!(core::mem::size_of::<PolicyTag>() == 1);
     assert!(core::mem::size_of::<PolicyClause>() == 4);
-    assert!(core::mem::size_of::<AttrPolicyClause>() == 2);
+    assert!(core::mem::size_of::<TagClause>() == 2);
     assert!(core::mem::size_of::<PolicyEvalReport>() == 8);
 };
