@@ -711,6 +711,20 @@ pub trait PhaseSteeringGeometryExt: PhaseSteering {
         max_rad: f32,
     ) -> LmnkResult<()>;
 
+    /// Applies soft-bounded (`PhaseClamp`) phase steering according to `target.rope_geometry()`
+    /// using sub-LSB signed Q15 phase deltas (`256 = 1 Q7 LSB = pi / 128 rad`).
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `target` geometry, `max_rad`, or slice lengths
+    /// are invalid.
+    fn apply_phase_steering_for_geometry_safe_q15<T: RopeSteeringTarget + ?Sized>(
+        &self,
+        target: &T,
+        query_tensor: &mut AlignedSliceMut32<'_, f32>,
+        phase_deltas_q15: &[i16],
+        max_rad: f32,
+    ) -> LmnkResult<()>;
+
     /// Recovers per-head Q7 Procrustes phase deltas according to `target.rope_geometry()`.
     ///
     /// # Errors
@@ -750,6 +764,50 @@ impl<E: PhaseSteering + ?Sized> PhaseSteeringGeometryExt for E {
                 max_rad,
             ),
         }
+    }
+
+    #[inline]
+    fn apply_phase_steering_for_geometry_safe_q15<T: RopeSteeringTarget + ?Sized>(
+        &self,
+        target: &T,
+        query_tensor: &mut AlignedSliceMut32<'_, f32>,
+        phase_deltas_q15: &[i16],
+        max_rad: f32,
+    ) -> LmnkResult<()> {
+        let geom = target.rope_geometry();
+        geom.validate()?;
+        if geom.head_dim != self.head_dim() as usize
+            || geom.num_heads != self.num_heads() as usize
+            || max_rad <= 0.0
+            || !branchless_is_finite_f32(max_rad)
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        let expected_len = geom
+            .head_dim
+            .checked_mul(geom.num_heads)
+            .ok_or(LMNK_ERR_INVALID_ARGUMENT)?;
+        if query_tensor.len() < expected_len || phase_deltas_q15.len() < geom.num_heads {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        match geom.layout {
+            RopePairLayout::Interleaved => apply_phase_clamp_single_slice_q15_core(
+                query_tensor.as_mut_slice(),
+                phase_deltas_q15,
+                geom.head_dim,
+                geom.num_heads,
+                max_rad,
+            ),
+            RopePairLayout::HalfSplit => apply_phase_clamp_half_split_slice_q15_core(
+                query_tensor.as_mut_slice(),
+                phase_deltas_q15,
+                geom.head_dim,
+                geom.rotary_dim,
+                geom.num_heads,
+                max_rad,
+            ),
+        }
+        Ok(())
     }
 
     #[inline]

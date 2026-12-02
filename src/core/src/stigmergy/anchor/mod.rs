@@ -39,13 +39,11 @@ use crate::foundation::{
     load_q7_words_64, step_toroidal_centroid_words_cached_64, store_q7_words_64,
 };
 use crate::liminal::{
-    AbstractDomain, AttributionTag, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT,
-    BOUNDARY_SIGNAL_FLAG_FAULT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, BoundarySignal, DEFAULT_ENTROPY_EPS, Grounded,
-    Indivisible, LMNK_ABI_VERSION_HEX, LMNK_ERR_ALIGNMENT, LMNK_ERR_BUFFER_TOO_SMALL,
-    LMNK_ERR_CONTAINER_CORRUPTED, LMNK_ERR_INVALID_ARGUMENT, LacunaPartition8, LmnkResult,
-    MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7, Scoped, branchless_select_f32,
-    branchless_select_q7, branchless_select_u8, branchless_select_usize, is_compatible_abi_version,
+    AbstractDomain, DEFAULT_ENTROPY_EPS, Grounded, Indivisible, LMNK_ABI_VERSION_HEX,
+    LMNK_ERR_ALIGNMENT, LMNK_ERR_BUFFER_TOO_SMALL, LMNK_ERR_CONTAINER_CORRUPTED,
+    LMNK_ERR_INVALID_ARGUMENT, LmnkResult, MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7,
+    Scoped, branchless_select_f32, branchless_select_q7, branchless_select_usize,
+    is_compatible_abi_version,
 };
 
 /// Zero-byte domain-tagged 64-head Q7 phase profile for grounded crystallization (`Grounded` phase).
@@ -148,68 +146,6 @@ pub mod sample_steering;
 
 pub use self::routing::CoarseToFineParams;
 pub use self::sample_steering::*;
-
-/// Outcome emitted by branchless dissipative overflow, residual scatter, and autonomous
-/// daughter-attractor birth (`PhaseAnchorRecord::step_dissipative_overflow_scatter_or_spawn_64`).
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DissipativeOverflowReport {
-    /// Peeled 64-head SWAR residual phase words (`sample_w - primary_w`) propagated on overflow.
-    pub residual_words: [u64; NUM_STIGMERGIC_GRANULES],
-    /// Anchor ID of `primary_idx`.
-    pub primary_anchor_id: u32,
-    /// Anchor ID of `landed_idx`.
-    pub landed_anchor_id: u32,
-    /// Raw phase coherence against `primary_idx`.
-    pub primary_coherence: f32,
-    /// Residual phase coherence against the best secondary scatter candidate.
-    pub scatter_coherence: f32,
-    /// Saturation/dispersion pressure subtracted from `primary_coherence` (`(1 - r_bar) * 0.35 + ln(1 + count)
-    /// * 0.06`).
-    pub overflow_pressure: f32,
-    /// Updated phase-gravity mass of `landed_idx`.
-    pub updated_gravity_mass: f32,
-    /// Nearest primary attractor slot index evaluated before overflow pressure.
-    pub primary_idx: u16,
-    /// Slot index where the sample or its peeled residual settled (`primary_idx`, secondary scatter target, or
-    /// spawned daughter).
-    pub landed_idx: u16,
-    /// `true` when `primary_idx` overflowed its capacity/coherence bound.
-    pub overflowed: bool,
-    /// `true` when the overflow residual settled onto an existing secondary attractor (`landed_idx != primary_idx`).
-    pub scattered: bool,
-    /// `true` when unsettled overflow autonomously spawned a new daughter attractor.
-    pub spawned_new: bool,
-    /// Explicit trailing byte padding to preserve a packed 96-byte layout.
-    pub _reserved: u8,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<DissipativeOverflowReport>() == 96);
-    assert!(core::mem::align_of::<DissipativeOverflowReport>() == 32);
-    assert!(core::mem::offset_of!(DissipativeOverflowReport, residual_words) == 0);
-};
-
-impl Default for DissipativeOverflowReport {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            residual_words: [0u64; NUM_STIGMERGIC_GRANULES],
-            primary_anchor_id: 0,
-            landed_anchor_id: 0,
-            primary_coherence: 0.0,
-            scatter_coherence: 0.0,
-            overflow_pressure: 0.0,
-            updated_gravity_mass: 0.0,
-            primary_idx: 0,
-            landed_idx: 0,
-            overflowed: false,
-            scattered: false,
-            spawned_new: false,
-            _reserved: 0,
-        }
-    }
-}
 
 /// 128-byte (`#[repr(C, align(64))]`) [`Pod`] record representing a bottom-up crystallized
 /// macro attractor centroid on $SO(2)^{64}$ persisted inside `.lmnk` (mapped-storage) containers.
@@ -620,57 +556,6 @@ impl PhaseAnchorRecord {
         self.checksum_crc32 = self.compute_payload_crc32();
     }
 
-    /// Projects this 128-byte [`PhaseAnchorRecord`] (`64 B` header + `64 B` RoPE phase payload)
-    /// into a 32-byte domain-agnostic [`BoundarySignal`] in $\mathcal{O}(1)$ without mutating or
-    /// copying the 64-head phase profile (`0 alloc`, `0 fdiv`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn to_boundary_signal(
-        &self,
-        partition: LacunaPartition8,
-        pressure_q15: u16,
-        epoch_id: u32,
-    ) -> BoundarySignal {
-        let r_bar_finite = branchless_is_finite_f32(self.resultant_r_bar);
-        let energy_finite = branchless_is_finite_f32(self.base_energy);
-        let is_fault = (!r_bar_finite) | (!energy_finite) | partition.has_undefined_bottom();
-        let r_bar_clamped = branchless_select_f32(
-            r_bar_finite,
-            branchless_clamp_f32(self.resultant_r_bar, 0.0, 1.0),
-            0.0,
-        );
-        let disp_q15_raw = ((1.0 - r_bar_clamped) * 32_768.0 + 0.5) as u32;
-        let disp_q15 = if self.sample_count == 0 {
-            0
-        } else if disp_q15_raw > 32_768 {
-            32_768
-        } else {
-            disp_q15_raw as u16
-        };
-
-        let has_ext = (!is_fault) & partition.has_exterior_gap();
-        let is_obs = (!is_fault) & ((self.sample_count > 0) | (partition.observed_mask != 0));
-        let is_stat = (!is_fault) & (!has_ext) & (self.sample_count >= 2) & (r_bar_clamped >= 0.45);
-        let signal_flags = branchless_select_u8(is_obs, BOUNDARY_SIGNAL_FLAG_OBSERVED, 0)
-            | branchless_select_u8(is_fault, BOUNDARY_SIGNAL_FLAG_FAULT, 0)
-            | branchless_select_u8(has_ext, BOUNDARY_SIGNAL_FLAG_EXTERIOR_ALERT, 0)
-            | branchless_select_u8(is_stat, BOUNDARY_SIGNAL_FLAG_STATIONARY_READY, 0);
-
-        BoundarySignal {
-            partition,
-            pressure_q15,
-            delta_q15: disp_q15,
-            attribution_tag: AttributionTag::STIGMERGY_SYSTEM.raw(),
-            contraction_q7: 128,
-            chatter_q7: 0,
-            signal_flags,
-            dominant_lane: self.dominant_slot & ATTRACTOR_SLOT_ID_MASK,
-            root_cause_code: self.root_cause_code,
-            reserved: [0; 2],
-            epoch_id,
-        }
-    }
-
     /// Restores `self` from `src` using width-matched scalar writes and 64-bit GPR stores
     /// (`*self.phase_words_mut() = *src.phase_words_ref()`), avoiding 256-bit YMM-to-GPR
     /// Store-to-Load Forwarding (STLF) pipeline stalls inside tight loops.
@@ -913,10 +798,10 @@ impl PhaseAnchorRecord {
     /// centroid on $SO(2)^{64}$, updates $(\bar{R}_c, \kappa_c, M_{\mathrm{grav}})$, and stamps
     /// `checksum_crc32`.
     ///
-    /// Statically excludes [`crate::liminal::Unmarked`], [`crate::liminal::Bottom`],
-    /// [`crate::liminal::BoundaryViolation`], and unbridged
-    /// [`crate::liminal::SpeculativeDiscovery`] from crystallizing into persistent
-    /// attractor memory without monomorphizing the absorption body.
+    /// Statically excludes [`liminika_liminal::axiom::Unmarked`],
+    /// [`liminika_liminal::axiom::Bottom`], [`liminika_liminal::axiom::BoundaryViolation`], and
+    /// unbridged [`liminika_liminal::axiom::SpeculativeDiscovery`] from crystallizing into
+    /// persistent attractor memory without monomorphizing the absorption body.
     #[inline]
     pub fn absorb_sample_point_64(
         &mut self,
@@ -938,6 +823,20 @@ impl PhaseAnchorRecord {
             );
         self.stamp_or_update_absorption_crc32(prev, &cur_w, &next_w, words_changed);
         mass
+    }
+
+    /// Absorbs an interior-grounded 64-head sample profile slice into this centroid, sealing the
+    /// `Grounded` typestate transition inside `liminika-core`.
+    #[inline]
+    pub fn absorb_sample_profile_64(
+        &mut self,
+        sample_phases: &[PhaseQ7; MAX_ATTENTION_HEADS],
+        sample_energy: f32,
+    ) -> f32 {
+        self.absorb_sample_point_64(
+            Scoped::interior(PhaseProfileRef64(sample_phases)).into_grounded(),
+            sample_energy,
+        )
     }
 
     /// Non-generic [`Indivisible<Grounded, _>`] closure constructor crystallizing a verified phase

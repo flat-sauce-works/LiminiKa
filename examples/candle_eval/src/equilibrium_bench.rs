@@ -4,12 +4,12 @@
 //! End-to-end cross-restart equilibrium persistence benchmark (`--equilibrium-bench`).
 //!
 //! Verifies on live LLM weights:
-//! 1. Session 1: live steered turn + 576 B `RuntimeContext` snapshot export + crystallized FIFO
+//! 1. Session 1: live steered turn + 640 B `RuntimeContext` snapshot export + crystallized FIFO
 //!    drain into `EquilibriumState` + `.lmnkc` persistence (`LMNK_SECTION_RUNTIME_SNAPSHOT`).
 //! 2. 100-generation flat `join` convergence (non-thermal-death, healthy forgetting, non-lock-in
 //!    plasticity, bounded `.lmnkc` size, zero NaN/Inf).
 //! 3. Full restart simulation (`drop(session1)` + `model.clear_cache()`).
-//! 4. Session 2: `.lmnkc` restore, host `Spine` pin-floor preservation, Session 1 anchor recall,
+//! 4. Session 2: `.lmnkc` restore, host `Envelope` pin-floor preservation, Session 1 anchor recall,
 //!    empty-KV `SelfRef` response vs `OOD` (`Unobserved`) non-interference.
 //! 5. Foreign `topology_crc32` rejection + zero-bit immutable `.lmnkp` source rebake verification.
 
@@ -154,6 +154,7 @@ fn run_single_empty_kv_probe(
     let use_steer = plan.steering_eligible();
     let mut steer_cfg = SteerDecodeConfig {
         q7s: Some(baked.fact_q7.as_slice()),
+        q15s: None,
         persona_q7s: Some(baked.persona_q7.as_slice()),
         resonant_ctx: if use_steer {
             Some(ResonantAnchors {
@@ -188,6 +189,7 @@ fn run_single_empty_kv_probe(
         prefill_chunk_size: cli.prefill_chunk_size,
         capture_first_logits: true,
         first_prefill_logits: None,
+        prefill_initial_entropy: None,
         exit_entropy_h_tilde: 0.0,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,
@@ -240,7 +242,6 @@ pub(crate) fn run_equilibrium_benchmark(
     // Step 1: Session 1 live turn + EquilibriumState + .lmnkc persist
     // ------------------------------------------------------------------
     let mut session1 = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    session1.set_ego_max_hops(cli.ego_max_hops);
     session1.set_guard_hold_tokens(cli.guard_hold_tokens);
     session1.set_layer_rope_mask(active_layer_mask);
     apply_ego_mode(&mut session1, &cli.ego_mode);
@@ -291,9 +292,13 @@ pub(crate) fn run_equilibrium_benchmark(
     eq.insert_anchor(ext_anchor, Lacuna::Exterior, false)?;
 
     let sync_report = session1.sync_equilibrium_state(&mut eq)?;
-    let lmnkc_written = eq.save_lmnkc_to_path(&lmnkc_path, 1_774_900_001)?;
+    let lmnkc_written = eq.save_lmnkc_to_path(
+        &lmnkc_path,
+        liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 1,
+    )?;
     let s1_pin_mask = session1.envelope().baseline_pinned_compute_mask;
-    let s1_ego_hash = session1.ego_state().ego_signature_hash;
+    let s1_ego_hash = session1.ego_symmetry().ego_seed_hash;
+    let s1_ego_enabled = session1.ego_symmetry().is_enabled();
     let s1_resident_ids: Vec<u32> = eq
         .pager()
         .resident_entries()
@@ -348,7 +353,9 @@ pub(crate) fn run_equilibrium_benchmark(
         pulse.insert_anchor(core_pulse_rec, Lacuna::SelfRef, false)?;
         let rep = eq_100.join(&pulse)?;
         evap_total += rep.evaporated_anchors;
-        let bytes = eq_100.to_lmnkc_bytes(1_774_900_100 + generation)?;
+        let bytes = eq_100.to_lmnkc_bytes(
+            liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC + 100 + generation,
+        )?;
         max_gen_bytes = max_gen_bytes.max(bytes.len());
         eq_100 = EquilibriumState::from_lmnkc_bytes(&bytes, eq_cfg)?;
     }
@@ -391,7 +398,6 @@ pub(crate) fn run_equilibrium_benchmark(
     // ------------------------------------------------------------------
     let mut restored_eq = EquilibriumState::load_lmnkc_from_path(&lmnkc_path, eq_cfg)?;
     let mut session2 = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    session2.set_ego_max_hops(cli.ego_max_hops);
     session2.set_guard_hold_tokens(cli.guard_hold_tokens);
     session2.set_layer_rope_mask(active_layer_mask);
     let snap_restored = session2.restore_from_equilibrium(&restored_eq)?;
@@ -399,7 +405,8 @@ pub(crate) fn run_equilibrium_benchmark(
 
     let s2_pin_mask = session2.envelope().baseline_pinned_compute_mask;
     let pin_floor_intact = (s2_pin_mask & s1_pin_mask) == s1_pin_mask;
-    let ego_restored = session2.ego_state().ego_signature_hash == s1_ego_hash;
+    let ego_restored = session2.ego_symmetry().ego_seed_hash == s1_ego_hash
+        && session2.ego_symmetry().is_enabled() == s1_ego_enabled;
     let s2_resident_ids: Vec<u32> = restored_eq
         .pager()
         .resident_entries()
@@ -547,7 +554,7 @@ pub(crate) fn run_equilibrium_benchmark(
     let sub_records = vec![
         SourceTextRecord {
             frame_index: 0,
-            timestamp_epoch_sec: 1_774_900_000,
+            timestamp_epoch_sec: liminika_core::runtime::LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC,
             role: AttractorRole::Fact,
             text: "GCSO stands for Geometric Cellular Sheaf Orchestrator.".to_string(),
             energy: 2.0,
@@ -570,8 +577,7 @@ pub(crate) fn run_equilibrium_benchmark(
     };
     let (tl_src, _) =
         LmnkTimeline::bake_from_subtitle_records(&sub_records, &ctx_src, &mut enc_src)?;
-    let source_dsl = "persona LiminiKaSource {\n  fact \"GCSO sidecar\"\n}\n";
-    let _ = tl_src.save_lmnkp_to_path(&lmnkp_path, Some(source_dsl))?;
+    let _ = tl_src.save_lmnkp_to_path(&lmnkp_path, Some(EQUILIBRIUM_BENCH_SOURCE_DSL))?;
     let pkg_before = std::fs::read(&lmnkp_path)?;
     let crc_before = compute_crc32_ieee(&pkg_before);
 
@@ -600,7 +606,7 @@ pub(crate) fn run_equilibrium_benchmark(
     let crc_after = compute_crc32_ieee(&pkg_after);
     let lmnkp_bytes_identical = pkg_before == pkg_after && crc_before == crc_after;
     let pkg_view = LmnkPackageView::parse(&pkg_after)?;
-    let src_intact = pkg_view.source_lmnk() == Some(source_dsl.as_bytes());
+    let src_intact = pkg_view.source_lmnk() == Some(EQUILIBRIUM_BENCH_SOURCE_DSL.as_bytes());
 
     println!(
         "[Immut Rebake ] foreign_topo_rejected={} rebaked_frames={} lmnkp_bytes={} \
@@ -621,4 +627,21 @@ pub(crate) fn run_equilibrium_benchmark(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     model.clear_cache();
     Ok(())
+}
+
+const EQUILIBRIUM_BENCH_SOURCE_DSL: &str = "persona LiminiKaSource {\n    attractors {\n        attract \"presets/knowledge/core_baseline.lmnk\" @ 0.8\n    }\n}\n";
+
+#[cfg(test)]
+mod tests {
+    use liminika_adapter::LmnkPackageBuilder;
+
+    use super::EQUILIBRIUM_BENCH_SOURCE_DSL;
+
+    #[test]
+    fn equilibrium_bench_source_dsl_validates_through_package_dsl_gate() {
+        let mut builder = LmnkPackageBuilder::new();
+        builder
+            .add_source_lmnk(EQUILIBRIUM_BENCH_SOURCE_DSL.as_bytes().to_vec())
+            .expect("equilibrium_bench source DSL must pass liminika-dsl validation");
+    }
 }

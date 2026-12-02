@@ -12,8 +12,7 @@ use crate::foundation::{
     DEFAULT_PHASE_CLAMP_MAX_RAD, DEFAULT_PHASE_STEP_MIN_RAD, branchless_is_finite_f32,
 };
 use crate::liminal::{
-    DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT, MAX_ATTENTION_HEADS, Q7_PHASE_SCALE_RAD,
-    RuntimeConfig,
+    DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT, Q7_PHASE_SCALE_RAD, RuntimeConfig,
 };
 use crate::stigmergy::{
     DEFAULT_SLOT_COUPLING_MATRIX_8X8, DEFAULT_SUBSTRATE_CAPACITY, MAX_PHASE_ANCHORS,
@@ -82,6 +81,21 @@ impl Config {
             repulsion_scale_u7: DEFAULT_BLOOM_REPULSION_SCALE_U7,
             slot_coupling_matrix: DEFAULT_SLOT_COUPLING_MATRIX_8X8,
         }
+    }
+
+    /// Creates a non-RoPE generic space configuration (`head_dim = 0`, `num_heads = 0`,
+    /// `rotary_dim = 0`, `rope_layout = 0`, `paged_block_size = 0`) suitable for non-LLM domains
+    /// that use `Liminal` / `Envelope` / `Spine` orchestration with RoPE phase steering bypassed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new_generic() -> Self {
+        let mut cfg = Self::new();
+        cfg.raw.head_dim = 0;
+        cfg.raw.num_heads = 0;
+        cfg.raw.rotary_dim = 0;
+        cfg.raw.rope_layout = 0;
+        cfg.raw.paged_block_size = 0;
+        cfg
     }
 
     /// Constructs a high-level [`Config`] wrapper from a raw [`RuntimeConfig`] descriptor.
@@ -272,21 +286,22 @@ impl Config {
 
     /// Validates configuration parameters branchlessly against LiminiKa architectural invariants.
     ///
+    /// Permits either a valid neural/RoPE geometry or the consistent all-zero non-RoPE generic
+    /// space geometry (`head_dim == 0 && num_heads == 0 && rotary_dim == 0 && rope_layout == 0`).
+    ///
     /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `head_dim` is odd or zero,
-    /// `num_heads` is zero or exceeds `64`, `paged_block_size` is neither `16` nor `32`,
-    /// `ledger_mode > 2`, capacity bounds are zero, or any floating-point threshold is non-finite
-    /// or outside its valid domain.
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] on invalid or partial-zero RoPE dimensions,
+    /// `ledger_mode > 2`, zero capacity bounds, or non-finite/out-of-range floating-point scales.
     #[inline]
     pub fn validate(&self) -> Result<()> {
-        let valid_dims = (self.raw.head_dim != 0)
-            & ((self.raw.head_dim & 1) == 0)
-            & (self.raw.num_heads != 0)
-            & ((self.raw.num_heads as usize) <= MAX_ATTENTION_HEADS)
-            & (self.raw.rotary_dim <= self.raw.head_dim)
-            & ((self.raw.rotary_dim & 1) == 0)
-            & (self.raw.rope_layout <= 1)
-            & ((self.raw.paged_block_size == 16) | (self.raw.paged_block_size == 32));
+        let valid_envelope = self.raw.struct_size == core::mem::size_of::<RuntimeConfig>() as u32;
+        let valid_dims = super::is_valid_runtime_geometry(
+            self.raw.head_dim,
+            self.raw.num_heads,
+            self.raw.rotary_dim,
+            self.raw.rope_layout,
+            self.raw.paged_block_size,
+        );
 
         let valid_scales = branchless_is_finite_f32(self.raw.q7_phase_scale)
             & (self.raw.q7_phase_scale > 0.0)
@@ -307,7 +322,7 @@ impl Config {
             & branchless_is_finite_f32(self.bifurcation_threshold)
             & (self.bifurcation_threshold > 0.0);
 
-        if valid_dims & valid_scales & valid_entropy_and_caps {
+        if valid_envelope & valid_dims & valid_scales & valid_entropy_and_caps {
             Ok(())
         } else {
             Err(LMNK_ERR_INVALID_ARGUMENT)

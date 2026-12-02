@@ -892,6 +892,90 @@ pub(super) fn apply_phase_clamp_half_split_slice_core(
     }
 }
 
+/// Rotates strictly the upper low-frequency quarter (`rot_dim = phase_clamp_upper_rot_dim(head_dim)`)
+/// of an Interleaved tensor `t_slice` using sub-LSB signed Q15 phase deltas (`256 = 1 Q7 LSB`).
+#[inline(never)]
+pub(super) fn apply_phase_clamp_single_slice_q15_core(
+    t_slice: &mut [f32],
+    p_slice: &[i16],
+    head_dim: usize,
+    num_heads: usize,
+    max_rad: f32,
+) {
+    let rot_dim = phase_clamp_upper_rot_dim(head_dim);
+    let upper_off = head_dim - rot_dim;
+    let total_len = num_heads * head_dim;
+    let t_slice = &mut t_slice[..total_len];
+    let p_slice = &p_slice[..num_heads];
+    let (_, eff_max, q7_to_norm_scale) = resolve_phase_clamp_norm_params(max_rad);
+    let q15_to_norm_scale = q7_to_norm_scale * (1.0 / 256.0);
+
+    let mut cached_q15: i32 = i32::MIN;
+    let mut cached_sincos = (0.0_f32, 1.0_f32);
+    for (head_buf, &raw_q15) in t_slice.chunks_exact_mut(head_dim).zip(p_slice.iter()) {
+        let q15_i32 = i32::from(raw_q15);
+        let (sin_t, cos_t) = if q15_i32 == cached_q15 {
+            cached_sincos
+        } else {
+            let sc = branchless_sincos_q15_phase_clamp_preinv(raw_q15, eff_max, q15_to_norm_scale);
+            cached_q15 = q15_i32;
+            cached_sincos = sc;
+            sc
+        };
+        if sin_t == 0.0 && cos_t == 1.0 {
+            continue;
+        }
+        rotate_phase_clamp_upper_slice(&mut head_buf[upper_off..], sin_t, cos_t);
+    }
+}
+
+/// Rotates strictly the upper low-frequency quarter (`rot_pairs = phase_clamp_upper_rot_dim(rotary_dim) / 2`)
+/// of a HalfSplit (NeoX) tensor `t_slice` using sub-LSB signed Q15 phase deltas (`256 = 1 Q7 LSB`).
+#[inline(never)]
+pub(super) fn apply_phase_clamp_half_split_slice_q15_core(
+    t_slice: &mut [f32],
+    p_slice: &[i16],
+    head_dim: usize,
+    rotary_dim: usize,
+    num_heads: usize,
+    max_rad: f32,
+) {
+    let half_rot = rotary_dim >> 1;
+    let rot_pairs = (phase_clamp_upper_rot_dim(rotary_dim) >> 1).min(half_rot);
+    let start = half_rot - rot_pairs;
+    let total_len = num_heads * head_dim;
+    let t_slice = &mut t_slice[..total_len];
+    let p_slice = &p_slice[..num_heads];
+    let (_, eff_max, q7_to_norm_scale) = resolve_phase_clamp_norm_params(max_rad);
+    let q15_to_norm_scale = q7_to_norm_scale * (1.0 / 256.0);
+
+    let mut cached_q15: i32 = i32::MIN;
+    let mut cached_sincos = (0.0_f32, 1.0_f32);
+    for (head_buf, &raw_q15) in t_slice.chunks_exact_mut(head_dim).zip(p_slice.iter()) {
+        let q15_i32 = i32::from(raw_q15);
+        let (sin_t, cos_t) = if q15_i32 == cached_q15 {
+            cached_sincos
+        } else {
+            let sc = branchless_sincos_q15_phase_clamp_preinv(raw_q15, eff_max, q15_to_norm_scale);
+            cached_q15 = q15_i32;
+            cached_sincos = sc;
+            sc
+        };
+        if sin_t == 0.0 && cos_t == 1.0 {
+            continue;
+        }
+        let (h1, h2) = head_buf[..rotary_dim].split_at_mut(half_rot);
+        let x1 = &mut h1[start..half_rot];
+        let x2 = &mut h2[start..half_rot];
+        for (a, b) in x1.iter_mut().zip(x2.iter_mut()) {
+            let va = *a;
+            let vb = *b;
+            *a = va * cos_t - vb * sin_t;
+            *b = va * sin_t + vb * cos_t;
+        }
+    }
+}
+
 /// Computes per-head Q7 Procrustes phase deltas directly on HalfSplit `(x[i], x[i + rotary_dim/2])`
 /// slices of stride `head_dim` without intermediate layout conversion.
 #[inline(never)]

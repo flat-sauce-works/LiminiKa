@@ -27,8 +27,8 @@ use crate::runtime::gateway::{
 };
 use crate::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_REPULSION, CognitiveOpKind, CognitiveTrajectoryLedger,
-    DEFAULT_FACT_PHASE_CLAMP_RAD, DissipativeOverflowReport, MAX_ATTRACTOR_PULL_FORCE,
-    OverlapDiscoveryReport, RelativeAttractorNode, StigmergicGranuleState,
+    DEFAULT_FACT_PHASE_CLAMP_RAD, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
+    RelativeAttractorNode, StigmergicGranuleState,
     evaluate_stigmergic_overlap_and_discovery_words_64, fold_fractal_nodes_words_64,
     fold_sincos64_to_words,
 };
@@ -552,15 +552,33 @@ pub trait EpistemicManifoldOps: RelativeAttractorNode {
 
 impl<T: RelativeAttractorNode + ?Sized> EpistemicManifoldOps for T {}
 
-impl LiminalThresholdState {
-    /// Branchlessly adapts each channel's dynamic `Liminal` boundary from `ledger`, `horizon`,
-    /// and optional `overflow_opt` without heap allocation or data-dependent branches.
-    #[inline]
-    pub fn adapt_from_circuit_and_overflow_branchless(
+/// Level 4 horizon extension trait adding branchless circuit adaptation and gateway modulation
+/// onto Level 0 [`LiminalThresholdState`] without violating Rust's crate orphan rule.
+pub trait LiminalThresholdHorizonExt {
+    /// Branchlessly adapts each channel's dynamic `Liminal` boundary from `ledger` and `horizon`
+    /// without heap allocation or data-dependent branches.
+    fn adapt_from_circuit_branchless(
         &mut self,
         ledger: &CognitiveTrajectoryLedger,
         horizon: &EpistemicHorizonReading,
-        overflow_opt: Option<&DissipativeOverflowReport>,
+    );
+
+    /// Branchlessly modulates `frame` in-place with this [`LiminalThresholdState`] and `horizon`:
+    /// enforces the dynamic Fact `Liminal` floor, scales Fact/Logic/Explore sub-head gains,
+    /// and applies channel `7`'s focal phase shift when inside the horizon.
+    fn modulate_gateway_frame_branchless(
+        &self,
+        frame: &mut GatewayFrame,
+        horizon: &EpistemicHorizonReading,
+    );
+}
+
+impl LiminalThresholdHorizonExt for LiminalThresholdState {
+    #[inline]
+    fn adapt_from_circuit_branchless(
+        &mut self,
+        ledger: &CognitiveTrajectoryLedger,
+        horizon: &EpistemicHorizonReading,
     ) {
         let (op_hist, _depth) = ledger.op_counts();
         let peel_n = op_hist[CognitiveOpKind::DecomposePeel as usize]
@@ -570,19 +588,7 @@ impl LiminalThresholdState {
         let rep_n = op_hist[CognitiveOpKind::RepulseAudit as usize];
 
         let peel_dom = (peel_n > fuse_n) | horizon.is_internal_conflict() | (rep_n > 0);
-        let scattered = match overflow_opt {
-            Some(r) => r.scattered,
-            None => false,
-        };
-        let spawned = match overflow_opt {
-            Some(r) => r.spawned_new & r.overflowed,
-            None => false,
-        };
-        let res_mean_q7 = match overflow_opt {
-            Some(r) => swar_q7_mean_i8_from_words_64(&r.residual_words),
-            None => 0,
-        };
-        let fuse_dom = (fuse_n > peel_n) | scattered;
+        let fuse_dom = fuse_n > peel_n;
         let only_fuse = fuse_dom & !peel_dom;
         let liminal_active = horizon.is_liminal();
 
@@ -653,7 +659,7 @@ impl LiminalThresholdState {
             p2_gain_fuse,
         );
 
-        // Channel 5 (KvCache): open under integrative fuse or scatter transitions.
+        // Channel 5 (KvCache): open under integrative fuse transitions.
         self.threshold_floor_q7[5] = branchless_select_u8(
             fuse_dom,
             self.threshold_floor_q7[5].saturating_sub(6).max(8),
@@ -665,22 +671,17 @@ impl LiminalThresholdState {
             self.aperture_gain_q7[5],
         );
 
-        // Channel 6 (RelativeCoupling): open under fuse/scatter/birth and track scattered phase shift.
-        let widen_rel = only_fuse | scattered | spawned;
+        // Channel 6 (RelativeCoupling): open under integrative fuse transitions.
         self.threshold_floor_q7[6] = branchless_select_u8(
-            widen_rel,
+            only_fuse,
             self.threshold_floor_q7[6].saturating_sub(6).max(8),
             self.threshold_floor_q7[6],
         );
         self.aperture_gain_q7[6] = branchless_select_u8(
-            widen_rel,
+            only_fuse,
             self.aperture_gain_q7[6].saturating_add(6).min(127),
             self.aperture_gain_q7[6],
         );
-        let blended_shift = ((i32::from(self.phase_shift_q7[6]) + i32::from(res_mean_q7)) >> 1)
-            .clamp(-127, 127) as i8;
-        self.phase_shift_q7[6] =
-            branchless_select_i8(scattered | spawned, blended_shift, self.phase_shift_q7[6]);
 
         // Recompute active_aperture_mask branchlessly from channel floor saturation (< 96).
         let mut mask = BitCut32::split(THRESHOLD_STIGMERGY_WIDE, 0x0000_00FF).outside;
@@ -695,11 +696,8 @@ impl LiminalThresholdState {
         self.adaptation_epochs = self.adaptation_epochs.wrapping_add(1);
     }
 
-    /// Branchlessly modulates `frame` in-place with this [`LiminalThresholdState`] and `horizon`:
-    /// enforces the dynamic Fact `Liminal` floor, scales Fact/Logic/Explore sub-head gains,
-    /// and applies channel `7`'s focal phase shift when inside the horizon.
     #[inline(always)]
-    pub fn modulate_gateway_frame_branchless(
+    fn modulate_gateway_frame_branchless(
         &self,
         frame: &mut GatewayFrame,
         horizon: &EpistemicHorizonReading,

@@ -837,11 +837,9 @@ fn two_tier_guard_hard_block_vs_soft_caution_vs_non_guard_preserves_single_negat
         "soft Guard anchor must carry attenuated positive +R_soft before core inversion: {:?}",
         &soft_ga.phase_deltas[..8]
     );
-    let soft_gate = soft_plan.reflection_gate_input(0.20);
-    assert!(soft_gate.is_soft_guard_caution);
     assert!(
-        ManifoldReflectionEvaluator.should_trigger_reflection(&soft_gate),
-        "Layer 2 soft-caution must trigger contextual reflection even below guard_trigger_margin"
+        soft_plan.is_soft_guard_caution(),
+        "Layer 2 soft-caution must be recorded on TurnSteeringPlan even below guard_trigger_margin"
     );
 
     // Verify `liminika-core` negates both `+R` and `+R_soft` exactly once (`-R` / `-R_soft`),
@@ -855,22 +853,22 @@ fn two_tier_guard_hard_block_vs_soft_caution_vs_non_guard_preserves_single_negat
     let delta = *adapter.runtime_context().last_boundary_delta();
     let horizon = *adapter.last_horizon();
     let overlap = *adapter.last_overlap_report();
-    let mut stack_h = *adapter.core_layer_stack();
+    let stack_h = *adapter.core_primitives();
     let (hard_core_frame, _) = (
         sys_res,
         ResonantSignalSlice::from_q7_probe(&empty_facts, &probe),
         ResonantSignalSlice::from_q7_probe(&empty_personas, &probe),
         ResonantSignalSlice::from_q7_probe(&hard_slice, &probe),
     )
-        .synthesize_gateway_with_core_layers(&mut stack_h, &delta, &horizon, &overlap);
-    let mut stack_s = *adapter.core_layer_stack();
+        .synthesize_gateway_with_core_layers(&stack_h, &delta, &horizon, &overlap);
+    let stack_s = *adapter.core_primitives();
     let (soft_core_frame, _) = (
         sys_res,
         ResonantSignalSlice::from_q7_probe(&empty_facts, &probe),
         ResonantSignalSlice::from_q7_probe(&empty_personas, &probe),
         ResonantSignalSlice::from_q7_probe(&soft_slice, &probe),
     )
-        .synthesize_gateway_with_core_layers(&mut stack_s, &delta, &horizon, &overlap);
+        .synthesize_gateway_with_core_layers(&stack_s, &delta, &horizon, &overlap);
     assert!(hard_core_frame.is_repulsed());
     assert!(soft_core_frame.is_repulsed());
     let dot_hard: i64 = guard_q7

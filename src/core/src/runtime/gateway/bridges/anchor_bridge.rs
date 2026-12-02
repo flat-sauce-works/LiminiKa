@@ -1,17 +1,15 @@
 // name: src/core/src/runtime/gateway/bridges/anchor_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! [`PhaseAnchorRecord`] toroidal k-Means, dissipative overflow, nucleation, and Gateway bridges.
+//! [`PhaseAnchorRecord`] toroidal k-Means, nucleation, and Gateway bridges.
 
 use super::super::*;
 use crate::foundation::{
-    ACTION_MODE_PHASE_REPULSE, ACTION_PRESET_EXPRESS_PHASE, ACTION_PRESET_PASSIVE_SIDECAR,
-    DEFAULT_PHASE_CLAMP_MAX_RAD, DEFAULT_PHASE_STEP_MIN_RAD, SWAR_SPLAT_BYTE_64, TaggedPtr,
-    branchless_clamp_f32, branchless_flush_subnormal_f32, branchless_lerp_f32, branchless_max_f32,
-    branchless_min_f32, branchless_rad_to_phase_step_u8, branchless_relu_f32,
-    coherence_from_word_arrays_with_both_uniform_flags_64, fast_inv_pos_normal_f32,
-    fast_ln_1p_bounded_f32, fast_mean_q7_tag_from_words_64, is_word_array_uniform_64,
-    pack_action_slot_tag, swar_q7_circular_diff_x8,
+    ACTION_PRESET_EXPRESS_PHASE, ACTION_PRESET_PASSIVE_SIDECAR, DEFAULT_PHASE_CLAMP_MAX_RAD,
+    DEFAULT_PHASE_STEP_MIN_RAD, SWAR_SPLAT_BYTE_64, TaggedPtr, branchless_clamp_f32,
+    branchless_flush_subnormal_f32, branchless_lerp_f32, branchless_max_f32, branchless_min_f32,
+    branchless_rad_to_phase_step_u8, branchless_relu_f32, fast_inv_pos_normal_f32,
+    fast_mean_q7_tag_from_words_64, is_word_array_uniform_64, pack_action_slot_tag,
     swar_q7_mean_i8_from_words_with_uniform_flag_64, swar_slerp_words_with_uniform_flag_64,
     swar_words_equal_64, words_to_q7_array_64,
 };
@@ -22,8 +20,8 @@ use crate::liminal::{
 };
 use crate::stigmergy::{
     ATTRACTOR_SLOT_CRYSTALLIZED, ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA,
-    DissipativeOverflowReport, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport, PhaseAnchorRecord,
-    PhaseWordsRef64, PointerTrail, TRAIL_FLAG_CRYSTALLIZED_CANDIDATE,
+    MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport, PhaseAnchorRecord, PhaseWordsRef64,
+    PointerTrail, TRAIL_FLAG_CRYSTALLIZED_CANDIDATE,
 };
 
 #[derive(Clone, Copy)]
@@ -298,253 +296,6 @@ impl PhaseAnchorRecord {
 }
 
 impl PhaseAnchorRecord {
-    /// Branchless 3-stage **Dissipative Overflow -> Residual Scatter -> Autonomous Daughter Birth** step:
-    /// 1. Evaluates saturation & dispersion pressure (`1 - resultant_r_bar`, `sample_count`) on the nearest
-    ///    attractor $A_1$.
-    /// 2. If $A_1$ overflows (`effective_coh < split_coherence_thresh`), peels $A_1$'s phase from `sample_w`
-    ///    via SWAR circular subtraction and scans remaining active slots for a secondary basin $A_2$ without
-    ///    branches.
-    /// 3. If the overflow residual settles on $A_2$, absorbs into $A_2$ (`scattered = true`); otherwise
-    ///    autonomously spawns a daughter attractor into an empty or weaker slot (`spawned_new = true`).
-    #[inline]
-    pub fn step_dissipative_overflow_scatter_or_spawn_64(
-        centroids: &mut [Self],
-        frame: &GatewayFrame,
-        sample_w: &[u64; NUM_STIGMERGIC_GRANULES],
-        split_coherence_thresh: f32,
-        trail_opt: Option<&mut PointerTrail>,
-    ) -> DissipativeOverflowReport {
-        let k_len = centroids.len();
-        if k_len == 0 {
-            return DissipativeOverflowReport::default();
-        }
-
-        let is_repulsed = (frame.repulsion_severity > 0.50)
-            | ((frame.action_mode_flags & ACTION_MODE_PHASE_REPULSE) != 0)
-            | (frame.root_cause_code == ROOT_CAUSE_COHOMOLOGY_REPULSION)
-            | ((frame.lineage_flags & CAUSAL_CAUSE_COHOMOLOGY_REPULSION) != 0);
-        let (idx_1, coh_1, _grav_1, empty_opt, weakest_idx, w_1, sample_uni, best_1_uni, _) =
-            Self::find_nearest_toroidal_centroid_with_cache_64(centroids, sample_w, None);
-        let primary_aid = centroids[idx_1].anchor_id;
-        let primary_count = centroids[idx_1].sample_count;
-        let primary_mass = centroids[idx_1].phase_gravity_mass;
-        let r_bar_1 = branchless_clamp_f32(centroids[idx_1].resultant_r_bar, 0.0, 1.0);
-        let overflow_pressure = branchless_clamp_f32(
-            (1.0 - r_bar_1) * 0.35 + fast_ln_1p_bounded_f32(primary_count as f32) * 0.06,
-            0.0,
-            0.85,
-        );
-        let res_w = [
-            swar_q7_circular_diff_x8(sample_w[0], w_1[0]),
-            swar_q7_circular_diff_x8(sample_w[1], w_1[1]),
-            swar_q7_circular_diff_x8(sample_w[2], w_1[2]),
-            swar_q7_circular_diff_x8(sample_w[3], w_1[3]),
-            swar_q7_circular_diff_x8(sample_w[4], w_1[4]),
-            swar_q7_circular_diff_x8(sample_w[5], w_1[5]),
-            swar_q7_circular_diff_x8(sample_w[6], w_1[6]),
-            swar_q7_circular_diff_x8(sample_w[7], w_1[7]),
-        ];
-
-        if is_repulsed {
-            return DissipativeOverflowReport {
-                residual_words: res_w,
-                primary_anchor_id: primary_aid,
-                landed_anchor_id: primary_aid,
-                primary_coherence: coh_1,
-                scatter_coherence: 0.0,
-                overflow_pressure,
-                updated_gravity_mass: primary_mass,
-                primary_idx: idx_1 as u16,
-                landed_idx: idx_1 as u16,
-                overflowed: false,
-                scattered: false,
-                spawned_new: false,
-                _reserved: 0,
-            };
-        }
-
-        let safe_split = branchless_clamp_f32(split_coherence_thresh, -0.95, 0.95);
-        let has_primary = primary_count > 0;
-        let overflowed = has_primary & ((coh_1 - overflow_pressure) < safe_split);
-
-        // Branchless secondary scatter scan over `res_w` across all slots `i != idx_1`.
-        let res_uni = is_word_array_uniform_64(&res_w);
-        let mut best_2_idx = idx_1;
-        let mut best_2_coh = -2.0_f32;
-        let mut best_2_uni = false;
-        let mut any_2 = false;
-        let mut best_2_w = [0u64; NUM_STIGMERGIC_GRANULES];
-        let mut i = 0usize;
-        while i < k_len {
-            let rec = &centroids[i];
-            let eligible = (i != idx_1)
-                & (rec.sample_count > 0)
-                & (rec.phase_gravity_mass > DEFAULT_ENTROPY_EPS);
-            let cw = rec.phase_words_ref();
-            let c_uni = is_word_array_uniform_64(cw);
-            let raw_coh =
-                coherence_from_word_arrays_with_both_uniform_flags_64(&res_w, res_uni, cw, c_uni);
-            let eff_coh = branchless_select_f32(eligible, raw_coh, -2.0);
-            let take = eligible & ((!any_2) | (eff_coh > best_2_coh));
-            best_2_idx = branchless_select_usize(take, i, best_2_idx);
-            best_2_coh = branchless_select_f32(take, eff_coh, best_2_coh);
-            best_2_uni = (take & c_uni) | ((!take) & best_2_uni);
-            best_2_w = [
-                branchless_select_u64(take, cw[0], best_2_w[0]),
-                branchless_select_u64(take, cw[1], best_2_w[1]),
-                branchless_select_u64(take, cw[2], best_2_w[2]),
-                branchless_select_u64(take, cw[3], best_2_w[3]),
-                branchless_select_u64(take, cw[4], best_2_w[4]),
-                branchless_select_u64(take, cw[5], best_2_w[5]),
-                branchless_select_u64(take, cw[6], best_2_w[6]),
-                branchless_select_u64(take, cw[7], best_2_w[7]),
-            ];
-            any_2 |= eligible;
-            i += 1;
-        }
-        let clean_scatter_coh = branchless_select_f32(any_2, best_2_coh, 0.0);
-
-        let settled_on_scatter = overflowed & any_2 & (best_2_coh >= safe_split);
-        let needs_spawn = (!has_primary) | (overflowed & !settled_on_scatter);
-        let (has_empty, empty_i) = match empty_opt {
-            Some(idx) => (true, idx),
-            None => (false, 0),
-        };
-        let can_evict =
-            (!has_empty) & (frame.effective_energy > centroids[weakest_idx].phase_gravity_mass);
-        let spawn_slot = branchless_select_usize(has_empty, empty_i, weakest_idx);
-        let effective_spawn = needs_spawn & (has_empty | can_evict);
-
-        let target_idx = branchless_select_usize(
-            settled_on_scatter,
-            best_2_idx,
-            branchless_select_usize(effective_spawn, spawn_slot, idx_1),
-        );
-        let assigned_spawn_id = branchless_select_u32(
-            frame.target_anchor_id != 0,
-            frame.target_anchor_id,
-            (target_idx as u32) + 1,
-        );
-
-        let peel_for_daughter = effective_spawn & overflowed & (coh_1 >= safe_split);
-        let use_res_words = settled_on_scatter | peel_for_daughter;
-        let absorbed_w = [
-            branchless_select_u64(use_res_words, res_w[0], sample_w[0]),
-            branchless_select_u64(use_res_words, res_w[1], sample_w[1]),
-            branchless_select_u64(use_res_words, res_w[2], sample_w[2]),
-            branchless_select_u64(use_res_words, res_w[3], sample_w[3]),
-            branchless_select_u64(use_res_words, res_w[4], sample_w[4]),
-            branchless_select_u64(use_res_words, res_w[5], sample_w[5]),
-            branchless_select_u64(use_res_words, res_w[6], sample_w[6]),
-            branchless_select_u64(use_res_words, res_w[7], sample_w[7]),
-        ];
-        let grounded_absorbed_w = match Scoped::from_boundary(PhaseWordsRef64(&absorbed_w))
-            .cut_by_lacuna(!frame.is_repulsed(), frame.repulsion_severity, 0.50)
-        {
-            ScopedCut::SelfRef(aligned) => aligned.into_grounded(),
-            _ => {
-                return DissipativeOverflowReport {
-                    residual_words: res_w,
-                    primary_anchor_id: primary_aid,
-                    landed_anchor_id: primary_aid,
-                    primary_coherence: coh_1,
-                    scatter_coherence: clean_scatter_coh,
-                    overflow_pressure,
-                    updated_gravity_mass: primary_mass,
-                    primary_idx: idx_1 as u16,
-                    landed_idx: idx_1 as u16,
-                    overflowed: false,
-                    scattered: false,
-                    spawned_new: false,
-                    _reserved: 0,
-                };
-            }
-        };
-        if effective_spawn {
-            centroids[target_idx].init_spawned_slot_header_in_place(
-                assigned_spawn_id,
-                frame.dominant_slot,
-                frame.mapped_section_offset48,
-            );
-        }
-
-        let absorbed_uni = (use_res_words & res_uni) | ((!use_res_words) & sample_uni);
-        let cur_target_w = [
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[0], w_1[0]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[1], w_1[1]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[2], w_1[2]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[3], w_1[3]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[4], w_1[4]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[5], w_1[5]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[6], w_1[6]),
-            ),
-            branchless_select_u64(
-                effective_spawn,
-                0,
-                branchless_select_u64(settled_on_scatter, best_2_w[7], w_1[7]),
-            ),
-        ];
-        let target_coh = branchless_select_f32(settled_on_scatter, best_2_coh, coh_1);
-        let target_uni = (settled_on_scatter & best_2_uni) | ((!settled_on_scatter) & best_1_uni);
-        let (landed_aid, _final_coh, updated_mass) = Self::commit_frame_absorption_at_index(
-            centroids,
-            CentroidAbsorptionPlan {
-                target_idx,
-                spawned_new: effective_spawn,
-                best_coh: target_coh,
-                best_is_uniform: target_uni,
-                sample_is_uniform: absorbed_uni,
-                cur_target_w: &cur_target_w,
-            },
-            frame,
-            grounded_absorbed_w,
-            trail_opt,
-        );
-
-        DissipativeOverflowReport {
-            residual_words: res_w,
-            primary_anchor_id: primary_aid,
-            landed_anchor_id: landed_aid,
-            primary_coherence: coh_1,
-            scatter_coherence: clean_scatter_coh,
-            overflow_pressure,
-            updated_gravity_mass: updated_mass,
-            primary_idx: idx_1 as u16,
-            landed_idx: target_idx as u16,
-            overflowed,
-            scattered: settled_on_scatter,
-            spawned_new: effective_spawn,
-            _reserved: 0,
-        }
-    }
-
     /// Autonomously nucleates a new attractor inside `centroids` when approximation noise in
     /// [`OverlapDiscoveryReport`] pushes a fragmented granule outside all existing
     /// anchors' lacuna apertures into `Liminal` (`discovery_triggered != 0`).

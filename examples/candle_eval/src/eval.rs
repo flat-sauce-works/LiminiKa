@@ -1,17 +1,15 @@
 // name: examples/candle_eval/src/eval.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! KV-cache statistics, steered decoding, and reflection critique.
+//! KV-cache statistics and steered decoding.
 
 use std::time::Instant;
 
 use candle_core::Tensor;
 use liminika_adapter::{
-    AttractorTrajectoryEvaluator, CompiledTokenCorpus, CorpusRecallEscalationProvider,
-    ManifoldReflectionEvaluator, ModelSteeringAdapter, ReflectionCritique, ReflectionPolicy,
-    SPINE_BYPASS_VETO_GUARD_ACTIVE, SPINE_BYPASS_VETO_PINNED_LOCK,
-    SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_SENTINEL_AUTO_U8, SpineDecodeInput,
-    SpineLogitsObserveMode, SystemPressureReading, TrajectoryManifoldSnapshot,
+    CorpusRecallEscalationProvider, ModelSteeringAdapter, SPINE_BYPASS_VETO_GUARD_ACTIVE,
+    SPINE_BYPASS_VETO_PINNED_LOCK, SPINE_BYPASS_VETO_REPULSION_ACTIVE, SPINE_SENTINEL_AUTO_U8,
+    SpineDecodeInput, SpineLogitsObserveMode, SystemPressureReading,
 };
 use liminika_core::abi::{lmnk_pointer_trail_t, lmnk_q7_t};
 use liminika_core::foundation::ACTION_MODE_PHASE_REPULSE;
@@ -348,6 +346,7 @@ impl StepTelemetryTotals {
 
 pub(crate) struct SteerDecodeConfig<'a, 'c, 'e> {
     pub(crate) q7s: Option<&'a [Vec<lmnk_q7_t>]>,
+    pub(crate) q15s: Option<&'a [Vec<i16>]>,
     pub(crate) persona_q7s: Option<&'a [Vec<lmnk_q7_t>]>,
     pub(crate) resonant_ctx: Option<ResonantAnchors<'a>>,
     pub(crate) rope_rad: f32,
@@ -368,6 +367,7 @@ pub(crate) struct SteerDecodeConfig<'a, 'c, 'e> {
     pub(crate) prefill_chunk_size: usize,
     pub(crate) capture_first_logits: bool,
     pub(crate) first_prefill_logits: Option<Vec<f32>>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
     pub(crate) exit_entropy_h_tilde: f32,
     pub(crate) steer_bypass_hits: usize,
     pub(crate) steer_eligible_layers: usize,
@@ -558,6 +558,7 @@ fn generate_steered_reply_core(
         let mut steer = ForwardSteer {
             adapter,
             q7s: cfg.q7s,
+            q15s: cfg.q15s,
             persona_q7s: cfg.persona_q7s,
             resonant_ctx: cfg.resonant_ctx,
             rope_rad: cfg.rope_rad,
@@ -570,6 +571,7 @@ fn generate_steered_reply_core(
             probe_frame: cfg.probe_frame,
             phase_clamp_override: cfg.phase_clamp_override,
             random_push_seed: cfg.random_push_seed,
+            prefill_initial_entropy: cfg.prefill_initial_entropy,
             steer_bypass_hits: 0,
             steer_eligible_layers: 0,
         };
@@ -835,49 +837,6 @@ pub(crate) fn generate_steered_reply(
     )?;
     let gen_tokens = all_ids.len().saturating_sub(prompt_ids_len);
     Ok((text, prompt_ids_len, gen_tokens, timing))
-}
-
-pub(crate) fn critique_generated_draft(
-    model: &mut CausalLmModel,
-    tokenizer: &Tokenizer,
-    adapter: &ModelSteeringAdapter,
-    compiled: &CompiledTokenCorpus,
-    query_snap: &TrajectoryManifoldSnapshot,
-    draft_text: &str,
-    reflection_policy: &ReflectionPolicy,
-) -> Result<Option<ReflectionCritique>, Box<dyn std::error::Error>> {
-    let trimmed = draft_text.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let draft_ids = tokenizer
-        .encode(trimmed, false)
-        .map_err(|e| format!("draft encode error: {e}"))?
-        .get_ids()
-        .to_vec();
-    if draft_ids.is_empty() {
-        return Ok(None);
-    }
-    let (_, draft_tok_qs, _) = model.forward_tokens(
-        &draft_ids,
-        0,
-        None,
-        false,
-        true,
-        LogitsFetchMode::FullLogits,
-        KvCacheMode::IsolatedProbe,
-    )?;
-    let draft_recall = compiled.recall_token_sequence(adapter, &draft_tok_qs, draft_ids.len())?;
-    let draft_snap = TrajectoryManifoldSnapshot::from_recall(&draft_recall);
-    Ok(Some(
-        ManifoldReflectionEvaluator.assess_trajectory_with_ego(
-            query_snap,
-            &draft_snap,
-            &compiled.recall_policy,
-            reflection_policy,
-            adapter.ego_state(),
-        ),
-    ))
 }
 
 #[cfg(test)]

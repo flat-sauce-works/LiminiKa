@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Version handshake, configuration, `RuntimeContext` lifecycle/policy/decode/state/persistence,
-//! and generic `.lmnk` container C-ABI entry points (`v0.4.0`, `0x0000_0400`).
+//! and generic `.lmnk` container C-ABI entry points (`v0.6.0`, `0x0000_0600`).
 
 use super::*;
 use crate::runtime::storage::{
@@ -14,7 +14,7 @@ use crate::runtime::storage::{
 // 1. Two-Stage Version Handshake & Configuration (6 functions)
 // ===================================================================
 
-/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0400`).
+/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0600`).
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX
@@ -68,7 +68,9 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut lmnk_abi_info_t) -> LmnkSt
             snapshot_max_bytes: LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES as u32,
             topology_crc32: CORE_TOPOLOGY.topology_crc32,
             capability_flags: caps,
-            reserved: [0; 32],
+            space_board_size: size_of::<lmnk_composite_space_board_t>() as u32,
+            space_map_size: size_of::<lmnk_space_map_t>() as u32,
+            reserved: [0; 24],
         };
         Ok(LMNK_OK)
     })
@@ -330,6 +332,30 @@ pub unsafe extern "C" fn lmnk_context_configure_policy(
             None
         };
 
+        let candidate_ego = if (pol.flags & LMNK_POLICY_FLAG_EGO) != 0 {
+            if (pol.ego_config_flags & !EGO_SYMMETRY_KNOWN_FLAGS) != 0
+                || pol.ego_requested_scale_q7 > 127
+                || pol.ego_repulse_center_q7 > 127
+                || pol.ego_min_conflict_delta_q7 > 127
+                || pol.reserved != [0; 1]
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            let cur = *ctx.ego_symmetry();
+            Some(EgoSymmetryConfig {
+                ego_seed_hash: pol.ego_seed_hash,
+                requested_scale_q7: pol.ego_requested_scale_q7,
+                repulse_center_q7: pol.ego_repulse_center_q7,
+                min_conflict_delta_q7: pol.ego_min_conflict_delta_q7,
+                immutable_bonus_q7: cur.immutable_bonus_q7,
+                external_io_penalty_q7: cur.external_io_penalty_q7,
+                config_flags: pol.ego_config_flags,
+                reserved: [0; 6],
+            })
+        } else {
+            None
+        };
+
         if (pol.flags & LMNK_POLICY_FLAG_SPINE) != 0 {
             ctx.configure_spine(
                 pol.baseline_pinned_compute_mask,
@@ -348,6 +374,9 @@ pub unsafe extern "C" fn lmnk_context_configure_policy(
         }
         if let Some(bounds) = candidate_bounds {
             ctx.configure_envelope_bounds(bounds)?;
+        }
+        if let Some(ego_cfg) = candidate_ego {
+            ctx.configure_ego_symmetry(ego_cfg)?;
         }
         Ok(LMNK_OK)
     })
@@ -473,6 +502,8 @@ pub unsafe extern "C" fn lmnk_context_get_state(
         let spine = ctx.system_spine();
         let envelope = ctx.envelope();
         let pool = ctx.compute_pool();
+        let tension = ctx.distortion_tension();
+        let pulse = ctx.last_boundary_pulse();
         *out = lmnk_runtime_state_view_t {
             struct_size: size_of::<lmnk_runtime_state_view_t>() as u32,
             control_flags: spine.control_flags,
@@ -494,60 +525,64 @@ pub unsafe extern "C" fn lmnk_context_get_state(
             envelope_baseline_pressure_q15: envelope.baseline_pressure_q15,
             envelope_lock_flags: envelope.lock_flags(),
             envelope_ema_resume_dwell: envelope.ema_resume_dwell,
-            reserved: [0; 8],
+            ego_tension_q7: tension.tension_q7,
+            effective_ego_scale_q7: tension.effective_ego_scale_q7,
+            ego_tension_state_code: tension.state_code,
+            last_pulse_trigger_code: pulse.trigger_code,
+            last_pulse_flags: pulse.pulse_flags,
+            reserved: [0; 2],
         };
         Ok(LMNK_OK)
     })
 }
 
-/// Emits a raw 32-byte POD [`lmnk_boundary_signal_t`] from `context` using caller-supplied
-/// pressure, chatter, epoch, and intent flags (`0 alloc`, `0 fdiv`).
+/// Emits a unified 64-byte POD [`lmnk_boundary_pulse_t`] from `context` using caller-supplied
+/// pressure, chatter, epoch, and option flags (`0 alloc`, `0 fdiv`).
 ///
-/// Caller must initialize `params->struct_size = sizeof(lmnk_boundary_emit_params_t)`.
+/// Caller must initialize `params->struct_size = sizeof(lmnk_boundary_emit_params_t)` and zero
+/// `params->reserved`. Unknown bits in `params->flags` are rejected; known option bits are
+/// validated and currently reserved (not forwarded into `pulse_out->flags`, which stays within
+/// `LMNK_PULSE_KNOWN_FLAGS`).
 ///
 /// # Safety
-/// `context` (64B aligned), `params` (4B aligned), and `signal_out` (32B aligned) must be
+/// `context` (64B aligned), `params` (4B aligned), and `pulse_out` (64B aligned) must be
 /// non-null, naturally aligned, and pairwise disjoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lmnk_context_emit_boundary_signal(
+pub unsafe extern "C" fn lmnk_context_emit_boundary_pulse(
     context: LmnkContextHandle,
     params: *const lmnk_boundary_emit_params_t,
-    signal_out: *mut lmnk_boundary_signal_t,
+    pulse_out: *mut lmnk_boundary_pulse_t,
 ) -> LmnkStatus {
     ffi_boundary!({
         let typed = context.cast_const().cast::<RuntimeContext>();
         validate_ptr(typed)?;
         validate_ptr(params)?;
-        validate_ptr(signal_out)?;
+        validate_ptr(pulse_out)?;
         check_disjoint_rw(
-            &[(signal_out.addr(), size_of::<lmnk_boundary_signal_t>())],
+            &[(pulse_out.addr(), size_of::<lmnk_boundary_pulse_t>())],
             &[
                 (typed.addr(), size_of::<RuntimeContext>()),
                 (params.addr(), size_of::<lmnk_boundary_emit_params_t>()),
             ],
         )?;
-        // SAFETY: `typed`, `params`, and `signal_out` are validated non-null, aligned, and disjoint.
+        // SAFETY: `typed`, `params`, and `pulse_out` are validated non-null, aligned, and disjoint.
         let (ctx, p, mut out) = unsafe {
             (
                 FfiHandleRef::from_raw(typed)?,
                 FfiHandleRef::from_raw(params)?,
-                FfiHandleMut::from_raw(signal_out)?,
+                FfiHandleMut::from_raw(pulse_out)?,
             )
         };
         validate_param_struct_size::<lmnk_boundary_emit_params_t>(p.struct_size)?;
         if (p.flags & !LMNK_BOUNDARY_EMIT_KNOWN_FLAGS) != 0
+            || p.reserved != 0
             || p.pressure_q15 > SPINE_ENTROPY_Q15_ONE
             || p.chatter_q7 > 128
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
 
-        let sig_flags = if (p.flags & LMNK_BOUNDARY_EMIT_FLAG_IRREVERSIBLE_INTENT) != 0 {
-            BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT
-        } else {
-            0
-        };
-        *out = ctx.emit_boundary_signal(p.pressure_q15, p.chatter_q7, p.epoch_id, sig_flags);
+        *out = ctx.emit_boundary_pulse(p.pressure_q15, p.chatter_q7, p.epoch_id, 0);
         Ok(LMNK_OK)
     })
 }

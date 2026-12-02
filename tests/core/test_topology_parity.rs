@@ -13,9 +13,9 @@ use liminika_core::liminal::{
     BitCut8, LMNK_ABI_COMPAT_MASK, LMNK_ABI_COMPAT_VERSION_HEX, LMNK_ABI_VERSION_HEX,
 };
 use liminika_core::runtime::{
-    CORE_TOPOLOGY, LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED, LMNK_TOPOLOGY_CHANNEL_COUNT,
-    LMNK_TOPOLOGY_DAG_EDGE_MATRIX, LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL, LMNK_TOPOLOGY_LAYER_COUNT,
-    LMNK_TOPOLOGY_MAGIC,
+    CORE_TOPOLOGY, LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED, LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT,
+    LMNK_TOPOLOGY_CHANNEL_COUNT, LMNK_TOPOLOGY_DAG_EDGE_MATRIX, LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL,
+    LMNK_TOPOLOGY_LAYER_COUNT, LMNK_TOPOLOGY_MAGIC,
 };
 
 fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -36,9 +36,6 @@ fn collect_non_test_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn non_test_body(src: &str) -> &str {
-    for (idx, line) in src.match_indices('\n') {
-        let _ = (idx, line);
-    }
     if let Some(pos) = src.find("\n#[cfg(test)]") {
         &src[..pos]
     } else {
@@ -62,6 +59,10 @@ fn test_core_topology_matrix_and_filesystem_dag_parity() {
     assert_eq!(CORE_TOPOLOGY.channel_count, LMNK_TOPOLOGY_CHANNEL_COUNT);
     assert_eq!(CORE_TOPOLOGY.dag_edge_matrix, LMNK_TOPOLOGY_DAG_EDGE_MATRIX);
     assert_eq!(CORE_TOPOLOGY.dag_flags, LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL);
+    assert_ne!(
+        CORE_TOPOLOGY.dag_flags & LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT,
+        0
+    );
     assert_ne!(
         CORE_TOPOLOGY.dag_flags & LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED,
         0
@@ -92,9 +93,12 @@ fn test_core_topology_matrix_and_filesystem_dag_parity() {
     layer_dirs.sort();
     assert_eq!(
         layer_dirs,
-        vec!["drivers", "foundation", "liminal", "runtime", "stigmergy"]
+        vec!["drivers", "foundation", "runtime", "stigmergy"]
     );
-    assert_eq!(layer_dirs.len(), usize::from(CORE_TOPOLOGY.layer_count));
+    let liminal_src = core_root.join("../liminal/src");
+    assert!(liminal_src.join("axiom/cut.rs").is_file());
+    assert!(liminal_src.join("axiom/lacuna.rs").is_file());
+    assert_eq!(layer_dirs.len() + 1, usize::from(CORE_TOPOLOGY.layer_count));
     assert!(core_src.join("stigmergy/anchor/mod.rs").is_file());
     assert!(core_src.join("drivers/envelope/mod.rs").is_file());
     assert!(core_src.join("runtime/topology.rs").is_file());

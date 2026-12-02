@@ -327,3 +327,177 @@ fn test_mapped_storage_engine_phase_packet_and_gop_seek() {
     assert_eq!(TaggedPtr(seek_trail.current_ptr).unpack_addr(), 102);
     assert!(lp > -0.05 && (r_bar - 1.0).abs() < 1.0e-4 && kappa > 10.0 && v_shift > 0.0);
 }
+
+#[test]
+fn test_unified_container_space_map_flags_and_fail_closed_invariants() {
+    use crate::liminal::{
+        LMNK_ERR_EPHEMERAL_PERSIST_DENIED, LMNK_ERR_LOCAL_CONTAMINATION,
+        LMNK_ERR_SPACE_MAP_INVALID, LiminalSpaceMap, RESTRICT_EPHEMERAL, RESTRICT_IMMUTABLE,
+        RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SPACE_KIND_COMPOSITE, SPACE_KIND_MUTABLE,
+        SPACE_KIND_SINK, SPACE_KIND_SOURCE, SPACE_MAP_FLAG_EPHEMERAL_LAUNCH, SpaceNodeDesc,
+    };
+    use crate::runtime::space_map::{canonical_core_topology_digest, stamp_space_map_crc32};
+
+    let topo = canonical_core_topology_digest();
+
+    // 1. Public-only immutable space map (.lmnkd style).
+    let pub_nodes = [
+        SpaceNodeDesc::new_root(
+            SPACE_KIND_COMPOSITE | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+            0,
+            128,
+        ),
+        SpaceNodeDesc::new_child(0, 1, SPACE_KIND_SOURCE, RESTRICT_IMMUTABLE, 0, 128),
+    ];
+    let mut pub_map = LiminalSpaceMap::from_nodes(topo, 2, &pub_nodes).expect("pub map");
+    let _ = stamp_space_map_crc32(&mut pub_map).expect("stamp pub map");
+
+    let sections = [LmnkSectionInput {
+        kind: LMNK_SECTION_SPACE_MAP,
+        flags: 0,
+        payload: pub_map.as_bytes(),
+    }];
+    let mut buf = [0u8; 512];
+    let written = write_container_sections_to_bytes(
+        LMNK_CONTAINER_FLAG_IMMUTABLE | LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE,
+        1_774_900_500,
+        &sections,
+        &mut buf,
+    )
+    .expect("write public .lmnkd");
+
+    // Verify 1-byte misaligned read (Strict Provenance / Miri alignment safety).
+    let mut unaligned = [0u8; 513];
+    unaligned[1..1 + written].copy_from_slice(&buf[..written]);
+    let view = LmnkContainerView::parse(&unaligned[1..1 + written]).expect("parse unaligned");
+    assert_eq!(view.read_space_map(), Some(pub_map));
+    assert_eq!(
+        LmnkSectionKind::from_u16(LMNK_SECTION_SPACE_MAP),
+        Some(LmnkSectionKind::SpaceMap)
+    );
+
+    // 2. Mutual exclusion: PORTABLE_PACKAGE | LOCAL rejected at both write and parse.
+    assert_eq!(
+        write_container_sections_to_bytes(
+            LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL,
+            1_774_900_500,
+            &sections,
+            &mut buf,
+        ),
+        Err(LMNK_ERR_LOCAL_CONTAMINATION)
+    );
+    let mut forged_flags = buf[..written].to_vec();
+    let bad_flags = LMNK_CONTAINER_FLAG_PORTABLE_PACKAGE | LMNK_CONTAINER_FLAG_LOCAL;
+    forged_flags[12..16].copy_from_slice(&bad_flags.to_le_bytes());
+    restamp_container_header_crc(&mut forged_flags);
+    assert_eq!(
+        LmnkContainerView::parse(&forged_flags),
+        Err(LMNK_ERR_LOCAL_CONTAMINATION)
+    );
+
+    // 3. SpaceMap carrying a local suffix requires LMNK_CONTAINER_FLAG_LOCAL.
+    let local_nodes = [
+        SpaceNodeDesc::new_root(
+            SPACE_KIND_COMPOSITE | SPACE_KIND_SOURCE | SPACE_KIND_SINK,
+            0,
+            128,
+        ),
+        SpaceNodeDesc::new_child(0, 1, SPACE_KIND_SOURCE, RESTRICT_IMMUTABLE, 0, 128),
+        SpaceNodeDesc::new_child(
+            0,
+            1,
+            SPACE_KIND_SOURCE | SPACE_KIND_SINK | SPACE_KIND_MUTABLE,
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            2,
+            128,
+        ),
+    ];
+    let mut local_map = LiminalSpaceMap::from_nodes(topo, 2, &local_nodes).expect("local map");
+    let _ = stamp_space_map_crc32(&mut local_map).expect("stamp local map");
+    let local_sec = [LmnkSectionInput {
+        kind: LMNK_SECTION_SPACE_MAP,
+        flags: 0,
+        payload: local_map.as_bytes(),
+    }];
+    assert_eq!(
+        write_container_sections_to_bytes(
+            LMNK_CONTAINER_FLAG_COMPILED_CACHE,
+            1_774_900_500,
+            &local_sec,
+            &mut buf,
+        ),
+        Err(LMNK_ERR_LOCAL_CONTAMINATION)
+    );
+    let local_written = write_container_sections_to_bytes(
+        LMNK_CONTAINER_FLAG_LOCAL,
+        1_774_900_500,
+        &local_sec,
+        &mut buf,
+    )
+    .expect("write valid .lmnkl");
+    let local_view = LmnkContainerView::parse(&buf[..local_written]).expect("parse .lmnkl");
+    assert_eq!(local_view.read_space_map(), Some(local_map));
+
+    // Stripping LOCAL flag on disk fails closed on parse.
+    let mut stripped_local = buf[..local_written].to_vec();
+    stripped_local[12..16].copy_from_slice(&LMNK_CONTAINER_FLAG_COMPILED_CACHE.to_le_bytes());
+    restamp_container_header_crc(&mut stripped_local);
+    assert_eq!(
+        LmnkContainerView::parse(&stripped_local),
+        Err(LMNK_ERR_LOCAL_CONTAMINATION)
+    );
+
+    // 4. Ephemeral SpaceMap refused at both write and parse.
+    let mut eph_map = LiminalSpaceMap::from_nodes(topo, 2, &pub_nodes).expect("eph map");
+    eph_map.root_restrict_floor |= RESTRICT_EPHEMERAL;
+    eph_map.map_flags |= SPACE_MAP_FLAG_EPHEMERAL_LAUNCH;
+    let _ = stamp_space_map_crc32(&mut eph_map).expect("stamp eph map");
+    let eph_sec = [LmnkSectionInput {
+        kind: LMNK_SECTION_SPACE_MAP,
+        flags: 0,
+        payload: eph_map.as_bytes(),
+    }];
+    assert_eq!(
+        write_container_sections_to_bytes(
+            LMNK_CONTAINER_FLAG_COMPILED_CACHE,
+            1_774_900_500,
+            &eph_sec,
+            &mut buf,
+        ),
+        Err(LMNK_ERR_EPHEMERAL_PERSIST_DENIED)
+    );
+
+    // 5. Invalid SpaceMap length or corrupted digest fails closed with LMNK_ERR_SPACE_MAP_INVALID.
+    let short_sec = [LmnkSectionInput {
+        kind: LMNK_SECTION_SPACE_MAP,
+        flags: 0,
+        payload: &[0u8; 64],
+    }];
+    assert_eq!(
+        write_container_sections_to_bytes(
+            LMNK_CONTAINER_FLAG_IMMUTABLE,
+            1_774_900_500,
+            &short_sec,
+            &mut buf,
+        ),
+        Err(LMNK_ERR_SPACE_MAP_INVALID)
+    );
+
+    // 6. Unknown / retired section kind (including legacy kind == 7) fails closed on parse.
+    let unknown_sec = [LmnkSectionInput {
+        kind: 7,
+        flags: 0,
+        payload: &[0xAAu8; 64],
+    }];
+    let unknown_written = write_container_sections_to_bytes(
+        LMNK_CONTAINER_FLAG_COMPILED_CACHE,
+        1_774_900_500,
+        &unknown_sec,
+        &mut buf,
+    )
+    .expect("writer encodes raw test fixture");
+    assert_eq!(
+        LmnkContainerView::parse(&buf[..unknown_written]),
+        Err(LMNK_ERR_CONTAINER_CORRUPTED)
+    );
+}

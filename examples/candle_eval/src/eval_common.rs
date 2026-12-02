@@ -304,7 +304,6 @@ pub(crate) fn reset_clean_probe_adapter(
     adapter.reset_horizon_and_core_state();
     adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     adapter.reanchor_compute_pressure(8192);
-    adapter.set_ego_max_hops(cli.ego_max_hops);
     apply_ego_mode(adapter, &cli.ego_mode);
 }
 
@@ -340,6 +339,7 @@ pub(crate) fn make_decode_cfg<'a>(
     };
     SteerDecodeConfig {
         q7s,
+        q15s: None,
         persona_q7s,
         resonant_ctx,
         rope_rad: if opts.use_steer { -2.00 } else { 0.00 },
@@ -364,6 +364,7 @@ pub(crate) fn make_decode_cfg<'a>(
         prefill_chunk_size: cli.prefill_chunk_size,
         capture_first_logits: opts.capture_first_logits,
         first_prefill_logits: None,
+        prefill_initial_entropy: None,
         exit_entropy_h_tilde: 0.0,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,

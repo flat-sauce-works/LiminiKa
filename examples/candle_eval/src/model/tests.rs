@@ -417,6 +417,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 adapter: &mut adapter,
                 layer_idx: 1,
                 q7_deltas: &fixed_q7,
+                q15_deltas: None,
                 persona_opt: None,
                 resonant_opt: None,
                 max_rad: 0.20,
@@ -426,6 +427,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 probe_frame: ProbeCoordinateFrame::PreRope,
                 phase_clamp_override: None,
                 random_push_seed: None,
+                prefill_initial_entropy: None,
             }),
         )
         .expect("pre-rope fixed steer");
@@ -437,6 +439,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 adapter: &mut adapter,
                 layer_idx: 1,
                 q7_deltas: &fixed_q7,
+                q15_deltas: None,
                 persona_opt: None,
                 resonant_opt: None,
                 max_rad: 0.20,
@@ -446,6 +449,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 probe_frame: ProbeCoordinateFrame::PostRope,
                 phase_clamp_override: None,
                 random_push_seed: None,
+                prefill_initial_entropy: None,
             }),
         )
         .expect("post-rope fixed steer");
@@ -483,6 +487,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 adapter: &mut adapter,
                 layer_idx: 1,
                 q7_deltas: &fixed_q7,
+                q15_deltas: None,
                 persona_opt: None,
                 resonant_opt: Some(res_slice),
                 max_rad: -1.0,
@@ -492,6 +497,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 probe_frame: ProbeCoordinateFrame::PreRope,
                 phase_clamp_override: None,
                 random_push_seed: None,
+                prefill_initial_entropy: None,
             }),
         )
         .expect("pre-rope resonant off=0");
@@ -508,6 +514,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 adapter: &mut adapter,
                 layer_idx: 1,
                 q7_deltas: &fixed_q7,
+                q15_deltas: None,
                 persona_opt: None,
                 resonant_opt: Some(res_slice),
                 max_rad: -1.0,
@@ -517,6 +524,7 @@ fn pre_rope_commutes_with_fixed_angle_and_keeps_resonant_probe_position_invarian
                 probe_frame: ProbeCoordinateFrame::PreRope,
                 phase_clamp_override: None,
                 random_push_seed: None,
+                prefill_initial_entropy: None,
             }),
         )
         .expect("pre-rope resonant off=25");
@@ -711,6 +719,7 @@ fn chunked_prefill_matches_monolithic_logits_and_kv_cache() {
     let mut steer = ForwardSteer {
         adapter: &mut adapter,
         q7s: Some(&q7s),
+        q15s: None,
         persona_q7s: None,
         resonant_ctx: None,
         rope_rad: 0.12,
@@ -723,6 +732,7 @@ fn chunked_prefill_matches_monolithic_logits_and_kv_cache() {
         probe_frame: ProbeCoordinateFrame::PreRope,
         phase_clamp_override: None,
         random_push_seed: None,
+        prefill_initial_entropy: None,
         steer_bypass_hits: 0,
         steer_eligible_layers: 0,
     };

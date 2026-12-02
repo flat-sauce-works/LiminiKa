@@ -29,11 +29,10 @@ use crate::liminal::{
     DEFAULT_ENTROPY_EPS, MAX_ATTENTION_HEADS, NUM_STIGMERGIC_GRANULES, PhaseQ7,
     branchless_select_f32, branchless_select_u8, branchless_select_u32, branchless_select_u64,
 };
-use crate::runtime::context::CoreStateStack;
 use crate::stigmergy::{
     ATTRACTOR_SLOT_KNOWLEDGE, ATTRACTOR_SLOT_PERSONA, ATTRACTOR_SLOT_REPULSION,
-    ATTRACTOR_SLOT_SYSTEM_BASELINE, DEFAULT_FACT_PHASE_CLAMP_RAD, DEFAULT_PERSONA_PHASE_CLAMP_RAD,
-    MAX_ATTRACTOR_PULL_FORCE,
+    ATTRACTOR_SLOT_SYSTEM_BASELINE, CorePrimitiveState, DEFAULT_FACT_PHASE_CLAMP_RAD,
+    DEFAULT_PERSONA_PHASE_CLAMP_RAD, MAX_ATTRACTOR_PULL_FORCE,
 };
 
 /// Applies saturating anti-phase repulsion to `blended_w` in-place and returns whether the
@@ -89,7 +88,6 @@ fn combine_pair_aperture_from_frames(
     fb: GatewayFrame,
     wb: [u64; NUM_STIGMERGIC_GRANULES],
     (mask_b, gain_b, shift_b): (u8, u8, i8),
-    stack: &CoreStateStack,
 ) -> GatewayFrame {
     let ea = branchless_flush_subnormal_f32(branchless_relu_f32(fa.effective_energy));
     let eb = branchless_flush_subnormal_f32(branchless_relu_f32(fb.effective_energy));
@@ -101,7 +99,6 @@ fn combine_pair_aperture_from_frames(
     let bias_a = s_u64.wrapping_mul(SWAR_SPLAT_BYTE_64);
     let bias_b = inv_s.wrapping_mul(SWAR_SPLAT_BYTE_64);
 
-    let ego_active = stack.ego.is_active();
     let mut out_words = [0u64; NUM_STIGMERGIC_GRANULES];
     let mut g = 0usize;
     while g < NUM_STIGMERGIC_GRANULES {
@@ -118,13 +115,7 @@ fn combine_pair_aperture_from_frames(
             swar_q7_scale_le128_with_bias_x8(aw, inv_s, bias_a),
             swar_q7_scale_le128_with_bias_x8(bw, s_u64, bias_b),
         );
-        let ego_phase_word =
-            (stack.ego.preferred_granule_phase_q7[g] as u8 as u64).wrapping_mul(SWAR_SPLAT_BYTE_64);
-        let coh_ea = coherence_from_uniform_words_x8(aw, ego_phase_word);
-        let coh_eb = coherence_from_uniform_words_x8(bw, ego_phase_word);
-        let prefer_b_tie =
-            branchless_select_u8(ego_active, u8::from(coh_eb > coh_ea), u8::from(eb > ea)) != 0;
-        let conflict_choice = branchless_select_u64(prefer_b_tie, bw, aw);
+        let conflict_choice = branchless_select_u64(eb > ea, bw, aw);
         let overlap_w = branchless_select_u64(conflict, conflict_choice, blended);
 
         let mut gw = branchless_select_u64(in_a & !in_b, aw, 0);
@@ -247,13 +238,13 @@ pub(super) fn combine_pair_aperture_frame_pure<
 >(
     a: &A,
     b: &B,
-    stack: &CoreStateStack,
+    primitives: &CorePrimitiveState,
 ) -> GatewayFrame {
-    let ap_a = a.resolve_dynamic_core_aperture(stack);
-    let ap_b = b.resolve_dynamic_core_aperture(stack);
+    let ap_a = a.resolve_dynamic_core_aperture(primitives);
+    let ap_b = b.resolve_dynamic_core_aperture(primitives);
     let (fa, wa) = a.synthesize_gateway_frame_with_words();
     let (fb, wb) = b.synthesize_gateway_frame_with_words();
-    combine_pair_aperture_from_frames(fa, wa, ap_a, fb, wb, ap_b, stack)
+    combine_pair_aperture_from_frames(fa, wa, ap_a, fb, wb, ap_b)
 }
 
 #[inline]
@@ -263,10 +254,10 @@ pub(super) fn combine_fact_persona_aperture_frame_pure<
 >(
     fact: &F,
     persona: &P,
-    stack: &CoreStateStack,
+    primitives: &CorePrimitiveState,
 ) -> GatewayFrame {
-    let ap_a = fact.resolve_dynamic_core_aperture(stack);
-    let ap_b = persona.resolve_dynamic_core_aperture(stack);
+    let ap_a = fact.resolve_dynamic_core_aperture(primitives);
+    let ap_b = persona.resolve_dynamic_core_aperture(primitives);
     let (fa, wa) = synthesize_multi_origin_gateway_frame_with_words::<
         SystemConstraint<()>,
         F,
@@ -279,7 +270,7 @@ pub(super) fn combine_fact_persona_aperture_frame_pure<
         P,
         ContradictionGuard<()>,
     >(None, None, Some(persona), None);
-    combine_pair_aperture_from_frames(fa, wa, ap_a, fb, wb, ap_b, stack)
+    combine_pair_aperture_from_frames(fa, wa, ap_a, fb, wb, ap_b)
 }
 
 #[inline]

@@ -58,6 +58,7 @@ pub(crate) struct LayerSteer<'a, 'c, 'e> {
     pub(crate) adapter: &'a mut ModelSteeringAdapter,
     pub(crate) layer_idx: usize,
     pub(crate) q7_deltas: &'a [lmnk_q7_t],
+    pub(crate) q15_deltas: Option<&'a [i16]>,
     pub(crate) persona_opt: Option<&'a [lmnk_q7_t]>,
     pub(crate) resonant_opt: Option<LayerResonantSlices<'a>>,
     pub(crate) max_rad: f32,
@@ -67,11 +68,13 @@ pub(crate) struct LayerSteer<'a, 'c, 'e> {
     pub(crate) probe_frame: ProbeCoordinateFrame,
     pub(crate) phase_clamp_override: Option<f32>,
     pub(crate) random_push_seed: Option<u64>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
 }
 
 pub(crate) struct ForwardSteer<'a, 'c, 'e> {
     pub(crate) adapter: &'a mut ModelSteeringAdapter,
     pub(crate) q7s: Option<&'a [Vec<lmnk_q7_t>]>,
+    pub(crate) q15s: Option<&'a [Vec<i16>]>,
     pub(crate) persona_q7s: Option<&'a [Vec<lmnk_q7_t>]>,
     pub(crate) resonant_ctx: Option<ResonantAnchors<'a>>,
     pub(crate) rope_rad: f32,
@@ -84,6 +87,7 @@ pub(crate) struct ForwardSteer<'a, 'c, 'e> {
     pub(crate) probe_frame: ProbeCoordinateFrame,
     pub(crate) phase_clamp_override: Option<f32>,
     pub(crate) random_push_seed: Option<u64>,
+    pub(crate) prefill_initial_entropy: Option<f32>,
     pub(crate) steer_bypass_hits: usize,
     pub(crate) steer_eligible_layers: usize,
 }
@@ -186,6 +190,7 @@ impl<S: ManifoldGatewaySignal + ?Sized> ManifoldGatewaySignal for EvalOscillosco
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
     adapter: &mut ModelSteeringAdapter,
     horizon_mode: HorizonAblationMode,
@@ -194,7 +199,10 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
     signal: &S,
     trail: &mut lmnk_pointer_trail_t,
     slice: &mut [f32],
+    prefill_initial_entropy: Option<f32>,
 ) -> Result<(), String> {
+    let entropy_h_tilde_opt = prefill_initial_entropy
+        .filter(|&h| h.is_finite() && h > 0.0 && adapter.substrate().last_entropy_h_tilde <= 0.0);
     if matches!(
         horizon_mode,
         HorizonAblationMode::Spillover | HorizonAblationMode::SlowLoop
@@ -202,7 +210,7 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
         let step_input = liminika_adapter::LayerRopeStepInput {
             layer_idx,
             signal,
-            entropy_h_tilde_opt: None,
+            entropy_h_tilde_opt,
             unresolved_damping_u7: 128,
             q_rot_inout: slice,
             logits_opt: None,
@@ -217,7 +225,7 @@ fn dispatch_rope_orchestration_inner<S: ManifoldGatewaySignal + ?Sized>(
         let step_input = liminika_adapter::LayerRopeStepInput {
             layer_idx,
             signal,
-            entropy_h_tilde_opt: None,
+            entropy_h_tilde_opt,
             unresolved_damping_u7: 128,
             q_rot_inout: slice,
             logits_opt: None,
@@ -239,6 +247,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
     slice: &mut [f32],
     phase_clamp_override: Option<f32>,
     random_push_seed: Option<u64>,
+    prefill_initial_entropy: Option<f32>,
 ) -> Result<(), String> {
     if phase_clamp_override.is_some() || random_push_seed.is_some() {
         let wrapped = EvalOscilloscopeSignal {
@@ -255,6 +264,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
             &wrapped,
             trail,
             slice,
+            prefill_initial_entropy,
         )
     } else {
         dispatch_rope_orchestration_inner(
@@ -265,6 +275,7 @@ fn dispatch_rope_orchestration<S: ManifoldGatewaySignal + ?Sized>(
             signal,
             trail,
             slice,
+            prefill_initial_entropy,
         )
     }
 }
@@ -511,6 +522,7 @@ impl RotaryCache {
             adapter,
             layer_idx,
             q7_deltas,
+            q15_deltas,
             persona_opt,
             resonant_opt,
             max_rad,
@@ -520,6 +532,7 @@ impl RotaryCache {
             probe_frame: _,
             phase_clamp_override,
             random_push_seed,
+            prefill_initial_entropy,
         } = steer;
 
         let mut flat = rot_tensor
@@ -554,6 +567,7 @@ impl RotaryCache {
                                 slice,
                                 phase_clamp_override,
                                 random_push_seed,
+                                prefill_initial_entropy,
                             )
                             .map_err(candle_core::Error::Msg)?;
                         } else {
@@ -571,6 +585,7 @@ impl RotaryCache {
                                 slice,
                                 phase_clamp_override,
                                 random_push_seed,
+                                prefill_initial_entropy,
                             )
                             .map_err(candle_core::Error::Msg)?;
                         }
@@ -649,21 +664,32 @@ impl RotaryCache {
             }
         } else {
             let eff_max_rad = phase_clamp_override.unwrap_or(max_rad);
-            let rand_deltas = random_push_seed.map(|seed| {
-                let mut ref_arr = [0_i8; MAX_ATTENTION_HEADS];
-                let n = q7_deltas.len().min(MAX_ATTENTION_HEADS);
-                ref_arr[..n].copy_from_slice(&q7_deltas[..n]);
-                generate_norm_matched_random_q7(&ref_arr, n, seed, layer_idx)
-            });
-            let active_deltas = match rand_deltas.as_ref() {
-                Some(r) => &r[..q7_deltas.len().min(MAX_ATTENTION_HEADS)],
-                None => q7_deltas,
-            };
-            for tok in 0..seq_len {
-                let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
-                adapter
-                    .steer_layer_q_rot(layer_idx, slice, active_deltas, eff_max_rad)
-                    .map_err(candle_core::Error::Msg)?;
+            if random_push_seed.is_none()
+                && let Some(q15) = q15_deltas
+            {
+                for tok in 0..seq_len {
+                    let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
+                    adapter
+                        .steer_layer_q_rot_q15(layer_idx, slice, q15, eff_max_rad)
+                        .map_err(candle_core::Error::Msg)?;
+                }
+            } else {
+                let rand_deltas = random_push_seed.map(|seed| {
+                    let mut ref_arr = [0_i8; MAX_ATTENTION_HEADS];
+                    let n = q7_deltas.len().min(MAX_ATTENTION_HEADS);
+                    ref_arr[..n].copy_from_slice(&q7_deltas[..n]);
+                    generate_norm_matched_random_q7(&ref_arr, n, seed, layer_idx)
+                });
+                let active_deltas = match rand_deltas.as_ref() {
+                    Some(r) => &r[..q7_deltas.len().min(MAX_ATTENTION_HEADS)],
+                    None => q7_deltas,
+                };
+                for tok in 0..seq_len {
+                    let slice = &mut flat[tok * tok_stride..(tok + 1) * tok_stride];
+                    adapter
+                        .steer_layer_q_rot(layer_idx, slice, active_deltas, eff_max_rad)
+                        .map_err(candle_core::Error::Msg)?;
+                }
             }
         }
         Tensor::from_vec(flat, (1, seq_len, num_heads, rot), rot_tensor.device())?

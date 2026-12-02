@@ -8,11 +8,11 @@ use crate::liminal::{
     BitCut8, LMNK_ERR_INVALID_ARGUMENT, LmnkResult, MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS,
     PhaseQ7,
 };
-use crate::runtime::context::CoreStateStack;
 use crate::runtime::gateway::{GatewayFrame, ROOT_CAUSE_NOMINAL};
 use crate::runtime::topology::CORE_TOPOLOGY;
 use crate::stigmergy::{
-    StigmergicSubstrate, WORKBENCH_LANE_FLAG_PINNED, WorkbenchLanePlacement, WorkbenchSlotSpec,
+    CorePrimitiveState, StigmergicSubstrate, WORKBENCH_LANE_FLAG_PINNED, WorkbenchLanePlacement,
+    WorkbenchSlotSpec,
 };
 
 /// Consecutive-step hysteresis tracker for dynamic [`LatentHorizonSlot`] slide-in / slide-out.
@@ -57,7 +57,7 @@ pub struct HorizonTriggerInput {
     pub epistemic_regime: u8,
     /// `true` when Layer 0 boundaries are quiescent without chattering (`stationary_shortcut_ready != 0`).
     pub stationary_shortcut_ready: bool,
-    /// Bitmask of `EGO_TRIGGER_*` flags that fired on the latest Layer 2 Ego evaluation.
+    /// Active `PULSE_TRIGGER_*` code observed when Ego intervened on the latest boundary pulse (`0` = none).
     pub ego_active_triggers: u8,
     /// Consecutive destabilized steps observed by the orchestrator (`0` = single-shot default).
     pub unstable_dwell_steps: u16,
@@ -156,7 +156,7 @@ pub trait LatentHorizonSlot {
     fn on_slide_in_modulate(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     );
 
@@ -165,7 +165,7 @@ pub trait LatentHorizonSlot {
     fn on_slide_out(
         &mut self,
         _frame: &mut GatewayFrame,
-        _stack: &mut CoreStateStack,
+        _stack: &mut CorePrimitiveState,
         _trigger: &HorizonTriggerInput,
     ) {
     }
@@ -178,7 +178,7 @@ pub trait LatentHorizonSlot {
         active_mask: &mut u32,
         trigger: &HorizonTriggerInput,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
     ) -> (u32, u32) {
         let slot_bit = self.horizon_slot_mask();
         if slot_bit == 0 {
@@ -256,7 +256,7 @@ impl<T: LatentHorizonSlot + ?Sized> LatentHorizonSlot for &mut T {
     fn on_slide_in_modulate(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     ) {
         (**self).on_slide_in_modulate(frame, stack, trigger);
@@ -266,7 +266,7 @@ impl<T: LatentHorizonSlot + ?Sized> LatentHorizonSlot for &mut T {
     fn on_slide_out(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     ) {
         (**self).on_slide_out(frame, stack, trigger);
@@ -278,7 +278,7 @@ impl<T: LatentHorizonSlot + ?Sized> LatentHorizonSlot for &mut T {
         active_mask: &mut u32,
         trigger: &HorizonTriggerInput,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
     ) -> (u32, u32) {
         (**self).apply_horizon_slot(active_mask, trigger, frame, stack)
     }
@@ -304,7 +304,7 @@ impl LatentHorizonSlot for () {
     fn on_slide_in_modulate(
         &mut self,
         _frame: &mut GatewayFrame,
-        _stack: &mut CoreStateStack,
+        _stack: &mut CorePrimitiveState,
         _trigger: &HorizonTriggerInput,
     ) {
     }
@@ -330,7 +330,7 @@ impl<A: LatentHorizonSlot, B: LatentHorizonSlot> LatentHorizonSlot for (A, B) {
     fn on_slide_in_modulate(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     ) {
         if self.0.should_slide_in(trigger) {
@@ -345,7 +345,7 @@ impl<A: LatentHorizonSlot, B: LatentHorizonSlot> LatentHorizonSlot for (A, B) {
     fn on_slide_out(
         &mut self,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
         trigger: &HorizonTriggerInput,
     ) {
         self.0.on_slide_out(frame, stack, trigger);
@@ -358,7 +358,7 @@ impl<A: LatentHorizonSlot, B: LatentHorizonSlot> LatentHorizonSlot for (A, B) {
         active_mask: &mut u32,
         trigger: &HorizonTriggerInput,
         frame: &mut GatewayFrame,
-        stack: &mut CoreStateStack,
+        stack: &mut CorePrimitiveState,
     ) -> (u32, u32) {
         let (in_a, out_a) = self
             .0
@@ -379,7 +379,7 @@ pub fn apply_latent_horizon_slots<H: LatentHorizonSlot + ?Sized>(
     active_mask: &mut u32,
     trigger: &HorizonTriggerInput,
     frame: &mut GatewayFrame,
-    stack: &mut CoreStateStack,
+    stack: &mut CorePrimitiveState,
 ) -> (u32, u32) {
     slots.apply_horizon_slot(active_mask, trigger, frame, stack)
 }
@@ -541,7 +541,7 @@ mod tests {
         fn on_slide_in_modulate(
             &mut self,
             _frame: &mut GatewayFrame,
-            _stack: &mut CoreStateStack,
+            _stack: &mut CorePrimitiveState,
             _trigger: &HorizonTriggerInput,
         ) {
             self.modulated += 1;
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn test_horizon_slot_bitcut8_admission_control() {
         let mut frame = GatewayFrame::default();
-        let mut stack = CoreStateStack::new();
+        let mut stack = CorePrimitiveState::new();
         let trigger = HorizonTriggerInput {
             repulsion_severity: 0.8,
             ..Default::default()

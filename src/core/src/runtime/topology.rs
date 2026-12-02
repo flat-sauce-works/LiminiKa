@@ -23,8 +23,8 @@ pub const LMNK_TOPOLOGY_LAYER_COUNT: u8 = 5;
 /// Canonical number of physical horizon / threshold channels (`8`).
 pub const LMNK_TOPOLOGY_CHANNEL_COUNT: u8 = 8;
 
-/// DAG invariant bit `0`: `liminal` (Lv.0) and `foundation` (Lv.1) form parallel root layers.
-pub const LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS: u16 = 1 << 0;
+/// DAG invariant bit `0`: `liminika-liminal` (Lv.0) is the strict zero-dependency unidirectional root.
+pub const LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT: u16 = 1 << 0;
 
 /// DAG invariant bit `1`: `drivers/spine` and `drivers/ego` are mutually isolated.
 pub const LMNK_DAG_FLAG_SPINE_EGO_ISOLATED: u16 = 1 << 1;
@@ -38,8 +38,8 @@ pub const LMNK_DAG_FLAG_NO_STD_CORE: u16 = 1 << 3;
 /// DAG invariant bit `4`: all 3 Lv.3 driver siblings (`spine`, `ego`, `envelope`) are mutually isolated (6 pairs).
 pub const LMNK_DAG_FLAG_THREE_DRIVERS_ISOLATED: u16 = 1 << 4;
 
-/// Canonical composite DAG invariant flags for `LiminiKa` `v0.4.0`.
-pub const LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL: u16 = LMNK_DAG_FLAG_Y_SHAPED_PARALLEL_ROOTS
+/// Canonical composite DAG invariant flags for `LiminiKa` `v0.6.0`.
+pub const LMNK_TOPOLOGY_DAG_FLAGS_CANONICAL: u16 = LMNK_DAG_FLAG_UNIDIRECTIONAL_LIMINAL_ROOT
     | LMNK_DAG_FLAG_SPINE_EGO_ISOLATED
     | LMNK_DAG_FLAG_AXIOM_CUT_LACUNA_ORTHOGONAL
     | LMNK_DAG_FLAG_NO_STD_CORE
@@ -203,7 +203,7 @@ impl LiminalTopologyMatrix {
             & (self.topology_crc32 == self.compute_crc32())
     }
 
-    /// Constructs the canonical `LiminiKa` `v0.4.0` topology matrix with stamped compile-time CRC32.
+    /// Constructs the canonical `LiminiKa` `v0.6.0` topology matrix with stamped compile-time CRC32.
     #[inline(always)]
     #[must_use]
     pub const fn canonical() -> Self {
@@ -261,7 +261,7 @@ impl LiminalTopologyMatrix {
     }
 }
 
-/// Canonical compile-time `LiminiKa` `v0.4.0` topology matrix.
+/// Canonical compile-time `LiminiKa` `v0.6.0` topology matrix.
 pub const CORE_TOPOLOGY: LiminalTopologyMatrix = LiminalTopologyMatrix::canonical();
 
 const _: () = {

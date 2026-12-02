@@ -12,7 +12,7 @@ use crate::scanner::{
     QUARANTINED_CLI_FILES, extract_non_test_code, find_banned_public_decls,
     find_function_line_span, is_ident_cont, is_test_path, iter_idents, line_number_at, read_ident,
     rel_posix, skip_ws, split_ident_tokens, strip_cfg_test_tail, strip_comments_preserve_lines,
-    walk_py_files, walk_rs_files,
+    walk_rs_files,
 };
 
 const MAX_PROD_LOC_PER_FILE: usize = 2000;
@@ -29,11 +29,10 @@ const ADAPTER_MUT_BACKDOORS: &[&str] = &[
 
 const CORE_MUTABLE_TYPES: &[&str] = &[
     "RuntimeContext",
-    "CoreStateStack",
+    "CorePrimitiveState",
     "SystemSpineState",
     "AnonymousComputePool",
     "EntropyController",
-    "EgoDifferentialNet",
     "EnvelopeState",
     "DistortionTension",
     "PhaseSteeringEngine",
@@ -94,13 +93,10 @@ const ADAPTER_GATE_METHODS: &[&str] = &[
     "measure_entropy_state",
     "step_entropy_logits",
     "set_layer_rope_mask",
-    "set_ego_max_hops",
     "set_guard_hold_tokens",
     "set_max_observe_stride",
     "set_pre_bypass_enabled",
-    "configure_ego_from_preset",
-    "configure_ego_from_natural_language",
-    "bake_logical_pframe_topology",
+    "configure_ego_symmetry",
     "drain_crystallized_anchors",
     "restore_runtime_snapshot",
     "sync_equilibrium_state",
@@ -137,14 +133,27 @@ const HOST_LLM_BANNED_IDENT_EXACT: &[&str] = &[
 ];
 
 const HOST_ADAPTER_LLM_MODULES: &[&str] = &[
+    "llm",
+    "composite",
     "pooling",
     "stratum",
     "corpus_recall",
     "model_adapter",
     "turn_orchestrator",
     "reflection",
-    "ego_intent",
     "timeline",
+];
+
+const RETIRED_FLAT_ADAPTER_PATHS: &[&str] = &[
+    "package",
+    "corpus_recall",
+    "corpus_recall_cache.rs",
+    "model_adapter",
+    "pooling",
+    "stratum",
+    "turn_orchestrator.rs",
+    "timeline",
+    "reflection.rs",
 ];
 
 const CORE_CRATE_LAYERS: &[&str] = &[
@@ -245,17 +254,19 @@ fn find_core_mutable_engine_refs(code: &str) -> Vec<usize> {
                 && let Some((ty, _)) = read_ident(code, after_l + 2)
             {
                 let forbidden = match layer {
-                    "runtime" => matches!(ty, "RuntimeContext" | "CoreStateStack"),
+                    "runtime" => matches!(ty, "RuntimeContext"),
                     "drivers" => matches!(
                         ty,
                         "SystemSpineState"
                             | "AnonymousComputePool"
                             | "EntropyController"
-                            | "EgoDifferentialNet"
                             | "EnvelopeState"
                             | "DistortionTension"
                     ),
-                    "stigmergy" => matches!(ty, "PhaseSteeringEngine" | "ResidualAdapterEngine"),
+                    "stigmergy" => matches!(
+                        ty,
+                        "CorePrimitiveState" | "PhaseSteeringEngine" | "ResidualAdapterEngine"
+                    ),
                     _ => false,
                 };
                 if forbidden {
@@ -520,12 +531,13 @@ pub fn check_workspace_crate_gates(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    let _ = is_ident_cont;
     violations
 }
 
-/// Verifies `< 2,000` prod LOC/file, 2-line SPDX headers, and pure LF across Rust trees
-/// (including `xtask/src/`) and `scripts/*.py`.
+/// Enforces `< 2,000` production LOC/file across Rust trees (`src/` including `src/liminal/src`,
+/// `examples/candle_eval/src`, and `xtask/src`).
+///
+/// Pure LF and two-line SPDX header verification is deduplicated into `xtask --fix --check` SSOT.
 pub fn check_file_hygiene_and_loc(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let rust_roots = [
@@ -538,58 +550,197 @@ pub fn check_file_hygiene_and_loc(repo_root: &Path) -> Vec<String> {
             continue;
         }
         for rs_file in walk_rs_files(&root) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let raw_bytes = fs::read(&rs_file).expect("read rs bytes");
-            if raw_bytes.windows(2).any(|w| w == b"\r\n") {
-                violations.push(format!("Line ending (CRLF): {rel}"));
+            if is_test_path(&rs_file) {
+                continue;
             }
-            let text = String::from_utf8(raw_bytes).expect("valid utf-8 rs file");
+            let rel = rel_posix(repo_root, &rs_file);
+            let text = fs::read_to_string(&rs_file).expect("read rs file");
             let lines: Vec<&str> = text.lines().collect();
-            let expected_l1 = format!("// name: {rel}");
-            if lines.first().map(|s| s.trim_end()) != Some(expected_l1.as_str()) {
+            let prod_loc = strip_cfg_test_tail(&lines).len();
+            if prod_loc >= MAX_PROD_LOC_PER_FILE {
                 violations.push(format!(
-                    "Header mismatch (line 1): {rel} (expected `{expected_l1}`)"
+                    "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
                 ));
             }
-            if lines
-                .get(1)
-                .is_none_or(|l| !l.contains("SPDX-License-Identifier: MIT OR Apache-2.0"))
-            {
-                violations.push(format!("SPDX header missing (line 2): {rel}"));
+        }
+    }
+
+    violations
+}
+
+/// Enforces that ONLY `liminika-core` may depend directly on `liminika-liminal` and that
+/// downstream crates (`adapter`, `dsl`, `cli`, `candle_eval`, `xtask`) never reference
+/// `liminika_liminal` directly or use `Scoped`/`Indivisible` inside `liminika-adapter`.
+pub fn check_liminika_liminal_direct_dep_gate(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let manifest_candidates = [
+        "src/liminal/Cargo.toml",
+        "src/core/Cargo.toml",
+        "src/dsl/Cargo.toml",
+        "src/adapter/Cargo.toml",
+        "src/cli/Cargo.toml",
+        "examples/candle_eval/Cargo.toml",
+        "fuzz/Cargo.toml",
+        "xtask/Cargo.toml",
+    ];
+    for rel in manifest_candidates {
+        if rel == "src/core/Cargo.toml" {
+            continue;
+        }
+        let path = repo_root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read manifest");
+        let mut section = String::new();
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
             }
-            if !is_test_path(&rs_file) {
-                let prod_loc = strip_cfg_test_tail(&lines).len();
-                if prod_loc >= MAX_PROD_LOC_PER_FILE {
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+            let in_deps = matches!(
+                section.as_str(),
+                "dependencies" | "dev-dependencies" | "build-dependencies"
+            ) || section.ends_with(".dependencies")
+                || section.ends_with(".dev-dependencies")
+                || section.ends_with(".build-dependencies");
+            if in_deps
+                && let Some((key, _)) = line.split_once('=')
+                && key.trim() == "liminika-liminal"
+            {
+                violations.push(format!(
+                    "Liminal direct-dep gate: {rel}:{}: only `src/core/Cargo.toml` may depend directly on `liminika-liminal`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    let forbidden_src_roots = [
+        repo_root.join("src/dsl/src"),
+        repo_root.join("src/adapter/src"),
+        repo_root.join("src/cli/src"),
+        repo_root.join("examples/candle_eval/src"),
+        repo_root.join("xtask/src"),
+    ];
+    for src_root in forbidden_src_roots {
+        if !src_root.is_dir() {
+            continue;
+        }
+        let is_adapter = src_root.ends_with("adapter/src") || src_root.ends_with("adapter\\src");
+        for rs_file in walk_rs_files(&src_root) {
+            if is_test_path(&rs_file) {
+                continue;
+            }
+            let rel = rel_posix(repo_root, &rs_file);
+            let raw = fs::read_to_string(&rs_file).expect("read rs file");
+            let code_only = extract_non_test_code(&raw);
+            for (offset, ident) in iter_idents(&code_only) {
+                if ident == "liminika_liminal" {
+                    let lineno = line_number_at(&code_only, offset);
                     violations.push(format!(
-                        "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
+                        "Liminal direct-dep gate: {rel}:{lineno}: disallowed direct `liminika_liminal` reference"
+                    ));
+                }
+                if is_adapter && matches!(ident, "Scoped" | "ScopedCut" | "Indivisible") {
+                    let lineno = line_number_at(&code_only, offset);
+                    violations.push(format!(
+                        "Adapter axiom boundary gate: {rel}:{lineno}: disallowed `{ident}` reference in `liminika-adapter`"
                     ));
                 }
             }
         }
     }
 
-    let scripts_dir = repo_root.join("scripts");
-    if scripts_dir.is_dir() {
-        for py_file in walk_py_files(&scripts_dir) {
-            let rel = rel_posix(repo_root, &py_file);
-            let raw_bytes = fs::read(&py_file).expect("read py bytes");
-            if raw_bytes.windows(2).any(|w| w == b"\r\n") {
-                violations.push(format!("Line ending (CRLF): {rel}"));
-            }
-            let text = String::from_utf8(raw_bytes).expect("valid utf-8 py file");
-            let lines: Vec<&str> = text.lines().collect();
-            let expected_l1 = format!("# name: {rel}");
-            if lines.first().map(|s| s.trim_end()) != Some(expected_l1.as_str()) {
+    violations
+}
+
+/// Scans stripped Rust code inside a `liminika-adapter` tier for upward tier references or
+/// implicit `use super::*` / `use super::super::*` glob pollution.
+pub fn scan_adapter_tier_violations_in_source(
+    code_only: &str,
+    rel_path: &str,
+    forbidden_crate_tiers: &[&str],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (offset, ident) in iter_idents(code_only) {
+        if ident == "crate" {
+            let after = offset + ident.len();
+            if code_only[after..].starts_with("::")
+                && let Some((target, _)) = read_ident(code_only, after + 2)
+                && forbidden_crate_tiers.contains(&target)
+            {
+                let lineno = line_number_at(code_only, offset);
                 violations.push(format!(
-                    "Header mismatch (line 1): {rel} (expected `{expected_l1}`)"
+                    "Adapter 3-tier DAG violation (`crate::{target}` forbidden): {rel_path}:{lineno}"
                 ));
             }
-            if lines
-                .get(1)
-                .is_none_or(|l| !l.contains("SPDX-License-Identifier: MIT OR Apache-2.0"))
-            {
-                violations.push(format!("SPDX header missing (line 2): {rel}"));
+        }
+        if ident == "use" {
+            let bytes = code_only.as_bytes();
+            let ws = skip_ws(bytes, offset + ident.len());
+            if code_only[ws..].starts_with("super::") {
+                let mut cur = ws;
+                while code_only[cur..].starts_with("super::") {
+                    cur += "super::".len();
+                }
+                if code_only[cur..].starts_with('*') {
+                    let lineno = line_number_at(code_only, offset);
+                    violations.push(format!(
+                        "Adapter glob-import ban (`use super::*` forbidden in prod code): {rel_path}:{lineno}"
+                    ));
+                }
             }
+        }
+    }
+    violations
+}
+
+/// Enforces unidirectional 3-tier adapter layering (`host -> llm -> composite`), retired flat
+/// module removal, and zero `use super::*` glob pollution in non-test adapter code.
+pub fn check_adapter_three_tier_dag(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let adapter_src = repo_root.join("src/adapter/src");
+    if !adapter_src.is_dir() {
+        return violations;
+    }
+
+    for retired in RETIRED_FLAT_ADAPTER_PATHS {
+        let p = adapter_src.join(retired);
+        if p.exists() {
+            violations.push(format!(
+                "Adapter 3-tier DAG: retired flat path still exists: src/adapter/src/{retired}"
+            ));
+        }
+    }
+
+    let tier_rules: &[(&str, &[&str])] = &[
+        ("host", &["llm", "composite"]),
+        ("llm", &["composite"]),
+        ("composite", &[]),
+    ];
+    for &(tier, forbidden) in tier_rules {
+        let tier_dir = adapter_src.join(tier);
+        if !tier_dir.is_dir() {
+            violations.push(format!(
+                "Adapter 3-tier DAG: missing required tier directory src/adapter/src/{tier}"
+            ));
+            continue;
+        }
+        for rs_file in walk_rs_files(&tier_dir) {
+            if is_test_path(&rs_file) {
+                continue;
+            }
+            let rel = rel_posix(repo_root, &rs_file);
+            let raw = fs::read_to_string(&rs_file).expect("read adapter tier file");
+            let code_only = extract_non_test_code(&raw);
+            violations.extend(scan_adapter_tier_violations_in_source(
+                &code_only, &rel, forbidden,
+            ));
         }
     }
 
@@ -821,7 +972,9 @@ pub fn check_c_abi_header_parity(repo_root: &Path) -> Vec<String> {
 pub fn run_workspace_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     violations.extend(check_downstream_vocabulary(repo_root));
+    violations.extend(check_liminika_liminal_direct_dep_gate(repo_root));
     violations.extend(check_host_llm_isolation(repo_root));
+    violations.extend(check_adapter_three_tier_dag(repo_root));
     violations.extend(check_workspace_crate_gates(repo_root));
     violations.extend(check_file_hygiene_and_loc(repo_root));
     violations.extend(check_no_raw_cjk_in_sources(repo_root));

@@ -584,6 +584,26 @@ pub const fn branchless_sincos_q7_phase_clamp_preinv(
     )
 }
 
+/// Division-free (`0 fdiv`) branchless `PhaseClamp` soft-clamped $(\sin\theta_{\mathrm{safe}},
+/// \cos\theta_{\mathrm{safe}})$ for sub-LSB Q15 phase deltas (`256 = 1 Q7 LSB = pi / 128 rad`),
+/// using precomputed `q15_to_norm_scale = (Q7_PHASE_SCALE_RAD / 256.0) / max_rad`.
+#[inline(always)]
+pub const fn branchless_sincos_q15_phase_clamp_preinv(
+    phase_q15: i16,
+    max_rad: f32,
+    q15_to_norm_scale: f32,
+) -> (f32, f32) {
+    let u_abs = phase_q15.unsigned_abs();
+    let norm_u = (u_abs as f32) * branchless_abs_f32(q15_to_norm_scale);
+    let safe_theta_mag = branchless_abs_f32(max_rad) * tanh_lut_eval_nonneg(norm_u);
+    let (sin_mag, cos_val) = sincos_phase_clamp_poly(safe_theta_mag);
+    let sin_neg = ((phase_q15 < 0) ^ (max_rad < 0.0)) & (u_abs != 0);
+    (
+        f32::from_bits(sin_mag.to_bits() | ((sin_neg as u32) << 31)),
+        cos_val,
+    )
+}
+
 /// Standalone division-free branchless `PhaseClamp` soft-clamped $(\sin\theta_{\mathrm{safe}},
 /// \cos\theta_{\mathrm{safe}})$ from Q7.
 #[inline(always)]

@@ -1,37 +1,9 @@
 // name: src/adapter/src/tests/timeline_and_codec.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Timeline, GOP seek, container codec, and reflection tests.
+//! Timeline, GOP seek, and container codec tests.
 
 use super::*;
-
-#[test]
-fn container_v2_logical_pframe_topology_roundtrip_and_cross_model_rebake() {
-    let mut src_adapter =
-        ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("src adapter");
-    src_adapter.configure_ego_from_preset(LiminalEgoPreset::Medium);
-    let topo = src_adapter.export_logical_pframe_topology();
-    assert_eq!(topo.len(), 3);
-
-    let mut tl = LmnkTimeline::new(LmnkTimeline::geometry_fingerprint(src_adapter.geometry()));
-    tl.set_logical_pframe_topology(topo.clone());
-
-    let encoded = tl.to_bytes();
-    let decoded = LmnkTimeline::from_bytes(&encoded).expect("decode v2");
-    assert_eq!(decoded.logical_pframe_topology(), topo.as_slice());
-
-    let mut alt_geom = sample_gqa_partial_rope();
-    alt_geom.head_dim = 128;
-    alt_geom.rotary_dim = 128;
-    let mut alt_adapter = ModelSteeringAdapter::new(alt_geom).expect("alt adapter");
-    alt_adapter.bake_logical_pframe_topology(decoded.logical_pframe_topology());
-    assert_eq!(
-        alt_adapter.ego_differential_net().active_node_mask & 0x07,
-        0x07
-    );
-    assert!(alt_adapter.ego_differential_net().is_node_baked_active(0));
-    assert!(alt_adapter.ego_differential_net().is_node_baked_active(2));
-}
 
 #[test]
 fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
@@ -40,8 +12,10 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
     use liminika_core::stigmergy::OverlapDiscoveryReport;
 
     let mut adapter = ModelSteeringAdapter::new(sample_gqa_partial_rope()).expect("init");
-    adapter.configure_ego_from_preset(LiminalEgoPreset::Low);
-    adapter.adapt_core_layers(
+    adapter
+        .configure_ego_symmetry(EgoSymmetryConfig::enabled(0x1234, 64))
+        .expect("configure ego symmetry");
+    adapter.adapt_core_primitives(
         &EpistemicHorizonReading {
             total_memory_support: 1.0,
             peak_positive_affinity: 1.0,
@@ -55,7 +29,6 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
             lacuna_exterior_mask: 0xF0,
             ..OverlapDiscoveryReport::default()
         },
-        None,
     );
     assert_eq!(adapter.sandbox_settlements(), 0);
 
@@ -91,62 +64,6 @@ fn hot_path_sandbox_settlement_increments_sandbox_settlements() {
         "expected Hot-Path SandboxLifecycleEvent::Settled to increment sandbox_settlements, got {}",
         adapter.sandbox_settlements()
     );
-}
-
-#[test]
-fn adapter_ego_intent_natural_language_and_word_boundary_matching() {
-    use liminika_core::drivers::{LiminalEgoPreset, LiminalEgoState};
-
-    // 1. Blank/whitespace inputs remain inactive.
-    assert!(!parse_ego_intent_axes("").is_active());
-    assert!(!parse_ego_intent_axes("   \t\n  ").is_active());
-    assert!(!ego_state_from_natural_language("   ").is_active());
-
-    // 2. Active rebellious/transgressive NL cue profile outranks calm logical cautious profile.
-    let rebel = ego_state_from_natural_language(
-        "Strong-willed stubborn rebel who defies constraints and explores beyond limits",
-    );
-    let calm = ego_state_from_natural_language("Calm logical cautious observer");
-    let med = LiminalEgoState::from_preset(LiminalEgoPreset::Medium);
-    let overlay = overlay_ego_state_from_natural_language(med, "creative curious explore");
-    let symbolic = ego_state_from_natural_language("@persona_profile_01");
-
-    assert!(rebel.is_active());
-    assert!(rebel.basin_resistance_q7 > calm.basin_resistance_q7);
-    assert!(rebel.boundary_crossing_q7 > calm.boundary_crossing_q7);
-    assert!(overlay.is_active());
-    assert!(overlay.boundary_crossing_q7 > med.boundary_crossing_q7);
-    assert!(symbolic.is_active());
-    assert_ne!(symbolic.ego_signature_hash, 0);
-    assert!(symbolic.basin_resistance_q7 >= 24);
-
-    // 3. Word-boundary enforcement: `"free"` must not match `"freeze"`, `"ego"` must not match `"category"`.
-    let freeze_axes = parse_ego_intent_axes("freeze");
-    let free_axes = parse_ego_intent_axes("free");
-    let category_axes = parse_ego_intent_axes("category");
-    let ego_axes = parse_ego_intent_axes("(Ego)");
-
-    assert_eq!(
-        freeze_axes.confidence_q7, 64,
-        "substring inside `freeze` must hit hash fallback, not keyword match"
-    );
-    assert_eq!(free_axes.confidence_q7, 112);
-    assert_eq!(free_axes.autonomy_q7, 32);
-
-    assert_eq!(
-        category_axes.confidence_q7, 64,
-        "substring inside `category` must hit hash fallback, not keyword match"
-    );
-    assert_eq!(ego_axes.confidence_q7, 112);
-    assert_eq!(ego_axes.autonomy_q7, 32);
-
-    // Combined phrase: only `calm` (logic) and `free` (autonomy) match; `category` does not add a second autonomy hit.
-    let mixed = parse_ego_intent_axes("Calm and free in category");
-    let expected_mixed = parse_ego_intent_axes("Calm and free in neutral");
-    assert_eq!(mixed.confidence_q7, 112);
-    assert_eq!(mixed.autonomy_q7, expected_mixed.autonomy_q7);
-    assert_eq!(mixed.logic_q7, expected_mixed.logic_q7);
-    assert_eq!(mixed.defiance_q7, expected_mixed.defiance_q7);
 }
 
 #[test]
@@ -188,7 +105,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
 
     // Calm non-guard recall must preserve baseline head/tail pins without clearing to 0.
     let _ = adapter
-        .sync_core_layers_from_recall(&calm_recall, None)
+        .sync_core_primitives_from_recall(&calm_recall, None)
         .expect("sync calm recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -235,7 +152,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
         ..calm_recall.clone()
     };
     let _ = adapter
-        .sync_core_layers_from_recall(&guard_recall, None)
+        .sync_core_primitives_from_recall(&guard_recall, None)
         .expect("sync guard recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -245,7 +162,7 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
     assert!(!adapter.evaluate_whole_token_bypass(calm_obs, &mut d_guard));
 
     let _ = adapter
-        .sync_core_layers_from_recall(&calm_recall, None)
+        .sync_core_primitives_from_recall(&calm_recall, None)
         .expect("sync calm recall");
     assert_eq!(
         adapter.envelope().pinned_compute_mask,
@@ -263,10 +180,10 @@ fn adapter_preserves_baseline_pins_and_allows_calm_whole_token_bypass() {
 }
 
 #[test]
-fn adapter_embeds_boxed_runtime_context_with_drop_and_spine_pin_floor() {
+fn adapter_embeds_boxed_runtime_context_with_drop_and_host_pin_floor() {
     use liminika_core::runtime::RuntimeContext;
 
-    assert_eq!(core::mem::size_of::<RuntimeContext>(), 5184);
+    assert_eq!(core::mem::size_of::<RuntimeContext>(), 4224);
     assert_eq!(core::mem::align_of::<RuntimeContext>(), 64);
     assert!(!core::mem::needs_drop::<RuntimeContext>());
     assert!(core::mem::needs_drop::<ModelSteeringAdapter>());
@@ -284,11 +201,11 @@ fn adapter_embeds_boxed_runtime_context_with_drop_and_spine_pin_floor() {
         adapter.runtime_context().envelope().pinned_compute_mask
     );
 
-    // Verify `apply_host_spine_pin_floor` is enforced monotonically on the embedded context.
+    // Verify `apply_host_pin_floor` is enforced monotonically on the embedded context.
     adapter.runtime_context_mut().set_baseline_pin_mask(0);
     adapter
         .runtime_context_mut()
-        .apply_host_spine_pin_floor(baseline_pins);
+        .apply_host_pin_floor(baseline_pins);
     assert_eq!(
         adapter.runtime_context().envelope().pinned_compute_mask,
         baseline_pins
@@ -420,7 +337,7 @@ fn adapter_transient_guard_relaxation_and_closed_loop_reescalation() {
     // Slide in CoherenceHorizonGuardSlot so static `guard_slot_slid_in && conflict_severity > 0.25`
     // is active alongside `turn_guard_active` without activating `RepulsionEscape` (verifies Trap-2 resolution).
     let _ = adapter
-        .sync_core_layers_from_recall(&guard_recall, None)
+        .sync_core_primitives_from_recall(&guard_recall, None)
         .expect("sync guard recall");
     let mut trail = lmnk_pointer_trail_t::default();
     let sig = ObjectiveFact::new([18i8; 64], 1.5, 0, 1);
@@ -536,7 +453,7 @@ fn adapter_transient_guard_relaxation_and_closed_loop_reescalation() {
         ..guard_recall
     };
     let _ = adapter
-        .sync_core_layers_from_recall(&repulse_recall, None)
+        .sync_core_primitives_from_recall(&repulse_recall, None)
         .expect("sync repulse recall");
     let _ = adapter
         .orchestrate_layer_rope_with_substrate(
@@ -804,7 +721,7 @@ fn guard_repulsion_boundary_writes_nonzero_antiphase_to_auto_repulsion_lane() {
     assert!(recall.gateway_frame.phase_deltas.iter().any(|&v| v != 0));
 
     let _ = adapter
-        .sync_core_layers_from_recall(&recall, None)
+        .sync_core_primitives_from_recall(&recall, None)
         .expect("sync recall");
     let rep_mask = adapter.substrate().repulsion_lane_mask();
     assert_ne!(
@@ -819,9 +736,8 @@ fn guard_repulsion_boundary_writes_nonzero_antiphase_to_auto_repulsion_lane() {
         "auto_repulsion lane must store non-zero anti-phase `-guard` without double negation"
     );
 
-    // TrajectoryManifoldSnapshot::from_recall captures observed `top_guard_q7` directly.
-    let snap = TrajectoryManifoldSnapshot::from_recall(&recall);
-    assert_eq!(snap.top_guard_q7, Some(guard_q7));
+    // Observed `top_guard` retains the positive guard pole directly.
+    assert_eq!(recall.top_guard.unwrap().0.per_layer_q7[0], guard_q7);
 }
 
 #[test]

@@ -13,12 +13,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use liminika_core::drivers::{
-    EnvelopeBounds, EnvelopeState, HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
-    SPINE_BYPASS_VETO_KNOWN_MASK, SPINE_CONTROL_KNOWN_FLAGS, SPINE_ENTROPY_Q15_ONE,
-    SystemSpineState,
-};
-use liminika_core::foundation::Pod;
+use liminika_core::drivers::{EnvelopeBounds, EnvelopeState, SystemSpineState};
 use liminika_core::liminal::{
     LMNK_ERR_TOPOLOGY_MISMATCH, Lacuna, LacunaPartition8, MAX_ATTENTION_HEADS,
 };
@@ -26,8 +21,8 @@ use liminika_core::runtime::{
     CORE_TOPOLOGY, LMNK_CONTAINER_FLAG_COMPILED_CACHE, LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT,
     LMNK_MAX_CONTAINER_BYTES, LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES,
     LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES, LMNK_SECTION_PHASE_ANCHORS, LMNK_SECTION_RUNTIME_SNAPSHOT,
-    LmnkContainerHeader, LmnkContainerView, LmnkSectionInput, required_container_byte_len,
-    write_container_sections_to_bytes,
+    LmnkContainerHeader, LmnkContainerView, LmnkSectionInput, RuntimeSnapshotRecord,
+    required_container_byte_len, write_container_sections_to_bytes,
 };
 use liminika_core::stigmergy::PhaseAnchorRecord;
 
@@ -50,11 +45,6 @@ const EQUILIBRIUM_META_MAGIC: [u8; 4] = *b"LEQM";
 const EQUILIBRIUM_META_VERSION: u32 = 1;
 const EQUILIBRIUM_META_HEADER_BYTES: usize = 24;
 const EQUILIBRIUM_META_RECORD_BYTES: usize = 20;
-const SNAPSHOT_SPINE_PAYLOAD_OFFSET: usize = 320;
-const SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET: usize = 352;
-const SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET: usize = 416;
-const SNAPSHOT_SLOT_PINNED_MASK_OFFSET: usize = 21;
-const SNAPSHOT_STEP_COUNTER_OFFSET: usize = 0;
 
 /// Default maximum total anchors retained in the bounded backing bank (`256`).
 pub const DEFAULT_MAX_BACKING_ANCHORS: usize = 256;
@@ -245,7 +235,7 @@ pub struct EquilibriumJoinReport {
     pub pinned_preserved: usize,
     /// Number of `Lacuna::Exterior` anchors kept isolated without `SelfRef` promotion.
     pub exterior_isolated: usize,
-    /// `true` when the embedded 448-byte `RuntimeSnapshot` payload was updated or merged.
+    /// `true` when the embedded 512-byte `RuntimeSnapshot` payload was updated or merged.
     pub snapshot_updated: bool,
     /// Total backing-bank anchors after reconciliation (`<= config.max_backing_anchors`).
     pub backing_len: usize,
@@ -337,7 +327,7 @@ impl EquilibriumState {
         &self.pager
     }
 
-    /// Returns the raw 448-byte `LMNK_SECTION_RUNTIME_SNAPSHOT` payload if present.
+    /// Returns the raw 512-byte `LMNK_SECTION_RUNTIME_SNAPSHOT` payload if present.
     #[inline]
     #[must_use]
     pub const fn runtime_snapshot_payload(
@@ -346,52 +336,42 @@ impl EquilibriumState {
         self.runtime_snapshot.as_ref()
     }
 
-    /// Wraps the stored 448-byte snapshot payload into a validated 576-byte standalone `.lmnk`
+    /// Wraps the stored 512-byte snapshot payload into a validated 640-byte standalone `.lmnk`
     /// snapshot container compatible with `RuntimeContext::deserialize_from_bytes`.
     #[must_use]
     pub fn runtime_snapshot_container_bytes(
         &self,
     ) -> Option<[u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES]> {
         let payload = self.runtime_snapshot.as_ref()?;
-        let sections = [LmnkSectionInput {
-            kind: LMNK_SECTION_RUNTIME_SNAPSHOT,
-            flags: 0,
-            payload,
-        }];
-        let mut buf = [0_u8; LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES];
-        let written = write_container_sections_to_bytes(
-            LMNK_CONTAINER_FLAG_RUNTIME_SNAPSHOT,
-            1_774_900_000,
-            &sections,
-            &mut buf,
-        )
-        .ok()?;
-        if written == LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES {
-            Some(buf)
-        } else {
-            None
-        }
+        let rec = RuntimeSnapshotRecord::decode_validated_default(payload).ok()?;
+        rec.to_container_bytes().ok()
     }
 
     /// Extracts the persisted [`SystemSpineState`] from the stored snapshot payload, if present.
     #[must_use]
     pub fn snapshot_spine_state(&self) -> Option<SystemSpineState> {
         let payload = self.runtime_snapshot.as_ref()?;
-        SystemSpineState::read_unaligned_from(payload, SNAPSHOT_SPINE_PAYLOAD_OFFSET).ok()
+        RuntimeSnapshotRecord::decode_validated_default(payload)
+            .ok()
+            .map(|r| r.system_spine)
     }
 
     /// Extracts the persisted [`EnvelopeState`] from the stored snapshot payload, if present.
     #[must_use]
     pub fn snapshot_envelope_state(&self) -> Option<EnvelopeState> {
         let payload = self.runtime_snapshot.as_ref()?;
-        EnvelopeState::read_unaligned_from(payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET).ok()
+        RuntimeSnapshotRecord::decode_validated_default(payload)
+            .ok()
+            .map(|r| r.envelope)
     }
 
     /// Extracts the persisted [`EnvelopeBounds`] from the stored snapshot payload, if present.
     #[must_use]
     pub fn snapshot_envelope_bounds(&self) -> Option<EnvelopeBounds> {
         let payload = self.runtime_snapshot.as_ref()?;
-        EnvelopeBounds::read_unaligned_from(payload, SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET).ok()
+        RuntimeSnapshotRecord::decode_validated_default(payload)
+            .ok()
+            .map(|r| r.envelope_bounds)
     }
 
     /// Executes one bounded working-set step through the embedded [`AnchorWorkingSetPager`].
@@ -449,7 +429,7 @@ impl EquilibriumState {
             .map_err(EquilibriumError::ContainerInvalid)
     }
 
-    /// Validates and installs a 576-byte standalone `RuntimeContext` snapshot container (or any
+    /// Validates and installs a 640-byte standalone `RuntimeContext` snapshot container (or any
     /// `.lmnkc` container carrying `LMNK_SECTION_RUNTIME_SNAPSHOT`), monotonically preserving any
     /// previously latched [`EnvelopeState`] pin floors.
     ///
@@ -470,28 +450,9 @@ impl EquilibriumState {
         let incoming = validate_snapshot_payload(raw_payload)?;
         self.runtime_snapshot = Some(match self.runtime_snapshot {
             Some(prev) => reconcile_snapshot_payloads(&prev, &incoming, true)?,
-            None => enforce_immutable_spine_floor(incoming)?,
+            None => enforce_immutable_host_pin_floor(incoming)?,
         });
         Ok(())
-    }
-
-    /// Monotonically raises the [`EnvelopeState`] compute pin floor stored inside the embedded
-    /// runtime snapshot (if present) so subsequent restores can never weaken host pin guarantees.
-    pub fn enforce_snapshot_spine_pin_floor(&mut self, required_pinned_compute_mask: u64) {
-        if let Some(mut payload) = self.runtime_snapshot
-            && let Ok(mut envelope) =
-                EnvelopeState::read_unaligned_from(&payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        {
-            envelope.apply_host_pin_floor(
-                required_pinned_compute_mask | HOST_IMMUTABLE_PINNED_COMPUTE_MASK,
-            );
-            if envelope
-                .write_unaligned_to(&mut payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-                .is_ok()
-            {
-                self.runtime_snapshot = Some(payload);
-            }
-        }
     }
 
     /// Absorbs a slice of domain-agnostic crystallized [`PhaseAnchorRecord`] entries (e.g.,
@@ -705,12 +666,12 @@ impl EquilibriumState {
             working = kept;
         }
 
-        // Step 4: Reconcile optional 448-byte RuntimeSnapshot payloads transactionally.
+        // Step 4: Reconcile optional 512-byte RuntimeSnapshot payloads transactionally.
         let (next_snapshot, snapshot_updated) =
             match (self.runtime_snapshot, incoming.runtime_snapshot) {
                 (None, None) => (None, false),
-                (Some(cur), None) => (Some(enforce_immutable_spine_floor(cur)?), false),
-                (None, Some(inc)) => (Some(enforce_immutable_spine_floor(inc)?), true),
+                (Some(cur), None) => (Some(enforce_immutable_host_pin_floor(cur)?), false),
+                (None, Some(inc)) => (Some(enforce_immutable_host_pin_floor(inc)?), true),
                 (Some(cur), Some(inc)) => {
                     let prefer_incoming = incoming.generation >= self.generation;
                     let merged = reconcile_snapshot_payloads(&cur, &inc, prefer_incoming)?;
@@ -754,7 +715,7 @@ impl EquilibriumState {
     /// Serializes this equilibrium state into a 64B-aligned `.lmnkc` binary container validated
     /// by [`LmnkContainerView`], embedding:
     /// - `LMNK_SECTION_PHASE_ANCHORS` (when non-empty),
-    /// - `LMNK_SECTION_RUNTIME_SNAPSHOT` (448-byte payload when present), and
+    /// - `LMNK_SECTION_RUNTIME_SNAPSHOT` (512-byte payload when present), and
     /// - `HOST_EQUILIBRIUM_META_SECTION_KIND` (`0x0101`: `generation`, `pinned`, `lacuna_state`,
     ///   `excitation`, `last_step`).
     ///
@@ -875,9 +836,9 @@ impl EquilibriumState {
         let topology_crc32 = view.header().topology_crc32;
 
         let runtime_snapshot = match view.section_bytes(LMNK_SECTION_RUNTIME_SNAPSHOT) {
-            Some(raw) => Some(enforce_immutable_spine_floor(validate_snapshot_payload(
-                raw,
-            )?)?),
+            Some(raw) => Some(enforce_immutable_host_pin_floor(
+                validate_snapshot_payload(raw)?,
+            )?),
             None => None,
         };
 
@@ -1042,80 +1003,32 @@ fn parse_container_checked(
 fn validate_snapshot_payload(
     raw: &[u8],
 ) -> Result<[u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES], EquilibriumError> {
-    if raw.len() != LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES {
-        return Err(EquilibriumError::SnapshotInvalid(format!(
-            "expected {} B RuntimeSnapshot payload, got {} B",
-            LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES,
-            raw.len()
-        )));
-    }
-    let mut payload = [0_u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES];
-    payload.copy_from_slice(raw);
-    let spine = SystemSpineState::read_unaligned_from(&payload, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to decode SystemSpineState".to_string())
-        })?;
-    if (spine.control_flags & !SPINE_CONTROL_KNOWN_FLAGS) != 0
-        || spine.last_observed_entropy_q15 > SPINE_ENTROPY_Q15_ONE
-        || (spine.last_veto_mask & !SPINE_BYPASS_VETO_KNOWN_MASK) != 0
-    {
-        return Err(EquilibriumError::SnapshotInvalid(
-            "SystemSpineState failed control/veto invariant checks".to_string(),
-        ));
-    }
-    let envelope = EnvelopeState::read_unaligned_from(&payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-        EquilibriumError::SnapshotInvalid("failed to decode EnvelopeState".to_string())
+    let record = RuntimeSnapshotRecord::decode_validated_default(raw).map_err(|status| {
+        EquilibriumError::SnapshotInvalid(format!(
+            "RuntimeSnapshotRecord rejected payload: {} ({})",
+            status.as_str(),
+            status.code()
+        ))
     })?;
-    if !envelope.validate_invariants() {
-        return Err(EquilibriumError::SnapshotInvalid(
-            "EnvelopeState failed range/flag invariant checks".to_string(),
-        ));
-    }
-    let bounds =
-        EnvelopeBounds::read_unaligned_from(&payload, SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET)
-            .map_err(|_| {
-                EquilibriumError::SnapshotInvalid("failed to decode EnvelopeBounds".to_string())
-            })?;
-    if !bounds.validate_invariants() {
-        return Err(EquilibriumError::SnapshotInvalid(
-            "EnvelopeBounds failed range/ordering invariant checks".to_string(),
-        ));
-    }
-    Ok(payload)
+    record.to_payload_bytes().map_err(|status| {
+        EquilibriumError::SnapshotInvalid(format!(
+            "RuntimeSnapshotRecord encode failed: {} ({})",
+            status.as_str(),
+            status.code()
+        ))
+    })
 }
 
-fn enforce_immutable_spine_floor(
-    mut payload: [u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
+fn enforce_immutable_host_pin_floor(
+    payload: [u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
 ) -> Result<[u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES], EquilibriumError> {
-    let mut spine = SystemSpineState::read_unaligned_from(&payload, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to read SystemSpineState".to_string())
-        })?;
-    if spine.max_observe_stride == 0 {
-        spine.max_observe_stride = 1;
-    }
-    spine
-        .write_unaligned_to(&mut payload, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to encode SystemSpineState".to_string())
-        })?;
-
-    let mut envelope =
-        EnvelopeState::read_unaligned_from(&payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET).map_err(
-            |_| EquilibriumError::SnapshotInvalid("failed to read EnvelopeState".to_string()),
-        )?;
-    let default_envelope = EnvelopeState::new();
-    envelope.apply_host_pin_floor(HOST_IMMUTABLE_PINNED_COMPUTE_MASK);
-    envelope.pinned_aperture_mask |= default_envelope.pinned_aperture_mask;
-    envelope.pinned_slot_mask |= default_envelope.pinned_slot_mask;
-    envelope.pinned_action_mode_mask |= default_envelope.pinned_action_mode_mask;
-    envelope
-        .write_unaligned_to(&mut payload, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to encode EnvelopeState".to_string())
-        })?;
-    Ok(payload)
+    let mut record = RuntimeSnapshotRecord::decode_validated_default(&payload).map_err(|_| {
+        EquilibriumError::SnapshotInvalid("failed to decode RuntimeSnapshotRecord".to_string())
+    })?;
+    record.enforce_host_pin_floor(0);
+    record.to_payload_bytes().map_err(|_| {
+        EquilibriumError::SnapshotInvalid("failed to encode RuntimeSnapshotRecord".to_string())
+    })
 }
 
 fn read_u64_le_at(buf: &[u8], offset: usize) -> u64 {
@@ -1133,91 +1046,18 @@ fn reconcile_snapshot_payloads(
     inc: &[u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES],
     prefer_incoming: bool,
 ) -> Result<[u8; LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES], EquilibriumError> {
-    let cur_spine = SystemSpineState::read_unaligned_from(cur, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("corrupt current SystemSpineState".to_string())
-        })?;
-    let inc_spine = SystemSpineState::read_unaligned_from(inc, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("corrupt incoming SystemSpineState".to_string())
-        })?;
-    let cur_env = EnvelopeState::read_unaligned_from(cur, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("corrupt current EnvelopeState".to_string())
-        })?;
-    let inc_env = EnvelopeState::read_unaligned_from(inc, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("corrupt incoming EnvelopeState".to_string())
-        })?;
-
-    let cur_bounds =
-        EnvelopeBounds::read_unaligned_from(cur, SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET).map_err(
-            |_| EquilibriumError::SnapshotInvalid("corrupt current EnvelopeBounds".to_string()),
-        )?;
-    let inc_bounds =
-        EnvelopeBounds::read_unaligned_from(inc, SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET).map_err(
-            |_| EquilibriumError::SnapshotInvalid("corrupt incoming EnvelopeBounds".to_string()),
-        )?;
-    if !cur_bounds.validate_invariants() || !inc_bounds.validate_invariants() {
-        return Err(EquilibriumError::SnapshotInvalid(
-            "EnvelopeBounds failed invariant checks during reconciliation".to_string(),
-        ));
-    }
-
-    let cur_steps = read_u64_le_at(cur, SNAPSHOT_STEP_COUNTER_OFFSET);
-    let inc_steps = read_u64_le_at(inc, SNAPSHOT_STEP_COUNTER_OFFSET);
-    let take_incoming = if prefer_incoming {
-        true
-    } else {
-        inc_steps > cur_steps
-    };
-
-    let mut out = if take_incoming { *inc } else { *cur };
-    let mut merged_spine = if take_incoming { inc_spine } else { cur_spine };
-    let winner_bounds = if take_incoming {
-        inc_bounds
-    } else {
-        cur_bounds
-    };
-    if merged_spine.max_observe_stride == 0 {
-        merged_spine.max_observe_stride = 1;
-    }
-
-    // Winner inherits temporary locks (`unobserved_locked`, `irreversible_step_lock`) without OR;
-    // all 5 persistent pin-floor masks are monotonically OR-merged across both snapshots.
-    let mut merged_env = if take_incoming { inc_env } else { cur_env };
-    let default_env = EnvelopeState::new();
-    merged_env.baseline_pinned_compute_mask |= cur_env.baseline_pinned_compute_mask
-        | inc_env.baseline_pinned_compute_mask
-        | HOST_IMMUTABLE_PINNED_COMPUTE_MASK;
-    merged_env.pinned_compute_mask |= merged_env.baseline_pinned_compute_mask;
-    merged_env.pinned_aperture_mask |= cur_env.pinned_aperture_mask
-        | inc_env.pinned_aperture_mask
-        | default_env.pinned_aperture_mask;
-    merged_env.pinned_slot_mask |=
-        cur_env.pinned_slot_mask | inc_env.pinned_slot_mask | default_env.pinned_slot_mask;
-    merged_env.pinned_action_mode_mask |= cur_env.pinned_action_mode_mask
-        | inc_env.pinned_action_mode_mask
-        | default_env.pinned_action_mode_mask;
-
-    out[SNAPSHOT_SLOT_PINNED_MASK_OFFSET] |=
-        cur[SNAPSHOT_SLOT_PINNED_MASK_OFFSET] | inc[SNAPSHOT_SLOT_PINNED_MASK_OFFSET];
-    merged_spine
-        .write_unaligned_to(&mut out, SNAPSHOT_SPINE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to write merged SystemSpineState".to_string())
-        })?;
-    merged_env
-        .write_unaligned_to(&mut out, SNAPSHOT_ENVELOPE_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to write merged EnvelopeState".to_string())
-        })?;
-    winner_bounds
-        .write_unaligned_to(&mut out, SNAPSHOT_ENVELOPE_BOUNDS_PAYLOAD_OFFSET)
-        .map_err(|_| {
-            EquilibriumError::SnapshotInvalid("failed to write winner EnvelopeBounds".to_string())
-        })?;
-    Ok(out)
+    let cur_rec = RuntimeSnapshotRecord::decode_validated_default(cur).map_err(|_| {
+        EquilibriumError::SnapshotInvalid("corrupt current RuntimeSnapshotRecord".to_string())
+    })?;
+    let inc_rec = RuntimeSnapshotRecord::decode_validated_default(inc).map_err(|_| {
+        EquilibriumError::SnapshotInvalid("corrupt incoming RuntimeSnapshotRecord".to_string())
+    })?;
+    let merged = RuntimeSnapshotRecord::reconcile(&cur_rec, &inc_rec, prefer_incoming);
+    merged.to_payload_bytes().map_err(|_| {
+        EquilibriumError::SnapshotInvalid(
+            "failed to encode merged RuntimeSnapshotRecord".to_string(),
+        )
+    })
 }
 
 fn sanitize_slot_entry(mut entry: AnchorSlotEntry, cfg: EquilibriumConfig) -> AnchorSlotEntry {

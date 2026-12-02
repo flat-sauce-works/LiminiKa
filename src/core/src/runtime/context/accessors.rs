@@ -3,36 +3,42 @@
 
 //! Thin accessors, workbench slot controls, and helper methods on [`RuntimeContext`].
 
-use super::{Config, CoreStateStack, OrchestratorStatusSnapshot, Result, RuntimeContext};
+use super::{Config, OrchestratorStatusSnapshot, Result, RuntimeContext};
 use crate::drivers::{
-    AnonymousComputePool, ComputeDispatchMask, DistortionTension, EgoDifferentialNet,
-    EntropyController, EnvelopeBounds, EnvelopeFeedback, EnvelopeState, SpinePinSnapshot,
-    SystemPressureReading, SystemSpineState, TokenBypassObservation,
+    AnonymousComputePool, ComputeDispatchMask, DistortionTension, EGO_SYMMETRY_KNOWN_FLAGS,
+    EgoSymmetryConfig, EntropyController, EnvelopeBounds, EnvelopeFeedback, EnvelopeState,
+    SpinePinSnapshot, SystemPressureReading, SystemSpineState, TokenBypassObservation,
 };
+use crate::foundation::{AlignedSlice16, AlignedSliceMut16, load_q7_words_64};
+#[cfg(test)]
 use crate::foundation::{
-    AlignedSlice16, AlignedSliceMut16, SWAR_SPLAT_BYTE_64, branchless_clamp_f32,
-    branchless_flush_subnormal_f32, branchless_min_f32, branchless_q7_inhibit_words_64,
-    branchless_relu_f32, coherence_from_word_arrays_with_both_uniform_flags_64,
-    fast_inv_pos_normal_f32, is_word_array_uniform_64, load_q7_words_64,
-    swar_slerp_words_with_uniform_flag_64, swar_words_equal_64, swar_words_nonzero_64,
+    SWAR_SPLAT_BYTE_64, branchless_clamp_f32, branchless_flush_subnormal_f32, branchless_min_f32,
+    branchless_q7_inhibit_words_64, branchless_relu_f32,
+    coherence_from_word_arrays_with_both_uniform_flags_64, fast_inv_pos_normal_f32,
+    is_word_array_uniform_64, swar_slerp_words_with_uniform_flag_64, swar_words_equal_64,
+    swar_words_nonzero_64,
 };
+#[cfg(test)]
+use crate::liminal::DEFAULT_ENTROPY_EPS;
 use crate::liminal::{
-    BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT, BOUNDARY_SIGNAL_FLAG_OBSERVED,
-    BOUNDARY_SIGNAL_KNOWN_FLAGS, BoundarySignal, DEFAULT_ENTROPY_EPS, LMNK_ERR_INVALID_ARGUMENT,
-    LacunaPartition8, MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PhaseQ7,
-    RuntimeConfig,
+    BoundaryPulse, CUT_ORIGIN_FROM_BOUNDARY, CUT_PHASE_ACTIVE, CUT_PHASE_BOTTOM,
+    CUT_PHASE_CUTTABLE, CUT_PHASE_GROUNDED, CUT_REGION_EXTERIOR, CUT_REGION_INTERIOR,
+    CUT_REGION_SHARED, CUT_REGION_UNMARKED, LMNK_ERR_INVALID_ARGUMENT, Lacuna, LacunaPartition8,
+    MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, NUM_STIGMERGIC_GRANULES, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_STATIONARY_READY, PULSE_KNOWN_FLAGS,
+    PULSE_TRIGGER_ANTI_WINDUP, PULSE_TRIGGER_NONE, PhaseQ7, RuntimeConfig, branchless_select_u8,
+    pack_cut_state_code,
 };
 use crate::runtime::boundary_delta::LiminalBoundaryDelta;
-use crate::runtime::gateway::{
-    CoreLayerEvalContext, GatewayFrame, ManifoldProbeBaseline, SandboxLifecycleInput,
-};
+use crate::runtime::gateway::{CoreLayerEvalContext, ManifoldProbeBaseline, SandboxLifecycleInput};
 use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
 use crate::runtime::telemetry::{CoreTelemetryBank, CoreTelemetrySnapshot, TelemetryCapturePolicy};
 use crate::stigmergy::{
-    ContrastivePhaseBloomFilter, LedgerSlot, MAX_ATTRACTOR_PULL_FORCE, OverlapDiscoveryReport,
-    PhaseSteeringEngine, PointerTrail, SandboxLifecycleEvent, StigmergicSubstrate,
-    StigmergicThresholds, trail_phase_words_ref,
+    ContrastivePhaseBloomFilter, CorePrimitiveState, LedgerSlot, OverlapDiscoveryReport,
+    PhaseSteeringEngine, SandboxLifecycleEvent, StigmergicSubstrate, StigmergicThresholds,
 };
+#[cfg(test)]
+use crate::stigmergy::{MAX_ATTRACTOR_PULL_FORCE, PointerTrail, trail_phase_words_ref};
 
 /// Geometry and threshold parameters for [`RuntimeContext::rebind_phase_and_substrate`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,19 +60,19 @@ pub struct ContextRebindParams {
 }
 
 impl RuntimeContext {
-    /// Returns an immutable reference to the 128-byte 3-slot [`CoreStateStack`]
-    /// (`Slot 0: Liminal`, `Slot 1: Stigmergic`, `Slot 2: Ego`).
+    /// Returns an immutable reference to the 64-byte [`CorePrimitiveState`]
+    /// (`Slot 0: Liminal`, `Slot 1: Stigmergic`).
     #[inline(always)]
     #[must_use]
-    pub const fn core_layers(&self) -> &CoreStateStack {
-        &self.core_layers
+    pub const fn core_primitives(&self) -> &CorePrimitiveState {
+        &self.core_primitives
     }
 
-    /// Returns a mutable reference to the 128-byte 3-slot [`CoreStateStack`].
+    /// Returns a mutable reference to the 64-byte [`CorePrimitiveState`].
     #[inline(always)]
     #[must_use]
-    pub fn core_layers_mut(&mut self) -> &mut CoreStateStack {
-        &mut self.core_layers
+    pub fn core_primitives_mut(&mut self) -> &mut CorePrimitiveState {
+        &mut self.core_primitives
     }
 
     /// Returns an immutable reference to the latest Core Stack Slot 0 [`LiminalBoundaryDelta`].
@@ -351,57 +357,136 @@ impl RuntimeContext {
         self.envelope.reset_preserving_pin_floor();
     }
 
-    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`).
+    /// Evaluates one branchless [`EnvelopeState`] safety-envelope step in-place (`0 alloc`, `0 fdiv`),
+    /// routes any resulting contraction or breach through Level 4 anti-windup feedback, and updates
+    /// [`RuntimeContext::last_boundary_pulse`].
     #[inline(always)]
     #[must_use]
     pub fn step_envelope(
         &mut self,
         bounds: &EnvelopeBounds,
-        signal: &BoundarySignal,
+        pulse: &BoundaryPulse,
+        irreversible_intent: bool,
     ) -> EnvelopeFeedback {
-        self.envelope.step(bounds, signal)
+        let tension_before = self.distortion_tension.tension_q7.min(127);
+        let fb = self.envelope.step(bounds, pulse, irreversible_intent);
+        self.apply_envelope_anti_windup(&fb);
+        let trigger = branchless_select_u8(
+            (fb.breach_mask != 0) | (fb.contraction_q7 < 128),
+            PULSE_TRIGGER_ANTI_WINDUP,
+            PULSE_TRIGGER_NONE,
+        );
+        let mut recorded = *pulse;
+        recorded.contraction_q7 = fb.contraction_q7.min(128);
+        recorded.tension_before_q7 = tension_before;
+        recorded.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
+        recorded.trigger_code = trigger;
+        recorded.reserved = [0; 2];
+        self.last_boundary_pulse = recorded;
+        fb
     }
 
-    /// Emits a 32-byte domain-agnostic [`BoundarySignal`] summarizing this context's live
-    /// [`LacunaPartition8`], [`EnvelopeState`], dominant lane, and caller-supplied metrics.
+    /// Returns the most recent 64-byte [`BoundaryPulse`] recorded on this context.
+    #[inline(always)]
+    #[must_use]
+    pub const fn last_boundary_pulse(&self) -> &BoundaryPulse {
+        &self.last_boundary_pulse
+    }
+
+    /// Returns a mutable reference to the most recent 64-byte [`BoundaryPulse`] recorded on this context.
+    #[inline(always)]
+    #[must_use]
+    pub fn last_boundary_pulse_mut(&mut self) -> &mut BoundaryPulse {
+        &mut self.last_boundary_pulse
+    }
+
+    /// Emits a unified 64-byte [`BoundaryPulse`] summarizing this context's live
+    /// [`LacunaPartition8`], [`EnvelopeState`], [`DistortionTension`], and caller-supplied metrics
+    /// (`0 alloc`, `0 fdiv`).
     #[inline]
     #[must_use]
-    pub fn emit_boundary_signal(
+    pub fn emit_boundary_pulse(
         &self,
         pressure_q15: u16,
         chatter_q7: u8,
         epoch_id: u32,
-        flags: u8,
-    ) -> BoundarySignal {
+        extra_flags: u16,
+    ) -> BoundaryPulse {
         let clamped_pressure = pressure_q15.min(32_768);
-        let delta_q15 = clamped_pressure
-            .abs_diff(self.envelope.last_pressure_q15)
-            .min(32_768);
-        let mut sig = BoundarySignal::from_partition(
-            self.last_lacuna_partition,
-            clamped_pressure,
-            delta_q15,
-            chatter_q7,
-            epoch_id,
-        );
-        sig.contraction_q7 = self.envelope.contraction_q7;
-        sig.dominant_lane = (self.find_dominant_domain().0 as u8) & 0x07;
-        let explicit_obs = (!sig.is_fault())
-            && !self.last_lacuna_partition.is_unobserved_aperture_zero()
+        let clamped_chatter = chatter_q7.min(128);
+        let signed_delta = (i32::from(clamped_pressure)
+            - i32::from(self.envelope.last_pressure_q15))
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+
+        let part = self.last_lacuna_partition;
+        let is_fault = part.has_undefined_bottom() || part.dominant() == Lacuna::Undefined;
+        let explicit_obs = (!is_fault)
+            && !part.is_unobserved_aperture_zero()
             && self.envelope.unobserved_locked == 0
-            && (clamped_pressure > 0 || chatter_q7 > 0);
-        let obs_flag = if explicit_obs {
-            BOUNDARY_SIGNAL_FLAG_OBSERVED
+            && (clamped_pressure > 0 || clamped_chatter > 0);
+        let is_obs = (!is_fault) && (part.observed_mask != 0 || explicit_obs);
+        let is_ext = (!is_fault) && part.has_exterior_gap();
+        let is_stat = (!is_fault) && part.is_self_aligned();
+
+        let mut pulse_flags = extra_flags & PULSE_KNOWN_FLAGS;
+        if is_obs {
+            pulse_flags |= PULSE_FLAG_OBSERVED;
+        }
+        if is_fault {
+            pulse_flags |= PULSE_FLAG_FAULT;
+        }
+        if is_ext {
+            pulse_flags |= PULSE_FLAG_EXTERIOR_ALERT;
+        }
+        if is_stat {
+            pulse_flags |= PULSE_FLAG_STATIONARY_READY;
+        }
+
+        let cut_state_code = if is_fault {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_BOTTOM,
+            )
+        } else if is_ext {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_EXTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
+        } else if is_stat {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_SHARED,
+                CUT_PHASE_GROUNDED,
+            )
+        } else if is_obs {
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_INTERIOR,
+                CUT_PHASE_ACTIVE,
+            )
         } else {
-            0
+            pack_cut_state_code(
+                CUT_ORIGIN_FROM_BOUNDARY,
+                CUT_REGION_UNMARKED,
+                CUT_PHASE_CUTTABLE,
+            )
         };
-        let irrev_flag = if self.envelope.irreversible_step_lock != 0 {
-            BOUNDARY_SIGNAL_FLAG_IRREVERSIBLE_INTENT
-        } else {
-            0
-        };
-        sig.signal_flags |= (flags & BOUNDARY_SIGNAL_KNOWN_FLAGS) | obs_flag | irrev_flag;
-        sig
+
+        let mut pulse = self.last_boundary_pulse;
+        pulse.epoch_id = epoch_id;
+        pulse.pressure_q15 = clamped_pressure;
+        pulse.pressure_delta_q15 = signed_delta;
+        pulse.partition = part;
+        pulse.cut_state_code = cut_state_code;
+        pulse.attribution_tag = part.attribution_tag & 0x07;
+        pulse.contraction_q7 = self.envelope.contraction_q7.min(128);
+        pulse.chatter_q7 = clamped_chatter;
+        pulse.tension_after_q7 = self.distortion_tension.tension_q7.min(127);
+        pulse.pulse_flags = pulse_flags;
+        pulse.reserved = [0; 2];
+        pulse
     }
 
     /// Returns the most recent branchless [`LacunaPartition8`].
@@ -432,18 +517,37 @@ impl RuntimeContext {
         &mut self.distortion_tension
     }
 
-    /// Returns a shared reference to the inline [`EgoDifferentialNet`] P-Frame chain.
+    /// Returns a shared reference to the live [`EgoSymmetryConfig`] (`16 B`).
     #[inline(always)]
     #[must_use]
-    pub const fn ego_differential_net(&self) -> &EgoDifferentialNet {
-        &self.ego_differential_net
+    pub const fn ego_symmetry(&self) -> &EgoSymmetryConfig {
+        &self.ego_symmetry
     }
 
-    /// Returns a mutable reference to the inline [`EgoDifferentialNet`] P-Frame chain.
+    /// Returns a mutable reference to the live [`EgoSymmetryConfig`] (`16 B`).
     #[inline(always)]
     #[must_use]
-    pub fn ego_differential_net_mut(&mut self) -> &mut EgoDifferentialNet {
-        &mut self.ego_differential_net
+    pub fn ego_symmetry_mut(&mut self) -> &mut EgoSymmetryConfig {
+        &mut self.ego_symmetry
+    }
+
+    /// Validates and updates [`RuntimeContext::ego_symmetry`] atomically (`0 alloc`).
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] without modifying internal state if flags, Q0.7
+    /// fields (`<= 127`), or zero-reserved bytes fail validation.
+    #[inline(always)]
+    pub fn configure_ego_symmetry(&mut self, cfg: EgoSymmetryConfig) -> Result<()> {
+        if (cfg.config_flags & !EGO_SYMMETRY_KNOWN_FLAGS) != 0
+            || cfg.requested_scale_q7 > 127
+            || cfg.repulse_center_q7 > 127
+            || cfg.min_conflict_delta_q7 > 127
+            || cfg.reserved != [0; 6]
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        self.ego_symmetry = cfg;
+        Ok(())
     }
 
     /// Evaluates external `+ System` Gauge-Zero pressure and emits a pre-execution
@@ -522,13 +626,13 @@ impl RuntimeContext {
         self.telemetry.reset();
     }
 
-    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `3 + System` counters, derived
-    /// ratios, and live Core Stack Slot 0 topological state.
+    /// Computes a Lazy-Pull [`CoreTelemetrySnapshot`] combining `2 Primitives x 3 Drivers` counters,
+    /// derived ratios, and live Core Primitive topological state.
     #[inline]
     #[must_use]
     pub fn telemetry_snapshot(&self) -> CoreTelemetrySnapshot {
         self.telemetry.snapshot(
-            &self.core_layers,
+            &self.core_primitives,
             &self.last_horizon,
             self.substrate.slot_enabled_mask.count_ones() as u8,
             0,
@@ -537,7 +641,7 @@ impl RuntimeContext {
     }
 
     /// Returns a single-glance [`OrchestratorStatusSnapshot`] summarizing concrete core engines,
-    /// 3-slot core stack state, and dynamically active horizon slots.
+    /// foundational core primitives, Ego symmetry state, and dynamically active horizon slots.
     #[inline(always)]
     #[must_use]
     pub fn orchestrator_status(&self) -> OrchestratorStatusSnapshot {
@@ -550,10 +654,11 @@ impl RuntimeContext {
             slot_pinned_mask: self.substrate.slot_pinned_mask,
             slot_repulsion_mask: self.substrate.slot_repulsion_mask,
             slot_sandbox_mask: self.substrate.slot_sandbox_mask,
-            liminal_threshold_mask: self.core_layers.liminal.active_aperture_mask,
-            stigmergic_overlap_core_mask: self.core_layers.stigmergy.overlap_mask,
-            ego_active: self.core_layers.ego.is_active(),
-            ego_intervention_epochs: self.core_layers.ego.intervention_epochs,
+            liminal_threshold_mask: self.core_primitives.liminal.active_aperture_mask,
+            stigmergic_overlap_core_mask: self.core_primitives.stigmergy.overlap_mask,
+            ego_active: self.ego_symmetry.is_enabled(),
+            ego_intervention_epochs: u32::try_from(self.telemetry.ego.intervention_count)
+                .unwrap_or(u32::MAX),
             stationary_shortcut_ready: self.last_boundary_delta.stationary_shortcut_ready != 0,
             active_horizon_slots_mask: self.active_horizon_slots_mask,
             unstable_dwell_steps: self.horizon_dwell.unstable_dwell_steps,
@@ -756,16 +861,14 @@ impl RuntimeContext {
             baseline_entropy,
         } = params;
         if substrate_capacity == 0
+            || !super::is_valid_runtime_geometry(head_dim, num_heads, rotary_dim, rope_layout, 32)
             || head_dim > u16::MAX as u32
             || num_heads > u16::MAX as u32
-            || rotary_dim > head_dim
-            || (rotary_dim & 1) != 0
-            || rope_layout > 1
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
         thresholds.validate()?;
-        let new_phase_steering = PhaseSteeringEngine::new(head_dim, num_heads)?;
+        let new_phase_steering = PhaseSteeringEngine::new_or_disabled(head_dim, num_heads)?;
         self.raw_config.head_dim = head_dim;
         self.raw_config.num_heads = num_heads;
         self.raw_config.rotary_dim = rotary_dim;
@@ -791,22 +894,20 @@ impl RuntimeContext {
         Ok(())
     }
 
-    /// Builds a read-only [`CoreLayerEvalContext`] when Core Stack Slot 0 or Slot 2 is active.
+    /// Builds a read-only [`CoreLayerEvalContext`] when Core Primitive Slot 0 has adapted.
     #[inline]
     #[must_use]
     pub fn build_core_layer_eval_context(&self) -> Option<CoreLayerEvalContext<'_>> {
-        (self.core_layers.liminal.adaptation_epochs > 0 || self.core_layers.ego.is_active())
-            .then_some(CoreLayerEvalContext {
-                stack: &self.core_layers,
-                delta: &self.last_boundary_delta,
-                horizon: &self.last_horizon,
-                overlap: &self.last_overlap_report,
-                derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
-                lacuna_partition: Some(&self.last_lacuna_partition),
-                envelope: Some(&self.envelope),
-                ego_net: Some(&self.ego_differential_net),
-                tension: Some(&self.distortion_tension),
-            })
+        (self.core_primitives.liminal.adaptation_epochs > 0).then_some(CoreLayerEvalContext {
+            primitives: &self.core_primitives,
+            delta: &self.last_boundary_delta,
+            horizon: &self.last_horizon,
+            overlap: &self.last_overlap_report,
+            derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
+            lacuna_partition: Some(&self.last_lacuna_partition),
+            envelope: Some(&self.envelope),
+            tension: Some(&self.distortion_tension),
+        })
     }
 
     /// Returns a field-disjoint split borrow pairing an optional read-only [`CoreLayerEvalContext`],
@@ -820,19 +921,17 @@ impl RuntimeContext {
         &ManifoldProbeBaseline,
         &mut StigmergicSubstrate,
     ) {
-        let core_ctx = (self.core_layers.liminal.adaptation_epochs > 0
-            || self.core_layers.ego.is_active())
-        .then_some(CoreLayerEvalContext {
-            stack: &self.core_layers,
-            delta: &self.last_boundary_delta,
-            horizon: &self.last_horizon,
-            overlap: &self.last_overlap_report,
-            derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
-            lacuna_partition: Some(&self.last_lacuna_partition),
-            envelope: Some(&self.envelope),
-            ego_net: Some(&self.ego_differential_net),
-            tension: Some(&self.distortion_tension),
-        });
+        let core_ctx =
+            (self.core_primitives.liminal.adaptation_epochs > 0).then_some(CoreLayerEvalContext {
+                primitives: &self.core_primitives,
+                delta: &self.last_boundary_delta,
+                horizon: &self.last_horizon,
+                overlap: &self.last_overlap_report,
+                derivative_alpha_q7: self.telemetry.derivative_alpha_q7(),
+                lacuna_partition: Some(&self.last_lacuna_partition),
+                envelope: Some(&self.envelope),
+                tension: Some(&self.distortion_tension),
+            });
         (core_ctx, &self.probe_baseline, &mut self.substrate)
     }
 
@@ -860,29 +959,6 @@ impl RuntimeContext {
             self.telemetry.record_whole_token_bypass();
         }
         veto
-    }
-
-    /// Evaluates the embedded [`EgoDifferentialNet`] P-Frame chain against current core state,
-    /// mutates `frame` in-place, and records matched activations.
-    #[inline]
-    pub fn evaluate_ego_pframe_chain_mut(&mut self, frame: &mut GatewayFrame) -> (u8, u8, u8) {
-        let (d_norm, hops, matched_mask) = self
-            .ego_differential_net
-            .evaluate_pframe_chain_with_mask_branchless(
-                &self.core_layers.ego,
-                &self.envelope,
-                &self.last_lacuna_partition,
-                &self.core_layers.stigmergy,
-                &self.distortion_tension,
-                frame,
-            );
-        self.ego_differential_net.last_delta_norm_q7 = d_norm;
-        self.ego_differential_net.last_hops_traversed = hops;
-        if hops > 0 {
-            self.ego_differential_net
-                .record_matched_activations(matched_mask);
-        }
-        (d_norm, hops, matched_mask)
     }
 
     /// Advances the isolated exterior-only sandbox workbench lifecycle in [`StigmergicSubstrate`]
@@ -936,6 +1012,7 @@ impl RuntimeContext {
     /// Evaluates the multi-domain attractor superposition plus `self.substrate.slot_phase_bank`
     /// directly in 8 register-resident `u64` SWAR words (`0` intermediate 64-byte stack buffers
     /// or store-reload round-trips).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn evaluate_multi_domain_superposition_words(

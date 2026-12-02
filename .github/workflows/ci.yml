@@ -27,7 +27,7 @@ env:
 
 jobs:
   # =========================================================================
-  # 1. PATH CHANGED DETECTION
+  # 1. PATH CHANGE DETECTION
   # =========================================================================
   changes:
     name: Detect Changed Paths
@@ -40,22 +40,21 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
       dsl: ${{ steps.filter.outputs.dsl }}
-      license: ${{ steps.filter.outputs.license }}
+      hygiene: ${{ steps.filter.outputs.hygiene }}
       meta: ${{ steps.filter.outputs.meta }}
       docs: ${{ steps.filter.outputs.docs }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref }}
+        uses: actions/checkout@v6
 
       - name: Filter path changes
         id: filter
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           filters: |
             cpp:
               - 'include/**'
+              - 'src/liminal/**'
               - 'src/core/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -103,7 +102,7 @@ jobs:
               - 'tests/dsl/**'
               - '**/*.lmnk'
               - '.github/workflows/**'
-            license:
+            hygiene:
               - 'Cargo.toml'
               - '**/Cargo.toml'
               - 'Cargo.lock'
@@ -137,136 +136,10 @@ jobs:
               - '.github/workflows/**'
 
   # =========================================================================
-  # 2. CONDITIONAL AUTO-FORMAT & LF NORMALIZATION BEFORE TESTING
+  # 2A. LAYER 1: LICENSE & IP GATE (SOLE MANDATORY BOUNDARY — ALWAYS RUNS)
   # =========================================================================
-  auto-format:
-    name: Auto-Format & Normalize Line Endings
-    needs: changes
-    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && github.actor != 'github-actions[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    outputs:
-      formatted_sha: ${{ steps.record_sha.outputs.sha }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
-
-      - name: Record base commit SHA
-        id: base_sha
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Normalize tracked text files to LF
-        run: |
-          python3 - << 'PY'
-          import pathlib
-          import subprocess
-
-          raw_list = subprocess.check_output(["git", "ls-files", "-z"])
-          converted = 0
-          for entry in raw_list.split(b"\0"):
-              if not entry:
-                  continue
-              rel = entry.decode("utf-8")
-              p = pathlib.Path(rel)
-              if p.suffix.lower() in {".bat", ".cmd"} or not p.is_file():
-                  continue
-              data = p.read_bytes()
-              if b"\x00" in data or b"\r\n" not in data:
-                  continue
-              p.write_bytes(data.replace(b"\r\n", b"\n"))
-              converted += 1
-          print(f"Normalized {converted} tracked text file(s) from CRLF to LF.")
-          PY
-          git add --renormalize .
-
-      - name: Install Rust toolchain (if Rust changed)
-        if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Format Rust codebase & sync Cargo.lock
-        if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-        run: |
-          cargo fmt --all
-          if [ -f "examples/candle_eval/Cargo.toml" ]; then
-            cargo fmt --manifest-path examples/candle_eval/Cargo.toml
-          fi
-          if [ -d "fuzz/fuzz_targets" ]; then
-            rustfmt --edition 2024 fuzz/fuzz_targets/*.rs
-          fi
-          if [ -f "Cargo.toml" ]; then
-            cargo update --workspace --offline 2>/dev/null || true
-          fi
-          if [ -f "examples/candle_eval/Cargo.toml" ]; then
-            cargo update --manifest-path examples/candle_eval/Cargo.toml --workspace --offline 2>/dev/null || true
-          fi
-
-      - name: Format C/C++ codebase
-        if: ${{ needs.changes.outputs.cpp == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-        run: |
-          if ! command -v clang-format >/dev/null 2>&1; then
-            if ! sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update; then
-              if [ -f /etc/apt/apt-mirrors.txt ]; then
-                printf 'https://archive.ubuntu.com/ubuntu\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null || true
-              fi
-              sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update || true
-            fi
-            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
-          fi
-          CLANG_FORMAT_BIN=$(command -v clang-format || command -v clang-format-21 || command -v clang-format-20 || command -v clang-format-19 || command -v clang-format-18 || find /usr/lib/llvm-* -name clang-format -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -n "$CLANG_FORMAT_BIN" ]; then
-            EXCLUDE_ARGS=( \( -name target -o -name "build*" -o -name "cmake-build*" -o -name _build -o -name .git -o -name .cargo -o -name .venv -o -name .scratch -o -name node_modules -o -name vendor -o -name third_party -o -name 3rdparty -o -name __pycache__ -o -name .cache -o -name models -o -name containers \) )
-            find . "${EXCLUDE_ARGS[@]}" -prune -o \( \
-              -name "*.h" -o -name "*.hpp" -o -name "*.inl" -o \
-              -name "*.c" -o -name "*.cpp" -o -name "*.cc" -o -name "*.cxx" \
-            \) -type f -size +0c ! -name ".gitkeep" -exec "$CLANG_FORMAT_BIN" -i {} + 2>/dev/null || true
-          fi
-
-      - name: Format Python codebase
-        if: ${{ needs.changes.outputs.python == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
-        run: |
-          if ! command -v autopep8 >/dev/null 2>&1; then
-            python3 -m pip install --quiet --retries 1 --timeout 10 autopep8 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 autopep8 2>/dev/null || true
-          fi
-          if command -v autopep8 >/dev/null 2>&1; then
-            EXCLUDE_ARGS=( \( -name target -o -name "build*" -o -name "cmake-build*" -o -name _build -o -name .git -o -name .cargo -o -name .venv -o -name .scratch -o -name node_modules -o -name vendor -o -name third_party -o -name 3rdparty -o -name __pycache__ -o -name .cache -o -name models -o -name containers \) )
-            find . "${EXCLUDE_ARGS[@]}" -prune -o -name "*.py" -type f -size +0c -exec autopep8 --in-place --max-line-length 120 {} + 2>/dev/null || true
-          fi
-
-      - name: Commit formatting changes if needed
-        id: auto_commit
-        uses: stefanzweifel/git-auto-commit-action@v5
-        continue-on-error: true
-        with:
-          commit_message: "style(ci): auto-format and normalize line endings before testing [skip ci]"
-          commit_user_name: "github-actions[bot]"
-          commit_user_email: "github-actions[bot]@users.noreply.github.com"
-
-      - name: Record formatted commit SHA
-        id: record_sha
-        run: |
-          NEW_SHA=$(git rev-parse HEAD)
-          if [ "${{ steps.auto_commit.outcome }}" = "success" ] && [ "$NEW_SHA" != "${{ steps.base_sha.outputs.sha }}" ]; then
-            echo "sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
-          else
-            echo "sha=" >> "$GITHUB_OUTPUT"
-          fi
-
-  # =========================================================================
-  # 3. LICENSE & DEPENDENCY SAFETY CHECK (STRICT PERMISSIVE GUARANTEE)
-  # =========================================================================
-  license-safety-check:
-    name: License & Dependency Safety
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.license == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+  license-ip-gate:
+    name: License & IP Gate (Mandatory)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -274,9 +147,50 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run cargo-deny check (Licenses, Bans, Sources)
+        run: |
+          if [ -f "deny.toml" ]; then
+            cargo deny check licenses bans sources
+          else
+            echo "No deny.toml found; skipping cargo-deny check."
+          fi
+
+      - name: Scan Copyleft & Non-Permissive License Keywords
+        run: |
+          echo "Scanning codebase for strict permissive compliance (blocking Copyleft/Non-Commercial)..."
+          FORBIDDEN_PATTERNS="GPL-1.0|GPL-2.0|GPL-3.0|LGPL-2.1|LGPL-3.0|AGPL-3.0|SSPL-1.0|CC-BY-NC|MPL-1.1|MPL-2.0|EPL-1.0|EPL-2.0|CDDL-1.0|EUPL-1.1|EUPL-1.2|PolyForm|CPAL-1.0|Watcom-1.0"
+          FOUND_VIOLATIONS=$(git ls-files -z -- ':!deny.toml' ':!.github/workflows/ci.yml' ':!*.md' | xargs -0 -r grep -I -E -H -n "$FORBIDDEN_PATTERNS" 2>/dev/null || true)
+
+          if [ -n "$FOUND_VIOLATIONS" ]; then
+            echo "Error: Copyleft or non-permissive license keywords detected in codebase:"
+            echo "$FOUND_VIOLATIONS"
+            exit 1
+          fi
+          echo "No non-permissive license keywords detected."
+
+  # =========================================================================
+  # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK
+  # =========================================================================
+  hygiene-and-arch-check:
+    name: Hygiene, Version Parity & Architecture
+    needs: changes
+    if: ${{ needs.changes.outputs.hygiene == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -285,31 +199,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: xtask-linux
-
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
-
-      - name: Run cargo-deny check (Licenses, Bans, Advisories, Sources)
-        run: |
-          if [ -f "deny.toml" ]; then
-            cargo deny check
-          else
-            echo "No deny.toml found; skipping cargo-deny check."
-          fi
-
-      - name: Scan Copyleft & Non-Permissive License Keywords
-        run: |
-          echo "Scanning codebase for strict permissive compliance (blocking Copyleft/Non-Commercial)..."
-          EXCLUDE_ARGS=( \( -name target -o -name "build*" -o -name "cmake-build*" -o -name _build -o -name .git -o -name .cargo -o -name .venv -o -name .scratch -o -name node_modules -o -name vendor -o -name third_party -o -name 3rdparty -o -name __pycache__ -o -name .cache -o -name models -o -name containers \) )
-          FORBIDDEN_PATTERNS="GPL-1.0|GPL-2.0|GPL-3.0|LGPL-2.1|LGPL-3.0|AGPL-3.0|SSPL-1.0|CC-BY-NC|MPL-1.1|MPL-2.0|EPL-1.0|EPL-2.0|CDDL-1.0|EUPL-1.1|EUPL-1.2|PolyForm|CPAL-1.0|Watcom-1.0"
-          FOUND_VIOLATIONS=$(find . "${EXCLUDE_ARGS[@]}" -prune -o -type f -size +0c ! -name "deny.toml" ! -name "ci.yml" ! -name "*.md" -exec grep -E -H -n "$FORBIDDEN_PATTERNS" {} + 2>/dev/null || true)
-
-          if [ -n "$FOUND_VIOLATIONS" ]; then
-            echo "Error: Copyleft or non-permissive license keywords detected in codebase:"
-            echo "$FOUND_VIOLATIONS"
-            exit 1
-          fi
-          echo "No non-permissive license keywords detected."
 
       - name: Verify Index LF Line Endings (No i/crlf)
         run: |
@@ -336,62 +225,10 @@ jobs:
           print("All tracked non-batch files have LF line endings in the git index.")
           PY
 
-      - name: Verify Mandatory Two-Line File Headers & SPDX Compliance
-        run: |
-          python3 - << 'PY'
-          import pathlib
-          import sys
+      - name: Verify Working-Tree LF & Two-Line SPDX Headers (xtask SSOT)
+        run: cargo run --locked -p xtask -- --fix --check
 
-          exclude = {
-              "target", "build", "cmake-build", "_build", ".git", ".cargo",
-              ".venv", ".scratch", "node_modules", "vendor", "third_party", "3rdparty",
-              "__pycache__", ".cache", "models", "containers",
-              ".agent", ".agents", ".antigravity", ".gemini", ".idx", ".vscode", ".idea",
-          }
-          slash_exts = {
-              ".rs", ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".inl",
-              ".cu", ".cuh", ".metal", ".mm", ".comp", ".vert", ".frag",
-              ".glsl", ".hlsl", ".wgsl", ".slang", ".hip", ".cl", ".lmnk",
-          }
-          hash_exts = {".py", ".sh", ".cmake", ".yml", ".yaml"}
-          hash_names = {
-              "Cargo.toml", "CMakeLists.txt", "deny.toml",
-              ".clang-format", ".editorconfig", ".gitignore", ".gitattributes",
-          }
-
-          missing_header = []
-          missing_spdx = []
-
-          for p in sorted(pathlib.Path(".").rglob("*")):
-              if not p.is_file() or any(part in exclude or part.startswith("build-") or part.startswith("cmake-build") for part in p.parts):
-                  continue
-              if p.name == ".gitkeep" or p.stat().st_size == 0:
-                  continue
-              if p.suffix in slash_exts:
-                  prefix = "//"
-              elif p.suffix in hash_exts or p.name in hash_names:
-                  prefix = "#"
-              else:
-                  continue
-
-              lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-              rel = p.as_posix()
-              expected_line1 = f"{prefix} name: {rel}"
-              if not lines or lines[0].rstrip() != expected_line1:
-                  missing_header.append(f"{rel} (got {lines[0]!r}, expected {expected_line1!r})" if lines else rel)
-              if len(lines) < 2 or "SPDX-License-Identifier: MIT OR Apache-2.0" not in lines[1]:
-                  missing_spdx.append(rel)
-
-          if missing_header or missing_spdx:
-              if missing_header:
-                  print("Error: Missing or mismatched line-1 file header:", *missing_header, sep="\n  ")
-              if missing_spdx:
-                  print("Error: Missing SPDX header on line 2:", *missing_spdx, sep="\n  ")
-              sys.exit(1)
-          print("All source and config files passed two-line header and SPDX checks.")
-          PY
-
-      - name: Verify Cross-File Version & C-ABI Constant Parity
+      - name: Verify Multi-Workspace & CMake Version String Parity
         run: |
           python3 - << 'PY'
           import pathlib
@@ -409,57 +246,42 @@ jobs:
               return m
 
           ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("Cargo.toml"), "Cargo.toml version").group(1)
+          core_liminal_ver = must_match(
+              r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/core/Cargo.toml"),
+              "src/core/Cargo.toml liminika-liminal version",
+          ).group(1)
           candle_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("examples/candle_eval/Cargo.toml"), "examples/candle_eval/Cargo.toml version").group(1)
           fuzz_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("fuzz/Cargo.toml"), "fuzz/Cargo.toml version").group(1)
           root_cmake = must_match(r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)', read("CMakeLists.txt"), "CMakeLists.txt project VERSION").group(1)
-
-          types_h = read("include/liminika/lmnk_types.h")
+          c_str = must_match(r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"', read("include/liminika/lmnk_types.h"), "lmnk_types.h STRING").group(1)
           abi_h = read("include/liminika/lmnk_abi.h")
-          c_maj = int(must_match(r'#define\s+LMNK_ABI_VERSION_MAJOR\s+(\d+)U', types_h, "lmnk_types.h MAJOR").group(1))
-          c_min = int(must_match(r'#define\s+LMNK_ABI_VERSION_MINOR\s+(\d+)U', types_h, "lmnk_types.h MINOR").group(1))
-          c_pat = int(must_match(r'#define\s+LMNK_ABI_VERSION_PATCH\s+(\d+)U', types_h, "lmnk_types.h PATCH").group(1))
-          c_str = must_match(r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"', types_h, "lmnk_types.h STRING").group(1)
-          c_anchor_hex = int(must_match(r'#define\s+LMNK_PHASE_ANCHOR_VERSION\s+(0x[0-9A-Fa-f]+)U?', types_h, "lmnk_types.h LMNK_PHASE_ANCHOR_VERSION").group(1), 16)
-
-          constants_rs = read("src/core/src/liminal/constants.rs")
-          r_maj = int(must_match(r'pub\s+const\s+LMNK_ABI_VERSION_MAJOR:\s*u32\s*=\s*(\d+)', constants_rs, "liminal/constants.rs MAJOR").group(1))
-          r_min = int(must_match(r'pub\s+const\s+LMNK_ABI_VERSION_MINOR:\s*u32\s*=\s*(\d+)', constants_rs, "liminal/constants.rs MINOR").group(1))
-          r_pat = int(must_match(r'pub\s+const\s+LMNK_ABI_VERSION_PATCH:\s*u32\s*=\s*(\d+)', constants_rs, "liminal/constants.rs PATCH").group(1))
-          r_cstr = must_match(r'pub\s+const\s+LMNK_ABI_VERSION_CSTR:[^=]*=\s*c"([^"]+)"', constants_rs, "liminal/constants.rs CSTR").group(1)
-          abi_types_rs = read("src/core/src/runtime/abi/types.rs")
-
-          parts = tuple(int(x) for x in ver.split("."))
-          expected_hex = (parts[0] << 16) | (parts[1] << 8) | parts[2]
 
           checks = [
+              ("src/core/Cargo.toml liminika-liminal", core_liminal_ver == ver),
               ("examples/candle_eval/Cargo.toml", candle_ver == ver),
               ("fuzz/Cargo.toml", fuzz_ver == ver),
               ("CMakeLists.txt", root_cmake == ver),
-              ("lmnk_types.h tuple", (c_maj, c_min, c_pat) == parts),
-              ("lmnk_types.h string", c_str == ver),
-              ("lmnk_types.h anchor hex", c_anchor_hex == expected_hex),
+              ("lmnk_types.h version string", c_str == ver),
               ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
-              ("liminal/constants.rs tuple", (r_maj, r_min, r_pat) == parts),
-              ("liminal/constants.rs cstr", r_cstr == ver),
-              ("runtime/abi/types.rs re-export", "LMNK_ABI_VERSION_MAJOR" in abi_types_rs and "LMNK_ABI_VERSION_CSTR" in abi_types_rs),
           ]
           failed = [name for name, ok in checks if not ok]
           if failed:
               print("Version parity check failed:", failed)
               sys.exit(1)
-          print(f"All manifests, C headers, CMake files, and Rust ABI constants match version {ver} ({hex(expected_hex)}).")
+          print(f"All workspace manifests, CMake project, and public C headers match version {ver}.")
           PY
 
-      - name: Verify 5-Layer Unidirectional DAG, Driver Isolation & Axiom Orthogonality
-        run: cargo xtask --check
+      - name: Verify 5-Layer DAG, Driver Isolation & C-ABI Constant Parity
+        run: cargo run --locked -p xtask -- --check
 
   # =========================================================================
-  # 4. C/C++ FFI & CTEST BUILD MATRIX
+  # 3. C/C++ FFI & CTEST BUILD MATRIX
   # =========================================================================
   cpp-build-matrix:
     name: C/C++ FFI & CTest Matrix (${{ matrix.os }})
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.cpp == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.cpp == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
@@ -471,25 +293,59 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
-      - name: Setup MSVC Developer Command Prompt (Windows)
+      - name: Setup MSVC Developer Environment (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ tools not found via vswhere.exe" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $envLines = cmd.exe /d /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($line in $envLines) {
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $name = $line.Substring(0, $eq)
+            $val = $line.Substring($eq + 1)
+            $key = $name.ToUpperInvariant()
+            if ($key -eq 'PATH') {
+              $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+              foreach ($p in ($before['PATH'] -split ';')) { if ($p) { [void]$beforeSet.Add($p) } }
+              foreach ($p in ($val -split ';')) {
+                if ($p -and -not $beforeSet.Contains($p)) {
+                  Add-Content -Path $env:GITHUB_PATH -Value $p
+                }
+              }
+            } elseif (-not $before.ContainsKey($key) -or $before[$key] -ne $val) {
+              if ($val -notmatch '[\r\n]') {
+                Add-Content -Path $env:GITHUB_ENV -Value "$name=$val"
+              }
+            }
+          }
 
       - name: Install Build Dependencies & Cache Tools (Linux)
         if: runner.os == 'Linux'
         run: |
-          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v clang >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
+          PKGS=()
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
+          command -v clang >/dev/null 2>&1 || PKGS+=(clang)
+          command -v clang-format >/dev/null 2>&1 || PKGS+=(clang-format)
+          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
+          if [ "${#PKGS[@]}" -gt 0 ]; then
             if ! sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update; then
               if [ -f /etc/apt/apt-mirrors.txt ]; then
                 printf 'https://archive.ubuntu.com/ubuntu\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null || true
               fi
               sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update || true
             fi
-            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y ninja-build clang clang-format cmake ccache || true
+            sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y "${PKGS[@]}" || true
           fi
           if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
             python3 -m pip install --quiet --retries 1 --timeout 10 cmake ninja 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 cmake ninja 2>/dev/null || true
@@ -498,8 +354,12 @@ jobs:
       - name: Install Build Dependencies & Cache Tools (macOS)
         if: runner.os == 'macOS'
         run: |
-          if ! command -v ninja >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1 || ! command -v clang-format >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja cmake ccache clang-format || true
+          PKGS=()
+          command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
+          command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
+          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${PKGS[@]}" || true
           fi
 
       - name: Install Build Dependencies & Cache Tools (Windows)
@@ -511,6 +371,17 @@ jobs:
           if [ "${#PKGS[@]}" -gt 0 ]; then
             choco install "${PKGS[@]}" --no-progress || true
           fi
+
+      - name: Verify C/C++ Formatting (Linux clang-format)
+        if: runner.os == 'Linux'
+        run: |
+          CLANG_FORMAT_BIN=$(command -v clang-format || command -v clang-format-21 || command -v clang-format-20 || command -v clang-format-19 || command -v clang-format-18 || find /usr/lib/llvm-* -name clang-format -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$CLANG_FORMAT_BIN" ]; then
+            echo "Error: clang-format not found on Linux runner."
+            exit 1
+          fi
+          echo "Checking C/C++ formatting with $("$CLANG_FORMAT_BIN" --version)..."
+          git ls-files -z -- '*.h' '*.hpp' '*.inl' '*.c' '*.cpp' '*.cc' '*.cxx' | xargs -0 -r "$CLANG_FORMAT_BIN" --dry-run --Werror -style=file
 
       - name: Setup Compiler Cache
         if: runner.os != 'Linux' || hashFiles('/usr/bin/ccache', '/usr/local/bin/ccache') != ''
@@ -555,10 +426,10 @@ jobs:
           for header in $HEADERS; do
             if [[ "$header" == *.h ]]; then
               echo "Validating strict C11 inclusion for $header with $C_CC..."
-              "$C_CC" -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c "$header"
+              "$C_CC" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wstrict-prototypes -Werror -Iinclude -fsyntax-only -x c "$header"
             fi
             echo "Validating strict C++20 inclusion for $header with $CXX_CC..."
-            "$CXX_CC" -std=c++20 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c++ "$header"
+            "$CXX_CC" -std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Werror -Iinclude -fsyntax-only -x c++ "$header"
           done
 
       - name: Verify C-ABI Header Self-Containment & Layout Static Assertions (Windows C11 & C++20)
@@ -687,9 +558,15 @@ jobs:
       - name: Build & Run C/C++ Smoke Tests with ASan + UBSan (Linux)
         if: runner.os == 'Linux'
         run: |
-          cmake -B build-asan -S . -GNinja \
+          CMAKE_EXTRA_ARGS=()
+          if command -v ccache >/dev/null 2>&1; then
+            CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+          fi
+          cmake -B build-asan -S . -GNinja "${CMAKE_EXTRA_ARGS[@]}" \
             -DLIMINIKA_ENABLE_AVX2=ON \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \
+            -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g" \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           cmake --build build-asan --parallel
@@ -697,12 +574,12 @@ jobs:
           ctest --test-dir build-asan --output-on-failure --no-tests=error
 
   # =========================================================================
-  # 5. RUST WORKSPACE CHECK & TEST MATRIX
+  # 4. RUST WORKSPACE CHECK & TEST MATRIX
   # =========================================================================
   rust-check-matrix:
     name: Rust Workspace (${{ matrix.os }})
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:
@@ -714,13 +591,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
-      - name: Setup MSVC Developer Command Prompt (Windows)
+      - name: Setup MSVC Developer Environment (Windows)
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ tools not found via vswhere.exe" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $envLines = cmd.exe /d /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($line in $envLines) {
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $name = $line.Substring(0, $eq)
+            $val = $line.Substring($eq + 1)
+            $key = $name.ToUpperInvariant()
+            if ($key -eq 'PATH') {
+              $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+              foreach ($p in ($before['PATH'] -split ';')) { if ($p) { [void]$beforeSet.Add($p) } }
+              foreach ($p in ($val -split ';')) {
+                if ($p -and -not $beforeSet.Contains($p)) {
+                  Add-Content -Path $env:GITHUB_PATH -Value $p
+                }
+              }
+            } elseif (-not $before.ContainsKey($key) -or $before[$key] -ne $val) {
+              if ($val -notmatch '[\r\n]') {
+                Add-Content -Path $env:GITHUB_ENV -Value "$name=$val"
+              }
+            }
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -748,16 +653,24 @@ jobs:
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
           fi
 
-      - name: Run cargo check/clippy (no_std core, default, and all-features) (Unix)
+      - name: Verify wasm32-unknown-unknown no_std build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+
+      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Unix)
         if: runner.os != 'Windows'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked >/dev/null
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run cargo check/clippy (no_std core, default, and all-features) (Windows)
+      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -766,6 +679,8 @@ jobs:
           cargo metadata --format-version 1 --locked > $null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -825,12 +740,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # =========================================================================
-  # 5B. MIRI UNDEFINED BEHAVIOR VERIFICATION (PINNED NIGHTLY)
+  # 4B. MIRI UNDEFINED BEHAVIOR VERIFICATION (PINNED NIGHTLY)
   # =========================================================================
   miri:
     name: Miri UB Verification (liminika-core & dsl)
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -838,9 +753,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Install pinned nightly Rust toolchain with Miri
         uses: dtolnay/rust-toolchain@master
@@ -854,18 +767,19 @@ jobs:
           key: miri-linux-nightly-2026-11-20
 
       - name: Cache Miri sysroot
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/miri
           key: miri-sysroot-${{ runner.os }}-nightly-2026-11-20-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             miri-sysroot-${{ runner.os }}-nightly-2026-11-20-
 
-      - name: Run Miri on liminika-core and liminika-dsl
+      - name: Run Miri on liminika-liminal, liminika-core, liminika-dsl, and path_guard
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
         run: |
           cargo miri setup
+          cargo miri test --locked -p liminika-liminal --lib
           cargo miri test --locked -p liminika-core --lib
           cargo miri test --locked -p liminika-core --test test_abi_layout
           cargo miri test --locked -p liminika-core --test test_zero_alloc
@@ -874,12 +788,12 @@ jobs:
           cargo miri test --locked -p liminika-adapter --lib -- host::path_guard
 
   # =========================================================================
-  # 5C. MSRV VERIFICATION (RUST 1.100.0)
+  # 4C. MSRV VERIFICATION (RUST 1.100.0)
   # =========================================================================
   msrv-check:
     name: MSRV 1.100.0 Verification (Workspace & no_std core)
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -887,9 +801,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Install MSRV Rust toolchain (1.100.0)
         uses: dtolnay/rust-toolchain@master
@@ -901,19 +813,20 @@ jobs:
         with:
           key: msrv-1.100.0-linux
 
-      - name: Verify MSRV 1.100.0 across no_std core and full workspace
+      - name: Verify MSRV 1.100.0 across no_std liminal/core and full workspace
         run: |
-          cargo rustc -j 1 --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
-          cargo check -j 1 --locked --workspace --all-targets
-          cargo check -j 1 --locked --workspace --all-targets --all-features
+          cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo check --locked --workspace --all-targets
+          cargo check --locked --workspace --all-targets --all-features
 
   # =========================================================================
-  # 6. DSL SPEC & EXAMPLES VALIDATION
+  # 5. DSL SPEC, EXAMPLES & PACKAGE E2E VALIDATION
   # =========================================================================
   dsl-validation:
     name: Validate DSL Spec & Examples
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.dsl == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.dsl == 'true' || needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -921,37 +834,46 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Enable Rust caching
         uses: Swatinem/rust-cache@v2
+        with:
+          key: dsl-validation-linux
 
-      - name: Test DSL crate & Validate Example DSL files
+      - name: Test DSL crate, Validate Example DSL files & Run Composite Pack E2E
         run: |
           cargo test --locked -p liminika-dsl
-          EXCLUDE_ARGS=( \( -name target -o -name "build*" -o -name "cmake-build*" -o -name _build -o -name .git -o -name .cargo -o -name .venv -o -name .scratch -o -name node_modules -o -name vendor -o -name third_party -o -name 3rdparty -o -name __pycache__ -o -name .cache -o -name models -o -name containers \) )
-          DSL_FILES=$(find . "${EXCLUDE_ARGS[@]}" -prune -o -name "*.lmnk" -type f -print)
-          if [ -z "$DSL_FILES" ]; then
+          mapfile -t DSL_FILES < <(git ls-files '*.lmnk')
+          if [ "${#DSL_FILES[@]}" -eq 0 ]; then
             echo "Error: No .lmnk DSL files found to validate."
             exit 1
           fi
-          for file in $DSL_FILES; do
+          for file in "${DSL_FILES[@]}"; do
             echo "Checking $file..."
             cargo run --locked -p liminika-cli -- check "$file"
           done
 
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          TMP_PACK="$TMP_DIR/composite_demo.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk "$TMP_PACK" --hash-only 2>/dev/null; then
+            echo "Error: pack without --detach-local unexpectedly accepted a DSL containing a local space."
+            exit 1
+          fi
+          cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk "$TMP_PACK" --detach-local --hash-only
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK" --require-hash
+
   # =========================================================================
-  # 7. PYTHON SCRIPT SYNTAX & CLI VERIFICATION
+  # 6. PYTHON SCRIPT SYNTAX & CLI VERIFICATION
   # =========================================================================
   python-check:
     name: Python Script Syntax Verification
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.python == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -959,22 +881,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Verify Python Syntax, CLI Smoke Checks & Unit Tests
         run: |
           echo "Verifying Python syntax..."
-          EXCLUDE_ARGS=( \( -name target -o -name "build*" -o -name "cmake-build*" -o -name _build -o -name .git -o -name .cargo -o -name .venv -o -name .scratch -o -name node_modules -o -name vendor -o -name third_party -o -name 3rdparty -o -name __pycache__ -o -name .cache -o -name models -o -name containers \) )
-          PY_FILES=$(find . "${EXCLUDE_ARGS[@]}" -prune -o -name "*.py" -type f -print 2>/dev/null || true)
-          if [ -n "$PY_FILES" ]; then
-            echo "$PY_FILES" | xargs python -m py_compile
+          mapfile -t PY_FILES < <(git ls-files '*.py')
+          if [ "${#PY_FILES[@]}" -gt 0 ]; then
+            python -m py_compile "${PY_FILES[@]}"
             echo "All Python scripts passed syntax validation."
           fi
 
@@ -994,12 +913,12 @@ jobs:
           fi
 
   # =========================================================================
-  # 8. META & CITATION VALIDATION
+  # 7. META & CITATION VALIDATION
   # =========================================================================
   meta-citation-check:
     name: Validate Meta & Citation Files
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.meta == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.meta == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1007,12 +926,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -1022,12 +939,12 @@ jobs:
           cffconvert --validate
 
   # =========================================================================
-  # 9. DOCUMENTATION INTEGRITY & LINK CHECK
+  # 8. DOCUMENTATION INTEGRITY & LINK CHECK
   # =========================================================================
   docs-check:
     name: Documentation Integrity & Link Check
-    needs: [changes, auto-format]
-    if: ${{ always() && !cancelled() && needs.changes.result == 'success' && (needs.auto-format.result == 'success' || needs.auto-format.result == 'skipped') && (needs.changes.outputs.docs == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1035,9 +952,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.auto-format.outputs.formatted_sha || '' }}
+        uses: actions/checkout@v6
 
       - name: Check markdown broken links
         uses: lycheeverse/lychee-action@v2

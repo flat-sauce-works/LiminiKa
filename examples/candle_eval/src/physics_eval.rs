@@ -249,7 +249,6 @@ fn run_axis1_persistent_kv_drift(
     rt.adapter.reset_horizon_and_core_state();
     rt.adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     rt.adapter.reanchor_compute_pressure(8192);
-    rt.adapter.set_ego_max_hops(cli.ego_max_hops);
     apply_ego_mode(rt.adapter, &cli.ego_mode);
 
     let layer_mask_override = cli.resolve_layer_mask_override(rt.cfg.num_hidden_layers);
@@ -325,6 +324,7 @@ fn run_axis1_persistent_kv_drift(
         let eff_mask = plan.effective_layer_steer_mask(rt.adapter);
         let mut cfg = SteerDecodeConfig {
             q7s: Some(baked.fact_q7.as_slice()),
+            q15s: None,
             persona_q7s: Some(baked.persona_q7.as_slice()),
             resonant_ctx: if use_steer {
                 Some(ResonantAnchors {
@@ -359,6 +359,7 @@ fn run_axis1_persistent_kv_drift(
             prefill_chunk_size: cli.prefill_chunk_size,
             capture_first_logits: false,
             first_prefill_logits: None,
+            prefill_initial_entropy: None,
             exit_entropy_h_tilde: 0.0,
             steer_bypass_hits: 0,
             steer_eligible_layers: 0,

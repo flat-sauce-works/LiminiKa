@@ -127,14 +127,55 @@ impl PhaseSteeringEngine {
         })
     }
 
-    /// Constructs a [`PhaseSteeringEngine`] from a C-ABI [`RuntimeConfig`] descriptor.
+    /// Constructs a disabled non-RoPE [`PhaseSteeringEngine`] (`head_dim = 0, num_heads = 0`).
+    ///
+    /// Any RoPE steering invocation on a disabled engine fails closed via `validate_head_layout()`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new_disabled() -> Self {
+        Self {
+            head_dim: 0,
+            num_heads: 0,
+            phase_clamp_max_rad: DEFAULT_PHASE_CLAMP_MAX_RAD,
+            phase_step_min_rad: DEFAULT_PHASE_STEP_MIN_RAD,
+        }
+    }
+
+    /// Creates a [`PhaseSteeringEngine`] allowing either valid RoPE geometry or the all-zero
+    /// disabled non-RoPE mode `(0, 0)` while rejecting partial-zero pairs.
     ///
     /// # Errors
-    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `head_dim` is zero or odd, `num_heads` is zero,
-    /// `phase_clamp_max_rad <= 0.0`, `phase_step_min_rad < 0.0`, or thresholds are non-finite.
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] on partial-zero dimensions, odd `head_dim`, or
+    /// overflowing `head_dim * num_heads`.
+    #[inline(always)]
+    pub const fn new_or_disabled(head_dim: u32, num_heads: u32) -> LmnkResult<Self> {
+        if (head_dim == 0) & (num_heads == 0) {
+            return Ok(Self::new_disabled());
+        }
+        Self::new(head_dim, num_heads)
+    }
+
+    /// Returns `true` when this engine is configured in disabled non-RoPE mode.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_disabled(&self) -> bool {
+        (self.head_dim == 0) | (self.num_heads == 0)
+    }
+
+    /// Constructs a [`PhaseSteeringEngine`] from a C-ABI [`RuntimeConfig`] descriptor, permitting
+    /// non-RoPE generic mode when `head_dim == 0 && num_heads == 0 && rotary_dim == 0 && rope_layout == 0`.
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] on invalid geometry, partial-zero RoPE dimensions,
+    /// `phase_clamp_max_rad <= 0.0`, `phase_step_min_rad < 0.0`, or non-finite thresholds.
     #[inline(always)]
     pub const fn from_config(config: &RuntimeConfig) -> LmnkResult<Self> {
-        let mut engine = match Self::new(config.head_dim, config.num_heads) {
+        if (config.head_dim == 0) & (config.num_heads == 0)
+            && ((config.rotary_dim != 0) | (config.rope_layout != 0))
+        {
+            return Err(LMNK_ERR_INVALID_ARGUMENT);
+        }
+        let mut engine = match Self::new_or_disabled(config.head_dim, config.num_heads) {
             Ok(e) => e,
             Err(err) => return Err(err),
         };
@@ -205,6 +246,28 @@ impl PhaseSteeringEngine {
             &phase_deltas.as_ref().0,
             max_rad,
         )
+    }
+
+    /// Boundary-checked wrapper performing the internal `Lacuna` cut inside `liminika-core`
+    /// before delegating to [`Self::apply_phase_steering_for_geometry_safe_active`].
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if geometry or slice lengths are invalid.
+    #[inline(always)]
+    pub fn apply_phase_steering_for_geometry_checked<G: RopeSteeringTarget + ?Sized>(
+        &self,
+        geometry: &G,
+        tensor: &mut AlignedSliceMut32<'_, f32>,
+        phase_deltas: AlignedSlice16<'_, PhaseQ7>,
+        max_rad: f32,
+    ) -> LmnkResult<()> {
+        let Some(active_q7) = crate::liminal::Scoped::from_boundary(PhaseDeltaSlice(phase_deltas))
+            .cut_by_lacuna(max_rad.is_finite() && max_rad > 0.0, max_rad, 0.0)
+            .into_active()
+        else {
+            return Ok(());
+        };
+        self.apply_phase_steering_for_geometry_safe_active(geometry, tensor, active_q7, max_rad)
     }
 }
 
@@ -346,9 +409,10 @@ impl ResidualAdapterEngine {
     /// \mathrm{diag}(\mathbf{g})\mathbf{u}(\mathbf{v}^T \mathbf{x})$)
     /// gated by an [`Indivisible<Active, _>`] sealed closure certificate.
     ///
-    /// Statically excludes [`crate::liminal::Unmarked`], [`crate::liminal::Bottom`], and
-    /// unclassified origins from injecting Rank-1 hidden-state residuals while keeping the
-    /// underlying AVX2/scalar kernel non-generic (`0 B` L1I duplication).
+    /// Statically excludes [`liminika_liminal::axiom::Unmarked`],
+    /// [`liminika_liminal::axiom::Bottom`], and unclassified origins from injecting Rank-1
+    /// hidden-state residuals while keeping the underlying AVX2/scalar kernel non-generic
+    /// (`0 B` L1I duplication).
     ///
     /// # Errors
     /// Propagates any validation or numerical singularity error from [`eval_rank1_slices_fused`].
@@ -370,6 +434,36 @@ impl ResidualAdapterEngine {
             gain_vec,
             scale_factor.as_ref().0,
         )
+    }
+
+    /// Boundary-checked Rank-1 residual injection performing the internal `Lacuna` cut inside
+    /// `liminika-core` before delegating to [`Self::eval_rank1_slices_fused_active`].
+    ///
+    /// Returns `Ok(())` as a zero-aperture no-op when `scale_factor == 0.0` and rejects
+    /// non-finite `scale_factor` with [`LMNK_ERR_INVALID_ARGUMENT`].
+    ///
+    /// # Errors
+    /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] on non-finite `scale_factor` or slice mismatch.
+    #[inline(always)]
+    pub fn eval_rank1_slices_fused_checked(
+        &self,
+        y_inout: &mut AlignedSliceMut32<'_, f32>,
+        x_in: &AlignedSlice32<'_, f32>,
+        u_vec: &AlignedSlice32<'_, f32>,
+        v_vec: &AlignedSlice32<'_, f32>,
+        gain_vec: Option<&AlignedSlice32<'_, f32>>,
+        scale_factor: f32,
+    ) -> LmnkResult<()> {
+        let active_scale = match crate::liminal::Scoped::from_boundary(ResidualScale(scale_factor))
+            .cut_by_lacuna(scale_factor != 0.0, scale_factor, 0.0)
+        {
+            crate::liminal::ScopedCut::Bottom(_) => return Err(LMNK_ERR_INVALID_ARGUMENT),
+            cut => match cut.into_active() {
+                Some(active) => active,
+                None => return Ok(()),
+            },
+        };
+        self.eval_rank1_slices_fused_active(y_inout, x_in, u_vec, v_vec, gain_vec, active_scale)
     }
 
     /// Applies a binary persona phase modulation patch (`patch_data`) onto this engine's scale factor.

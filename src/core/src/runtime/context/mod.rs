@@ -1,8 +1,8 @@
 // name: src/core/src/runtime/context/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! High-level configuration builder ([`Config`]), [`CoreStateStack`] (128B `Pod`),
-//! [`OrchestratorStatusSnapshot`], unified [`RuntimeContext`], and capability query helpers.
+//! High-level configuration builder ([`Config`]), [`CorePrimitiveState`] (64B `Pod`) runtime
+//! helpers, [`OrchestratorStatusSnapshot`], unified [`RuntimeContext`], and capability queries.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -10,18 +10,18 @@
 #![warn(clippy::missing_errors_doc)]
 
 use crate::drivers::{
-    AnonymousComputePool, DistortionTension, EgoDifferentialNet, EntropyController, EntropyState,
-    EnvelopeBounds, EnvelopeState, LiminalEgoState, SystemSpineState,
+    AnonymousComputePool, DistortionTension, EgoSymmetryConfig, EntropyController, EntropyState,
+    EnvelopeBounds, EnvelopeState, SystemSpineState,
 };
 use crate::foundation::{
-    DEFAULT_PHASE_CLAMP_MAX_RAD, DEFAULT_PHASE_STEP_MIN_RAD, Pod, branchless_clamp_f32,
+    DEFAULT_PHASE_CLAMP_MAX_RAD, DEFAULT_PHASE_STEP_MIN_RAD, branchless_clamp_f32,
     branchless_is_finite_f32,
 };
 use crate::liminal::{
-    DEFAULT_ENTROPY_EPS, LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR, LMNK_ABI_VERSION_PATCH,
-    LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT, LMNK_CAP_SIMD_AVX2, LMNK_CAP_SIMD_NEON,
-    LMNK_CAP_SIMD_WASM128, LMNK_CAP_SWAR_BASELINE, LMNK_CAP_ZERO_ALLOC_CORE,
-    LMNK_ERR_INVALID_ARGUMENT, LacunaPartition8, LiminalThresholdState, LmnkResult,
+    BoundaryPulse, DEFAULT_ENTROPY_EPS, LMNK_ABI_VERSION_MAJOR, LMNK_ABI_VERSION_MINOR,
+    LMNK_ABI_VERSION_PATCH, LMNK_ABI_VERSION_STRING, LMNK_CAP_INPLACE_CONTEXT_INIT,
+    LMNK_CAP_SIMD_AVX2, LMNK_CAP_SIMD_NEON, LMNK_CAP_SIMD_WASM128, LMNK_CAP_SWAR_BASELINE,
+    LMNK_CAP_ZERO_ALLOC_CORE, LMNK_ERR_INVALID_ARGUMENT, LacunaPartition8, LmnkResult,
     MAX_ATTENTION_HEADS, MAX_ATTRACTOR_DOMAINS, Q7_PHASE_SCALE_RAD, RuntimeConfig,
     branchless_select_f32, branchless_select_u8, branchless_select_u32,
 };
@@ -30,12 +30,14 @@ use crate::runtime::gateway::{
     CausalProvenanceSignal, GatewayFrame, GatewayPhaseSteeringExt, ManifoldGatewaySignal,
     ManifoldProbeBaseline, SubstrateGatewayExt, SystemConstraintSignal,
 };
-use crate::runtime::horizon::{EpistemicHorizonReading, HorizonDwellState};
+use crate::runtime::horizon::{
+    EpistemicHorizonReading, HorizonDwellState, LiminalThresholdHorizonExt,
+};
 use crate::runtime::telemetry::{CoreTelemetryBank, TelemetryCapturePolicy};
 use crate::stigmergy::{
-    CognitiveTrajectoryLedger, CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY,
-    DissipativeOverflowReport, MAX_PHASE_ANCHORS, OverlapDiscoveryReport, PhaseSteeringEngine,
-    SandboxLifecycleEvent, StigmergicGranuleState, StigmergicSubstrate, StigmergicSubstrateOps,
+    CognitiveTrajectoryLedger, CorePrimitiveState, DEFAULT_SUBSTRATE_CAPACITY, MAX_PHASE_ANCHORS,
+    OverlapDiscoveryReport, PhaseSteeringEngine, SandboxLifecycleEvent, StigmergicSubstrate,
+    StigmergicSubstrateOps,
 };
 
 mod accessors;
@@ -47,6 +49,7 @@ mod traits;
 pub use accessors::ContextRebindParams;
 
 pub use config::Config;
+pub use snapshot::{LMNK_DETERMINISTIC_SNAPSHOT_EPOCH_SEC, RuntimeSnapshotRecord};
 
 /// Default number of tokens per PagedAttention KV cache block (`32`).
 pub const DEFAULT_PAGED_BLOCK_SIZE: u32 = 32;
@@ -110,6 +113,34 @@ pub fn init_default_config(config: &mut RuntimeConfig) -> LmnkResult<()> {
     Ok(())
 }
 
+/// Returns `true` when `(head_dim, num_heads, rotary_dim, rope_layout, paged_block_size)` forms
+/// either a valid neural/RoPE attention geometry or a consistent all-zero non-RoPE generic space
+/// geometry (`head_dim == 0 && num_heads == 0 && rotary_dim == 0 && rope_layout == 0`).
+#[inline(always)]
+#[must_use]
+pub const fn is_valid_runtime_geometry(
+    head_dim: u32,
+    num_heads: u32,
+    rotary_dim: u32,
+    rope_layout: u8,
+    paged_block_size: u32,
+) -> bool {
+    let is_non_rope = (head_dim == 0)
+        & (num_heads == 0)
+        & (rotary_dim == 0)
+        & (rope_layout == 0)
+        & ((paged_block_size == 0) | (paged_block_size == 16) | (paged_block_size == 32));
+    let is_rope = (head_dim != 0)
+        & ((head_dim & 1) == 0)
+        & (num_heads != 0)
+        & ((num_heads as usize) <= MAX_ATTENTION_HEADS)
+        & (rotary_dim <= head_dim)
+        & ((rotary_dim & 1) == 0)
+        & (rope_layout <= 1)
+        & ((paged_block_size == 16) | (paged_block_size == 32));
+    is_non_rope | is_rope
+}
+
 /// Branchlessly validates a [`RuntimeConfig`] descriptor against LiminiKa architectural invariants.
 ///
 /// # Errors
@@ -117,14 +148,13 @@ pub fn init_default_config(config: &mut RuntimeConfig) -> LmnkResult<()> {
 #[inline(always)]
 pub fn validate_config_invariants(config: &RuntimeConfig) -> LmnkResult<()> {
     let valid_envelope = config.struct_size == core::mem::size_of::<RuntimeConfig>() as u32;
-    let valid_dims = (config.head_dim != 0)
-        & ((config.head_dim & 1) == 0)
-        & (config.num_heads != 0)
-        & ((config.num_heads as usize) <= MAX_ATTENTION_HEADS)
-        & (config.rotary_dim <= config.head_dim)
-        & ((config.rotary_dim & 1) == 0)
-        & (config.rope_layout <= 1)
-        & ((config.paged_block_size == 16) | (config.paged_block_size == 32));
+    let valid_dims = is_valid_runtime_geometry(
+        config.head_dim,
+        config.num_heads,
+        config.rotary_dim,
+        config.rope_layout,
+        config.paged_block_size,
+    );
     let valid_scales = branchless_is_finite_f32(config.q7_phase_scale)
         & (config.q7_phase_scale > 0.0)
         & branchless_is_finite_f32(config.phase_clamp_max_rad)
@@ -145,47 +175,10 @@ pub fn validate_config_invariants(config: &RuntimeConfig) -> LmnkResult<()> {
 }
 
 // ===================================================================
-// 7. Unified 3-Slot Autonomous Core Stack (128 B = 2 Cache Lines)
+// 7. Foundational Core Primitive Runtime Helpers (`CorePrimitiveState`, 64 B)
 // ===================================================================
 
-/// Unified 128-byte (2 cache lines, `#[repr(C, align(64))]`) 3-slot autonomous core stack pairing:
-/// - **Slot 0 ([`LiminalThresholdState`], 32 B)**: Epistemic Horizon & Trait Cognitive Apertures
-/// - **Slot 1 ([`StigmergicGranuleState`], 32 B)**: Stigmergic Granule Approximation, Overlap & Discovery
-/// - **Slot 2 ([`LiminalEgoState`], 64 B)**: Top-Down Subjective Ego Boundary & Phase Intervention
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CoreStateStack {
-    /// Core Stack Slot 0: Epistemic Horizon & Trait Cognitive Aperture Controller (`offset 0..32`).
-    pub liminal: LiminalThresholdState,
-    /// Core Stack Slot 1: Stigmergic Granule Approximation & Discovery Controller (`offset 32..64`).
-    pub stigmergy: StigmergicGranuleState,
-    /// Core Stack Slot 2: Wide-Aperture Subjective Ego Controller (`offset 64..128`).
-    pub ego: LiminalEgoState,
-}
-
-impl CoreStateStack {
-    /// Constructs a neutral 128-byte [`CoreStateStack`] with all 3 core slots initialized.
-    #[inline(always)]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            liminal: LiminalThresholdState::new(),
-            stigmergy: StigmergicGranuleState::new(),
-            ego: LiminalEgoState::new(),
-        }
-    }
-
-    /// Returns a 64-byte [`CorePrimitiveState`] view uniting the two foundational primitives
-    /// (`LiminalThresholdState` + `StigmergicGranuleState`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn core_primitive_state(&self) -> CorePrimitiveState {
-        CorePrimitiveState {
-            liminal: self.liminal,
-            stigmergy: self.stigmergy,
-        }
-    }
-
+impl CorePrimitiveState {
     /// Branchlessly co-adapts Slot 0 (`LiminalThresholdState`) and Slot 1 (`StigmergicGranuleState`)
     /// with cross-slot feedback (exploratory discovery in Slot 1 widens Slot 0's horizon).
     #[inline]
@@ -194,10 +187,8 @@ impl CoreStateStack {
         ledger: &CognitiveTrajectoryLedger,
         horizon: &EpistemicHorizonReading,
         overlap_report: &OverlapDiscoveryReport,
-        overflow_opt: Option<&DissipativeOverflowReport>,
     ) {
-        self.liminal
-            .adapt_from_circuit_and_overflow_branchless(ledger, horizon, overflow_opt);
+        self.liminal.adapt_from_circuit_branchless(ledger, horizon);
         let discovered = overlap_report.discovery_triggered != 0;
         self.liminal.threshold_floor_q7[1] = branchless_select_u8(
             discovered,
@@ -221,7 +212,7 @@ impl CoreStateStack {
             .adapt_from_horizon_and_overlap_branchless(horizon, overlap_report, ledger);
     }
 
-    /// Branchlessly modulates `frame` in-place across Core Stack Slot 0 (`Liminal`) and Slot 1 (`Stigmergic`).
+    /// Branchlessly modulates `frame` in-place across Core Primitive Slot 0 (`Liminal`) and Slot 1 (`Stigmergic`).
     #[inline(always)]
     pub fn modulate_gateway_frame_branchless(
         &self,
@@ -247,55 +238,6 @@ impl CoreStateStack {
             | overlap_report.discovery_excursion_mask;
         frame.active_swarm_cell_mask =
             branchless_select_u8(has_overlap, active_granules, frame.active_swarm_cell_mask);
-    }
-
-    /// Branchlessly modulates `frame` in-place across Core Stack Slot 0 (`Liminal`), Slot 1
-    /// (`Stigmergic`), and Slot 2 (`Ego`) **without mutating** sub-slot state or
-    /// `intervention_epochs` (for read-only per-layer Hot-Path RoPE modulation across all
-    /// transformer layers).
-    #[inline]
-    pub fn modulate_gateway_frame_with_ego_readonly(
-        &self,
-        delta: &LiminalBoundaryDelta,
-        horizon: &EpistemicHorizonReading,
-        overlap_report: &OverlapDiscoveryReport,
-        frame: &mut GatewayFrame,
-    ) {
-        self.modulate_gateway_frame_branchless(frame, horizon, overlap_report);
-        if self.ego.is_active() {
-            let _ = self.ego.modulate_frame_pure(
-                &self.liminal,
-                &self.stigmergy,
-                delta,
-                horizon,
-                overlap_report,
-                frame,
-            );
-        }
-    }
-
-    /// Branchlessly modulates `frame` in-place across Core Stack Slot 0 (`Liminal`) and Slot 1
-    /// (`Stigmergic`) and, when Core Stack Slot 2 (`ego`) is active, performs in-place Ego
-    /// intervention across all three slots and `frame`.
-    #[inline]
-    pub fn intervene_ego_and_modulate_frame_branchless(
-        &mut self,
-        delta: &LiminalBoundaryDelta,
-        horizon: &EpistemicHorizonReading,
-        overlap_report: &OverlapDiscoveryReport,
-        frame: &mut GatewayFrame,
-    ) {
-        self.modulate_gateway_frame_branchless(frame, horizon, overlap_report);
-        if self.ego.is_active() {
-            self.ego.intervene_on_sublayers_and_frame_branchless(
-                &mut self.liminal,
-                &mut self.stigmergy,
-                delta,
-                horizon,
-                overlap_report,
-                frame,
-            );
-        }
     }
 }
 
@@ -351,11 +293,11 @@ pub struct OrchestratorStatusSnapshot {
     pub liminal_threshold_mask: u32,
     /// Active Core Stack Slot 1 `Stigmergic` overlap-core granule mask.
     pub stigmergic_overlap_core_mask: u8,
-    /// Whether Core Stack Slot 2 `LiminalEgoState` intervention is active.
+    /// Whether observed Ego intervention (`PULSE_FLAG_INTERVENED`) is active.
     pub ego_active: bool,
-    /// Monotonic count of Core Stack Slot 2 Ego interventions applied.
+    /// Monotonic count of Ego symmetry-breaking interventions applied.
     pub ego_intervention_epochs: u32,
-    /// Whether Core Stack Slot 0 boundaries are quiescent (`stationary_shortcut_ready != 0`).
+    /// Whether Level 0 boundary thresholds are quiescent (`stationary_shortcut_ready != 0`).
     pub stationary_shortcut_ready: bool,
     /// Bitmask of external [`crate::runtime::horizon::LatentHorizonSlot`] traits currently slid into the
     /// cognitive window.
@@ -373,15 +315,15 @@ pub(crate) const CTX_ALLOC_HEAP_BOXED: u8 = 1;
 /// Allocation provenance tag for [`RuntimeContext::allocation_mode`]: caller-owned `in_place` memory.
 pub(crate) const CTX_ALLOC_IN_PLACE: u8 = 2;
 
-/// Exact payload byte size (`448` bytes) of a serialized `RuntimeSnapshot` section.
-pub const LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES: usize = 448;
+/// Exact payload byte size (`512` bytes) of a serialized `RuntimeSnapshot` section.
+pub const LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES: usize = 512;
 
-/// Exact total byte size (`576` bytes) of a serialized single-section `RuntimeContext` container.
-pub const LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES: usize = 576;
+/// Exact total byte size (`640` bytes) of a serialized single-section `RuntimeContext` container.
+pub const LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES: usize = 640;
 
 /// Compact derived configuration fields split out of [`Config`] (`24 B, align(8)`) so
-/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 320`), [`SystemSpineState`] (`@ 384`), and
-/// [`EnvelopeBounds`] (`@ 416`) while preserving its exact 5,184-byte L1D footprint.
+/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 256`), [`SystemSpineState`] (`@ 320`),
+/// [`EnvelopeBounds`] (`@ 352`), and [`BoundaryPulse`] (`@ 384`) within a 4,224-byte L1D footprint.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct DerivedRuntimeConfig {
@@ -458,25 +400,29 @@ pub(crate) unsafe fn zeroize_volatile<T>(dst: *mut T) {
 
 /// High-level safe Rust single orchestrator facade integrating concrete core engines
 /// ([`StigmergicSubstrate`], [`PhaseSteeringEngine`], [`EntropyController`]),
-/// the 128-byte 3-slot core stack ([`CoreStateStack`]: `Liminal` + `Stigmergic` + `Ego`),
-/// and dynamic slide-in/slide-out [`crate::runtime::horizon::LatentHorizonSlot`] boundaries.
+/// the 64-byte core primitive state ([`CorePrimitiveState`]: `Liminal` + `Stigmergic`),
+/// all three mutually isolated drivers (`SystemSpineState`, `EnvelopeState`/`EnvelopeBounds`,
+/// `EgoSymmetryConfig`/`DistortionTension`), and dynamic slide-in/slide-out
+/// [`crate::runtime::horizon::LatentHorizonSlot`] boundaries.
 ///
 /// Field ordering follows Hot -> Warm -> Cold cache locality under `#[repr(C, align(64))]`,
-/// guaranteeing `size_of % 64 == 0` and zero [`core::mem::needs_drop`] glue for caller-managed
-/// zero-heap `in_place` initialization.
+/// guaranteeing `size_of == 4,224` (`66` cache lines, `size_of % 64 == 0`) and zero
+/// [`core::mem::needs_drop`] glue for caller-managed zero-heap `in_place` initialization.
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct RuntimeContext {
     // --- Hot (per-token step working set) ---
     raw_config: RuntimeConfig,
-    core_layers: CoreStateStack,
+    core_primitives: CorePrimitiveState,
     entropy_controller: EntropyController,
     envelope: EnvelopeState,
     system_spine: SystemSpineState,
     envelope_bounds: EnvelopeBounds,
+    last_boundary_pulse: BoundaryPulse,
     last_horizon: EpistemicHorizonReading,
     last_overlap_report: OverlapDiscoveryReport,
     distortion_tension: DistortionTension,
+    ego_symmetry: EgoSymmetryConfig,
     phase_steering: PhaseSteeringEngine,
     last_lacuna_partition: LacunaPartition8,
     last_boundary_delta: LiminalBoundaryDelta,
@@ -489,24 +435,27 @@ pub struct RuntimeContext {
     sandbox_workbench_lane: Option<u8>,
     last_sandbox_event: SandboxLifecycleEvent,
     allocation_mode: u8,
-    // --- Warm (substrate & differential network) ---
+    // --- Warm (compute pool & stigmergic substrate) ---
     compute_pool: AnonymousComputePool,
-    ego_differential_net: EgoDifferentialNet,
     substrate: StigmergicSubstrate,
     // --- Cold (telemetry counters & breakdown) ---
     telemetry: CoreTelemetryBank,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<RuntimeContext>() == 5184);
+    assert!(core::mem::size_of::<RuntimeContext>() == 4224);
     assert!(core::mem::align_of::<RuntimeContext>() == 64);
     assert!(core::mem::offset_of!(RuntimeContext, raw_config) == 0);
-    assert!(core::mem::offset_of!(RuntimeContext, envelope) == 320);
-    assert!(core::mem::offset_of!(RuntimeContext, system_spine) == 384);
-    assert!(core::mem::offset_of!(RuntimeContext, envelope_bounds) == 416);
-    assert!(core::mem::offset_of!(RuntimeContext, derived_config) == 592);
-    assert!(core::mem::offset_of!(RuntimeContext, allocation_mode) == 654);
-    assert!(core::mem::offset_of!(RuntimeContext, telemetry) == 4608);
+    assert!(core::mem::offset_of!(RuntimeContext, core_primitives) == 64);
+    assert!(core::mem::offset_of!(RuntimeContext, envelope) == 256);
+    assert!(core::mem::offset_of!(RuntimeContext, system_spine) == 320);
+    assert!(core::mem::offset_of!(RuntimeContext, envelope_bounds) == 352);
+    assert!(core::mem::offset_of!(RuntimeContext, last_boundary_pulse) == 384);
+    assert!(core::mem::offset_of!(RuntimeContext, distortion_tension) == 512);
+    assert!(core::mem::offset_of!(RuntimeContext, ego_symmetry) == 544);
+    assert!(core::mem::offset_of!(RuntimeContext, derived_config) == 608);
+    assert!(core::mem::offset_of!(RuntimeContext, allocation_mode) == 670);
+    assert!(core::mem::offset_of!(RuntimeContext, telemetry) == 3712);
     assert!(!core::mem::needs_drop::<RuntimeContext>());
 };
 
@@ -519,7 +468,8 @@ impl RuntimeContext {
     #[inline]
     pub fn new(config: Config) -> Result<Self> {
         config.validate()?;
-        let phase_steering = PhaseSteeringEngine::new(config.raw.head_dim, config.raw.num_heads)?;
+        let phase_steering =
+            PhaseSteeringEngine::new_or_disabled(config.raw.head_dim, config.raw.num_heads)?;
         let mut substrate = StigmergicSubstrate::from_config(&config.raw)?;
         substrate.repulsion_threshold = config.repulsion_threshold;
         substrate.repulsion_scale_u7 = config.repulsion_scale_u7;
@@ -545,14 +495,16 @@ impl RuntimeContext {
 
         Ok(Self {
             raw_config,
-            core_layers: CoreStateStack::new(),
+            core_primitives: CorePrimitiveState::new(),
             entropy_controller: entropy_ctrl,
             envelope: EnvelopeState::new(),
             system_spine,
             envelope_bounds: EnvelopeBounds::new(),
+            last_boundary_pulse: BoundaryPulse::zeroed(),
             last_horizon: EpistemicHorizonReading::default(),
             last_overlap_report: OverlapDiscoveryReport::default(),
             distortion_tension: DistortionTension::default(),
+            ego_symmetry: EgoSymmetryConfig::disabled(),
             phase_steering,
             last_lacuna_partition: LacunaPartition8::default(),
             last_boundary_delta: LiminalBoundaryDelta::default(),
@@ -566,14 +518,13 @@ impl RuntimeContext {
             last_sandbox_event: SandboxLifecycleEvent::Idle,
             allocation_mode: CTX_ALLOC_UNINIT,
             compute_pool: AnonymousComputePool::default(),
-            ego_differential_net: EgoDifferentialNet::default(),
             substrate,
             telemetry: CoreTelemetryBank::default(),
         })
     }
 
     /// Initializes a caller-allocated `RuntimeContext` buffer in-place with zero heap
-    /// allocation and without staging the full ~5 KB struct on the stack.
+    /// allocation and without staging the full ~4 KB struct on the stack.
     ///
     /// # Safety
     /// Caller must ensure `dst` is non-null, properly aligned (`align_of::<RuntimeContext>() == 64`),
@@ -590,7 +541,8 @@ impl RuntimeContext {
         {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        let phase_steering = PhaseSteeringEngine::new(config.raw.head_dim, config.raw.num_heads)?;
+        let phase_steering =
+            PhaseSteeringEngine::new_or_disabled(config.raw.head_dim, config.raw.num_heads)?;
         let entropy_state = EntropyState {
             singularity_eps: config.raw.entropy_singularity_eps,
             bifurcation_threshold: config.bifurcation_threshold,
@@ -614,8 +566,8 @@ impl RuntimeContext {
             core::ptr::write_bytes(dst, 0u8, 1);
             core::ptr::write(core::ptr::addr_of_mut!((*dst).raw_config), raw_cfg);
             core::ptr::write(
-                core::ptr::addr_of_mut!((*dst).core_layers),
-                CoreStateStack::new(),
+                core::ptr::addr_of_mut!((*dst).core_primitives),
+                CorePrimitiveState::new(),
             );
             core::ptr::write(
                 core::ptr::addr_of_mut!((*dst).entropy_controller),
@@ -637,6 +589,10 @@ impl RuntimeContext {
                 EnvelopeBounds::new(),
             );
             core::ptr::write(
+                core::ptr::addr_of_mut!((*dst).last_boundary_pulse),
+                BoundaryPulse::zeroed(),
+            );
+            core::ptr::write(
                 core::ptr::addr_of_mut!((*dst).last_horizon),
                 EpistemicHorizonReading::default(),
             );
@@ -647,6 +603,10 @@ impl RuntimeContext {
             core::ptr::write(
                 core::ptr::addr_of_mut!((*dst).distortion_tension),
                 DistortionTension::default(),
+            );
+            core::ptr::write(
+                core::ptr::addr_of_mut!((*dst).ego_symmetry),
+                EgoSymmetryConfig::disabled(),
             );
             core::ptr::write(
                 core::ptr::addr_of_mut!((*dst).phase_steering),
@@ -686,10 +646,6 @@ impl RuntimeContext {
                 core::ptr::addr_of_mut!((*dst).compute_pool),
                 AnonymousComputePool::default(),
             );
-            EgoDifferentialNet::init_in_place_on_zeroed(
-                core::ptr::addr_of_mut!((*dst).ego_differential_net),
-                1,
-            );
             StigmergicSubstrate::init_in_place_on_zeroed(
                 core::ptr::addr_of_mut!((*dst).substrate),
                 &raw_cfg,
@@ -706,7 +662,7 @@ impl RuntimeContext {
     }
 
     /// Allocates and initializes a [`RuntimeContext`] directly on the heap via `Box::new_uninit`
-    /// without staging the 5,184-byte structure on the caller's stack.
+    /// without staging the 4,224-byte structure on the caller's stack.
     ///
     /// # Errors
     /// Returns [`LMNK_ERR_INVALID_ARGUMENT`] if `config` violates architectural invariants or
@@ -724,7 +680,7 @@ impl RuntimeContext {
         }
     }
 
-    /// Scrubs all 5,184 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
+    /// Scrubs all 4,224 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
     /// creating any intermediate Rust reference (preserving Stacked Borrows provenance for FFI teardown).
     ///
     /// # Safety
@@ -752,11 +708,11 @@ impl RuntimeContext {
         unsafe { core::ptr::addr_of!((*ptr).allocation_mode).read() }
     }
 
-    /// Scrubs all 5,184 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
+    /// Scrubs all 4,224 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
     /// empty enum discriminants so the reference remains structurally valid without drop glue.
     pub fn zeroize_in_place(&mut self) {
         let raw = core::ptr::from_mut(self);
-        // SAFETY: `raw` derives from a uniquely borrowed 5,184-byte `RuntimeContext` with `!needs_drop`
+        // SAFETY: `raw` derives from a uniquely borrowed 4,224-byte `RuntimeContext` with `!needs_drop`
         // and is never re-borrowed through `self` after `zeroize_raw`. Recursive field audit confirms
         // `EntropyController.is_active: bool` (`false`), `CoreTelemetryBank.ema_initialized: bool`
         // (`false`), `ComputePressureRegime::Quiescent = 0`, `TelemetryVerbosityMode::Coarse = 0`,
@@ -774,6 +730,14 @@ impl RuntimeContext {
                 SandboxLifecycleEvent::Idle,
             );
         }
+    }
+
+    /// Returns `true` when this context is operating in non-RoPE generic space mode
+    /// (`head_dim == 0 && num_heads == 0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_non_rope_mode(&self) -> bool {
+        self.raw_config.head_dim == 0 && self.raw_config.num_heads == 0
     }
 
     /// Updates the internal allocation provenance tag (`CTX_ALLOC_*`).
@@ -797,9 +761,6 @@ const _: () = {
     }
     assert_full_stack_bounds::<RuntimeContext>();
 };
-
-// SAFETY: `CoreStateStack` is `#[repr(C, align(64))]` of 128 bytes with zero padding traps.
-unsafe impl Pod for CoreStateStack {}
 
 #[cfg(test)]
 mod tests;

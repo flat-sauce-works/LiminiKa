@@ -28,6 +28,7 @@ pub(crate) type LayerResonantSlices<'a> = (
 
 mod bake;
 mod cli;
+mod composite_demo;
 mod equilibrium_bench;
 mod eval;
 mod eval_common;
@@ -117,7 +118,6 @@ pub(crate) fn configure_trial_adapter(
     cli: &EvalCliConfig,
 ) -> Result<ModelSteeringAdapter, Box<dyn std::error::Error>> {
     let mut adapter = ModelSteeringAdapter::new(cfg.to_rope_geometry())?;
-    adapter.set_ego_max_hops(cli.ego_max_hops);
     adapter.set_guard_hold_tokens(cli.guard_hold_tokens);
     apply_ego_mode(&mut adapter, &cli.ego_mode);
     Ok(adapter)
@@ -187,15 +187,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let circuit_mode = cli.circuit_mode;
     let persona_lmnk_in = &cli.persona_lmnk_in;
 
-    if adapter.ego_state().is_active() {
+    if adapter.ego_symmetry().is_enabled() {
+        let ego = adapter.ego_symmetry();
         println!(
-            "[Ego   ] active: thrust={} escape_floor={} transgress={} defiance={} trigger=0x{:02X} hash=0x{:08X}",
-            adapter.ego_state().basin_resistance_q7,
-            adapter.ego_state().escape_floor_q7,
-            adapter.ego_state().boundary_crossing_q7,
-            adapter.ego_state().irrational_defiance_q7,
-            adapter.ego_state().trigger_mask,
-            adapter.ego_state().ego_signature_hash,
+            "[Ego   ] enabled: scale={} repulse_center={} min_conflict={} flags=0x{:02X} seed=0x{:08X}",
+            ego.requested_scale_q7,
+            ego.repulse_center_q7,
+            ego.min_conflict_delta_q7,
+            ego.config_flags,
+            ego.ego_seed_hash,
         );
     }
 
@@ -281,6 +281,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokenizer: &tokenizer,
             active_persona_circuit,
             circuit_mode,
+        })?;
+        return Ok(());
+    }
+    if cli.composite_demo {
+        if !recall_only {
+            eval::run_gpu_warmup(&mut model, &tokenizer, &chat)?;
+        }
+        composite_demo::run_composite_demo(composite_demo::CompositeDemoRunArgs {
+            cli: &cli,
+            repo_root: &repo_root,
+            cfg: &cfg,
+            chat: &chat,
+            active_layer_mask,
+            model: &mut model,
+            tokenizer: &tokenizer,
+            adapter: &mut adapter,
         })?;
         return Ok(());
     }
@@ -483,6 +499,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut steer = ForwardSteer {
                         adapter: &mut adapter,
                         q7s: Some(q7_primary),
+                        q15s: None,
                         persona_q7s: q7_persona,
                         resonant_ctx: res_ctx,
                         rope_rad,
@@ -495,6 +512,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         probe_frame: cli.probe_frame,
                         phase_clamp_override: cli.phase_clamp_rad,
                         random_push_seed: cli.random_push_control.then_some(cli.rng_seed),
+                        prefill_initial_entropy: None,
                         steer_bypass_hits: 0,
                         steer_eligible_layers: 0,
                     };
@@ -735,6 +753,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut steer = ForwardSteer {
                         adapter: &mut adapter,
                         q7s: Some(q7_primary),
+                        q15s: None,
                         persona_q7s: q7_persona,
                         resonant_ctx: res_ctx,
                         rope_rad,
@@ -747,6 +766,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         probe_frame: cli.probe_frame,
                         phase_clamp_override: cli.phase_clamp_rad,
                         random_push_seed: cli.random_push_control.then_some(cli.rng_seed),
+                        prefill_initial_entropy: None,
                         steer_bypass_hits: 0,
                         steer_eligible_layers: 0,
                     };

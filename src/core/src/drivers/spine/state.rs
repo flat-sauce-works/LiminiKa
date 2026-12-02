@@ -181,8 +181,6 @@ pub const SPINE_DECODE_INPUT_FLAG_GREEDY_SAMPLING: u8 = 1 << 1;
 pub const SPINE_DECODE_INPUT_FLAG_PRE_BYPASS_ENABLED: u8 = 1 << 2;
 /// [`SpineDecodeInput`] flag (`bit 3`): `exit_reward_override_q7` overrides automatic reward selection.
 pub const SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE: u8 = 1 << 3;
-/// Canonical alias for [`SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE`] (`bit 3`).
-pub const SPINE_DECODE_FLAG_REWARD_OVERRIDE: u8 = SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE;
 
 /// Sentinel `u8` (`0xFF`) delegating sensitivity or reward override selection to core spine defaults.
 pub const SPINE_SENTINEL_AUTO_U8: u8 = 0xFF;
@@ -298,7 +296,7 @@ pub struct SpineDecodeInput {
     pub min_calm_dwell: u8,
     /// Bitwise OR of `SPINE_DECODE_INPUT_FLAG_*` flags (`offset 15`).
     pub flags: u8,
-    /// Explicit Q0.7 exit pheromone reward (`0..=127`) honored when [`SPINE_DECODE_FLAG_REWARD_OVERRIDE`] is
+    /// Explicit Q0.7 exit pheromone reward (`0..=127`) honored when [`SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE`] is
     /// set (`offset 16`).
     pub exit_reward_override_q7: u8,
     /// Explicit zero-initialized reserved space for future ABI extensions (`offset 17..32`).
@@ -424,22 +422,22 @@ impl SpineDecodeInput {
         self
     }
 
-    /// Arms [`SPINE_DECODE_FLAG_REWARD_OVERRIDE`] and sets the explicit Q0.7 exit pheromone reward
+    /// Arms [`SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE`] and sets the explicit Q0.7 exit pheromone reward
     /// clamped safely into `0..=127`.
     #[inline(always)]
     #[must_use]
     pub const fn with_exit_reward_override_q7(mut self, reward_q7: u8) -> Self {
         self.exit_reward_override_q7 = if reward_q7 > 127 { 127 } else { reward_q7 };
-        self.flags |= SPINE_DECODE_FLAG_REWARD_OVERRIDE;
+        self.flags |= SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE;
         self
     }
 
-    /// Clears [`SPINE_DECODE_FLAG_REWARD_OVERRIDE`] so core derives the exit reward automatically.
+    /// Clears [`SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE`] so core derives the exit reward automatically.
     #[inline(always)]
     #[must_use]
     pub const fn without_exit_reward_override(mut self) -> Self {
         self.exit_reward_override_q7 = 0;
-        self.flags &= !SPINE_DECODE_FLAG_REWARD_OVERRIDE;
+        self.flags &= !SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE;
         self
     }
 }
@@ -491,7 +489,7 @@ impl SpineDecodeSignal for SpineDecodeInput {
 
     #[inline(always)]
     fn exit_reward_override_q7(&self) -> u8 {
-        if (self.flags & SPINE_DECODE_FLAG_REWARD_OVERRIDE) != 0 {
+        if (self.flags & SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE) != 0 {
             self.exit_reward_override_q7.min(127)
         } else {
             SPINE_SENTINEL_AUTO_U8
@@ -1397,7 +1395,7 @@ mod tests {
             SPINE_SENTINEL_AUTO_U8
         );
 
-        // Even non-zero raw `exit_reward_override_q7` stays ignored until `SPINE_DECODE_FLAG_REWARD_OVERRIDE` is set.
+        // Even non-zero raw `exit_reward_override_q7` stays ignored until `SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE` is set.
         let mut unflagged = zero_init;
         unflagged.exit_reward_override_q7 = 42;
         assert_eq!(
@@ -1407,7 +1405,7 @@ mod tests {
 
         // Flagged reward override honors `0..=127` and clamps out-of-range `> 127` values to `127`.
         let ov_zero = calm.with_exit_reward_override_q7(0);
-        assert_ne!(ov_zero.flags & SPINE_DECODE_FLAG_REWARD_OVERRIDE, 0);
+        assert_ne!(ov_zero.flags & SPINE_DECODE_INPUT_FLAG_REWARD_OVERRIDE, 0);
         assert_eq!(SpineDecodeSignal::exit_reward_override_q7(&ov_zero), 0);
         let ov_clamped = calm.with_exit_reward_override_q7(250);
         assert_eq!(SpineDecodeSignal::exit_reward_override_q7(&ov_clamped), 127);

@@ -10,6 +10,8 @@
 
 # Binary containers, model weights, shaders, and images
 *.lmnkc binary
+*.lmnkd binary
+*.lmnkl binary
 *.lmnkp binary
 *.safetensors binary
 *.gguf binary
