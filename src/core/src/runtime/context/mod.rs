@@ -269,8 +269,8 @@ pub const DEFAULT_SLOT_WEIGHTS: [f32; MAX_ATTRACTOR_DOMAINS] = [0.0; MAX_ATTRACT
 // High-Level Safe Rust Runtime Context Engine
 // ===================================================================
 
-/// Single-glance status snapshot summarizing the active concrete core engines, the 3-layer
-/// autonomous core stack (`Liminal` + `Stigmergic` + `Ego`), and dynamically slid-in horizon slots.
+/// Single-glance status snapshot summarizing the active concrete core engines, `CorePrimitiveState`
+/// (`Liminal` + `Stigmergic`), `Ego` intervention state, and dynamically slid-in horizon slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OrchestratorStatusSnapshot {
     /// Total tokens/steps processed by `StigmergicSubstrate`.
@@ -289,9 +289,9 @@ pub struct OrchestratorStatusSnapshot {
     pub slot_repulsion_mask: u8,
     /// Bitmask of isolated exterior-only sandbox working lanes (`0..=7`) in `StigmergicSubstrate`.
     pub slot_sandbox_mask: u8,
-    /// Active Core Stack Slot 0 `Liminal` channel aperture mask (`8` channels).
+    /// Active `Liminal` channel aperture mask (`8` channels).
     pub liminal_threshold_mask: u32,
-    /// Active Core Stack Slot 1 `Stigmergic` overlap-core granule mask.
+    /// Active `Stigmergic` overlap-core granule mask.
     pub stigmergic_overlap_core_mask: u8,
     /// Whether observed Ego intervention (`PULSE_FLAG_INTERVENED`) is active.
     pub ego_active: bool,

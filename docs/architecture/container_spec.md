@@ -73,7 +73,7 @@ Implemented in `src/core/src/runtime/context/snapshot.rs` and shared by `liminik
 | `256..272` | `16` | `ego_symmetry` (`EgoSymmetryConfig`) | Known flags & Q0.7 bounds |
 | `272..304` | `32` | `distortion_tension` (`DistortionTension`) | State & tension bounds |
 | `304..320` | `16` | `reserved` | Fail-closed all-zero check |
-| `320..352` | `32` | `system_spine` (`SystemSpineState`) | Monotonic host pin floor enforced on restore |
+| `320..352` | `32` | `system_spine` (`SystemSpineState`) | Control flags & non-zero stride validation |
 | `352..416` | `64` | `envelope` (`EnvelopeState`) | Bounds & host pin floor enforced on restore |
 | `416..448` | `32` | `envelope_bounds` (`EnvelopeBounds`) | Ceiling/floor monotonicity checks |
 | `448..512` | `64` | `last_boundary_pulse` (`BoundaryPulse`) | Structural invariants & ephemeral rejection (`LMNK_ERR_EPHEMERAL_PERSIST_DENIED`) |

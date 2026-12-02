@@ -219,7 +219,7 @@ impl EntropyController {
         )
     }
 
-    /// Evaluates KV-keyframe Variable GOP keyframe scheduling and Game-Coexistence QoS compute budgeting
+    /// Evaluates variable GOP keyframe scheduling and adaptive QoS compute budgeting
     /// in $\mathcal{O}(1)$ division-free (`0 fdiv`) branchless arithmetic from the current `EntropyController` state.
     #[inline(always)]
     pub const fn evaluate_adaptive_compute_and_gop_budget(
@@ -684,7 +684,7 @@ impl Default for EntropyController {
 }
 
 impl EntropyController {
-    /// Returns the 8-bit active SWAR Micro-Swarm cell mask (`0x0F` in low-entropy inertial mode, `0xFF` otherwise).
+    /// Returns the 8-bit active SWAR lane mask (`0x0F` in low-entropy inertial mode, `0xFF` otherwise).
     #[inline(always)]
     pub const fn active_swarm_cell_mask(&self) -> u8 {
         let low_e = (self.state.active_branch_mode == ENTROPY_GATE_MODE_NORMAL_ENTROPY)
@@ -724,7 +724,7 @@ impl EntropyController {
         Ok(())
     }
 
-    /// Computes $\mathcal{E}_{\mathrm{lat}}$ mean-square latent energy over a 32-byte aligned Key vector
+    /// Computes $\mathcal{E}_{\mathrm{lat}}$ mean-square latent energy over a 32-byte aligned vector
     /// using the AVX2 tree-reduced accumulator (`sum_sq_f32_simd8`) and division-free reciprocal scaling.
     ///
     /// # Errors

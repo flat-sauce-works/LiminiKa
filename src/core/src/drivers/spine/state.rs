@@ -124,7 +124,7 @@ impl SpineFrameTransitionInput {
 // SAFETY: `SpineFrameTransitionInput` is `#[repr(C, align(8))]` of exact size 8 bytes with primitive `u8` fields only.
 unsafe impl Pod for SpineFrameTransitionInput {}
 
-// 3. Spine Decode Signal Boundary (`SpineDecodeSignal` / `SpineDecodeInput` / `SpineStepPlan`)
+// 2. Spine Decode Signal Boundary (`SpineDecodeSignal` / `SpineDecodeInput` / `SpineStepPlan`)
 // ===================================================================
 
 /// Bitmask of valid `SPINE_BYPASS_VETO_*` flags (`0x07`).
@@ -852,8 +852,8 @@ impl SystemSpineState {
     }
 
     /// Resets per-turn whole-token bypass dwell, cooldown, concrete streaks, and residency
-    /// history while preserving session configuration (`baseline_pinned_compute_mask`,
-    /// `guard_hold_tokens`, `max_observe_stride`, and `PRE_BYPASS_ENABLED`).
+    /// history while preserving session configuration (`guard_hold_tokens`, `max_observe_stride`,
+    /// and `PRE_BYPASS_ENABLED`).
     #[inline(always)]
     pub const fn reset_turn_bypass_state(&mut self) {
         self.whole_token_bypass_active = 0;

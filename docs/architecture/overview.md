@@ -38,7 +38,7 @@ Every runtime action carries a compact 3-bit `AttributionTag` (`[Driver(2b) | Pr
 
 ### 1.3 Layered Adapter Separation & Autonomous Calibration
 
-`liminika-liminal` and `liminika-core` contain zero domain or LLM vocabulary and compile to native static/shared libraries as well as `wasm32-unknown-unknown`. Host applications integrate through a three-tier adapter hierarchy in `src/adapter/src/` with zero `liminal::axiom` or `Scoped<` imports:
+`liminika-liminal` is completely domain-agnostic (`0` dependencies, `#![no_std]`, `#![forbid(unsafe_code)]`), while `liminika-core` contains zero application-specific logic and isolates low-level neural steering/decode kernels from universal `liminal`, `Envelope`, and `Ego` primitives; both compile to native static/shared libraries as well as `wasm32-unknown-unknown`. Host applications integrate through a three-tier adapter hierarchy in `src/adapter/src/` with zero `liminal::axiom` or `Scoped<` imports:
 
 1. **`liminika-adapter::host` (app-agnostic substrate)**: Anchor pager, cross-restart equilibrium persistence, composite `HostSpaceRuntime`, pure-`std` `.lmnkp` Store ZIP packaging (`host/package`), two-track path sanitizer (`host/path_guard`), and SHA-256/Ed25519 container integrity (`host/integrity`), strictly isolated from LLM vocabulary.
 2. **`liminika-adapter::llm` (model integration)**: Abstract-receiver traits (`RopeSteeringTarget`, `TokenSequenceEncoder`, `PrefixAliasProbe`, `TurnKvCacheStepping`), `RecallEnvelopeBounds` viability envelope, automatic layer selection (`--layer-mask=auto`), two-fold cross-fitted null calibration, two-tier Guard suppression, and `[IMG]` patch token masking.

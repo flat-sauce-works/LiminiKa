@@ -37,34 +37,34 @@ pub const LEDGER_HISTORY_LEN: usize = 8;
 /// Decoupled from physical workbench register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_SYSTEM_BASELINE: u8 = 0;
 
-/// Semantic Provenance Label 1: Character Persona & Emotional Style Attractor (`1`).
+/// Provenance Label 1: Style / Persona Attractor (`1`).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_PERSONA: u8 = 1;
 
-/// Semantic Provenance Label 2: Factual Knowledge & World Lore Anchor (`2`).
+/// Provenance Label 2: Grounded Reference / Knowledge Anchor (`2`).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_KNOWLEDGE: u8 = 2;
 
-/// Semantic Provenance Label 3: Phase-Conjugate Anti-Hallucination Repulsion Field (`3`, $-\boldsymbol{\Delta\theta}$).
+/// Provenance Label 3: Phase-Conjugate Repulsion Channel (`3`, $-\boldsymbol{\Delta\theta}$).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_REPULSION: u8 = 3;
 
-/// Semantic Provenance Label 4: Dynamic User Context & Episodic Dialogue Memory (`4`).
+/// Provenance Label 4: Dynamic Session Context & Episodic State (`4`).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_USER_CONTEXT: u8 = 4;
 
-/// Semantic Provenance Label 5: Temporal / Visual Co-Watching Horizon Attractor (`5`).
+/// Provenance Label 5: Temporal Horizon Attractor (`5`).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_TEMPORAL: u8 = 5;
 
-/// Semantic Provenance Label 6: User Intent / Circadian Drift Attractor (`6`).
+/// Provenance Label 6: Intent / Slow-Drift Attractor (`6`).
 ///
-/// Decoupled from physical workbench register lane indices (`0..=7`).
+/// Decoupled from physical substrate register lane indices (`0..=7`).
 pub const ATTRACTOR_SLOT_USER_INTENT: u8 = 6;
 
 /// Semantic Provenance Label 7: Crystallized Macro-Basin / Dynamic Extension Provenance (`7`).
@@ -150,7 +150,7 @@ pub const fn with_slot_pair_coupled_symmetric(
 }
 
 // ===================================================================
-// 1. Telemetry, Trail, Anti-Saturation & Swarm Quorum Constants
+// 1. Telemetry, Trail, Anti-Saturation & Granule Quorum Constants
 // ===================================================================
 
 /// Default Stigmergic Reconstitution Quorum threshold (`6` out of `8` granules = 75% consensus).
@@ -181,13 +181,13 @@ pub const TRAIL_FLAG_SYNERGY_RESONANCE: u32 = 1 << 3;
 pub const TRAIL_FLAG_LIMINAL_BEAT_ACTIVE: u32 = 1 << 4;
 /// Trail flag bit (`0x20`): Low-entropy inertial layer skipping is active along this pointer chain.
 pub const TRAIL_FLAG_INERTIAL_SKIP_ACTIVE: u32 = 1 << 5;
-/// Trail flag bit (`0x40`): Subdivided 8-cell Micro-Swarm resolved the Stigmergic Substrate command on the Hot Path.
+/// Trail flag bit (`0x40`): Subdivided 8-granule SWAR pass resolved the substrate command on the Hot Path.
 pub const TRAIL_FLAG_SWARM_RESOLVED: u32 = 1 << 6;
-/// Trail flag bit (`0x80`): Micro-Swarm encountered quorum collapse and escalated the trail.
+/// Trail flag bit (`0x80`): 8-granule SWAR pass encountered quorum collapse and escalated the trail.
 pub const TRAIL_FLAG_SWARM_ESCALATED: u32 = 1 << 7;
-/// Bit shift offset (`8`) embedding the 8-bit Micro-Swarm Quorum bitmask (`bits 8..=15`) inside `PointerTrail::flags`.
+/// Bit shift offset (`8`) embedding the 8-bit granule quorum bitmask (`bits 8..=15`) inside `PointerTrail::flags`.
 pub const TRAIL_SWARM_QUORUM_SHIFT: u32 = 8;
-/// Bitmask (`0x0000_FF00`) isolating the 8-bit Micro-Swarm Quorum bitmask inside `PointerTrail::flags`.
+/// Bitmask (`0x0000_FF00`) isolating the 8-bit granule quorum bitmask inside `PointerTrail::flags`.
 pub const TRAIL_SWARM_QUORUM_MASK: u32 = 0x0000_FF00;
 /// Trail flag bit (`0x0001_0000`): Previous step observed a positive pheromone rise above the granule noise deadband.
 pub const TRAIL_FLAG_PHEROMONE_RISING: u32 = 1 << 16;
@@ -202,11 +202,11 @@ pub const LEDGER_METRIC_REPULSION_APPLIED: u8 = 1 << 2;
 pub const LEDGER_METRIC_LAYER_SKIP_COMPENSATED: u8 = 1 << 3;
 /// FastPathLedger telemetry metric bit (`0x10`): sub-head router single-pass sub-head routing executed.
 pub const LEDGER_METRIC_SUBHEAD_ROUTED: u8 = 1 << 4;
-/// FastPathLedger telemetry metric bit (`0x20`): Rank-1 residual Dynamic Rank-1 residual adapter injected.
+/// FastPathLedger telemetry metric bit (`0x20`): Dynamic Rank-1 residual adapter injected.
 pub const LEDGER_METRIC_RANK1_INJECTED: u8 = 1 << 5;
 /// FastPathLedger telemetry metric bit (`0x40`): Lazy Phase Unwrapping relative shift applied.
 pub const LEDGER_METRIC_LAZY_UNWRAP_APPLIED: u8 = 1 << 6;
-/// FastPathLedger telemetry metric bit (`0x80`): Unified-field or cross-slot attractor synergy / mutual
+/// FastPathLedger telemetry metric bit (`0x80`): Cross-slot attractor synergy or mutual
 /// inhibition active.
 pub const LEDGER_METRIC_SLOT_SYNERGY_ACTIVE: u8 = 1 << 7;
 /// `LedgerSlot::auto_tune_flags` bit (`0x01`): `telemetry_mini_ledger` stores chronological

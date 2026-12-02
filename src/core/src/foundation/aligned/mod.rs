@@ -1,10 +1,9 @@
 // name: src/core/src/foundation/aligned/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lv.0 Foundation 2: Const-generic zero-copy hardware-aligned slice wrappers, type-level
-//! non-aliasing (`LMNK_RESTRICT`) guards, $\mathcal{O}(1)$ Attractor Slot / 2D Slot Bank /
-//! Micro-Swarm cell accessors, and stack-allocated hardware-aligned buffers (`16..512`B)
-//! for the LiminiKa.
+//! Level 1 aligned-memory primitives: const-generic zero-copy hardware-aligned slice wrappers,
+//! type-level non-aliasing (`LMNK_RESTRICT`) guards, $\mathcal{O}(1)$ slot-bank and 8-granule
+//! accessors, and stack-allocated hardware-aligned buffers (`16..512` B).
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]

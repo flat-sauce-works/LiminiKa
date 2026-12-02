@@ -425,7 +425,7 @@ pub(super) const fn byte_uniform_word_u8(w: &[u64; NUM_SWARM_CELLS]) -> Option<u
 }
 
 /// Evaluates the fused $SO(2)$ group-closure `(sin, cos)` for a single `(b_u8, s_u8)` Q7 pair,
-/// fast-pathing default `PhaseClamp` limits (`0.24 rad`) via `.rodata` LUTs.
+/// fast-pathing default `PhaseClamp` limits (`DEFAULT_PHASE_CLAMP_MAX_RAD`) via `.rodata` LUTs.
 #[inline(always)]
 #[must_use]
 // Hot-path register-passed SIMD/SWAR kernel leaf kept flat to avoid stack-frame spills.

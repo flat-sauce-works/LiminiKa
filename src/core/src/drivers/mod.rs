@@ -41,8 +41,8 @@ pub enum DistortionTensionStateCode {
     ActiveImmediateDamping = 2,
 }
 
-/// Asymmetric homeostatic restoring tension (`32 B`, `#[repr(C, align(16))]`) mediating the tug-of-war
-/// between [`SystemSpineState`] convergence and [`EgoSymmetryConfig`] deviation.
+/// Asymmetric homeostatic restoring tension (`32 B`, `#[repr(C, align(16))]`) mediating homeostatic
+/// balance between [`SystemSpineState`] convergence and [`EgoSymmetryConfig`] deviation.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistortionTension {

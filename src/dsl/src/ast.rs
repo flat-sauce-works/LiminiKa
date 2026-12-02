@@ -57,7 +57,7 @@ pub enum SpaceRestrict {
     NoEgress,
     /// Space content is immutable and rejects incoming mutations.
     Immutable,
-    /// Space is host-pinned against Ego pull/reject overrides.
+    /// Space is host-pinned against Ego reject overrides (reject-side veto only; pull remains permitted).
     Pinned,
     /// Space and derived artifacts cannot be persisted to disk.
     Ephemeral,

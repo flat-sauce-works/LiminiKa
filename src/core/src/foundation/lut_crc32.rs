@@ -243,7 +243,7 @@ pub(crate) const TANH_LUT_257: AlignedLut257<f32> = {
 };
 
 /// Evaluates $\tanh(u)$ for a non-negative finite float $u \ge 0$ using the 64-byte aligned
-/// 1KB `TANH_LUT_257_REF` table (`step = 1/64`) and a 2nd-order analytic ODE Taylor expansion
+/// 1KB `TANH_LUT_257_REF` table (`step = 4.97 / 256`) and a 2nd-order analytic ODE Taylor expansion
 /// ($\tanh' = 1 - y^2$, $\tanh'' = -2y(1 - y^2)$) in `0` divisions and `0` reciprocals.
 #[inline(always)]
 #[must_use]
@@ -999,7 +999,8 @@ pub const fn branchless_update_crc32_ieee(crc_seed: u32, bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Computes the standard IEEE 802.3 CRC32 checksum over `bytes` using 8KB Slice-by-8 table lookups.
+/// Computes the standard IEEE 802.3 CRC32 checksum over `bytes` using 16KB Slice-by-16 table
+/// lookups and GF(2) block folding.
 #[inline(always)]
 pub const fn branchless_crc32_ieee(bytes: &[u8]) -> u32 {
     branchless_update_crc32_ieee(0, bytes)
@@ -1007,7 +1008,7 @@ pub const fn branchless_crc32_ieee(bytes: &[u8]) -> u32 {
 
 /// Incrementally updates an IEEE 802.3 CRC32 checksum (`0xEDB88320` reflected polynomial) over `bytes`
 /// starting from a previous finalized CRC value `crc_seed` (`0` for initial chunk) using the
-/// 64B-aligned 256-entry lookup table (`CRC32_IEEE_LUT_256`) with 8-byte unrolled loop execution.
+/// 16KB Slice-by-16 table (`CRC32_IEEE_SLICE16_LUT`) via [`branchless_update_crc32_ieee`].
 #[inline(always)]
 #[must_use]
 pub const fn update_crc32_ieee(crc_seed: u32, bytes: &[u8]) -> u32 {
@@ -1015,7 +1016,7 @@ pub const fn update_crc32_ieee(crc_seed: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Computes a standard IEEE 802.3 CRC32 checksum (`0xEDB88320` reflected polynomial) over `bytes`
-/// using the 64B-aligned 256-entry lookup table (`CRC32_IEEE_LUT_256`) in `#![no_std]` `const fn` mode.
+/// using the 16KB Slice-by-16 table (`CRC32_IEEE_SLICE16_LUT`) in `#![no_std]` `const fn` mode.
 #[inline(always)]
 #[must_use]
 pub const fn compute_crc32_ieee(bytes: &[u8]) -> u32 {

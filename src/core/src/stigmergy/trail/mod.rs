@@ -69,7 +69,7 @@ pub struct PointerTrail {
     pub linked_trail_id: u32,
     /// Gravitational pull force ($F_{\mathrm{pull}}$) exerted by nearby attractor(s) (`offset 48..52`).
     pub attractor_pull_force: f32,
-    /// Execution status, synergy resonance, Limina beat, and repulsion bitmask flags (`offset 52..56`).
+    /// Execution status, synergy resonance, liminal beat, and repulsion bitmask flags (`offset 52..56`).
     pub flags: u32,
     /// Explicit header padding aligning `accumulated_phase_delta` to CL1 (`offset 56..64`).
     pub reserved_header: [u8; 8],

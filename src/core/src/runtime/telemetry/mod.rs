@@ -1,8 +1,8 @@
 // name: src/core/src/runtime/telemetry/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Core-First Lazy-Pull `3 + System` telemetry bank, adaptive verbosity modes,
-//! Bounded Slow-Loop self-tuning, and `#![no_std]` Mermaid topology self-introspection.
+//! Core-First Lazy-Pull telemetry bank (`Liminal`, `Stigmergic`, `Ego`, and `System`), adaptive
+//! verbosity modes, Bounded Slow-Loop self-tuning, and `#![no_std]` Mermaid topology self-introspection.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -23,7 +23,7 @@ use crate::stigmergy::{
     CorePrimitiveState, OverlapDiscoveryReport, StigmergicGranuleState, StigmergicThresholds,
 };
 
-/// Classification of cross-layer geometric/control distortion relative to Layer 2 Ego alignment.
+/// Classification of cross-layer geometric/control distortion relative to `Ego` alignment.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayerDistortionKind {
@@ -51,9 +51,9 @@ pub struct LayerDistortionReport {
     pub mismatch_ratio: f32,
     /// Dominant distortion state.
     pub kind: LayerDistortionKind,
-    /// `true` when passive distortion warrants waking/boosting Layer 2 Ego.
+    /// `true` when passive distortion warrants waking/boosting `Ego`.
     pub ego_wakeup_recommended: bool,
-    /// `true` when active distortion warrants cooling down Layer 2 Ego thrust/defiance.
+    /// `true` when active distortion warrants cooling down `Ego` intervention scale.
     pub ego_cooldown_recommended: bool,
 }
 
@@ -457,10 +457,10 @@ const fn step_ema_q15(prev: u16, sample: u16, initialized: bool) -> u16 {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TelemetryVerbosityMode {
-    /// Minimal-overhead tier for game-concurrent operation: only increments `SystemSpineTelemetry::total_steps`
+    /// Minimal-overhead tier for low-latency host operation: only increments `SystemSpineTelemetry::total_steps`
     /// and reads live compute state lazily on Pull.
     Coarse = 0,
-    /// Default tier capturing continuous `3 + System` summary counters (`Standard` + `Detailed` share
+    /// Default tier capturing continuous primitive/driver summary counters (`Standard` + `Detailed` share
     /// `continuous_standard_steps` so Slow-Loop denominators remain consistent across promotions).
     #[default]
     Standard = 1,
@@ -497,7 +497,7 @@ impl Default for TelemetryCapturePolicy {
     }
 }
 
-/// Layer 0 (`Liminal`) telemetry domain: cognitive boundaries, chatter, and slide-in aperture activity.
+/// `Liminal` (Primitive 0) telemetry domain: boundary apertures, chatter, and slide-in activity.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LiminalTelemetry {
@@ -505,7 +505,7 @@ pub struct LiminalTelemetry {
     pub regime_counts: [u64; 3],
     /// Steps observing boundary chatter (`chattering_channel_mask != 0`).
     pub chatter_events: u64,
-    /// Steps eligible for quiescent Layer 0 stationary shortcut (`stationary_shortcut_ready != 0`).
+    /// Steps eligible for quiescent `Liminal` stationary shortcut (`stationary_shortcut_ready != 0`).
     pub stationary_shortcut_hits: u64,
     /// Dynamic slide-in transitions (`slid_in_bits != 0`).
     pub slide_in_count: u64,
@@ -515,7 +515,7 @@ pub struct LiminalTelemetry {
     pub passive_stall_events: u64,
 }
 
-/// Layer 1 (`Stigmergic`) telemetry domain: 7-regime `StigmergicSubstrate` decisions, overlap, and quorums.
+/// `Stigmergic` (Primitive 1) telemetry domain: 7-regime `StigmergicSubstrate` decisions, overlap, and quorums.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StigmergicTelemetry {
@@ -523,7 +523,7 @@ pub struct StigmergicTelemetry {
     pub decision_counts: [u64; 7],
     /// Steps where excursion discovery detected exterior overlap.
     pub overlap_discovery_hits: u64,
-    /// Steps where micro-swarm granules maintained non-empty overlap core consensus.
+    /// Steps where 8 SWAR granules maintained non-empty overlap core consensus.
     pub quorum_core_hits: u64,
 }
 
@@ -581,7 +581,7 @@ pub struct SystemSpineTelemetry {
 pub struct DetailedLayerTelemetry {
     /// Steps captured while [`TelemetryVerbosityMode::Detailed`] was slid in (`offset 0..8`).
     pub detailed_captured_steps: u64,
-    /// Per-channel Layer 0 boundary chatter counts (`0..8`, `offset 8..72`).
+    /// Per-channel `Liminal` boundary chatter counts (`0..8`, `offset 8..72`).
     pub liminal_channel_chatter_counts: [u64; NUM_LIMINAL_THRESHOLD_CHANNELS],
     /// Per-granule stigmergic granule overlap activation counts (`0..8`, `offset 72..136`).
     pub stigmergic_granule_overlap_hits: [u64; NUM_STIGMERGIC_GRANULES],
@@ -606,7 +606,7 @@ pub struct SlowLoopTelemetryAdjustment {
     pub distortion: LayerDistortionReport,
 }
 
-/// Lazy-Pull unified telemetry snapshot combining `3 + System` domains, derived ratios, and
+/// Lazy-Pull unified telemetry snapshot combining primitive/driver domains, derived ratios, and
 /// live [`LiminalTopologyTelemetrySnapshot`] state.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CoreTelemetrySnapshot {
@@ -614,13 +614,13 @@ pub struct CoreTelemetrySnapshot {
     pub mode: TelemetryVerbosityMode,
     /// Configured verbosity policy.
     pub policy: TelemetryCapturePolicy,
-    /// Layer 0 (`Liminal`) telemetry counters.
+    /// `Liminal` (Primitive 0) telemetry counters.
     pub liminal: LiminalTelemetry,
-    /// Layer 1 (`Stigmergic`) telemetry counters.
+    /// `Stigmergic` (Primitive 1) telemetry counters.
     pub stigmergy: StigmergicTelemetry,
-    /// Layer 2 (`Ego`) telemetry counters.
+    /// `Ego` (Driver 1) telemetry counters.
     pub ego: EgoTelemetry,
-    /// Vertical `+ System` spine counters.
+    /// `Spine` (`System`, Driver 0) telemetry counters.
     pub spine: SystemSpineTelemetry,
     /// Detailed breakdown if `Detailed` mode captured data or is currently active.
     pub detailed: Option<DetailedLayerTelemetry>,
@@ -628,11 +628,11 @@ pub struct CoreTelemetrySnapshot {
     pub decision_ratios_pct: [f32; 7],
     /// Lazy-computed share of steps spent in `InternalConflict` or `Liminal` regime (`0.0..=1.0`).
     pub liminal_excursion_ratio: f32,
-    /// Lazy-computed share of steps eligible for Layer 0 stationary shortcut (`0.0..=1.0`).
+    /// Lazy-computed share of steps eligible for `Liminal` stationary shortcut (`0.0..=1.0`).
     pub stationary_shortcut_ratio: f32,
-    /// Lazy-computed share of steps with active Layer 2 Ego intervention (`0.0..=1.0`).
+    /// Lazy-computed share of steps with active `Ego` intervention (`0.0..=1.0`).
     pub ego_intervention_ratio: f32,
-    /// Compact 32-byte topological snapshot of live Layer 0 boundaries.
+    /// Compact 32-byte topological snapshot of live `Liminal` boundaries.
     pub topology: LiminalTopologyTelemetrySnapshot,
     /// Cross-layer geometric/control distortion metrics (`Distortion`).
     pub distortion: LayerDistortionReport,

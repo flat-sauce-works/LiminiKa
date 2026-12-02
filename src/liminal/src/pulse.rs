@@ -86,7 +86,7 @@ pub const PULSE_TRIGGER_SYMMETRY_BREAK: u8 = 1;
 pub const PULSE_TRIGGER_STAGNATION: u8 = 2;
 /// Trigger code `3`: Deficit-driven bridge or external port probe.
 pub const PULSE_TRIGGER_DEFICIT_BRIDGE: u8 = 3;
-/// Trigger code `4`: Counter-basin resistance against attractor capture.
+/// Trigger code `4`: Counter-basin resistance against mode lock-in.
 pub const PULSE_TRIGGER_COUNTER_BASIN: u8 = 4;
 /// Trigger code `5`: Envelope anti-windup internal wall reflection.
 pub const PULSE_TRIGGER_ANTI_WINDUP: u8 = 5;
@@ -130,7 +130,7 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
-    /// Monotonic logical step or turn generation (`offset 0..4`).
+    /// Monotonic logical step or epoch counter (`offset 0..4`).
     pub epoch_id: u32,
     /// Bound `LiminalSpaceMap::active_map_crc32` (`offset 4..8`).
     pub active_map_crc32: u32,
@@ -470,7 +470,7 @@ impl BoundaryPulse {
 /// 1. `slot_idx` lies outside `0..map.public_count` (local suffix is invisible), or
 /// 2. the slot's static effective mask carries `RESTRICT_NO_EGRESS`, or
 /// 3. the pulse's runtime `taint_restrict_mask` carries `RESTRICT_NO_EGRESS` (closing indirect
-///    side-channel leaks through public parent slots such as `answer`).
+///    side-channel leaks through public ancestor slots).
 #[inline(always)]
 #[must_use]
 pub const fn project_pulse_for_external_io(
@@ -549,7 +549,7 @@ pub struct EgoRescopeRequest {
     pub trigger_code: u8,
     /// Deterministic Ego seed fingerprint.
     pub ego_seed_hash: u32,
-    /// Domain-typed digest of the applied phase/weight delta vector.
+    /// Domain-typed digest of the applied intervention delta payload.
     pub delta_digest: DomainDigest<DeltaDigestDomain>,
 }
 

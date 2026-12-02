@@ -508,10 +508,10 @@ impl PrimitiveKind {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DriverKind {
-    /// Deterministic mechanical optimization spine / I-Frame baseline (`0`).
+    /// Deterministic baseline control spine (`0`).
     #[default]
     System = 0,
-    /// Anisotropic intentional differential noise / P-Frame network (`1`).
+    /// Symmetry-breaking intervention driver (`1`).
     Ego = 1,
     /// Bounded safety-envelope constraint and pin-floor driver (`2`).
     Envelope = 2,

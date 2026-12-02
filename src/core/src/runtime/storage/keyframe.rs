@@ -394,7 +394,7 @@ pub trait KvKeyframeCache: Send + Sync {
         Ok(())
     }
 
-    /// Replays a **Limina P-Frame Motion Chain** ($\boldsymbol{\Delta\theta}_1, \dots, \boldsymbol{\Delta\theta}_T$)
+    /// Replays a **P-Frame Motion Chain** ($\boldsymbol{\Delta\theta}_1, \dots, \boldsymbol{\Delta\theta}_T$)
     /// from an **I-Frame Key Anchor** (`icache_anchor_phases`), evaluating the **Joint Probability
     /// Chain Rule Log-Likelihood** $\ln P(M_1, \dots, M_T) = \sum_{t=1}^T \ln P(M_t \mid M_{t-1})$
     /// and inverting any self-contradictory ($H^1(K; \mathcal{F}) \neq 0$) P-Frame step via

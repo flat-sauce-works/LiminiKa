@@ -42,7 +42,7 @@ pub const SPACE_KIND_COMPOSITE: u8 = 1 << 2;
 pub const SPACE_KIND_EXTERNAL_IO: u8 = 1 << 3;
 /// Space kind bit `4`: space permits in-place or differential state updates.
 pub const SPACE_KIND_MUTABLE: u8 = 1 << 4;
-/// Space kind bit `5`: space hosts a neural steering runtime rather than a lightweight site.
+/// Space kind bit `5`: space hosts a neural compute backend rather than a lightweight site.
 pub const SPACE_KIND_NEURAL: u8 = 1 << 5;
 /// Bitmask of all defined `SPACE_KIND_*` flags (`0x3F`).
 pub const SPACE_KIND_KNOWN_MASK: u8 = SPACE_KIND_SOURCE
@@ -426,7 +426,7 @@ pub struct SpaceNodeDesc {
     pub kind_flags: u8,
     /// Static downward-inherited `RESTRICT_*` bitmask (5-bit OR-only).
     pub restrict_mask: u8,
-    /// 1-based target `.lmnkd` base slot (`0` = none or whole-parent overlay when parent exists;
+    /// 1-based target immutable base slot (`0` = none or whole-parent overlay when parent exists;
     /// `1..=public_count` = specific `RESTRICT_IMMUTABLE` public slot `+ 1`).
     pub overlay_base_plus1: u8,
     /// Initial Q0.7 coupling weight (`0..=128`; `128 = 1.0`).

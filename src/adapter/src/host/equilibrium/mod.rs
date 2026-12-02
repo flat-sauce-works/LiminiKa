@@ -3,7 +3,7 @@
 
 //! Domain-agnostic persistent equilibrium state ([`EquilibriumState`]) implementing flat monadic
 //! renormalization (`join: M<M<A>> -> M<A>`) within a matching `CORE_TOPOLOGY` hash, bounded
-//! working-set plasticity, `LMNK_SECTION_RUNTIME_SNAPSHOT` persistence, and monotonic `Spine`
+//! working-set plasticity, `LMNK_SECTION_RUNTIME_SNAPSHOT` persistence, and monotonic host
 //! pin-floor protection.
 
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ use crate::host::path_guard::validate_local_output_path;
 
 /// Custom `.lmnkc` section kind storing versioned host equilibrium metadata (`0x0101`).
 ///
-/// Strictly separated from core standard section IDs (`1..=8`) and reserved security section IDs
+/// Strictly separated from core standard section IDs (`0x0000..=0x00FF`) and reserved security section IDs
 /// (`0xFF01`/`0xFF02`). Containers lacking this section remain 100% backward compatible.
 pub const HOST_EQUILIBRIUM_META_SECTION_KIND: u16 = 0x0101;
 
@@ -482,8 +482,8 @@ impl EquilibriumState {
     /// 1. **Strict topology boundary**: rejects mismatched `topology_crc32` without mutating `self`.
     /// 2. **Abstract gravity decay & healthy forgetting**: decays unpinned anchors by
     ///    `config.gravity_decay` and evaporates unreinforced entries below `evaporation_floor`.
-    /// 3. **Spine pin-floor monotonicity**: `pinned` anchors never decay away or get evicted, and
-    ///    merged `RuntimeSnapshot` payloads monotonically OR all `SystemSpineState` pin masks.
+    /// 3. **Host pin-floor monotonicity**: `pinned` anchors never decay away or get evicted, and
+    ///    merged `RuntimeSnapshot` payloads monotonically OR all `EnvelopeState` pin masks.
     /// 4. **Stable $SO(2)^{64}$ coalescence**: coalesces identical or near-duplicate compatible
     ///    anchors via circular vector synthesis (zero polarity inversion, zero collapse), while
     ///    keeping unsettled `Lacuna::Exterior` anchors isolated from `SelfRef`.

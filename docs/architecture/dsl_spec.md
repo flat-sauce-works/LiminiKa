@@ -102,7 +102,7 @@ session_decl   := "session" IDENT "using" IDENT [ "on" IDENT ] "{" [ "mode" "=" 
    - Duplicate fields inside `space`, `target`, `persona`, or `session` are rejected.
 3. **Composite space ordering & overlays**:
    - A `space` tree flattens into at most `16` slots ordered canonically with all public slots (`0..public_count`) before local-only slots (`public_count..space_count`), preserving an invariant `public_base_crc32` regardless of attached local overlays.
-   - `overlay = <space_name>` must resolve to an existing non-self space inside the same tree.
+   - `overlay = <space_name>` must resolve to an existing non-self public `immutable` space inside the same tree.
    - `weight`, when specified, must be finite and within `[0.0, 1.0]`.
 4. **Numeric constraints**:
    - `vram_budget_mb` must be a finite integer in `1..=65536`.

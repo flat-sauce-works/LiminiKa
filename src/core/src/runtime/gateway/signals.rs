@@ -232,7 +232,7 @@ impl<T: CausalProvenanceSignal + ?Sized> CausalProvenanceSignal for &T {
 // ===================================================================
 
 /// **Origin 1 Supertrait (`SystemConstraintSignal: CausalProvenanceSignal`)**:
-/// Hardware resource, game-coexistence QoS, and `EntropyController` entropy constraints governing compute budgeting.
+/// Hardware resource, host QoS, and `EntropyController` entropy constraints governing compute budgeting.
 pub trait SystemConstraintSignal: CausalProvenanceSignal {
     /// Static cognitive aperture bit isolating Origin 1 system & QoS telemetry (`1 << 0`).
     const SYSTEM_APERTURE_MASK: u32 = THRESHOLD_SYSTEM_CONSTRAINT;
@@ -243,13 +243,13 @@ pub trait SystemConstraintSignal: CausalProvenanceSignal {
     /// Normalized VRAM / system memory pressure in $[0.0, 1.0]$.
     fn system_vram_pressure(&self) -> f32;
 
-    /// Normalized GPU/CPU frame-time overrun ratio in $[0.0, 1.0]$ for AAA game coexistence.
+    /// Normalized GPU/CPU frame-time overrun ratio in $[0.0, 1.0]$ for concurrent host workloads.
     #[inline(always)]
     fn system_gpu_frame_overrun(&self) -> f32 {
         0.0
     }
 
-    /// 8-bit bitmask of active 8-head SWAR Micro-Swarm cells (`0xFF` = all 64 heads active).
+    /// 8-bit bitmask of active 8-head SWAR granules (`0xFF` = all 64 heads active).
     #[inline(always)]
     fn active_swarm_cells_mask(&self) -> u8 {
         let pressure = branchless_max_f32(

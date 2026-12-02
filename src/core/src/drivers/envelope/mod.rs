@@ -25,11 +25,11 @@ use crate::stigmergy::{ATTRACTOR_SLOT_REPULSION, ATTRACTOR_SLOT_SYSTEM_BASELINE}
 
 /// No safety-envelope breach active (`0x00`).
 pub const ENVELOPE_BREACH_NONE: u8 = 0x00;
-/// Breach bit (`bit 0`): signal pressure exceeded [`EnvelopeBounds::pressure_ceiling_q15`].
+/// Breach bit (`bit 0`): pulse pressure exceeded [`EnvelopeBounds::pressure_ceiling_q15`].
 pub const ENVELOPE_BREACH_PRESSURE: u8 = 1 << 0;
-/// Breach bit (`bit 1`): signal chatter exceeded [`EnvelopeBounds::max_chatter_q7`].
+/// Breach bit (`bit 1`): pulse chatter exceeded [`EnvelopeBounds::max_chatter_q7`].
 pub const ENVELOPE_BREACH_CHATTER: u8 = 1 << 1;
-/// Breach bit (`bit 2`): validated exterior excursion alert observed in signal.
+/// Breach bit (`bit 2`): validated exterior excursion alert observed in pulse.
 pub const ENVELOPE_BREACH_EXTERIOR: u8 = 1 << 2;
 /// Breach bit (`bit 3`): terminal `Undefined` fault detected (`fail-closed` to zero contraction).
 pub const ENVELOPE_BREACH_UNDEFINED_FAULT: u8 = 1 << 3;
@@ -79,7 +79,7 @@ const MAX_ENVELOPE_EMA_SHIFT: u8 = 7;
 /// Canonical 8-bit host-pinned aperture bitmask (`SystemConstraint | ContradictionGuard`).
 const DEFAULT_PINNED_APERTURE_MASK_U8: u8 =
     (THRESHOLD_SYSTEM_CONSTRAINT | THRESHOLD_CONTRADICTION_GUARD) as u8;
-/// Canonical 8-bit host-pinned workbench slot mask (`SystemBaseline | Repulsion`).
+/// Canonical 8-bit host-pinned substrate slot mask (`SystemBaseline | Repulsion`).
 const DEFAULT_PINNED_SLOT_MASK_U8: u8 =
     (1u8 << ATTRACTOR_SLOT_SYSTEM_BASELINE) | (1u8 << ATTRACTOR_SLOT_REPULSION);
 
@@ -98,9 +98,9 @@ pub struct EnvelopeBounds {
     pub min_baseline_pressure_q15: u16,
     /// Maximum online baseline pressure bound in Q0.15 (`0` disables EMA, `offset 14..16`).
     pub max_baseline_pressure_q15: u16,
-    /// Host-immutable 8-bit cognitive aperture pin mask (`offset 16`).
+    /// Host-immutable 8-bit aperture pin mask (`offset 16`).
     pub immutable_aperture_pin_mask: u8,
-    /// Host-immutable 8-bit workbench slot pin mask (`offset 17`).
+    /// Host-immutable 8-bit substrate slot pin mask (`offset 17`).
     pub immutable_slot_pin_mask: u8,
     /// Host-immutable 8-bit `ACTION_MODE_*` pin mask (`offset 18`).
     pub immutable_action_pin_mask: u8,
@@ -204,7 +204,7 @@ pub struct EnvelopeFeedback {
     pub effective_pinned_compute_mask: u64,
     /// Effective 8-bit pinned aperture mask (`offset 8`).
     pub effective_pinned_aperture_mask: u8,
-    /// Effective 8-bit pinned workbench slot mask (`offset 9`).
+    /// Effective 8-bit pinned substrate slot mask (`offset 9`).
     pub effective_pinned_slot_mask: u8,
     /// Effective 8-bit pinned `ACTION_MODE_*` mask (`offset 10`).
     pub effective_pinned_action_mode_mask: u8,
@@ -250,13 +250,13 @@ pub struct EnvelopeState {
     pub violation_epochs: u32,
     /// Consecutive calm violation-free observed steps (`offset 20..24`).
     pub calm_epochs: u32,
-    /// Online adaptive baseline pressure reading in Q0.15 reserved for adaptive calibration (`offset 24..26`).
+    /// Online adaptive baseline pressure EMA reading in Q0.15 (`offset 24..26`).
     pub baseline_pressure_q15: u16,
     /// Latest finite pressure reading recorded in Q0.15 (`offset 26..28`).
     pub last_pressure_q15: u16,
-    /// Active 8-bit cognitive aperture pin mask (`offset 28`).
+    /// Active 8-bit aperture pin mask (`offset 28`).
     pub pinned_aperture_mask: u8,
-    /// Active 8-bit workbench slot pin mask (`offset 29`).
+    /// Active 8-bit substrate slot pin mask (`offset 29`).
     pub pinned_slot_mask: u8,
     /// Active 8-bit `ACTION_MODE_*` pin mask (`offset 30`).
     pub pinned_action_mode_mask: u8,
@@ -268,7 +268,7 @@ pub struct EnvelopeState {
     pub contraction_q7: u8,
     /// Most recent `ENVELOPE_BREACH_*` bitmask (`offset 34`).
     pub breach_mask: u8,
-    /// Consecutive calm dwell counter reserved for online baseline tracking resume (`offset 35`).
+    /// Consecutive calm dwell counter gating online baseline EMA resumption (`offset 35`).
     pub ema_resume_dwell: u8,
     /// Bitwise OR of `ENVELOPE_FLAG_*` status bits (`offset 36`).
     pub envelope_flags: u8,
@@ -487,7 +487,7 @@ impl EnvelopeState {
     }
 
     /// Evaluates one branchless safety-envelope step (`0 alloc`, `0 fdiv`) over `bounds` and
-    /// `signal`, updating contraction, breach/calm counters, and monotonic pin floors.
+    /// `pulse`, updating contraction, breach/calm counters, and monotonic pin floors.
     ///
     /// - Immutable host pin floors (`HOST_IMMUTABLE_PINNED_COMPUTE_MASK`, `bounds.immutable_*`)
     ///   are strictly monotonic and never relaxed.

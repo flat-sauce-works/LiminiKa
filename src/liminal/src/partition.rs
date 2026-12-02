@@ -14,15 +14,15 @@ use crate::bitcut::BitCut8;
 use crate::constants::{AttributionTag, NUM_STIGMERGIC_GRANULES};
 use crate::select::branchless_select_u8;
 
-/// Epistemic regime classification separating internal memory conflict from out-of-memory unknowability.
+/// Epistemic regime classification separating internal conflict from unobserved regions.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EpistemicRegime {
-    /// Query falls inside the carved memory horizon with coherent dominant alignment ($H^0$).
+    /// Observation falls within settled support with coherent dominant alignment ($H^0$).
     KnownCoherent = 0,
-    /// Query falls inside the carved memory horizon with competing / opposing attractors ($H^1 \neq 0$).
+    /// Observation falls within settled support with competing opposing modes ($H^1 \neq 0$).
     InternalConflict = 1,
-    /// Query lies outside the carved memory horizon (boundary between settled state and unobserved region).
+    /// Observation lies outside settled support (boundary between settled state and unobserved region).
     Liminal = 2,
 }
 
@@ -96,7 +96,7 @@ const fn pack_lacuna_codes_u16(self_ref_mask: u8, exterior_mask: u8, undefined_m
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LacunaPartition8 {
-    /// 8-granule cognitive boundary bitmask $S$ of self/active memory (`offset 0`).
+    /// 8-granule active self-support bitmask $S$ (`offset 0`).
     pub self_mask: u8,
     /// 8-granule noise-filtered external bitmask $O$ (`self_ref_mask | exterior_mask`, disjoint from $\bot$,
     /// `offset 1`).
@@ -127,7 +127,7 @@ pub struct LacunaPartition8 {
     pub packed_lacuna_u16: u16,
     /// Dominant [`Lacuna`] discriminant by priority `Undefined > Exterior > SelfRef > Unobserved` (`offset 14`).
     pub dominant_lacuna: u8,
-    /// 2-bit [`AttributionTag`] (`Liminal`, `System` or `Ego`, `offset 15`).
+    /// Packed 3-bit [`AttributionTag`] (`offset 15`).
     pub attribution_tag: u8,
 }
 

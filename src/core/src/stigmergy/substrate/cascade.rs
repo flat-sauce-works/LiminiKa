@@ -178,7 +178,7 @@ impl StigmergicSubstrate {
     /// 4. Scans populated inline trails `self.trails[..active_len]` via
     ///    `select_rewire_bridge_and_modulate_with_preloaded_words_64` to select the highest-scoring
     ///    non-contradictory trail $j^*$ under the Bayes-Attention transition score, rewires
-    ///    `trail_inout.linked_trail_id = j^*`, bridges the inter-memory **Limina** gap via $S^1$
+    ///    `trail_inout.linked_trail_id = j^*`, bridges the inter-memory liminal gap via $S^1$
     ///    geodesic SLERP, and optionally modulates `attention_scores` in-place.
     /// 5. Applies global pheromone evaporation & reinforcement (`evaporate_and_deposit_pheromone`).
     /// 6. Evaluates `self.thresholds.select_action_decision` to choose the next

@@ -1,9 +1,8 @@
 // name: src/core/src/foundation/rope/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Lv.1 Capability 1: RoPE & Inline Tensor Modulation ([`PhaseSteering`] trait plus pure
-//! sub-head routing, Rank-1 residual, and visual attention steering kernels) for the
-//! LiminiKa.
+//! Level 1 RoPE & inline tensor modulation ([`PhaseSteering`] trait plus pure
+//! sub-head routing, Rank-1 residual, and visual attention steering kernels).
 //!
 //! # Key Optimizations & Architectural Guarantees
 //! - **`PhaseClamp` Upper-Quarter ($d_{\mathrm{head}}/4$) Low-Frequency Slicing**: All `PhaseClamp` soft-clamped
@@ -35,7 +34,7 @@
 //!   \mathbf{R}(\theta_{\mathrm{clamp}} + \theta_{\mathrm{subhead}})$
 //!   via `eval_fused_phase_clamp_subhead_sincos_q7_fast` (evaluating the trigonometric polynomial once per
 //!   head instead of twice on custom `PhaseClamp` limits) and caches consecutive head `(sin, cos)` pairs.
-//! - **Zero-Jitter Micro-Swarm Quorum Pre-Pass & Constant-Time Damping**: `steer_from_swar_words_core_safe`
+//! - **Branchless 8-Granule Quorum Pre-Pass & Constant-Time Damping**: `steer_from_swar_words_core_safe`
 //!   resolves `quorum_mask` and `unresolved_damping_u7` in a branchless 8-word SWAR pre-pass, and
 //!   [`PhaseSteering::apply_soft_phase_damping`] executes unconditional AVX2 subnormal-flushed scaling.
 

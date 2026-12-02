@@ -126,7 +126,7 @@ impl TaggedPtr {
     }
 }
 
-/// Register-resident Coarse-to-Fine Bayesian candidate trail selector, rewirer, Limina geodesic
+/// Register-resident Coarse-to-Fine Bayesian candidate trail selector, rewirer, liminal geodesic
 /// bridger, and Attention score modulator accepting `self_w` directly in 8 `u64` SWAR registers
 /// and returning the post-bridged 8 `u64` SWAR words (`0` redundant stack/memory reloads).
 #[inline]

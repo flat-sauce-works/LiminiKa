@@ -290,7 +290,7 @@ impl GatewayFrame {
         branchless_select_u8(self.is_repulsed(), 32, 64)
     }
 
-    /// Autonomously derives the Bayesian Limina geodesic interpolation weight (`32..=96` in Q0.7)
+    /// Autonomously derives the Bayesian liminal geodesic interpolation weight (`32..=96` in Q0.7)
     /// from this [`GatewayFrame`]'s `fact_persona_coherence`.
     #[inline(always)]
     #[must_use]

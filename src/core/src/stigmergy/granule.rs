@@ -167,7 +167,7 @@ const _: () = {
     assert!(offset_of!(StigmergicGranuleEngine, cell_phases) == 0);
 };
 
-/// Branchless 32-byte (`#[repr(C, align(16))]`) report capturing set-overlap overlap across the
+/// Branchless 32-byte (`#[repr(C, align(16))]`) report capturing set-overlap across the
 /// 8 SWAR granules (`overlap_core_mask`, `overlap_fringe_mask`) and emergent approximation-noise
 /// excursions into `Liminal` (`discovery_excursion_mask`, `discovery_triggered`).
 #[repr(C, align(16))]
@@ -179,7 +179,7 @@ pub struct OverlapDiscoveryReport {
     pub overlap_fringe_energy: f32,
     /// Residual noise excursion energy outside all attractors' apertures (`offset 8..12`).
     pub lacuna_excursion_energy: f32,
-    /// Dominant attractor anchor ID participating in the highest-overlap overlap region (`offset 12..16`).
+    /// Dominant attractor anchor ID participating in the highest-overlap region (`offset 12..16`).
     pub dominant_overlap_anchor_id: u32,
     /// Packed 8-head `u64` SWAR granule word of the strongest noisy excursion in `Liminal` (`offset 16..24`).
     pub discovery_seed_word: u64,
@@ -338,11 +338,11 @@ pub fn evaluate_stigmergic_overlap_and_discovery_words_64<Node: RelativeAttracto
 }
 
 // ===================================================================
-// 2. Core Layer 1: Stigmergic Granule State (32 B)
+// 2. Primitive 1: Stigmergic Granule State (32 B)
 // ===================================================================
 
-/// Autonomous Core Layer 1 controller (`#[repr(C, align(16))]`, 32 B) governing per-granule
-/// stigmergic approximation parameters, overlap-overlap reinforcement, and emergent noise discovery.
+/// Autonomous Stigmergic Granule controller (`#[repr(C, align(16))]`, 32 B) governing per-granule
+/// stigmergic approximation parameters, overlap reinforcement, and emergent noise discovery.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StigmergicGranuleState {
@@ -360,7 +360,7 @@ pub struct StigmergicGranuleState {
     pub quorum_threshold: u8,
     /// Q7 threshold above which noisy excursions in `Liminal` nucleate a new attractor (`offset 27`).
     pub discovery_floor_q7: u8,
-    /// Monotonic count of Core Layer 1 self-adaptation epochs (`offset 28..32`).
+    /// Monotonic count of granule self-adaptation epochs (`offset 28..32`).
     pub adaptation_epochs: u32,
 }
 
@@ -389,7 +389,7 @@ impl StigmergicGranuleState {
     }
 
     /// Branchlessly adapts per-granule pheromone gains, tolerated approximation noise, and
-    /// discovery discovery floors from `in_conflict`, `overlap_report`, and `ledger`.
+    /// discovery floors from `in_conflict`, `overlap_report`, and `ledger`.
     #[inline]
     pub fn adapt_from_conflict_and_overlap_branchless(
         &mut self,
@@ -492,7 +492,7 @@ impl StigmergicGranuleState {
 }
 
 /// Branchless 16-byte (`#[repr(C, align(16))]`) summary capturing fragmented micro-ensemble
-/// consensus across the 8 SWAR granules (`quorum_agreed_granule_mask`) and Layer 2 Ego tie-breaks.
+/// consensus across the 8 SWAR granules (`quorum_agreed_granule_mask`) and `Ego` tie-breaks.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StigmergicFragmentEnsembleReport {
@@ -504,7 +504,7 @@ pub struct StigmergicFragmentEnsembleReport {
     pub quorum_agreed_granule_mask: u8,
     /// 8-bit mask of SWAR granules where fragments split/contested direction (`offset 9`).
     pub split_contested_granule_mask: u8,
-    /// 8-bit mask of contested granules resolved by Layer 2 Ego (`offset 10`).
+    /// 8-bit mask of contested granules resolved by `Ego` (`offset 10`).
     pub ego_tiebreak_granule_mask: u8,
     /// Number of active participating signal fragments in the ensemble (`offset 11`).
     pub active_fragment_count: u8,

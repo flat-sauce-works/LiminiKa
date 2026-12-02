@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Spine driver axis (`System`): deterministic I-Frame mechanical spine,
-//! physical `pinned` isolation, anonymous compute pool dispatch, and entropy decoding gate.
+//! read-only pin-floor bypass vetoes, anonymous compute pool dispatch, and entropy decoding gate.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]

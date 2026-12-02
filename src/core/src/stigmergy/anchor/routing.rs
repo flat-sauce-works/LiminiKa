@@ -499,9 +499,9 @@ impl PhaseAnchorRecord {
 
     /// **Top-2 Liminal Bifurcation Macro Routing ($\mathcal{O}(K)$ 64-Bit SWAR)**:
     /// Evaluates the Top-2 nearest macro centroids $(k_1^*, k_2^*)$ on $SO(2)^{64}$ in a single pass.
-    /// When the secondary centroid's gravitational pull satisfies $G_2 \ge \tau_{\mathrm{limina}} G_1$
+    /// When the secondary centroid's gravitational pull satisfies $G_2 \ge \tau_{\mathrm{liminal}} G_1$
     /// (e.g. [`super::DEFAULT_LIMINAL_BIFURCATION_GRAVITY_RATIO`]), interpolates along the shortest $S^1$
-    /// geodesic between both centroids (bridging the *Limina* inter-memory boundary) and stamps
+    /// geodesic between both centroids (bridging the liminal inter-memory boundary) and stamps
     /// `TRAIL_FLAG_LIMINAL_BEAT_ACTIVE | TRAIL_FLAG_SYNERGY_RESONANCE`.
     ///
     /// Returns `(primary_idx, secondary_idx, primary_anchor_id, secondary_anchor_id, blended_coherence,

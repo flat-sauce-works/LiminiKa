@@ -101,9 +101,8 @@ impl PointerTrail {
         (resonant_pull, coherence)
     }
 
-    /// Bridges the "unwritten space between the lines" (**Limina / Inter-Memory Hallucination**)
-    /// from `prev_memory_trail` ($M_{t-1}$) to `self` ($M_t$) in a **single fused 8-word SWAR pass**
-    /// (`0` branches, zero temporary array stack spills).
+    /// Bridges the liminal inter-memory boundary from `prev_memory_trail` ($M_{t-1}$) to `self`
+    /// ($M_t$) in a **single fused 8-word SWAR pass** (`0` branches, zero temporary array stack spills).
     #[inline]
     pub fn bridge_liminal_hallucinated_trail(
         &mut self,
@@ -331,7 +330,7 @@ impl PointerTrail {
     }
 
     /// Links `self` ($M_{t-1}$) to `next_trail` ($M_t$, identified by `next_trail_id`) by setting
-    /// `self.linked_trail_id = next_trail_id` and bridging their inter-memory **Limina** gap.
+    /// `self.linked_trail_id = next_trail_id` and bridging their inter-memory liminal gap.
     #[inline(always)]
     pub fn link_with_next_hallucinated_trail(
         &mut self,
@@ -530,7 +529,7 @@ pub fn evaluate_trail_chain_cohomology_and_joint_log_prob(
     ))
 }
 
-/// Bridges all consecutive inter-memory gaps (**Limina**) across `trail_chain` via
+/// Bridges all consecutive inter-memory liminal gaps across `trail_chain` via
 /// [`PointerTrail::bridge_liminal_hallucinated_trail`], recording any self-contradictory
 /// transitions ($H^1(K; \mathcal{F}) \neq 0$) into `bloom_filter`.
 ///
