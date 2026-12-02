@@ -446,12 +446,159 @@ fn audit_module_flow_balance(repo_root: &Path) -> Vec<String> {
     rows
 }
 
+/// Aggregated static "Outer-ness" profile for one architectural layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerOuterProfile {
+    /// Production (non-test) lines of code in the layer.
+    pub prod_loc: usize,
+    /// Non-zero float threshold comparisons (`< / <= / > / >=` against non-zero float literals).
+    pub float_cmps: usize,
+    /// Exported tunable `pub const ...: f32/f64` hyperparameter declarations (excluding math constants).
+    pub float_knobs: usize,
+    /// Host OS/environment I/O path references (`std::fs`, `std::env`, `std::io`, `std::path`, etc.).
+    pub host_io: usize,
+}
+
+impl LayerOuterProfile {
+    /// Computes weighted Outer-ness density per 1,000 production lines of code.
+    #[must_use]
+    pub fn outer_index(&self) -> f64 {
+        let weighted = (self.float_cmps as f64)
+            + 2.0 * (self.float_knobs as f64)
+            + 1.5 * (self.host_io as f64);
+        let denom = self.prod_loc.max(1) as f64;
+        (1000.0 * weighted) / denom
+    }
+
+    /// Classifies the layer band (`INNER`, `LOW`, `MID`, or `OUTER`).
+    #[must_use]
+    pub fn band_label(&self) -> &'static str {
+        if self.float_cmps == 0 && self.float_knobs == 0 && self.host_io == 0 {
+            "INNER"
+        } else {
+            let idx = self.outer_index();
+            if idx < 3.0 {
+                "LOW"
+            } else if idx < 15.0 {
+                "MID"
+            } else {
+                "OUTER"
+            }
+        }
+    }
+}
+
+const PURE_MATH_FLOAT_CONST_PREFIXES: &[&str] = &[
+    "PI",
+    "TAU",
+    "LN_",
+    "Q7_",
+    "F32_",
+    "EPS",
+    "DEFAULT_ENTROPY_EPS",
+    "MAX_SURROGATE_ENTROPY_LN2",
+];
+
+fn count_exported_float_knobs(code: &str) -> usize {
+    let mut count = 0usize;
+    for line in code.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub const ")
+            && let Some((name, after_name)) = rest.split_once(':')
+        {
+            let name = name.trim();
+            let ty_part = after_name.trim_start();
+            let is_float_ty = ty_part.starts_with("f32") || ty_part.starts_with("f64");
+            let is_pure_math = PURE_MATH_FLOAT_CONST_PREFIXES
+                .iter()
+                .any(|p| name.starts_with(p));
+            if is_float_ty && !is_pure_math {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn count_host_io_refs(code: &str) -> usize {
+    const HOST_IO_PREFIXES: &[&str] = &[
+        "std::fs",
+        "std::env",
+        "std::io",
+        "std::net",
+        "std::path",
+        "std::process",
+        "std::time",
+    ];
+    HOST_IO_PREFIXES
+        .iter()
+        .map(|pat| code.matches(pat).count())
+        .sum()
+}
+
+/// Computes static Outer-ness metrics across a single production source string.
+#[must_use]
+pub fn measure_source_outer_profile(raw_source: &str) -> LayerOuterProfile {
+    let code = extract_non_test_code(raw_source);
+    let prod_loc = code.lines().filter(|l| !l.trim().is_empty()).count();
+    LayerOuterProfile {
+        prod_loc,
+        float_cmps: count_float_threshold_cmps(&code),
+        float_knobs: count_exported_float_knobs(&code),
+        host_io: count_host_io_refs(&code),
+    }
+}
+
+fn audit_layer_outer_profile(repo_root: &Path) -> Vec<String> {
+    const LAYERS: &[(&str, &str)] = &[
+        ("Lv.0 liminal", "src/liminal/src"),
+        ("Lv.1 core/foundation", "src/core/src/foundation"),
+        ("Lv.2 core/stigmergy", "src/core/src/stigmergy"),
+        ("Lv.3 core/drivers", "src/core/src/drivers"),
+        ("Lv.4 core/runtime", "src/core/src/runtime"),
+        ("adapter/host", "src/adapter/src/host"),
+        ("adapter/llm", "src/adapter/src/llm"),
+        ("adapter/composite", "src/adapter/src/composite"),
+        ("dsl", "src/dsl/src"),
+        ("cli", "src/cli/src"),
+    ];
+
+    let mut rows = Vec::new();
+    for &(label, rel_dir) in LAYERS {
+        let mut agg = LayerOuterProfile {
+            prod_loc: 0,
+            float_cmps: 0,
+            float_knobs: 0,
+            host_io: 0,
+        };
+        for (_rel, rs_file) in iter_prod_files(repo_root, &[rel_dir]) {
+            let raw = fs::read_to_string(&rs_file).expect("read outer-profile file");
+            let p = measure_source_outer_profile(&raw);
+            agg.prod_loc += p.prod_loc;
+            agg.float_cmps += p.float_cmps;
+            agg.float_knobs += p.float_knobs;
+            agg.host_io += p.host_io;
+        }
+        rows.push(format!(
+            "  {label:<22} | loc={:>5} | fcmp={:>3} | fknob={:>2} | io={:>3} | outer={:>5.2} | {}",
+            agg.prod_loc,
+            agg.float_cmps,
+            agg.float_knobs,
+            agg.host_io,
+            agg.outer_index(),
+            agg.band_label()
+        ));
+    }
+    rows
+}
+
 /// Renders the complete non-blocking Meta-Audit report (always exits 0).
 pub fn render_coupling_audit(repo_root: &Path) -> String {
     let (hotspot_warns, infra_notes) = audit_unintegrated_hotspots(repo_root);
     let discard_warns = audit_discarded_returns(repo_root);
     let uncalled_core = audit_unreferenced_core_control_surfaces(repo_root);
     let flow_rows = audit_module_flow_balance(repo_root);
+    let outer_rows = audit_layer_outer_profile(repo_root);
 
     let mut lines = vec![
         "=== Architecture Meta-Audit Radar (Non-Blocking Warnings, Exit 0) ===".to_string(),
@@ -495,6 +642,41 @@ pub fn render_coupling_audit(repo_root: &Path) -> String {
     lines.push(String::new());
     lines.push("4. Module Downward-vs-Upward Feedback Balance:".to_string());
     lines.extend(flow_rows);
+
+    lines.push(String::new());
+    lines.push("5. Layer Outer-ness Profile (float threshold cmps, float knobs, host I/O per 1k prod LOC):".to_string());
+    lines.extend(outer_rows);
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outer_profile_distinguishes_inner_zero_from_outer_knobs_and_io() {
+        let inner = r#"
+pub const MAX_SLOTS: usize = 16;
+pub const Q7_UNIT_SCALE: f32 = 1.0 / 128.0;
+pub const fn matches(w: u16, m: u16, p: u16) -> bool { (m != 0) & ((w & m) == p) }
+"#;
+        let p_in = measure_source_outer_profile(inner);
+        assert_eq!(p_in.float_cmps, 0);
+        assert_eq!(p_in.float_knobs, 0);
+        assert_eq!(p_in.host_io, 0);
+        assert_eq!(p_in.band_label(), "INNER");
+
+        let outer = r#"
+use std::fs::File;
+use std::path::Path;
+pub const DEFAULT_DECAY: f32 = 0.92;
+pub fn check(x: f32) -> bool { x > 0.75 && x <= 0.95 }
+"#;
+        let p_out = measure_source_outer_profile(outer);
+        assert_eq!(p_out.float_cmps, 2);
+        assert_eq!(p_out.float_knobs, 1);
+        assert_eq!(p_out.host_io, 2);
+        assert_eq!(p_out.band_label(), "OUTER");
+    }
 }

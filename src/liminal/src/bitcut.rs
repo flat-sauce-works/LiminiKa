@@ -1,10 +1,11 @@
 // name: src/liminal/src/bitcut.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Branchless atomic bit-partition utilities ([`BitCut<T>`], [`BitCut8`], [`BitCut32`], [`BitCut64`]).
+//! Branchless atomic bit-partition utilities ([`BitCut<T>`], [`BitCut8`], [`BitCut16`],
+//! [`BitCut32`], [`BitCut64`]).
 //!
 //! Provides zero-allocation, constant-time set-difference, intersection, refinement, and De Morgan
-//! prohibition composition primitives across 8-, 32-, and 64-bit domains.
+//! prohibition composition primitives across 8-, 16-, 32-, and 64-bit domains.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -104,10 +105,13 @@ macro_rules! impl_bitcut_uint {
     };
 }
 
-impl_bitcut_uint!(u8, u32, u64);
+impl_bitcut_uint!(u8, u16, u32, u64);
 
 /// Branchless 8-bit atomic partition (`2` bytes).
 pub type BitCut8 = BitCut<u8>;
+
+/// Branchless 16-bit atomic partition (`4` bytes).
+pub type BitCut16 = BitCut<u16>;
 
 /// Branchless 32-bit atomic partition (`8` bytes).
 pub type BitCut32 = BitCut<u32>;
@@ -117,6 +121,7 @@ pub type BitCut64 = BitCut<u64>;
 
 const _: () = {
     assert!(size_of::<BitCut8>() == 2);
+    assert!(size_of::<BitCut16>() == 4);
     assert!(size_of::<BitCut32>() == 8);
     assert!(size_of::<BitCut64>() == 16);
 };
@@ -195,5 +200,18 @@ mod tests {
         let composed64 = c64_a.union_prohibited(c64_b);
         assert_eq!(composed64.inside, 0x0FFF_0000_0FFF_00FF);
         assert_eq!(composed64.outside, 0xF000_0000_F000_0000);
+
+        let c16_a = BitCut16::split(0xFFFF, 0x0F0F);
+        let c16_b = BitCut16::split(0xFFFF, 0x00FF);
+        assert_eq!(c16_a.intersect(c16_b), 0x000F);
+        assert_eq!(c16_a.excess_over(c16_b), 0x0F00);
+        assert_eq!(c16_b.excess_over(c16_a), 0x00F0);
+        assert_eq!(c16_a.blindspot_mask(c16_b), 0xF000);
+        let (c16_in, c16_out) = c16_a.refine(0x00FF);
+        assert_eq!(
+            c16_in.inside | c16_in.outside | c16_out.inside | c16_out.outside,
+            0xFFFF
+        );
+        assert_eq!(c16_a.union_prohibited(c16_b).inside, 0x0FFF);
     }
 }

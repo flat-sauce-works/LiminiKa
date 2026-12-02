@@ -7,12 +7,14 @@
 //! - [`axiom`]: Two-axis `Cuttable` x `Definite` scope typestate algebra (`Scoped<O, T>`,
 //!   `Indivisible<C, T>` over `Unmarked` / `Active` / `Grounded`) and orthogonal 4-state
 //!   observation gap readings (`Lacuna`).
-//! - [`bitcut`]: Branchless 8-, 32-, and 64-bit atomic set-partition utilities (`BitCut<T>`).
+//! - [`bitcut`]: Branchless 8-, 16-, 32-, and 64-bit atomic set-partition utilities (`BitCut<T>`).
 //! - [`composite`]: 128-byte flat composite-space topology descriptor (`LiminalSpaceMap`),
 //!   monotonic 5-bit restriction algebra, and domain-typed CRC32 digest wrappers.
 //! - [`constants`]: ABI version/capability constants, status codes (`LmnkStatus`), Q7 fixed-point
 //!   scales, domain-agnostic threshold masks, and `2 Primitives x 3 Drivers` attribution tags.
 //! - [`partition`]: 16-byte 8-granule 4-state `LacunaPartition8` and `EpistemicRegime`.
+//! - [`policy`]: 3-bit `DriverCaps`, 8-bit `SlotAttrClass`, and branchless 16-bit/8-bit TCAM
+//!   policy clauses (`PolicyClause`, `AttrPolicyClause`, `PolicyEvalReport`).
 //! - [`pulse`]: Unified 64-byte `BoundaryPulse` POD, upward taint propagation, external aperture
 //!   projection, and `axiom::cut` bridge transitions.
 //! - [`select`]: Branchless primitive selectors shared upward.
@@ -24,7 +26,7 @@
 
 /// Boundary axiom kernel (`cut` and `lacuna`).
 pub mod axiom;
-/// Branchless 8-, 32-, and 64-bit atomic bit-partition utilities.
+/// Branchless 8-, 16-, 32-, and 64-bit atomic bit-partition utilities.
 pub mod bitcut;
 /// Flat composite-space descriptors, monotonic restriction algebra, and domain digests.
 pub mod composite;
@@ -32,6 +34,8 @@ pub mod composite;
 pub mod constants;
 /// `EpistemicRegime` and branchless 16-byte 8-granule `LacunaPartition8`.
 pub mod partition;
+/// Branchless 3-bit driver capabilities, 8-bit slot attributes, and TCAM policy clauses.
+pub mod policy;
 /// Unified 64-byte `BoundaryPulse`, taint propagation, and axiom bridge transitions.
 pub mod pulse;
 /// Constant-time branchless primitive selectors.
@@ -44,6 +48,7 @@ pub use self::bitcut::*;
 pub use self::composite::*;
 pub use self::constants::*;
 pub use self::partition::*;
+pub use self::policy::*;
 pub use self::pulse::*;
 pub use self::select::*;
 pub use self::threshold::*;
@@ -55,4 +60,9 @@ const _: () = {
     assert!(core::mem::size_of::<LacunaPartition8>() == 16);
     assert!(core::mem::size_of::<LiminalSpaceMap>() == 128);
     assert!(core::mem::size_of::<BoundaryPulse>() == 64);
+    assert!(core::mem::size_of::<DriverCaps>() == 1);
+    assert!(core::mem::size_of::<SlotAttrClass>() == 1);
+    assert!(core::mem::size_of::<PolicyClause>() == 4);
+    assert!(core::mem::size_of::<AttrPolicyClause>() == 2);
+    assert!(core::mem::size_of::<PolicyEvalReport>() == 8);
 };
