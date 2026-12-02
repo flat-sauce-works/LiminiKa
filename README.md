@@ -192,10 +192,11 @@ The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Mon
 
 ## Community, Forks and Technical Disclaimer
 
-LiminiKa is an **experimental proof-of-concept (PoC) project** born from personal motivation.
+LiminiKa is a **personal, experimental proof-of-concept (PoC) playground** shared openly under permissive licenses (**MIT / Apache-2.0** for code, **CC BY 4.0** for documentation).
 
-* **Discussions & Forks**: Join **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** to share ideas or questions, and feel free to fork the repo for your own experiments. Before opening large code PRs, please start an **[Issue](https://github.com/flat-sauce-works/LiminiKa/issues)** or Discussion to avoid conflicts.
-* **Technical Disclaimer**: This project prioritizes exploratory PoC work over academic rigor; the maintainer is learning low-layer systems and compiler design through it, so comments in Issues or Discussions do not guarantee technical accuracy.
+* **Fork-First Philosophy**: You are warmly encouraged to **fork this repository** and take it in any direction you enjoy—experimenting freely in your own fork is the fastest and most flexible way to build on these ideas.
+* **Upstream Scope & Discussions**: Upstream moves at the author's personal pace and frequently makes large, breaking architectural changes. Ideas, questions, and feedback are always welcome in **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** and **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** (in English or Japanese), and small bug fixes or documentation improvements are appreciated, though upstream merging is never guaranteed and uncoordinated feature or direction-changing PRs may be closed without merging (see [`CONTRIBUTING.md`](./CONTRIBUTING.md)).
+* **Technical Disclaimer**: This project prioritizes exploratory PoC work over academic rigor; the author is learning low-layer systems and compiler design through it, so comments in Issues or Discussions do not guarantee technical accuracy.
 
 ---
 

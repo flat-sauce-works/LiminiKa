@@ -192,10 +192,11 @@ LiminiKa/
 
 ## コミュニティ、フォーク & 技術的免責事項 (Community, Forks and Technical Disclaimer)
 
-LiminiKa は、個人の動機から生まれた**実験的・概念検証（PoC）プロジェクト**です。
+LiminiKa は、個人の動機から生まれた**実験的・概念検証（PoC）の実験場**であり、自由度の高いライセンス（コードは **MIT / Apache-2.0**、ドキュメントは **CC BY 4.0**）のもとでオープンに公開しています。
 
-* **Discussions & フォーク**：**[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** でのアイデア共有や質問、独自の実験のためのフォークを歓迎します。大きなコード変更を伴う PR の前には、衝突防止のため **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** か Discussion でご相談ください。
-* **技術的免責事項**：本プロジェクトは学術的厳密性よりも探求と PoC の実装を優先しています。メンテナは開発を通じて低レイヤーやコンパイラを学習中であり、Issues や Discussions での回答は技術的正確性を保証するものではありません。
+* **フォーク最推奨（Fork-First）**：独自のアレンジや別方向への発展を試したい場合は、ぜひ**このリポジトリをフォークして自由に遊んでください**。自分のフォークで進めるのが一番制約がなく、楽しく試せる方法です。
+* **本リポジトリ（上流）の進め方と Discussions**：本リポジトリは作者個人のペースで進めており、設計を大きく壊す変更も頻繁に行います。アイデアや質問の共有は **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** や **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)**（日本語・英語どちらも可）でお気軽にどうぞ。小規模なバグ修正やドキュメント改善もありがたいですが、上流へのマージは保証しておらず、事前相談のない機能追加 PR や方向性を変える PR はマージせず閉じることがあります（詳細は [`CONTRIBUTING.md`](./CONTRIBUTING.md) を参照してください）。
+* **技術的免責事項**：本プロジェクトは学術的厳密性よりも探求と PoC の実装を優先しています。作者は開発を通じて低レイヤーやコンパイラを学習中であり、Issues や Discussions での回答は技術的正確性を保証するものではありません。
 
 ---
 
