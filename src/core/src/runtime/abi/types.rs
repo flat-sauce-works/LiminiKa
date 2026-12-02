@@ -846,7 +846,7 @@ pub struct lmnk_rope_steer_params_t {
     pub reserved0: [u8; 3],
     /// Soft PhaseClamp ceiling in radians (`0.0` uses `DEFAULT_PHASE_CLAMP_MAX_RAD`, `offset 24..28`).
     pub max_rad: f32,
-    /// Batch token count (`v0.5.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 28..32`).
+    /// Batch token count (`v0.6.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 28..32`).
     pub num_tokens: u32,
     /// Stride in `f32` elements between consecutive tokens (`0` = dense `head_dim * num_heads`, `offset 32..36`).
     pub token_stride_elems: u32,
@@ -885,7 +885,7 @@ impl Default for lmnk_rope_steer_params_t {
 pub struct lmnk_rope_procrustes_params_t {
     /// Envelope byte size (`sizeof(lmnk_rope_procrustes_params_t)`, `offset 0..4`).
     pub struct_size: u32,
-    /// Reserved flags (must be `0` in `v0.5.0`, `offset 4..8`).
+    /// Reserved flags (must be `0` in `v0.6.0`, `offset 4..8`).
     pub flags: u32,
     /// Attention head dimension (`offset 8..12`).
     pub head_dim: u32,
@@ -897,7 +897,7 @@ pub struct lmnk_rope_procrustes_params_t {
     pub rope_layout: u8,
     /// Explicit zero padding (`offset 21..24`).
     pub reserved0: [u8; 3],
-    /// Batch token count (`v0.5.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 24..28`).
+    /// Batch token count (`v0.6.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 24..28`).
     pub num_tokens: u32,
     /// Stride in `f32` elements between consecutive tokens (`0` = dense, `offset 28..32`).
     pub token_stride_elems: u32,
@@ -943,7 +943,7 @@ pub struct lmnk_rank1_eval_params_t {
     pub dim_out: u32,
     /// Total element count of the caller-owned `arena` buffer (`offset 16..20`).
     pub arena_len: u32,
-    /// Batch token count (`v0.5.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 20..24`).
+    /// Batch token count (`v0.6.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 20..24`).
     pub num_tokens: u32,
     /// Stride in `f32` elements between consecutive tokens (`0` = dense, `offset 24..28`).
     pub token_stride_elems: u32,
@@ -985,7 +985,7 @@ impl Default for lmnk_rank1_eval_params_t {
 pub struct lmnk_gateway_steer_params_t {
     /// Envelope byte size (`sizeof(lmnk_gateway_steer_params_t)`, `offset 0..4`).
     pub struct_size: u32,
-    /// Reserved flags (must be `0` in `v0.5.0`, `offset 4..8`).
+    /// Reserved flags (must be `0` in `v0.6.0`, `offset 4..8`).
     pub flags: u32,
     /// Attention head dimension (`offset 8..12`).
     pub head_dim: u32,
@@ -1003,7 +1003,7 @@ pub struct lmnk_gateway_steer_params_t {
     pub fact_energy: f32,
     /// Subjective-persona signal energy (`offset 28..32`).
     pub persona_energy: f32,
-    /// Batch token count (`v0.5.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 32..36`).
+    /// Batch token count (`v0.6.0` supports `1` only; `!= 1` returns `LMNK_ERR_NOT_IMPLEMENTED`, `offset 32..36`).
     pub num_tokens: u32,
     /// Stride in `f32` elements between consecutive tokens (`0` = dense, `offset 36..40`).
     pub token_stride_elems: u32,
@@ -1055,7 +1055,7 @@ pub struct lmnk_section_input_t {
     pub struct_size: u32,
     /// Section kind ID (`LMNK_SECTION_*` or custom `u16`, `offset 4..6`).
     pub kind: u16,
-    /// Per-section flags (must be `0` in `v0.5.0`, `offset 6..8`).
+    /// Per-section flags (must be `0` in `v0.6.0`, `offset 6..8`).
     pub flags: u16,
     /// Byte length of `payload` (must be `> 0`, `offset 8..12`).
     pub payload_len: u32,

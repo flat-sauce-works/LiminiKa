@@ -261,7 +261,7 @@ impl LiminalTopologyMatrix {
     }
 }
 
-/// Canonical compile-time `LiminiKa` `v0.5.0` topology matrix.
+/// Canonical compile-time `LiminiKa` `v0.6.0` topology matrix.
 pub const CORE_TOPOLOGY: LiminalTopologyMatrix = LiminalTopologyMatrix::canonical();
 
 const _: () = {

@@ -107,7 +107,7 @@ flowchart TD
         L2_stigmergy["Lv.2 stigmergy (Substrate & Anchors) - 21 files, 14121 LOC"]
         subgraph WS_L3["Lv.3 drivers (Orthogonal Axes & Tension)"]
             L3_spine["Lv.3 drivers/spine (Spine SSOT) - 7 files, 3884 LOC"]
-            L3_ego["Lv.3 drivers/ego (Ego P-Frame) - 2 files, 353 LOC"]
+            L3_ego["Lv.3 drivers/ego (Ego Symmetry) - 2 files, 353 LOC"]
             L3_envelope["Lv.3 drivers/envelope (Safety Envelope) - 1 file, 938 LOC"]
             L3_drivers_hub["Lv.3 drivers/mod (Tension) - 1 file, 366 LOC"]
         end

@@ -347,7 +347,7 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
         ),
         format!(
             "            L3_ego[\"{}\"]",
-            core_label("drivers::ego", "Lv.3 drivers/ego (Ego P-Frame)")
+            core_label("drivers::ego", "Lv.3 drivers/ego (Ego Symmetry)")
         ),
         format!(
             "            L3_envelope[\"{}\"]",

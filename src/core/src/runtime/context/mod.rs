@@ -293,11 +293,11 @@ pub struct OrchestratorStatusSnapshot {
     pub liminal_threshold_mask: u32,
     /// Active Core Stack Slot 1 `Stigmergic` overlap-core granule mask.
     pub stigmergic_overlap_core_mask: u8,
-    /// Whether Core Stack Slot 2 `LiminalEgoState` intervention is active.
+    /// Whether observed Ego intervention (`PULSE_FLAG_INTERVENED`) is active.
     pub ego_active: bool,
-    /// Monotonic count of Core Stack Slot 2 Ego interventions applied.
+    /// Monotonic count of Ego symmetry-breaking interventions applied.
     pub ego_intervention_epochs: u32,
-    /// Whether Core Stack Slot 0 boundaries are quiescent (`stationary_shortcut_ready != 0`).
+    /// Whether Level 0 boundary thresholds are quiescent (`stationary_shortcut_ready != 0`).
     pub stationary_shortcut_ready: bool,
     /// Bitmask of external [`crate::runtime::horizon::LatentHorizonSlot`] traits currently slid into the
     /// cognitive window.
@@ -322,8 +322,8 @@ pub const LMNK_RUNTIME_SNAPSHOT_PAYLOAD_BYTES: usize = 512;
 pub const LMNK_RUNTIME_SNAPSHOT_TOTAL_BYTES: usize = 640;
 
 /// Compact derived configuration fields split out of [`Config`] (`24 B, align(8)`) so
-/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 320`), [`SystemSpineState`] (`@ 384`),
-/// [`EnvelopeBounds`] (`@ 416`), and [`BoundaryPulse`] (`@ 448`) within a 5,248-byte L1D footprint.
+/// [`RuntimeContext`] embeds [`EnvelopeState`] (`@ 256`), [`SystemSpineState`] (`@ 320`),
+/// [`EnvelopeBounds`] (`@ 352`), and [`BoundaryPulse`] (`@ 384`) within a 4,224-byte L1D footprint.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct DerivedRuntimeConfig {
@@ -680,7 +680,7 @@ impl RuntimeContext {
         }
     }
 
-    /// Scrubs all 5,248 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
+    /// Scrubs all 4,224 bytes of a raw [`RuntimeContext`] pointer via volatile zeroization without
     /// creating any intermediate Rust reference (preserving Stacked Borrows provenance for FFI teardown).
     ///
     /// # Safety
@@ -708,11 +708,11 @@ impl RuntimeContext {
         unsafe { core::ptr::addr_of!((*ptr).allocation_mode).read() }
     }
 
-    /// Scrubs all 5,248 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
+    /// Scrubs all 4,224 bytes of this [`RuntimeContext`] via volatile zeroization and restores valid
     /// empty enum discriminants so the reference remains structurally valid without drop glue.
     pub fn zeroize_in_place(&mut self) {
         let raw = core::ptr::from_mut(self);
-        // SAFETY: `raw` derives from a uniquely borrowed 5,248-byte `RuntimeContext` with `!needs_drop`
+        // SAFETY: `raw` derives from a uniquely borrowed 4,224-byte `RuntimeContext` with `!needs_drop`
         // and is never re-borrowed through `self` after `zeroize_raw`. Recursive field audit confirms
         // `EntropyController.is_active: bool` (`false`), `CoreTelemetryBank.ema_initialized: bool`
         // (`false`), `ComputePressureRegime::Quiescent = 0`, `TelemetryVerbosityMode::Coarse = 0`,

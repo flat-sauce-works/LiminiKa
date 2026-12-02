@@ -68,7 +68,7 @@ fn test_lmnk_types_abi_layout_invariants() {
     );
     assert_eq!(offset_of!(liminika_core::abi::lmnk_config_t, reserved), 50);
 
-    // Verify versioned fixed-width v0.5.0 parameter structs and views
+    // Verify versioned fixed-width v0.6.0 parameter structs and views
     assert_eq!(size_of::<liminika_core::abi::lmnk_abi_info_t>(), 64);
     assert_eq!(align_of::<liminika_core::abi::lmnk_abi_info_t>(), 8);
     assert_eq!(

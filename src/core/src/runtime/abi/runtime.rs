@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Version handshake, configuration, `RuntimeContext` lifecycle/policy/decode/state/persistence,
-//! and generic `.lmnk` container C-ABI entry points (`v0.5.0`, `0x0000_0500`).
+//! and generic `.lmnk` container C-ABI entry points (`v0.6.0`, `0x0000_0600`).
 
 use super::*;
 use crate::runtime::storage::{
@@ -14,7 +14,7 @@ use crate::runtime::storage::{
 // 1. Two-Stage Version Handshake & Configuration (6 functions)
 // ===================================================================
 
-/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0500`).
+/// Returns the packed hexadecimal C-ABI version identifier (`0x0000_0600`).
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX

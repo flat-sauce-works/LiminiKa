@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Hot-path `float*`-only tensor kernel and Lacuna partition C-ABI entry points
-//! (`v0.5.0`, `0x0000_0500`, Strict Provenance `.addr()` compliant).
+//! (`v0.6.0`, `0x0000_0600`, Strict Provenance `.addr()` compliant).
 
 use super::*;
 use crate::runtime::gateway::{GatewayPhaseSteeringExt, GatewaySteerInput};
@@ -339,7 +339,7 @@ pub unsafe extern "C" fn lmnk_lacuna_partition_eval(
 }
 
 /// Evaluates one standalone Tier-1 safety-envelope constraint step (`0 alloc`, `0 fdiv`)
-/// directly on a 64-byte [`lmnk_envelope_state_t`] without requiring a 5,248-byte `RuntimeContext`.
+/// directly on a 64-byte [`lmnk_envelope_state_t`] without requiring a 4,224-byte `RuntimeContext`.
 ///
 /// Caller must initialize `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`128`) and
 /// zero-fill `params->reserved`.

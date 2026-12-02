@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Flattened composite-space (`LiminalSpaceMap`, `CompositeSpaceBoard`, `BoundaryPulse`)
-//! C-ABI entry points (`v0.5.0`, `0x0000_0500`, Strict Provenance `.addr()` compliant).
+//! C-ABI entry points (`v0.6.0`, `0x0000_0600`, Strict Provenance `.addr()` compliant).
 
 use super::*;
 use crate::drivers::{EGO_SYMMETRY_KNOWN_FLAGS, EnvelopeBounds};

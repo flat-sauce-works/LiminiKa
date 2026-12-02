@@ -48,7 +48,7 @@ pub(super) fn validate_param_struct_size<T>(actual_size: u32) -> LmnkResult<()> 
     }
 }
 
-/// Validates batch token count (`v0.5.0` supports `1` only) and optional per-token stride.
+/// Validates batch token count (`v0.6.0` supports `1` only) and optional per-token stride.
 #[inline(always)]
 pub(super) fn validate_token_batch(
     num_tokens: u32,
