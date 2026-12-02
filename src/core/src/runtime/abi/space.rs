@@ -23,7 +23,7 @@ const fn map_space_error(err: SpaceMapError) -> LmnkStatus {
 }
 
 // ===================================================================
-// 5. Composite Space Map & Shared Stigmergic Board (5 functions)
+// 5. Composite Space Map & Shared Stigmergic Board (6 functions)
 // ===================================================================
 
 /// Verifies structural invariants, monotonic restrictions, topology binding, and both

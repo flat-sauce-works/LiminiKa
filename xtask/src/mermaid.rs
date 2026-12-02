@@ -173,62 +173,99 @@ fn node_id(key: &str) -> &'static str {
     }
 }
 
+/// Formats a non-negative integer with ASCII comma thousands separators (`4887` -> `"4,887"`).
+pub fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + (len.saturating_sub(1) / 3));
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Formats a count with singular/plural English noun (`1 file` vs `2 files`).
+pub fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    let unit = if count == 1 { singular } else { plural };
+    format!("{} {unit}", format_thousands(count))
+}
+
+fn format_node_label(name: &str, detail: &str, files: usize, loc: usize, loc_unit: &str) -> String {
+    format!(
+        "{name}<br/>{detail}<br/>{} / {} {loc_unit}",
+        pluralize(files, "file", "files"),
+        format_thousands(loc)
+    )
+}
+
 /// Renders the live Y-shaped 5-layer DAG as a Mermaid `flowchart TD` diagram.
 pub fn render_mermaid(core_src: &Path) -> String {
     let (files_per_node, loc_per_node, edge_counts) = collect_dag_metrics(core_src);
-    let node_label = |key: &str, title: &str| -> String {
+    let node_label = |key: &str, name: &str, detail: &str| -> String {
         let f = files_per_node.get(key).copied().unwrap_or(0);
         let l = loc_per_node.get(key).copied().unwrap_or(0);
-        format!("{title} - {f} files, {l} LOC")
+        format_node_label(name, detail, f, l, "LOC")
     };
 
     let mut lines = vec![
         "flowchart TD".to_string(),
         format!(
             "    L0_liminal[\"{}\"]",
-            node_label("liminal", "Lv.0 liminal (Boundary Axioms & AbstractDomain)")
+            node_label(
+                "liminal",
+                "Lv.0 liminal",
+                "Boundary Axioms & AbstractDomain"
+            )
         ),
         format!(
             "    L1_foundation[\"{}\"]",
             node_label(
                 "foundation",
-                "Lv.1 foundation (Pure SWAR, RoPE & Cohomology)"
+                "Lv.1 foundation",
+                "Pure SWAR, RoPE & Cohomology"
             )
         ),
         format!(
             "    L2_stigmergy[\"{}\"]",
-            node_label("stigmergy", "Lv.2 stigmergy (Substrate & PhaseAnchors)")
+            node_label("stigmergy", "Lv.2 stigmergy", "Substrate & PhaseAnchors")
         ),
         "    subgraph L3_drivers[\"Lv.3 drivers (Orthogonal Axes & Tension)\"]".to_string(),
         format!(
             "        L3_spine[\"{}\"]",
             node_label(
                 "drivers::spine",
-                "drivers/spine (Reflex & EntropyController)"
+                "drivers/spine",
+                "Reflex & EntropyController"
             )
         ),
         format!(
             "        L3_ego[\"{}\"]",
             node_label(
                 "drivers::ego",
-                "drivers/ego (EgoSymmetryConfig & DistortionTension)"
+                "drivers/ego",
+                "EgoSymmetryConfig & Symmetry"
             )
         ),
         format!(
             "        L3_envelope[\"{}\"]",
             node_label(
                 "drivers::envelope",
-                "drivers/envelope (Bounds & EnvelopeState)"
+                "drivers/envelope",
+                "Bounds & EnvelopeState"
             )
         ),
         format!(
             "        L3_drivers_hub[\"{}\"]",
-            node_label("drivers", "drivers/mod (DistortionTension)")
+            node_label("drivers", "drivers/mod", "DistortionTension")
         ),
         "    end".to_string(),
         format!(
             "    L4_runtime[\"{}\"]",
-            node_label("runtime", "Lv.4 runtime (Context, Gateway, Horizon, ABI)")
+            node_label("runtime", "Lv.4 runtime", "Context, Gateway, Horizon, ABI")
         ),
         String::new(),
     ];
@@ -240,8 +277,9 @@ pub fn render_mermaid(core_src: &Path) -> String {
             .unwrap_or(0);
         if refs > 0 {
             lines.push(format!(
-                "    {} -->|{refs} refs| {}",
+                "    {} -->|{}| {}",
                 node_id(provider),
+                pluralize(refs, "ref", "refs"),
                 node_id(consumer)
             ));
         }
@@ -249,14 +287,6 @@ pub fn render_mermaid(core_src: &Path) -> String {
 
     lines.push(String::new());
     lines.join("\n")
-}
-
-fn plural_files(count: usize) -> String {
-    if count == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{count} files")
-    }
 }
 
 /// Renders workspace crates -> adapter canonical gates -> core 5-layer DAG as Mermaid.
@@ -292,10 +322,10 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     let ad_stigmergy_vals = ad_core.get("stigmergy").copied().unwrap_or(0);
     let ad_drivers_vals = ad_core.get("drivers").copied().unwrap_or(0);
 
-    let core_label = |key: &str, title: &str| -> String {
+    let core_label = |key: &str, name: &str, detail: &str| -> String {
         let f = files_per_node.get(key).copied().unwrap_or(0);
         let l = loc_per_node.get(key).copied().unwrap_or(0);
-        format!("{title} - {}, {l} LOC", plural_files(f))
+        format_node_label(name, detail, f, l, "LOC")
     };
 
     let mut lines = vec![
@@ -304,66 +334,86 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
             .to_string(),
         "    subgraph WS_HOSTS[\"Workspace Host Crates & Evaluation Harness\"]".to_string(),
         format!(
-            "        W_dsl[\"liminika-dsl (Parser/AST) - {}, {dsl_loc} prod LOC\"]",
-            plural_files(dsl_files)
+            "        W_dsl[\"{}\"]",
+            format_node_label("liminika-dsl", "Parser & AST", dsl_files, dsl_loc, "prod LOC")
         ),
         format!(
-            "        W_cli[\"liminika-cli (CLI & C-ABI Smoke) - {}, {cli_loc} prod LOC\"]",
-            plural_files(cli_files)
+            "        W_cli[\"{}\"]",
+            format_node_label(
+                "liminika-cli",
+                "CLI & C-ABI Smoke",
+                cli_files,
+                cli_loc,
+                "prod LOC"
+            )
         ),
         format!(
-            "        W_eval[\"candle_eval (Thin Eval Harness) - {}, {eval_loc} prod LOC\"]",
-            plural_files(eval_files)
+            "        W_eval[\"{}\"]",
+            format_node_label(
+                "candle_eval",
+                "Thin Eval Harness",
+                eval_files,
+                eval_loc,
+                "prod LOC"
+            )
         ),
         "    end".to_string(),
         "    subgraph WS_ADAPTER[\"Canonical Adapter Gate (liminika-adapter)\"]".to_string(),
         format!(
-            "        W_adapter[\"ModelSteeringAdapter + TurnOrchestrator + CompiledTokenCorpus - {}, {} prod LOC\"]",
-            plural_files(ad_files.saturating_sub(host_files)),
-            ad_loc.saturating_sub(host_loc)
+            "        W_adapter[\"{}\"]",
+            format_node_label(
+                "liminika-adapter (llm & composite)",
+                "ModelSteeringAdapter, TurnOrchestrator, Corpus",
+                ad_files.saturating_sub(host_files),
+                ad_loc.saturating_sub(host_loc),
+                "prod LOC"
+            )
         ),
         format!(
-            "        W_host[\"App-Agnostic Host (host/ - LLM-isolated) - {}, {host_loc} prod LOC\"]",
-            plural_files(host_files)
+            "        W_host[\"{}\"]",
+            format_node_label(
+                "liminika-adapter (host/)",
+                "App-Agnostic Host (LLM-isolated)",
+                host_files,
+                host_loc,
+                "prod LOC"
+            )
         ),
         "    end".to_string(),
         "    subgraph WS_CORE[\"liminika-core (#![no_std] 5-Layer Unidirectional DAG)\"]".to_string(),
         format!(
             "        L0_liminal[\"{}\"]",
-            core_label("liminal", "Lv.0 liminal (Axioms & Lacuna)")
+            core_label("liminal", "Lv.0 liminal", "Axioms & Lacuna")
         ),
         format!(
             "        L1_foundation[\"{}\"]",
-            core_label("foundation", "Lv.1 foundation (SWAR, RoPE, Pod)")
+            core_label("foundation", "Lv.1 foundation", "SWAR, RoPE, Pod")
         ),
         format!(
             "        L2_stigmergy[\"{}\"]",
-            core_label("stigmergy", "Lv.2 stigmergy (Substrate & Anchors)")
+            core_label("stigmergy", "Lv.2 stigmergy", "Substrate & Anchors")
         ),
         "        subgraph WS_L3[\"Lv.3 drivers (Orthogonal Axes & Tension)\"]".to_string(),
         format!(
             "            L3_spine[\"{}\"]",
-            core_label("drivers::spine", "Lv.3 drivers/spine (Spine SSOT)")
+            core_label("drivers::spine", "Lv.3 drivers/spine", "Spine SSOT")
         ),
         format!(
             "            L3_ego[\"{}\"]",
-            core_label("drivers::ego", "Lv.3 drivers/ego (Ego Symmetry)")
+            core_label("drivers::ego", "Lv.3 drivers/ego", "Ego Symmetry")
         ),
         format!(
             "            L3_envelope[\"{}\"]",
-            core_label(
-                "drivers::envelope",
-                "Lv.3 drivers/envelope (Safety Envelope)"
-            )
+            core_label("drivers::envelope", "Lv.3 drivers/envelope", "Safety Envelope")
         ),
         format!(
             "            L3_drivers_hub[\"{}\"]",
-            core_label("drivers", "Lv.3 drivers/mod (Tension)")
+            core_label("drivers", "Lv.3 drivers/mod", "DistortionTension")
         ),
         "        end".to_string(),
         format!(
             "        L4_runtime[\"{}\"]",
-            core_label("runtime", "Lv.4 runtime (Context, Gateway, ABI)")
+            core_label("runtime", "Lv.4 runtime", "Context, Gateway, ABI")
         ),
         "    end".to_string(),
         String::new(),
@@ -371,32 +421,39 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
 
     if cli_dsl_refs > 0 {
         lines.push(format!(
-            "    W_cli -.->|\"Value/AST ({cli_dsl_refs} refs)\"| W_dsl"
+            "    W_cli -.->|\"Value/AST ({})\"| W_dsl",
+            pluralize(cli_dsl_refs, "ref", "refs")
         ));
     }
     lines.push(format!(
-        "    W_cli -->|\"Mutable Gate ({cli_adapter_gates} calls)\"| W_adapter"
+        "    W_cli -->|\"Mutable Gate ({})\"| W_adapter",
+        pluralize(cli_adapter_gates, "call", "calls")
     ));
     if cli_core_vals > 0 {
         lines.push(format!(
-            "    W_cli -.->|\"Value/Pod & Inspect ({cli_core_vals} refs)\"| L4_runtime"
+            "    W_cli -.->|\"Value/Pod & Inspect ({})\"| L4_runtime",
+            pluralize(cli_core_vals, "ref", "refs")
         ));
     }
     if cli_cabi_smoke > 0 {
         lines.push(format!(
-            "    W_cli -.->|\"C-ABI Smoke Allowlist ({cli_cabi_smoke} calls)\"| L4_runtime"
+            "    W_cli -.->|\"C-ABI Smoke Allowlist ({})\"| L4_runtime",
+            pluralize(cli_cabi_smoke, "call", "calls")
         ));
     }
     lines.push(format!(
-        "    W_eval -->|\"Mutable Gate ({eval_adapter_gates} calls)\"| W_adapter"
+        "    W_eval -->|\"Mutable Gate ({})\"| W_adapter",
+        pluralize(eval_adapter_gates, "call", "calls")
     ));
     if eval_core_vals > 0 {
         lines.push(format!(
-            "    W_eval -.->|\"Value/Pod & Anchors ({eval_core_vals} refs)\"| L4_runtime"
+            "    W_eval -.->|\"Value/Pod & Anchors ({})\"| L4_runtime",
+            pluralize(eval_core_vals, "ref", "refs")
         ));
     }
     lines.push(format!(
-        "    W_adapter -->|\"Mutable RuntimeContext Gate ({ad_runtime_gates} refs)\"| L4_runtime"
+        "    W_adapter -->|\"Mutable RuntimeContext Gate ({})\"| L4_runtime",
+        pluralize(ad_runtime_gates, "ref", "refs")
     ));
     if host_files > 0 {
         lines.push("    W_adapter -.->|\"Host Pager & Equilibrium Bridge\"| W_host".to_string());
@@ -404,22 +461,26 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     }
     if ad_liminal_vals > 0 {
         lines.push(format!(
-            "    W_adapter -.->|\"Value/Pod ({ad_liminal_vals} refs)\"| L0_liminal"
+            "    W_adapter -.->|\"Value/Pod ({})\"| L0_liminal",
+            pluralize(ad_liminal_vals, "ref", "refs")
         ));
     }
     if ad_foundation_vals > 0 {
         lines.push(format!(
-            "    W_adapter -.->|\"Value/Trait ({ad_foundation_vals} refs)\"| L1_foundation"
+            "    W_adapter -.->|\"Value/Trait ({})\"| L1_foundation",
+            pluralize(ad_foundation_vals, "ref", "refs")
         ));
     }
     if ad_stigmergy_vals > 0 {
         lines.push(format!(
-            "    W_adapter -.->|\"Value/Trait ({ad_stigmergy_vals} refs)\"| L2_stigmergy"
+            "    W_adapter -.->|\"Value/Trait ({})\"| L2_stigmergy",
+            pluralize(ad_stigmergy_vals, "ref", "refs")
         ));
     }
     if ad_drivers_vals > 0 {
         lines.push(format!(
-            "    W_adapter -.->|\"Value/Pod ({ad_drivers_vals} refs)\"| L3_spine"
+            "    W_adapter -.->|\"Value/Pod ({})\"| L3_spine",
+            pluralize(ad_drivers_vals, "ref", "refs")
         ));
     }
 
@@ -430,8 +491,9 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
             .unwrap_or(0);
         if refs > 0 {
             lines.push(format!(
-                "    {} -->|{refs} refs| {}",
+                "    {} -->|{}| {}",
                 node_id(provider),
+                pluralize(refs, "ref", "refs"),
                 node_id(consumer)
             ));
         }
@@ -679,40 +741,42 @@ pub fn render_liminal_map(core_src: &Path) -> String {
         "flowchart LR".to_string(),
         "    subgraph ABS[\"Abstract Realm (Low-Cost Ground State)\"]".to_string(),
         format!(
-            "        ABS_FND[\"Lv.1 foundation/ Pure Compute ({} files, {} prod LOC)\"]",
-            m.foundation_files, m.foundation_prod_loc
+            "        ABS_FND[\"Lv.1 foundation/ Pure Compute<br/>{} / {} prod LOC\"]",
+            pluralize(m.foundation_files, "file", "files"),
+            format_thousands(m.foundation_prod_loc)
         ),
         format!(
-            "        ABS_IFR[\"Indivisible(Grounded) I-Frame PhaseAnchorRecord ({} refs)\"]",
-            m.grounded_iframe_refs
+            "        ABS_IFR[\"Indivisible(Grounded) I-Frame<br/>PhaseAnchorRecord ({})\"]",
+            pluralize(m.grounded_iframe_refs, "ref", "refs")
         ),
         format!(
-            "        ABS_BYP[\"Lacuna::Unobserved and SelfRef Bypass ({} refs)\"]",
-            m.abstract_bypass_refs
+            "        ABS_BYP[\"Lacuna::Unobserved & SelfRef Bypass<br/>{}\"]",
+            pluralize(m.abstract_bypass_refs, "ref", "refs")
         ),
         "    end".to_string(),
         "    subgraph LIM[\"liminal Boundary Gates (Lv.0 Axiom + Lv.4 Runtime)\"]".to_string(),
         format!(
-            "        LIM_AX[\"Lv.0 liminal/axiom seal / rescope / BitCut ({} files, {} refs)\"]",
-            m.axiom_files, m.axiom_gate_refs
+            "        LIM_AX[\"Lv.0 liminal/axiom<br/>seal / rescope / BitCut<br/>{} / {}\"]",
+            pluralize(m.axiom_files, "file", "files"),
+            pluralize(m.axiom_gate_refs, "ref", "refs")
         ),
         format!(
-            "        LIM_RT[\"Lv.4 LmnkContainerView + SystemSpineState ({} refs)\"]",
-            m.runtime_gate_refs
+            "        LIM_RT[\"Lv.4 Runtime Gates<br/>LmnkContainerView + SystemSpineState<br/>{}\"]",
+            pluralize(m.runtime_gate_refs, "ref", "refs")
         ),
         "    end".to_string(),
         "    subgraph CON[\"Concrete Realm (High-Cost Excited State)\"]".to_string(),
         format!(
-            "        CON_ACT[\"Scoped + Indivisible(Active) RoPE / Rank-1 ({} refs)\"]",
-            m.active_concretion_refs
+            "        CON_ACT[\"Scoped + Indivisible(Active)<br/>RoPE / Rank-1 ({})\"]",
+            pluralize(m.active_concretion_refs, "ref", "refs")
         ),
         format!(
-            "        CON_EGO[\"EgoSymmetryConfig + DistortionTension ({} refs)\"]",
-            m.pframe_ego_refs
+            "        CON_EGO[\"EgoSymmetryConfig<br/>+ DistortionTension ({})\"]",
+            pluralize(m.pframe_ego_refs, "ref", "refs")
         ),
         format!(
-            "        CON_EXT[\"Lacuna::Exterior Isolated Sandbox Lanes ({} refs)\"]",
-            m.exterior_sandbox_refs
+            "        CON_EXT[\"Lacuna::Exterior<br/>Isolated Sandbox Lanes ({})\"]",
+            pluralize(m.exterior_sandbox_refs, "ref", "refs")
         ),
         "    end".to_string(),
         "    ABS_FND -.->|\"Pure Kernel Supply (Zero-Scoped)\"| CON_ACT".to_string(),
@@ -737,42 +801,51 @@ pub fn render_liminal_map(core_src: &Path) -> String {
                 "| Lv.1 `foundation/` non-`Scoped` pure compute | ",
                 "Direct pure kernel call (no `liminal/axiom` import) | ",
                 "Lv.2+ `Indivisible(Active)` RoPE / Rank-1 engines | ",
-                "{} files / {} LOC -> {} active refs | ",
+                "{} / {} LOC -> {} | ",
                 "`stigmergy.decision_counts[0..7]` |"
             ),
-            m.foundation_files, m.foundation_prod_loc, m.active_concretion_refs
+            pluralize(m.foundation_files, "file", "files"),
+            format_thousands(m.foundation_prod_loc),
+            pluralize(m.active_concretion_refs, "active ref", "active refs")
         ),
         format!(
             concat!(
                 "| `Indivisible(Grounded)` I-Frame `PhaseAnchorRecord` | ",
                 "`seal` / `rescope_from_boundary` / `CORE_TOPOLOGY` | ",
                 "`EgoSymmetryConfig` + `DistortionTension` | ",
-                "{} grounded refs <-> {} ego/tension refs | ",
+                "{} <-> {} | ",
                 "`ego.intervention_count`, `immediate_tension_damps`, `slow_tension_excites` |"
             ),
-            m.grounded_iframe_refs, m.pframe_ego_refs
+            pluralize(m.grounded_iframe_refs, "grounded ref", "grounded refs"),
+            pluralize(m.pframe_ego_refs, "ego/tension ref", "ego/tension refs")
         ),
         format!(
             concat!(
                 "| `Lacuna::SelfRef` stationary bypass | ",
                 "`SystemSpineState` + `pinned_compute_mask` | ",
                 "`DistortionTension` damped/excited steering | ",
-                "{} bypass refs <-> {} spine/container refs | ",
+                "{} <-> {} | ",
                 "`whole_token_bypass_events`, `liminal.stationary_shortcut_hits`, ",
                 "`immediate_tension_damps`, `slow_tension_excites` |"
             ),
-            m.abstract_bypass_refs, m.runtime_gate_refs
+            pluralize(m.abstract_bypass_refs, "bypass ref", "bypass refs"),
+            pluralize(
+                m.runtime_gate_refs,
+                "spine/container ref",
+                "spine/container refs"
+            )
         ),
         format!(
             concat!(
                 "| `Lacuna::Unobserved` zero-aperture | ",
                 "`cut_by_lacuna` / `LacunaPartition8` | ",
                 "`Lacuna::Exterior` sandbox (`slot_sandbox_mask`) | ",
-                "{} axiom gate refs <-> {} sandbox refs | ",
+                "{} <-> {} | ",
                 "`unobserved_aperture_zeros`, `exterior_sandbox_stages`, ",
                 "`liminal.slide_in_count`, `liminal.slide_out_count` |"
             ),
-            m.axiom_gate_refs, m.exterior_sandbox_refs
+            pluralize(m.axiom_gate_refs, "axiom gate ref", "axiom gate refs"),
+            pluralize(m.exterior_sandbox_refs, "sandbox ref", "sandbox refs")
         ),
         String::new(),
     ];

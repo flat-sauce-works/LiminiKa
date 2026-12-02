@@ -497,4 +497,44 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
 
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }
+
+    #[test]
+    fn mermaid_diagrams_use_line_breaks_pluralization_and_no_minus_hyphens() {
+        assert_eq!(mermaid::format_thousands(0), "0");
+        assert_eq!(mermaid::format_thousands(999), "999");
+        assert_eq!(mermaid::format_thousands(1_000), "1,000");
+        assert_eq!(mermaid::format_thousands(30_498), "30,498");
+        assert_eq!(mermaid::pluralize(1, "file", "files"), "1 file");
+        assert_eq!(mermaid::pluralize(2, "file", "files"), "2 files");
+        assert_eq!(mermaid::pluralize(1, "ref", "refs"), "1 ref");
+
+        let has_singular_plural_bug = |text: &str, plural_unit: &str| -> bool {
+            let needle = format!("1 {plural_unit}");
+            let bytes = text.as_bytes();
+            let mut start = 0;
+            while let Some(rel) = text[start..].find(&needle) {
+                let idx = start + rel;
+                let prev_is_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+                if !prev_is_digit {
+                    return true;
+                }
+                start = idx + needle.len();
+            }
+            false
+        };
+
+        let root = repo_root();
+        let core_src = root.join("src/core/src");
+        for diagram in [
+            mermaid::render_mermaid(&core_src),
+            mermaid::render_mermaid_workspace(&root),
+            mermaid::render_liminal_map(&core_src),
+        ] {
+            assert!(diagram.contains("<br/>"));
+            assert!(!diagram.contains(" - "));
+            assert!(!has_singular_plural_bug(&diagram, "files"));
+            assert!(!has_singular_plural_bug(&diagram, "refs"));
+            assert!(!has_singular_plural_bug(&diagram, "calls"));
+        }
+    }
 }
