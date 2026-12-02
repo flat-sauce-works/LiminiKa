@@ -18,7 +18,7 @@ Splitting `liminika-liminal` out as a zero-dependency `#![no_std]` `#![forbid(un
 liminal (Lv.0) -> foundation (Lv.1) -> stigmergy (Lv.2) -> drivers (Lv.3) -> runtime (Lv.4)
 ```
 
-- **Lv.0 `liminika-liminal` (`src/liminal/`, zero-dep `#![no_std]` `#![forbid(unsafe_code)]`)**: Defines the boundary axiom (`Indivisible<Unmarked, T>`, `Scoped<O: Cuttable, T>`, `Indivisible<C: IndivisiblePhase, T>`, open `AbstractDomain`), orthogonal cut and 4-state `Lacuna` (`Unobserved`, `SelfRef`, `Exterior`, `Undefined`) definitions, `BitCut{8,16,32,64}`, `LacunaPartition8`, branchless TCAM policy clauses (`PolicyClause`, `TagClause`, `DriverCaps`, `PolicyTag`), unified 64-byte `BoundaryPulse`, 128-byte `LiminalSpaceMap`, `LiminalThresholdState`, and `AttributionTag`. Re-exported to `liminika-core` data-plane users via `src/core/src/liminal.rs`, while boundary typestate wrappers stay `pub(crate)` inside `liminika-core`.
+- **Lv.0 `liminika-liminal` (`src/liminal/`, zero-dep `#![no_std]` `#![forbid(unsafe_code)]`)**: Defines the boundary axiom (`Indivisible<Unmarked, T>`, `Scoped<O: Cuttable, T>`, `Indivisible<C: IndivisiblePhase, T>`, open `AbstractDomain`), orthogonal cut and 4-state `Lacuna` (`Unobserved`, `SelfRef`, `Exterior`, `Undefined`) definitions, `BitCut{8,16,32,64}`, `LacunaPartition8`, branchless TCAM policy clauses (`PolicyClause`, `TagClause`, `DriverCaps`, `PolicyTag`), dynamic scope and port observation primitives (`ScopeFrame`, `PortObservation`, `WorkloadMatrix`), unified 64-byte `BoundaryPulse`, 128-byte `LiminalSpaceMap`, `LiminalThresholdState`, and `AttributionTag`. Re-exported to `liminika-core` data-plane users via `src/core/src/liminal.rs`, while boundary typestate wrappers stay `pub(crate)` inside `liminika-core`.
 - **Lv.1 `foundation/` (`core` + non-axiom `liminal` data plane only)**: Pure compute root containing portable SWAR/SIMD kernels, non-saturating 16-slot Q7/Q15 phase composition (`branchless_q7_compose_signed_slots_16x64`), RoPE phase operators, Rank-1 outer-product kernels, sheaf cohomology utilities, CRC32 tables, and centralized `Pod` implementations. Contains zero `Scoped`, `Indivisible`, or `liminal::axiom` imports.
 - **Lv.2 `stigmergy/`**: Implements the 8-lane `StigmergicSubstrate` (`2,816 B`), `CorePrimitiveState` (`64 B`), Q0.7 pheromone calculus, `PhaseAnchorRecord` (`"LNKR"`), `PointerTrail`, `PhaseSteeringEngine`, and `ResidualAdapterEngine`.
 - **Lv.3 `drivers/`**: Houses three mutually isolated execution drivers (`spine`, `ego`, `envelope`) with strict 6-pair sibling isolation, mediated through `DistortionTension` (`32 B`), `BoundaryPulse` (`64 B`), and Lv.4 orchestration.
@@ -59,7 +59,7 @@ cargo xtask --mermaid --mermaid-workspace --liminal-map
 
 ```mermaid
 flowchart TD
-    L0_liminal["Lv.0 liminal<br/>Boundary Axioms & AbstractDomain<br/>13 files / 5,688 LOC"]
+    L0_liminal["Lv.0 liminal<br/>Boundary Axioms & AbstractDomain<br/>14 files / 6,360 LOC"]
     L1_foundation["Lv.1 foundation<br/>Pure SWAR, RoPE & Cohomology<br/>26 files / 16,989 LOC"]
     L2_stigmergy["Lv.2 stigmergy<br/>Substrate & PhaseAnchors<br/>21 files / 14,054 LOC"]
     subgraph L3_drivers["Lv.3 drivers (Orthogonal Axes & Tension)"]
@@ -102,7 +102,7 @@ flowchart TD
         W_host["liminika-adapter (host/)<br/>App-Agnostic Host (LLM-isolated)<br/>7 files / 5,628 prod LOC"]
     end
     subgraph WS_CORE["liminika-core (#![no_std] 5-Layer Unidirectional DAG)"]
-        L0_liminal["Lv.0 liminal<br/>Axioms & Lacuna<br/>13 files / 5,688 LOC"]
+        L0_liminal["Lv.0 liminal<br/>Axioms & Lacuna<br/>14 files / 6,360 LOC"]
         L1_foundation["Lv.1 foundation<br/>SWAR, RoPE, Pod<br/>26 files / 16,989 LOC"]
         L2_stigmergy["Lv.2 stigmergy<br/>Substrate & Anchors<br/>21 files / 14,054 LOC"]
         subgraph WS_L3["Lv.3 drivers (Orthogonal Axes & Tension)"]

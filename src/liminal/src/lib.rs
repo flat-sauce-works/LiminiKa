@@ -17,6 +17,8 @@
 //!   policy clauses (`PolicyClause`, `TagClause`, `PolicyEvalReport`).
 //! - [`pulse`]: Unified 64-byte `BoundaryPulse` POD, upward taint propagation, external aperture
 //!   projection, and `axiom::cut` bridge transitions.
+//! - [`scope`]: Dynamic directed `ScopeFrame` (8 B), compact `PortObservation` (16 B) with
+//!   conservative cross-space pulse folding, and 4x4 `WorkloadMatrix` (2 B).
 //! - [`select`]: Branchless primitive selectors shared upward.
 //! - [`threshold`]: $4p(1-p)$ sensitivity gates and 32-byte `LiminalThresholdState`.
 
@@ -38,6 +40,8 @@ pub mod partition;
 pub mod policy;
 /// Unified 64-byte `BoundaryPulse`, taint propagation, and axiom bridge transitions.
 pub mod pulse;
+/// Dynamic directed scope coordinates, compact 16-byte port observations, and 4x4 workload matrix.
+pub mod scope;
 /// Constant-time branchless primitive selectors.
 pub mod select;
 /// $4p(1-p)$ threshold sensitivity functions and `LiminalThresholdState`.
@@ -50,6 +54,7 @@ pub use self::constants::*;
 pub use self::partition::*;
 pub use self::policy::*;
 pub use self::pulse::*;
+pub use self::scope::*;
 pub use self::select::*;
 pub use self::threshold::*;
 
@@ -65,4 +70,7 @@ const _: () = {
     assert!(core::mem::size_of::<PolicyClause>() == 4);
     assert!(core::mem::size_of::<TagClause>() == 2);
     assert!(core::mem::size_of::<PolicyEvalReport>() == 8);
+    assert!(core::mem::size_of::<ScopeFrame>() == 8);
+    assert!(core::mem::size_of::<PortObservation>() == 16);
+    assert!(core::mem::size_of::<WorkloadMatrix>() == 2);
 };
