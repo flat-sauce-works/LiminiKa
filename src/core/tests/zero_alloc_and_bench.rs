@@ -1,0 +1,297 @@
+// name: src/core/tests/zero_alloc_and_bench.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Strict zero-heap-allocation proof (`C_alloc == 0`) across the full `Lv.1 kernel -> Lv.2 core`
+//! data-plane + 3-organ pipeline, plus reproducible Release latency probe
+//! (run with `--release -- --ignored --nocapture`).
+
+#[cfg(not(all(miri, windows)))]
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use liminika_core::{
+    BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
+    compose_from_decision, compose_signed_slots_16x64, compose_signed_slots_16x64_scalar,
+};
+use liminika_kernel::{
+    ContactLens, CutFace, CutShape, FULL_SIG_MASK, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LENS_FLAG_STAMP_RESIDUAL,
+    LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
+    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+};
+use liminika_liminal::{
+    Lacuna, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED,
+    ScopeFrame, TagClause,
+};
+
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+// On Windows Miri, wrapping `std::alloc::System` triggers an upstream Stacked Borrows mismatch
+// inside `std::sys::alloc::windows::dealloc` for over-aligned test harness allocations.
+#[cfg(not(all(miri, windows)))]
+struct CountingAlloc;
+
+#[cfg(not(all(miri, windows)))]
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+#[cfg(not(all(miri, windows)))]
+// SAFETY: Delegates directly to `std::alloc::System` while counting allocation calls.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding unchanged `layout` to the standard system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding a pointer and layout previously obtained from `System::alloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn build_pipeline_fixture() -> (
+    SpaceTopology,
+    KernelPolicy,
+    KernelInput,
+    [[i8; VECTOR_LEN]; MAX_LANES],
+) {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 4;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        0,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0, PORT_ROLE_ANCHOR);
+    topo.ports[2] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        0,
+        PORT_ROLE_HYPOTHESIS,
+    );
+    topo.ports[3] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        0,
+        PORT_ROLE_HYPOTHESIS,
+    );
+    topo.recompute_masks();
+    topo.tag_clauses[0] = TagClause::LETHAL_TRIFECTA;
+    topo.lane_count = 3;
+    topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 80, LANE_FLAG_BYPASS_OK);
+    topo.lanes[1] = LaneSpec::new(0b0101, 0b0001, 60, 0);
+    topo.lanes[2] = LaneSpec::new(0b1010, 0b0010, 50, 0);
+
+    let policy = KernelPolicy {
+        bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 16, 0),
+        contact_lens: ContactLens::open(
+            0x12_34_56_78,
+            LENS_FLAG_STAMP_RESIDUAL | LENS_FLAG_EXTERIOR_AS_PREDICTED,
+        ),
+        seam_policy: SeamPolicy::with_trifecta(),
+        step_budget_limit: 4,
+        max_k: 3,
+    };
+
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
+    input.load_sample_q15 = 8_192;
+    input.observations[0].lacuna_code = Lacuna::SelfRef.code();
+    input.observations[0].confidence_q7 = 100;
+    input.observations[0].locality_sig = 0x12_34_56_78;
+    input.observations[1].lacuna_code = Lacuna::SelfRef.code();
+    input.observations[1].confidence_q7 = 96;
+    input.observations[1].locality_sig = 0x12_34_56_78;
+    input.observations[2].lacuna_code = Lacuna::Exterior.code();
+    input.observations[2].confidence_q7 = 80;
+    input.observations[2].conflict_q7 = 48;
+    input.observations[2].locality_sig = 0x12_34_00_00;
+    input.observations[3].lacuna_code = Lacuna::Exterior.code();
+    input.observations[3].confidence_q7 = 76;
+    input.observations[3].deficit_q7 = 32;
+    input.observations[3].locality_sig = 0x12_34_56_00;
+
+    let mut lane_vecs = [[0i8; VECTOR_LEN]; MAX_LANES];
+    for (l, row) in lane_vecs.iter_mut().enumerate().take(3) {
+        for (e, cell) in row.iter_mut().enumerate() {
+            *cell = (((l as i32) * 23 - (e as i32) * 3) % 120) as i8;
+        }
+    }
+
+    (topo, policy, input, lane_vecs)
+}
+
+#[test]
+fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
+    let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
+    let mut kstate = KernelState::new(8_192, 0);
+    let mut bbank = BoundBank::new(
+        [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 12, 32),
+            PhysicalBoundSpec::new(22_000, 1_500, 2, 12, 32),
+            PhysicalBoundSpec::new(20_000, 1_000, 2, 10, 32),
+        ],
+        [8_000, 6_000, 5_000],
+    )
+    .unwrap();
+    let mut tbank: TraceBank<8> = TraceBank::empty();
+    let mut hmap: HorizonMap<8> = HorizonMap::empty();
+
+    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let actual_a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let actual_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+
+    let iters = if cfg!(miri) { 4 } else { 128 };
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+
+    for step in 0..iters {
+        let dec = step_kernel(&topo, &policy, &mut kstate, &input);
+        let composed = compose_from_decision(&dec, &lane_vecs).unwrap();
+        assert!(!composed.is_zero());
+
+        let summary = bbank.observe_all(&[10_000, 9_000, 8_000], &[false, false, false]);
+        assert!(summary.allows_irreversible());
+
+        let _ = tbank.deposit(TraceDeposit {
+            id: (step as u32) % 4,
+            locality_sig: 0x12_34_56_78,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+            amount_q7: 40,
+            floor_q7: 0,
+        });
+        let _ = tbank.evaporate_all(2);
+        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10);
+
+        let mut budget = StepBudget::new(2);
+        if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
+            let _ = hmap.retain_predicted(pred, step as u32);
+        }
+        let _ = hmap.tick_decay(2);
+        let _ = hmap.probe_actual(&actual_b, &policy.seam_policy);
+    }
+
+    assert_eq!(
+        ALLOC_COUNT.load(Ordering::SeqCst),
+        0,
+        "Lv.1 -> Lv.2 pipeline allocated on heap"
+    );
+}
+
+#[test]
+#[ignore = "manual release latency probe"]
+fn release_lv2_core_latency_probe() {
+    let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
+    let mut kstate = KernelState::new(8_192, 0);
+
+    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
+    for (s, row) in slots.iter_mut().enumerate() {
+        for (e, cell) in row.iter_mut().enumerate() {
+            *cell = (((s as i32) * 19 - (e as i32) * 7) % 120) as i8;
+        }
+    }
+    let req = ComposeRequest {
+        weights_q7: [40, 35, 25, 28, 12, 10, 18, 9, 50, 11, 8, 7, 19, 23, 5, 3],
+        slot_count: 16,
+        source_mask: 0xFFFF,
+        pull_mask: 0x00FF,
+        reject_mask: 0xFF00,
+        global_scale_q7: 96,
+    };
+
+    let iters: u64 = 500_000;
+    let mut sink: i64 = 0;
+
+    // 1. Standalone 16x64 composer (dispatched: AVX2 when enabled, else scalar) vs explicit scalar.
+    let t_disp = Instant::now();
+    for _ in 0..iters {
+        let out =
+            compose_signed_slots_16x64(std::hint::black_box(&slots), std::hint::black_box(&req));
+        sink = sink.wrapping_add(i64::from(out.q15[0]));
+    }
+    let disp_ns = (t_disp.elapsed().as_nanos() as f64) / (iters as f64);
+
+    let t_scal = Instant::now();
+    for _ in 0..iters {
+        let out = compose_signed_slots_16x64_scalar(
+            std::hint::black_box(&slots),
+            std::hint::black_box(&req),
+        );
+        sink = sink.wrapping_add(i64::from(out.q15[0]));
+    }
+    let scal_ns = (t_scal.elapsed().as_nanos() as f64) / (iters as f64);
+
+    // 2. End-to-end step_kernel (dynamic) -> compose_from_decision.
+    let t_e2e = Instant::now();
+    for _ in 0..iters {
+        let dec = step_kernel(
+            std::hint::black_box(&topo),
+            std::hint::black_box(&policy),
+            &mut kstate,
+            std::hint::black_box(&input),
+        );
+        if let Some(v) = compose_from_decision(&dec, std::hint::black_box(&lane_vecs)) {
+            sink = sink.wrapping_add(i64::from(v.q15[0]));
+        }
+    }
+    let e2e_ns = (t_e2e.elapsed().as_nanos() as f64) / (iters as f64);
+
+    // 3. Three macro organs step (BoundBank<3> + TraceBank<8> + HorizonMap<8>).
+    let mut bbank = BoundBank::new(
+        [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 12, 32),
+            PhysicalBoundSpec::new(22_000, 1_500, 2, 12, 32),
+            PhysicalBoundSpec::new(20_000, 1_000, 2, 10, 32),
+        ],
+        [8_000, 6_000, 5_000],
+    )
+    .unwrap();
+    let mut tbank: TraceBank<8> = TraceBank::empty();
+    let mut hmap: HorizonMap<8> = HorizonMap::empty();
+    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let actual_a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let actual_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+
+    let t_org = Instant::now();
+    for step in 0..iters {
+        let s = bbank.observe_all(&[10_000, 9_000, 8_000], &[false, false, false]);
+        let _ = tbank.deposit(TraceDeposit {
+            id: (step as u32) & 7,
+            locality_sig: 0x12_34_56_78,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+            amount_q7: 40,
+            floor_q7: 0,
+        });
+        let _ = tbank.evaporate_all(2);
+        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10);
+        let mut budget = StepBudget::new(2);
+        if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
+            let _ = hmap.retain_predicted(pred, step as u32);
+        }
+        let _ = hmap.tick_decay(2);
+        if let Some(hit) = hmap.probe_actual(&actual_b, &policy.seam_policy) {
+            sink = sink.wrapping_add(i64::from(hit.remaining_energy_q7));
+        }
+        sink = sink.wrapping_add(i64::from(s.min_headroom_q7));
+    }
+    let org_ns = (t_org.elapsed().as_nanos() as f64) / (iters as f64);
+
+    let backend = if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        "avx2"
+    } else {
+        "scalar"
+    };
+    std::hint::black_box(sink);
+    println!(
+        "LV2_RELEASE_LATENCY ({backend}): compose_16x64_dispatch={disp_ns:.2} ns, \
+         compose_16x64_scalar={scal_ns:.2} ns, kernel_to_compose={e2e_ns:.2} ns, \
+         three_organs_step={org_ns:.2} ns (iters={iters})"
+    );
+}

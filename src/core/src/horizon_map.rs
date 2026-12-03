@@ -1,0 +1,294 @@
+// name: src/core/src/horizon_map.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Generic cross-turn unresolved seam organ ([`HorizonMap`], [`HorizonEntry`], [`HorizonMatch`])
+//! built directly from `Lv.1` [`liminika_kernel::CutFace`], [`liminika_kernel::EnergyTrace`], and
+//! [`liminika_kernel::SeamLink`] (`#![no_std]`, `0 alloc`, `0 float`, `0 unsafe`).
+//!
+//! Retains unresolved `Predicted` cut faces (including sharpened `LatentEcho` syntheses carrying
+//! `SYNTH_DOMAIN_BIT`) across turns with guaranteed `-1 LSB` energy decay. When a future turn
+//! delivers a matching `Actual` observation, [`HorizonMap::probe_actual`] emits strictly a
+//! [`liminika_kernel::SeamLink<liminika_kernel::BridgedLink>`] that cannot authorize external
+//! actions or persistent grounding until explicitly verified:
+//!
+//! ```compile_fail,E0277
+//! use liminika_core::HorizonMatch;
+//! use liminika_kernel::seam::{ActionAuthorized, SeamLink};
+//!
+//! fn require_action<M: ActionAuthorized>(_: &SeamLink<M>) {}
+//!
+//! fn deny_unverified_horizon_match(hit: HorizonMatch) {
+//!     require_action(&hit.link);
+//! }
+//! ```
+
+#![deny(missing_docs)]
+
+use core::mem::size_of;
+
+use liminika_kernel::{BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged};
+use liminika_liminal::{Actual, Predicted};
+
+use crate::invariants::POD_SIZE_HORIZON_ENTRY;
+
+/// Compact 28-byte (`#[repr(C)]`, zero implicit padding) unresolved `Predicted` hypothesis entry
+/// retained inside [`HorizonMap`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizonEntry {
+    /// Retained virtual `Predicted` cut face (`20` bytes, `align(4)`).
+    pub face: CutFace<Predicted>,
+    /// Turn-cadence consumptive energy decay tracker (`4` bytes).
+    pub trace: EnergyTrace,
+    /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
+    pub born_epoch: u32,
+}
+
+/// Cross-turn match emitted by [`HorizonMap::probe_actual`].
+///
+/// Carries strictly an unverified [`SeamLink<BridgedLink>`] (`!ActionAuthorized`,
+/// `!GroundAuthorized`); callers must still invoke [`SeamLink::verify`] with positive
+/// corroboration before any [`liminika_liminal::ActionPermit`] can be minted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizonMatch {
+    /// Cross-turn `Actual x Predicted` bridged link pending explicit verification.
+    pub link: SeamLink<BridgedLink>,
+    /// Remaining hypothesis energy in Q0.7 at the moment of match (`1..=127`).
+    pub remaining_energy_q7: u8,
+    /// Logical epoch when the retained hypothesis was originally created.
+    pub born_epoch: u32,
+}
+
+/// Fixed-capacity `#![no_std]` / `0 alloc` cross-turn map of unresolved `Predicted` cut faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizonMap<const N: usize> {
+    entries: [Option<HorizonEntry>; N],
+}
+
+impl<const N: usize> Default for HorizonMap<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const N: usize> HorizonMap<N> {
+    /// Creates an empty [`HorizonMap`] with zero retained hypotheses.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            entries: [const { None }; N],
+        }
+    }
+
+    /// Returns the number of currently active retained `Predicted` hypotheses.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < N {
+            if self.entries[i].is_some() {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Returns `true` when zero hypotheses are retained.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows retained entry `idx` immutably when `idx < N`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn get(&self, idx: usize) -> Option<&HorizonEntry> {
+        if idx < N {
+            self.entries[idx].as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Retains an unresolved [`CutFace<Predicted>`] on the horizon for future cross-turn matching.
+    ///
+    /// Replaces an existing entry with the same `domain_id`, claims an empty slot, or
+    /// deterministically evicts the lowest-energy (oldest on tie) hypothesis. Returns `false` if
+    /// `N == 0` or `face` has zero energy.
+    #[inline]
+    pub const fn retain_predicted(&mut self, face: CutFace<Predicted>, epoch: u32) -> bool {
+        let energy = face.raw().energy_q7;
+        if N == 0 || energy == 0 {
+            return false;
+        }
+        let domain_id = face.raw().domain_id;
+        let entry = HorizonEntry {
+            face,
+            trace: EnergyTrace::new(energy, 0),
+            born_epoch: epoch,
+        };
+
+        // 1. Update matching `domain_id` in-place.
+        let mut i = 0usize;
+        while i < N {
+            if let Some(existing) = self.entries[i]
+                && existing.face.raw().domain_id == domain_id
+            {
+                self.entries[i] = Some(entry);
+                return true;
+            }
+            i += 1;
+        }
+
+        // 2. Claim first empty slot.
+        let mut j = 0usize;
+        while j < N {
+            if self.entries[j].is_none() {
+                self.entries[j] = Some(entry);
+                return true;
+            }
+            j += 1;
+        }
+
+        // 3. Evict weakest (lowest energy, then oldest `born_epoch`) hypothesis deterministically.
+        let mut victim = 0usize;
+        let mut k = 1usize;
+        while k < N {
+            if let (Some(cand), Some(cur)) = (self.entries[k], self.entries[victim]) {
+                let weaker = cand.trace.level_q7 < cur.trace.level_q7
+                    || (cand.trace.level_q7 == cur.trace.level_q7
+                        && cand.born_epoch < cur.born_epoch);
+                if weaker {
+                    victim = k;
+                }
+            }
+            k += 1;
+        }
+        self.entries[victim] = Some(entry);
+        true
+    }
+
+    /// Evaporates every retained hypothesis by `-1 LSB` minimum (`EnergyTrace::evaporate`) and
+    /// automatically reaps entries whose energy reaches `0`, preventing unbounded growth and stale
+    /// false triggers. Returns the count of reaped hypotheses.
+    #[inline]
+    pub const fn tick_decay(&mut self, decay_shift: u8) -> usize {
+        let mut reaped = 0usize;
+        let mut i = 0usize;
+        while i < N {
+            if let Some(mut entry) = self.entries[i] {
+                entry.trace.evaporate(decay_shift, 0);
+                if entry.trace.level_q7 == 0 {
+                    self.entries[i] = None;
+                    reaped += 1;
+                } else {
+                    self.entries[i] = Some(entry);
+                }
+            }
+            i += 1;
+        }
+        reaped
+    }
+
+    /// Probes all live retained `Predicted` hypotheses against a newly arrived `Actual` cut face
+    /// under `policy`.
+    ///
+    /// Selects the highest-overlap (tie-breaking on highest remaining energy) legal cross-turn
+    /// match, consumes that hypothesis from the horizon, and returns [`HorizonMatch`] carrying
+    /// strictly [`SeamLink<BridgedLink>`].
+    #[inline]
+    #[must_use]
+    pub const fn probe_actual(
+        &mut self,
+        incoming: &CutFace<Actual>,
+        policy: &SeamPolicy,
+    ) -> Option<HorizonMatch> {
+        let mut best_idx = N;
+        let mut best_link: Option<SeamLink<BridgedLink>> = None;
+        let mut best_overlap = 0u8;
+        let mut best_energy = 0u8;
+        let mut best_born = 0u32;
+
+        let mut i = 0usize;
+        while i < N {
+            if let Some(entry) = self.entries[i]
+                && entry.trace.level_q7 > 0
+                && let Some(link) = match_bridged(incoming, &entry.face, policy)
+            {
+                let ov = link.info().overlap_bits;
+                let en = entry.trace.level_q7;
+                if best_idx == N || ov > best_overlap || (ov == best_overlap && en > best_energy) {
+                    best_idx = i;
+                    best_link = Some(link);
+                    best_overlap = ov;
+                    best_energy = en;
+                    best_born = entry.born_epoch;
+                }
+            }
+            i += 1;
+        }
+
+        let Some(link) = best_link else {
+            return None;
+        };
+        self.entries[best_idx] = None;
+        Some(HorizonMatch {
+            link,
+            remaining_energy_q7: best_energy,
+            born_epoch: best_born,
+        })
+    }
+}
+
+const _: () = {
+    assert!(size_of::<HorizonEntry>() == POD_SIZE_HORIZON_ENTRY);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_kernel::{CutShape, MIN_OVERLAP_BITS, StepBudget, match_latent_echo};
+    use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
+
+    #[test]
+    fn horizon_map_bridges_across_turns_and_reaps_decayed_hypotheses() {
+        let policy = SeamPolicy::with_trifecta();
+        let mut budget = StepBudget::new(4);
+        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 20, 0).unwrap();
+        let b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 20, 0).unwrap();
+        let p1 = a.abstract_upward(&mut budget, 2).unwrap();
+        let p2 = b.abstract_upward(&mut budget, 2).unwrap();
+        let echo = match_latent_echo(&p1, &p2, &policy).unwrap();
+        let synth = echo.synthesize_predicted(&mut budget, 2).unwrap();
+
+        let mut map: HorizonMap<4> = HorizonMap::empty();
+        assert!(map.retain_predicted(synth, 10));
+        assert_eq!(map.len(), 1);
+
+        // Two quiet turns decay energy without expiring.
+        assert_eq!(map.tick_decay(2), 0);
+        assert_eq!(map.tick_decay(2), 0);
+        assert_eq!(map.len(), 1);
+
+        // Later Actual observation triggers cross-turn BridgedLink and consumes entry.
+        let anchor =
+            CutFace::actual(3, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+        let hit = map.probe_actual(&anchor, &policy).unwrap();
+        assert_eq!(hit.born_epoch, 10);
+        assert!(map.is_empty());
+
+        // Decayed hypothesis auto-reaps and never false-triggers later.
+        assert!(map.retain_predicted(synth, 20));
+        for _ in 0..20 {
+            let _ = map.tick_decay(1);
+        }
+        assert!(map.is_empty());
+        assert!(map.probe_actual(&anchor, &policy).is_none());
+    }
+}
