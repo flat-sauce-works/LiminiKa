@@ -17,13 +17,22 @@ use crate::scanner::{
 };
 
 /// Active `v0.7` workspace crate directories subject to `xtask --check`.
-pub const ACTIVE_V07_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core", "xtask"];
+pub const ACTIVE_V07_CRATES: &[&str] = &[
+    "src/liminal",
+    "src/kernel",
+    "src/core",
+    "src/adapter",
+    "xtask",
+];
 
 /// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
 pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
 
-/// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`, `Lv.1`, and `Lv.2`).
-pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
+/// Domain-isolated `std` adapter crates (`Lv.3`, zero `unsafe`, LLM/host strict separation).
+pub const ADAPTER_CRATES: &[&str] = &["src/adapter"];
+
+/// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`..`Lv.3`).
+pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core", "src/adapter"];
 
 /// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
 /// definition and `Lv.1` seam resolution gate only).
@@ -122,6 +131,7 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
         "liminika-liminal",
         "liminika-kernel",
         "liminika-core",
+        "liminika-adapter",
         "xtask",
     ]
     .into_iter()
@@ -164,6 +174,10 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         (
             "src/core/Cargo.toml",
             &["liminika-liminal", "liminika-kernel"],
+        ),
+        (
+            "src/adapter/Cargo.toml",
+            &["liminika-liminal", "liminika-kernel", "liminika-core"],
         ),
         ("xtask/Cargo.toml", &[]),
     ];
@@ -217,11 +231,13 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "std",
         "alloc",
     ];
+    let adapter_forbidden: &[&str] = &["liminika_dsl", "liminika_cli"];
 
     for (crate_dir, forbidden) in [
         ("src/liminal", liminal_forbidden),
         ("src/kernel", kernel_forbidden),
         ("src/core", core_forbidden),
+        ("src/adapter", adapter_forbidden),
     ] {
         let src_dir = repo_root.join(crate_dir).join("src");
         if !src_dir.is_dir() {
@@ -300,6 +316,24 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
                 "Invariants ledger gate: retired `{crate_dir}/src/constants.rs` must be merged \
                  into `invariants.rs`"
             ));
+        }
+    }
+    for &crate_dir in ADAPTER_CRATES {
+        let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
+        let rel_lib = rel_posix(repo_root, &lib_rs);
+        match fs::read_to_string(&lib_rs) {
+            Ok(raw) => {
+                for req in ["#![forbid(unsafe_code)]", "#![deny(missing_docs)]"] {
+                    if !raw.contains(req) {
+                        violations.push(format!(
+                            "Adapter purity gate: {rel_lib}: missing mandatory attribute `{req}`"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                violations.push(format!("Adapter purity gate: missing {rel_lib}"));
+            }
         }
     }
     let xtask_main = repo_root.join("xtask/src/main.rs");
@@ -654,6 +688,79 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
     violations
 }
 
+/// Rejects any `crate::host` import or reference inside `src/adapter/src/llm/` so LLM inference
+/// stays strictly isolated from host packaging/OS substrate.
+pub fn scan_llm_host_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let code_only = extract_non_test_code(raw_source);
+    let mut violations = Vec::new();
+    for (idx, line) in code_only.lines().enumerate() {
+        if line.contains("crate::host") {
+            violations.push(format!(
+                "Adapter isolation gate: {rel_path}:{}: `crate::host` is forbidden inside `llm/`",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
+/// Scans non-test source in `ADAPTER_CRATES` for global banned terms (while allowing legitimate
+/// LLM domain terminology inside `src/adapter/src/llm/`).
+pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let prod_text = blank_cfg_test_modules(raw_source);
+    let mut violations = Vec::new();
+
+    for (idx, line) in prod_text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let lineno = idx + 1;
+        let lower = line.to_ascii_lowercase();
+        for &compound in &["meta-os", "meta_os"] {
+            if lower.contains(compound) {
+                violations.push(format!(
+                    "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
+                ));
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let n = bytes.len();
+        let mut i = 0;
+        while i < n {
+            if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let word = &line[start..i];
+                let lower_word = word.to_ascii_lowercase();
+                let sub_words = split_ident_tokens(word);
+                for sub in &sub_words {
+                    if GLOBAL_BANNED_WORDS.contains(&sub.as_str()) {
+                        violations.push(format!(
+                            "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in \
+                             `{word}`"
+                        ));
+                    } else if matches!(sub.as_str(), "field" | "fields")
+                        && !lower_word.contains("bitfield")
+                        && !lower.contains("phase field")
+                    {
+                        violations.push(format!(
+                            "Vocabulary gate: {rel_path}:{lineno}: disallowed spatial term \
+                             `{sub}` in `{word}` (use `space` or `member`)"
+                        ));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    violations
+}
+
 /// Scans non-test source (including doc and line comments) in pure `v0.7` crates for forbidden
 /// global vocabulary and domain-leaking LLM terminology.
 pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
@@ -758,6 +865,7 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
 
     for &crate_dir in ACTIVE_V07_CRATES {
         let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
+        let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
             violations.push(format!("Active crate gate: missing directory {crate_dir}"));
@@ -823,6 +931,13 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                     violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 }
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+            } else if is_adapter {
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+                violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
+                if rel.starts_with("src/adapter/src/llm/") {
+                    violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
+                }
             }
         }
     }
@@ -877,10 +992,14 @@ pub fn render_v07_mermaid_workspace() -> String {
          \x20\x20Lv0[\"Lv.0 liminika-liminal<br/>(#![no_std], 0 deps, 0 float)\"]\n\
          \x20\x20Lv1[\"Lv.1 liminika-kernel<br/>(#![no_std], single-path, 0 float)\"]\n\
          \x20\x20Lv2[\"Lv.2 liminika-core<br/>(#![no_std], 0 float, 0 unsafe)\"]\n\
+         \x20\x20Lv3[\"Lv.3 liminika-adapter<br/>(std, 0 deps, 0 unsafe, llm/)\"]\n\
          \x20\x20Xtask[\"xtask<br/>(0 deps, v0.7 gates)\"]\n\
          \x20\x20Lv1 --> Lv0\n\
          \x20\x20Lv2 --> Lv1\n\
-         \x20\x20Lv2 --> Lv0\n",
+         \x20\x20Lv2 --> Lv0\n\
+         \x20\x20Lv3 --> Lv2\n\
+         \x20\x20Lv3 --> Lv1\n\
+         \x20\x20Lv3 --> Lv0\n",
     )
 }
 
@@ -986,6 +1105,23 @@ mod tests {
             ghits
                 .iter()
                 .any(|h| h.contains("Clearance confinement gate"))
+        );
+
+        let bad_host = "use crate::host::AnchorPager;\npub fn f() {}\n";
+        let hhits =
+            scan_llm_host_isolation_in_source(bad_host, "src/adapter/src/llm/v07_bridge.rs");
+        assert!(hhits.iter().any(|h| h.contains("Adapter isolation gate")));
+
+        let adapter_ok = "// Apply RoPE token steering with head_dim.\npub fn rope_step() {}\n";
+        assert!(
+            scan_adapter_vocabulary_in_source(adapter_ok, "src/adapter/src/llm/v07_bridge.rs")
+                .is_empty()
+        );
+        let adapter_bad = "// Prevent hallucination in Meta-OS.\npub fn bad() {}\n";
+        assert!(
+            scan_adapter_vocabulary_in_source(adapter_bad, "src/adapter/src/llm/v07_bridge.rs")
+                .len()
+                >= 2
         );
     }
 

@@ -1,4 +1,4 @@
-# name: src/adapter/src/pooling/startup_prior_probes.txt
+# name: src/adapter/src/llm/pooling/startup_prior_probes.txt
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Default neutral multilingual startup prior probes (24 prompts across 6 general domains).

@@ -8,19 +8,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Model connection, RoPE geometry mapping, and optimization adapter over liminika-core"
+description = "Domain-isolated LLM math, null calibration, SimHash, and RoPE steering adapter over v0.7 core"
 
 [dependencies]
-ed25519-dalek.workspace = true
-getrandom.workspace = true
+liminika-liminal = { path = "../liminal" }
+liminika-kernel = { path = "../kernel" }
 liminika-core = { path = "../core" }
-liminika-dsl = { path = "../dsl" }
-sha2.workspace = true
-zeroize.workspace = true
 
 [lints]
 workspace = true
-
-[[test]]
-name = "host_envelope_coordination"
-path = "../../tests/integration/host_envelope_coordination.rs"

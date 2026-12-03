@@ -1,0 +1,307 @@
+// name: src/adapter/src/llm/simhash.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Deterministic 4x8-bit Rademacher SimHash (`u32`) encoding dense LLM activations into `Lv.0`
+//! `PortObservation::locality_sig` with zero external RNG dependencies and zero extra forward
+//! passes.
+//!
+//! Each coordinate uses strictly addition and subtraction (`+x_i` or `-x_i`) against 32
+//! deterministic Rademacher hyperplanes derived from SplitMix64. Residualizing activations through
+//! [`BasePriorProfile`] prior to hashing removes Transformer cone anisotropy so unrelated prompts
+//! distribute uniformly across all four 8-bit bands while related prompts preserve band locality.
+
+use core::f32::consts::PI;
+
+use crate::llm::pooling::BasePriorProfile;
+
+/// Number of signature bits emitted by [`RademacherSimHash`] (`4` bands x `8` bits).
+pub const SIMHASH_BITS: usize = 32;
+
+/// Number of 8-bit locality bands packed inside one `u32` `locality_sig`.
+pub const SIMHASH_BAND_COUNT: usize = 4;
+
+/// Default deterministic SplitMix64 seed for 4x8-bit Rademacher hyperplanes.
+pub const DEFAULT_SIMHASH_SEED: u64 = 0x4C49_4D49_4E49_4B41;
+
+/// Full 4x8-bit signature band comparison mask (`0xFFFF_FFFF`).
+pub const FULL_SIMHASH_BAND_MASK: u32 = 0xFFFF_FFFF;
+
+#[inline]
+const fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic 32-hyperplane Rademacher SimHash encoder (`0` external deps, `0` `unsafe`).
+///
+/// Stores one packed `u32` sign word per input coordinate (`4 * dim` bytes total; `12 KiB` for
+/// `dim = 3072`), keeping the entire projection table inside L1 cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RademacherSimHash {
+    dim: usize,
+    seed: u64,
+    packed_signs: Vec<u32>,
+}
+
+impl RademacherSimHash {
+    /// Builds a deterministic 32-hyperplane Rademacher projection table for `dim`-dimensional
+    /// activations.
+    ///
+    /// Returns `None` fail-closed when `dim == 0`.
+    #[must_use]
+    pub fn new(dim: usize, seed: u64) -> Option<Self> {
+        if dim == 0 {
+            return None;
+        }
+        let mut rng = seed;
+        let mut packed_signs = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            let word = (splitmix64(&mut rng) >> 32) as u32;
+            packed_signs.push(word);
+        }
+        Some(Self {
+            dim,
+            seed,
+            packed_signs,
+        })
+    }
+
+    /// Returns the expected input vector dimension.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Returns the deterministic seed used to construct the hyperplane table.
+    #[inline]
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Encodes `vec` into a 4x8-bit `u32` `locality_sig` using strictly additions and
+    /// subtractions.
+    ///
+    /// Returns `0` fail-closed if `vec.len() != self.dim` or if any element is non-finite.
+    #[must_use]
+    pub fn encode(&self, vec: &[f32]) -> u32 {
+        if vec.len() != self.dim {
+            return 0;
+        }
+        let mut acc = [0.0f32; SIMHASH_BITS];
+        for (&v, &mask) in vec.iter().zip(self.packed_signs.iter()) {
+            if !v.is_finite() {
+                return 0;
+            }
+            for (b, slot) in acc.iter_mut().enumerate() {
+                if ((mask >> b) & 1) != 0 {
+                    *slot += v;
+                } else {
+                    *slot -= v;
+                }
+            }
+        }
+        let mut sig = 0u32;
+        for (b, &sum) in acc.iter().enumerate() {
+            if sum >= 0.0 {
+                sig |= 1u32 << b;
+            }
+        }
+        sig
+    }
+
+    /// Removes Transformer common-mode anisotropy via [`BasePriorProfile::residualize`] before
+    /// encoding into a 4x8-bit `locality_sig`.
+    ///
+    /// Falls back cleanly to [`Self::encode`] if `prior` has zero samples, a dimension mismatch,
+    /// or yields a degenerate zero residual.
+    #[must_use]
+    pub fn encode_residualized(&self, vec: &[f32], prior: &BasePriorProfile) -> u32 {
+        if vec.len() != self.dim {
+            return 0;
+        }
+        if prior.sample_count == 0 || prior.mean.len() != self.dim {
+            return self.encode(vec);
+        }
+        let (residual, rho) = prior.residualize(vec);
+        if rho > 1e-6 && residual.len() == self.dim {
+            self.encode(&residual)
+        } else {
+            self.encode(vec)
+        }
+    }
+
+    /// Splits a 32-bit `locality_sig` into its four 8-bit bands `[b0, b1, b2, b3]`.
+    #[inline]
+    #[must_use]
+    pub const fn bands(sig: u32) -> [u8; SIMHASH_BAND_COUNT] {
+        [
+            (sig & 0xFF) as u8,
+            ((sig >> 8) & 0xFF) as u8,
+            ((sig >> 16) & 0xFF) as u8,
+            ((sig >> 24) & 0xFF) as u8,
+        ]
+    }
+
+    /// Counts how many of the four 8-bit bands match under `band_mask` (`0..=4`).
+    #[inline]
+    #[must_use]
+    pub const fn count_matching_bands(a: u32, b: u32, band_mask: u32) -> u8 {
+        let mut matched = 0u8;
+        let mut band = 0usize;
+        while band < SIMHASH_BAND_COUNT {
+            let shift = (band as u32) * 8;
+            let bm = ((band_mask >> shift) & 0xFF) << shift;
+            if bm != 0 && (a & bm) == (b & bm) {
+                matched += 1;
+            }
+            band += 1;
+        }
+        matched
+    }
+
+    /// Returns the 32-bit Hamming distance (`0..=32`) between two locality signatures.
+    #[inline]
+    #[must_use]
+    pub const fn hamming_distance(a: u32, b: u32) -> u32 {
+        (a ^ b).count_ones()
+    }
+
+    /// Maps a 32-bit Hamming distance to Charikar's unbiased cosine estimate
+    /// `cos(pi * hamming / 32)`.
+    #[inline]
+    #[must_use]
+    pub fn estimated_cosine_from_hamming(hamming: u32) -> f32 {
+        let frac = (hamming.min(SIMHASH_BITS as u32) as f32) / (SIMHASH_BITS as f32);
+        (PI * frac).cos()
+    }
+
+    /// Projects a 4x8-bit `locality_sig` into a deterministic 16-bit channel bitmask with exactly
+    /// 4 set bits (one 2-bit bucket per 4-bit nibble) for `Lv.1` `CutShape` cross-turn matching.
+    #[inline]
+    #[must_use]
+    pub const fn sig_to_cut_channel_mask(sig: u32) -> u16 {
+        let mut mask = 0u16;
+        let mut band = 0usize;
+        while band < SIMHASH_BAND_COUNT {
+            let byte = ((sig >> ((band as u32) * 8)) & 0xFF) as u16;
+            // Use the low 2 bits of each band (aligned with sub-band masks like `0x0F0F_0F0F`).
+            let bucket = byte & 0b11;
+            mask |= 1u16 << ((band as u16) * 4 + bucket);
+            band += 1;
+        }
+        mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::math::cosine_similarity;
+
+    fn pseudo_vec(dim: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            let x = splitmix64(&mut s);
+            let f = ((x >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            out.push(f);
+        }
+        out
+    }
+
+    #[test]
+    fn simhash_preserves_locality_and_separates_orthogonal_vectors() {
+        let dim = 256;
+        let hasher = RademacherSimHash::new(dim, DEFAULT_SIMHASH_SEED).unwrap();
+        let base = pseudo_vec(dim, 101);
+        let noise = pseudo_vec(dim, 202);
+        let other = pseudo_vec(dim, 303);
+
+        // Close neighbor: 95% base + 5% perturbation.
+        let near: Vec<f32> = base
+            .iter()
+            .zip(noise.iter())
+            .map(|(&a, &n)| 0.95 * a + 0.05 * n)
+            .collect();
+        assert!(cosine_similarity(&base, &near) > 0.99);
+
+        let sig_base = hasher.encode(&base);
+        let sig_near = hasher.encode(&near);
+        let sig_other = hasher.encode(&other);
+
+        let h_near = RademacherSimHash::hamming_distance(sig_base, sig_near);
+        let h_other = RademacherSimHash::hamming_distance(sig_base, sig_other);
+        assert!(
+            h_near < 4,
+            "near vector Hamming distance too large: {h_near}"
+        );
+        assert!(
+            h_other > 8,
+            "independent vector Hamming distance unexpectedly tiny: {h_other}"
+        );
+        assert!(
+            RademacherSimHash::count_matching_bands(sig_base, sig_near, FULL_SIMHASH_BAND_MASK)
+                >= 2
+        );
+
+        let cut = RademacherSimHash::sig_to_cut_channel_mask(sig_base);
+        assert_eq!(cut.count_ones(), 4);
+    }
+
+    #[test]
+    fn residualized_simhash_breaks_transformer_cone_anisotropy() {
+        let dim = 128;
+        let hasher = RademacherSimHash::new(dim, DEFAULT_SIMHASH_SEED).unwrap();
+        let common = pseudo_vec(dim, 777);
+
+        // Build 12 probes that all sit in the same anisotropic cone (`0.92 * common + 0.08 * var`).
+        let mut probes = Vec::new();
+        for k in 0..12u64 {
+            let var = pseudo_vec(dim, 1000 + k);
+            let v: Vec<f32> = common
+                .iter()
+                .zip(var.iter())
+                .map(|(&c, &x)| 0.92 * c + 0.08 * x)
+                .collect();
+            probes.push(v);
+        }
+        let prior = BasePriorProfile::fit(&probes, 2);
+
+        let a_var = pseudo_vec(dim, 5001);
+        let b_var = pseudo_vec(dim, 5002);
+        let a: Vec<f32> = common
+            .iter()
+            .zip(a_var.iter())
+            .map(|(&c, &x)| 0.92 * c + 0.08 * x)
+            .collect();
+        let b: Vec<f32> = common
+            .iter()
+            .zip(b_var.iter())
+            .map(|(&c, &x)| 0.92 * c + 0.08 * x)
+            .collect();
+
+        let raw_h = RademacherSimHash::hamming_distance(hasher.encode(&a), hasher.encode(&b));
+        let res_h = RademacherSimHash::hamming_distance(
+            hasher.encode_residualized(&a, &prior),
+            hasher.encode_residualized(&b, &prior),
+        );
+        assert!(
+            res_h > raw_h,
+            "residualized SimHash must widen separation in anisotropic cone (raw={raw_h}, res={res_h})"
+        );
+    }
+
+    #[test]
+    fn simhash_fails_closed_on_dim_mismatch_or_nan() {
+        let hasher = RademacherSimHash::new(8, DEFAULT_SIMHASH_SEED).unwrap();
+        assert_eq!(hasher.encode(&[1.0; 7]), 0);
+        let mut bad = [1.0f32; 8];
+        bad[3] = f32::NAN;
+        assert_eq!(hasher.encode(&bad), 0);
+    }
+}
