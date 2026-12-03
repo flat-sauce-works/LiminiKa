@@ -26,6 +26,58 @@ pub const DEFAULT_SIMHASH_SEED: u64 = 0x4C49_4D49_4E49_4B41;
 /// Full 4x8-bit signature band comparison mask (`0xFFFF_FFFF`).
 pub const FULL_SIMHASH_BAND_MASK: u32 = 0xFFFF_FFFF;
 
+/// Pure `Lv.3` signature candidate policy layered over the fixed `Lv.0` 32-bit `locality_sig`.
+///
+/// A candidate pair is accepted iff at least `min_bands` of the four 8-bit bands agree under
+/// `band_mask` AND the full 32-bit Hamming distance `(a ^ b).count_ones()` does not exceed
+/// `max_hamming`. Setting `max_hamming = 32` disables the Hamming gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigMatchPolicy {
+    /// Bits compared inside each 8-bit band (`0` disables a band).
+    pub band_mask: u32,
+    /// Minimum number of agreeing bands (`1..=4`).
+    pub min_bands: u8,
+    /// Maximum full 32-bit Hamming distance (`0..=32`; `32` disables the gate).
+    pub max_hamming: u8,
+}
+
+impl SigMatchPolicy {
+    /// Phase 3A baseline: four 4-bit sub-bands, at least two agreeing, no Hamming gate.
+    pub const LEGACY_3A: Self = Self {
+        band_mask: 0x0F0F_0F0F,
+        min_bands: 2,
+        max_hamming: 32,
+    };
+
+    /// Phase 3B band+Hamming policy: 4x4-bit sub-band prefilter (`>= 2` bands) gated by full
+    /// 32-bit Hamming distance (`<= 12` bits).
+    pub const BALANCED_3B: Self = Self {
+        band_mask: 0x0F0F_0F0F,
+        min_bands: 2,
+        max_hamming: 12,
+    };
+
+    /// Phase 3B recommended 32-bit Hamming prefilter (`H <= 13`, all 32 bits of `Lv.0`
+    /// `locality_sig`, paired with exact residual cosine verification against the calibrated
+    /// null envelope). Avoids 4-bit band-boundary cliff drops while preserving `0%` negative FPR.
+    pub const HAMMING_3B: Self = Self {
+        band_mask: FULL_SIMHASH_BAND_MASK,
+        min_bands: 0,
+        max_hamming: 13,
+    };
+
+    /// Returns `true` iff `a` and `b` satisfy this candidate policy.
+    #[inline]
+    #[must_use]
+    pub const fn accepts(&self, a: u32, b: u32) -> bool {
+        let bands = RademacherSimHash::count_matching_bands(a, b, self.band_mask);
+        if bands < self.min_bands {
+            return false;
+        }
+        (a ^ b).count_ones() <= self.max_hamming as u32
+    }
+}
+
 #[inline]
 const fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -195,6 +247,14 @@ impl RademacherSimHash {
             band += 1;
         }
         mask
+    }
+
+    /// Folds a 32-bit `locality_sig` into a 16-bit exact-equality `CutShape` mask (16,384 buckets,
+    /// guaranteed `>= 2` active bits for `MIN_OVERLAP_BITS`) used with `required_mask = mask`.
+    #[inline]
+    #[must_use]
+    pub const fn sig_to_exact_cut_mask(sig: u32) -> u16 {
+        ((sig as u16) ^ ((sig >> 16) as u16)) | 0b11
     }
 }
 

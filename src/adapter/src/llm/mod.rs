@@ -19,6 +19,8 @@ pub mod math;
 pub mod model_adapter;
 /// Neutral base-prior centering and robust OOD null-calibration envelopes.
 pub mod pooling;
+/// Shader-cache style prebake codec (`.lmnkc`) and deterministic bake routine.
+pub mod prebake;
 /// Deterministic 4x8-bit Rademacher SimHash encoder for `PortObservation::locality_sig`.
 pub mod simhash;
 /// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> Lv.3` LLM bridge and lightweight text memory.
@@ -27,5 +29,6 @@ pub mod v07_bridge;
 pub use self::math::*;
 pub use self::model_adapter::*;
 pub use self::pooling::*;
+pub use self::prebake::*;
 pub use self::simhash::*;
 pub use self::v07_bridge::*;
