@@ -21,9 +21,19 @@ candle-core = "0.8"
 candle-nn = "0.8"
 liminika-adapter = { path = "../../src/adapter" }
 liminika-core = { path = "../../src/core" }
+liminika-kernel = { path = "../../src/kernel" }
+liminika-liminal = { path = "../../src/liminal" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+
+[[bin]]
+name = "liminika-candle-eval"
+path = "src/main.rs"
+
+[[bin]]
+name = "v07_smoke"
+path = "src/bin/v07_smoke.rs"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
