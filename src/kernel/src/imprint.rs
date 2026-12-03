@@ -20,7 +20,7 @@
 //! use liminika_kernel::seam::{SeamPolicy, match_verified};
 //!
 //! fn deny_unimprinted(a: &UnmarkedResident, b: &UnmarkedResident) {
-//!     let _ = match_verified(a, b, &SeamPolicy::with_trifecta());
+//!     let _ = match_verified(a, b, &SeamPolicy::with_egress_triad());
 //! }
 //! ```
 
@@ -32,14 +32,14 @@ use core::mem::{align_of, size_of};
 use liminika_liminal::{
     Actual, Indivisible, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, Unmarked,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
 };
 
 use crate::bound::StepBudget;
 use crate::invariants::{
     FULL_CHANNEL_MASK, FULL_SIG_MASK, IMPRINT_BAND_BASE_SHIFT, IMPRINT_CONFIDENT, IMPRINT_CONFLICT,
-    IMPRINT_DEFICIT, IMPRINT_EXTERIOR, IMPRINT_FRESH, IMPRINT_OBSERVED, IMPRINT_PRESSURE,
-    IMPRINT_ROLE_ANCHOR, IMPRINT_ROLE_RESIDUAL, IMPRINT_ROLE_TEMPORAL, IMPRINT_SELF_REF,
+    IMPRINT_DEFICIT, IMPRINT_EXTERIOR, IMPRINT_FRESH, IMPRINT_INTERIOR, IMPRINT_OBSERVED,
+    IMPRINT_PRESSURE, IMPRINT_ROLE_ANCHOR, IMPRINT_ROLE_RESIDUAL, IMPRINT_ROLE_TEMPORAL,
     IMPRINT_TAG_MATCH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LENS_FLAG_STAMP_RESIDUAL, LENS_KNOWN_FLAGS,
     MIN_OVERLAP_BITS, POD_SIZE_CONTACT_LENS, POD_SIZE_RESIDENT_WINDOW, PORT_ROLE_RESIDUAL,
     RESIDUAL_DOMAIN_ID, SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
@@ -63,8 +63,8 @@ pub struct ResidentWindow {
     pub obs: PortObservation,
 }
 
-/// Dormant resident wrapped as non-cuttable [`Indivisible<Unmarked, ResidentWindow>`].
-pub type UnmarkedResident = Indivisible<Unmarked, ResidentWindow>;
+/// Dormant resident wrapped as pre-contact [`Indivisible<ResidentWindow>`].
+pub type UnmarkedResident = Indivisible<ResidentWindow>;
 
 /// Wraps a dormant port window into [`UnmarkedResident`].
 #[inline(always)]
@@ -74,7 +74,7 @@ pub const fn unmarked_resident(
     spec: PortSpec,
     obs: PortObservation,
 ) -> UnmarkedResident {
-    Indivisible::unmarked(ResidentWindow {
+    Indivisible::new(ResidentWindow {
         domain_id,
         reserved: 0,
         spec,
@@ -171,7 +171,7 @@ pub const fn stamp_contact_channels(
 
     let mut bits = IMPRINT_OBSERVED;
     match lac {
-        Lacuna::SelfRef => bits |= IMPRINT_SELF_REF,
+        Lacuna::Interior => bits |= IMPRINT_INTERIOR,
         Lacuna::Exterior => bits |= IMPRINT_EXTERIOR,
         Lacuna::Unobserved | Lacuna::Undefined => return 0,
     }
@@ -230,9 +230,13 @@ pub fn imprint_resident(
     resident: &UnmarkedResident,
     budget: &mut StepBudget,
 ) -> Option<ImprintedCut> {
-    let w = resident.as_ref();
+    // Contact: only an observed Lacuna reading lifts the resident out of Indivisible.
+    let Ok(observed) = (*resident).imprint(resident.as_ref().obs.lacuna()) else {
+        return None;
+    };
+    let w = observed.as_ref();
     let lac = w.obs.lacuna();
-    if !lac.observed() || w.obs.is_fault() {
+    if w.obs.is_fault() {
         return None;
     }
     let stamped = stamp_contact_channels(lens, w.spec, w.obs);
@@ -258,7 +262,7 @@ pub fn imprint_resident(
 
     if as_predicted {
         let pred = CutFace::<Predicted>::from_unmarked(
-            Indivisible::unmarked(stamped),
+            Indivisible::new(stamped),
             w.domain_id,
             eff_tags,
             eff_restrict,
@@ -316,7 +320,6 @@ pub fn imprint_contacts(
         let res_spec = PortSpec::new(
             PolicyTag::new(POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL,
-            0,
             PORT_ROLE_RESIDUAL,
         );
         let mut res_obs = PortObservation::unobserved();
@@ -368,7 +371,7 @@ mod tests {
         obs.confidence_q7 = 80;
         obs.locality_sig = 0xAA_00_CC_00; // bands 1 & 3 match (bits 13 and 15)
 
-        let egress_spec = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0, 0);
+        let egress_spec = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
         let res = unmarked_resident(0, egress_spec, obs);
         let mut budget = StepBudget::new(4);
         let cut = imprint_resident(&lens, &res, &mut budget).unwrap();

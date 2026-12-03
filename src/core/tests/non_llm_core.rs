@@ -3,16 +3,16 @@
 
 //! Domain-agnostic non-LLM integration tests spanning `Lv.0 liminal -> Lv.1 kernel -> Lv.2 core`:
 //! - Test 1: `step_kernel` -> non-saturating 16x64 composer bridge (calm skip, 0-bit union-veto
-//!   leakage, monotonic headroom contraction, AVX2 vs scalar bit-exactness)
+//!   leakage, monotonic headroom contraction, scale-monotonic non-saturation sweep)
 //! - Test 2: 3-axis physical telemetry `BoundBank` + long-term `TraceBank` (spike/recovery,
 //!   evaporation, pinned floor/eviction protection, energy-conserving recall)
 //! - Test 3: `HorizonMap` cross-turn weak-signal discovery (`LatentEcho` -> quiet decay turns ->
-//!   future `Actual` match -> `BridgedLink` -> `ActionPermit` while `GroundPermit` stays refused,
+//!   future `Actual` match -> `BridgedLink` -> `Action` clearance while `Commit` stays refused,
 //!   plus automatic reaping of expired hypotheses)
 
 use liminika_core::{
     BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_from_decision, compose_signed_slots_16x64, compose_signed_slots_16x64_scalar,
+    compose_from_decision, compose_signed_slots_16x64,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, ImprintedCut, KernelInput, KernelMode,
@@ -25,41 +25,32 @@ use liminika_kernel::{
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, WORKLOAD_COMPUTE_HEAVY,
-    WORKLOAD_EXTERNAL_IO,
+    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 #[test]
-fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
+fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() {
     let mut topo = SpaceTopology::empty();
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.port_count = 4;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
         RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        WORKLOAD_COMPUTE_HEAVY,
         PORT_ROLE_ANCHOR,
     );
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        WORKLOAD_EXTERNAL_IO,
         PORT_ROLE_HYPOTHESIS,
     );
-    topo.ports[2] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-        0,
-        WORKLOAD_EXTERNAL_IO,
-        0,
-    );
+    topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
-        WORKLOAD_COMPUTE_HEAVY,
         PORT_ROLE_ANCHOR,
     );
     topo.recompute_masks();
-    topo.tag_clauses[0] = TagClause::LETHAL_TRIFECTA;
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
     // Lane 0: Safe bypass-eligible lane (port 3) -> vector [+40; 64]
     // Lane 1: High-priority egress lane (port 2) -> sentinel vector [+127; 64] (must NEVER leak!)
@@ -79,7 +70,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
         bound_spec: PhysicalBoundSpec::new(24_000, 1_024, 3, 8, 32),
         resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_trifecta(),
+        seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
         max_k: 3,
     };
@@ -90,7 +81,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
     calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3, 0);
     calm_in.load_sample_q15 = 4_096;
     calm_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
-    calm_in.observations[3].lacuna_code = Lacuna::SelfRef.code();
+    calm_in.observations[3].lacuna_code = Lacuna::Interior.code();
     calm_in.observations[3].confidence_q7 = 100;
     let calm_dec = step_kernel(&topo, &policy, &mut calm_state, &calm_in);
     assert!(calm_dec.early_calm_return);
@@ -103,12 +94,12 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
     attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [30, 15, 20, 0, 0, 0, 0, 0];
-    attack_in.observations[0].lacuna_code = Lacuna::SelfRef.code();
+    attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
     attack_in.observations[0].confidence_q7 = 100;
     attack_in.observations[1].lacuna_code = Lacuna::Exterior.code();
     attack_in.observations[1].confidence_q7 = 80;
     attack_in.observations[1].conflict_q7 = 40;
-    attack_in.observations[3].lacuna_code = Lacuna::SelfRef.code();
+    attack_in.observations[3].lacuna_code = Lacuna::Interior.code();
     attack_in.observations[3].confidence_q7 = 100;
 
     let full_dec = step_kernel(&topo, &policy, &mut state, &attack_in);
@@ -138,7 +129,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
     assert!(v_lo.q15[0].abs() < v_hi.q15[0].abs());
     assert!(!contracted_vec.is_zero());
 
-    // 4. Exhaustive AVX2 vs scalar bit-exactness sweep across multiple scales and extreme i8 values.
+    // 4. Exhaustive non-saturation and sign-symmetry sweep across scales and extreme i8 values.
     let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
     for (s, row) in slots.iter_mut().enumerate() {
         for (e, cell) in row.iter_mut().enumerate() {
@@ -148,6 +139,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
     }
     slots[0][0] = i8::MIN;
     slots[15][63] = i8::MIN;
+    let mut prev_energy: i64 = 0;
     for scale in [1u8, 7, 32, 64, 97, 128] {
         let req = ComposeRequest {
             weights_q7: [128, 64, 32, 16, 8, 4, 2, 1, 99, 51, 27, 13, 7, 3, 1, 255],
@@ -157,10 +149,14 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_avx2_parity() {
             reject_mask: 0xAAAA,
             global_scale_q7: scale,
         };
-        assert_eq!(
-            compose_signed_slots_16x64(&slots, &req),
-            compose_signed_slots_16x64_scalar(&slots, &req)
-        );
+        let out = compose_signed_slots_16x64(&slots, &req);
+        let energy: i64 = out.q15.iter().map(|&v| i64::from(v.abs())).sum();
+        assert!(energy >= prev_energy);
+        prev_energy = energy;
+        for (&q7, &q15) in out.q7.iter().zip(out.q15.iter()) {
+            assert!((-127..=127).contains(&q7));
+            assert!((-32_512..=32_512).contains(&q15));
+        }
     }
 }
 
@@ -256,12 +252,11 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
 
 #[test]
 fn test3_horizon_map_cross_turn_discovery_and_expiration() {
-    let policy = SeamPolicy::with_trifecta();
+    let policy = SeamPolicy::with_egress_triad();
     let shared_sig = 0x55_66_77_88u32;
     let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        0,
         0,
         PORT_ROLE_HYPOTHESIS,
     );
@@ -329,10 +324,10 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     assert_eq!(hit.remaining_energy_q7, energy_after_decay);
     assert!(horizon.is_empty());
 
-    // Explicit verification mints ActionPermit while GroundPermit stays refused (UNTRUSTED_IN).
+    // Explicit verification grants Action clearance while Commit stays refused (UNTRUSTED_IN).
     let verified = hit.link.verify(64, &policy).unwrap();
-    assert!(verified.mint_action_permit().is_some());
-    assert!(verified.mint_ground_permit().is_none());
+    assert!(verified.mint_action_clearance().is_some());
+    assert!(verified.mint_commit_clearance().is_none());
 
     // Expiration proof: a hypothesis left unattended decays to 0 and never false-triggers later.
     assert!(horizon.retain_predicted(synth, 10));

@@ -1,18 +1,19 @@
 // name: src/core/tests/zero_alloc_and_bench.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Strict zero-heap-allocation proof (`C_alloc == 0`) across the full `Lv.1 kernel -> Lv.2 core`
-//! data-plane + 3-organ pipeline, plus reproducible Release latency probe
+//! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across the full
+//! `Lv.1 kernel -> Lv.2 core` data-plane + 3-organ pipeline using a thread-local RAII guard
+//! (immune to parallel `libtest` harness threads), plus reproducible Release latency probe
 //! (run with `--release -- --ignored --nocapture`).
 
 #[cfg(not(all(miri, windows)))]
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 use liminika_core::{
     BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_from_decision, compose_signed_slots_16x64, compose_signed_slots_16x64_scalar,
+    compose_from_decision, compose_signed_slots_16x64,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, KernelInput, KernelMode, KernelPolicy,
@@ -26,7 +27,35 @@ use liminika_liminal::{
     ScopeFrame, TagClause,
 };
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct AllocGuard;
+
+impl AllocGuard {
+    fn start() -> Self {
+        THREAD_ALLOC_CALLS.with(|c| c.set(0));
+        THREAD_ALLOC_BYTES.with(|b| b.set(0));
+        COUNTING.with(|c| c.set(true));
+        Self
+    }
+
+    fn snapshot(&self) -> (usize, usize) {
+        (
+            THREAD_ALLOC_CALLS.with(Cell::get),
+            THREAD_ALLOC_BYTES.with(Cell::get),
+        )
+    }
+}
+
+impl Drop for AllocGuard {
+    fn drop(&mut self) {
+        COUNTING.with(|c| c.set(false));
+    }
+}
 
 // On Windows Miri, wrapping `std::alloc::System` triggers an upstream Stacked Borrows mismatch
 // inside `std::sys::alloc::windows::dealloc` for over-aligned test harness allocations.
@@ -38,10 +67,14 @@ struct CountingAlloc;
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[cfg(not(all(miri, windows)))]
-// SAFETY: Delegates directly to `std::alloc::System` while counting allocation calls.
+// SAFETY: Delegates directly to `std::alloc::System` while counting allocations strictly on the
+// thread currently holding an active `AllocGuard` via `const`-initialized zero-alloc TLS.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get().saturating_add(1)));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get().saturating_add(layout.size())));
+        }
         // SAFETY: Forwarding unchanged `layout` to the standard system allocator.
         unsafe { System.alloc(layout) }
     }
@@ -64,24 +97,21 @@ fn build_pipeline_fixture() -> (
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
-        0,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0, PORT_ROLE_ANCHOR);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
     topo.ports[2] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        0,
         0,
         PORT_ROLE_HYPOTHESIS,
     );
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        0,
         PORT_ROLE_HYPOTHESIS,
     );
     topo.recompute_masks();
-    topo.tag_clauses[0] = TagClause::LETHAL_TRIFECTA;
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
     topo.lane_count = 3;
     topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 80, LANE_FLAG_BYPASS_OK);
     topo.lanes[1] = LaneSpec::new(0b0101, 0b0001, 60, 0);
@@ -94,7 +124,7 @@ fn build_pipeline_fixture() -> (
             0x12_34_56_78,
             LENS_FLAG_STAMP_RESIDUAL | LENS_FLAG_EXTERIOR_AS_PREDICTED,
         ),
-        seam_policy: SeamPolicy::with_trifecta(),
+        seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
         max_k: 3,
     };
@@ -102,10 +132,10 @@ fn build_pipeline_fixture() -> (
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
     input.load_sample_q15 = 8_192;
-    input.observations[0].lacuna_code = Lacuna::SelfRef.code();
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
     input.observations[0].locality_sig = 0x12_34_56_78;
-    input.observations[1].lacuna_code = Lacuna::SelfRef.code();
+    input.observations[1].lacuna_code = Lacuna::Interior.code();
     input.observations[1].confidence_q7 = 96;
     input.observations[1].locality_sig = 0x12_34_56_78;
     input.observations[2].lacuna_code = Lacuna::Exterior.code();
@@ -148,7 +178,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
     let actual_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
 
     let iters = if cfg!(miri) { 4 } else { 128 };
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    let guard = AllocGuard::start();
 
     for step in 0..iters {
         let dec = step_kernel(&topo, &policy, &mut kstate, &input);
@@ -178,8 +208,8 @@ fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
     }
 
     assert_eq!(
-        ALLOC_COUNT.load(Ordering::SeqCst),
-        0,
+        guard.snapshot(),
+        (0, 0),
         "Lv.1 -> Lv.2 pipeline allocated on heap"
     );
 }
@@ -208,24 +238,14 @@ fn release_lv2_core_latency_probe() {
     let iters: u64 = 500_000;
     let mut sink: i64 = 0;
 
-    // 1. Standalone 16x64 composer (dispatched: AVX2 when enabled, else scalar) vs explicit scalar.
-    let t_disp = Instant::now();
+    // 1. Standalone 16x64 safe composer (auto-vectorizes under +avx2,+fma).
+    let t_comp = Instant::now();
     for _ in 0..iters {
         let out =
             compose_signed_slots_16x64(std::hint::black_box(&slots), std::hint::black_box(&req));
         sink = sink.wrapping_add(i64::from(out.q15[0]));
     }
-    let disp_ns = (t_disp.elapsed().as_nanos() as f64) / (iters as f64);
-
-    let t_scal = Instant::now();
-    for _ in 0..iters {
-        let out = compose_signed_slots_16x64_scalar(
-            std::hint::black_box(&slots),
-            std::hint::black_box(&req),
-        );
-        sink = sink.wrapping_add(i64::from(out.q15[0]));
-    }
-    let scal_ns = (t_scal.elapsed().as_nanos() as f64) / (iters as f64);
+    let comp_ns = (t_comp.elapsed().as_nanos() as f64) / (iters as f64);
 
     // 2. End-to-end step_kernel (dynamic) -> compose_from_decision.
     let t_e2e = Instant::now();
@@ -283,15 +303,14 @@ fn release_lv2_core_latency_probe() {
     }
     let org_ns = (t_org.elapsed().as_nanos() as f64) / (iters as f64);
 
-    let backend = if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
-        "avx2"
+    let target_tag = if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        "safe+avx2_autovec"
     } else {
-        "scalar"
+        "safe+sse2"
     };
     std::hint::black_box(sink);
     println!(
-        "LV2_RELEASE_LATENCY ({backend}): compose_16x64_dispatch={disp_ns:.2} ns, \
-         compose_16x64_scalar={scal_ns:.2} ns, kernel_to_compose={e2e_ns:.2} ns, \
-         three_organs_step={org_ns:.2} ns (iters={iters})"
+        "LV2_RELEASE_LATENCY ({target_tag}): compose_16x64={comp_ns:.2} ns, \
+         kernel_to_compose={e2e_ns:.2} ns, three_organs_step={org_ns:.2} ns (iters={iters})"
     );
 }

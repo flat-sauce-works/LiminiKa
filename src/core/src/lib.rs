@@ -4,10 +4,9 @@
 //! Domain-agnostic `#![no_std]` data-plane kernels and macro organs (`liminika-core`, `Lv.2`).
 //!
 //! Depends strictly on `liminika-liminal` (`Lv.0`) and `liminika-kernel` (`Lv.1`) with zero
-//! external dependencies, zero floats, zero heap allocations, and `#![deny(unsafe_code)]` (with
-//! `unsafe` confined solely to the isolated compile-time AVX2 SIMD leaf `compose/avx2.rs`):
+//! external dependencies, zero floats, zero heap allocations, and `#![forbid(unsafe_code)]`:
 //! - [`invariants`]: Single ledger of irreducible `Lv.2` constants.
-//! - [`aligned`]: 64-byte cache-line alignment wrapper [`Aligned64`].
+//! - [`aligned`]: 64-byte atomic-frame alignment wrapper [`Aligned64`].
 //! - [`crc32`]: Pure integrity-only 16 KB Slice-by-16 IEEE 802.3 CRC32 (separated from locality).
 //! - [`compose`]: Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and direct
 //!   `KernelDecision` bridge (`compose_from_decision`).
@@ -17,7 +16,7 @@
 //! - [`horizon_map`]: Cross-turn unresolved seam discovery organ [`HorizonMap`].
 
 #![no_std]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 /// 64-byte cache-line alignment wrapper.

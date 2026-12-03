@@ -9,7 +9,7 @@
 //! `SYNTH_DOMAIN_BIT`) across turns with guaranteed `-1 LSB` energy decay. When a future turn
 //! delivers a matching `Actual` observation, [`HorizonMap::probe_actual`] emits strictly a
 //! [`liminika_kernel::SeamLink<liminika_kernel::BridgedLink>`] that cannot authorize external
-//! actions or persistent grounding until explicitly verified:
+//! actions or persistent commits until explicitly verified:
 //!
 //! ```compile_fail,E0277
 //! use liminika_core::HorizonMatch;
@@ -47,8 +47,8 @@ pub struct HorizonEntry {
 /// Cross-turn match emitted by [`HorizonMap::probe_actual`].
 ///
 /// Carries strictly an unverified [`SeamLink<BridgedLink>`] (`!ActionAuthorized`,
-/// `!GroundAuthorized`); callers must still invoke [`SeamLink::verify`] with positive
-/// corroboration before any [`liminika_liminal::ActionPermit`] can be minted.
+/// `!CommitAuthorized`); callers must still invoke [`SeamLink::verify`] with positive
+/// corroboration before any [`liminika_liminal::Clearance`] can be granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HorizonMatch {
     /// Cross-turn `Actual x Predicted` bridged link pending explicit verification.
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn horizon_map_bridges_across_turns_and_reaps_decayed_hypotheses() {
-        let policy = SeamPolicy::with_trifecta();
+        let policy = SeamPolicy::with_egress_triad();
         let mut budget = StepBudget::new(4);
         let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 20, 0).unwrap();

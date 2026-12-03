@@ -1,0 +1,393 @@
+// name: src/liminal/src/axiom.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Boundary axioms of `Lv.0`: cut [`Polarity`], the four-state [`Lacuna`] reading, the pre-contact
+//! [`Indivisible`] carrier, and graded [`Clearance`] witnesses.
+//!
+//! A value starts [`Indivisible`] (before any contact). An observed [`Lacuna`] reading turns it
+//! into an [`Observed`] [`Clearance`]. Higher levels ([`Action`], [`Commit`]) are granted only by
+//! an explicit gate verdict ([`Clearance::grant_if`]) and can only ever be relaxed downward
+//! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
+//!
+//! ```
+//! use liminika_liminal::{Action, Clearance, Commit, Indivisible, Lacuna, Observed};
+//!
+//! let lacuna = Lacuna::from_q7(true, 0, 4);
+//! assert_eq!(lacuna, Lacuna::Interior);
+//! let observed: Clearance<Observed, u32> = match Indivisible::new(7u32).imprint(lacuna) {
+//!     Ok(c) => c,
+//!     Err(_) => unreachable!(),
+//! };
+//! assert_eq!(*observed.as_ref(), 7);
+//!
+//! let commit = Clearance::<Commit, u32>::grant_if(true, 7).unwrap();
+//! let action: Clearance<Action, u32> = commit.relax();
+//! let seen: Clearance<Observed, u32> = action.relax();
+//! assert_eq!(seen.into_inner(), 7);
+//! assert!(Clearance::<Action, u32>::grant_if(false, 7).is_none());
+//! ```
+//!
+//! 1. An [`Indivisible`] cannot stand in for a [`Clearance`] (`E0308`):
+//!
+//! ```compile_fail,E0308
+//! use liminika_liminal::{Clearance, Indivisible, Observed};
+//! fn needs_clearance(_: Clearance<Observed, u32>) {}
+//! needs_clearance(Indivisible::new(1u32));
+//! ```
+//!
+//! 2. [`Observed`] cannot be promoted to [`Action`] (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_liminal::{Action, Clearance, Indivisible, Lacuna, Observed};
+//! let observed: Clearance<Observed, u8> = match Indivisible::new(1u8).imprint(Lacuna::Interior) {
+//!     Ok(c) => c,
+//!     Err(_) => return,
+//! };
+//! let _up: Clearance<Action, u8> = observed.relax();
+//! ```
+//!
+//! 3. [`Action`] cannot be promoted to [`Commit`] (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_liminal::{Action, Clearance, Commit};
+//! let action = Clearance::<Action, u8>::grant_if(true, 1).unwrap();
+//! let _up: Clearance<Commit, u8> = action.relax();
+//! ```
+//!
+//! 4. A downstream type cannot add a clearance [`Level`]:
+//!
+//! ```compile_fail
+//! use liminika_liminal::Level;
+//! struct Rogue;
+//! impl Level for Rogue {
+//!     fn code() -> u8 {
+//!         9
+//!     }
+//! }
+//! ```
+//!
+//! 5. A downstream type cannot add a [`Polarity`]:
+//!
+//! ```compile_fail
+//! use liminika_liminal::Polarity;
+//! struct Third;
+//! impl Polarity for Third {
+//!     const IS_ACTUAL: bool = true;
+//! }
+//! ```
+//!
+//! 6. A [`Predicted`] face cannot be passed where an [`Actual`] face is required (`E0308`):
+//!
+//! ```compile_fail,E0308
+//! use core::marker::PhantomData;
+//! use liminika_liminal::{Actual, Polarity, Predicted};
+//! struct Face<P: Polarity>(PhantomData<P>);
+//! fn needs_actual(_: Face<Actual>) {}
+//! needs_actual(Face::<Predicted>(PhantomData));
+//! ```
+
+use core::marker::PhantomData;
+
+use crate::invariants::{
+    CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
+    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, Q7_FAULT_BIT,
+};
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+// ===================================================================
+// 1. Cut Polarity (`Actual` / `Predicted`)
+// ===================================================================
+
+/// Polarity marker for a cut face derived from a live physical observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Actual;
+
+/// Polarity marker for a virtual cut face projected from a hypothesis or residual energy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Predicted;
+
+impl sealed::Sealed for Actual {}
+impl sealed::Sealed for Predicted {}
+
+/// Sealed marker trait unifying the two cut polarities.
+pub trait Polarity: sealed::Sealed {
+    /// Returns `true` iff this polarity is [`Actual`].
+    const IS_ACTUAL: bool;
+}
+
+impl Polarity for Actual {
+    const IS_ACTUAL: bool = true;
+}
+
+impl Polarity for Predicted {
+    const IS_ACTUAL: bool = false;
+}
+
+// ===================================================================
+// 2. Four-State Lacuna Reading
+// ===================================================================
+
+/// Four-state observation reading that never mixes non-observation with fault.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Lacuna {
+    /// Well-defined zero-aperture non-observation.
+    #[default]
+    Unobserved = LACUNA_CODE_UNOBSERVED,
+    /// Observed difference inside the self deadband (`delta <= eps_self`).
+    Interior = LACUNA_CODE_INTERIOR,
+    /// Observed difference beyond the self deadband (`delta > eps_self`).
+    Exterior = LACUNA_CODE_EXTERIOR,
+    /// Fault or out-of-range reading requiring fail-closed isolation.
+    Undefined = LACUNA_CODE_UNDEFINED,
+}
+
+impl Lacuna {
+    /// Decodes a compact discriminant (`0..=3`); any other code is [`Self::Undefined`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            LACUNA_CODE_UNOBSERVED => Self::Unobserved,
+            LACUNA_CODE_INTERIOR => Self::Interior,
+            LACUNA_CODE_EXTERIOR => Self::Exterior,
+            _ => Self::Undefined,
+        }
+    }
+
+    /// Returns the compact discriminant (`0..=3`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` for [`Self::Interior`] and [`Self::Exterior`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn observed(self) -> bool {
+        matches!(self, Self::Interior | Self::Exterior)
+    }
+
+    /// Classifies a Q0.7 reading `(observed, delta_q7)` against `eps_self_q7`.
+    ///
+    /// Any input with bit 7 set (`Q7_FAULT_BIT`) classifies fail-closed as [`Self::Undefined`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_q7(observed: bool, delta_q7: u8, eps_self_q7: u8) -> Self {
+        if ((delta_q7 | eps_self_q7) & Q7_FAULT_BIT) != 0 {
+            Self::Undefined
+        } else if !observed {
+            Self::Unobserved
+        } else if delta_q7 <= eps_self_q7 {
+            Self::Interior
+        } else {
+            Self::Exterior
+        }
+    }
+}
+
+// ===================================================================
+// 3. Pre-Contact Carrier (`Indivisible`)
+// ===================================================================
+
+/// Zero-overhead carrier for a value that has not made contact yet (before any cut).
+///
+/// Its only way out is [`Indivisible::imprint`] with an observed [`Lacuna`] reading.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Indivisible<T> {
+    value: T,
+}
+
+impl<T> Indivisible<T> {
+    /// Wraps a value that has not made contact yet.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self { value }
+    }
+
+    /// Borrows the carried value.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> &T {
+        &self.value
+    }
+
+    /// Consumes the carrier and returns the value.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+
+    /// Makes contact: an observed `lacuna` yields [`Observed`] clearance, otherwise the carrier is
+    /// returned unchanged.
+    ///
+    /// # Errors
+    /// Returns `Err(self)` when `lacuna` is [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
+    #[inline(always)]
+    pub fn imprint(self, lacuna: Lacuna) -> Result<Clearance<Observed, T>, Self> {
+        if lacuna.observed() {
+            Ok(Clearance::raw(self.value))
+        } else {
+            Err(self)
+        }
+    }
+}
+
+// ===================================================================
+// 4. Graded Clearance (`Observed` <= `Action` <= `Commit`)
+// ===================================================================
+
+/// Clearance level: observation only. Holds no external action or commit authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Observed;
+
+/// Clearance level: ephemeral external action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Action;
+
+/// Clearance level: persistent commit into reference state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Commit;
+
+impl sealed::Sealed for Observed {}
+impl sealed::Sealed for Action {}
+impl sealed::Sealed for Commit {}
+
+/// Sealed marker trait for the three clearance levels.
+pub trait Level: sealed::Sealed {
+    /// Returns the two-bit `CLEARANCE_CODE_*` carried by pulses for this level.
+    fn code() -> u8;
+}
+
+impl Level for Observed {
+    fn code() -> u8 {
+        CLEARANCE_CODE_OBSERVED
+    }
+}
+
+impl Level for Action {
+    fn code() -> u8 {
+        CLEARANCE_CODE_ACTION
+    }
+}
+
+impl Level for Commit {
+    fn code() -> u8 {
+        CLEARANCE_CODE_COMMIT
+    }
+}
+
+/// Sealed relation `Self` covers `W` (`Self` is at least as strong as `W`), enabling only
+/// downward [`Clearance::relax`].
+pub trait Covers<W: Level>: Level {}
+
+impl Covers<Observed> for Observed {}
+impl Covers<Observed> for Action {}
+impl Covers<Observed> for Commit {}
+impl Covers<Action> for Action {}
+impl Covers<Action> for Commit {}
+impl Covers<Commit> for Commit {}
+
+/// Zero-overhead witness that `T` passed the gate of level `L`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Clearance<L: Level, T> {
+    value: T,
+    _level: PhantomData<L>,
+}
+
+impl<L: Level, T> Clearance<L, T> {
+    #[inline(always)]
+    const fn raw(value: T) -> Self {
+        Self {
+            value,
+            _level: PhantomData,
+        }
+    }
+
+    /// Borrows the cleared value.
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> &T {
+        &self.value
+    }
+
+    /// Consumes the witness and returns the cleared value.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.value
+    }
+
+    /// Relaxes the clearance to a weaker (or equal) level `W`. There is no upward counterpart.
+    #[inline(always)]
+    #[must_use]
+    pub fn relax<W: Level>(self) -> Clearance<W, T>
+    where
+        L: Covers<W>,
+    {
+        Clearance::raw(self.value)
+    }
+}
+
+impl<T> Clearance<Action, T> {
+    /// Grants [`Action`] clearance only when the caller's gate verdict `open` is `true`.
+    ///
+    /// Call sites are confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    #[inline(always)]
+    #[must_use]
+    pub fn grant_if(open: bool, value: T) -> Option<Self> {
+        if open { Some(Self::raw(value)) } else { None }
+    }
+}
+
+impl<T> Clearance<Commit, T> {
+    /// Grants [`Commit`] clearance only when the caller's gate verdict `open` is `true`.
+    ///
+    /// Call sites are confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    #[inline(always)]
+    #[must_use]
+    pub fn grant_if(open: bool, value: T) -> Option<Self> {
+        if open { Some(Self::raw(value)) } else { None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lacuna_classification_fault_isolation_and_codes() {
+        assert_eq!(Lacuna::from_q7(false, 0, 4), Lacuna::Unobserved);
+        assert_eq!(Lacuna::from_q7(true, 4, 4), Lacuna::Interior);
+        assert_eq!(Lacuna::from_q7(true, 5, 4), Lacuna::Exterior);
+        assert_eq!(Lacuna::from_q7(false, 0x80, 0), Lacuna::Undefined);
+        assert_eq!(Lacuna::from_q7(true, 0, 0x80), Lacuna::Undefined);
+        assert!(!Lacuna::Unobserved.observed() && !Lacuna::Undefined.observed());
+        assert!(Lacuna::Interior.observed() && Lacuna::Exterior.observed());
+        assert_eq!(Lacuna::from_code(255), Lacuna::Undefined);
+        assert_eq!(Lacuna::from_code(Lacuna::Exterior.code()), Lacuna::Exterior);
+    }
+
+    #[test]
+    fn contact_and_downward_relaxation_preserve_the_value() {
+        assert!(Indivisible::new(1u8).imprint(Lacuna::Unobserved).is_err());
+        assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
+        let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
+        assert_eq!(*obs.as_ref(), 9);
+
+        let commit = Clearance::<Commit, u8>::grant_if(true, 5).unwrap();
+        let action: Clearance<Action, u8> = commit.relax();
+        let seen: Clearance<Observed, u8> = commit.relax();
+        assert_eq!(action.into_inner(), seen.into_inner());
+        assert!(Clearance::<Commit, u8>::grant_if(false, 5).is_none());
+        assert_eq!(Commit::code(), CLEARANCE_CODE_COMMIT);
+    }
+}

@@ -11,7 +11,7 @@ use core::mem::size_of;
 
 use liminika_liminal::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PolicyClause, PolicyTag, Q7_MAX,
-    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause, WORKLOAD_KNOWN_MASK, WorkloadMatrix,
+    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause,
 };
 
 use crate::invariants::{
@@ -81,7 +81,7 @@ pub enum TopologyError {
     InvalidPortCount = TOPOLOGY_ERR_PORT_COUNT,
     /// `lane_count` exceeded `MAX_LANES`.
     InvalidLaneCount = TOPOLOGY_ERR_LANE_COUNT,
-    /// Unknown flag, role, workload, or restriction bit was set.
+    /// Unknown flag, role, reserved, or restriction bit was set.
     UnknownFlags = TOPOLOGY_ERR_UNKNOWN_FLAGS,
     /// A TCAM clause had pattern bits outside its `watch_mask`.
     InvalidClause = TOPOLOGY_ERR_INVALID_CLAUSE,
@@ -99,10 +99,10 @@ pub struct PortSpec {
     pub policy_tag: PolicyTag,
     /// Static 5-bit `RESTRICT_*` confinement mask.
     pub restrict_mask: u8,
-    /// 4-bit `WORKLOAD_*` class bitset mapped by [`WorkloadMatrix`].
-    pub workload_mask: u8,
     /// Bitwise OR of `PORT_ROLE_*` structural roles.
     pub role_flags: u8,
+    /// Explicit zero-initialized reserved byte.
+    pub reserved: u8,
 }
 
 impl PortSpec {
@@ -113,25 +113,20 @@ impl PortSpec {
         Self {
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
-            workload_mask: 0,
             role_flags: 0,
+            reserved: 0,
         }
     }
 
-    /// Constructs a [`PortSpec`] from explicit policy tags, restrictions, workload, and roles.
+    /// Constructs a [`PortSpec`] from explicit policy tags, restrictions, and roles.
     #[inline(always)]
     #[must_use]
-    pub const fn new(
-        policy_tag: PolicyTag,
-        restrict_mask: u8,
-        workload_mask: u8,
-        role_flags: u8,
-    ) -> Self {
+    pub const fn new(policy_tag: PolicyTag, restrict_mask: u8, role_flags: u8) -> Self {
         Self {
             policy_tag,
             restrict_mask,
-            workload_mask,
             role_flags,
+            reserved: 0,
         }
     }
 
@@ -228,8 +223,6 @@ pub struct SpaceTopology {
     pub valid_port_mask: u16,
     /// Bitmask of host-pinned ports (`RESTRICT_PINNED`).
     pub pinned_port_mask: u16,
-    /// 4x4 envelope-axis to workload-class projection matrix.
-    pub workload_matrix: WorkloadMatrix,
     /// Number of populated ports (`0..=16`).
     pub port_count: u8,
     /// Number of populated candidate routing lanes (`0..=8`).
@@ -256,7 +249,6 @@ impl SpaceTopology {
         Self {
             valid_port_mask: 0,
             pinned_port_mask: 0,
-            workload_matrix: WorkloadMatrix::IDENTITY,
             port_count: 0,
             lane_count: 0,
             flags: 0,
@@ -314,7 +306,7 @@ impl SpaceTopology {
         while i < p_cnt {
             let p = self.ports[i];
             if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
-                || (p.workload_mask & !WORKLOAD_KNOWN_MASK) != 0
+                || p.reserved != 0
                 || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
             {
                 return Err(TopologyError::UnknownFlags);
@@ -387,7 +379,6 @@ mod tests {
         topo.ports[0] = PortSpec::new(
             PolicyTag::new(POLICY_TAG_PINNED_GUARD),
             RESTRICT_PINNED,
-            0,
             PORT_ROLE_ANCHOR,
         );
         topo.ports[1] = PortSpec::empty();

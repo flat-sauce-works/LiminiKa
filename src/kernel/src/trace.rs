@@ -85,21 +85,7 @@ impl EnergyTrace {
         } else {
             self.floor_q7
         };
-        if self.level_q7 <= floor {
-            self.level_q7 = floor;
-            return;
-        }
-        let shift = if decay_shift == 0 {
-            1
-        } else if decay_shift > DECAY_SHIFT_MAX {
-            DECAY_SHIFT_MAX
-        } else {
-            decay_shift
-        };
-        let excess = self.level_q7 - floor;
-        let shifted = excess >> shift;
-        let step = if shifted == 0 { 1 } else { shifted };
-        self.level_q7 -= step;
+        self.level_q7 = decay_q7_step(self.level_q7, floor, decay_shift);
     }
 
     /// Emits current intensity when `level_q7 > 0 && level_q7 >= threshold_q7` and immediately
@@ -165,6 +151,26 @@ pub const fn attenuate_by_age(
     let base = (clamped as u32) >> halvings;
     let frac_drop = (base * rem) >> (shift + 1);
     (base - frac_drop) as u8
+}
+
+/// Shared non-stalling `-1 LSB` integer decay step for Q0.7 energies toward `floor_q7`.
+#[inline(always)]
+#[must_use]
+pub const fn decay_q7_step(level_q7: u8, floor_q7: u8, decay_shift: u8) -> u8 {
+    if level_q7 <= floor_q7 {
+        return floor_q7;
+    }
+    let shift = if decay_shift == 0 {
+        1
+    } else if decay_shift > DECAY_SHIFT_MAX {
+        DECAY_SHIFT_MAX
+    } else {
+        decay_shift
+    };
+    let excess = level_q7 - floor_q7;
+    let shifted = excess >> shift;
+    let step = if shifted == 0 { 1 } else { shifted };
+    level_q7 - step
 }
 
 #[inline(always)]

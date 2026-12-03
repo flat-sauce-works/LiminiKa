@@ -9,7 +9,7 @@
 
 #![deny(missing_docs)]
 
-use liminika_liminal::MAX_PORTS;
+use liminika_liminal::{ATOMIC_FRAME_BYTES, MAX_PORTS};
 
 // ===================================================================
 // 1. Non-Saturating 16x64 Signed Vector Composer Scales & Widths
@@ -18,14 +18,8 @@ use liminika_liminal::MAX_PORTS;
 /// Maximum number of signed input slots composed in one batch (`MAX_PORTS = 16`).
 pub const SLOT_COUNT: usize = MAX_PORTS;
 
-/// Fixed element count per composed vector (`64` bytes = one CPU cache line of `i8`).
-pub const VECTOR_LEN: usize = 64;
-
-/// Number of `i32` lanes processed simultaneously by one 256-bit AVX2 vector (`256 / 32 = 8`).
-pub const AVX2_I32_LANES: usize = 8;
-
-/// Number of 8-lane AVX2 chunks spanning [`VECTOR_LEN`] (`64 / 8 = 8`).
-pub const AVX2_CHUNK_COUNT: usize = VECTOR_LEN / AVX2_I32_LANES;
+/// Fixed element count per composed vector (`ATOMIC_FRAME_BYTES = 64` bytes of `i8`).
+pub const VECTOR_LEN: usize = ATOMIC_FRAME_BYTES;
 
 /// Symmetric signed Q0.7 lower bound (`-127`, excluding asymmetric `i8::MIN = -128`).
 pub const Q7_SIGNED_MIN_I8: i8 = -127;
@@ -65,9 +59,6 @@ pub const I32_SIGN_SHIFT: i32 = 31;
 
 /// Full 16-slot active mask (`0xFFFF`).
 pub const ALL_SLOTS_MASK: u16 = 0xFFFF;
-
-/// Byte offsets (`0..8`) used for unaligned 8-byte lane loading without raw index literals.
-pub const LANE_OFFSETS_8: [usize; AVX2_I32_LANES] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 // ===================================================================
 // 2. IEEE 802.3 CRC32 Integrity Constants (Strictly Integrity-Only)
@@ -269,8 +260,8 @@ pub const TRACE_SLOT_FLAG_OCCUPIED: u8 = 1 << 0;
 /// Reserved tail byte count inside 8-byte `BoundSummary` (`3` bytes).
 pub const BOUND_SUMMARY_RESERVED_LEN: usize = 3;
 
-/// Exact byte size of `Aligned64<u8>` (`64` bytes).
-pub const POD_SIZE_ALIGNED64: usize = 64;
+/// Exact byte size of `Aligned64<u8>` (`ATOMIC_FRAME_BYTES = 64` bytes).
+pub const POD_SIZE_ALIGNED64: usize = ATOMIC_FRAME_BYTES;
 
 /// Exact byte size of `ComposedVector64` (`192` bytes, `align(64)`).
 pub const POD_SIZE_COMPOSED_VECTOR64: usize = 192;

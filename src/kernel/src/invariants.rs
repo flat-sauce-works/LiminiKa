@@ -90,7 +90,7 @@ pub const TOPOLOGY_FLAG_ALLOW_BYPASS: u8 = 1 << 1;
 /// Bitmask of all defined `TOPOLOGY_FLAG_*` bits (`0x03`).
 pub const TOPOLOGY_KNOWN_FLAGS: u8 = TOPOLOGY_FLAG_ALLOW_ZOOM | TOPOLOGY_FLAG_ALLOW_BYPASS;
 
-/// Port role bit `0`: grounded self-anchor port contributing to `self_mask` (`0x01`).
+/// Port role bit `0`: reference anchor port of the space (`0x01`).
 pub const PORT_ROLE_ANCHOR: u8 = 1 << 0;
 
 /// Port role bit `1`: unverified external signal or hypothesis port (`0x02`).
@@ -141,7 +141,7 @@ pub const TOPOLOGY_ERR_PORT_COUNT: u8 = 1;
 /// `TopologyError` discriminant `2`: lane count exceeded `MAX_LANES`.
 pub const TOPOLOGY_ERR_LANE_COUNT: u8 = 2;
 
-/// `TopologyError` discriminant `3`: unknown flag, role, workload, or restriction bit set.
+/// `TopologyError` discriminant `3`: unknown flag, role, reserved, or restriction bit set.
 pub const TOPOLOGY_ERR_UNKNOWN_FLAGS: u8 = 3;
 
 /// `TopologyError` discriminant `4`: invalid TCAM clause (`bad_pattern` outside `watch_mask`).
@@ -169,11 +169,11 @@ pub const BOUND_FLAG_FAULT: u8 = 1 << 2;
 /// Budget status bit `0`: discrete `StepBudget` limit was reached (`0x01`).
 pub const BUDGET_FLAG_EXHAUSTED: u8 = 1 << 0;
 
-/// Local imprint bit `0`: resident is observed (`SelfRef | Exterior`, `0x0001`).
+/// Local imprint bit `0`: resident is observed (`Interior | Exterior`, `0x0001`).
 pub const IMPRINT_OBSERVED: u16 = 1 << 0;
 
-/// Local imprint bit `1`: resident is grounded self-reference (`Lacuna::SelfRef`, `0x0002`).
-pub const IMPRINT_SELF_REF: u16 = 1 << 1;
+/// Local imprint bit `1`: resident reads inside the self deadband (`Lacuna::Interior`, `0x0002`).
+pub const IMPRINT_INTERIOR: u16 = 1 << 1;
 
 /// Local imprint bit `2`: resident is exterior difference (`Lacuna::Exterior`, `0x0004`).
 pub const IMPRINT_EXTERIOR: u16 = 1 << 2;
@@ -235,7 +235,7 @@ pub const RESOURCE_BOUND_RESERVED_LEN: usize = 2;
 /// Reserved tail byte count inside 8-byte `CutShape` (`3` bytes).
 pub const CUT_SHAPE_RESERVED_LEN: usize = 3;
 
-/// Reserved tail byte count inside 4-byte `PortSpec` alignment check (`4` bytes).
+/// Exact byte size of `PortSpec` (`4` bytes).
 pub const POD_SIZE_PORT_SPEC: usize = 4;
 
 /// Exact byte size of `LaneSpec` (`8` bytes).

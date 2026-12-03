@@ -14,16 +14,15 @@
 use core::mem::size_of;
 
 use liminika_liminal::{
-    BoundaryPulse, CUT_ORIGIN_FROM_BOUNDARY, CUT_ORIGIN_FROM_DELTA, CUT_PHASE_ACTION_PERMIT,
-    CUT_PHASE_BOTTOM, CUT_PHASE_GROUND_PERMIT, CUT_PHASE_OBSERVED, CUT_REGION_EXTERIOR,
-    CUT_REGION_SHARED, CUT_REGION_UNMARKED, GRANULE_COUNT, Lacuna, MAX_PORTS,
-    PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED,
-    PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT,
-    PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO, PULSE_TRIGGER_RESIDUAL_ECHO,
-    PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame,
-    evaluate_lacuna_partition_with_faults_branchless, pack_cut_state_code,
+    BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
+    CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
+    LACUNA_CODE_UNOBSERVED, Lacuna, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED,
+    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
+    PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX,
+    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state,
+    restrict_blocks_egress,
 };
 
 use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
@@ -160,11 +159,7 @@ fn build_fault_decision(
     pulse.epoch_id = state.epoch_id;
     pulse.source_port_mask = scope_mask;
     pulse.primary_lane = NO_LANE_SELECTED;
-    pulse.cut_state_code = pack_cut_state_code(
-        CUT_ORIGIN_FROM_BOUNDARY,
-        CUT_REGION_UNMARKED,
-        CUT_PHASE_BOTTOM,
-    );
+    pulse.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, CLEARANCE_CODE_NONE);
     pulse.trigger_code = PULSE_TRIGGER_FAULT;
     pulse.pulse_flags = PULSE_FLAG_FAULT | PULSE_FLAG_BOUND_WALL;
     KernelDecision {
@@ -233,11 +228,6 @@ pub fn step_kernel(
     let mut deposit_energy_q7 = 0u8;
     let mut folded_sig = 0u32;
 
-    let mut self_mask_8 = 0u8;
-    let mut granule_density = [0u8; GRANULE_COUNT];
-    let granule_tol = [0u8; GRANULE_COUNT];
-    let mut granule_fault = 0u8;
-
     let mut scan = active_mask;
     while scan != 0 {
         let p = scan.trailing_zeros() as usize;
@@ -257,13 +247,7 @@ pub fn step_kernel(
         }
         if obs.is_fault() {
             any_fault = true;
-            if p < GRANULE_COUNT {
-                granule_fault |= 1u8 << p;
-            }
             continue;
-        }
-        if p < GRANULE_COUNT && spec.is_anchor() {
-            self_mask_8 |= 1u8 << p;
         }
         if lac.observed() {
             any_observed = true;
@@ -292,14 +276,6 @@ pub fn step_kernel(
                 if candidate_dep > deposit_energy_q7 {
                     deposit_energy_q7 = candidate_dep;
                 }
-            }
-            if p < GRANULE_COUNT {
-                let g_val = if obs.conflict_q7 > 0 {
-                    obs.conflict_q7
-                } else {
-                    obs.confidence_q7
-                };
-                granule_density[p] = if g_val > Q7_MAX { Q7_MAX } else { g_val };
             }
         }
     }
@@ -338,7 +314,7 @@ pub fn step_kernel(
     let clauses = ActiveClauseMasks::scan(topology);
     let turn_rep = clauses.eval_with_turn_taint(topology, 0, &eff_tags, turn_taint_tags);
     let turn_taint_vetoed = turn_rep.is_vetoed();
-    let turn_blocks_egress = (turn_restrict_bits & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0;
+    let turn_blocks_egress = restrict_blocks_egress(turn_restrict_bits);
 
     state.prev_active_mask = active_mask;
 
@@ -376,19 +352,11 @@ pub fn step_kernel(
             pulse.ensemble_k = ensemble.ensemble_k;
             pulse.active_tag_mask = ensemble.policy_report.active_tag_mask;
             pulse.taint_restrict_mask = turn_restrict_bits;
-            pulse.cut_state_code = pack_cut_state_code(
-                CUT_ORIGIN_FROM_BOUNDARY,
-                if any_observed {
-                    CUT_REGION_SHARED
-                } else {
-                    CUT_REGION_UNMARKED
-                },
-                if any_observed {
-                    CUT_PHASE_GROUND_PERMIT
-                } else {
-                    CUT_PHASE_OBSERVED
-                },
-            );
+            pulse.state_code = if any_observed {
+                pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED)
+            } else {
+                pack_pulse_state(LACUNA_CODE_UNOBSERVED, CLEARANCE_CODE_NONE)
+            };
             pulse.trigger_code = PULSE_TRIGGER_NONE;
             pulse.headroom_q7 = state.resource_bound.headroom_q7;
             pulse.deficit_q7 = state.resource_bound.deficit_q7;
@@ -438,14 +406,6 @@ pub fn step_kernel(
     };
     let ensemble = select_safe_ensemble(topology, &full_ctx, clauses);
 
-    let partition = evaluate_lacuna_partition_with_faults_branchless(
-        self_mask_8,
-        &granule_density,
-        &granule_tol,
-        1,
-        granule_fault,
-    );
-
     let any_veto = turn_taint_vetoed
         || ensemble.policy_report.is_vetoed()
         || ensemble.union_vetoed
@@ -485,36 +445,21 @@ pub fn step_kernel(
         PULSE_TRIGGER_NONE
     };
 
-    let cut_state_code = if seams.ground_permits > 0 {
-        pack_cut_state_code(
-            CUT_ORIGIN_FROM_BOUNDARY,
-            CUT_REGION_SHARED,
-            CUT_PHASE_GROUND_PERMIT,
-        )
-    } else if seams.action_permits > 0 {
-        pack_cut_state_code(
-            CUT_ORIGIN_FROM_BOUNDARY,
-            CUT_REGION_SHARED,
-            CUT_PHASE_ACTION_PERMIT,
-        )
-    } else if any_exterior || seams.echo_count > 0 {
-        pack_cut_state_code(
-            CUT_ORIGIN_FROM_DELTA,
-            CUT_REGION_EXTERIOR,
-            CUT_PHASE_OBSERVED,
-        )
+    let lacuna_code = if any_exterior {
+        LACUNA_CODE_EXTERIOR
     } else if any_observed {
-        pack_cut_state_code(
-            CUT_ORIGIN_FROM_BOUNDARY,
-            CUT_REGION_SHARED,
-            CUT_PHASE_OBSERVED,
-        )
+        LACUNA_CODE_INTERIOR
     } else {
-        pack_cut_state_code(
-            CUT_ORIGIN_FROM_BOUNDARY,
-            CUT_REGION_UNMARKED,
-            CUT_PHASE_OBSERVED,
-        )
+        LACUNA_CODE_UNOBSERVED
+    };
+    let clearance_code = if seams.commit_clearances > 0 {
+        CLEARANCE_CODE_COMMIT
+    } else if seams.action_clearances > 0 {
+        CLEARANCE_CODE_ACTION
+    } else if any_observed {
+        CLEARANCE_CODE_OBSERVED
+    } else {
+        CLEARANCE_CODE_NONE
     };
 
     let mut pulse = BoundaryPulse::zeroed();
@@ -532,13 +477,12 @@ pub fn step_kernel(
     pulse.tag_violation_mask = ensemble.policy_report.tag_violation_mask;
     pulse.active_tag_mask = ensemble.policy_report.active_tag_mask;
     pulse.taint_restrict_mask = turn_restrict_bits;
-    pulse.cut_state_code = cut_state_code;
+    pulse.state_code = pack_pulse_state(lacuna_code, clearance_code);
     pulse.trigger_code = trigger_code;
     pulse.headroom_q7 = state.resource_bound.headroom_q7;
     pulse.deficit_q7 = state.resource_bound.deficit_q7;
     pulse.conflict_q7 = peak_conflict_q7.min(Q7_MAX);
     pulse.residual_q7 = emitted_residual_q7.min(Q7_MAX);
-    pulse.partition = partition;
     pulse.egress_blocked_mask = ensemble.drop_res.egress_blocked_mask;
     pulse.pulse_flags = pulse_flags;
     pulse.verified_link_count = seams.verified_count;
@@ -546,8 +490,8 @@ pub fn step_kernel(
     pulse.latent_echo_count = seams.echo_count;
     pulse.budget_remaining = budget.remaining();
     pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
-    pulse.action_permit_count = seams.action_permits;
-    pulse.ground_permit_count = seams.ground_permits;
+    pulse.action_clearance_count = seams.action_clearances;
+    pulse.commit_clearance_count = seams.commit_clearances;
 
     KernelDecision {
         pulse,
@@ -576,7 +520,7 @@ mod tests {
         let mut topo = SpaceTopology::empty();
         topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
         topo.port_count = 2;
-        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, 0, PORT_ROLE_ANCHOR);
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
         topo.ports[1] = PortSpec::empty();
         topo.recompute_masks();
         topo.lane_count = 1;
@@ -586,7 +530,7 @@ mod tests {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
             resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_trifecta(),
+            seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 4,
             max_k: 4,
         };
@@ -594,7 +538,7 @@ mod tests {
         let mut input = KernelInput::empty();
         input.scope = ScopeFrame::new(1, 1, 2, 0);
         input.load_sample_q15 = 8_192;
-        input.observations[0].lacuna_code = Lacuna::SelfRef.code();
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
         input.observations[0].confidence_q7 = 100;
 
         let calm = step_kernel(&topo, &policy, &mut state, &input);

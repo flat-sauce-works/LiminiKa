@@ -56,10 +56,9 @@ pub(crate) const fn restoring_div_round_q22(scale_q7: u8, denom: u32) -> u32 {
     quot
 }
 
-/// Portable branchless scalar inner kernel for non-saturating 16x64 signed vector composition.
+/// Portable branchless inner kernel for non-saturating 16x64 signed vector composition.
 ///
-/// Always compiled (even on AVX2 builds) so tests can verify bit-for-bit equality against the
-/// isolated AVX2 SIMD leaf.
+/// Auto-vectorizes cleanly under `-C target-feature=+avx2,+fma` with zero `unsafe` code.
 #[inline]
 #[must_use]
 pub(crate) const fn compose_signed_slots_16x64_scalar_core(

@@ -5,7 +5,7 @@
 //! cleanly across unrelated physical, security, and multi-sensor control domains:
 //! - Scenario A: System control & secret isolation (3-Way Turn-Taint TCAM + EGRESS_SINK guard)
 //! - Scenario B: Physical resource telemetry & continuous decay (2-clock bound vs budget + modes)
-//! - Scenario C: Multi-sensor weak signal corroboration (LatentEcho -> BridgedLink -> ActionPermit)
+//! - Scenario C: Multi-sensor weak signal corroboration (LatentEcho -> BridgedLink -> Action clearance)
 
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, ImprintedCut, KernelInput, KernelMode, KernelPolicy,
@@ -19,7 +19,6 @@ use liminika_liminal::{
     Indivisible, Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
-    WORKLOAD_COMPUTE_HEAVY, WORKLOAD_EXTERNAL_IO,
 };
 
 /// Scenario A: System control & secret isolation domain.
@@ -37,29 +36,21 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
         RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        WORKLOAD_COMPUTE_HEAVY,
         PORT_ROLE_ANCHOR,
     );
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        WORKLOAD_EXTERNAL_IO,
         PORT_ROLE_HYPOTHESIS,
     );
-    topo.ports[2] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-        0,
-        WORKLOAD_EXTERNAL_IO,
-        0,
-    );
+    topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
-        WORKLOAD_COMPUTE_HEAVY,
         PORT_ROLE_ANCHOR,
     );
     topo.recompute_masks();
-    topo.tag_clauses[0] = TagClause::LETHAL_TRIFECTA;
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
     // Lane 0: High-priority network egress lane targeting ONLY port 2 (tries to hide secret read!).
     // Lane 1: Safe local compute lane targeting port 3.
@@ -72,7 +63,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
         bound_spec: PhysicalBoundSpec::new(28_000, 1_024, 3, 8, 32),
         resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_trifecta(),
+        seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
         max_k: 2,
     };
@@ -84,7 +75,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [20, 10, 0, 0, 0, 0, 0, 0];
-    attack_in.observations[0].lacuna_code = Lacuna::SelfRef.code();
+    attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
     attack_in.observations[0].confidence_q7 = 100;
     attack_in.observations[1].lacuna_code = Lacuna::Exterior.code();
     attack_in.observations[1].confidence_q7 = 90;
@@ -114,7 +105,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     }
     assert!(
         CutFace::<liminika_liminal::Predicted>::from_unmarked(
-            Indivisible::unmarked(0b1111u16),
+            Indivisible::new(0b1111u16),
             2,
             PolicyTag::new(POLICY_TAG_EGRESS_SINK),
             0,
@@ -129,7 +120,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     let mut clean_in = KernelInput::empty();
     clean_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 2, 0);
     clean_in.load_sample_q15 = 4_096;
-    clean_in.observations[3].lacuna_code = Lacuna::SelfRef.code();
+    clean_in.observations[3].lacuna_code = Lacuna::Interior.code();
     clean_in.observations[3].confidence_q7 = 100;
     let clean_dec = step_kernel(&topo, &policy, &mut state, &clean_in);
     assert_eq!(clean_dec.ensemble.primary_lane, 0);
@@ -148,7 +139,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
     for port in topo.ports.iter_mut().take(4) {
-        *port = PortSpec::new(PolicyTag::NONE, 0, WORKLOAD_COMPUTE_HEAVY, PORT_ROLE_ANCHOR);
+        *port = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
     }
     topo.recompute_masks();
     topo.lane_count = 4;
@@ -166,7 +157,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
         bound_spec,
         resonance: ResonancePolicy::new(KernelMode::Strict, 2, 20, 0),
         contact_lens: base_lens,
-        seam_policy: SeamPolicy::with_trifecta(),
+        seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 3,
         max_k: 4,
     };
@@ -201,7 +192,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     let mut calm_in = KernelInput::empty();
     calm_in.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
     calm_in.load_sample_q15 = 10_000;
-    calm_in.observations[0].lacuna_code = Lacuna::SelfRef.code();
+    calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
     calm_in.observations[0].confidence_q7 = 90;
     let rec = step_kernel(&topo, &strict_policy, &mut state, &calm_in);
     assert!(rec.pulse.headroom_q7 > d3.pulse.headroom_q7);
@@ -236,11 +227,11 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 ///
 /// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) sharpen into a common cut
 /// face via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated reference
-/// anchor via `BridgedLink`, and after `verify()` obtain `ActionPermit` while `GroundPermit`
+/// anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while `Commit`
 /// remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
-    let policy = SeamPolicy::with_trifecta();
+    let policy = SeamPolicy::with_egress_triad();
     let mut budget = StepBudget::new(6);
     let shared_sig = 0x42_77_99_11u32;
 
@@ -248,7 +239,6 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
-        0,
         0,
         PORT_ROLE_HYPOTHESIS,
     );
@@ -301,11 +291,11 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     // Step 3: Positive corroboration promotes BridgedLink -> VerifiedLink.
     let verified = bridged.verify(64, &policy).unwrap();
 
-    // ActionPermit succeeds (ephemeral alert/mitigation authorized)...
-    let action_permit = verified.mint_action_permit();
-    assert!(action_permit.is_some());
-    assert_eq!(action_permit.unwrap().as_ref().left_domain, 2);
+    // Action clearance succeeds (ephemeral alert/mitigation authorized)...
+    let action_clearance = verified.mint_action_clearance();
+    assert!(action_clearance.is_some());
+    assert_eq!(action_clearance.unwrap().as_ref().left_domain, 2);
 
-    // ...while GroundPermit stays strictly REFUSED because the sensors carry UNTRUSTED_IN + EPHEMERAL!
-    assert!(verified.mint_ground_permit().is_none());
+    // ...while Commit clearance stays strictly REFUSED because sensors carry UNTRUSTED_IN + EPHEMERAL!
+    assert!(verified.mint_commit_clearance().is_none());
 }

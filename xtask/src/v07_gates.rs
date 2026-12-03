@@ -3,7 +3,8 @@
 
 //! Clean-slate `v0.7` architecture, unidirectional DAG (`Lv.0 -> Lv.1 -> Lv.2`), zero-float,
 //! domain-agnostic vocabulary, single-ledger `invariants.rs` magic-number prohibition, pure LUT
-//! isolation, strict `unsafe` leaf isolation, and file-hygiene gates scoped to active crates.
+//! isolation, unconditional `#![forbid(unsafe_code)]` across all active crates, clearance grant
+//! confinement, and file-hygiene gates.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -21,12 +22,13 @@ pub const ACTIVE_V07_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"
 /// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
 pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
 
-/// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0` and `Lv.1`).
-pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel"];
+/// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`, `Lv.1`, and `Lv.2`).
+pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
 
-/// Single isolated SIMD leaf file permitted to contain `#[allow(unsafe_code)]` / `unsafe` inside
-/// `src/core` (`#![deny(unsafe_code)]` at crate root).
-pub const ALLOWED_CORE_UNSAFE_LEAVES: &[&str] = &["src/core/src/compose/avx2.rs"];
+/// Files permitted to define or call `Clearance::grant_if` in production code (`Lv.0` axiom
+/// definition and `Lv.1` seam resolution gate only).
+pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] =
+    &["src/liminal/src/axiom.rs", "src/kernel/src/seam.rs"];
 
 /// Pure mathematical lookup-table files allowed to construct numeric tables while strictly
 /// forbidding any `fn` definitions, floats, or `unsafe` blocks.
@@ -258,8 +260,9 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Checks `#![no_std]`, `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]`, `#![deny(missing_docs)]`,
-/// and single `invariants.rs` ledger presence across `src/liminal`, `src/kernel`, and `src/core`.
+/// Checks `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and single
+/// `invariants.rs` ledger presence across `src/liminal`, `src/kernel`, and `src/core` (plus
+/// `#![forbid(unsafe_code)]` on `xtask/src/main.rs`).
 pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for &crate_dir in PURE_NO_STD_CRATES {
@@ -299,11 +302,24 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
             ));
         }
     }
+    let xtask_main = repo_root.join("xtask/src/main.rs");
+    match fs::read_to_string(&xtask_main) {
+        Ok(raw) if !raw.contains("#![forbid(unsafe_code)]") => {
+            violations.push(
+                "Purity gate: xtask/src/main.rs: missing mandatory `#![forbid(unsafe_code)]`"
+                    .to_string(),
+            );
+        }
+        Err(_) => {
+            violations.push("Purity gate: missing xtask/src/main.rs".to_string());
+        }
+        _ => {}
+    }
     violations
 }
 
-/// Scans non-test source inside `src/core/src/` (outside `ALLOWED_CORE_UNSAFE_LEAVES`) and rejects
-/// any `unsafe` keyword or `allow(unsafe_code)` override.
+/// Scans non-test source inside any `forbid(unsafe_code)` crate and rejects any `unsafe` keyword
+/// or `allow(unsafe_code)` override.
 pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
@@ -311,21 +327,37 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
         if ident == "unsafe" {
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
-                "Unsafe isolation gate: {rel_path}:{lineno}: `unsafe` is only permitted in \
-                 designated SIMD leaf files"
+                "Unsafe prohibition gate: {rel_path}:{lineno}: `unsafe` is forbidden across all \
+                 active v0.7 crates"
             ));
         }
         if ident == "unsafe_code" {
-            // Permit `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]`, reject `allow(unsafe_code)`.
             let before = code_only[..offset].trim_end();
             let before_paren = before.strip_suffix('(').unwrap_or(before).trim_end();
             if before_paren.ends_with("allow") {
                 let lineno = line_number_at(&code_only, offset);
                 violations.push(format!(
-                    "Unsafe isolation gate: {rel_path}:{lineno}: `allow(unsafe_code)` is only \
-                     permitted in designated SIMD leaf files"
+                    "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` is \
+                     forbidden across all active v0.7 crates"
                 ));
             }
+        }
+    }
+    violations
+}
+
+/// Confines production calls to `Clearance::grant_if` strictly to `ALLOWED_CLEARANCE_GRANT_FILES`
+/// so downstream modules cannot bypass seam verification to mint `Action` or `Commit` clearances.
+pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let code_only = extract_non_test_code(raw_source);
+    let mut violations = Vec::new();
+    for (offset, ident) in iter_idents(&code_only) {
+        if ident == "grant_if" {
+            let lineno = line_number_at(&code_only, offset);
+            violations.push(format!(
+                "Clearance confinement gate: {rel_path}:{lineno}: `grant_if` is confined to \
+                 `src/liminal/src/axiom.rs` and `src/kernel/src/seam.rs`"
+            ));
         }
     }
     violations
@@ -726,7 +758,6 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
 
     for &crate_dir in ACTIVE_V07_CRATES {
         let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
-        let is_core = crate_dir == "src/core";
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
             violations.push(format!("Active crate gate: missing directory {crate_dir}"));
@@ -787,8 +818,9 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 } else {
                     violations.extend(scan_magic_numbers_in_source(&raw, &rel));
                 }
-                if is_core && !ALLOWED_CORE_UNSAFE_LEAVES.contains(&rel.as_str()) {
-                    violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                if !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str()) {
+                    violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 }
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
             }
@@ -844,7 +876,7 @@ pub fn render_v07_mermaid_workspace() -> String {
         "flowchart TD\n\
          \x20\x20Lv0[\"Lv.0 liminika-liminal<br/>(#![no_std], 0 deps, 0 float)\"]\n\
          \x20\x20Lv1[\"Lv.1 liminika-kernel<br/>(#![no_std], single-path, 0 float)\"]\n\
-         \x20\x20Lv2[\"Lv.2 liminika-core<br/>(#![no_std], 0 float, 1 SIMD leaf)\"]\n\
+         \x20\x20Lv2[\"Lv.2 liminika-core<br/>(#![no_std], 0 float, 0 unsafe)\"]\n\
          \x20\x20Xtask[\"xtask<br/>(0 deps, v0.7 gates)\"]\n\
          \x20\x20Lv1 --> Lv0\n\
          \x20\x20Lv2 --> Lv1\n\
@@ -931,17 +963,27 @@ mod tests {
     }
 
     #[test]
-    fn core_unsafe_isolation_blocks_unsafe_and_allow_override_outside_leaf() {
+    fn forbid_unsafe_and_clearance_confinement_gates_work() {
         let bad_block = "pub fn f() { unsafe { core::hint::unreachable_unchecked(); } }\n";
         let hits = scan_disallowed_unsafe_in_source(bad_block, "src/core/src/container.rs");
-        assert!(hits.iter().any(|h| h.contains("Unsafe isolation gate")));
+        assert!(hits.iter().any(|h| h.contains("Unsafe prohibition gate")));
 
         let bad_allow = "#![allow(unsafe_code)]\npub fn f() {}\n";
         let ahits = scan_disallowed_unsafe_in_source(bad_allow, "src/core/src/container.rs");
         assert!(ahits.iter().any(|h| h.contains("allow(unsafe_code)")));
 
-        let good_deny = "#![deny(unsafe_code)]\npub fn f() {}\n";
-        assert!(scan_disallowed_unsafe_in_source(good_deny, "src/core/src/lib.rs").is_empty());
+        let good_forbid = "#![forbid(unsafe_code)]\npub fn f() {}\n";
+        assert!(scan_disallowed_unsafe_in_source(good_forbid, "src/core/src/lib.rs").is_empty());
+
+        let bad_grant =
+            "pub fn forge(v: u8) { let _ = Clearance::<Action, _>::grant_if(true, v); }\n";
+        let ghits =
+            scan_disallowed_clearance_grant_in_source(bad_grant, "src/core/src/trace_bank.rs");
+        assert!(
+            ghits
+                .iter()
+                .any(|h| h.contains("Clearance confinement gate"))
+        );
     }
 
     #[test]

@@ -5,22 +5,17 @@
 //! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_from_decision`]).
 //!
 //! Normalizes by `max(W_source, W_active)` via loop-hoisted integer restoring division (`0 fdiv`,
-//! `0 idiv`, `0 float`, `0 alloc`), dispatching to the isolated compile-time AVX2 leaf when
-//! `target_arch = "x86_64"`, `target_feature = "avx2"`, and `not(miri)` all hold.
+//! `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under `+avx2,+fma`.
 
 #![deny(missing_docs)]
 
 use core::mem::{align_of, size_of};
 
 use liminika_kernel::{KernelDecision, MAX_LANES};
-use liminika_liminal::branchless_select_u32;
+use liminika_liminal::ATOMIC_FRAME_BYTES;
 
-use crate::invariants::{
-    ALL_SLOTS_MASK, POD_SIZE_ALIGNED64, POD_SIZE_COMPOSED_VECTOR64, SLOT_COUNT, VECTOR_LEN,
-};
+use crate::invariants::{ALL_SLOTS_MASK, POD_SIZE_COMPOSED_VECTOR64, SLOT_COUNT, VECTOR_LEN};
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
-mod avx2;
 mod scalar;
 
 /// Dual-precision 192-byte (`#[repr(C, align(64))]`, zero implicit padding) output of
@@ -72,7 +67,7 @@ impl Default for ComposedVector64 {
     }
 }
 
-/// Request descriptor for [`compose_signed_slots_16x64`] and [`compose_signed_slots_16x64_scalar`].
+/// Request descriptor for [`compose_signed_slots_16x64`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComposeRequest {
     /// Per-slot unsigned weight magnitudes (`0..=255`).
@@ -90,9 +85,14 @@ pub struct ComposeRequest {
 }
 
 #[inline(always)]
-const fn select_i32(cond: bool, a: i32, b: i32) -> i32 {
+const fn select_u32(cond: bool, a: u32, b: u32) -> u32 {
     let mask = 0u32.wrapping_sub(cond as u32);
-    (((a as u32) & mask) | ((b as u32) & !mask)) as i32
+    (a & mask) | (b & !mask)
+}
+
+#[inline(always)]
+const fn select_i32(cond: bool, a: i32, b: i32) -> i32 {
+    select_u32(cond, a as u32, b as u32) as i32
 }
 
 #[inline]
@@ -124,14 +124,14 @@ const fn prepare_weights_and_mult(req: &ComposeRequest) -> Option<([i32; SLOT_CO
         let in_source = (eff_source & bit) != 0;
         let is_pull = (eff_pull & bit) != 0;
         let is_reject = (eff_reject & bit) != 0;
-        w_source += branchless_select_u32(in_source, w, 0);
-        w_active += branchless_select_u32(is_pull | is_reject, w, 0);
+        w_source += select_u32(in_source, w, 0);
+        w_active += select_u32(is_pull | is_reject, w, 0);
         let w_i32 = w as i32;
         signed_weights[k] = select_i32(is_pull, w_i32, select_i32(is_reject, -w_i32, 0));
         k += 1;
     }
 
-    let denom = branchless_select_u32(w_source >= w_active, w_source, w_active);
+    let denom = select_u32(w_source >= w_active, w_source, w_active);
     if denom == 0 {
         return None;
     }
@@ -139,11 +139,11 @@ const fn prepare_weights_and_mult(req: &ComposeRequest) -> Option<([i32; SLOT_CO
     Some((signed_weights, mult_q22))
 }
 
-/// Portable scalar entry point always compiled on all targets (including AVX2 builds) for
-/// deterministic cross-architecture verification and bit-exact AVX2 parity testing.
+/// Composes up to `16` signed Q0.7 vectors (`16 x 64`) without intermediate `i8` saturation
+/// (`0 alloc`, `0 float`, `0 fdiv`, `0 idiv`, `0 unsafe`).
 #[inline]
 #[must_use]
-pub const fn compose_signed_slots_16x64_scalar(
+pub const fn compose_signed_slots_16x64(
     slots: &[[i8; VECTOR_LEN]; SLOT_COUNT],
     req: &ComposeRequest,
 ) -> ComposedVector64 {
@@ -151,28 +151,6 @@ pub const fn compose_signed_slots_16x64_scalar(
         return ComposedVector64::zeroed();
     };
     scalar::compose_signed_slots_16x64_scalar_core(slots, &signed_weights, mult_q22)
-}
-
-/// Composes up to `16` signed Q0.7 vectors (`16 x 64`) without intermediate `i8` saturation
-/// (`0 alloc`, `0 float`, `0 fdiv`, `0 idiv`), automatically using the isolated AVX2 SIMD leaf
-/// when compiled with `x86_64 + avx2` (non-Miri).
-#[inline]
-#[must_use]
-pub fn compose_signed_slots_16x64(
-    slots: &[[i8; VECTOR_LEN]; SLOT_COUNT],
-    req: &ComposeRequest,
-) -> ComposedVector64 {
-    let Some((signed_weights, mult_q22)) = prepare_weights_and_mult(req) else {
-        return ComposedVector64::zeroed();
-    };
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
-    {
-        avx2::compose_signed_slots_16x64_avx2_core(slots, &signed_weights, mult_q22)
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", not(miri))))]
-    {
-        scalar::compose_signed_slots_16x64_scalar_core(slots, &signed_weights, mult_q22)
-    }
 }
 
 /// Direct `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors directly from a
@@ -186,7 +164,7 @@ pub fn compose_signed_slots_16x64(
 /// - **Monotonic contraction**: output scales smoothly by `decision.pulse.headroom_q7`.
 #[inline]
 #[must_use]
-pub fn compose_from_decision(
+pub const fn compose_from_decision(
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
 ) -> Option<ComposedVector64> {
@@ -224,7 +202,7 @@ pub fn compose_from_decision(
 
 const _: () = {
     assert!(size_of::<ComposedVector64>() == POD_SIZE_COMPOSED_VECTOR64);
-    assert!(align_of::<ComposedVector64>() == POD_SIZE_ALIGNED64);
+    assert!(align_of::<ComposedVector64>() == ATOMIC_FRAME_BYTES);
 };
 
 #[cfg(test)]
@@ -234,7 +212,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composer_layout_and_avx2_scalar_bit_parity() {
+    fn composer_layout_symmetry_and_cancellation() {
         assert_eq!(offset_of!(ComposedVector64, q7), 0);
         assert_eq!(offset_of!(ComposedVector64, q15), 64);
 
@@ -245,9 +223,20 @@ mod tests {
                 *cell = raw as i8;
             }
         }
-        // Include extreme i8::MIN (-128) to verify identical sanitization to -127.
+        // Extreme i8::MIN (-128) must sanitize symmetrically to -127.
         slots[0][0] = i8::MIN;
-        slots[1][1] = 127;
+        slots[1][0] = 127;
+        let sym_req = ComposeRequest {
+            weights_q7: [64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            slot_count: 2,
+            source_mask: 0b11,
+            pull_mask: 0b11,
+            reject_mask: 0,
+            global_scale_q7: 128,
+        };
+        let sym_out = compose_signed_slots_16x64(&slots, &sym_req);
+        assert_eq!(sym_out.q7[0], 0);
+        assert_eq!(sym_out.q15[0], 0);
 
         let req = ComposeRequest {
             weights_q7: [40, 35, 25, 28, 12, 0, 18, 9, 50, 11, 0, 7, 19, 23, 5, 3],
@@ -257,11 +246,8 @@ mod tests {
             reject_mask: 0b1100_1010_0101_0000,
             global_scale_q7: 96,
         };
-
-        let dispatch_out = compose_signed_slots_16x64(&slots, &req);
-        let scalar_out = compose_signed_slots_16x64_scalar(&slots, &req);
-        assert_eq!(dispatch_out, scalar_out);
-        assert!(!dispatch_out.is_zero());
+        let out = compose_signed_slots_16x64(&slots, &req);
+        assert!(!out.is_zero());
 
         // Overlapping pull & reject bits cancel identically to zero.
         let cancel_req = ComposeRequest {

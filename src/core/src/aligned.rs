@@ -7,6 +7,8 @@
 
 use core::mem::{align_of, size_of};
 
+use liminika_liminal::ATOMIC_FRAME_BYTES;
+
 use crate::invariants::POD_SIZE_ALIGNED64;
 
 /// Generic 64-byte cache-line aligned wrapper (`#[repr(C, align(64))]`, zero `unsafe`).
@@ -38,8 +40,9 @@ impl<T> Aligned64<T> {
 }
 
 const _: () = {
-    assert!(size_of::<Aligned64<u8>>() == POD_SIZE_ALIGNED64);
-    assert!(align_of::<Aligned64<u8>>() == POD_SIZE_ALIGNED64);
+    assert!(POD_SIZE_ALIGNED64 == ATOMIC_FRAME_BYTES);
+    assert!(size_of::<Aligned64<u8>>() == ATOMIC_FRAME_BYTES);
+    assert!(align_of::<Aligned64<u8>>() == ATOMIC_FRAME_BYTES);
 };
 
 #[cfg(test)]

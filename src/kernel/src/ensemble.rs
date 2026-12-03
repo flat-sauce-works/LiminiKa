@@ -9,14 +9,13 @@
 
 use liminika_liminal::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, PolicyEvalReport,
-    PolicyTag, Q7_MAX, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+    PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, restrict_blocks_egress,
 };
 
 use crate::invariants::{LANE_FLAG_BYPASS_OK, MAX_ENSEMBLE_K, MAX_LANES, NO_LANE_SELECTED};
 use crate::topology::SpaceTopology;
 
-/// Pre-scanned bitmasks of enabled (`watch_mask != 0`) TCAM clauses, yielding bit-identical
-/// results to [`liminika_liminal::eval_policy`] while skipping disabled slots.
+/// Pre-scanned bitmasks of enabled (`watch_mask != 0`) policy clauses for sparse evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveClauseMasks {
     /// 16-bit mask of enabled `PolicyClause` entries.
@@ -53,7 +52,7 @@ impl ActiveClauseMasks {
     }
 
     /// Evaluates stage-1 member-mask clauses and stage-2 tag clauses over
-    /// `turn_taint_tags | collapse_active_tags(wiring)` (3-Way Turn-Taint TCAM).
+    /// `turn_taint_tags` unioned with active port tags (3-Way Turn-Taint TCAM).
     #[inline(always)]
     #[must_use]
     pub const fn eval_with_turn_taint(
@@ -197,7 +196,7 @@ pub const fn violates_egress_confinement(
     while w != 0 {
         let i = w.trailing_zeros() as usize;
         w &= w - 1;
-        if (eff_restricts[i] & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0 {
+        if restrict_blocks_egress(eff_restricts[i]) {
             wiring_blocks = true;
         }
         if eff_tags[i].has_any(POLICY_TAG_EGRESS_SINK) {
@@ -430,17 +429,17 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, TagClause};
 
     #[test]
-    fn weights_sum_exactly_to_q7_unit_and_union_trifecta_is_vetoed() {
+    fn weights_sum_exactly_to_q7_unit_and_union_triad_is_vetoed() {
         let mut topo = SpaceTopology::empty();
         topo.port_count = 3;
-        topo.ports[0] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, 0, 0);
-        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 0, 0);
-        topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0, 0);
+        topo.ports[0] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, 0);
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
         topo.recompute_masks();
         topo.lane_count = 2;
         topo.lanes[0] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 0, 80, 0);
         topo.lanes[1] = LaneSpec::new(1 << 2, 1 << 2, 60, 0);
-        topo.tag_clauses[0] = TagClause::LETHAL_TRIFECTA;
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
         tags[0] = topo.ports[0].policy_tag;
@@ -460,7 +459,7 @@ mod tests {
         };
 
         let sel = select_safe_ensemble(&topo, &ctx, clauses);
-        // Lane 0 is legal solo; adding Lane 1 creates Lethal Trifecta -> union vetoed!
+        // Lane 0 is legal solo; adding Lane 1 creates tainted egress triad -> union vetoed!
         assert_eq!(sel.ensemble_k, 1);
         assert_eq!(sel.primary_lane, 0);
         assert!(sel.union_vetoed);

@@ -10,7 +10,7 @@
 //! - [`bound`]: Two-clock separation of turn-cadence [`ResourceBound`] vs chain-cadence [`StepBudget`].
 //! - [`trace`]: Energy-conserving [`EnergyTrace`] and half-life [`attenuate_by_age`].
 //! - [`imprint`]: Zero-knob [`ContactLens`] ephemeral imprinting over [`UnmarkedResident`].
-//! - [`seam`]: 3-mode seam resolution (`VerifiedLink` / `BridgedLink` / `LatentEcho`) and permits.
+//! - [`seam`]: 3-mode seam resolution (`VerifiedLink` / `BridgedLink` / `LatentEcho`) and clearances.
 //! - [`ensemble`]: Union-safe Top-K lane selection with 3-Way Turn-Taint TCAM and exact Q0.7 sum.
 //! - [`step`]: Single-path [`step_kernel`] pipeline with O(1) calm early return.
 
