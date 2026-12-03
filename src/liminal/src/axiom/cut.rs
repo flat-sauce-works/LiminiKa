@@ -1,43 +1,24 @@
 // name: src/liminal/src/axiom/cut.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure unbounded boundary composition axioms (`Refine<O, I>`),
-//! two-axis sealed scope trait algebra (`Cuttable` x `Definite`, `Activatable`, `GroundedOrigin`,
-//! `Groundable`, `IndivisiblePhase`), zero-overhead [`Scoped<O, T>`] coordinate wrapper, and
-//! non-cuttable [`Indivisible<C, T>`] closure wrapper (`Unmarked`, `Active`, `Grounded`).
+//! Pure unbounded boundary composition axioms (`Refine<O, I>`), cut polarity markers (`Actual` /
+//! `Predicted`), two-axis sealed scope trait algebra (`Cuttable` x `Definite`), and type-level
+//! separation of observation ([`Observed`]), external actuation ([`ActionPermit`]), and persistent
+//! grounding ([`GroundPermit`]).
 //!
-//! # Two-Axis Coordinate Model
+//! # Authority Separation
 //!
-//! Level 0 (`liminal`) separates spatial boundary cutting from force authorization and
-//! distinguishes cuttable entity phases from non-cuttable phases:
-//! - **Axis 1 (`Cuttable` — Spatial Partitioning)**: Zero-sized markers (`FromBoundary`,
-//!   `FromDelta`, `Interior`, `Shared`, `Exterior`) composed recursively via [`Refine<O, I>`]
-//!   (`0` bytes). [`Unmarked`], [`Active`], [`Grounded`], and [`Bottom`] are not [`Cuttable`]
-//!   and cannot inhabit [`Scoped<O, T>`].
-//! - **Axis 2 (`Definite` — Force Authorization)**: [`Scoped<O, T>`] (`#[repr(transparent)]`,
-//!   `O: Cuttable`) binds an arbitrary payload `T` to a cuttable boundary type `O`. Neither
-//!   [`Unmarked`] nor [`Bottom`] implements [`Definite`]; convergence bounds ([`Activatable`],
-//!   [`Groundable`]) exclude unclassified origins and non-definite phases at every nesting depth.
-//!
-//! # Closure, Interpretation Escape & Observer-Relative Re-Gauging
-//!
-//! Arbitrary fractal nesting depths fold into flat canonical non-cuttable wrappers via
-//! [`Scoped::into_active`] (`-> Indivisible<Active, T>`) and [`Scoped::into_grounded`]
-//! (`-> Indivisible<Grounded, T>`), keeping downstream kernels non-generic with zero L1I code
-//! duplication while preventing re-cutting of converged values in the current observer's frame.
-//!
-//! Definite converged values (`Indivisible<C, T>` where `C: IndivisiblePhase + Definite`, i.e.,
-//! [`Active`] and [`Grounded`]) remain zero-cost re-observable from another observer's gauge
-//! origin via [`Indivisible::rescope_from_boundary`] and [`Indivisible::rescope_from_delta`].
-//!
-//! By contrast, [`Indivisible<Unmarked, T>`] (`!Cuttable`, `!Definite`) represents an unmarked
-//! non-cuttable region outside active boundary scope: it cannot be cut directly and cannot be
-//! re-scoped as [`FromBoundary`]. Its sole entry into cuttable scope is
-//! [`Indivisible::interpret_from_delta`] (`-> Scoped<FromDelta, T>`), enforcing that any
-//! provisional interpretation of unmarked space begins as an observational delta hypothesis
-//! (`SpeculativeDiscovery`, `!Groundable`) unless explicitly bridged against an external anchor.
+//! Level 0 separates three capabilities that must never be conflated:
+//! 1. **[`Observed`] (`Resonatable`)**: any definite observed boundary cut (including exterior
+//!    excursions and speculative discoveries) may participate in internal resonance and observer
+//!    re-gauging (`rescope_from_delta`), but holds **zero** external actuation or grounding power.
+//! 2. **[`ActionPermit`] (`Actionable`)**: confirmed interior, boundary-aligned, or explicitly
+//!    bridged cuts may mint an ephemeral external action witness (`Indivisible<ActionPermit, T>`).
+//! 3. **[`GroundPermit`] (`Groundable`)**: only boundary-anchored non-exterior cuts (or explicitly
+//!    clean-confirmed bridges) may mint a persistent memory witness (`Indivisible<GroundPermit, T>`).
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -47,16 +28,44 @@ mod sealed {
 }
 
 // ===================================================================
-// 1. Zero-Sized Origin, Region, Closure & Fractal Markers
+// 1. Cut Polarity Markers (`Actual` / `Predicted`)
 // ===================================================================
 
-/// Origin marker indicating evaluation started from an established boundary anchor before
-/// measuring difference (`anchor -> delta`).
+/// Polarity marker denoting a confirmed cut face derived from a live physical observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Actual;
+
+/// Polarity marker denoting a virtual cut face projected from an unmarked hypothesis, residual
+/// energy trace, or upward abstraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Predicted;
+
+impl sealed::Sealed for Actual {}
+impl sealed::Sealed for Predicted {}
+
+/// Sealed marker trait unifying the two boundary cut polarities ([`Actual`] and [`Predicted`]).
+pub trait Polarity: sealed::Sealed {
+    /// Returns `true` iff this polarity is [`Actual`].
+    const IS_ACTUAL: bool;
+}
+
+impl Polarity for Actual {
+    const IS_ACTUAL: bool = true;
+}
+
+impl Polarity for Predicted {
+    const IS_ACTUAL: bool = false;
+}
+
+// ===================================================================
+// 2. Zero-Sized Origin, Region, Closure & Fractal Markers
+// ===================================================================
+
+/// Origin marker indicating evaluation started from an established boundary anchor (`anchor -> delta`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FromBoundary;
 
-/// Origin marker indicating evaluation started from an observed difference or fluctuation before
-/// proposing a provisional boundary (`delta -> boundary`).
+/// Origin marker indicating evaluation started from an observed difference (`delta -> boundary`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FromDelta;
 
@@ -72,32 +81,28 @@ pub struct Shared;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Exterior;
 
-/// Non-cuttable phase marker for unmarked, zero-aperture space outside active boundary scope.
-///
-/// `Unmarked` implements [`IndivisiblePhase`] (`!Cuttable`, `!Definite`): it cannot inhabit
-/// [`Scoped<O, T>`], cannot be cut directly, and cannot be re-scoped via
-/// [`Indivisible::rescope_from_boundary`]. Entering cuttable scope requires an explicit
-/// observational interpretation via [`Indivisible::interpret_from_delta`].
+/// Non-cuttable phase marker for unmarked zero-aperture space outside active boundary scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Unmarked;
 
-/// Terminal failure/undefined boundary marker ($\bot$).
-///
-/// `Bottom` implements neither [`Cuttable`], [`Definite`], nor [`IndivisiblePhase`]: it cannot
-/// inhabit either [`Scoped<O, T>`] or [`Indivisible<C, T>`].
+/// Terminal undefined boundary marker ($\bot$); inhabits neither [`Scoped`] nor [`Indivisible`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Bottom;
 
-/// Closure marker sealing any [`Activatable`] refinement chain into a flat, non-generic
-/// [`Indivisible<Active, T>`] compute permission token. Intentionally not [`Cuttable`].
+/// Closure phase sealing any [`Resonatable`] cut into an internal observation witness
+/// (`Indivisible<Observed, T>`). Holds zero external actuation or grounding authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Active;
+pub struct Observed;
 
-/// Closure marker sealing any [`Groundable`] refinement chain into a flat, non-generic
-/// [`Indivisible<Grounded, T>`] persistence / crystallization permission token. Intentionally
-/// not [`Cuttable`].
+/// Closure phase sealing an [`Actionable`] cut into an ephemeral external action witness
+/// (`Indivisible<ActionPermit, T>`). Holds zero persistent grounding authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Grounded;
+pub struct ActionPermit;
+
+/// Closure phase sealing a [`Groundable`] cut into a persistent crystallization witness
+/// (`Indivisible<GroundPermit, T>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct GroundPermit;
 
 /// Zero-sized non-commutative fractal boundary refinement composing outer scope `O` with inner
 /// cut `I`.
@@ -111,18 +116,16 @@ impl sealed::Sealed for Shared {}
 impl sealed::Sealed for Exterior {}
 impl sealed::Sealed for Unmarked {}
 impl sealed::Sealed for Bottom {}
-impl sealed::Sealed for Active {}
-impl sealed::Sealed for Grounded {}
+impl sealed::Sealed for Observed {}
+impl sealed::Sealed for ActionPermit {}
+impl sealed::Sealed for GroundPermit {}
 impl<O, I> sealed::Sealed for Refine<O, I> {}
 
 // ===================================================================
-// 2. Two-Axis Sealed Trait Algebra (`Cuttable` x `Definite`)
+// 3. Sealed Trait Algebra (`Cuttable` x `Definite` x Authority)
 // ===================================================================
 
 /// Sealed marker trait for spaces that still admit further boundary cutting.
-///
-/// Intentionally not implemented for [`Bottom`] (terminal undefinedness) or for non-cuttable
-/// [`IndivisiblePhase`] markers ([`Unmarked`], [`Active`], [`Grounded`]).
 pub trait Cuttable: sealed::Sealed {}
 
 impl Cuttable for FromBoundary {}
@@ -132,12 +135,7 @@ impl Cuttable for Shared {}
 impl Cuttable for Exterior {}
 impl<O: Cuttable, I: Cuttable> Cuttable for Refine<O, I> {}
 
-/// Sealed marker trait for definite scopes guaranteed free of [`Unmarked`] and [`Bottom`] at
-/// every nesting level.
-///
-/// Because neither [`Unmarked`] nor [`Bottom`] implements `Definite`, force authorization and
-/// boundary-anchor re-gauging (`rescope_from_boundary`) are statically withheld from unmarked
-/// and undefined states.
+/// Sealed marker trait for definite scopes free of [`Unmarked`] and [`Bottom`].
 pub trait Definite: sealed::Sealed {}
 
 impl Definite for FromBoundary {}
@@ -145,89 +143,93 @@ impl Definite for FromDelta {}
 impl Definite for Interior {}
 impl Definite for Shared {}
 impl Definite for Exterior {}
-impl Definite for Active {}
-impl Definite for Grounded {}
+impl Definite for Observed {}
+impl Definite for ActionPermit {}
+impl Definite for GroundPermit {}
 impl<O: Definite, I: Definite> Definite for Refine<O, I> {}
 
-/// Sealed marker trait for non-cuttable phases accepted by [`Indivisible<C, T>`].
-///
-/// Implemented strictly for [`Unmarked`] (`!Definite`), [`Active`] (`Definite`), and
-/// [`Grounded`] (`Definite + GroundedOrigin`), preventing [`Bottom`] or cuttable markers such as
-/// [`FromBoundary`] from inhabiting [`Indivisible`].
+/// Sealed marker trait for non-cuttable closure phases accepted by [`Indivisible<C, T>`].
 pub trait IndivisiblePhase: sealed::Sealed {}
 
 impl IndivisiblePhase for Unmarked {}
-impl IndivisiblePhase for Active {}
-impl IndivisiblePhase for Grounded {}
+impl IndivisiblePhase for Observed {}
+impl IndivisiblePhase for ActionPermit {}
+impl IndivisiblePhase for GroundPermit {}
 
-/// Sealed marker trait for cuttable scopes authorized to converge into [`Indivisible<Active, T>`].
+/// Sealed marker trait for cuttable scopes eligible to converge into [`Indivisible<Observed, T>`].
 ///
-/// Excludes [`Unmarked`], [`Bottom`], unclassified origin markers ([`FromBoundary`],
-/// [`FromDelta`]) prior to boundary cutting, and already-converged closures ([`Active`],
-/// [`Grounded`]).
-pub trait Activatable: Cuttable + Definite {}
+/// Permits internal observation and resonance for `Interior`, `Shared`, and `Exterior`, while
+/// excluding unclassified origins (`FromBoundary`, `FromDelta`), `Unmarked`, and `Bottom`.
+pub trait Resonatable: Cuttable + Definite {}
 
-impl Activatable for Interior {}
-impl Activatable for Shared {}
-impl Activatable for Exterior {}
-impl<O: Cuttable + Definite, I: Activatable> Activatable for Refine<O, I> {}
+impl Resonatable for Interior {}
+impl Resonatable for Shared {}
+impl Resonatable for Exterior {}
+impl<O: Cuttable + Definite, I: Resonatable> Resonatable for Refine<O, I> {}
 
-/// Sealed marker trait for outer origins eligible to participate in grounded persistence.
+/// Sealed marker trait for outer origins eligible to support external actuation.
 ///
-/// Excludes [`Unmarked`], [`Bottom`], [`Exterior`], and the erased compute-only closure
-/// [`Active`].
-pub trait GroundedOrigin: Definite {}
+/// Excludes `Exterior`, `Unmarked`, `Bottom`, and observation-only closures.
+pub trait ActionOrigin: Definite {}
+
+impl ActionOrigin for FromBoundary {}
+impl ActionOrigin for FromDelta {}
+impl ActionOrigin for Interior {}
+impl ActionOrigin for Shared {}
+impl ActionOrigin for ActionPermit {}
+impl ActionOrigin for GroundPermit {}
+impl<O: ActionOrigin, I: ActionOrigin> ActionOrigin for Refine<O, I> {}
+
+/// Sealed marker trait for cuttable scopes authorized to mint [`Indivisible<ActionPermit, T>`].
+///
+/// Excludes [`Exterior`] (`BoundaryViolation` and unbridged `SpeculativeDiscovery`), while
+/// permitting `Interior`, `VerifiedAligned`, and explicitly bridged `BridgedDiscovery`.
+pub trait Actionable: Resonatable + ActionOrigin {}
+
+impl Actionable for Interior {}
+impl Actionable for Shared {}
+impl<O: Cuttable + ActionOrigin, I: Actionable> Actionable for Refine<O, I> {}
+
+/// Sealed marker trait for outer origins eligible to support persistent grounding.
+///
+/// Strictly narrower than [`ActionOrigin`]: excludes [`FromDelta`] so delta-originated hypotheses
+/// cannot ground directly into persistent memory without explicit clean confirmation.
+pub trait GroundedOrigin: ActionOrigin {}
 
 impl GroundedOrigin for FromBoundary {}
-impl GroundedOrigin for FromDelta {}
 impl GroundedOrigin for Interior {}
 impl GroundedOrigin for Shared {}
-impl GroundedOrigin for Grounded {}
+impl GroundedOrigin for GroundPermit {}
 impl<O: GroundedOrigin, I: GroundedOrigin> GroundedOrigin for Refine<O, I> {}
 
-/// Sealed marker trait for cuttable scopes authorized to converge into [`Indivisible<Grounded, T>`]
-/// for crystallization or persistence into long-term memory.
-///
-/// Because [`Exterior`] does not implement [`GroundedOrigin`] or [`Groundable`], neither
-/// [`BoundaryViolation`] nor unbridged [`SpeculativeDiscovery`] can reach a grounded closure by
-/// repeated refinement.
-pub trait Groundable: Activatable + GroundedOrigin {}
+/// Sealed marker trait for cuttable scopes authorized to mint [`Indivisible<GroundPermit, T>`].
+pub trait Groundable: Actionable + GroundedOrigin {}
 
 impl Groundable for Interior {}
 impl Groundable for Shared {}
 impl<O: Cuttable + GroundedOrigin, I: Groundable> Groundable for Refine<O, I> {}
 
 // ===================================================================
-// 3. Non-Commutative Two-Stage Aliases, Scoped & Indivisible Wrappers
+// 4. Canonical Two-Stage Aliases, Scoped & Indivisible Wrappers
 // ===================================================================
 
 /// Boundary-originated reading confirmed within the shared bridge ($S \cap O$).
+/// Implements `Resonatable + Actionable + Groundable`.
 pub type VerifiedAligned<T> = Scoped<Refine<FromBoundary, Shared>, T>;
 
 /// Boundary-originated reading that diverged into the exterior ($O \setminus S$).
-///
-/// Permanently excluded from [`Groundable`]; cannot be bridged into long-term memory.
+/// Implements `Resonatable` only (`!Actionable`, `!Groundable`).
 pub type BoundaryViolation<T> = Scoped<Refine<FromBoundary, Exterior>, T>;
 
 /// Delta-originated exterior reading ($O \setminus S$) pending shared-bridge verification.
-///
-/// Excluded from [`Groundable`] until bridged into a settled phase via `bridge_to_shared` in
-/// `axiom`.
+/// Implements `Resonatable` only (`!Actionable`, `!Groundable`).
 pub type SpeculativeDiscovery<T> = Scoped<Refine<FromDelta, Exterior>, T>;
 
-/// Delta-originated discovery verified across at least one shared bridge granule ($S \cap O$).
+/// Delta-originated discovery verified across a shared bridge ($S \cap O$).
+/// Implements `Resonatable + Actionable`, and requires clean confirmation for [`GroundPermit`].
 pub type BridgedDiscovery<T> = Scoped<Refine<FromDelta, Shared>, T>;
 
-/// Zero-overhead `#[repr(transparent)]` coordinate binding payload `T` to a [`Cuttable`] boundary
-/// scope `O`.
-///
-/// Every live `Scoped<O, T>` value is guaranteed cuttable (`O: Cuttable`); terminal [`Bottom`]
-/// and non-cuttable phases ([`Unmarked`], [`Active`], [`Grounded`]) cannot inhabit `Scoped`.
-///
-/// To prevent typestate forgery and post-classification tampering:
-/// - `Default` is intentionally not implemented.
-/// - Mutable payload access (`as_mut` / `AsMut<T>`) is intentionally withheld.
-/// - Direct raw construction (`Scoped::from_raw`) is restricted to `axiom`.
+/// Zero-overhead `#[repr(transparent)]` coordinate binding payload `T` to a [`Cuttable`] scope `O`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Scoped<O: Cuttable, T> {
@@ -236,7 +238,6 @@ pub struct Scoped<O: Cuttable, T> {
 }
 
 impl<O: Cuttable, T> Scoped<O, T> {
-    /// Internal axiom-only constructor used by boundary cutting and re-gauging transitions.
     #[inline(always)]
     #[must_use]
     pub(super) const fn from_raw(value: T) -> Self {
@@ -260,8 +261,7 @@ impl<O: Cuttable, T> Scoped<O, T> {
         &self.value
     }
 
-    /// Safely discards any cuttable scoped payload into non-cuttable [`Indivisible<Unmarked, T>`]
-    /// (zero-aperture non-observation).
+    /// Discards any cuttable payload into non-cuttable [`Indivisible<Unmarked, T>`].
     #[inline(always)]
     #[must_use]
     pub fn discard_to_unmarked(self) -> Indivisible<Unmarked, T> {
@@ -303,19 +303,27 @@ impl<T> Scoped<FromDelta, T> {
     }
 }
 
-impl<O: Activatable, T> Scoped<O, T> {
-    /// Borrows a payload statically guaranteed to satisfy [`Activatable`].
+impl<O: Resonatable, T> Scoped<O, T> {
+    /// Converges any [`Resonatable`] cut into an observation-only [`Indivisible<Observed, T>`].
     #[inline(always)]
     #[must_use]
-    pub const fn active_ref(&self) -> &T {
+    pub fn into_observed(self) -> Indivisible<Observed, T> {
+        Indivisible::from_raw(self.value)
+    }
+}
+
+impl<O: Actionable, T> Scoped<O, T> {
+    /// Borrows a payload statically guaranteed to satisfy [`Actionable`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn action_ref(&self) -> &T {
         &self.value
     }
 
-    /// Converges an arbitrary [`Activatable`] refinement chain into a flat, non-cuttable
-    /// [`Indivisible<Active, T>`] token for non-generic downstream compute kernels.
+    /// Converges an [`Actionable`] cut into an ephemeral [`Indivisible<ActionPermit, T>`].
     #[inline(always)]
     #[must_use]
-    pub fn into_active(self) -> Indivisible<Active, T> {
+    pub fn into_action_permit(self) -> Indivisible<ActionPermit, T> {
         Indivisible::from_raw(self.value)
     }
 }
@@ -328,23 +336,16 @@ impl<O: Groundable, T> Scoped<O, T> {
         &self.value
     }
 
-    /// Converges an arbitrary [`Groundable`] refinement chain into a flat, non-cuttable
-    /// [`Indivisible<Grounded, T>`] token for non-generic crystallization and persistence kernels.
+    /// Converges a [`Groundable`] cut into a persistent [`Indivisible<GroundPermit, T>`].
     #[inline(always)]
     #[must_use]
-    pub fn into_grounded(self) -> Indivisible<Grounded, T> {
+    pub fn into_ground_permit(self) -> Indivisible<GroundPermit, T> {
         Indivisible::from_raw(self.value)
     }
 }
 
 /// Zero-overhead `#[repr(transparent)]` non-cuttable payload bound to an [`IndivisiblePhase`]
-/// (`Unmarked`, `Active`, or `Grounded`).
-///
-/// An `Indivisible` value exposes zero direct boundary-cutting methods and does not implement
-/// `Default`, `AsMut`, or `Pod`. Definite converged phases (`Active`, `Grounded`) support
-/// observer-relative re-gauging via [`Indivisible::rescope_from_boundary`] and
-/// [`Indivisible::rescope_from_delta`], whereas [`Indivisible<Unmarked, T>`] supports only
-/// observational hypothesis entry via [`Indivisible::interpret_from_delta`].
+/// (`Unmarked`, `Observed`, `ActionPermit`, or `GroundPermit`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Indivisible<C: IndivisiblePhase, T> {
@@ -353,7 +354,6 @@ pub struct Indivisible<C: IndivisiblePhase, T> {
 }
 
 impl<C: IndivisiblePhase, T> Indivisible<C, T> {
-    /// Internal axiom-only constructor used by convergence and non-observation transitions.
     #[inline(always)]
     #[must_use]
     pub(super) const fn from_raw(value: T) -> Self {
@@ -379,24 +379,19 @@ impl<C: IndivisiblePhase, T> Indivisible<C, T> {
 }
 
 impl<C: IndivisiblePhase + Definite, T> Indivisible<C, T> {
-    /// Zero-cost observer-relative re-gauging transition re-entering the cuttable entity phase
-    /// under a new [`FromBoundary`] observer origin.
-    ///
-    /// Restricted to [`Definite`] phases (`Active`, `Grounded`); withheld from [`Unmarked`].
-    #[inline(always)]
-    #[must_use]
-    pub fn rescope_from_boundary(self) -> Scoped<FromBoundary, T> {
-        Scoped::from_raw(self.value)
-    }
-
-    /// Zero-cost observer-relative re-gauging transition re-entering the cuttable entity phase
-    /// under a new [`FromDelta`] observer origin.
-    ///
-    /// Restricted to [`Definite`] phases (`Active`, `Grounded`); [`Unmarked`] must use
-    /// [`Indivisible::interpret_from_delta`].
+    /// Re-observes a definite closure under a new [`FromDelta`] observer gauge.
     #[inline(always)]
     #[must_use]
     pub fn rescope_from_delta(self) -> Scoped<FromDelta, T> {
+        Scoped::from_raw(self.value)
+    }
+}
+
+impl<C: IndivisiblePhase + GroundedOrigin, T> Indivisible<C, T> {
+    /// Re-observes a grounded closure under a new [`FromBoundary`] anchor gauge.
+    #[inline(always)]
+    #[must_use]
+    pub fn rescope_from_boundary(self) -> Scoped<FromBoundary, T> {
         Scoped::from_raw(self.value)
     }
 }
@@ -416,12 +411,7 @@ impl<T> Indivisible<Unmarked, T> {
         Self::from_raw(value)
     }
 
-    /// Sole interpretation escape from [`Unmarked`] into cuttable scope under the [`FromDelta`]
-    /// observational hypothesis origin.
-    ///
-    /// Because [`FromDelta`] exterior cuts yield [`SpeculativeDiscovery<T>`] (`!Groundable`),
-    /// interpreting an unmarked region can never directly ground into persistent memory without
-    /// subsequent shared-bridge verification.
+    /// Sole interpretation escape from [`Unmarked`] into cuttable [`FromDelta`] hypothesis scope.
     #[inline(always)]
     #[must_use]
     pub fn interpret_from_delta(self) -> Scoped<FromDelta, T> {
@@ -429,28 +419,39 @@ impl<T> Indivisible<Unmarked, T> {
     }
 }
 
-impl<T> Indivisible<Grounded, T> {
-    /// Relaxes a [`Grounded`] converged token into an [`Active`] compute token without
-    /// re-entering boundary cutting.
+impl<T> Indivisible<ActionPermit, T> {
+    /// Relaxes an [`ActionPermit`] witness down to an observation-only [`Observed`] witness.
     #[inline(always)]
     #[must_use]
-    pub fn into_active(self) -> Indivisible<Active, T> {
+    pub fn into_observed(self) -> Indivisible<Observed, T> {
         Indivisible::from_raw(self.value)
     }
 }
 
-/// Open compile-time zero-byte domain metadata for payloads carried inside
-/// [`Indivisible<C, T>`].
-///
-/// Downstream crates and adapters may implement this trait for domain-specific payload newtypes
-/// without modifying [`Indivisible`] or adding any runtime storage fields.
+impl<T> Indivisible<GroundPermit, T> {
+    /// Relaxes a [`GroundPermit`] witness down to an ephemeral [`ActionPermit`] witness.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_action_permit(self) -> Indivisible<ActionPermit, T> {
+        Indivisible::from_raw(self.value)
+    }
+
+    /// Relaxes a [`GroundPermit`] witness down to an observation-only [`Observed`] witness.
+    #[inline(always)]
+    #[must_use]
+    pub fn into_observed(self) -> Indivisible<Observed, T> {
+        Indivisible::from_raw(self.value)
+    }
+}
+
+/// Open compile-time zero-byte domain metadata for payloads carried inside [`Indivisible<C, T>`].
 pub trait AbstractDomain {
     /// Concise, stable domain identifier (zero runtime storage overhead).
     const DOMAIN_ID: &'static str;
 }
 
 impl<C: IndivisiblePhase, T: AbstractDomain> Indivisible<C, T> {
-    /// Returns the compile-time domain identifier for `T` with zero runtime storage overhead.
+    /// Returns the compile-time domain identifier for `T` with zero runtime overhead.
     #[inline(always)]
     #[must_use]
     pub const fn domain_id(&self) -> &'static str {
@@ -459,6 +460,10 @@ impl<C: IndivisiblePhase, T: AbstractDomain> Indivisible<C, T> {
 }
 
 const _: () = {
+    assert!(Actual::IS_ACTUAL);
+    assert!(!Predicted::IS_ACTUAL);
+    assert!(size_of::<Actual>() == 0);
+    assert!(size_of::<Predicted>() == 0);
     assert!(size_of::<FromBoundary>() == 0);
     assert!(size_of::<FromDelta>() == 0);
     assert!(size_of::<Interior>() == 0);
@@ -466,15 +471,15 @@ const _: () = {
     assert!(size_of::<Exterior>() == 0);
     assert!(size_of::<Unmarked>() == 0);
     assert!(size_of::<Bottom>() == 0);
-    assert!(size_of::<Active>() == 0);
-    assert!(size_of::<Grounded>() == 0);
+    assert!(size_of::<Observed>() == 0);
+    assert!(size_of::<ActionPermit>() == 0);
+    assert!(size_of::<GroundPermit>() == 0);
     assert!(size_of::<Refine<FromBoundary, Shared>>() == 0);
-    assert!(size_of::<Refine<Refine<FromDelta, Shared>, Interior>>() == 0);
     assert!(size_of::<Scoped<Interior, u64>>() == size_of::<u64>());
     assert!(size_of::<Indivisible<Unmarked, u64>>() == size_of::<u64>());
-    assert!(size_of::<Indivisible<Active, u64>>() == size_of::<u64>());
-    assert!(size_of::<Indivisible<Grounded, u64>>() == size_of::<u64>());
-    assert!(size_of::<VerifiedAligned<u64>>() == size_of::<u64>());
+    assert!(size_of::<Indivisible<Observed, u64>>() == size_of::<u64>());
+    assert!(size_of::<Indivisible<ActionPermit, u64>>() == size_of::<u64>());
+    assert!(size_of::<Indivisible<GroundPermit, u64>>() == size_of::<u64>());
 };
 
 #[cfg(test)]
@@ -482,49 +487,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_scoped_indivisible_closures_and_rescoping() {
-        let interior = Scoped::interior(10u32);
-        assert_eq!(*interior.active_ref(), 10);
-        assert_eq!(*interior.grounded_ref(), 10);
+    fn authority_hierarchy_and_relaxation_work_zero_cost() {
+        let interior = Scoped::interior(42u32);
+        assert_eq!(*interior.action_ref(), 42);
+        assert_eq!(*interior.grounded_ref(), 42);
 
-        let active: Indivisible<Active, u32> = interior.into_active();
-        assert_eq!(*active.as_ref(), 10);
-        let rescoped_b: Scoped<FromBoundary, u32> = active.rescope_from_boundary();
-        assert_eq!(*rescoped_b.as_ref(), 10);
+        let gp: Indivisible<GroundPermit, u32> = interior.into_ground_permit();
+        let ap: Indivisible<ActionPermit, u32> = gp.into_action_permit();
+        let obs: Indivisible<Observed, u32> = ap.into_observed();
+        assert_eq!(*obs.as_ref(), 42);
 
-        let grounded: Indivisible<Grounded, u32> = Scoped::interior(42u32).into_grounded();
-        assert_eq!(*grounded.as_ref(), 42);
-        let relaxed: Indivisible<Active, u32> = grounded.into_active();
-        assert_eq!(*relaxed.as_ref(), 42);
-        let rescoped_d: Scoped<FromDelta, u32> = grounded.rescope_from_delta();
-        assert_eq!(*rescoped_d.as_ref(), 42);
+        let re_delta = obs.rescope_from_delta();
+        let unmarked = re_delta.discard_to_unmarked();
+        assert_eq!(unmarked.interpret_from_delta().into_inner(), 42);
 
-        let unmarked: Indivisible<Unmarked, u32> = rescoped_d.discard_to_unmarked();
-        assert_eq!(*unmarked.as_ref(), 42);
-        let interpreted: Scoped<FromDelta, u32> = unmarked.interpret_from_delta();
-        assert_eq!(*interpreted.as_ref(), 42);
-        assert_eq!(interpreted.into_inner(), 42);
-
-        let direct_unmarked = Indivisible::unmarked(77u32);
-        assert_eq!(direct_unmarked.into_inner(), 77);
-        assert_eq!(relaxed.into_inner(), 42);
+        let re_bound = gp.rescope_from_boundary();
+        assert_eq!(re_bound.into_inner(), 42);
     }
 
     #[test]
-    fn test_open_abstract_domain_metadata_is_zero_cost() {
+    fn open_abstract_domain_metadata_is_zero_cost() {
         #[repr(transparent)]
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        struct TestDomainScalar(u64);
+        struct SensorReading(u64);
 
-        impl AbstractDomain for TestDomainScalar {
-            const DOMAIN_ID: &'static str = "test.domain_scalar";
+        impl AbstractDomain for SensorReading {
+            const DOMAIN_ID: &'static str = "sensor.reading";
         }
 
-        let active = Scoped::interior(TestDomainScalar(99)).into_active();
-        assert_eq!(active.domain_id(), "test.domain_scalar");
-        assert_eq!(active.as_ref().0, 99);
+        let permit = Scoped::interior(SensorReading(99)).into_action_permit();
+        assert_eq!(permit.domain_id(), "sensor.reading");
         assert_eq!(
-            size_of::<Indivisible<Active, TestDomainScalar>>(),
+            size_of::<Indivisible<ActionPermit, SensorReading>>(),
             size_of::<u64>()
         );
     }

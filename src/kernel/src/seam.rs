@@ -1,0 +1,1019 @@
+// name: src/kernel/src/seam.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Three-mode dynamic seam resolution ([`CutFace`], [`SeamLink`], [`resolve_seams`])
+//! unifying confirmed physical observations ([`liminika_liminal::Actual`]) and virtual projections
+//! ([`liminika_liminal::Predicted`]) under one overlap rule (`>= MIN_OVERLAP_BITS`):
+//!
+//! 1. `Actual x Actual` -> [`SeamLink<VerifiedLink>`] (`ActionAuthorized + GroundAuthorized`)
+//! 2. `Actual x Predicted` -> [`SeamLink<BridgedLink>`] (pending explicit [`SeamLink::verify`])
+//! 3. `Predicted x Predicted` -> [`SeamLink<LatentEcho>`] (internal synthesis only; zero external
+//!    action authority and zero persistent grounding authority)
+//!
+//! # Compile-Time Capability Soundness
+//!
+//! Valid `Actual x Actual` links mint action and grounding permits cleanly, while `Predicted x
+//! Predicted` echoes synthesize sharpened `Predicted` cuts that must bridge against an `Actual`
+//! anchor and pass explicit verification before minting a [`liminika_liminal::ActionPermit`]:
+//!
+//! ```
+//! use liminika_kernel::bound::StepBudget;
+//! use liminika_kernel::seam::{
+//!     ActionAuthorized, CutFace, CutShape, SeamLink, SeamPolicy, VerifiedLink,
+//!     match_bridged, match_latent_echo, match_verified,
+//! };
+//! use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
+//!
+//! fn take_action<M: ActionAuthorized>(link: &SeamLink<M>) -> u16 {
+//!     link.info().overlap_mask
+//! }
+//!
+//! let policy = SeamPolicy::with_trifecta();
+//! let mut budget = StepBudget::new(4);
+//! let a = CutFace::actual(
+//!     1,
+//!     CutShape::new(0b0011_1100, 0, 2).unwrap(),
+//!     PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+//!     0,
+//!     120,
+//!     0,
+//! )
+//! .unwrap();
+//! let b = CutFace::actual(
+//!     2,
+//!     CutShape::new(0b0000_1111, 0, 2).unwrap(),
+//!     PolicyTag::NONE,
+//!     0,
+//!     120,
+//!     0,
+//! )
+//! .unwrap();
+//! let verified: SeamLink<VerifiedLink> = match_verified(&a, &b, &policy).unwrap();
+//! assert_eq!(take_action(&verified), 0b0000_1100);
+//! assert!(verified.mint_action_permit().is_some());
+//! assert!(verified.mint_ground_permit().is_some());
+//!
+//! let p1 = a.abstract_upward(&mut budget, 1).unwrap();
+//! let p2 = b.abstract_upward(&mut budget, 1).unwrap();
+//! let echo = match_latent_echo(&p1, &p2, &policy).unwrap();
+//! let synth = echo.synthesize_predicted(&mut budget, 1).unwrap();
+//! let bridged = match_bridged(&a, &synth, &policy).unwrap();
+//! let promoted = bridged.verify(64, &policy).unwrap();
+//! assert!(promoted.mint_action_permit().is_some());
+//! // Synthesized Predicted cuts carry UNTRUSTED_IN and EPHEMERAL -> GroundPermit stays refused.
+//! assert!(promoted.mint_ground_permit().is_none());
+//! ```
+//!
+//! 1. `Predicted x Predicted` ([`LatentEcho`]) cannot mint [`liminika_liminal::ActionPermit`] (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_kernel::bound::StepBudget;
+//! use liminika_kernel::seam::{CutFace, CutShape, SeamPolicy, match_latent_echo};
+//! use liminika_liminal::PolicyTag;
+//!
+//! let mut budget = StepBudget::new(4);
+//! let shape = CutShape::new(0b1111, 0, 2).unwrap();
+//! let p1 = CutFace::actual(1, shape, PolicyTag::NONE, 0, 120, 0)
+//!     .unwrap()
+//!     .abstract_upward(&mut budget, 1)
+//!     .unwrap();
+//! let p2 = CutFace::actual(2, shape, PolicyTag::NONE, 0, 120, 0)
+//!     .unwrap()
+//!     .abstract_upward(&mut budget, 1)
+//!     .unwrap();
+//! let echo = match_latent_echo(&p1, &p2, &SeamPolicy::with_trifecta()).unwrap();
+//! let _ = echo.mint_action_permit();
+//! ```
+//!
+//! 2. `Predicted x Predicted` ([`LatentEcho`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_kernel::seam::{ActionAuthorized, LatentEcho, SeamLink};
+//! fn require_action<M: ActionAuthorized>(_: &SeamLink<M>) {}
+//! fn deny_echo(link: &SeamLink<LatentEcho>) {
+//!     require_action(link);
+//! }
+//! ```
+//!
+//! 3. `Predicted x Predicted` ([`LatentEcho`]) cannot satisfy [`GroundAuthorized`] (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_kernel::seam::{GroundAuthorized, LatentEcho, SeamLink};
+//! fn require_ground<M: GroundAuthorized>(_: &SeamLink<M>) {}
+//! fn deny_echo_ground(link: &SeamLink<LatentEcho>) {
+//!     require_ground(link);
+//! }
+//! ```
+//!
+//! 4. Unverified `Actual x Predicted` ([`BridgedLink`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
+//!
+//! ```compile_fail,E0277
+//! use liminika_kernel::seam::{ActionAuthorized, BridgedLink, SeamLink};
+//! fn require_action<M: ActionAuthorized>(_: &SeamLink<M>) {}
+//! fn deny_unverified(link: &SeamLink<BridgedLink>) {
+//!     require_action(link);
+//! }
+//! ```
+//!
+//! 5. A [`liminika_liminal::Predicted`] cut face cannot enter [`match_verified`] (`E0308`):
+//!
+//! ```compile_fail,E0308
+//! use liminika_kernel::seam::{CutFace, SeamPolicy, match_verified};
+//! use liminika_liminal::Predicted;
+//! fn deny_predicted(a: &CutFace<Predicted>, b: &CutFace<Predicted>) {
+//!     let _ = match_verified(a, b, &SeamPolicy::with_trifecta());
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use core::marker::PhantomData;
+use core::mem::size_of;
+
+use liminika_liminal::{
+    ActionPermit, Actual, GroundPermit, Indivisible, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity, PolicyTag, Predicted, Q7_MAX,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    Scoped, ScopedCut, TagClause, Unmarked, eval_tag_clauses,
+};
+
+use crate::bound::StepBudget;
+use crate::invariants::{
+    CUT_SHAPE_RESERVED_LEN, DECAY_SHIFT_MAX, MAX_SEAM_LINKS, MAX_SEAMS, MIN_OVERLAP_BITS,
+    POD_SIZE_CUT_FACE_RAW, POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, SEAM_POLARITY_ACTUAL,
+    SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_DOMAIN_BIT,
+};
+use crate::trace::EnergyTrace;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+// ===================================================================
+// 1. Cut Shape & Raw Cut Face (`0 alloc`, `0 float`)
+// ===================================================================
+
+/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local cut face.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CutShape {
+    /// Active 16-bit local contact channel bitmask.
+    pub channel_mask: u16,
+    /// Optional subset of `channel_mask` strictly required on a matching partner.
+    pub required_mask: u16,
+    /// Minimum overlapping bit count required (`>= MIN_OVERLAP_BITS`).
+    pub min_overlap_bits: u8,
+    /// Explicit zero-initialized alignment padding.
+    pub reserved: [u8; CUT_SHAPE_RESERVED_LEN],
+}
+
+impl CutShape {
+    /// Constructs a validated [`CutShape`], returning `None` if `channel_mask == 0`,
+    /// `required_mask` lies outside `channel_mask`, or `min_overlap_bits < MIN_OVERLAP_BITS`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(channel_mask: u16, required_mask: u16, min_overlap_bits: u8) -> Option<Self> {
+        if channel_mask == 0
+            || (required_mask & !channel_mask) != 0
+            || min_overlap_bits < MIN_OVERLAP_BITS
+            || (channel_mask.count_ones() as u8) < min_overlap_bits
+        {
+            return None;
+        }
+        Some(Self {
+            channel_mask,
+            required_mask,
+            min_overlap_bits,
+            reserved: [0; CUT_SHAPE_RESERVED_LEN],
+        })
+    }
+
+    /// Evaluates symmetric overlap between `self` and `other`, returning `Some(overlap_mask)` when
+    /// both required masks are satisfied and `popcnt(overlap) >= max(min_overlap_bits)`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn overlap(self, other: Self) -> Option<u16> {
+        let shared = self.channel_mask & other.channel_mask;
+        if (shared & self.required_mask) != self.required_mask
+            || (shared & other.required_mask) != other.required_mask
+        {
+            return None;
+        }
+        let need = if self.min_overlap_bits > other.min_overlap_bits {
+            self.min_overlap_bits
+        } else {
+            other.min_overlap_bits
+        };
+        let floor = if need < MIN_OVERLAP_BITS {
+            MIN_OVERLAP_BITS
+        } else {
+            need
+        };
+        if (shared.count_ones() as u8) >= floor {
+            Some(shared)
+        } else {
+            None
+        }
+    }
+}
+
+/// Compact 20-byte (`#[repr(C)]`, zero implicit padding) polarity-erased cut face stored in
+/// stack-allocated [`CutPool`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CutFaceRaw {
+    /// Source port or synthetic residual domain identifier.
+    pub domain_id: u16,
+    /// `SEAM_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
+    pub polarity: u8,
+    /// Upward abstraction / retreat depth (`0` for direct physical observations).
+    pub depth: u8,
+    /// Local 16-channel cut face geometry.
+    pub shape: CutShape,
+    /// Effective 8-bit [`PolicyTag`] carried across this cut face.
+    pub policy_tag: PolicyTag,
+    /// Upward-taintable restriction mask (`RESTRICT_UPWARD_TAINT_MASK`).
+    pub restrict_mask: u8,
+    /// Signal or residual energy in Q0.7 (`1..=127`).
+    pub energy_q7: u8,
+    /// Explicit zero-initialized reserved byte.
+    pub reserved: u8,
+    /// 4x8-bit locality signature of the originating observation.
+    pub source_sig: u32,
+}
+
+impl CutFaceRaw {
+    /// Returns an empty inert cut slot (`polarity = 0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            domain_id: 0,
+            polarity: SEAM_POLARITY_EMPTY,
+            depth: 0,
+            shape: CutShape {
+                channel_mask: 0,
+                required_mask: 0,
+                min_overlap_bits: 0,
+                reserved: [0; CUT_SHAPE_RESERVED_LEN],
+            },
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+            energy_q7: 0,
+            reserved: 0,
+            source_sig: 0,
+        }
+    }
+}
+
+/// Polarity-typed zero-overhead wrapper (`#[repr(transparent)]`) binding a [`CutFaceRaw`] to
+/// [`Actual`] or [`Predicted`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CutFace<P: Polarity> {
+    raw: CutFaceRaw,
+    _polarity: PhantomData<P>,
+}
+
+impl<P: Polarity> CutFace<P> {
+    /// Borrows the underlying raw descriptor immutably.
+    #[inline(always)]
+    #[must_use]
+    pub const fn raw(&self) -> &CutFaceRaw {
+        &self.raw
+    }
+
+    /// Consumes `self` into a polarity-erased [`CutFaceRaw`] for stack pooling.
+    #[inline(always)]
+    #[must_use]
+    pub const fn into_raw(self) -> CutFaceRaw {
+        self.raw
+    }
+}
+
+impl CutFace<Actual> {
+    /// Constructs a confirmed [`Actual`] cut face from a live observation (`energy_q7 > 0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn actual(
+        domain_id: u16,
+        shape: CutShape,
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
+        energy_q7: u8,
+        source_sig: u32,
+    ) -> Option<Self> {
+        let clamped_energy = if energy_q7 > Q7_MAX {
+            Q7_MAX
+        } else {
+            energy_q7
+        };
+        if clamped_energy == 0 {
+            return None;
+        }
+        Some(Self {
+            raw: CutFaceRaw {
+                domain_id,
+                polarity: SEAM_POLARITY_ACTUAL,
+                depth: 0,
+                shape,
+                policy_tag,
+                restrict_mask: restrict_mask & RESTRICT_UPWARD_TAINT_MASK,
+                energy_q7: clamped_energy,
+                reserved: 0,
+                source_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+
+    /// Projects an [`Actual`] cut face upward into a confined [`Predicted`] cut face, consuming
+    /// `1` unit from `budget` and decaying energy by `-1 LSB` minimum.
+    ///
+    /// **Safety Invariant #2 (Guard 2)**: Live `POLICY_TAG_EGRESS_SINK` cuts are physical actuators
+    /// and can NEVER be projected or downgraded into [`Predicted`] seams (`returns None`).
+    #[inline]
+    #[must_use]
+    pub const fn abstract_upward(
+        &self,
+        budget: &mut StepBudget,
+        decay_shift: u8,
+    ) -> Option<CutFace<Predicted>> {
+        if self.raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
+            return None;
+        }
+        if !budget.try_consume() {
+            return None;
+        }
+        let next_energy = decay_energy_step(self.raw.energy_q7, decay_shift);
+        if next_energy == 0 {
+            return None;
+        }
+        let confined_tags = PolicyTag::new(
+            self.raw.policy_tag.raw() | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY,
+        );
+        let confined_restrict = (self.raw.restrict_mask
+            | RESTRICT_LOCAL_ONLY
+            | RESTRICT_NO_EGRESS
+            | RESTRICT_EPHEMERAL)
+            & RESTRICT_UPWARD_TAINT_MASK;
+        Some(CutFace {
+            raw: CutFaceRaw {
+                domain_id: self.raw.domain_id,
+                polarity: SEAM_POLARITY_PREDICTED,
+                depth: self.raw.depth.saturating_add(1),
+                shape: self.raw.shape,
+                policy_tag: confined_tags,
+                restrict_mask: confined_restrict,
+                energy_q7: next_energy,
+                reserved: 0,
+                source_sig: self.raw.source_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+}
+
+impl CutFace<Predicted> {
+    /// Projects an [`Indivisible<Unmarked, u16>`] channel mask into a confined [`Predicted`] cut
+    /// face, consuming `1` unit from `budget`.
+    ///
+    /// **Safety Invariant #2 (Guard 2)**: Explicitly refuses `POLICY_TAG_EGRESS_SINK` so an active
+    /// egress actuator can never be laundered into a `Predicted` cut face.
+    #[inline]
+    #[must_use]
+    pub fn from_unmarked(
+        unmarked_channels: Indivisible<Unmarked, u16>,
+        domain_id: u16,
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
+        energy_q7: u8,
+        source_sig: u32,
+        budget: &mut StepBudget,
+    ) -> Option<Self> {
+        if policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
+            return None;
+        }
+        let clamped_energy = if energy_q7 > Q7_MAX {
+            Q7_MAX
+        } else {
+            energy_q7
+        };
+        if clamped_energy == 0 {
+            return None;
+        }
+        let channels = unmarked_channels.into_inner();
+        let shape = CutShape::new(channels, 0, MIN_OVERLAP_BITS)?;
+        if !budget.try_consume() {
+            return None;
+        }
+        let confined_tags =
+            PolicyTag::new(policy_tag.raw() | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY);
+        let confined_restrict =
+            (restrict_mask | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL)
+                & RESTRICT_UPWARD_TAINT_MASK;
+        Some(Self {
+            raw: CutFaceRaw {
+                domain_id,
+                polarity: SEAM_POLARITY_PREDICTED,
+                depth: 1,
+                shape,
+                policy_tag: confined_tags,
+                restrict_mask: confined_restrict,
+                energy_q7: clamped_energy,
+                reserved: 0,
+                source_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+
+    /// Stamps a confined [`Predicted`] cut face from an active [`EnergyTrace`].
+    #[inline]
+    #[must_use]
+    pub const fn from_energy_trace(
+        domain_id: u16,
+        shape: CutShape,
+        trace: EnergyTrace,
+        source_sig: u32,
+        budget: &mut StepBudget,
+    ) -> Option<Self> {
+        if trace.level_q7 == 0 {
+            return None;
+        }
+        if !budget.try_consume() {
+            return None;
+        }
+        Some(Self {
+            raw: CutFaceRaw {
+                domain_id,
+                polarity: SEAM_POLARITY_PREDICTED,
+                depth: 1,
+                shape,
+                policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY),
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL,
+                energy_q7: trace.level_q7,
+                reserved: 0,
+                source_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+
+    /// Retreats one step further upward, strictly bounded by `budget` and `-1 LSB` energy decay.
+    #[inline]
+    #[must_use]
+    pub const fn retreat(&self, budget: &mut StepBudget, decay_shift: u8) -> Option<Self> {
+        if !budget.try_consume() {
+            return None;
+        }
+        let next_energy = decay_energy_step(self.raw.energy_q7, decay_shift);
+        if next_energy == 0 {
+            return None;
+        }
+        Some(Self {
+            raw: CutFaceRaw {
+                depth: self.raw.depth.saturating_add(1),
+                energy_q7: next_energy,
+                ..self.raw
+            },
+            _polarity: PhantomData,
+        })
+    }
+}
+
+#[inline(always)]
+const fn decay_energy_step(energy_q7: u8, decay_shift: u8) -> u8 {
+    if energy_q7 == 0 {
+        return 0;
+    }
+    let shift = if decay_shift == 0 {
+        1
+    } else if decay_shift > DECAY_SHIFT_MAX {
+        DECAY_SHIFT_MAX
+    } else {
+        decay_shift
+    };
+    let drop = energy_q7 >> shift;
+    let step = if drop == 0 { 1 } else { drop };
+    energy_q7.saturating_sub(step)
+}
+
+// ===================================================================
+// 2. Three Coupling Modes & Type-Level Permit Gates
+// ===================================================================
+
+/// Coupling mode marker: `Actual x Actual` verified link (`ActionAuthorized + GroundAuthorized`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VerifiedLink;
+
+/// Coupling mode marker: `Actual x Predicted` bridged discovery (requires [`SeamLink::verify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct BridgedLink;
+
+/// Coupling mode marker: `Predicted x Predicted` latent echo (internal synthesis only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LatentEcho;
+
+impl sealed::Sealed for VerifiedLink {}
+impl sealed::Sealed for BridgedLink {}
+impl sealed::Sealed for LatentEcho {}
+
+/// Sealed trait unifying the three seam coupling modes.
+pub trait SeamMode: sealed::Sealed {}
+impl SeamMode for VerifiedLink {}
+impl SeamMode for BridgedLink {}
+impl SeamMode for LatentEcho {}
+
+/// Sealed marker trait authorizing external [`ActionPermit`] minting (ONLY [`VerifiedLink`]).
+pub trait ActionAuthorized: SeamMode {}
+impl ActionAuthorized for VerifiedLink {}
+
+/// Sealed marker trait authorizing persistent [`GroundPermit`] minting (ONLY [`VerifiedLink`]).
+pub trait GroundAuthorized: SeamMode {}
+impl GroundAuthorized for VerifiedLink {}
+
+/// Minimal TCAM seam policy (zero empirical cutoff knobs).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeamPolicy {
+    /// Stage-2 tag-level TCAM clauses enforced on every seam pair union.
+    pub tag_clauses: [TagClause; MAX_TAG_CLAUSES],
+}
+
+impl SeamPolicy {
+    /// Returns a [`SeamPolicy`] armed with [`TagClause::LETHAL_TRIFECTA`] in slot `0`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_trifecta() -> Self {
+        let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+        clauses[0] = TagClause::LETHAL_TRIFECTA;
+        Self {
+            tag_clauses: clauses,
+        }
+    }
+
+    /// Evaluates TCAM tag clauses over the combined tag union of two cut faces.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_vetoed(&self, combined_tags: PolicyTag) -> bool {
+        eval_tag_clauses(combined_tags, &self.tag_clauses) != 0
+    }
+}
+
+/// Compact 16-byte (`#[repr(C)]`, zero implicit padding) match metadata carried by [`SeamLink`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SeamMatchInfo {
+    /// Domain identifier of the left cut face.
+    pub left_domain: u16,
+    /// Domain identifier of the right cut face.
+    pub right_domain: u16,
+    /// Overlapping 16-bit channel mask (`popcnt >= MIN_OVERLAP_BITS`).
+    pub overlap_mask: u16,
+    /// Combined effective [`PolicyTag`] union of both cut faces.
+    pub combined_tags: PolicyTag,
+    /// Combined upward-taintable restriction bits of both cut faces.
+    pub combined_restrict: u8,
+    /// Number of overlapping channel bits.
+    pub overlap_bits: u8,
+    /// Minimum Q0.7 energy across the coupled pair (`1..=127`).
+    pub link_energy_q7: u8,
+    /// Maximum abstraction depth across the coupled pair.
+    pub max_depth: u8,
+    /// Explicit zero-initialized reserved byte.
+    pub reserved: u8,
+    /// Bitwise intersection of the two cut faces' locality signatures.
+    pub shared_sig: u32,
+}
+
+/// Mode-typed dynamic seam link (`#[repr(transparent)]` over [`SeamMatchInfo`]).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeamLink<M: SeamMode> {
+    info: SeamMatchInfo,
+    _mode: PhantomData<M>,
+}
+
+impl<M: SeamMode> SeamLink<M> {
+    #[inline(always)]
+    #[must_use]
+    const fn from_info(info: SeamMatchInfo) -> Self {
+        Self {
+            info,
+            _mode: PhantomData,
+        }
+    }
+
+    /// Returns the immutable match descriptor.
+    #[inline(always)]
+    #[must_use]
+    pub const fn info(&self) -> &SeamMatchInfo {
+        &self.info
+    }
+}
+
+impl SeamLink<VerifiedLink> {
+    /// Mints an ephemeral [`Indivisible<ActionPermit, SeamMatchInfo>`] after verifying confinement
+    /// rails (returns `None` when `LOCAL_ONLY | NO_EGRESS` taint conflicts with `EGRESS_SINK`).
+    #[inline]
+    #[must_use]
+    pub fn mint_action_permit(&self) -> Option<Indivisible<ActionPermit, SeamMatchInfo>> {
+        let blocks_egress =
+            (self.info.combined_restrict & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0;
+        let has_egress = self.info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK);
+        if blocks_egress && has_egress {
+            return None;
+        }
+        match Scoped::from_boundary(self.info).cut_by_excess_q7(true, 0) {
+            ScopedCut::SelfRef(aligned) => Some(aligned.into_action_permit()),
+            _ => None,
+        }
+    }
+
+    /// Mints a persistent [`Indivisible<GroundPermit, SeamMatchInfo>`] ONLY when clean of
+    /// `POLICY_TAG_UNTRUSTED_IN` and `RESTRICT_EPHEMERAL` taint (and free of egress conflict).
+    #[inline]
+    #[must_use]
+    pub fn mint_ground_permit(&self) -> Option<Indivisible<GroundPermit, SeamMatchInfo>> {
+        if self.info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
+            || (self.info.combined_restrict & RESTRICT_EPHEMERAL) != 0
+        {
+            return None;
+        }
+        let blocks_egress =
+            (self.info.combined_restrict & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0;
+        if blocks_egress && self.info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK) {
+            return None;
+        }
+        match Scoped::from_boundary(self.info).cut_by_excess_q7(true, 0) {
+            ScopedCut::SelfRef(aligned) => Some(aligned.into_ground_permit()),
+            _ => None,
+        }
+    }
+}
+
+impl SeamLink<BridgedLink> {
+    /// Promotes a bridged `Actual x Predicted` link to [`SeamLink<VerifiedLink>`] upon positive
+    /// external corroboration (`corroboration_q7 > 0`) and clean TCAM evaluation.
+    ///
+    /// Preserves all confinement tags (`UNTRUSTED_IN`, `LOCAL_ONLY`, `EPHEMERAL`) so downstream
+    /// `mint_ground_permit()` continues to reject untrusted origins.
+    #[inline]
+    #[must_use]
+    pub const fn verify(
+        self,
+        corroboration_q7: u8,
+        policy: &SeamPolicy,
+    ) -> Option<SeamLink<VerifiedLink>> {
+        if corroboration_q7 == 0 || policy.is_vetoed(self.info.combined_tags) {
+            return None;
+        }
+        let eff_energy = if corroboration_q7 < self.info.link_energy_q7 {
+            corroboration_q7
+        } else {
+            self.info.link_energy_q7
+        };
+        let mut info = self.info;
+        info.link_energy_q7 = if eff_energy > Q7_MAX {
+            Q7_MAX
+        } else {
+            eff_energy
+        };
+        Some(SeamLink::from_info(info))
+    }
+}
+
+impl SeamLink<LatentEcho> {
+    /// Synthesizes a sharpened [`CutFace<Predicted>`] concentrated strictly on `overlap_mask`,
+    /// bounded by `budget` and `-1 LSB` decay. Never escalates to `Actual` or mints permits.
+    #[inline]
+    #[must_use]
+    pub const fn synthesize_predicted(
+        &self,
+        budget: &mut StepBudget,
+        decay_shift: u8,
+    ) -> Option<CutFace<Predicted>> {
+        if !budget.try_consume() {
+            return None;
+        }
+        let next_energy = decay_energy_step(self.info.link_energy_q7, decay_shift);
+        if next_energy == 0 {
+            return None;
+        }
+        let Some(shape) = CutShape::new(self.info.overlap_mask, 0, MIN_OVERLAP_BITS) else {
+            return None;
+        };
+        let confined_tags = PolicyTag::new(
+            self.info.combined_tags.raw() | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY,
+        );
+        let confined_restrict = (self.info.combined_restrict
+            | RESTRICT_LOCAL_ONLY
+            | RESTRICT_NO_EGRESS
+            | RESTRICT_EPHEMERAL)
+            & RESTRICT_UPWARD_TAINT_MASK;
+        Some(CutFace {
+            raw: CutFaceRaw {
+                domain_id: self.info.left_domain | SYNTH_DOMAIN_BIT,
+                polarity: SEAM_POLARITY_PREDICTED,
+                depth: self.info.max_depth.saturating_add(1),
+                shape,
+                policy_tag: confined_tags,
+                restrict_mask: confined_restrict,
+                energy_q7: next_energy,
+                reserved: 0,
+                source_sig: self.info.shared_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+}
+
+#[inline(always)]
+const fn match_raw_pair(
+    a: &CutFaceRaw,
+    b: &CutFaceRaw,
+    policy: &SeamPolicy,
+) -> Option<SeamMatchInfo> {
+    if a.domain_id == b.domain_id || a.energy_q7 == 0 || b.energy_q7 == 0 {
+        return None;
+    }
+    let Some(overlap_mask) = a.shape.overlap(b.shape) else {
+        return None;
+    };
+    let combined_tags = a.policy_tag.union(b.policy_tag);
+    if policy.is_vetoed(combined_tags) {
+        return None;
+    }
+    let combined_restrict = (a.restrict_mask | b.restrict_mask) & RESTRICT_UPWARD_TAINT_MASK;
+    let link_energy_q7 = if a.energy_q7 < b.energy_q7 {
+        a.energy_q7
+    } else {
+        b.energy_q7
+    };
+    let max_depth = if a.depth > b.depth { a.depth } else { b.depth };
+    Some(SeamMatchInfo {
+        left_domain: a.domain_id,
+        right_domain: b.domain_id,
+        overlap_mask,
+        combined_tags,
+        combined_restrict,
+        overlap_bits: overlap_mask.count_ones() as u8,
+        link_energy_q7,
+        max_depth,
+        reserved: 0,
+        shared_sig: a.source_sig & b.source_sig,
+    })
+}
+
+/// Evaluates an `Actual x Actual` pair under `policy`, yielding [`SeamLink<VerifiedLink>`].
+#[inline]
+#[must_use]
+pub const fn match_verified(
+    a: &CutFace<Actual>,
+    b: &CutFace<Actual>,
+    policy: &SeamPolicy,
+) -> Option<SeamLink<VerifiedLink>> {
+    match match_raw_pair(&a.raw, &b.raw, policy) {
+        Some(info) => Some(SeamLink::from_info(info)),
+        None => None,
+    }
+}
+
+/// Evaluates an `Actual x Predicted` pair under `policy`, yielding [`SeamLink<BridgedLink>`].
+#[inline]
+#[must_use]
+pub const fn match_bridged(
+    a: &CutFace<Actual>,
+    p: &CutFace<Predicted>,
+    policy: &SeamPolicy,
+) -> Option<SeamLink<BridgedLink>> {
+    match match_raw_pair(&a.raw, &p.raw, policy) {
+        Some(info) => Some(SeamLink::from_info(info)),
+        None => None,
+    }
+}
+
+/// Evaluates a `Predicted x Predicted` pair under `policy`, yielding [`SeamLink<LatentEcho>`].
+#[inline]
+#[must_use]
+pub const fn match_latent_echo(
+    p1: &CutFace<Predicted>,
+    p2: &CutFace<Predicted>,
+    policy: &SeamPolicy,
+) -> Option<SeamLink<LatentEcho>> {
+    match match_raw_pair(&p1.raw, &p2.raw, policy) {
+        Some(info) => Some(SeamLink::from_info(info)),
+        None => None,
+    }
+}
+
+// ===================================================================
+// 3. Stack-Allocated Ephemeral Cut Pool & Single-Pass Resolution
+// ===================================================================
+
+/// Fixed-capacity stack pool of ephemeral imprinted cut faces (`0 alloc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutPool {
+    /// Stored raw cut faces (`0..len` are populated).
+    pub entries: [CutFaceRaw; MAX_SEAMS],
+    /// Number of populated entries (`0..=MAX_SEAMS`).
+    pub len: u8,
+}
+
+impl CutPool {
+    /// Returns an empty stack [`CutPool`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            entries: [CutFaceRaw::empty(); MAX_SEAMS],
+            len: 0,
+        }
+    }
+
+    /// Appends one [`CutFaceRaw`] if capacity permits, returning `true` on success.
+    #[inline(always)]
+    #[must_use]
+    pub const fn push(&mut self, face: CutFaceRaw) -> bool {
+        let idx = self.len as usize;
+        if idx >= MAX_SEAMS || face.polarity == SEAM_POLARITY_EMPTY {
+            return false;
+        }
+        self.entries[idx] = face;
+        self.len += 1;
+        true
+    }
+}
+
+/// Summary of single-pass pairwise seam resolution over a [`CutPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeamResolution {
+    /// Recorded match descriptors (`0..link_count` populated).
+    pub links: [SeamMatchInfo; MAX_SEAM_LINKS],
+    /// Total recorded links across all three modes (`0..=MAX_SEAM_LINKS`).
+    pub link_count: u8,
+    /// Count of `Actual x Actual` verified links.
+    pub verified_count: u8,
+    /// Count of `Actual x Predicted` bridged links.
+    pub bridged_count: u8,
+    /// Count of `Predicted x Predicted` latent echoes.
+    pub echo_count: u8,
+    /// Count of candidate pairs vetoed by TCAM policy.
+    pub vetoed_pairs: u8,
+    /// Count of `VerifiedLink` entries that legally minted `ActionPermit`.
+    pub action_permits: u8,
+    /// Count of `VerifiedLink` entries that legally minted `GroundPermit`.
+    pub ground_permits: u8,
+    /// Count of sharpened `Predicted` echoes synthesized within `StepBudget`.
+    pub synthesized_count: u8,
+}
+
+impl SeamResolution {
+    /// Returns an empty zero-link [`SeamResolution`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            links: [SeamMatchInfo {
+                left_domain: 0,
+                right_domain: 0,
+                overlap_mask: 0,
+                combined_tags: PolicyTag::NONE,
+                combined_restrict: 0,
+                overlap_bits: 0,
+                link_energy_q7: 0,
+                max_depth: 0,
+                reserved: 0,
+                shared_sig: 0,
+            }; MAX_SEAM_LINKS],
+            link_count: 0,
+            verified_count: 0,
+            bridged_count: 0,
+            echo_count: 0,
+            vetoed_pairs: 0,
+            action_permits: 0,
+            ground_permits: 0,
+            synthesized_count: 0,
+        }
+    }
+}
+
+/// Single-pass pairwise resolution across all imprinted cut faces in `pool` (`0 alloc`, `0 float`).
+///
+/// Enforces TCAM policy on every pair, counts `VerifiedLink` / `BridgedLink` / `LatentEcho`,
+/// verifies `ActionPermit` / `GroundPermit` eligibility on `VerifiedLink`, and synthesizes
+/// sharpened `Predicted` cuts from `LatentEcho` pairs while `budget` has remaining units.
+#[inline]
+#[must_use]
+pub fn resolve_seams(
+    pool: &CutPool,
+    policy: &SeamPolicy,
+    budget: &mut StepBudget,
+    decay_shift: u8,
+) -> SeamResolution {
+    let mut res = SeamResolution::empty();
+    let count = (pool.len as usize).min(MAX_SEAMS);
+    let mut i = 0usize;
+
+    while i < count {
+        let a = pool.entries[i];
+        let mut j = i + 1;
+        while j < count {
+            let b = pool.entries[j];
+            if a.domain_id != b.domain_id && a.shape.overlap(b.shape).is_some() {
+                let union_tags = a.policy_tag.union(b.policy_tag);
+                if policy.is_vetoed(union_tags) {
+                    res.vetoed_pairs = res.vetoed_pairs.saturating_add(1);
+                } else if let Some(info) = match_raw_pair(&a, &b, policy) {
+                    let a_act = a.polarity == SEAM_POLARITY_ACTUAL;
+                    let b_act = b.polarity == SEAM_POLARITY_ACTUAL;
+                    if a_act && b_act {
+                        res.verified_count = res.verified_count.saturating_add(1);
+                        let link = SeamLink::<VerifiedLink>::from_info(info);
+                        if link.mint_action_permit().is_some() {
+                            res.action_permits = res.action_permits.saturating_add(1);
+                        }
+                        if link.mint_ground_permit().is_some() {
+                            res.ground_permits = res.ground_permits.saturating_add(1);
+                        }
+                    } else if a_act || b_act {
+                        res.bridged_count = res.bridged_count.saturating_add(1);
+                    } else {
+                        res.echo_count = res.echo_count.saturating_add(1);
+                        let echo = SeamLink::<LatentEcho>::from_info(info);
+                        if echo.synthesize_predicted(budget, decay_shift).is_some() {
+                            res.synthesized_count = res.synthesized_count.saturating_add(1);
+                        }
+                    }
+
+                    if (res.link_count as usize) < MAX_SEAM_LINKS {
+                        res.links[res.link_count as usize] = info;
+                        res.link_count += 1;
+                    }
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    res
+}
+
+const _: () = {
+    assert!(size_of::<CutShape>() == POD_SIZE_CUT_SHAPE);
+    assert!(size_of::<CutFaceRaw>() == POD_SIZE_CUT_FACE_RAW);
+    assert!(size_of::<CutFace<Actual>>() == POD_SIZE_CUT_FACE_RAW);
+    assert!(size_of::<CutFace<Predicted>>() == POD_SIZE_CUT_FACE_RAW);
+    assert!(size_of::<SeamMatchInfo>() == POD_SIZE_SEAM_MATCH_INFO);
+    assert!(size_of::<SeamLink<VerifiedLink>>() == POD_SIZE_SEAM_MATCH_INFO);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_liminal::POLICY_TAG_SECRET;
+
+    #[test]
+    fn egress_sink_cannot_be_projected_or_stamped_as_predicted() {
+        let mut budget = StepBudget::new(4);
+        let shape = CutShape::new(0b0111, 0, MIN_OVERLAP_BITS).unwrap();
+        let egress =
+            CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
+        assert!(egress.abstract_upward(&mut budget, 1).is_none());
+
+        let unmarked = Indivisible::unmarked(0b0111u16);
+        assert!(
+            CutFace::<Predicted>::from_unmarked(
+                unmarked,
+                2,
+                PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+                0,
+                100,
+                0,
+                &mut budget
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn tcam_vetoes_trifecta_seam_pair() {
+        let policy = SeamPolicy::with_trifecta();
+        let shape = CutShape::new(0b1111, 0, MIN_OVERLAP_BITS).unwrap();
+        let sec_untrusted = CutFace::actual(
+            1,
+            shape,
+            PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
+            0,
+            100,
+            0,
+        )
+        .unwrap();
+        let egress =
+            CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
+        assert!(match_verified(&sec_untrusted, &egress, &policy).is_none());
+    }
+}

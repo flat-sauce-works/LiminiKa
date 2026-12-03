@@ -1,0 +1,402 @@
+// name: src/kernel/src/topology.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Flat 16-port / 8-lane immutable spatial topology ([`SpaceTopology`]), port/lane descriptors,
+//! and minimal [`ResonancePolicy`] (`0 alloc`, `0 float`, zero parent index).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use core::mem::size_of;
+
+use liminika_liminal::{
+    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PolicyClause, PolicyTag, Q7_MAX,
+    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause, WORKLOAD_KNOWN_MASK, WorkloadMatrix,
+};
+
+use crate::invariants::{
+    DECAY_SHIFT_MAX, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
+    MAX_LANES, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC, POD_SIZE_RESONANCE_POLICY, PORT_ROLE_ANCHOR,
+    PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT,
+    TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS,
+    TOPOLOGY_KNOWN_FLAGS,
+};
+
+/// Operating mode governing residual trace emission across turns.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KernelMode {
+    /// Strict isolation mode: residual energy trace evaporates silently without echo emission.
+    #[default]
+    Strict = KERNEL_MODE_STRICT,
+    /// Continuous echo mode: consumptive residual energy may emit when above floor and budget allows.
+    Echo = KERNEL_MODE_ECHO,
+}
+
+/// Minimal 4-byte (`#[repr(C)]`, zero implicit padding) resonance policy governing [`crate::trace::EnergyTrace`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResonancePolicy {
+    /// Operating mode (`Strict` vs `Echo`).
+    pub mode: KernelMode,
+    /// Integer evaporation right-shift (`1..=7`; guaranteed `-1 LSB` step).
+    pub decay_shift: u8,
+    /// Minimum Q0.7 energy consumed on each echo emission (`1..=127`).
+    pub emit_cost_q7: u8,
+    /// Protected lower energy floor in Q0.7 (`0..=127`).
+    pub floor_q7: u8,
+}
+
+impl ResonancePolicy {
+    /// Constructs a validated [`ResonancePolicy`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(mode: KernelMode, decay_shift: u8, emit_cost_q7: u8, floor_q7: u8) -> Self {
+        Self {
+            mode,
+            decay_shift,
+            emit_cost_q7,
+            floor_q7,
+        }
+    }
+
+    /// Returns `true` when all parameters lie within exact structural integer bounds.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        (self.decay_shift >= 1)
+            & (self.decay_shift <= DECAY_SHIFT_MAX)
+            & (self.emit_cost_q7 >= 1)
+            & (self.emit_cost_q7 <= Q7_MAX)
+            & (self.floor_q7 <= Q7_MAX)
+    }
+}
+
+/// Validation error returned by [`SpaceTopology::validate`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopologyError {
+    /// `port_count` exceeded `MAX_PORTS` or disagreed with `valid_port_mask`.
+    InvalidPortCount = TOPOLOGY_ERR_PORT_COUNT,
+    /// `lane_count` exceeded `MAX_LANES`.
+    InvalidLaneCount = TOPOLOGY_ERR_LANE_COUNT,
+    /// Unknown flag, role, workload, or restriction bit was set.
+    UnknownFlags = TOPOLOGY_ERR_UNKNOWN_FLAGS,
+    /// A TCAM clause had pattern bits outside its `watch_mask`.
+    InvalidClause = TOPOLOGY_ERR_INVALID_CLAUSE,
+    /// A lane referenced ports outside `valid_port_mask` or `required_mask` outside `port_mask`.
+    InvalidLaneMask = TOPOLOGY_ERR_INVALID_LANE_MASK,
+    /// `pinned_port_mask` disagreed with port-level `RESTRICT_PINNED` declarations.
+    PinnedMaskMismatch = TOPOLOGY_ERR_PINNED_MISMATCH,
+}
+
+/// Compact 4-byte (`#[repr(C)]`) immutable descriptor for one port in a 16-port flat topology.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PortSpec {
+    /// Static 8-bit [`PolicyTag`] bitset attached to this port.
+    pub policy_tag: PolicyTag,
+    /// Static 5-bit `RESTRICT_*` confinement mask.
+    pub restrict_mask: u8,
+    /// 4-bit `WORKLOAD_*` class bitset mapped by [`WorkloadMatrix`].
+    pub workload_mask: u8,
+    /// Bitwise OR of `PORT_ROLE_*` structural roles.
+    pub role_flags: u8,
+}
+
+impl PortSpec {
+    /// Returns an empty inert [`PortSpec`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+            workload_mask: 0,
+            role_flags: 0,
+        }
+    }
+
+    /// Constructs a [`PortSpec`] from explicit policy tags, restrictions, workload, and roles.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
+        workload_mask: u8,
+        role_flags: u8,
+    ) -> Self {
+        Self {
+            policy_tag,
+            restrict_mask,
+            workload_mask,
+            role_flags,
+        }
+    }
+
+    /// Returns `true` when this port carries `RESTRICT_PINNED`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_pinned(self) -> bool {
+        (self.restrict_mask & RESTRICT_PINNED) != 0
+    }
+
+    /// Returns `true` when this port acts as a grounded self-anchor.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_anchor(self) -> bool {
+        (self.role_flags & PORT_ROLE_ANCHOR) != 0
+    }
+
+    /// Returns `true` when this port represents a folded child space.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_subspace(self) -> bool {
+        (self.role_flags & PORT_ROLE_SUBSPACE) != 0
+    }
+
+    /// Returns `true` when this port carries externalized residual energy (`PORT_ROLE_RESIDUAL`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_residual(self) -> bool {
+        (self.role_flags & PORT_ROLE_RESIDUAL) != 0
+    }
+
+    /// Returns `true` when this port represents temporal self-history (`PORT_ROLE_TEMPORAL`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_temporal(self) -> bool {
+        (self.role_flags & PORT_ROLE_TEMPORAL) != 0
+    }
+}
+
+/// Compact 8-byte (`#[repr(C)]`) immutable descriptor for one candidate routing lane across 16 ports.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LaneSpec {
+    /// Candidate 16-port wiring mask proposed by this lane.
+    pub port_mask: u16,
+    /// Subset of `port_mask` strictly required for lane feasibility.
+    pub required_mask: u16,
+    /// Static priority bias in Q0.7 (`0..=127`).
+    pub base_priority_q7: u8,
+    /// Bitwise OR of `LANE_FLAG_*` flags.
+    pub lane_flags: u8,
+    /// Explicit zero-initialized reserved bytes.
+    pub reserved: [u8; LANE_RESERVED_LEN],
+}
+
+impl LaneSpec {
+    /// Returns an inert empty [`LaneSpec`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            port_mask: 0,
+            required_mask: 0,
+            base_priority_q7: 0,
+            lane_flags: 0,
+            reserved: [0; LANE_RESERVED_LEN],
+        }
+    }
+
+    /// Constructs a [`LaneSpec`] with explicit port wiring, required subset, priority, and flags.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        port_mask: u16,
+        required_mask: u16,
+        base_priority_q7: u8,
+        lane_flags: u8,
+    ) -> Self {
+        Self {
+            port_mask,
+            required_mask,
+            base_priority_q7,
+            lane_flags,
+            reserved: [0; LANE_RESERVED_LEN],
+        }
+    }
+}
+
+/// Flat 16-port / 8-lane immutable spatial topology descriptor (`0 alloc`, zero parent index).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceTopology {
+    /// Bitmask of populated port indices (`bit i == 1` iff `i < port_count`).
+    pub valid_port_mask: u16,
+    /// Bitmask of host-pinned ports (`RESTRICT_PINNED`).
+    pub pinned_port_mask: u16,
+    /// 4x4 envelope-axis to workload-class projection matrix.
+    pub workload_matrix: WorkloadMatrix,
+    /// Number of populated ports (`0..=16`).
+    pub port_count: u8,
+    /// Number of populated candidate routing lanes (`0..=8`).
+    pub lane_count: u8,
+    /// Bitwise OR of `TOPOLOGY_FLAG_*` flags.
+    pub flags: u8,
+    /// Explicit zero-initialized alignment byte.
+    pub reserved: u8,
+    /// Static descriptors for all 16 port slots.
+    pub ports: [PortSpec; MAX_PORTS],
+    /// Static descriptors for all 8 candidate routing lanes.
+    pub lanes: [LaneSpec; MAX_LANES],
+    /// Stage-1 member-mask TCAM policy clauses (`16`).
+    pub policy_clauses: [PolicyClause; MAX_POLICY_CLAUSES],
+    /// Stage-2 tag-union TCAM policy clauses (`8`).
+    pub tag_clauses: [TagClause; MAX_TAG_CLAUSES],
+}
+
+impl SpaceTopology {
+    /// Returns an empty topology with zero ports, zero lanes, and disabled clauses.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            valid_port_mask: 0,
+            pinned_port_mask: 0,
+            workload_matrix: WorkloadMatrix::IDENTITY,
+            port_count: 0,
+            lane_count: 0,
+            flags: 0,
+            reserved: 0,
+            ports: [PortSpec::empty(); MAX_PORTS],
+            lanes: [LaneSpec::empty(); MAX_LANES],
+            policy_clauses: [PolicyClause::disabled(); MAX_POLICY_CLAUSES],
+            tag_clauses: [TagClause::disabled(); MAX_TAG_CLAUSES],
+        }
+    }
+
+    /// Computes `valid_port_mask` and `pinned_port_mask` deterministically from `ports[0..port_count]`.
+    #[inline]
+    pub const fn recompute_masks(&mut self) {
+        let count = if (self.port_count as usize) > MAX_PORTS {
+            MAX_PORTS
+        } else {
+            self.port_count as usize
+        };
+        let mut valid = 0u16;
+        let mut pinned = 0u16;
+        let mut i = 0usize;
+        while i < count {
+            let bit = 1u16 << i;
+            valid |= bit;
+            if self.ports[i].is_pinned() {
+                pinned |= bit;
+            }
+            i += 1;
+        }
+        self.valid_port_mask = valid;
+        self.pinned_port_mask = pinned;
+    }
+
+    /// Validates all structural, flag, mask, and TCAM clause invariants fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`TopologyError`] when any structural, flag, mask, or clause invariant fails.
+    #[inline]
+    pub const fn validate(&self) -> Result<(), TopologyError> {
+        let p_cnt = self.port_count as usize;
+        if p_cnt > MAX_PORTS {
+            return Err(TopologyError::InvalidPortCount);
+        }
+        if (self.lane_count as usize) > MAX_LANES {
+            return Err(TopologyError::InvalidLaneCount);
+        }
+        if (self.flags & !TOPOLOGY_KNOWN_FLAGS) != 0 || self.reserved != 0 {
+            return Err(TopologyError::UnknownFlags);
+        }
+
+        let mut expected_valid = 0u16;
+        let mut expected_pinned = 0u16;
+        let mut i = 0usize;
+        while i < p_cnt {
+            let p = self.ports[i];
+            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || (p.workload_mask & !WORKLOAD_KNOWN_MASK) != 0
+                || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
+            {
+                return Err(TopologyError::UnknownFlags);
+            }
+            let bit = 1u16 << i;
+            expected_valid |= bit;
+            if p.is_pinned() {
+                expected_pinned |= bit;
+            }
+            i += 1;
+        }
+        if self.valid_port_mask != expected_valid {
+            return Err(TopologyError::InvalidPortCount);
+        }
+        if self.pinned_port_mask != expected_pinned {
+            return Err(TopologyError::PinnedMaskMismatch);
+        }
+
+        let mut l = 0usize;
+        while l < (self.lane_count as usize) {
+            let lane = self.lanes[l];
+            if (lane.lane_flags & !LANE_KNOWN_FLAGS) != 0
+                || lane.base_priority_q7 > Q7_MAX
+                || lane.reserved[0] != 0
+                || lane.reserved[1] != 0
+            {
+                return Err(TopologyError::UnknownFlags);
+            }
+            if (lane.port_mask & !self.valid_port_mask) != 0
+                || (lane.required_mask & !lane.port_mask) != 0
+            {
+                return Err(TopologyError::InvalidLaneMask);
+            }
+            l += 1;
+        }
+
+        let mut c = 0usize;
+        while c < MAX_POLICY_CLAUSES {
+            if !self.policy_clauses[c].is_valid() {
+                return Err(TopologyError::InvalidClause);
+            }
+            c += 1;
+        }
+        let mut t = 0usize;
+        while t < MAX_TAG_CLAUSES {
+            if !self.tag_clauses[t].is_valid() {
+                return Err(TopologyError::InvalidClause);
+            }
+            t += 1;
+        }
+        Ok(())
+    }
+}
+
+const _: () = {
+    assert!(size_of::<PortSpec>() == POD_SIZE_PORT_SPEC);
+    assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
+    assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_liminal::POLICY_TAG_PINNED_GUARD;
+
+    #[test]
+    fn topology_validation_enforces_masks_and_clauses() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            0,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::empty();
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+        assert!(topo.validate().is_ok());
+
+        topo.lanes[0].port_mask = 0b100;
+        assert_eq!(topo.validate(), Err(TopologyError::InvalidLaneMask));
+    }
+}

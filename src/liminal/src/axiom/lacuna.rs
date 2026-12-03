@@ -1,30 +1,35 @@
 // name: src/liminal/src/axiom/lacuna.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure finite observation gap classification (`Unobserved`, `SelfRef`, `Exterior`, `Undefined`).
+//! Pure integer finite observation gap classification (`Unobserved`, `SelfRef`, `Exterior`,
+//! `Undefined`).
 //!
-//! This module depends strictly on `core` and Level 0 selectors; it carries no
-//! dependency on boundary typestate markers or bit-partition wrappers.
+//! Strictly `#![no_std]`, zero floats, zero mutual dependency on [`super::cut`].
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
+use crate::invariants::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_SELF_REF, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
+    Q7_FAULT_BIT,
+};
 use crate::select::branchless_select_u8;
 
 /// Structured 4-state finite observation reading distinguishing normal non-observation
-/// (`Unobserved`) from non-finite arithmetic breakdown (`Undefined`), alongside observed
-/// stationary self-reference (`SelfRef`) and exterior difference (`Exterior`).
+/// (`Unobserved`) from fault breakdown (`Undefined`), alongside observed stationary self-reference
+/// (`SelfRef`) and exterior difference (`Exterior`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Lacuna {
-    /// Well-defined zero-aperture non-observation (`observed == false` with finite `delta`).
+    /// Well-defined zero-aperture non-observation (`observed == false`).
     #[default]
-    Unobserved = 0,
-    /// Observed zero/deadband difference denoting stationary self-reference (`observed == true && delta <= eps_self`).
-    SelfRef = 1,
-    /// Observed exterior difference beyond self deadband (`observed == true && delta > eps_self`).
-    Exterior = 2,
-    /// Non-finite (`NaN` / `±inf`) or out-of-range undefined state requiring immediate isolation.
-    Undefined = 3,
+    Unobserved = LACUNA_CODE_UNOBSERVED,
+    /// Observed zero/deadband difference denoting stationary self-reference (`delta <= eps_self`).
+    SelfRef = LACUNA_CODE_SELF_REF,
+    /// Observed exterior difference beyond self deadband (`delta > eps_self`).
+    Exterior = LACUNA_CODE_EXTERIOR,
+    /// Fault or out-of-range undefined state requiring immediate fail-closed isolation.
+    Undefined = LACUNA_CODE_UNDEFINED,
 }
 
 impl Lacuna {
@@ -34,22 +39,22 @@ impl Lacuna {
     #[must_use]
     pub const fn from_code(code: u8) -> Self {
         match code {
-            0 => Self::Unobserved,
-            1 => Self::SelfRef,
-            2 => Self::Exterior,
+            LACUNA_CODE_UNOBSERVED => Self::Unobserved,
+            LACUNA_CODE_SELF_REF => Self::SelfRef,
+            LACUNA_CODE_EXTERIOR => Self::Exterior,
             _ => Self::Undefined,
         }
     }
 
-    /// Returns the compact `u8` discriminant (`0` = `Unobserved`, `1` = `SelfRef`, `2` = `Exterior`, `3` =
-    /// `Undefined`).
+    /// Returns the compact `u8` discriminant (`0..=3`).
     #[inline(always)]
     #[must_use]
     pub const fn code(self) -> u8 {
         self as u8
     }
 
-    /// Returns `true` when the gap was observed (either [`Self::SelfRef`] or [`Self::Exterior`]).
+    /// Returns `true` when the reading was observed (either [`Self::SelfRef`] or
+    /// [`Self::Exterior`]).
     #[inline(always)]
     #[must_use]
     pub const fn observed(self) -> bool {
@@ -63,57 +68,37 @@ impl Lacuna {
         !matches!(self, Self::Undefined)
     }
 
-    /// Classifies `(observed, delta_q7)` against self-reference deadband `eps_self_q7` in Q0.7 (`0..=127`).
+    /// Classifies a Q0.7 reading `(observed, delta_q7)` against `eps_self_q7`.
     ///
-    /// Integer Q0.7 readings are always finite and therefore map strictly to `Unobserved`,
-    /// `SelfRef`, or `Exterior`.
+    /// Any input with `bit 7 != 0` (`Q7_FAULT_BIT`) classifies fail-closed as [`Self::Undefined`].
     #[inline(always)]
     #[must_use]
     pub const fn from_q7(observed: bool, delta_q7: u8, eps_self_q7: u8) -> Self {
         Self::from_code(classify_lacuna_code_q7(observed, delta_q7, eps_self_q7))
     }
-}
 
-/// Classifies a scalar boundary measurement `(observed, delta)` against `eps_self`.
-///
-/// Evaluation order enforces strict fault isolation:
-/// 1. `!delta.is_finite()` -> [`Lacuna::Undefined`] (regardless of `observed`)
-/// 2. `!observed` -> [`Lacuna::Unobserved`]
-/// 3. `delta.abs() <= eps_self` -> [`Lacuna::SelfRef`]
-/// 4. `delta.abs() > eps_self` -> [`Lacuna::Exterior`]
-#[inline(always)]
-#[must_use]
-pub fn classify_lacuna(observed: bool, delta: f32, eps_self: f32) -> Lacuna {
-    if !delta.is_finite() {
-        return Lacuna::Undefined;
-    }
-    if !observed {
-        return Lacuna::Unobserved;
-    }
-    let clean_eps = if eps_self.is_finite() && eps_self >= 0.0 {
-        eps_self
-    } else {
-        0.0
-    };
-    let abs_delta = f32::from_bits(delta.to_bits() & 0x7FFF_FFFF);
-    if abs_delta <= clean_eps {
-        Lacuna::SelfRef
-    } else {
-        Lacuna::Exterior
+    /// Classifies an externally tare-subtracted Q0.7 excess reading (`excess_q7 == 0` ->
+    /// `SelfRef`, `excess_q7 > 0` -> `Exterior`, `bit 7 != 0` -> `Undefined`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_excess_q7(observed: bool, excess_q7: u8) -> Self {
+        Self::from_q7(observed, excess_q7, 0)
     }
 }
 
 /// Branchlessly encodes `(observed, delta_q7, eps_self_q7)` into a `Lacuna` discriminant byte
-/// (`0` = `Unobserved`, `1` = `SelfRef`, `2` = `Exterior`).
+/// (`0` = `Unobserved`, `1` = `SelfRef`, `2` = `Exterior`, `3` = `Undefined` when `bit 7 != 0`).
 #[inline(always)]
 #[must_use]
 pub const fn classify_lacuna_code_q7(observed: bool, delta_q7: u8, eps_self_q7: u8) -> u8 {
+    let fault = ((delta_q7 | eps_self_q7) & Q7_FAULT_BIT) != 0;
     let active_code = branchless_select_u8(
         delta_q7 <= eps_self_q7,
-        Lacuna::SelfRef as u8,
-        Lacuna::Exterior as u8,
+        LACUNA_CODE_SELF_REF,
+        LACUNA_CODE_EXTERIOR,
     );
-    branchless_select_u8(observed, active_code, Lacuna::Unobserved as u8)
+    let defined_code = branchless_select_u8(observed, active_code, LACUNA_CODE_UNOBSERVED);
+    branchless_select_u8(fault, LACUNA_CODE_UNDEFINED, defined_code)
 }
 
 #[cfg(test)]
@@ -121,35 +106,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lacuna_four_state_classification() {
-        assert_eq!(classify_lacuna(false, 0.0, 0.05), Lacuna::Unobserved);
-        assert_eq!(classify_lacuna(false, f32::NAN, 0.05), Lacuna::Undefined);
-        assert_eq!(classify_lacuna(true, f32::NAN, 0.05), Lacuna::Undefined);
-        assert_eq!(
-            classify_lacuna(true, f32::INFINITY, 0.05),
-            Lacuna::Undefined
-        );
-        assert_eq!(
-            classify_lacuna(false, f32::NEG_INFINITY, 0.05),
-            Lacuna::Undefined
-        );
-        assert_eq!(classify_lacuna(true, 0.0, 0.05), Lacuna::SelfRef);
-        assert_eq!(classify_lacuna(true, -0.05, 0.05), Lacuna::SelfRef);
-        assert_eq!(classify_lacuna(true, 0.25, 0.05), Lacuna::Exterior);
+    fn lacuna_integer_classification_and_fault_isolation() {
+        assert_eq!(Lacuna::from_q7(false, 0, 4), Lacuna::Unobserved);
+        assert_eq!(Lacuna::from_q7(true, 0, 4), Lacuna::SelfRef);
+        assert_eq!(Lacuna::from_q7(true, 4, 4), Lacuna::SelfRef);
+        assert_eq!(Lacuna::from_q7(true, 5, 4), Lacuna::Exterior);
+        assert_eq!(Lacuna::from_q7(false, 0x80, 0), Lacuna::Undefined);
+        assert_eq!(Lacuna::from_q7(true, 0, 0x80), Lacuna::Undefined);
+        assert_eq!(Lacuna::from_excess_q7(true, 0), Lacuna::SelfRef);
+        assert_eq!(Lacuna::from_excess_q7(true, 1), Lacuna::Exterior);
+        assert_eq!(Lacuna::from_excess_q7(false, 10), Lacuna::Unobserved);
 
         assert!(!Lacuna::Unobserved.observed());
         assert!(Lacuna::Unobserved.is_defined());
         assert!(Lacuna::SelfRef.observed());
-        assert!(Lacuna::SelfRef.is_defined());
         assert!(Lacuna::Exterior.observed());
-        assert!(Lacuna::Exterior.is_defined());
         assert!(!Lacuna::Undefined.observed());
         assert!(!Lacuna::Undefined.is_defined());
-
-        assert_eq!(Lacuna::from_code(0), Lacuna::Unobserved);
-        assert_eq!(Lacuna::from_code(1), Lacuna::SelfRef);
-        assert_eq!(Lacuna::from_code(2), Lacuna::Exterior);
-        assert_eq!(Lacuna::from_code(3), Lacuna::Undefined);
         assert_eq!(Lacuna::from_code(255), Lacuna::Undefined);
     }
 }
