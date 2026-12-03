@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "liminika-core"
+version = "0.7.0"
+dependencies = [
+ "liminika-kernel",
+ "liminika-liminal",
+]
+
+[[package]]
 name = "liminika-kernel"
 version = "0.7.0"
 dependencies = [

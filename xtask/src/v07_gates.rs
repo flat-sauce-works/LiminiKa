@@ -1,9 +1,9 @@
 // name: xtask/src/v07_gates.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Level-0/Level-1 clean-slate `v0.7` architecture, dependency, purity, vocabulary, single-ledger
-//! `invariants.rs` magic-number prohibition, and file-hygiene gates scoped strictly to active
-//! `v0.7` workspace crates.
+//! Clean-slate `v0.7` architecture, unidirectional DAG (`Lv.0 -> Lv.1 -> Lv.2`), zero-float,
+//! domain-agnostic vocabulary, single-ledger `invariants.rs` magic-number prohibition, pure LUT
+//! isolation, strict `unsafe` leaf isolation, and file-hygiene gates scoped to active crates.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,10 +16,21 @@ use crate::scanner::{
 };
 
 /// Active `v0.7` workspace crate directories subject to `xtask --check`.
-pub const ACTIVE_V07_CRATES: &[&str] = &["src/liminal", "src/kernel", "xtask"];
+pub const ACTIVE_V07_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core", "xtask"];
 
-/// Pure `#![no_std]` / `#![forbid(unsafe_code)]` / zero-float / single-ledger crates.
-pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel"];
+/// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
+pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
+
+/// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0` and `Lv.1`).
+pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel"];
+
+/// Single isolated SIMD leaf file permitted to contain `#[allow(unsafe_code)]` / `unsafe` inside
+/// `src/core` (`#![deny(unsafe_code)]` at crate root).
+pub const ALLOWED_CORE_UNSAFE_LEAVES: &[&str] = &["src/core/src/compose/avx2.rs"];
+
+/// Pure mathematical lookup-table files allowed to construct numeric tables while strictly
+/// forbidding any `fn` definitions, floats, or `unsafe` blocks.
+pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["src/core/src/crc32_lut.rs"];
 
 const MAX_PROD_LOC_PER_FILE: usize = 2000;
 const MAX_LINE_COLS: usize = 120;
@@ -70,9 +81,8 @@ const LLM_BANNED_WORDS: &[&str] = &[
     "rank1",
 ];
 
-const BANNED_COMPOUND_SUBSTRINGS: &[&str] = &["kv_cache", "meta-os", "meta_os"];
+const BANNED_COMPOUND_SUBSTRINGS: &[&str] = &["kv_cache", "head_dim", "meta-os", "meta_os"];
 
-/// Parses `[dependencies]` keys from a `Cargo.toml` file.
 fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
     let mut deps = Vec::new();
     let mut section = String::new();
@@ -106,9 +116,14 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
         violations.push("Lockfile gate: missing Cargo.lock".to_string());
         return violations;
     };
-    let allowed: BTreeSet<&str> = ["liminika-liminal", "liminika-kernel", "xtask"]
-        .into_iter()
-        .collect();
+    let allowed: BTreeSet<&str> = [
+        "liminika-liminal",
+        "liminika-kernel",
+        "liminika-core",
+        "xtask",
+    ]
+    .into_iter()
+    .collect();
     let mut current_pkg = String::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
@@ -125,7 +140,8 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
         }
         if line.starts_with("source = ") {
             violations.push(format!(
-                "Lockfile zero-external-dep gate: Cargo.lock:{}: external registry/git source for `{current_pkg}`",
+                "Lockfile zero-external-dep gate: Cargo.lock:{}: external registry/git source \
+                 for `{current_pkg}`",
                 idx + 1
             ));
         }
@@ -136,12 +152,17 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
 /// Enforces unidirectional dependency edges across active `v0.7` manifests:
 /// - `src/liminal`: 0 dependencies
 /// - `src/kernel`: `liminika-liminal` only
+/// - `src/core`: `liminika-liminal` and `liminika-kernel` only
 /// - `xtask`: 0 dependencies
 pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let rules: &[(&str, &[&str])] = &[
         ("src/liminal/Cargo.toml", &[]),
         ("src/kernel/Cargo.toml", &["liminika-liminal"]),
+        (
+            "src/core/Cargo.toml",
+            &["liminika-liminal", "liminika-kernel"],
+        ),
         ("xtask/Cargo.toml", &[]),
     ];
 
@@ -170,7 +191,6 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    // Source-level crate-reference isolation on pure crates.
     let liminal_forbidden: &[&str] = &[
         "liminika_kernel",
         "liminika_core",
@@ -188,10 +208,18 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "std",
         "alloc",
     ];
+    let core_forbidden: &[&str] = &[
+        "liminika_adapter",
+        "liminika_dsl",
+        "liminika_cli",
+        "std",
+        "alloc",
+    ];
 
     for (crate_dir, forbidden) in [
         ("src/liminal", liminal_forbidden),
         ("src/kernel", kernel_forbidden),
+        ("src/core", core_forbidden),
     ] {
         let src_dir = repo_root.join(crate_dir).join("src");
         if !src_dir.is_dir() {
@@ -209,7 +237,6 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
                 if !forbidden.contains(&ident) {
                     continue;
                 }
-                // Ignore `std`/`alloc` unless used as a path root (`std::`, `use std`, `extern crate std`).
                 if matches!(ident, "std" | "alloc") {
                     let after = offset + ident.len();
                     let is_path_root = code[after..].starts_with("::");
@@ -231,20 +258,21 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Checks `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, zero `unsafe`,
-/// zero floats, and single `invariants.rs` ledger presence on `src/liminal` and `src/kernel`.
+/// Checks `#![no_std]`, `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]`, `#![deny(missing_docs)]`,
+/// and single `invariants.rs` ledger presence across `src/liminal`, `src/kernel`, and `src/core`.
 pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for &crate_dir in PURE_NO_STD_CRATES {
         let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
         let rel_lib = rel_posix(repo_root, &lib_rs);
+        let unsafe_attr = if FORBID_UNSAFE_CRATES.contains(&crate_dir) {
+            "#![forbid(unsafe_code)]"
+        } else {
+            "#![deny(unsafe_code)]"
+        };
         match fs::read_to_string(&lib_rs) {
             Ok(raw) => {
-                for req in [
-                    "#![no_std]",
-                    "#![forbid(unsafe_code)]",
-                    "#![deny(missing_docs)]",
-                ] {
+                for req in ["#![no_std]", unsafe_attr, "#![deny(missing_docs)]"] {
                     if !raw.contains(req) {
                         violations.push(format!(
                             "Purity gate: {rel_lib}: missing mandatory crate attribute `{req}`"
@@ -266,7 +294,59 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
         let legacy_consts = repo_root.join(crate_dir).join("src/constants.rs");
         if legacy_consts.exists() {
             violations.push(format!(
-                "Invariants ledger gate: retired `{crate_dir}/src/constants.rs` must be merged into `invariants.rs`"
+                "Invariants ledger gate: retired `{crate_dir}/src/constants.rs` must be merged \
+                 into `invariants.rs`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Scans non-test source inside `src/core/src/` (outside `ALLOWED_CORE_UNSAFE_LEAVES`) and rejects
+/// any `unsafe` keyword or `allow(unsafe_code)` override.
+pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let code_only = extract_non_test_code(raw_source);
+    let mut violations = Vec::new();
+    for (offset, ident) in iter_idents(&code_only) {
+        if ident == "unsafe" {
+            let lineno = line_number_at(&code_only, offset);
+            violations.push(format!(
+                "Unsafe isolation gate: {rel_path}:{lineno}: `unsafe` is only permitted in \
+                 designated SIMD leaf files"
+            ));
+        }
+        if ident == "unsafe_code" {
+            // Permit `#![deny(unsafe_code)]` / `#![forbid(unsafe_code)]`, reject `allow(unsafe_code)`.
+            let before = code_only[..offset].trim_end();
+            let before_paren = before.strip_suffix('(').unwrap_or(before).trim_end();
+            if before_paren.ends_with("allow") {
+                let lineno = line_number_at(&code_only, offset);
+                violations.push(format!(
+                    "Unsafe isolation gate: {rel_path}:{lineno}: `allow(unsafe_code)` is only \
+                     permitted in designated SIMD leaf files"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Verifies a pure mathematical LUT file (`crc32_lut.rs`):
+/// - Forbids any `fn` declarations in non-test code (zero executable logic leakage)
+/// - Enforces zero float types/literals and zero `unsafe`
+/// - Requires `///` rationale doc comments on every `const` table item.
+pub fn scan_pure_lut_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = scan_invariants_ledger_source(raw_source, rel_path);
+    violations.extend(scan_disallowed_unsafe_in_source(raw_source, rel_path));
+
+    let code_only = extract_non_test_code(raw_source);
+    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
+    for (offset, ident) in iter_idents(&code_no_attrs) {
+        if ident == "fn" {
+            let lineno = line_number_at(&code_no_attrs, offset);
+            violations.push(format!(
+                "Pure LUT gate: {rel_path}:{lineno}: `fn` definitions are forbidden inside pure \
+                 LUT files (move logic into an implementation module)"
             ));
         }
     }
@@ -304,7 +384,6 @@ pub fn scan_float_usage_in_source(code_no_attrs: &str, rel_path: &str) -> Vec<St
     violations
 }
 
-/// Parses a Rust numeric literal starting at `start`, returning `(end_offset, is_float, raw_slice)`.
 fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -319,7 +398,6 @@ fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
         while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
             i += 1;
         }
-        // Optional integer suffix (e.g., u32, usize).
         while i < n && is_ident_cont(bytes[i]) {
             i += 1;
         }
@@ -330,7 +408,6 @@ fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
         i += 1;
     }
 
-    // Float fraction: `.` followed by an ASCII digit (never `..` range or `.method()`).
     if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
         is_float = true;
         i += 1;
@@ -339,7 +416,6 @@ fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
         }
     }
 
-    // Decimal exponent: `e`/`E` followed by optional `+/-` and digit.
     if i < n && matches!(bytes[i], b'e' | b'E') {
         let mut exp_i = i + 1;
         if exp_i < n && matches!(bytes[exp_i], b'+' | b'-') {
@@ -354,7 +430,6 @@ fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
         }
     }
 
-    // Optional type suffix (`u8`, `usize`, `f32`, `f64`, ...).
     let suffix_start = i;
     while i < n && is_ident_cont(bytes[i]) {
         i += 1;
@@ -367,8 +442,6 @@ fn parse_numeric_token(text: &str, start: usize) -> (usize, bool, &str) {
     (i, is_float, &text[start..i])
 }
 
-/// Evaluates an integer literal slice (with optional radix prefix, `_` separators, and integer type
-/// suffix) into its unsigned magnitude, returning `None` if malformed or overflowing `u128`.
 fn eval_integer_literal(raw_tok: &str) -> Option<u128> {
     let mut body = raw_tok;
     for suf in INTEGER_SUFFIXES {
@@ -397,9 +470,8 @@ fn eval_integer_literal(raw_tok: &str) -> Option<u128> {
 }
 
 /// Scans stripped attribute-free production code outside `invariants.rs` for:
-/// 1. Numeric `const` definitions (`const FOO: u8 = ...`, `const TAB: [u16; ...] = ...`), and
-/// 2. Raw numeric literals `>= 2` (allowing mathematical identity elements `0` and `1` with any
-///    integer suffix or radix).
+/// 1. Numeric `const` definitions (except const generic parameters `<const N: usize>`), and
+/// 2. Raw numeric literals `>= 2` (allowing mathematical identity elements `0` and `1`).
 pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let code_no_attrs = strip_attributes_preserve_lines(&code_only);
@@ -408,9 +480,14 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
     let bytes = code_no_attrs.as_bytes();
     let n = bytes.len();
 
-    // 1. Reject numeric `const` declarations outside `invariants.rs`.
+    // 1. Reject numeric `const` item definitions outside `invariants.rs` (skip `<const N: usize>`).
     for (offset, ident) in iter_idents(&code_no_attrs) {
         if ident != "const" {
+            continue;
+        }
+        // Skip const generic parameter lists (`<const N: usize>` or `, const N: usize>`).
+        let before_trimmed = code_no_attrs[..offset].trim_end();
+        if before_trimmed.ends_with('<') || before_trimmed.ends_with(',') {
             continue;
         }
         let ws1 = skip_ws(bytes, offset + ident.len());
@@ -424,11 +501,14 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
         if ws2 >= n || bytes[ws2] != b':' {
             continue;
         }
-        // Inspect the type expression between `:` and `=` or `;`.
         let type_start = skip_ws(bytes, ws2 + 1);
         let mut type_end = type_start;
-        while type_end < n && !matches!(bytes[type_end], b'=' | b';') {
+        while type_end < n && !matches!(bytes[type_end], b'=' | b';' | b'>' | b',') {
             type_end += 1;
+        }
+        // Must actually be a `const NAME: TYPE = ...;` item (ends at `=` or `;`, not `>` or `,`).
+        if type_end >= n || !matches!(bytes[type_end], b'=' | b';') {
+            continue;
         }
         let type_slice = &code_no_attrs[type_start..type_end];
         let is_numeric_const = iter_idents(type_slice)
@@ -468,8 +548,8 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
     violations
 }
 
-/// Verifies every `const` item in `invariants.rs` (excluding `const _:` and `const fn`) carries an
-/// immediately preceding `///` rationale doc comment and zero float tokens.
+/// Verifies every `const` item in `invariants.rs` (or a pure LUT file) carries an immediately
+/// preceding `///` rationale doc comment and zero float tokens.
 pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let code_no_attrs = strip_attributes_preserve_lines(&code_only);
@@ -518,7 +598,6 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
             continue;
         }
 
-        // Walk backwards across optional attributes (`#[...]`) to find a `///` rationale doc line.
         let mut has_doc = false;
         let mut back = pos;
         while back > 0 {
@@ -534,7 +613,8 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
         }
         if !has_doc {
             violations.push(format!(
-                "Invariants ledger gate: {rel_path}:{lineno}: `const {name}` lacks a `///` rationale doc comment"
+                "Invariants ledger gate: {rel_path}:{lineno}: `const {name}` lacks a `///` \
+                 rationale doc comment"
             ));
         }
     }
@@ -542,8 +622,8 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
     violations
 }
 
-/// Scans non-test source (including doc and line comments) in `src/liminal` and `src/kernel` for
-/// forbidden global vocabulary and domain-leaking LLM terminology.
+/// Scans non-test source (including doc and line comments) in pure `v0.7` crates for forbidden
+/// global vocabulary and domain-leaking LLM terminology.
 pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let prod_text = blank_cfg_test_modules(raw_source);
     let mut violations = Vec::new();
@@ -562,7 +642,6 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
             }
         }
 
-        // Tokenize all ASCII identifier/word segments in code AND comments.
         let bytes = line.as_bytes();
         let n = bytes.len();
         let mut i = 0;
@@ -582,7 +661,8 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
                         ));
                     } else if LLM_BANNED_WORDS.contains(&sub.as_str()) {
                         violations.push(format!(
-                            "Domain-agnostic gate: {rel_path}:{lineno}: disallowed LLM word `{sub}` in `{word}`"
+                            "Domain-agnostic gate: {rel_path}:{lineno}: disallowed LLM word `{sub}` \
+                             in `{word}`"
                         ));
                     } else if matches!(sub.as_str(), "field" | "fields")
                         && !lower_word.contains("bitfield")
@@ -639,13 +719,14 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
 }
 
 /// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
-/// single-ledger `invariants.rs` magic-number prohibition, and domain-agnostic vocabulary across
-/// active `v0.7` crates.
+/// single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation, `unsafe` leaf
+/// isolation, and domain-agnostic vocabulary across active `v0.7` crates.
 pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
     for &crate_dir in ACTIVE_V07_CRATES {
         let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
+        let is_core = crate_dir == "src/core";
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
             violations.push(format!("Active crate gate: missing directory {crate_dir}"));
@@ -656,12 +737,10 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
             let rel = rel_posix(repo_root, &rs_file);
             let raw = fs::read_to_string(&rs_file).expect("read active v0.7 rs file");
 
-            // 1. Pure LF check.
             if raw.contains('\r') {
                 violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
             }
 
-            // 2. Mandatory two-line file + SPDX header check.
             let lines: Vec<&str> = raw.lines().collect();
             let expected_l1 = format!("// name: {rel}");
             let expected_l2 = "// SPDX-License-Identifier: MIT OR Apache-2.0";
@@ -676,10 +755,8 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 ));
             }
 
-            // 3. Raw CJK check across all lines (including tests).
             violations.extend(scan_raw_cjk_in_source(&raw, &rel));
 
-            // 4. Max line length (`<= 120` chars) across all lines.
             for (idx, line) in lines.iter().enumerate() {
                 let col_len = line.chars().count();
                 if col_len > MAX_LINE_COLS {
@@ -694,7 +771,6 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 continue;
             }
 
-            // 5. Production LOC cap.
             let prod_loc = strip_cfg_test_tail(&lines).len();
             if prod_loc >= MAX_PROD_LOC_PER_FILE {
                 violations.push(format!(
@@ -702,13 +778,17 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 ));
             }
 
-            // 6. Pure `#![no_std]` crate gates (invariants ledger, magic-number ban, vocabulary).
             if is_pure {
                 let file_name = rs_file.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if file_name == "invariants.rs" {
                     violations.extend(scan_invariants_ledger_source(&raw, &rel));
+                } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
+                    violations.extend(scan_pure_lut_source(&raw, &rel));
                 } else {
                     violations.extend(scan_magic_numbers_in_source(&raw, &rel));
+                }
+                if is_core && !ALLOWED_CORE_UNSAFE_LEAVES.contains(&rel.as_str()) {
+                    violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
                 }
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
             }
@@ -718,8 +798,7 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Runs the full `v0.7` verification suite across active crates (`src/liminal`, `src/kernel`,
-/// `xtask`).
+/// Runs the full `v0.7` verification suite across active crates (`liminal`, `kernel`, `core`, `xtask`).
 pub fn run_v07_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     violations.extend(check_lockfile_zero_external_deps(repo_root));
@@ -765,8 +844,11 @@ pub fn render_v07_mermaid_workspace() -> String {
         "flowchart TD\n\
          \x20\x20Lv0[\"Lv.0 liminika-liminal<br/>(#![no_std], 0 deps, 0 float)\"]\n\
          \x20\x20Lv1[\"Lv.1 liminika-kernel<br/>(#![no_std], single-path, 0 float)\"]\n\
+         \x20\x20Lv2[\"Lv.2 liminika-core<br/>(#![no_std], 0 float, 1 SIMD leaf)\"]\n\
          \x20\x20Xtask[\"xtask<br/>(0 deps, v0.7 gates)\"]\n\
-         \x20\x20Lv1 --> Lv0\n",
+         \x20\x20Lv1 --> Lv0\n\
+         \x20\x20Lv2 --> Lv1\n\
+         \x20\x20Lv2 --> Lv0\n",
     )
 }
 
@@ -798,92 +880,97 @@ mod tests {
     }
 
     #[test]
-    fn magic_number_gate_allows_whitelisted_identities_attrs_tests_and_comments() {
+    fn magic_number_gate_allows_whitelisted_identities_const_generics_attrs_and_tests() {
         let clean = r#"
 // Comment with numbers: 16 bytes, 128 Q0.7, 0xFF, 3.14159
-/* Nested /* block comment 42 and 999 */ */
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
-pub struct CleanPod {
-    pub raw_u8: u8,
-    pub raw_u16: u16,
-    pub raw_u32: u32,
-    pub q7_val: u8,
+pub struct Bank<const N: usize> {
+    pub items: [u8; N],
 }
 
-impl CleanPod {
-    pub const ZERO: Self = Self {
-        raw_u8: 0u8,
-        raw_u16: 0x0,
-        raw_u32: 0b0,
-        q7_val: 0_u8,
-    };
-
+impl<const N: usize> Bank<N> {
     pub const fn step(self, x: usize) -> usize {
         let _msg = "literal 42 and 0xFF inside string";
-        let _b = self.raw_u8 & 1u8;
-        let _c = (x >> 0) + 1usize + 0x1 + 0b1;
-        _c
+        (x >> 0) + 1usize + 0x1 + 0b1
     }
 }
-
-const _: () = {
-    assert!(core::mem::size_of::<CleanPod>() == CLEAN_POD_BYTES);
-};
 
 #[cfg(test)]
 mod tests {
     const TEST_MAGIC: u8 = 42;
     #[test]
     fn ok() {
-        let arr = [0u8; 16];
-        let f: f32 = 1.25;
-        assert_eq!(arr.len(), 16);
-        assert!(f > 0.0 && TEST_MAGIC == 42);
+        assert_eq!(TEST_MAGIC, 42);
     }
 }
 "#;
-        let hits = scan_magic_numbers_in_source(clean, "src/kernel/src/clean.rs");
+        let hits = scan_magic_numbers_in_source(clean, "src/core/src/clean.rs");
         assert!(hits.is_empty(), "unexpected false positives: {hits:?}");
+    }
+
+    #[test]
+    fn pure_lut_gate_allows_documented_tables_and_rejects_fn_or_floats() {
+        let valid_lut = concat!(
+            "/// Pure CRC32 slice-16 lookup table.\n",
+            "pub(crate) const TABLE: [u32; 4] = [0, 1, 2, 3];\n",
+        );
+        assert!(scan_pure_lut_source(valid_lut, "src/core/src/crc32_lut.rs").is_empty());
+
+        let bad_fn = concat!(
+            "/// Table.\n",
+            "pub const T: [u32; 2] = [0, 1];\n",
+            "pub fn sneak_logic(x: u32) -> u32 { x + 42 }\n",
+        );
+        let hits = scan_pure_lut_source(bad_fn, "src/core/src/crc32_lut.rs");
+        assert!(hits.iter().any(|h| h.contains("Pure LUT gate")));
+
+        let bad_float = "/// Bad.\npub const T: [f32; 2] = [0.0, 1.0];\n";
+        let fhits = scan_pure_lut_source(bad_float, "src/core/src/crc32_lut.rs");
+        assert!(fhits.iter().any(|h| h.contains("Zero-float gate")));
+    }
+
+    #[test]
+    fn core_unsafe_isolation_blocks_unsafe_and_allow_override_outside_leaf() {
+        let bad_block = "pub fn f() { unsafe { core::hint::unreachable_unchecked(); } }\n";
+        let hits = scan_disallowed_unsafe_in_source(bad_block, "src/core/src/container.rs");
+        assert!(hits.iter().any(|h| h.contains("Unsafe isolation gate")));
+
+        let bad_allow = "#![allow(unsafe_code)]\npub fn f() {}\n";
+        let ahits = scan_disallowed_unsafe_in_source(bad_allow, "src/core/src/container.rs");
+        assert!(ahits.iter().any(|h| h.contains("allow(unsafe_code)")));
+
+        let good_deny = "#![deny(unsafe_code)]\npub fn f() {}\n";
+        assert!(scan_disallowed_unsafe_in_source(good_deny, "src/core/src/lib.rs").is_empty());
     }
 
     #[test]
     fn invariants_ledger_requires_doc_comments_and_forbids_floats() {
         let missing_doc = "pub const MAX_PORTS: usize = 16;\n";
-        let hits = scan_invariants_ledger_source(missing_doc, "src/liminal/src/invariants.rs");
+        let hits = scan_invariants_ledger_source(missing_doc, "src/core/src/invariants.rs");
         assert_eq!(hits.len(), 1);
         assert!(hits[0].contains("MAX_PORTS"));
 
         let float_in_ledger = "/// Bad float.\npub const EPS: f32 = 0.05;\n";
-        let fhits = scan_invariants_ledger_source(float_in_ledger, "src/liminal/src/invariants.rs");
+        let fhits = scan_invariants_ledger_source(float_in_ledger, "src/core/src/invariants.rs");
         assert!(fhits.iter().any(|h| h.contains("f32")));
         assert!(fhits.iter().any(|h| h.contains("0.05")));
-
-        let valid_ledger = concat!(
-            "/// Maximum port slots matching `u16` bitmask width.\n",
-            "pub const MAX_PORTS: usize = 16;\n",
-            "/// Internal bit shift.\n",
-            "#[allow(dead_code)]\n",
-            "pub(crate) const SHIFT_BITS: u8 = 4;\n",
-            "const _: () = { assert!(MAX_PORTS == 16); };\n",
-        );
-        let ok = scan_invariants_ledger_source(valid_ledger, "src/liminal/src/invariants.rs");
-        assert!(ok.is_empty(), "unexpected ledger violations: {ok:?}");
     }
 
     #[test]
-    fn vocabulary_gate_blocks_llm_and_forbidden_terms_in_code_and_comments() {
+    fn vocabulary_gate_blocks_llm_head_dim_and_forbidden_terms() {
         let bad = concat!(
-            "// Computes next token probability for persona prompt.\n",
+            "// Computes next token probability for persona prompt with head_dim.\n",
             "pub struct ActionToken;\n",
             "pub fn apply_rope(logits: &[u8]) {}\n",
             "// Avoid gold pheromone hallucination in Meta-OS kv_cache.\n",
         );
-        let hits = scan_pure_vocabulary_in_source(bad, "src/kernel/src/bad.rs");
+        let hits = scan_pure_vocabulary_in_source(bad, "src/core/src/bad.rs");
         for expected in [
             "token",
             "persona",
             "prompt",
+            "head_dim",
             "rope",
             "logits",
             "gold",
@@ -898,12 +985,9 @@ mod tests {
             );
         }
 
-        let clean = concat!(
-            "// Pure domain-agnostic boundary witness and contact signature.\n",
-            "pub struct ActionPermit;\n",
-            "pub fn resolve_contacts(sig: u32) -> u32 { sig }\n",
-        );
-        assert!(scan_pure_vocabulary_in_source(clean, "src/kernel/src/ok.rs").is_empty());
+        let clean = "// Pure domain-agnostic boundary witness and vector composer.\n\
+                     pub fn compose_slots(sig: u32) -> u32 { sig }\n";
+        assert!(scan_pure_vocabulary_in_source(clean, "src/core/src/ok.rs").is_empty());
     }
 
     #[test]

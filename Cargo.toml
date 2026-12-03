@@ -5,14 +5,15 @@
 members = [
   "src/liminal",
   "src/kernel",
+  "src/core",
   "xtask",
 ]
 default-members = [
   "src/liminal",
   "src/kernel",
+  "src/core",
 ]
 exclude = [
-  "src/core",
   "src/adapter",
   "src/dsl",
   "src/cli",
