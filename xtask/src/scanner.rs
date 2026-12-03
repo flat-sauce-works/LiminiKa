@@ -7,9 +7,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Quarantined CLI evaluation files exempt from downstream vocabulary and gate checks.
-pub const QUARANTINED_CLI_FILES: &[&str] = &["eval_samples.rs", "eval_runner.rs"];
-
 /// Returns `true` when `b` can start an ASCII Rust identifier.
 #[inline]
 pub fn is_ident_start(b: u8) -> bool {
@@ -43,22 +40,19 @@ pub fn is_test_path(path: &Path) -> bool {
 /// Recursively collects all `.rs` files under `dir`, sorted by POSIX path.
 pub fn walk_rs_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    walk_ext_recursive(dir, "rs", false, &mut out);
+    walk_ext_recursive(dir, "rs", &mut out);
     out.sort_by_key(|a| rel_posix(dir, a));
     out
 }
 
-fn walk_ext_recursive(dir: &Path, ext: &str, skip_pycache: bool, out: &mut Vec<PathBuf>) {
+fn walk_ext_recursive(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if skip_pycache && path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
-                continue;
-            }
-            walk_ext_recursive(&path, ext, skip_pycache, out);
+            walk_ext_recursive(&path, ext, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
@@ -75,9 +69,9 @@ pub fn line_number_at(text: &str, byte_offset: usize) -> usize {
         + 1
 }
 
-/// Splits a `snake_case` or `CamelCase` identifier into lowercase semantic tokens.
+/// Splits a `snake_case` or `CamelCase` identifier into lowercase semantic words.
 pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
-    let mut tokens = BTreeSet::new();
+    let mut words = BTreeSet::new();
     for seg in ident.split('_') {
         if seg.is_empty() {
             continue;
@@ -91,7 +85,7 @@ pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
                 while i < n && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                tokens.insert(seg[start..i].to_ascii_lowercase());
+                words.insert(seg[start..i].to_ascii_lowercase());
             } else if bytes[i].is_ascii_uppercase() {
                 let start = i;
                 if i + 1 < n && bytes[i + 1].is_ascii_uppercase() {
@@ -101,29 +95,26 @@ pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
                         }
                         i += 1;
                     }
-                    tokens.insert(seg[start..i].to_ascii_lowercase());
+                    words.insert(seg[start..i].to_ascii_lowercase());
                 } else {
                     i += 1;
                     while i < n && bytes[i].is_ascii_lowercase() {
                         i += 1;
                     }
-                    tokens.insert(seg[start..i].to_ascii_lowercase());
+                    words.insert(seg[start..i].to_ascii_lowercase());
                 }
             } else if bytes[i].is_ascii_lowercase() {
                 let start = i;
                 while i < n && bytes[i].is_ascii_lowercase() {
                     i += 1;
                 }
-                tokens.insert(seg[start..i].to_ascii_lowercase());
+                words.insert(seg[start..i].to_ascii_lowercase());
             } else {
                 i += 1;
             }
         }
     }
-    if ident.to_ascii_lowercase().contains("action_hub") {
-        tokens.insert("action_hub".to_string());
-    }
-    tokens
+    words
 }
 
 /// If `text[idx..]` starts a string, raw string (`r`, `br`, `cr`), or char literal, returns the
@@ -138,7 +129,6 @@ pub fn advance_past_literal(text: &str, idx: usize) -> Option<usize> {
     let prev_is_ident = idx > 0 && is_ident_cont(bytes[idx - 1]);
     let ch = bytes[idx];
 
-    // 1. Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
     if !prev_is_ident {
         let r_idx = if ch == b'r' {
             Some(idx)
@@ -168,7 +158,6 @@ pub fn advance_past_literal(text: &str, idx: usize) -> Option<usize> {
         }
     }
 
-    // 2. Standard, byte, or C string literal: "...", b"...", c"..."
     let str_quote_idx = if ch == b'"' {
         Some(idx)
     } else if !prev_is_ident && matches!(ch, b'b' | b'c') && idx + 1 < n && bytes[idx + 1] == b'"' {
@@ -190,7 +179,6 @@ pub fn advance_past_literal(text: &str, idx: usize) -> Option<usize> {
         return Some(n);
     }
 
-    // 3. Char or byte-char literal ('x', '\n', '\x7f', '\u{...}', b'x') vs. lifetime ('a, '_)
     let char_quote_idx = if ch == b'\'' && !prev_is_ident {
         Some(idx)
     } else if !prev_is_ident && ch == b'b' && idx + 1 < n && bytes[idx + 1] == b'\'' {
@@ -314,6 +302,56 @@ pub fn strip_literals_preserve_lines(clean_text: &str) -> String {
             continue;
         }
         let ch = clean_text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Replaces Rust outer (`#[...]`) and inner (`#![...]`) attributes with spaces while preserving
+/// exact 1-based line numbers. Assumes comments and string literals have already been stripped.
+pub fn strip_attributes_preserve_lines(code_only: &str) -> String {
+    let bytes = code_only.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            if j < n && bytes[j] == b'!' {
+                j += 1;
+            }
+            while j < n && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'[' {
+                let mut depth = 0usize;
+                let mut k = i;
+                while k < n {
+                    let b = bytes[k];
+                    if b == b'\n' {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                    if b == b'[' {
+                        depth += 1;
+                    } else if b == b']' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        let ch = code_only[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -532,85 +570,6 @@ pub fn extract_non_test_code(source: &str) -> String {
     strip_literals_preserve_lines(&clean)
 }
 
-/// Scans from `start_idx` until `{` or `;` at zero paren/bracket/angle depth.
-pub fn scan_until_top_level_terminator(text: &str, start_idx: usize) -> (usize, Option<u8>) {
-    let bytes = text.as_bytes();
-    let n = bytes.len();
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut angle_depth = 0usize;
-    let mut j = start_idx;
-
-    while j < n {
-        if let Some(next_j) = advance_past_literal(text, j) {
-            j = next_j;
-            continue;
-        }
-        if j + 1 < n
-            && ((bytes[j] == b'-' && bytes[j + 1] == b'>')
-                || (bytes[j] == b'=' && bytes[j + 1] == b'>'))
-        {
-            j += 2;
-            continue;
-        }
-        match bytes[j] {
-            b'(' => paren_depth += 1,
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'<' => angle_depth += 1,
-            b'>' => angle_depth = angle_depth.saturating_sub(1),
-            b'{' | b';' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
-                return (j, Some(bytes[j]));
-            }
-            _ => {}
-        }
-        j += 1;
-    }
-
-    (n, None)
-}
-
-/// Returns 1-based line numbers spanning `fn <fn_name>(...) { ... }` in stripped code.
-pub fn find_function_line_span(code_only: &str, fn_name: &str) -> BTreeSet<usize> {
-    let idents = iter_idents(code_only);
-    let mut match_start = None;
-    let mut match_end = 0usize;
-    for pair in idents.windows(2) {
-        if pair[0].1 == "fn" && pair[1].1 == fn_name {
-            let between = &code_only[pair[0].0 + 2..pair[1].0];
-            if !between.is_empty() && between.bytes().all(|b| b.is_ascii_whitespace()) {
-                match_start = Some(pair[0].0);
-                match_end = pair[1].0 + pair[1].1.len();
-                break;
-            }
-        }
-    }
-    let Some(start) = match_start else {
-        return BTreeSet::new();
-    };
-    let Some(rel_brace) = code_only[match_end..].find('{') else {
-        return BTreeSet::new();
-    };
-    let brace_start = match_end + rel_brace;
-    let mut depth = 0usize;
-    let mut end_idx = code_only.len();
-    for (offset, b) in code_only.as_bytes()[brace_start..].iter().enumerate() {
-        if *b == b'{' {
-            depth += 1;
-        } else if *b == b'}' {
-            depth -= 1;
-            if depth == 0 {
-                end_idx = brace_start + offset + 1;
-                break;
-            }
-        }
-    }
-    let start_line = line_number_at(code_only, start);
-    let end_line = line_number_at(code_only, end_idx);
-    (start_line..=end_line).collect()
-}
-
 /// Returns all `(byte_offset, ident)` occurrences in `text`.
 pub fn iter_idents(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
@@ -632,7 +591,7 @@ pub fn iter_idents(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// Skips whitespace starting at `idx`.
+/// Skips ASCII whitespace starting at `idx`.
 pub fn skip_ws(bytes: &[u8], mut idx: usize) -> usize {
     while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
         idx += 1;
@@ -651,148 +610,4 @@ pub fn read_ident(text: &str, idx: usize) -> Option<(&str, usize)> {
         end += 1;
     }
     Some((&text[idx..end], end))
-}
-
-/// Parses optional `pub` or `pub(...)` visibility prefix at `idx`.
-/// Returns `Some(next_idx)` when visibility was matched (requiring trailing whitespace).
-pub fn match_pub_vis(text: &str, idx: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if idx > 0 && is_ident_cont(bytes[idx - 1]) {
-        return None;
-    }
-    let (word, after_pub) = read_ident(text, idx)?;
-    if word != "pub" {
-        return None;
-    }
-    let after_ws = skip_ws(bytes, after_pub);
-    if after_ws < bytes.len() && bytes[after_ws] == b'(' {
-        let close = text[after_ws + 1..].find(')')?;
-        let after_rp = after_ws + 1 + close + 1;
-        let next = skip_ws(bytes, after_rp);
-        if next > after_rp { Some(next) } else { None }
-    } else if after_ws > after_pub {
-        Some(after_ws)
-    } else {
-        None
-    }
-}
-
-/// Finds all public item declarations (`pub(...) [qualifiers] <kind> <name>`) in stripped code.
-/// When `types_and_traits_only` is `true`, matches only `struct`, `enum`, `trait`, `type`.
-pub fn find_pub_items(code_only: &str, types_and_traits_only: bool) -> Vec<(usize, String)> {
-    let bytes = code_only.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0;
-
-    while i < n {
-        if let Some(mut cur) = match_pub_vis(code_only, i) {
-            while let Some((kw, next)) = read_ident(code_only, cur) {
-                if types_and_traits_only {
-                    if matches!(kw, "unsafe" | "auto") {
-                        let ws = skip_ws(bytes, next);
-                        if ws > next {
-                            cur = ws;
-                            continue;
-                        }
-                    }
-                    if matches!(kw, "struct" | "enum" | "trait" | "type") {
-                        let ws = skip_ws(bytes, next);
-                        if ws > next
-                            && let Some((name, _)) = read_ident(code_only, ws)
-                        {
-                            out.push((i, name.to_string()));
-                        }
-                    }
-                    break;
-                } else {
-                    if matches!(kw, "unsafe" | "auto" | "const" | "async") {
-                        let ws = skip_ws(bytes, next);
-                        if ws > next {
-                            cur = ws;
-                            continue;
-                        }
-                    }
-                    if kw == "extern" {
-                        let mut ws = skip_ws(bytes, next);
-                        if ws > next {
-                            if let Some(after_lit) = advance_past_literal(code_only, ws) {
-                                ws = skip_ws(bytes, after_lit);
-                            }
-                            cur = ws;
-                            continue;
-                        }
-                    }
-                    if matches!(
-                        kw,
-                        "struct" | "enum" | "trait" | "type" | "fn" | "const" | "static"
-                    ) {
-                        let ws = skip_ws(bytes, next);
-                        if ws > next
-                            && let Some((name, _)) = read_ident(code_only, ws)
-                        {
-                            out.push((i, name.to_string()));
-                        }
-                    }
-                    break;
-                }
-            }
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-
-    out
-}
-
-/// Returns violations for any public item declaration whose identifier hits `banned_tokens`.
-pub fn find_banned_public_decls(
-    code_only: &str,
-    rel_path: &str,
-    banned_tokens: &[&str],
-    label: &str,
-) -> Vec<String> {
-    let mut violations = Vec::new();
-    for (offset, name) in find_pub_items(code_only, false) {
-        let lineno = line_number_at(code_only, offset);
-        let toks = split_ident_tokens(&name);
-        let hits: Vec<&str> = toks
-            .iter()
-            .filter_map(|t| banned_tokens.iter().copied().find(|&b| b == t.as_str()))
-            .collect();
-        if !hits.is_empty() {
-            violations.push(format!(
-                "{label} (banned legacy token {}): {rel_path}:{lineno}: disallowed public declaration `{name}`",
-                hits.join(", ")
-            ));
-        }
-    }
-    violations
-}
-
-/// Returns `(prod_files, prod_loc, combined_non_test_code)` for a Rust crate `src/` directory.
-pub fn scan_crate_prod_stats(src_dir: &Path, skip_names: &[&str]) -> (usize, usize, String) {
-    if !src_dir.is_dir() {
-        return (0, 0, String::new());
-    }
-    let mut files = 0usize;
-    let mut prod_loc = 0usize;
-    let mut chunks = Vec::new();
-    for rs_file in walk_rs_files(src_dir) {
-        if is_test_path(&rs_file) {
-            continue;
-        }
-        if let Some(name) = rs_file.file_name().and_then(|n| n.to_str())
-            && skip_names.contains(&name)
-        {
-            continue;
-        }
-        let raw = fs::read_to_string(&rs_file).expect("read rs file");
-        let lines: Vec<&str> = raw.lines().collect();
-        files += 1;
-        prod_loc += strip_cfg_test_tail(&lines).len();
-        chunks.push(extract_non_test_code(&raw));
-    }
-    (files, prod_loc, chunks.join("\n"))
 }

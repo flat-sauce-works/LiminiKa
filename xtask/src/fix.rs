@@ -587,7 +587,8 @@ pub fn run_fix(root: &Path, mode: FixMode) -> Result<FixSummary, String> {
                 eprintln!("{w}");
             }
             println!(
-                "xtask --fix completed: scanned={} hygiene_updated={} spdx_skipped={} rustfmt_passes={} clang_format_updated={}.",
+                "xtask --fix completed: scanned={} hygiene_updated={} spdx_skipped={} \
+                 rustfmt_passes={} clang_format_updated={}.",
                 summary.scanned, summary.modified, summary.skipped_spdx, rust_runs, cpp_updates
             );
         }
