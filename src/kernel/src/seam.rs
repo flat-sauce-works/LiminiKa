@@ -50,8 +50,8 @@
 //! .unwrap();
 //! let verified: SeamLink<VerifiedLink> = match_verified(&a, &b, &policy).unwrap();
 //! assert_eq!(take_action(&verified), 0b0000_1100);
-//! assert!(verified.mint_action_clearance().is_some());
-//! assert!(verified.mint_commit_clearance().is_some());
+//! assert!(verified.mint_action_clearance(&policy).is_some());
+//! assert!(verified.mint_commit_clearance(&policy).is_some());
 //!
 //! let p1 = a.abstract_upward(&mut budget, 1).unwrap();
 //! let p2 = b.abstract_upward(&mut budget, 1).unwrap();
@@ -59,9 +59,9 @@
 //! let synth = echo.synthesize_predicted(&mut budget, 1).unwrap();
 //! let bridged = match_bridged(&a, &synth, &policy).unwrap();
 //! let promoted = bridged.verify(64, &policy).unwrap();
-//! assert!(promoted.mint_action_clearance().is_some());
+//! assert!(promoted.mint_action_clearance(&policy).is_some());
 //! // Synthesized Predicted cuts carry UNTRUSTED_IN and EPHEMERAL -> Commit stays refused.
-//! assert!(promoted.mint_commit_clearance().is_none());
+//! assert!(promoted.mint_commit_clearance(&policy).is_none());
 //! ```
 //!
 //! 1. `Predicted x Predicted` ([`LatentEcho`]) cannot grant action clearance (`E0599`):
@@ -81,8 +81,9 @@
 //!     .unwrap()
 //!     .abstract_upward(&mut budget, 1)
 //!     .unwrap();
-//! let echo = match_latent_echo(&p1, &p2, &SeamPolicy::with_egress_triad()).unwrap();
-//! let _ = echo.mint_action_clearance();
+//! let policy = SeamPolicy::with_egress_triad();
+//! let echo = match_latent_echo(&p1, &p2, &policy).unwrap();
+//! let _ = echo.mint_action_clearance(&policy);
 //! ```
 //!
 //! 2. `Predicted x Predicted` ([`LatentEcho`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
@@ -133,9 +134,10 @@ use core::mem::size_of;
 
 use liminika_liminal::{
     Action, Actual, Clearance, Commit, Indivisible, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity, PolicyTag, Predicted, Q7_MAX,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
-    TagClause, eval_tag_clauses, propagate_upward, restrict_blocks_egress,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity, PolicyEvalReport, PolicyTag,
+    Predicted, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_UPWARD_TAINT_MASK, TagClause, eval_tag_clauses, propagate_upward,
+    restrict_blocks_egress,
 };
 
 use crate::bound::StepBudget;
@@ -536,11 +538,18 @@ impl SeamPolicy {
         }
     }
 
+    /// Evaluates tag clauses over `combined_tags`, returning an unforgeable [`PolicyEvalReport`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn eval(&self, combined_tags: PolicyTag) -> PolicyEvalReport {
+        eval_tag_clauses(combined_tags, &self.tag_clauses)
+    }
+
     /// Evaluates tag clauses over the combined tag union of two cut faces.
     #[inline(always)]
     #[must_use]
     pub const fn is_vetoed(&self, combined_tags: PolicyTag) -> bool {
-        eval_tag_clauses(combined_tags, &self.tag_clauses) != 0
+        self.eval(combined_tags).is_vetoed()
     }
 }
 
@@ -617,23 +626,50 @@ impl<M: SeamMode> SeamLink<M> {
 }
 
 impl SeamLink<VerifiedLink> {
-    /// Grants ephemeral [`Clearance<Action, SeamMatchInfo>`] after verifying confinement rails
-    /// (returns `None` when `LOCAL_ONLY | NO_EGRESS` conflicts with `EGRESS_SINK`).
-    #[inline]
-    #[must_use]
-    pub fn mint_action_clearance(&self) -> Option<Clearance<Action, SeamMatchInfo>> {
-        Clearance::<Action, _>::grant_if(!has_egress_conflict(self.info), self.info)
+    #[inline(always)]
+    fn mint_action_with_report(
+        &self,
+        report: &PolicyEvalReport,
+    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+        let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
+            && !has_egress_conflict(self.info);
+        Clearance::<Action, _>::mint_verified(report, gate_open, self.info)
     }
 
-    /// Grants persistent [`Clearance<Commit, SeamMatchInfo>`] ONLY when clean of
-    /// `POLICY_TAG_UNTRUSTED_IN` and `RESTRICT_EPHEMERAL` taint (and free of egress conflict).
-    #[inline]
-    #[must_use]
-    pub fn mint_commit_clearance(&self) -> Option<Clearance<Commit, SeamMatchInfo>> {
-        let clean = !self.info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
+    #[inline(always)]
+    fn mint_commit_with_report(
+        &self,
+        report: &PolicyEvalReport,
+    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+        let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
+            && !self.info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
             && (self.info.combined_restrict & RESTRICT_EPHEMERAL) == 0
             && !has_egress_conflict(self.info);
-        Clearance::<Commit, _>::grant_if(clean, self.info)
+        Clearance::<Commit, _>::mint_verified(report, gate_open, self.info)
+    }
+
+    /// Grants ephemeral [`Clearance<Action, SeamMatchInfo>`] after evaluating `policy` into a
+    /// [`PolicyEvalReport`] proof witness and verifying confinement rails.
+    #[inline]
+    #[must_use]
+    pub fn mint_action_clearance(
+        &self,
+        policy: &SeamPolicy,
+    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+        let report = policy.eval(self.info.combined_tags);
+        self.mint_action_with_report(&report)
+    }
+
+    /// Grants persistent [`Clearance<Commit, SeamMatchInfo>`] ONLY when `policy` clears
+    /// `combined_tags`, `UNTRUSTED_IN` and `EPHEMERAL` are absent, and no egress conflict exists.
+    #[inline]
+    #[must_use]
+    pub fn mint_commit_clearance(
+        &self,
+        policy: &SeamPolicy,
+    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+        let report = policy.eval(self.info.combined_tags);
+        self.mint_commit_with_report(&report)
     }
 }
 
@@ -901,7 +937,8 @@ pub fn resolve_seams(
                 && let Some(overlap_mask) = a.shape.overlap(b.shape)
             {
                 let combined_tags = a.policy_tag.union(b.policy_tag);
-                if policy.is_vetoed(combined_tags) {
+                let report = policy.eval(combined_tags);
+                if report.is_vetoed() {
                     res.vetoed_pairs = res.vetoed_pairs.saturating_add(1);
                 } else {
                     let info = build_match_info(&a, &b, overlap_mask, combined_tags);
@@ -910,10 +947,10 @@ pub fn resolve_seams(
                     if a_act && b_act {
                         res.verified_count = res.verified_count.saturating_add(1);
                         let link = SeamLink::<VerifiedLink>::from_info(info);
-                        if link.mint_action_clearance().is_some() {
+                        if link.mint_action_with_report(&report).is_some() {
                             res.action_clearances = res.action_clearances.saturating_add(1);
                         }
-                        if link.mint_commit_clearance().is_some() {
+                        if link.mint_commit_with_report(&report).is_some() {
                             res.commit_clearances = res.commit_clearances.saturating_add(1);
                         }
                     } else if a_act || b_act {

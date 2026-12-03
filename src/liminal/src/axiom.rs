@@ -5,12 +5,16 @@
 //! [`Indivisible`] carrier, and graded [`Clearance`] witnesses.
 //!
 //! A value starts [`Indivisible`] (before any contact). An observed [`Lacuna`] reading turns it
-//! into an [`Observed`] [`Clearance`]. Higher levels ([`Action`], [`Commit`]) are granted only by
-//! an explicit gate verdict ([`Clearance::grant_if`]) and can only ever be relaxed downward
+//! into an [`Observed`] [`Clearance`]. Higher levels ([`Action`], [`Commit`]) require both an
+//! unforgeable clear [`crate::policy::PolicyEvalReport`] proof witness and an open gate verdict
+//! ([`Clearance::mint_verified`]), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
 //! ```
-//! use liminika_liminal::{Action, Clearance, Commit, Indivisible, Lacuna, Observed};
+//! use liminika_liminal::{
+//!     Action, Clearance, Commit, Indivisible, Lacuna, MAX_TAG_CLAUSES, Observed, PolicyTag,
+//!     TagClause, eval_tag_clauses,
+//! };
 //!
 //! let lacuna = Lacuna::from_q7(true, 0, 4);
 //! assert_eq!(lacuna, Lacuna::Interior);
@@ -20,11 +24,15 @@
 //! };
 //! assert_eq!(*observed.as_ref(), 7);
 //!
-//! let commit = Clearance::<Commit, u32>::grant_if(true, 7).unwrap();
+//! let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+//! clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+//! let report = eval_tag_clauses(PolicyTag::NONE, &clauses);
+//!
+//! let commit = Clearance::<Commit, u32>::mint_verified(&report, true, 7).unwrap();
 //! let action: Clearance<Action, u32> = commit.relax();
 //! let seen: Clearance<Observed, u32> = action.relax();
 //! assert_eq!(seen.into_inner(), 7);
-//! assert!(Clearance::<Action, u32>::grant_if(false, 7).is_none());
+//! assert!(Clearance::<Action, u32>::mint_verified(&report, false, 7).is_none());
 //! ```
 //!
 //! 1. An [`Indivisible`] cannot stand in for a [`Clearance`] (`E0308`):
@@ -49,8 +57,12 @@
 //! 3. [`Action`] cannot be promoted to [`Commit`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_liminal::{Action, Clearance, Commit};
-//! let action = Clearance::<Action, u8>::grant_if(true, 1).unwrap();
+//! use liminika_liminal::{
+//!     Action, Clearance, Commit, MAX_TAG_CLAUSES, PolicyTag, TagClause, eval_tag_clauses,
+//! };
+//! let clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+//! let report = eval_tag_clauses(PolicyTag::NONE, &clauses);
+//! let action = Clearance::<Action, u8>::mint_verified(&report, true, 1).unwrap();
 //! let _up: Clearance<Commit, u8> = action.relax();
 //! ```
 //!
@@ -85,6 +97,32 @@
 //! fn needs_actual(_: Face<Actual>) {}
 //! needs_actual(Face::<Predicted>(PhantomData));
 //! ```
+//!
+//! 7. Downstream code cannot forge [`crate::policy::PolicyEvalReport`] via struct literal (`E0451`):
+//!
+//! ```compile_fail,E0451
+//! use liminika_liminal::PolicyEvalReport;
+//! let _forged = PolicyEvalReport {
+//!     clause_violation_mask: 0,
+//!     violated_member_mask: 0,
+//!     tag_violation_mask: 0,
+//!     active_tag_mask: 0,
+//!     violation_count: 0,
+//!     status: 1,
+//! };
+//! ```
+//!
+//! 8. Downstream code cannot mutate a vetoed [`crate::policy::PolicyEvalReport`] (`E0616`):
+//!
+//! ```compile_fail,E0616
+//! use liminika_liminal::{
+//!     MAX_TAG_CLAUSES, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PolicyTag, TagClause, eval_tag_clauses,
+//! };
+//! let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+//! clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+//! let mut report = eval_tag_clauses(PolicyTag::new(POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK), &clauses);
+//! report.status = 1;
+//! ```
 
 use core::marker::PhantomData;
 
@@ -92,6 +130,7 @@ use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, Q7_FAULT_BIT,
 };
+use crate::policy::PolicyEvalReport;
 
 mod sealed {
     pub trait Sealed {}
@@ -338,30 +377,42 @@ impl<L: Level, T> Clearance<L, T> {
 }
 
 impl<T> Clearance<Action, T> {
-    /// Grants [`Action`] clearance only when the caller's gate verdict `open` is `true`.
+    /// Grants [`Action`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Call sites are confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// resolution by an `xtask` gate.
     #[inline(always)]
     #[must_use]
-    pub fn grant_if(open: bool, value: T) -> Option<Self> {
-        if open { Some(Self::raw(value)) } else { None }
+    pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw(value))
+        } else {
+            None
+        }
     }
 }
 
 impl<T> Clearance<Commit, T> {
-    /// Grants [`Commit`] clearance only when the caller's gate verdict `open` is `true`.
+    /// Grants [`Commit`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Call sites are confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// resolution by an `xtask` gate.
     #[inline(always)]
     #[must_use]
-    pub fn grant_if(open: bool, value: T) -> Option<Self> {
-        if open { Some(Self::raw(value)) } else { None }
+    pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw(value))
+        } else {
+            None
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::invariants::{MAX_TAG_CLAUSES, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK};
+    use crate::policy::{PolicyTag, TagClause, eval_tag_clauses};
 
     #[test]
     fn lacuna_classification_fault_isolation_and_codes() {
@@ -377,17 +428,36 @@ mod tests {
     }
 
     #[test]
-    fn contact_and_downward_relaxation_preserve_the_value() {
+    fn contact_proof_gating_and_downward_relaxation_preserve_invariants() {
         assert!(Indivisible::new(1u8).imprint(Lacuna::Unobserved).is_err());
         assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
         let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
         assert_eq!(*obs.as_ref(), 9);
 
-        let commit = Clearance::<Commit, u8>::grant_if(true, 5).unwrap();
+        let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
+        clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+        // Unverified and vetoed reports must never mint Action or Commit clearances.
+        let unverified = PolicyEvalReport::unverified();
+        assert!(Clearance::<Action, u8>::mint_verified(&unverified, true, 5).is_none());
+        assert!(Clearance::<Commit, u8>::mint_verified(&unverified, true, 5).is_none());
+
+        let vetoed = eval_tag_clauses(
+            PolicyTag::new(POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK),
+            &clauses,
+        );
+        assert!(vetoed.is_vetoed() && !vetoed.is_clear());
+        assert!(Clearance::<Action, u8>::mint_verified(&vetoed, true, 5).is_none());
+        assert!(Clearance::<Commit, u8>::mint_verified(&vetoed, true, 5).is_none());
+
+        // Clear report mints only when gate_open is true; relaxation is strictly downward.
+        let clear = eval_tag_clauses(PolicyTag::NONE, &clauses);
+        assert!(clear.is_clear());
+        let commit = Clearance::<Commit, u8>::mint_verified(&clear, true, 5).unwrap();
         let action: Clearance<Action, u8> = commit.relax();
         let seen: Clearance<Observed, u8> = commit.relax();
         assert_eq!(action.into_inner(), seen.into_inner());
-        assert!(Clearance::<Commit, u8>::grant_if(false, 5).is_none());
+        assert!(Clearance::<Commit, u8>::mint_verified(&clear, false, 5).is_none());
         assert_eq!(Commit::code(), CLEARANCE_CODE_COMMIT);
     }
 }

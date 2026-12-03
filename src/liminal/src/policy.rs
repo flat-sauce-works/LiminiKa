@@ -7,9 +7,10 @@
 use core::mem::size_of;
 
 use crate::invariants::{
-    MAX_TAG_CLAUSES, POD_SIZE_POLICY_CLAUSE, POD_SIZE_POLICY_EVAL_REPORT, POD_SIZE_TAG_CLAUSE,
-    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    RESTRICT_UPWARD_TAINT_MASK,
+    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POD_SIZE_POLICY_CLAUSE,
+    POD_SIZE_POLICY_EVAL_REPORT, POD_SIZE_TAG_CLAUSE, POLICY_STATUS_CLEAR,
+    POLICY_STATUS_UNVERIFIED, POLICY_STATUS_VETOED, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
 };
 
 /// Monotonically unions `child_restrict` into `parent_restrict`, retaining only upward-taintable
@@ -181,48 +182,184 @@ impl TagClause {
     }
 }
 
-/// Portable 8-byte (`#[repr(C)]`) clause evaluation outcome.
+/// Portable 8-byte (`#[repr(C)]`, zero implicit padding) sealed clause evaluation outcome.
+///
+/// All members are private and `Default` is intentionally absent so downstream crates can neither
+/// forge nor mutate a clear report; only [`eval_tag_clauses`] and [`eval_policy_masked`] can
+/// produce a report satisfying [`Self::is_clear`].
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PolicyEvalReport {
-    /// Bitmask of violated member-mask clauses.
-    pub clause_violation_mask: u16,
-    /// Union of active members participating in violated member-mask clauses.
-    pub violated_member_mask: u16,
-    /// Bitmask of violated tag clauses.
-    pub tag_violation_mask: u8,
-    /// Collapsed active [`PolicyTag`] union observed across the wiring.
-    pub active_tag_mask: u8,
-    /// Total number of fired clauses.
-    pub violation_count: u8,
-    /// `1` if any member-mask or tag clause fired, `0` otherwise.
-    pub vetoed: u8,
+    clause_violation_mask: u16,
+    violated_member_mask: u16,
+    tag_violation_mask: u8,
+    active_tag_mask: u8,
+    violation_count: u8,
+    status: u8,
 }
 
 impl PolicyEvalReport {
+    /// Returns an unverified fail-closed placeholder (`is_vetoed() == false`, `is_clear() == false`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn unverified() -> Self {
+        Self::unverified_with_tags(PolicyTag::NONE)
+    }
+
+    /// Returns an unverified placeholder preserving observed `active_tags` (`is_clear() == false`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn unverified_with_tags(active_tags: PolicyTag) -> Self {
+        Self {
+            clause_violation_mask: 0,
+            violated_member_mask: 0,
+            tag_violation_mask: 0,
+            active_tag_mask: active_tags.raw(),
+            violation_count: 0,
+            status: POLICY_STATUS_UNVERIFIED,
+        }
+    }
+
+    /// Returns the bitmask of violated member-mask clauses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn clause_violation_mask(self) -> u16 {
+        self.clause_violation_mask
+    }
+
+    /// Returns the union of active members participating in violated member-mask clauses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn violated_member_mask(self) -> u16 {
+        self.violated_member_mask
+    }
+
+    /// Returns the bitmask of violated tag clauses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn tag_violation_mask(self) -> u8 {
+        self.tag_violation_mask
+    }
+
+    /// Returns the collapsed active [`PolicyTag`] union evaluated for this report.
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_tag_mask(self) -> u8 {
+        self.active_tag_mask
+    }
+
+    /// Returns the total count of fired clauses.
+    #[inline(always)]
+    #[must_use]
+    pub const fn violation_count(self) -> u8 {
+        self.violation_count
+    }
+
+    /// Returns `true` iff this report came from a policy evaluator with zero clause violations.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_clear(self) -> bool {
+        self.status == POLICY_STATUS_CLEAR
+    }
+
     /// Returns `true` when at least one clause vetoed the candidate wiring.
     #[inline(always)]
     #[must_use]
     pub const fn is_vetoed(self) -> bool {
-        self.vetoed != 0
+        self.status == POLICY_STATUS_VETOED
     }
 }
 
-/// Evaluates all tag-union [`TagClause`] entries against `active_tags`, returning a violation mask.
+/// Evaluates all tag-union [`TagClause`] entries against `active_tags`, returning an unforgeable
+/// [`PolicyEvalReport`] proof witness.
 #[inline(always)]
 #[must_use]
 pub const fn eval_tag_clauses(
     active_tags: PolicyTag,
     clauses: &[TagClause; MAX_TAG_CLAUSES],
-) -> u8 {
+) -> PolicyEvalReport {
     let raw = active_tags.raw();
-    let mut violation_mask = 0u8;
+    let mut tag_violation_mask = 0u8;
     let mut i = 0usize;
     while i < MAX_TAG_CLAUSES {
-        violation_mask |= (clauses[i].matches(raw) as u8) << i;
+        tag_violation_mask |= (clauses[i].matches(raw) as u8) << i;
         i += 1;
     }
-    violation_mask
+    let violation_count = tag_violation_mask.count_ones() as u8;
+    let status = if tag_violation_mask != 0 {
+        POLICY_STATUS_VETOED
+    } else {
+        POLICY_STATUS_CLEAR
+    };
+    PolicyEvalReport {
+        clause_violation_mask: 0,
+        violated_member_mask: 0,
+        tag_violation_mask,
+        active_tag_mask: raw,
+        violation_count,
+        status,
+    }
+}
+
+/// Evaluates enabled member-mask and tag-union clauses sparsely over `wiring` plus
+/// `turn_taint_tags`, returning an unforgeable [`PolicyEvalReport`].
+#[inline(always)]
+#[must_use]
+pub const fn eval_policy_masked(
+    wiring: u16,
+    eff_tags: &[PolicyTag; MAX_PORTS],
+    turn_taint_tags: PolicyTag,
+    policy_clauses: &[PolicyClause; MAX_POLICY_CLAUSES],
+    tag_clauses: &[TagClause; MAX_TAG_CLAUSES],
+    active_masks: (u16, u8),
+) -> PolicyEvalReport {
+    let mut active_tag_bits = turn_taint_tags.raw();
+    let mut w = wiring;
+    while w != 0 {
+        let i = w.trailing_zeros() as usize;
+        w &= w - 1;
+        active_tag_bits |= eff_tags[i].raw();
+    }
+
+    let mut clause_violation_mask = 0u16;
+    let mut violated_member_mask = 0u16;
+    let mut pm = active_masks.0;
+    while pm != 0 {
+        let i = pm.trailing_zeros() as usize;
+        pm &= pm - 1;
+        let cl = policy_clauses[i];
+        if cl.matches(wiring) {
+            clause_violation_mask |= 1u16 << i;
+            violated_member_mask |= cl.watch_mask & wiring;
+        }
+    }
+
+    let mut tag_violation_mask = 0u8;
+    let mut tm = active_masks.1;
+    while tm != 0 {
+        let t = tm.trailing_zeros() as usize;
+        tm &= tm - 1;
+        if tag_clauses[t].matches(active_tag_bits) {
+            tag_violation_mask |= 1u8 << t;
+        }
+    }
+
+    let violation_count =
+        (clause_violation_mask.count_ones() + tag_violation_mask.count_ones()) as u8;
+    let status = if (clause_violation_mask != 0) | (tag_violation_mask != 0) {
+        POLICY_STATUS_VETOED
+    } else {
+        POLICY_STATUS_CLEAR
+    };
+
+    PolicyEvalReport {
+        clause_violation_mask,
+        violated_member_mask,
+        tag_violation_mask,
+        active_tag_mask: active_tag_bits,
+        violation_count,
+        status,
+    }
 }
 
 const _: () = {
@@ -248,7 +385,7 @@ mod tests {
         assert_eq!(offset_of!(TagClause, bad_pattern), 1);
         assert_eq!(offset_of!(PolicyEvalReport, violated_member_mask), 2);
         assert_eq!(offset_of!(PolicyEvalReport, tag_violation_mask), 4);
-        assert_eq!(offset_of!(PolicyEvalReport, vetoed), 7);
+        assert_eq!(offset_of!(PolicyEvalReport, status), 7);
     }
 
     #[test]
@@ -261,17 +398,25 @@ mod tests {
 
     #[test]
     fn tainted_egress_triad_and_prerequisite_clauses_are_order_invariant() {
+        let unverified = PolicyEvalReport::unverified();
+        assert!(!unverified.is_vetoed());
+        assert!(!unverified.is_clear());
+
         let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
         clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
         clauses[1] = TagClause::require_any_of(POLICY_TAG_DESTRUCTIVE, POLICY_TAG_APPROVAL_GATE);
         let ok = PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN);
-        assert_eq!(eval_tag_clauses(ok, &clauses), 0);
+        let rep_ok = eval_tag_clauses(ok, &clauses);
+        assert!(rep_ok.is_clear() && !rep_ok.is_vetoed() && rep_ok.tag_violation_mask() == 0);
         let triad = ok.union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
-        assert_eq!(eval_tag_clauses(triad, &clauses), 1);
+        let rep_triad = eval_tag_clauses(triad, &clauses);
+        assert!(rep_triad.is_vetoed() && !rep_triad.is_clear());
+        assert_eq!(rep_triad.tag_violation_mask(), 1);
         let destructive = PolicyTag::new(POLICY_TAG_DESTRUCTIVE);
-        assert_eq!(eval_tag_clauses(destructive, &clauses), 2);
+        let rep_dest = eval_tag_clauses(destructive, &clauses);
+        assert!(rep_dest.is_vetoed() && rep_dest.tag_violation_mask() == 2);
         let approved = destructive.union(PolicyTag::new(POLICY_TAG_APPROVAL_GATE));
-        assert_eq!(eval_tag_clauses(approved, &clauses), 0);
+        assert!(eval_tag_clauses(approved, &clauses).is_clear());
         assert!(PolicyClause::forbid_all(0b101).matches(0b111));
         assert!(!PolicyClause::disabled().matches(u16::MAX));
         assert!(PolicyClause::forbid_all(0b101).is_valid());

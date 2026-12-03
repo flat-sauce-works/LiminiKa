@@ -107,6 +107,15 @@ pub const CLEARANCE_CODE_ACTION: u8 = 2;
 /// Two-bit clearance code `3`: persistent commit clearance (`Commit`).
 pub const CLEARANCE_CODE_COMMIT: u8 = 3;
 
+/// `PolicyEvalReport` status `0`: unverified placeholder (`is_vetoed() == false`, `is_clear() == false`).
+pub const POLICY_STATUS_UNVERIFIED: u8 = 0;
+
+/// `PolicyEvalReport` status `1`: evaluated with zero clause violations (`is_clear() == true`).
+pub const POLICY_STATUS_CLEAR: u8 = 1;
+
+/// `PolicyEvalReport` status `2`: evaluated with one or more clause violations (`is_vetoed() == true`).
+pub const POLICY_STATUS_VETOED: u8 = 2;
+
 // ===================================================================
 // 4. PolicyTag (8-Bit) & Restriction (5-Bit) Masks
 // ===================================================================

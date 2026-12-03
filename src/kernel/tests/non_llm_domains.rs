@@ -292,10 +292,10 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let verified = bridged.verify(64, &policy).unwrap();
 
     // Action clearance succeeds (ephemeral alert/mitigation authorized)...
-    let action_clearance = verified.mint_action_clearance();
+    let action_clearance = verified.mint_action_clearance(&policy);
     assert!(action_clearance.is_some());
     assert_eq!(action_clearance.unwrap().as_ref().left_domain, 2);
 
     // ...while Commit clearance stays strictly REFUSED because sensors carry UNTRUSTED_IN + EPHEMERAL!
-    assert!(verified.mint_commit_clearance().is_none());
+    assert!(verified.mint_commit_clearance(&policy).is_none());
 }

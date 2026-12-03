@@ -326,8 +326,8 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
 
     // Explicit verification grants Action clearance while Commit stays refused (UNTRUSTED_IN).
     let verified = hit.link.verify(64, &policy).unwrap();
-    assert!(verified.mint_action_clearance().is_some());
-    assert!(verified.mint_commit_clearance().is_none());
+    assert!(verified.mint_action_clearance(&policy).is_some());
+    assert!(verified.mint_commit_clearance(&policy).is_none());
 
     // Expiration proof: a hypothesis left unattended decays to 0 and never false-triggers later.
     assert!(horizon.retain_predicted(synth, 10));

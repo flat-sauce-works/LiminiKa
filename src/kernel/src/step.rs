@@ -350,7 +350,7 @@ pub fn step_kernel(
             pulse.active_lane_mask = ensemble.active_lane_mask;
             pulse.primary_lane = ensemble.primary_lane;
             pulse.ensemble_k = ensemble.ensemble_k;
-            pulse.active_tag_mask = ensemble.policy_report.active_tag_mask;
+            pulse.active_tag_mask = ensemble.policy_report.active_tag_mask();
             pulse.taint_restrict_mask = turn_restrict_bits;
             pulse.state_code = if any_observed {
                 pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED)
@@ -468,14 +468,14 @@ pub fn step_kernel(
     pulse.source_port_mask = active_mask;
     pulse.selected_port_mask = ensemble.drop_res.resolved_mask;
     pulse.dropped_port_mask = ensemble.drop_res.dropped_mask;
-    pulse.vetoed_clause_mask = ensemble.policy_report.clause_violation_mask;
+    pulse.vetoed_clause_mask = ensemble.policy_report.clause_violation_mask();
     pulse.pressure_q15 = peak_pressure_q15.min(Q15_UNIT);
     pulse.pressure_delta_q15 = pressure_delta_q15;
     pulse.active_lane_mask = ensemble.active_lane_mask;
     pulse.primary_lane = ensemble.primary_lane;
     pulse.ensemble_k = ensemble.ensemble_k;
-    pulse.tag_violation_mask = ensemble.policy_report.tag_violation_mask;
-    pulse.active_tag_mask = ensemble.policy_report.active_tag_mask;
+    pulse.tag_violation_mask = ensemble.policy_report.tag_violation_mask();
+    pulse.active_tag_mask = ensemble.policy_report.active_tag_mask();
     pulse.taint_restrict_mask = turn_restrict_bits;
     pulse.state_code = pack_pulse_state(lacuna_code, clearance_code);
     pulse.trigger_code = trigger_code;

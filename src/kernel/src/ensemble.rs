@@ -9,7 +9,7 @@
 
 use liminika_liminal::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, PolicyEvalReport,
-    PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, restrict_blocks_egress,
+    PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, eval_policy_masked, restrict_blocks_egress,
 };
 
 use crate::invariants::{LANE_FLAG_BYPASS_OK, MAX_ENSEMBLE_K, MAX_LANES, NO_LANE_SELECTED};
@@ -62,50 +62,14 @@ impl ActiveClauseMasks {
         eff_tags: &[PolicyTag; MAX_PORTS],
         turn_taint_tags: PolicyTag,
     ) -> PolicyEvalReport {
-        let mut active_tag_bits = turn_taint_tags.raw();
-        let mut w = wiring;
-        while w != 0 {
-            let i = w.trailing_zeros() as usize;
-            w &= w - 1;
-            active_tag_bits |= eff_tags[i].raw();
-        }
-
-        let mut clause_violation_mask = 0u16;
-        let mut violated_member_mask = 0u16;
-        let mut pm = self.policy_mask;
-        while pm != 0 {
-            let i = pm.trailing_zeros() as usize;
-            pm &= pm - 1;
-            let cl = topology.policy_clauses[i];
-            if (wiring & cl.watch_mask) == cl.bad_pattern {
-                clause_violation_mask |= 1u16 << i;
-                violated_member_mask |= cl.watch_mask & wiring;
-            }
-        }
-
-        let mut tag_violation_mask = 0u8;
-        let mut tm = self.tag_mask;
-        while tm != 0 {
-            let t = tm.trailing_zeros() as usize;
-            tm &= tm - 1;
-            let tc = topology.tag_clauses[t];
-            if (active_tag_bits & tc.watch_mask) == tc.bad_pattern {
-                tag_violation_mask |= 1u8 << t;
-            }
-        }
-
-        let violation_count =
-            (clause_violation_mask.count_ones() + tag_violation_mask.count_ones()) as u8;
-        let vetoed = ((clause_violation_mask != 0) | (tag_violation_mask != 0)) as u8;
-
-        PolicyEvalReport {
-            clause_violation_mask,
-            violated_member_mask,
-            tag_violation_mask,
-            active_tag_mask: active_tag_bits,
-            violation_count,
-            vetoed,
-        }
+        eval_policy_masked(
+            wiring,
+            eff_tags,
+            turn_taint_tags,
+            &topology.policy_clauses,
+            &topology.tag_clauses,
+            (self.policy_mask, self.tag_mask),
+        )
     }
 }
 
@@ -165,14 +129,7 @@ impl EnsembleSelection {
                 egress_blocked_mask: 0,
                 feasible: false,
             },
-            policy_report: PolicyEvalReport {
-                clause_violation_mask: 0,
-                violated_member_mask: 0,
-                tag_violation_mask: 0,
-                active_tag_mask: 0,
-                violation_count: 0,
-                vetoed: 0,
-            },
+            policy_report: PolicyEvalReport::unverified(),
             bypass_ok: false,
             union_vetoed: false,
         }
@@ -321,14 +278,7 @@ pub const fn select_safe_ensemble(
     // Greedy selection by descending score (fixed `<= 8` lanes, deterministic tie-break by index).
     let mut visited_mask = 0u8;
     let mut union_wiring = 0u16;
-    let mut last_report = PolicyEvalReport {
-        clause_violation_mask: 0,
-        violated_member_mask: 0,
-        tag_violation_mask: 0,
-        active_tag_mask: ctx.turn_taint_tags.raw(),
-        violation_count: 0,
-        vetoed: 0,
-    };
+    let mut last_report = PolicyEvalReport::unverified_with_tags(ctx.turn_taint_tags);
 
     let mut step = 0usize;
     while step < lane_cnt && sel.ensemble_k < cap_k {

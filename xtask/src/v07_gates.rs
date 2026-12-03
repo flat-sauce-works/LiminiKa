@@ -25,7 +25,7 @@ pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core
 /// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`, `Lv.1`, and `Lv.2`).
 pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
 
-/// Files permitted to define or call `Clearance::grant_if` in production code (`Lv.0` axiom
+/// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
 /// definition and `Lv.1` seam resolution gate only).
 pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] =
     &["src/liminal/src/axiom.rs", "src/kernel/src/seam.rs"];
@@ -346,16 +346,16 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
     violations
 }
 
-/// Confines production calls to `Clearance::grant_if` strictly to `ALLOWED_CLEARANCE_GRANT_FILES`
-/// so downstream modules cannot bypass seam verification to mint `Action` or `Commit` clearances.
+/// Confines production calls to `Clearance::mint_verified` strictly to
+/// `ALLOWED_CLEARANCE_GRANT_FILES` so downstream modules cannot bypass seam verification.
 pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
     for (offset, ident) in iter_idents(&code_only) {
-        if ident == "grant_if" {
+        if ident == "mint_verified" {
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
-                "Clearance confinement gate: {rel_path}:{lineno}: `grant_if` is confined to \
+                "Clearance confinement gate: {rel_path}:{lineno}: `mint_verified` is confined to \
                  `src/liminal/src/axiom.rs` and `src/kernel/src/seam.rs`"
             ));
         }
@@ -975,8 +975,11 @@ mod tests {
         let good_forbid = "#![forbid(unsafe_code)]\npub fn f() {}\n";
         assert!(scan_disallowed_unsafe_in_source(good_forbid, "src/core/src/lib.rs").is_empty());
 
-        let bad_grant =
-            "pub fn forge(v: u8) { let _ = Clearance::<Action, _>::grant_if(true, v); }\n";
+        let bad_grant = concat!(
+            "pub fn forge(r: &PolicyEvalReport, v: u8) {\n",
+            "    let _ = Clearance::<Action, _>::mint_verified(r, true, v);\n",
+            "}\n",
+        );
         let ghits =
             scan_disallowed_clearance_grant_in_source(bad_grant, "src/core/src/trace_bank.rs");
         assert!(
