@@ -1,8 +1,8 @@
 // name: examples/candle_eval/src/bin/v07_ministral_bench.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 3B-3 `Ministral-3-3B` (on-the-fly `Q4_K`) cross-model EN / ExtEN / JA showdown against
-//! `v0.6.0` baselines in a single RTX 4070 model load (`#![forbid(unsafe_code)]`).
+//! Cross-model `Ministral-3-3B` (on-the-fly `Q4_K`) EN / ExtEN / JA evaluation harness in a
+//! single RTX 4070 model load (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
 
@@ -977,7 +977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Phase 3B-3 Cross-Model Showdown (Ministral-3-3B Q4_K)");
+    println!("LiminiKa v0.7.0 Cross-Model Evaluation (Ministral-3-3B Q4_K)");
     println!("========================================================================");
     let (_, vram0_u, _) = vram_load_q15();
     let t_load = Instant::now();
@@ -1129,7 +1129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =======================================================================
     // 2. EN Suite (Axis 1 8-Turn, Axis 2 OOD, Axis 3 Guard, Axis 4 Partition)
     // =======================================================================
-    println!("\n=== [EN SUITE] Ministral-3-3B vs v0.6.0 Baselines ===");
+    println!("\n=== [EN SUITE] Ministral-3-3B Evaluation ===");
     let mut en_corpus = build_corpus(&model, &tokenizer, &prebake, &gcso_fx)?;
     println!(
         "  EN corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",

@@ -407,7 +407,7 @@ impl ResourceBroker {
                 .then_with(|| a.3.cmp(&b.3))
         });
 
-        // Phase 1: Try sequential 1-slot elastic eviction along the ordered candidates.
+        // Step 1: Try sequential 1-slot elastic eviction along the ordered candidates.
         let mut any_must_sleep = false;
         for &(idx, _focused, _dt, domain_id) in &candidates {
             match domains[idx].reclaim_one(axis) {
@@ -421,7 +421,7 @@ impl ResourceBroker {
             }
         }
 
-        // Phase 2: All matching domains are at their accuracy floor -> only after sustained
+        // Step 2: All matching domains are at their accuracy floor -> only after sustained
         // `sleep_hold`, put the stalest unfocused domain cleanly to sleep (`Tier2`) so the focused
         // domain keeps 100% of its accuracy floor.
         if pressure_hold.reached(self.policy.sleep_hold) || any_must_sleep {

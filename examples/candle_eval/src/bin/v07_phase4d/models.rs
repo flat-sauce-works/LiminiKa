@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Unified real-GPU model backend, VRAM telemetry sampler, and deterministic scoring helpers for
-//! Phase 4D RTX 4070 end-to-end validation (`Phi-4-mini Q4_K_M` and `Ministral-3-3B Q4_K`).
+//! real-GPU RTX 4070 end-to-end validation (`Phi-4-mini Q4_K_M` and `Ministral-3-3B Q4_K`).
 
 #[path = "../v07_ministral/model.rs"]
 mod ministral;
@@ -30,7 +30,7 @@ const STEER_MAX_RAD: f32 = 0.12;
 const MODEL_HASH_HEAD_BYTES: usize = 65_536;
 const MODEL_HASH_TAIL_BYTES: usize = 4_096;
 
-/// Supported Phase 4D real-GPU LLM backends.
+/// Supported real-GPU LLM backends for full-stack validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
     /// `Phi-4-mini-instruct` (`Q4_K_M` GGUF, 32 layers, 24 Q heads, `rotary_dim = 96`).

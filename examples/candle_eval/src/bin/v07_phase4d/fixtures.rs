@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Fixture loaders, zero-knob `.lmnk` blueprint generators, and hierarchical `N`-space
-//! (`1 -> 16 -> 256`) `AtlasBlueprint` builders for Phase 4D real-GPU E2E validation.
+//! (`1 -> 16 -> 256`) `AtlasBlueprint` builders for real-GPU full-stack E2E validation.
 
 use std::fs;
 use std::path::Path;

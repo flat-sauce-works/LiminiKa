@@ -8,12 +8,36 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
-# Binary containers (universal 4-extension model: .lmnk is UTF-8 text), weights, shaders, images
+# Binary containers (universal 4-extension model: .lmnk is UTF-8 text), weights, shaders, media, archives
 *.lmnkc binary
 *.lmnkl binary
 *.lmnkp binary
 *.safetensors binary
 *.gguf binary
+*.onnx binary
+*.pt binary
+*.pth binary
 *.bin binary
 *.spv binary
+*.wasm binary
 *.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.svgz binary
+*.pdf binary
+*.wav binary
+*.ogg binary
+*.mp3 binary
+*.flac binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.zst binary
+
+# Auto-generated lockfiles and architecture map (collapse in GitHub diffs and language stats)
+Cargo.lock linguist-generated=true
+**/Cargo.lock linguist-generated=true
+docs/architecture/ARCHITECTURE_MAP.md linguist-generated=true

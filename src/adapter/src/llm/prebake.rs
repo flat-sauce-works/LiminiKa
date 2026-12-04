@@ -6,8 +6,9 @@
 //!
 //! The codec wraps `Lv.2` [`liminika_core::container`] (64-byte aligned, CRC32-protected, custom
 //! section namespace `0x0100..=0xFEFF`, flags `COMPILED_CACHE | LOCAL`). It performs **no file
-//! I/O**: callers hand in and receive plain byte slices, keeping the future `adapter/host/`
-//! responsibility boundary clean. Every decode path is fail-closed: a fingerprint mismatch,
+//! I/O**: callers hand in and receive plain byte slices, keeping the `adapter` / `host`
+//! responsibility boundary strictly orthogonal. Every decode path is fail-closed: a fingerprint
+//! mismatch,
 //! schema mismatch, CRC32 corruption, truncation, or any non-finite float yields an error so the
 //! caller can safely fall back to a fresh bake.
 
@@ -72,7 +73,7 @@ pub fn hash_probe_set(texts: &[&str]) -> u64 {
 }
 
 /// Identity of the model and calibration inputs a prebake was derived from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrebakeFingerprint {
     /// Caller-computed hash of the model file identity (length plus header and tensor-table bytes).
     pub model_hash: u64,
@@ -285,6 +286,35 @@ fn push_f32(out: &mut Vec<u8>, x: f32) -> Result<(), PrebakeError> {
 }
 
 impl PrebakeArtifact {
+    /// Estimates the heap + struct CPU RAM bytes occupied by this immutable model artifact
+    /// (`BasePriorProfile`, `neutral_refs`, and `SimHashProjection`).
+    #[must_use]
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let prior_bytes = self.base_prior.mean.len() * core::mem::size_of::<f32>()
+            + self
+                .base_prior
+                .common_basis
+                .iter()
+                .map(|b| b.len() * core::mem::size_of::<f32>())
+                .sum::<usize>();
+        let refs_bytes: usize = self
+            .neutral_refs
+            .iter()
+            .map(|r| r.len() * core::mem::size_of::<f32>())
+            .sum();
+        let simhash_bytes = match &self.simhash_projection {
+            SimHashProjection::RandomRademacher { .. } => core::mem::size_of::<u64>(),
+            SimHashProjection::AlignedRademacher { packed_signs } => {
+                packed_signs.len() * core::mem::size_of::<u32>()
+            }
+            SimHashProjection::ContinuousOrthogonal { axes } => axes
+                .iter()
+                .map(|a| a.len() * core::mem::size_of::<f32>())
+                .sum(),
+        };
+        core::mem::size_of::<Self>() + prior_bytes + refs_bytes + simhash_bytes
+    }
+
     /// Encodes this artifact into a 64-byte aligned `.lmnkc` container.
     ///
     /// # Errors

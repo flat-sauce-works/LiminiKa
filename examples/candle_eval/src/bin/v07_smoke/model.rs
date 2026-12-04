@@ -602,7 +602,7 @@ impl Phi4MiniGguf {
             pos += 1;
         }
         // In persistent-KV multi-turn mode, append `<|end|>` to KV so the next turn sees a clean
-        // turn boundary identical to `v0.6.0`'s `multi_turn.rs`.
+        // turn boundary.
         if offset > 0 || self.kv_len() > 0 {
             let _ = self.forward_step(&[EOS_END], pos, None, 0);
         }

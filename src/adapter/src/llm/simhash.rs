@@ -43,14 +43,15 @@ pub struct SigMatchPolicy {
 }
 
 impl SigMatchPolicy {
-    /// Phase 3A baseline: four 4-bit sub-bands, at least two agreeing, no Hamming gate.
+    /// Baseline 4x4-bit sub-band policy: four 4-bit sub-bands, at least two agreeing, no Hamming
+    /// gate.
     pub const LEGACY_3A: Self = Self {
         band_mask: 0x0F0F_0F0F,
         min_bands: 2,
         max_hamming: 32,
     };
 
-    /// Phase 3B band+Hamming policy: 4x4-bit sub-band prefilter (`>= 2` bands) gated by full
+    /// Hybrid band+Hamming policy: 4x4-bit sub-band prefilter (`>= 2` bands) gated by full
     /// 32-bit Hamming distance (`<= 12` bits).
     pub const BALANCED_3B: Self = Self {
         band_mask: 0x0F0F_0F0F,
@@ -58,9 +59,9 @@ impl SigMatchPolicy {
         max_hamming: 12,
     };
 
-    /// Phase 3B recommended 32-bit Hamming prefilter (`H <= 13`, all 32 bits of `Lv.0`
-    /// `locality_sig`, paired with exact residual cosine verification against the calibrated
-    /// null envelope). Avoids 4-bit band-boundary cliff drops while preserving `0%` negative FPR.
+    /// Default 32-bit Hamming prefilter (`H <= 13`, all 32 bits of `Lv.0` `locality_sig`, paired
+    /// with exact residual cosine verification against the calibrated null envelope). Avoids
+    /// 4-bit band-boundary cliff drops while preserving `0%` negative FPR.
     pub const HAMMING_3B: Self = Self {
         band_mask: FULL_SIMHASH_BAND_MASK,
         min_bands: 0,

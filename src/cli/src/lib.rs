@@ -27,6 +27,6 @@ pub mod runtime_bridge;
 
 pub use self::commands::{CliCommand, CliError, execute_command, parse_cli_args, run_cli_args};
 pub use self::runtime_bridge::{
-    GPU_VRAM_DELTA_BYTES, LlmSlot, LlmSlotCache, LlmSlotStats, PagedLlmRuntime,
-    PagedLlmStepOutcome, RuntimeBridgeError,
+    GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
+    MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, RuntimeBridgeError,
 };

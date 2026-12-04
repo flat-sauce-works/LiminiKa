@@ -6,17 +6,18 @@
 //! `step_kernel`, `BoundBank<2>`, `TraceBank<16>`, `HorizonMap<16>`, `compose_from_decision`, and
 //! lightweight [`ShortTextMemory`] with zero external dependencies and zero hardcoded keywords.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use liminika_core::{
     BoundBank, BoundSummary, ComposedVector64, HorizonMap, HorizonMatch, TraceBank, TraceDeposit,
-    TraceRecall, VECTOR_LEN, compose_from_decision,
+    TraceRecall, compose_from_decision,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, KernelDecision, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
-    PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MIN_OVERLAP_BITS,
+    PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
     step_kernel,
 };
 use liminika_liminal::{
@@ -333,6 +334,11 @@ pub fn build_default_llm_topology() -> SpaceTopology {
 }
 
 /// Stateful `Lv.3` bridge orchestrating `Lv.0`/`Lv.1`/`Lv.2` around an LLM forward pass.
+///
+/// Immutable model calibration data ([`PrebakeArtifact`] and [`SimHashEncoder`]) are held behind
+/// [`Arc`] so hundreds or thousands of independent spaces running on the same model share a single
+/// constant-size model profile in CPU RAM while keeping per-space state (`KernelState`,
+/// `TraceBank`, `HorizonMap`, `ShortTextMemory`) strictly isolated.
 #[derive(Debug, Clone)]
 pub struct LlmKernelBridge {
     topology: SpaceTopology,
@@ -342,11 +348,8 @@ pub struct LlmKernelBridge {
     trace_bank: TraceBank<DEFAULT_MEMORY_CAPACITY>,
     horizon_map: HorizonMap<DEFAULT_MEMORY_CAPACITY>,
     text_memory: ShortTextMemory<DEFAULT_MEMORY_CAPACITY>,
-    base_prior: BasePriorProfile,
-    null_envelope: NullCalibrationEnvelope,
-    neutral_refs: Vec<Vec<f32>>,
-    simhash: SimHashEncoder,
-    lane_steering_vectors: [[i8; VECTOR_LEN]; MAX_LANES],
+    artifact: Arc<PrebakeArtifact>,
+    simhash: Arc<SimHashEncoder>,
     sig_policy: SigMatchPolicy,
     verify_exact: bool,
     horizon_min_overlap: u8,
@@ -362,9 +365,36 @@ impl LlmKernelBridge {
     /// validation, or any physical bound / resonance policy is invalid.
     #[must_use]
     pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmBridgeConfig) -> Option<Self> {
+        Self::from_shared_artifact(Arc::new(artifact.clone()), config)
+    }
+
+    /// Constructs a validated [`LlmKernelBridge`] sharing an [`Arc<PrebakeArtifact>`] across
+    /// spaces without cloning `BasePriorProfile` or `neutral_refs`.
+    #[must_use]
+    pub fn from_shared_artifact(
+        artifact: Arc<PrebakeArtifact>,
+        config: LlmBridgeConfig,
+    ) -> Option<Self> {
         let activation_dim = artifact.fingerprint.activation_dim as usize;
-        let simhash =
-            SimHashEncoder::from_projection(activation_dim, &artifact.simhash_projection)?;
+        let simhash = Arc::new(SimHashEncoder::from_projection(
+            activation_dim,
+            &artifact.simhash_projection,
+        )?);
+        Self::from_shared_prebake(artifact, simhash, config)
+    }
+
+    /// Constructs a validated [`LlmKernelBridge`] sharing both an immutable
+    /// [`Arc<PrebakeArtifact>`] and a pre-compiled [`Arc<SimHashEncoder>`] across spaces.
+    #[must_use]
+    pub fn from_shared_prebake(
+        artifact: Arc<PrebakeArtifact>,
+        simhash: Arc<SimHashEncoder>,
+        config: LlmBridgeConfig,
+    ) -> Option<Self> {
+        let activation_dim = artifact.fingerprint.activation_dim as usize;
+        if activation_dim == 0 {
+            return None;
+        }
         let topology = build_default_llm_topology();
         if topology.validate().is_err() {
             return None;
@@ -392,6 +422,7 @@ impl LlmKernelBridge {
         } else {
             0
         };
+        let sig_policy = config.sig_policy.unwrap_or(artifact.sig_policy);
         Some(Self {
             topology,
             policy,
@@ -400,12 +431,9 @@ impl LlmKernelBridge {
             trace_bank: TraceBank::empty(),
             horizon_map: HorizonMap::empty(),
             text_memory: ShortTextMemory::new(),
-            base_prior: artifact.base_prior.clone(),
-            null_envelope: artifact.envelope,
-            neutral_refs: artifact.neutral_refs.clone(),
+            artifact,
             simhash,
-            lane_steering_vectors: artifact.lane_steering,
-            sig_policy: config.sig_policy.unwrap_or(artifact.sig_policy),
+            sig_policy,
             verify_exact: config.verify_exact,
             horizon_min_overlap: config.horizon_min_overlap.max(MIN_OVERLAP_BITS),
             anchor_sig,
@@ -413,18 +441,44 @@ impl LlmKernelBridge {
         })
     }
 
+    /// Borrows the shared immutable [`Arc<PrebakeArtifact>`] backing this bridge.
+    #[inline]
+    #[must_use]
+    pub fn shared_artifact(&self) -> &Arc<PrebakeArtifact> {
+        &self.artifact
+    }
+
+    /// Borrows the shared immutable [`Arc<SimHashEncoder>`] backing this bridge.
+    #[inline]
+    #[must_use]
+    pub fn shared_simhash(&self) -> &Arc<SimHashEncoder> {
+        &self.simhash
+    }
+
+    /// Estimates the space-private CPU RAM bytes owned exclusively by this bridge (excluding the
+    /// shared model [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`]).
+    #[must_use]
+    pub fn private_ram_bytes(&self) -> usize {
+        let text_bytes: usize = self
+            .text_memory
+            .iter()
+            .map(|e| e.text.len() + e.residual.len() * core::mem::size_of::<f32>())
+            .sum();
+        core::mem::size_of::<Self>() + text_bytes
+    }
+
     /// Borrows the calibrated [`BasePriorProfile`].
     #[inline]
     #[must_use]
     pub fn base_prior(&self) -> &BasePriorProfile {
-        &self.base_prior
+        &self.artifact.base_prior
     }
 
     /// Borrows the calibrated [`NullCalibrationEnvelope`].
     #[inline]
     #[must_use]
     pub fn null_envelope(&self) -> &NullCalibrationEnvelope {
-        &self.null_envelope
+        &self.artifact.envelope
     }
 
     /// Borrows the deterministic [`SimHashEncoder`].
@@ -461,7 +515,7 @@ impl LlmKernelBridge {
     pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
         // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive all tare statistics.
         let t_retrieval = Instant::now();
-        let (residual, residual_ratio) = self.base_prior.residualize(&input.pooled_q);
+        let (residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
         let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
         let locality_sig = if usable {
             self.simhash.encode(&residual)
@@ -470,6 +524,7 @@ impl LlmKernelBridge {
         };
         let sig_bands = RademacherSimHash::bands(locality_sig);
         let neutral_coherence = self
+            .artifact
             .neutral_refs
             .iter()
             .map(|r| cosine_similarity(&residual, r))
@@ -484,7 +539,7 @@ impl LlmKernelBridge {
                     continue;
                 }
                 let cos = cosine_similarity(&residual, &entry.residual);
-                if self.verify_exact && self.null_envelope.coherence_excess_z(cos) <= 0.0 {
+                if self.verify_exact && self.artifact.envelope.coherence_excess_z(cos) <= 0.0 {
                     continue;
                 }
                 candidate_count += 1;
@@ -497,9 +552,9 @@ impl LlmKernelBridge {
         let retrieval_ns = t_retrieval.elapsed().as_nanos() as u64;
 
         // 2. Zero-Knob tare subtraction via calibrated OOD null envelope.
-        let coh_z = self.null_envelope.coherence_excess_z(memory_cosine);
-        let nov_z = self.null_envelope.novelty_excess_z(residual_ratio);
-        let grd_z = self.null_envelope.guard_excess_z(-neutral_coherence);
+        let coh_z = self.artifact.envelope.coherence_excess_z(memory_cosine);
+        let nov_z = self.artifact.envelope.novelty_excess_z(residual_ratio);
+        let grd_z = self.artifact.envelope.guard_excess_z(-neutral_coherence);
 
         let coherence_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(coh_z);
         let novelty_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(nov_z);
@@ -747,7 +802,7 @@ impl LlmKernelBridge {
             && !decision.early_calm_return
             && !decision.turn_taint_vetoed
         {
-            compose_from_decision(&decision, &self.lane_steering_vectors)
+            compose_from_decision(&decision, &self.artifact.lane_steering)
         } else {
             None
         };
@@ -876,6 +931,8 @@ mod tests {
     use crate::llm::pooling::{NullCalibrationEnvelope, NullProbeSample, ScriptGroup};
     use crate::llm::prebake::PrebakeArtifact;
     use crate::llm::prebake::{PrebakeFingerprint, bake_from_probes};
+    use liminika_core::VECTOR_LEN;
+    use liminika_kernel::MAX_LANES;
 
     const DIM: usize = 64;
 

@@ -14,7 +14,7 @@ pub const MAD_SAFETY_FLOOR: f32 = 1e-4;
 /// Normal-consistency scale factor converting MAD to Gaussian sigma (`1.4826`).
 pub const MAD_TO_SIGMA: f32 = 1.4826;
 
-/// Coarse script-family bucket preventing cross-script bimodal calibration distortion.
+/// Coarse script-family bucket preventing cross-script bimodal calibration skew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScriptGroup {
     /// Predominantly ASCII text (`< 25%` non-ASCII non-whitespace characters).

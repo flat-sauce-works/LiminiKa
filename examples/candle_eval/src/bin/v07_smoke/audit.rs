@@ -1,7 +1,7 @@
 // name: examples/candle_eval/src/bin/v07_smoke/audit.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 3B-1 live GPU diagnostic harnesses:
+//! Live GPU diagnostic harnesses:
 //! 1. CPU vs GPU RoPE numerical parity verification (standalone steering + full RoPE composition).
 //! 2. 16-slot multi-memory SimHash collision audit (pure Recall / FPR across candidate policies)
 //!    plus continuous-turn `TraceBank` / `HorizonMap` live behavior.
@@ -597,7 +597,7 @@ pub fn run_simhash_16slot_audit(
             3u8,
         ),
         (
-            "Phase 3B (32b H<=13 + ExactCos, shift=3)",
+            "Hamming32 (32b H<=13 + ExactCos, shift=3)",
             SigMatchPolicy::HAMMING_3B,
             true,
             3u8,

@@ -1,7 +1,7 @@
 // name: examples/candle_eval/src/bin/v07_smoke.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 3B-1 live RTX 4070 smoke & diagnostic binary (`Lv.0 -> Lv.1 -> Lv.2 -> Lv.3 -> GPU`).
+//! Live RTX 4070 smoke & diagnostic binary (`Lv.0 -> Lv.1 -> Lv.2 -> Lv.3 -> GPU`).
 //!
 //! Features:
 //! - Zero-round-trip GPU-native RoPE steering (`GpuSteer`) with CPU/GPU numerical parity proof
@@ -304,7 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Phase 3B-1 Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
+    println!("LiminiKa v0.7.0 Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
     println!("========================================================================");
     let (vram0_q15, vram0_used, vram0_tot) = vram_load_q15();
     println!("Initial GPU VRAM: {vram0_used}/{vram0_tot} MiB (Q0.15={vram0_q15})");

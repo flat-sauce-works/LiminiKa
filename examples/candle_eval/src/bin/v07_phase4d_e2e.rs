@@ -1,7 +1,7 @@
 // name: examples/candle_eval/src/bin/v07_phase4d_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 4D real-GPU RTX 4070 end-to-end validation harness across the complete 8-crate `v0.7.0`
+//! Real-GPU RTX 4070 end-to-end validation harness across the complete 8-crate `v0.7.0`
 //! stack (`liminal -> kernel -> core -> dsl + host + adapter + cli`) and universal 4-extension
 //! pipeline (`.lmnk -> .lmnkp -> .lmnkc -> .lmnkl`) on both `Phi-4-mini Q4_K_M` and
 //! `Ministral-3-3B Q4_K` (`#![forbid(unsafe_code)]`).
@@ -1813,7 +1813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("========================================================================");
     println!(
-        "LiminiKa v0.7.0 Phase 4D Real-GPU E2E Validation ({})",
+        "LiminiKa v0.7.0 Real-GPU Full-Stack E2E Validation ({})",
         cfg.model.label()
     );
     println!("========================================================================");
@@ -1940,7 +1940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && p4.public_base_crc32_match;
 
     println!("\n========================================================================");
-    println!("PHASE 4D FINAL VERDICT ({})", cfg.model.label());
+    println!("FULL-STACK E2E FINAL VERDICT ({})", cfg.model.label());
     println!(
         "  Proof 1 (Direct Paired Accuracy Parity & Restart): {}",
         pass_str(proof1_ok)
@@ -1963,7 +1963,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================================");
 
     if !(proof1_ok && proof2_ok && proof3_ok && proof4_ok) {
-        return Err("one or more Phase 4D E2E proofs failed".into());
+        return Err("one or more full-stack E2E proofs failed".into());
     }
     Ok(())
 }

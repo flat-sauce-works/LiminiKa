@@ -82,7 +82,6 @@ jobs:
               - 'examples/**'
               - 'fuzz/**'
               - 'tests/**'
-              - 'benches/**'
               - 'Cargo.toml'
               - '**/Cargo.toml'
               - 'Cargo.lock'
@@ -101,7 +100,6 @@ jobs:
               - 'src/host/**'
               - 'src/cli/**'
               - 'examples/dsl/**'
-              - 'tests/dsl/**'
               - '**/*.lmnk'
               - '.github/workflows/**'
             hygiene:
@@ -119,7 +117,6 @@ jobs:
               - 'tests/**'
               - 'examples/**'
               - 'fuzz/**'
-              - 'benches/**'
               - 'cmake/**'
               - 'CMakeLists.txt'
               - '**/CMakeLists.txt'
@@ -127,7 +124,7 @@ jobs:
               - '.editorconfig'
               - '.gitignore'
               - '.gitattributes'
-              - 'docs/ARCHITECTURE_MAP.md'
+              - 'docs/architecture/ARCHITECTURE_MAP.md'
               - '.github/workflows/**'
             meta:
               - 'CITATION.cff'
@@ -314,6 +311,16 @@ jobs:
               read("src/cli/Cargo.toml"),
               "src/cli/Cargo.toml liminika-adapter version",
           ).group(1)
+          candle_eval_ver = must_match(
+              r'(?m)^version\s*=\s*"([^"]+)"',
+              read("examples/candle_eval/Cargo.toml"),
+              "examples/candle_eval/Cargo.toml version",
+          ).group(1)
+          fuzz_ver = must_match(
+              r'(?m)^version\s*=\s*"([^"]+)"',
+              read("fuzz/Cargo.toml"),
+              "fuzz/Cargo.toml version",
+          ).group(1)
           root_cmake = must_match(r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)', read("CMakeLists.txt"), "CMakeLists.txt project VERSION").group(1)
           c_str = must_match(r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"', read("include/liminika/lmnk_types.h"), "lmnk_types.h STRING").group(1)
           abi_h = read("include/liminika/lmnk_abi.h")
@@ -332,6 +339,8 @@ jobs:
               ("src/cli/Cargo.toml liminika-dsl", cli_dsl_ver == ver),
               ("src/cli/Cargo.toml liminika-host", cli_host_ver == ver),
               ("src/cli/Cargo.toml liminika-adapter", cli_adapter_ver == ver),
+              ("examples/candle_eval/Cargo.toml version", candle_eval_ver == ver),
+              ("fuzz/Cargo.toml version", fuzz_ver == ver),
               ("CMakeLists.txt == lmnk_types.h", root_cmake == c_str),
               ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
           ]
@@ -763,18 +772,18 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check standalone examples/candle_eval v0.7 binaries (Unix)
+      - name: Check standalone examples/candle_eval workspace (Unix)
         if: runner.os != 'Windows'
         run: |
-          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --bin v07_smoke --bin v07_bench --bin v07_ministral_bench --bin v07_phase4d_e2e -- -D warnings
+          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --all-targets -- -D warnings
 
-      - name: Check standalone examples/candle_eval v0.7 binaries (Windows)
+      - name: Check standalone examples/candle_eval workspace (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --bin v07_smoke --bin v07_bench --bin v07_ministral_bench --bin v07_phase4d_e2e -- -D warnings
+          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run cargo clippy & AVX2/FMA SIMD verification (x86_64 Linux)
@@ -973,21 +982,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Verify Python Syntax, CLI Smoke Checks & Unit Tests
+      - name: Verify Python Syntax & Unit Tests
         run: |
           echo "Verifying Python syntax..."
           mapfile -t PY_FILES < <(git ls-files '*.py')
           if [ "${#PY_FILES[@]}" -gt 0 ]; then
             python -m py_compile "${PY_FILES[@]}"
             echo "All Python scripts passed syntax validation."
-          fi
-
-          if [ -f "scripts/generate_bench_report.py" ]; then
-            python scripts/generate_bench_report.py --help >/dev/null
-          fi
-          if [ -f "scripts/run_benchmarks.py" ]; then
-            python scripts/run_benchmarks.py --help >/dev/null
-            python scripts/run_benchmarks.py --dry-run >/dev/null
+          else
+            echo "No tracked Python files; skipping syntax validation."
           fi
 
           if [ -d "tests" ]; then

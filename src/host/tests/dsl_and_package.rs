@@ -1,7 +1,7 @@
 // name: src/host/tests/dsl_and_package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 4B integration proofs for zero-knob `.lmnk` DSL (`liminika-dsl`), `dsl_bridge`,
+//! Integration proofs for zero-knob `.lmnk` DSL (`liminika-dsl`), `dsl_bridge`,
 //! `.lmnkp` triple hard-reject packer/verifier, SHA-256 / BLAKE3 + Ed25519 integrity, and
 //! validation of all `examples/dsl/*.lmnk` blueprints.
 

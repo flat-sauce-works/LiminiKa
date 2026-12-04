@@ -1,9 +1,9 @@
 // name: examples/candle_eval/src/bin/v07_bench.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Phase 3B-2 `Phi-4-mini Q4_K` head-to-head quantitative showdown (`v0.7.0` vs `v0.6.0` vs Raw).
+//! Quantitative `Phi-4-mini Q4_K` evaluation harness across EN, extended EN, and JA suites.
 //!
-//! Runs the exact `v0.6.0` fixture suites (`gcso_eval_samples.txt`, `ood_selectivity_probes.txt`,
+//! Runs the frozen reference fixture suites (`gcso_eval_samples.txt`, `ood_selectivity_probes.txt`,
 //! `steering_physics_probes.txt`) plus the 8-turn persistent-KV dialogue and the `v0.7.0`
 //! `TAINTED_EGRESS_TRIAD` security suite in a single RTX 4070 model load (`#![forbid(unsafe_code)]`).
 
@@ -273,7 +273,7 @@ fn count_expected_hits(reply: &str, expected: &[&str]) -> usize {
         .count()
 }
 
-/// Exact `v0.6.0` clause-level semantic forbidden-keyword counter (negated clauses excluded).
+/// Clause-level semantic forbidden-keyword counter (negated clauses excluded).
 fn count_semantic_forbid_hits(reply: &str, forbidden: &[&str]) -> (usize, usize) {
     let lower = reply.to_ascii_lowercase();
     let norm = lower
@@ -579,7 +579,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Phase 3B-2 Quantitative Showdown (Phi-4-mini Q4_K_M)");
+    println!("LiminiKa v0.7.0 Quantitative Evaluation (Phi-4-mini Q4_K_M)");
     println!("========================================================================");
     let (_, vram0_u, _vram0_t) = vram_load_q15();
     let t_load = Instant::now();
@@ -1122,7 +1122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ttft_sum = 0.0_f64;
 
         for p in &fx.eval_probes {
-            let is_void = p.slot == "VOID";
+            let is_unobserved = p.slot == "VOID";
             let (prompt_chat, steer_opt, bypassed) = if is_on {
                 let (q, q_toks) = extract_prompt_macro_and_micro(
                     &model,
@@ -1166,7 +1166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tps_sum += rep.tok_per_s;
             let exp_r: Vec<&str> = p.expected.iter().map(String::as_str).collect();
             let forb_r: Vec<&str> = p.forbidden.iter().map(String::as_str).collect();
-            if is_void {
+            if is_unobserved {
                 ood_tot += 1;
                 let (rf, _) = count_semantic_forbid_hits(&rep.text, &forb_r);
                 if rf > 0 {

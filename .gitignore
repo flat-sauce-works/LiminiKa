@@ -42,6 +42,9 @@ fuzz/artifacts/
 *.profraw
 *.profdata
 *.lprof
+*.lcov
+flamegraph.svg
+perf.data*
 /coverage/
 *.gcov
 cargo-timing*.html
@@ -123,6 +126,7 @@ env/
 *.ggml
 *.pt
 *.pth
+*.ckpt
 *.onnx
 *.ot
 *.tflite
@@ -161,8 +165,10 @@ snapshots/*
 .env
 .env.*
 !.env.example
-# Local and test Ed25519 signing seeds (keep test keys inside /.scratch/)
+# Local and test Ed25519 signing seeds and PKCS#12 stores (keep test keys inside /.scratch/; *.pub is tracked)
 *.pem
+*.p12
+*.pfx
 *.key
 *.crt
 
@@ -191,6 +197,7 @@ nul
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+desktop.ini
 
 # IDEs & Editors
 .vscode/*

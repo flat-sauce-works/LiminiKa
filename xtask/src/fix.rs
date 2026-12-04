@@ -121,7 +121,6 @@ const HASH_HEADER_EXTS: &[&str] = &["py", "sh", "cmake", "yml", "yaml"];
 const HASH_HEADER_NAMES: &[&str] = &[
     "Cargo.toml",
     "CMakeLists.txt",
-    "deny.toml",
     ".clang-format",
     ".editorconfig",
     ".gitignore",

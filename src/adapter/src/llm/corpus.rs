@@ -35,11 +35,11 @@ use crate::llm::v07_bridge::{
 /// Semantic role of one grounded corpus anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorpusRole {
-    /// Grounded factual statement (`Interior` attractor).
+    /// Grounded factual statement (`Interior` anchor).
     Fact,
     /// Stylistic persona guidance.
     Persona,
-    /// False / undesired statement (`Guard` repulsive attractor).
+    /// False / undesired statement (`Guard` repulsive anchor).
     Guard,
 }
 
@@ -399,7 +399,7 @@ impl GroundedCorpus {
 
     /// Verifies repulsive anti-phase geometry across all guard anchors (`dot(repulsive, forward) < 0`).
     ///
-    /// Returns `(antiphase_count, checked_count)` matching `v0.6.0` Axis 3 `guard_antiphase`.
+    /// Returns `(antiphase_count, checked_count)` measuring Axis 3 `guard_antiphase` separation.
     #[must_use]
     pub fn measure_guard_antiphase(&self, num_heads: usize) -> (usize, usize) {
         let limit = num_heads.min(VECTOR_LEN);

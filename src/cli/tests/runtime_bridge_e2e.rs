@@ -12,17 +12,22 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_adapter::llm::{
     BakeConfig, LlmBridgeConfig, LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint,
     RopeGeometry, RopeLayout, SigMatchPolicy, SimHashMode, bake_from_probes,
 };
-use liminika_cli::{GPU_VRAM_DELTA_BYTES, LlmSlotCache, PagedLlmRuntime, RuntimeBridgeError};
+use liminika_cli::{
+    GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlotCache, PagedLlmRuntime, RuntimeBridgeError,
+};
 use liminika_host::{
-    AtlasBlueprint, EquilibriumStore, EvaporationUnitSec, ExecutorSlotId, HostTelemetrySource,
-    IntegrityPolicy, PageLocator, PageManager, PagedStepRequest, PersistenceMode, SpaceBlueprint,
-    SpaceId, WallClockSec, default_host_bounds, default_host_resonance,
+    AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain, BrokerPolicy, DomainId,
+    EquilibriumStore, EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource,
+    IntegrityPolicy, ObserverChannel, ObserverIndex, OffloadTier, PageLocator, PageManager,
+    PagedStepRequest, PersistenceMode, ResourceBroker, SpaceBlueprint, SpaceId, WallClockSec,
+    default_host_bounds, default_host_resonance,
 };
 use liminika_kernel::{
     KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
@@ -30,8 +35,8 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_ZOOM,
 };
 use liminika_liminal::{
-    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
-    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
+    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, LogicalEpoch, MAX_PORTS, POLICY_TAG_PINNED_GUARD,
+    PolicyTag, PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -624,6 +629,332 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     assert!(out2.resident_llm_slots <= lru_cap);
     assert!(runtime.llm_cache().stats().peak_resident_slots <= lru_cap);
     assert_eq!(out2.gpu_vram_delta_bytes, 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn shared_arc_prebake_deduplicates_model_profile_across_512_spaces() {
+    let tmp = fresh_temp_dir("arc_shared_512");
+    let cache_dir = tmp.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 64,
+        rotary_dim: 64,
+        num_q_heads: 4,
+        num_kv_heads: 4,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "shared probe zero",
+        "shared probe one",
+        "shared probe two",
+        "shared probe three",
+        "shared probe four",
+        "shared probe five",
+        "shared probe six",
+        "shared probe seven",
+        "shared probe eight",
+        "shared probe nine",
+        "shared probe ten",
+        "shared probe eleven",
+    ];
+    let model_hash: u64 = 0x5348_4152_4544_4D4F;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let shared_art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
+
+    // Register 512 independent spaces all pointing at a single shared `.lmnkc` model artifact.
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 64);
+    let shared_rel = "models/shared_model.lmnkc";
+    cache
+        .write_shared_cache(shared_rel, &shared_art)
+        .expect("write shared .lmnkc once");
+    for idx in 0..512u32 {
+        cache
+            .register_slot(ExecutorSlotId(idx), shared_rel)
+            .expect("register slot onto shared model cache");
+    }
+
+    // Load 64 simultaneous resident slots and verify strict Arc pointer sharing.
+    for idx in 0..64u32 {
+        let _ = cache
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .expect("load slot");
+    }
+    assert_eq!(cache.shared_model_count(), 1);
+    assert_eq!(cache.resident_count(), 64);
+    assert_eq!(cache.gpu_vram_delta_bytes(), GPU_VRAM_DELTA_BYTES);
+
+    let first_arc = Arc::clone(
+        cache
+            .get_resident(ExecutorSlotId(0))
+            .unwrap()
+            .shared_artifact(),
+    );
+    let last_arc = Arc::clone(
+        cache
+            .get_resident(ExecutorSlotId(63))
+            .unwrap()
+            .shared_artifact(),
+    );
+    assert!(Arc::ptr_eq(&first_arc, &last_arc));
+    assert!(Arc::ptr_eq(
+        cache
+            .get_resident(ExecutorSlotId(0))
+            .unwrap()
+            .bridge()
+            .shared_simhash(),
+        cache
+            .get_resident(ExecutorSlotId(63))
+            .unwrap()
+            .bridge()
+            .shared_simhash(),
+    ));
+
+    let model_ram = cache.shared_model_ram_bytes();
+    let total_ram_64 = cache.resident_ram_bytes();
+    let unshared_equivalent = shared_art.estimated_ram_bytes() * 64;
+    assert!(model_ram < 1024 * 1024, "model profile must stay < 1 MiB");
+    assert!(
+        total_ram_64 < unshared_equivalent / 4,
+        "Arc sharing must dramatically beat 64x duplication: total={total_ram_64} vs unshared={unshared_equivalent}"
+    );
+
+    // Sweep all 512 spaces: shared model count remains strictly 1 and RAM stays constant.
+    for idx in 64..512u32 {
+        let _ = cache
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .expect("load cold space");
+    }
+    assert_eq!(cache.shared_model_count(), 1);
+    assert_eq!(cache.shared_model_ram_bytes(), model_ram);
+    assert_eq!(cache.stats().shared_model_hits, 511);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload() {
+    let tmp = fresh_temp_dir("byte_budget_broker");
+    let cache_dir_a = tmp.join("cache_a");
+    let cache_dir_b = tmp.join("cache_b");
+    fs::create_dir_all(&cache_dir_a).unwrap();
+    fs::create_dir_all(&cache_dir_b).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "broker probe zero",
+        "broker probe one",
+        "broker probe two",
+        "broker probe three",
+        "broker probe four",
+        "broker probe five",
+        "broker probe six",
+        "broker probe seven",
+        "broker probe eight",
+        "broker probe nine",
+        "broker probe ten",
+        "broker probe eleven",
+    ];
+    let model_hash: u64 = 0x4252_4F4B_4552_3031;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x7777);
+
+    // Part A: Byte-budget LRU protects focus floor (primary + parent) while evicting unfocused.
+    let mut cache_a = LlmSlotCache::new(&cache_dir_a, fp, LlmBridgeConfig::default(), 16);
+    cache_a
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .unwrap();
+    for idx in 0..6u32 {
+        cache_a
+            .register_slot(ExecutorSlotId(idx), "models/shared.lmnkc")
+            .unwrap();
+    }
+    cache_a.set_focus_floor(Some(ExecutorSlotId(0)), Some(ExecutorSlotId(1)));
+    let _ = cache_a
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
+        .unwrap();
+    let _ = cache_a
+        .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+        .unwrap();
+    let one_slot_private = cache_a
+        .get_resident(ExecutorSlotId(0))
+        .unwrap()
+        .private_ram_bytes();
+    // Allow shared model + 3 private slots total (2 focus floor + 1 elastic).
+    let tight_budget = cache_a.shared_model_ram_bytes() + one_slot_private * 3;
+    cache_a.set_ram_byte_budget(tight_budget);
+
+    for idx in 2..6u32 {
+        let _ = cache_a
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .unwrap();
+        assert!(cache_a.resident_ram_bytes() <= tight_budget);
+        assert!(
+            cache_a.is_resident(ExecutorSlotId(0)) && cache_a.is_resident(ExecutorSlotId(1)),
+            "focus floor (primary + parent) must never be evicted by soft byte budget"
+        );
+    }
+    assert!(cache_a.stats().byte_budget_evictions >= 3);
+    assert_eq!(cache_a.resident_count(), 3);
+
+    // Part B: ResourceBroker arbitrates Focused Domain A vs Unfocused Domain B on Axis 0.
+    let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, LlmBridgeConfig::default(), 16);
+    cache_b
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .unwrap();
+    for idx in 10..14u32 {
+        cache_b
+            .register_slot(ExecutorSlotId(idx), "models/shared.lmnkc")
+            .unwrap();
+        let _ = cache_b
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .unwrap();
+    }
+    // Capture baseline turn outcome on Domain B slot 10 before broker eviction & reload.
+    let query_vec: Vec<f32> = (0..geom.q_rot_len())
+        .map(|i| ((i as f32) * 0.19).cos())
+        .collect();
+    let turn_input = LlmTurnInput {
+        prompt_text: "broker reload parity check".to_string(),
+        pooled_q: query_vec,
+        vram_load_q15: 4_096,
+        latency_load_q15: 4_096,
+        reads_secret: false,
+        requests_egress: false,
+        external_fault: false,
+    };
+    let baseline_b10 = cache_b
+        .get_resident_mut(ExecutorSlotId(10))
+        .unwrap()
+        .bridge_mut()
+        .process_turn(&turn_input);
+
+    // Record observer recency so SpaceId(10) is oldest (largest Delta t) in Domain B.
+    let mut observer = ObserverIndex::new(32, 16);
+    let main_ch = ObserverChannel::new(0).unwrap();
+    observer.record_observation(SpaceId(0), main_ch, LogicalEpoch::new(100));
+    observer.record_observation(SpaceId(10), main_ch, LogicalEpoch::new(10));
+    observer.record_observation(SpaceId(11), main_ch, LogicalEpoch::new(40));
+    observer.record_observation(SpaceId(12), main_ch, LogicalEpoch::new(70));
+    observer.record_observation(SpaceId(13), main_ch, LogicalEpoch::new(90));
+    let now_epoch = LogicalEpoch::new(120);
+
+    // Protect slot 13 as Domain B's internal floor while slots 10..=12 are elastic.
+    cache_b.set_focus_floor(Some(ExecutorSlotId(13)), None);
+
+    let axis0 = AxisId::new(0).unwrap();
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 32,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(2),
+        sleep_hold: HoldTicks::new(4),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut broker = ResourceBroker::new(policy).expect("valid broker policy");
+
+    let mut domains = [
+        LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), true, &mut cache_a)
+            .with_observer_index(&observer, now_epoch),
+        LlmBrokerDomain::new(DomainId(2), SpaceId(10), axis0.bit(), false, &mut cache_b)
+            .with_observer_index(&observer, now_epoch),
+    ];
+
+    let high_pressure = [AxisReading::new(axis0, 16, false)];
+    let calm_reading = [AxisReading::new(axis0, 120, false)];
+
+    // Tick 1: single pressure spike -> ignored by evict_hold = 2.
+    let d1 = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
+    assert!(d1.actions.is_empty());
+
+    // Tick 2: sustained pressure -> evicts Domain B's single oldest slot (SpaceId(10), max Delta t).
+    let d2 = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
+    assert_eq!(
+        d2.actions,
+        vec![BrokerAction::EvictedElasticSlot {
+            axis: axis0,
+            domain_id: DomainId(2),
+        }]
+    );
+    assert!(!domains[1].cache().is_resident(ExecutorSlotId(10)));
+    assert!(domains[1].cache().is_resident(ExecutorSlotId(11)));
+    assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
+
+    // Ticks 3..=4: evict remaining elastic slots 11 and 12 from Domain B in exact max Delta t order.
+    let _ = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
+    assert!(!domains[1].cache().is_resident(ExecutorSlotId(11)));
+    let _ = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
+    assert!(!domains[1].cache().is_resident(ExecutorSlotId(12)));
+    assert!(domains[1].cache().is_resident(ExecutorSlotId(13)));
+
+    // Sustained pressure until unfocused Domain B sleeps (Tier2) and focused Domain A reaches
+    // FocusedFloorProtected while keeping its focus accuracy floor intact.
+    let mut saw_b_sleep = false;
+    let mut saw_a_floor_protected = false;
+    for _ in 0..8 {
+        if saw_b_sleep && saw_a_floor_protected {
+            break;
+        }
+        let d = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
+        if d.actions.contains(&BrokerAction::PutDomainToSleep {
+            axis: axis0,
+            domain_id: DomainId(2),
+        }) {
+            saw_b_sleep = true;
+        }
+        if d.actions.contains(&BrokerAction::FocusedFloorProtected {
+            axis: axis0,
+            domain_id: DomainId(1),
+        }) {
+            saw_a_floor_protected = true;
+        }
+    }
+    assert!(saw_b_sleep, "unfocused Domain B must enter Tier2 sleep");
+    assert!(
+        saw_a_floor_protected,
+        "focused Domain A must emit FocusedFloorProtected rather than degrading accuracy"
+    );
+    assert_eq!(domains[1].current_tier(), OffloadTier::Tier2);
+    assert_eq!(domains[1].cache().resident_count(), 0);
+    assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
+    assert!(domains[0].cache().is_resident(ExecutorSlotId(1)));
+    assert_eq!(
+        domains[0].cache().gpu_vram_delta_bytes(),
+        GPU_VRAM_DELTA_BYTES
+    );
+
+    // Sustained calm -> gradual restoration wakes Domain B and reloads SSD `.lmnkc` bit-exact.
+    for _ in 0..8 {
+        let _ = broker.arbitrate_tick(&calm_reading, &mut domains, &observer, now_epoch);
+    }
+    assert!(!domains[1].is_sleeping());
+    let reloaded_b10 = domains[1]
+        .cache_mut()
+        .ensure_loaded(SpaceId(10), ExecutorSlotId(10))
+        .expect("reload slot 10 from SSD .lmnkc");
+    assert_eq!(reloaded_b10.artifact(), &art);
+    let outcome_after_reload = reloaded_b10.bridge_mut().process_turn(&turn_input);
+    assert_eq!(outcome_after_reload.input_lacuna, baseline_b10.input_lacuna);
+    assert_eq!(outcome_after_reload.locality_sig, baseline_b10.locality_sig);
+    assert_eq!(
+        outcome_after_reload.residual_ratio.to_bits(),
+        baseline_b10.residual_ratio.to_bits()
+    );
+    assert_eq!(
+        outcome_after_reload.neutral_coherence.to_bits(),
+        baseline_b10.neutral_coherence.to_bits()
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
