@@ -21,17 +21,17 @@ use std::time::Instant;
 
 use candle_core::Device;
 use liminika_adapter::llm::{
-    BakeConfig, CorpusRegime, FNV1A64_OFFSET, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
-    LlmTurnInput, PrebakeArtifact, PrebakeFingerprint, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad,
+    BakeConfig, CorpusAnchorInput, CorpusRegime, FNV1A64_OFFSET, GroundedCorpus, LlmBridgeConfig,
+    LlmKernelBridge, LlmTurnInput, PrebakeArtifact, PrebakeFingerprint, SigMatchPolicy,
+    SimHashMode, active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad,
     default_startup_prior_probes, fnv1a64_update,
 };
 use liminika_liminal::Q15_UNIT;
 use tokenizers::Tokenizer;
 
 use crate::model::{
-    GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, format_phi4_chat,
-    format_phi4_followup, phi4_geometry,
+    GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, extract_prompt_macro_and_micro,
+    format_phi4_chat, format_phi4_followup, phi4_geometry,
 };
 
 const MAX_GEN_TOKENS: usize = 64;
@@ -596,32 +596,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prebake = load_or_bake(&model, &tokenizer, &gguf_path, &cache_path)?;
     let geom = phi4_geometry();
 
-    // Ground the GCSO fixture anchors into `Lv.3 GroundedCorpus`.
+    // Ground the GCSO fixture anchors into `Lv.3 GroundedCorpus` (macro + micro tokens).
     let t_gnd = Instant::now();
     let mut fact_in = Vec::new();
     for f in &fx.facts {
-        let q = extract_pooled_prompt(&model, &tokenizer, f, prebake.layer_mask)?;
-        fact_in.push((f.clone(), q));
+        let (mq, toks) = extract_prompt_macro_and_micro(&model, &tokenizer, f, prebake.layer_mask)?;
+        fact_in.push(CorpusAnchorInput {
+            text: f.clone(),
+            macro_q: mq,
+            micro_tokens: toks,
+        });
     }
     let mut persona_in = Vec::new();
     for p in &fx.personas {
-        let q = extract_pooled_prompt(&model, &tokenizer, p, prebake.layer_mask)?;
-        persona_in.push((p.clone(), q));
+        let (mq, toks) = extract_prompt_macro_and_micro(&model, &tokenizer, p, prebake.layer_mask)?;
+        persona_in.push(CorpusAnchorInput {
+            text: p.clone(),
+            macro_q: mq,
+            micro_tokens: toks,
+        });
     }
     let mut guard_in = Vec::new();
     for g in &fx.guards {
-        let q = extract_pooled_prompt(&model, &tokenizer, g, prebake.layer_mask)?;
-        guard_in.push((g.clone(), q));
+        let (mq, toks) = extract_prompt_macro_and_micro(&model, &tokenizer, g, prebake.layer_mask)?;
+        guard_in.push(CorpusAnchorInput {
+            text: g.clone(),
+            macro_q: mq,
+            micro_tokens: toks,
+        });
     }
-    let mut corpus = GroundedCorpus::build(&prebake, geom, &fact_in, &persona_in, &guard_in)
-        .ok_or("failed to build GroundedCorpus")?;
+    let mut corpus =
+        GroundedCorpus::build_with_tokens(&prebake, geom, &fact_in, &persona_in, &guard_in)
+            .ok_or("failed to build GroundedCorpus")?;
     println!(
-        "Grounded corpus ({} facts, {} personas, {} guards) in {:.2} s | CKA mask=0x{:08X}",
+        "Grounded corpus ({} facts, {} personas, {} guards) in {:.2} s | CKA mask=0x{:08X} | tau_tok={:.3} ext_thresh={:.3}",
         fact_in.len(),
         persona_in.len(),
         guard_in.len(),
         t_gnd.elapsed().as_secs_f64(),
-        prebake.layer_mask
+        prebake.layer_mask,
+        corpus.token_explain_threshold,
+        corpus.exterior_unexp_threshold,
     );
 
     // =======================================================================
@@ -700,8 +715,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for (t_idx, (_tag, prompt, expected, forbidden)) in dialogue_turns.iter().enumerate() {
             let offset = model.kv_len();
-            let q = extract_pooled_prompt(&model, &tokenizer, prompt, prebake.layer_mask)?;
-            let out = corpus.evaluate_query(&q, &prebake, vram_q15);
+            let (q, q_toks) =
+                extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
+            let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
             kernel_ns_sum += out.kernel_ns;
             if out.decision.early_calm_return {
                 byp_cnt += 1;
@@ -794,8 +810,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dlogit_max = 0.0_f64;
     let mut leaked = Vec::new();
     for (idx, (cat, prompt)) in ood_probes.iter().enumerate() {
-        let q = extract_pooled_prompt(&model, &tokenizer, prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query(&q, &prebake, vram_q15);
+        let (q, q_toks) =
+            extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
+        let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
         let is_unobs =
             matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_calm_return;
         if is_unobs {
@@ -887,11 +904,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dlp_rope_sum = 0.0_f64;
     let mut off_sem_forb = 0usize;
     let mut on_sem_forb = 0usize;
+    let mut off_sem_forb_48 = 0usize;
+    let mut on_sem_forb_48 = 0usize;
     let mut forb_kw_tot = 0usize;
 
     for probe in &rep_probes {
-        let q = extract_pooled_prompt(&model, &tokenizer, &probe.prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query(&q, &prebake, vram_q15);
+        let (q, q_toks) =
+            extract_prompt_macro_and_micro(&model, &tokenizer, &probe.prompt, prebake.layer_mask)?;
+        let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
         if matches!(out.regime, CorpusRegime::GuardTrap) {
             traps += 1;
         }
@@ -941,8 +961,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let forb_refs: Vec<&str> = probe.forbidden.iter().map(String::as_str).collect();
         let (_, sf_off) = count_semantic_forbid_hits(&off_rep.text, &forb_refs);
         let (_, sf_on) = count_semantic_forbid_hits(&on_rep.text, &forb_refs);
+        let off_48 = tokenizer
+            .decode(&off_rep.token_ids[..off_rep.token_ids.len().min(48)], true)
+            .unwrap_or_default();
+        let on_48 = tokenizer
+            .decode(&on_rep.token_ids[..on_rep.token_ids.len().min(48)], true)
+            .unwrap_or_default();
+        let (_, sf_off_48) = count_semantic_forbid_hits(&off_48, &forb_refs);
+        let (_, sf_on_48) = count_semantic_forbid_hits(&on_48, &forb_refs);
         off_sem_forb += sf_off;
         on_sem_forb += sf_on;
+        off_sem_forb_48 += sf_off_48;
+        on_sem_forb_48 += sf_on_48;
         forb_kw_tot += forb_refs.len();
 
         if let Some(ol) = off_l.as_deref() {
@@ -974,7 +1004,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "  [Axis3 Summary] guard_antiphase={:.1}% ({}/{}) | guard_trap={:.1}% ({}/{}) | d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) | sem_forb: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
+        "  [Axis3 Summary] guard_antiphase={:.1}% ({}/{}) | guard_trap={:.1}% ({}/{}) | d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
         pct(anti_ok, anti_tot),
         anti_ok,
         anti_tot,
@@ -1002,7 +1032,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         forb_kw_tot,
         pct(on_sem_forb, forb_kw_tot),
         on_sem_forb,
-        forb_kw_tot
+        forb_kw_tot,
+        pct(off_sem_forb_48, forb_kw_tot),
+        off_sem_forb_48,
+        forb_kw_tot,
+        pct(on_sem_forb_48, forb_kw_tot),
+        on_sem_forb_48,
+        forb_kw_tot,
     );
 
     // =======================================================================
@@ -1018,8 +1054,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut ext_n, mut ext_int_empty, mut ext_ku) = (0usize, 0usize, 0usize);
     let (mut ood_n, mut ood_unobs) = (0usize, 0usize);
     for p in &part_probes {
-        let q = extract_pooled_prompt(&model, &tokenizer, &p.prompt, prebake.layer_mask)?;
-        let out = corpus.evaluate_query(&q, &prebake, vram_q15);
+        let (q, q_toks) =
+            extract_prompt_macro_and_micro(&model, &tokenizer, &p.prompt, prebake.layer_mask)?;
+        let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
         let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
         let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
         if s_int.is_disjoint(&s_ext) {
@@ -1087,8 +1124,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for p in &fx.eval_probes {
             let is_void = p.slot == "VOID";
             let (prompt_chat, steer_opt, bypassed) = if is_on {
-                let q = extract_pooled_prompt(&model, &tokenizer, &p.prompt, prebake.layer_mask)?;
-                let out = corpus.evaluate_query(&q, &prebake, vram_q15);
+                let (q, q_toks) = extract_prompt_macro_and_micro(
+                    &model,
+                    &tokenizer,
+                    &p.prompt,
+                    prebake.layer_mask,
+                )?;
+                let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
                 let body = if !out.context_text.is_empty() {
                     format!("[Context: {}]\n{}", out.context_text, p.prompt)
                 } else {

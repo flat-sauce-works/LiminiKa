@@ -260,6 +260,98 @@ impl Phi4MiniGguf {
         }
     }
 
+    /// Runs one isolated prefill probe returning per-token pre-RoPE query activations
+    /// `[seq_len][NUM_HEADS * ROTARY_DIM]` for every layer in `layer_mask`.
+    #[allow(dead_code)]
+    pub fn probe_pre_rope_q_tokens(
+        &self,
+        tokens: &[u32],
+        layer_mask: u64,
+    ) -> CResult<Vec<(usize, Vec<Vec<f32>>)>> {
+        let seq_len = tokens.len();
+        let dim = NUM_HEADS * ROTARY_DIM;
+        let ids_cpu = Tensor::new(tokens, &Device::Cpu)?.unsqueeze(0)?;
+        let mut h = self.embed_cpu.forward(&ids_cpu)?.to_device(&self.device)?;
+
+        let q_dim = NUM_HEADS * HEAD_DIM;
+        let kv_dim = NUM_KV_HEADS * HEAD_DIM;
+        let scale = 1.0 / (HEAD_DIM as f64).sqrt();
+        let mask = if seq_len > 1 {
+            Some(build_causal_mask(seq_len, 0, &self.device)?)
+        } else {
+            None
+        };
+
+        let mut captured = Vec::new();
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let norm_h = layer.attn_norm.forward(&h)?;
+            let qkv = layer.attn_qkv.forward(&norm_h)?;
+            let q = qkv
+                .narrow(D::Minus1, 0, q_dim)?
+                .reshape((1, seq_len, NUM_HEADS, HEAD_DIM))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let k = qkv
+                .narrow(D::Minus1, q_dim, kv_dim)?
+                .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let v = qkv
+                .narrow(D::Minus1, q_dim + kv_dim, kv_dim)?
+                .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                .transpose(1, 2)?
+                .contiguous()?;
+
+            if ((layer_mask >> l_idx) & 1) != 0 {
+                // Shape `[1, heads, seq_len, rotary_dim]` -> `[seq_len, heads * rotary_dim]`.
+                let flat = q
+                    .narrow(D::Minus1, 0, ROTARY_DIM)?
+                    .squeeze(0)?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .flatten_all()?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?;
+                let mut per_tok = Vec::with_capacity(seq_len);
+                for t in 0..seq_len {
+                    per_tok.push(flat[t * dim..(t + 1) * dim].to_vec());
+                }
+                captured.push((l_idx, per_tok));
+            }
+
+            let q = self.rope.apply(&q, 0, None)?;
+            let k = self.rope.apply(&k, 0, None)?;
+            let k = repeat_kv(k, NUM_HEADS / NUM_KV_HEADS)?;
+            let v = repeat_kv(v, NUM_HEADS / NUM_KV_HEADS)?;
+
+            let mut att = (q
+                .contiguous()?
+                .matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?
+                * scale)?;
+            if let Some(ref m) = mask {
+                att = att.broadcast_add(m)?;
+            }
+            let probs = candle_nn::ops::softmax_last_dim(&att)?;
+            let ctx = probs
+                .matmul(&v.contiguous()?)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((1, seq_len, q_dim))?;
+            h = (h + layer.attn_output.forward(&ctx)?)?;
+
+            let norm_mlp = layer.ffn_norm.forward(&h)?;
+            let gate_up = layer.ffn_up.forward(&norm_mlp)?;
+            let gate = gate_up.narrow(D::Minus1, 0, INTERMEDIATE_SIZE)?;
+            let up = gate_up.narrow(D::Minus1, INTERMEDIATE_SIZE, INTERMEDIATE_SIZE)?;
+            let mlp_out = layer
+                .ffn_down
+                .forward(&(candle_nn::ops::silu(&gate)? * up)?)?;
+            h = (h + mlp_out)?;
+        }
+
+        Ok(captured)
+    }
+
     /// Runs one isolated prefill probe returning mean-pooled pre-RoPE query activations
     /// `[NUM_HEADS * ROTARY_DIM]` for every layer in `layer_mask`.
     pub fn probe_pre_rope_q(
@@ -619,6 +711,79 @@ pub fn mean_pool_layers(captured: &[(usize, Vec<f32>)], selected_mask: u64) -> V
     }
     let inv = 1.0 / (count as f64);
     acc.into_iter().map(|s| (s * inv) as f32).collect()
+}
+
+/// Macro pooled vector paired with content-span micro token vectors.
+#[allow(dead_code)]
+pub type MacroMicroResult = Result<(Vec<f32>, Vec<Vec<f32>>), Box<dyn std::error::Error>>;
+
+/// Extracts both the macro pooled pre-RoPE query activation (identical to [`extract_pooled_prompt`])
+/// and the content-span micro per-token activations (averaged across `selected_mask` layers,
+/// excluding the leading `<|user|>` attention sink and trailing `<|end|><|assistant|>` wrapper).
+#[allow(dead_code)]
+pub fn extract_prompt_macro_and_micro(
+    model: &Phi4MiniGguf,
+    tokenizer: &Tokenizer,
+    prompt_text: &str,
+    selected_mask: u64,
+) -> MacroMicroResult {
+    let dim = NUM_HEADS * ROTARY_DIM;
+    let chat = format_phi4_chat(None, prompt_text);
+    let enc = tokenizer
+        .encode(chat, false)
+        .map_err(|e| format!("encode prompt: {e}"))?;
+    let ids = enc.get_ids();
+    let prefix_len = tokenizer
+        .encode("<|user|>", false)
+        .map(|e| e.get_ids().len())
+        .unwrap_or(1);
+    let suffix_len = tokenizer
+        .encode("<|end|><|assistant|>", false)
+        .map(|e| e.get_ids().len())
+        .unwrap_or(2);
+
+    let captured = model.probe_pre_rope_q_tokens(ids, selected_mask)?;
+    let seq_len = ids.len();
+    let mut layer_avg_tokens: Vec<Vec<f64>> = (0..seq_len).map(|_| vec![0.0_f64; dim]).collect();
+    let mut layer_count = 0usize;
+    for (idx, per_tok) in &captured {
+        if ((selected_mask >> *idx) & 1) != 0 && per_tok.len() == seq_len {
+            for (dst, src) in layer_avg_tokens.iter_mut().zip(per_tok.iter()) {
+                for (a, &v) in dst.iter_mut().zip(src.iter()) {
+                    *a += f64::from(v);
+                }
+            }
+            layer_count += 1;
+        }
+    }
+    if layer_count == 0 || seq_len == 0 {
+        return Ok((vec![0.0_f32; dim], Vec::new()));
+    }
+    let inv_l = 1.0 / (layer_count as f64);
+    let all_tokens: Vec<Vec<f32>> = layer_avg_tokens
+        .into_iter()
+        .map(|row| row.into_iter().map(|s| (s * inv_l) as f32).collect())
+        .collect();
+
+    // Macro pooled vector over all tokens (exact parity with `extract_pooled_prompt`).
+    let mut macro_acc = vec![0.0_f64; dim];
+    for tok in &all_tokens {
+        for (a, &v) in macro_acc.iter_mut().zip(tok.iter()) {
+            *a += f64::from(v);
+        }
+    }
+    let inv_s = 1.0 / (seq_len as f64);
+    let macro_q: Vec<f32> = macro_acc.into_iter().map(|s| (s * inv_s) as f32).collect();
+
+    // Content-span micro tokens (excluding `<|user|>` sink and `<|end|><|assistant|>` wrapper).
+    let content_start = prefix_len.min(seq_len);
+    let content_end = seq_len.saturating_sub(suffix_len).max(content_start);
+    let micro_tokens = if content_end > content_start {
+        all_tokens[content_start..content_end].to_vec()
+    } else {
+        all_tokens
+    };
+    Ok((macro_q, micro_tokens))
 }
 
 /// Extracts the pooled pre-RoPE query activation of a user prompt on the selected layers.
