@@ -46,7 +46,7 @@ fn print_help() {
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active v0.7 crates (liminal, kernel, core, adapter, xtask) (default).\n\
+           --check              Verify active v0.7 crates (8-crate workspace) (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\

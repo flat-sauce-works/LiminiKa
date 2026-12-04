@@ -98,6 +98,8 @@ jobs:
               - '.github/workflows/**'
             dsl:
               - 'src/dsl/**'
+              - 'src/host/**'
+              - 'src/cli/**'
               - 'examples/dsl/**'
               - 'tests/dsl/**'
               - '**/*.lmnk'
@@ -261,6 +263,21 @@ jobs:
               read("src/core/Cargo.toml"),
               "src/core/Cargo.toml liminika-kernel version",
           ).group(1)
+          host_dsl_ver = must_match(
+              r'(?m)^liminika-dsl\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/host/Cargo.toml"),
+              "src/host/Cargo.toml liminika-dsl version",
+          ).group(1)
+          cli_host_ver = must_match(
+              r'(?m)^liminika-host\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-host version",
+          ).group(1)
+          cli_adapter_ver = must_match(
+              r'(?m)^liminika-adapter\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-adapter version",
+          ).group(1)
           root_cmake = must_match(r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)', read("CMakeLists.txt"), "CMakeLists.txt project VERSION").group(1)
           c_str = must_match(r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"', read("include/liminika/lmnk_types.h"), "lmnk_types.h STRING").group(1)
           abi_h = read("include/liminika/lmnk_abi.h")
@@ -269,6 +286,9 @@ jobs:
               ("src/kernel/Cargo.toml liminika-liminal", kernel_liminal_ver == ver),
               ("src/core/Cargo.toml liminika-liminal", core_liminal_ver == ver),
               ("src/core/Cargo.toml liminika-kernel", core_kernel_ver == ver),
+              ("src/host/Cargo.toml liminika-dsl", host_dsl_ver == ver),
+              ("src/cli/Cargo.toml liminika-host", cli_host_ver == ver),
+              ("src/cli/Cargo.toml liminika-adapter", cli_adapter_ver == ver),
               ("CMakeLists.txt == lmnk_types.h", root_cmake == c_str),
               ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
           ]
@@ -852,28 +872,45 @@ jobs:
         with:
           key: dsl-validation-linux
 
-      - name: Test DSL crate, Validate Example DSL files & Run Composite Pack E2E
+      - name: Test DSL & CLI crates, Validate Example .lmnk Files & Run .lmnkp E2E
         run: |
-          cargo test --locked -p liminika-dsl
+          cargo test --locked -p liminika-dsl -p liminika-cli
           mapfile -t DSL_FILES < <(git ls-files '*.lmnk')
           if [ "${#DSL_FILES[@]}" -eq 0 ]; then
             echo "Error: No .lmnk DSL files found to validate."
             exit 1
           fi
           for file in "${DSL_FILES[@]}"; do
-            echo "Checking $file..."
+            echo "Checking & inspecting $file..."
             cargo run --locked -p liminika-cli -- check "$file"
+            cargo run --locked -p liminika-cli -- inspect "$file" --mermaid | grep -q '^flowchart TD$'
           done
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          TMP_PACK="$TMP_DIR/composite_demo.lmnkp"
-          if cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk "$TMP_PACK" --hash-only 2>/dev/null; then
-            echo "Error: pack without --detach-local unexpectedly accepted a DSL containing a local space."
+          KEY_SK="$TMP_DIR/ci.key"
+          KEY_PK="$TMP_DIR/ci.pub"
+          cargo run --locked -p liminika-cli -- keygen --secret "$KEY_SK" --public "$KEY_PK"
+
+          TMP_PACK_SHA="$TMP_DIR/composite_demo_sha256.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk --out "$TMP_PACK_SHA" 2>/dev/null; then
+            echo "Error: pack without --detach-local unexpectedly accepted composite_demo.lmnk."
             exit 1
           fi
-          cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk "$TMP_PACK" --detach-local --hash-only
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK" --require-hash
+          cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk --out "$TMP_PACK_SHA" --detach-local --hash sha256
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_SHA"
+
+          TMP_PACK_B3="$TMP_DIR/limina_poc_blake3.lmnkp"
+          if cargo run --locked -p liminika-cli -- pack examples/dsl/limina_poc.lmnk --out "$TMP_PACK_B3" 2>/dev/null; then
+            echo "Error: pack without --detach-local unexpectedly accepted limina_poc.lmnk."
+            exit 1
+          fi
+          cargo run --locked -p liminika-cli -- pack examples/dsl/limina_poc.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_B3" --pubkey "$KEY_PK"
+
+          TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_blake3.lmnkp"
+          cargo run --locked -p liminika-cli -- pack examples/dsl/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER" --hash blake3
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER"
 
   # =========================================================================
   # 6. PYTHON SCRIPT SYNTAX & CLI VERIFICATION

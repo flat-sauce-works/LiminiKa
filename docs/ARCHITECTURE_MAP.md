@@ -11,9 +11,10 @@ flowchart TD
   Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3578 prod LOC)"]
   Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2275 prod LOC)"]
   Lv3Dsl["Lv.3 DSL liminika-dsl<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1646 prod LOC)"]
-  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 5115 prod LOC)"]
-  Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 3996 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3197 prod LOC)"]
+  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 5274 prod LOC)"]
+  Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 4003 prod LOC)"]
+  Lv3Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1406 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3263 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -24,6 +25,12 @@ flowchart TD
   Lv3Adapter --> Lv2
   Lv3Adapter --> Lv1
   Lv3Adapter --> Lv0
+  Lv3Cli --> Lv3Adapter
+  Lv3Cli --> Lv2
+  Lv3Cli --> Lv3Dsl
+  Lv3Cli --> Lv3Host
+  Lv3Cli --> Lv1
+  Lv3Cli --> Lv0
 ```
 
 ## Active Crate Inventory
@@ -34,7 +41,8 @@ flowchart TD
 | Lv.1 | `liminika-kernel` | `src/kernel` | 3578 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
 | Lv.2 | `liminika-core` | `src/core` | 2275 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
 | Lv.3 DSL | `liminika-dsl` | `src/dsl` | 1646 | 0 | `std`, `0 unsafe`, `0 float` |
-| Lv.3 Host | `liminika-host` | `src/host` | 5115 | 5 | `std`, `0 unsafe` |
-| Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 3996 | 0 | `std`, `0 unsafe` |
-| Tooling | `xtask` | `xtask` | 3197 | 0 | `std`, `0 unsafe` |
-| **Total** | **7 crates** | — | **21397** | — | Unidirectional DAG verified |
+| Lv.3 Host | `liminika-host` | `src/host` | 5274 | 5 | `std`, `0 unsafe` |
+| Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 4003 | 0 | `std`, `0 unsafe` |
+| Lv.3 CLI | `liminika-cli` | `src/cli` | 1406 | 0 | `std`, `0 unsafe` |
+| Tooling | `xtask` | `xtask` | 3263 | 0 | `std`, `0 unsafe` |
+| **Total** | **8 crates** | — | **23035** | — | Unidirectional DAG verified |

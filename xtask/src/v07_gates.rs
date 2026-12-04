@@ -24,6 +24,7 @@ pub const ACTIVE_V07_CRATES: &[&str] = &[
     "src/dsl",
     "src/host",
     "src/adapter",
+    "src/cli",
     "xtask",
 ];
 
@@ -40,6 +41,10 @@ pub const HOST_CRATES: &[&str] = &["src/host"];
 /// Domain-isolated `std` adapter crates (`Lv.3`, zero `unsafe`, zero external deps).
 pub const ADAPTER_CRATES: &[&str] = &["src/adapter"];
 
+/// Thin upper-layer CLI and runtime-bridge crates (`Lv.3`, `std`, zero `unsafe`, zero direct ext
+/// deps; sole composition layer bridging `liminika-host` and `liminika-adapter`).
+pub const CLI_CRATES: &[&str] = &["src/cli"];
+
 /// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`..`Lv.3`).
 pub const FORBID_UNSAFE_CRATES: &[&str] = &[
     "src/liminal",
@@ -48,6 +53,7 @@ pub const FORBID_UNSAFE_CRATES: &[&str] = &[
     "src/dsl",
     "src/host",
     "src/adapter",
+    "src/cli",
 ];
 
 /// Workspace crates required to maintain strictly zero external dependencies in `Cargo.lock`.
@@ -125,7 +131,8 @@ const LLM_BANNED_WORDS: &[&str] = &[
     "rank1",
 ];
 
-const BANNED_COMPOUND_SUBSTRINGS: &[&str] = &["kv_cache", "head_dim", "meta-os", "meta_os"];
+const BANNED_COMPOUND_SUBSTRINGS: &[&str] =
+    &["kv_cache", "head_dim", "meta-os", "meta_os", "self_ref"];
 
 fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
     let mut deps = Vec::new();
@@ -236,6 +243,16 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     .into_iter()
     .chain(ALLOWED_HOST_EXTERNAL_DEPS.iter().copied())
     .collect();
+    let cli_allowed_direct: BTreeSet<&str> = [
+        "liminika-liminal",
+        "liminika-kernel",
+        "liminika-core",
+        "liminika-dsl",
+        "liminika-host",
+        "liminika-adapter",
+    ]
+    .into_iter()
+    .collect();
     let mut seen_local = BTreeSet::new();
 
     for pkg in &pkgs {
@@ -246,7 +263,9 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
                     pkg.name
                 ));
             }
-            if zero_dep_set.contains(pkg.name.as_str()) || pkg.name == "liminika-host" {
+            if zero_dep_set.contains(pkg.name.as_str())
+                || matches!(pkg.name.as_str(), "liminika-host" | "liminika-cli")
+            {
                 violations.push(format!(
                     "Lockfile dep gate: local crate `{}` unexpectedly has external source `{src}`",
                     pkg.name
@@ -273,6 +292,14 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
                     ));
                 }
             }
+        } else if pkg.name == "liminika-cli" {
+            for dep in &pkg.deps {
+                if !cli_allowed_direct.contains(dep.as_str()) {
+                    violations.push(format!(
+                        "Lockfile cli allowlist gate: `liminika-cli` depends on disallowed `{dep}`"
+                    ));
+                }
+            }
         } else {
             violations.push(format!(
                 "Lockfile dep gate: unexpected local package `{}`",
@@ -281,7 +308,10 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    for &req in ZERO_EXTERNAL_DEP_PACKAGES.iter().chain(&["liminika-host"]) {
+    for &req in ZERO_EXTERNAL_DEP_PACKAGES
+        .iter()
+        .chain(&["liminika-host", "liminika-cli"])
+    {
         if !seen_local.contains(req) {
             violations.push(format!(
                 "Lockfile dep gate: missing required local package `{req}` in Cargo.lock"
@@ -326,6 +356,17 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         (
             "src/adapter/Cargo.toml",
             &["liminika-liminal", "liminika-kernel", "liminika-core"],
+        ),
+        (
+            "src/cli/Cargo.toml",
+            &[
+                "liminika-liminal",
+                "liminika-kernel",
+                "liminika-core",
+                "liminika-dsl",
+                "liminika-host",
+                "liminika-adapter",
+            ],
         ),
         ("xtask/Cargo.toml", &[]),
     ];
@@ -388,7 +429,7 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "liminika_cli",
     ];
     let host_forbidden: &[&str] = &["liminika_adapter", "liminika_cli"];
-    let adapter_forbidden: &[&str] = &["liminika_dsl", "liminika_cli"];
+    let adapter_forbidden: &[&str] = &["liminika_dsl", "liminika_host", "liminika_cli"];
 
     for (crate_dir, forbidden) in [
         ("src/liminal", liminal_forbidden),
@@ -481,6 +522,7 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
         .iter()
         .chain(HOST_CRATES.iter())
         .chain(ADAPTER_CRATES.iter())
+        .chain(CLI_CRATES.iter())
     {
         let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
         let rel_lib = rel_posix(repo_root, &lib_rs);
@@ -496,6 +538,24 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
             }
             Err(_) => {
                 violations.push(format!("Lv.3 purity gate: missing {rel_lib}"));
+            }
+        }
+    }
+    for &crate_dir in CLI_CRATES {
+        let main_rs = repo_root.join(crate_dir).join("src/main.rs");
+        let rel_main = rel_posix(repo_root, &main_rs);
+        match fs::read_to_string(&main_rs) {
+            Ok(raw) => {
+                for req in ["#![forbid(unsafe_code)]", "#![deny(missing_docs)]"] {
+                    if !raw.contains(req) {
+                        violations.push(format!(
+                            "Lv.3 CLI purity gate: {rel_main}: missing mandatory attribute `{req}`"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                violations.push(format!("Lv.3 CLI purity gate: missing {rel_main}"));
             }
         }
     }
@@ -879,7 +939,7 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
         }
         let lineno = idx + 1;
         let lower = line.to_ascii_lowercase();
-        for &compound in &["meta-os", "meta_os"] {
+        for &compound in &["meta-os", "meta_os", "self_ref"] {
             if lower.contains(compound) {
                 violations.push(format!(
                     "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
@@ -1031,6 +1091,7 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
         let is_dsl = DSL_CRATES.contains(&crate_dir);
         let is_host = HOST_CRATES.contains(&crate_dir);
         let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
+        let is_cli = CLI_CRATES.contains(&crate_dir);
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
             violations.push(format!("Active crate gate: missing directory {crate_dir}"));
@@ -1114,6 +1175,10 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 if rel.starts_with("src/adapter/src/llm/") {
                     violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
                 }
+            } else if is_cli {
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+                violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
             }
         }
     }
@@ -1184,12 +1249,13 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         ("src/dsl", "Lv3Dsl", "Lv.3 DSL"),
         ("src/host", "Lv3Host", "Lv.3 Host"),
         ("src/adapter", "Lv3Adapter", "Lv.3 Adapter"),
+        ("src/cli", "Lv3Cli", "Lv.3 CLI"),
         ("xtask", "Xtask", "Tooling"),
     ];
     let local_pkg_names: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES
         .iter()
         .copied()
-        .chain(["liminika-host"])
+        .chain(["liminika-host", "liminika-cli"])
         .collect();
 
     let mut out = Vec::with_capacity(specs.len());
