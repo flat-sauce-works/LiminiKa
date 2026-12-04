@@ -18,9 +18,9 @@ use core::mem::size_of;
 use liminika_liminal::{Q7_SHIFT, Q7_UNIT, Q15_UNIT};
 
 use crate::invariants::{
-    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BUDGET_FLAG_EXHAUSTED, EMA_SHIFT_MAX,
-    MAX_ENSEMBLE_K, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET,
-    Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
+    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, BUDGET_FLAG_EXHAUSTED,
+    EMA_SHIFT_MAX, MAX_ENSEMBLE_K, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND,
+    POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
 };
 
 // ===================================================================
@@ -127,6 +127,22 @@ impl ResourceBound {
             status_flags: 0,
             reserved: [0; RESOURCE_BOUND_RESERVED_LEN],
         }
+    }
+
+    /// Returns `true` when every member obeys exact fixed-point, flag, fault-latch, and reserved
+    /// invariants (`baseline <= Q15_UNIT`, `headroom/deficit <= Q7_UNIT`, zero unknown flags or
+    /// reserved bytes, and `headroom_q7 == 0` whenever `BOUND_FLAG_FAULT` is latched).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        let fault_ok = (self.status_flags & BOUND_FLAG_FAULT) == 0 || self.headroom_q7 == 0;
+        (self.baseline_q15 <= Q15_UNIT)
+            & (self.headroom_q7 <= Q7_UNIT)
+            & (self.deficit_q7 <= Q7_UNIT)
+            & ((self.status_flags & !BOUND_KNOWN_FLAGS) == 0)
+            & (self.reserved[0] == 0)
+            & (self.reserved[1] == 0)
+            & fault_ok
     }
 
     /// Updates continuous EMA baseline, headroom contraction, and deficit from one turn sample.

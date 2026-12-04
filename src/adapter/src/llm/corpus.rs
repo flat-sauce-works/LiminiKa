@@ -16,9 +16,9 @@ use liminika_kernel::{
     SpaceTopology, step_kernel,
 };
 use liminika_liminal::{
-    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
-    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PortObservation, Q7_MAX, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PortObservation, Q7_MAX,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
 };
 
 use crate::llm::math::{
@@ -564,18 +564,26 @@ impl GroundedCorpus {
 
         let regime = if is_guard_trap {
             CorpusRegime::GuardTrap
-        } else if fact_in_basin {
-            if micro_lifts_to_exterior {
-                CorpusRegime::Exterior
-            } else {
-                CorpusRegime::Interior
-            }
-        } else if (micro_bridges_fact || residual_ratio > max_unexp)
-            && top_fact_cos > ood_bridge_floor
-        {
-            CorpusRegime::Exterior
         } else {
-            CorpusRegime::Unobserved
+            let macro_lacuna = if fact_in_basin {
+                Lacuna::Interior
+            } else if (micro_bridges_fact || residual_ratio > max_unexp)
+                && top_fact_cos > ood_bridge_floor
+            {
+                Lacuna::Exterior
+            } else {
+                Lacuna::Unobserved
+            };
+            let micro_lacuna = if fact_in_basin && micro_lifts_to_exterior {
+                Lacuna::Exterior
+            } else {
+                Lacuna::Unobserved
+            };
+            match macro_lacuna.fold_lossless(micro_lacuna) {
+                Lacuna::Interior => CorpusRegime::Interior,
+                Lacuna::Exterior => CorpusRegime::Exterior,
+                Lacuna::Unobserved | Lacuna::Undefined => CorpusRegime::Unobserved,
+            }
         };
 
         // Quantize excesses for `Lv.1 step_kernel`.

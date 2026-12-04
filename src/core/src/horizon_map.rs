@@ -44,6 +44,32 @@ pub struct HorizonEntry {
     pub born_epoch: u32,
 }
 
+impl HorizonEntry {
+    /// Reconstructs a persisted [`HorizonEntry`] fail-closed, verifying that `trace` is valid,
+    /// active (`level_q7 > 0`), floorless (`floor_q7 == 0`), and never exceeds the initial cut
+    /// face energy (`trace.level_q7 <= face.raw().energy_q7`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_verified_parts(
+        face: CutFace<Predicted>,
+        trace: EnergyTrace,
+        born_epoch: u32,
+    ) -> Option<Self> {
+        if !trace.is_valid()
+            || trace.level_q7 == 0
+            || trace.floor_q7 != 0
+            || trace.level_q7 > face.raw().energy_q7
+        {
+            return None;
+        }
+        Some(Self {
+            face,
+            trace,
+            born_epoch,
+        })
+    }
+}
+
 /// Cross-turn match emitted by [`HorizonMap::probe_actual`].
 ///
 /// Carries strictly an unverified [`SeamLink<BridgedLink>`] (`!ActionAuthorized`,
@@ -113,6 +139,25 @@ impl<const N: usize> HorizonMap<N> {
         } else {
             None
         }
+    }
+
+    /// Restores a persisted [`HorizonEntry`] directly into slot `idx` fail-closed, preserving
+    /// decayed `trace.level_q7`, `born_epoch`, and exact slot index.
+    ///
+    /// Returns `false` without mutating the map when `idx >= N` or `entry` fails validation.
+    #[inline]
+    #[must_use]
+    pub const fn restore_entry(&mut self, idx: usize, entry: HorizonEntry) -> bool {
+        if idx >= N
+            || !entry.trace.is_valid()
+            || entry.trace.level_q7 == 0
+            || entry.trace.floor_q7 != 0
+            || entry.trace.level_q7 > entry.face.raw().energy_q7
+        {
+            return false;
+        }
+        self.entries[idx] = Some(entry);
+        true
     }
 
     /// Retains an unresolved [`CutFace<Predicted>`] on the horizon for future cross-turn matching.
@@ -290,5 +335,47 @@ mod tests {
         }
         assert!(map.is_empty());
         assert!(map.probe_actual(&anchor, &policy).is_none());
+    }
+
+    #[test]
+    fn horizon_map_restore_entry_preserves_decayed_energy_and_rejects_tamper() {
+        let policy = SeamPolicy::with_egress_triad();
+        let mut budget = StepBudget::new(4);
+        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let seed = CutFace::actual(5, shape, PolicyTag::NONE, 0, 64, 0xAABB_CCDD).unwrap();
+        let pred = seed.abstract_upward(&mut budget, 2).unwrap();
+
+        let mut live: HorizonMap<4> = HorizonMap::empty();
+        assert!(live.retain_predicted(pred, 77));
+        assert_eq!(live.tick_decay(2), 0);
+        assert_eq!(live.tick_decay(2), 0);
+        let snap = *live.get(0).unwrap();
+        assert!(snap.trace.level_q7 < snap.face.raw().energy_q7);
+
+        let rebuilt_face = CutFace::<Predicted>::from_raw_verified(snap.face.into_raw()).unwrap();
+        let rebuilt_entry =
+            HorizonEntry::from_verified_parts(rebuilt_face, snap.trace, snap.born_epoch).unwrap();
+
+        let mut restored: HorizonMap<4> = HorizonMap::empty();
+        assert!(restored.restore_entry(0, rebuilt_entry));
+        assert_eq!(restored, live);
+
+        // Both decay identically and produce identical BridgedLink matches.
+        assert_eq!(live.tick_decay(2), restored.tick_decay(2));
+        let anchor =
+            CutFace::actual(9, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+        assert_eq!(
+            live.probe_actual(&anchor, &policy),
+            restored.probe_actual(&anchor, &policy)
+        );
+
+        // Tampered energy exceeding face energy or non-zero floor fails closed.
+        let mut inflated = snap;
+        inflated.trace.level_q7 = inflated.face.raw().energy_q7 + 1;
+        assert!(!restored.restore_entry(0, inflated));
+        let mut floored = snap;
+        floored.trace.floor_q7 = 1;
+        assert!(!restored.restore_entry(0, floored));
+        assert!(!restored.restore_entry(4, snap));
     }
 }

@@ -166,6 +166,9 @@ pub const BOUND_FLAG_FLOOR: u8 = 1 << 1;
 /// Bound status bit `2`: external fault latched fail-closed (`0x04`).
 pub const BOUND_FLAG_FAULT: u8 = 1 << 2;
 
+/// Bitmask of all defined `BOUND_FLAG_*` status bits (`0x07`).
+pub const BOUND_KNOWN_FLAGS: u8 = BOUND_FLAG_WALL | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT;
+
 /// Budget status bit `0`: discrete `StepBudget` limit was reached (`0x01`).
 pub const BUDGET_FLAG_EXHAUSTED: u8 = 1 << 0;
 
@@ -235,6 +238,12 @@ pub const RESOURCE_BOUND_RESERVED_LEN: usize = 2;
 /// Reserved tail byte count inside 8-byte `CutShape` (`3` bytes).
 pub const CUT_SHAPE_RESERVED_LEN: usize = 3;
 
+/// Exact byte size of `KernelMode` (`1` byte, `#[repr(u8)]`).
+pub const POD_SIZE_KERNEL_MODE: usize = 1;
+
+/// Exact byte size of `TopologyError` (`1` byte, `#[repr(u8)]`).
+pub const POD_SIZE_TOPOLOGY_ERROR: usize = 1;
+
 /// Exact byte size of `PortSpec` (`4` bytes).
 pub const POD_SIZE_PORT_SPEC: usize = 4;
 
@@ -243,6 +252,9 @@ pub const POD_SIZE_LANE_SPEC: usize = 8;
 
 /// Exact byte size of `ResonancePolicy` (`4` bytes).
 pub const POD_SIZE_RESONANCE_POLICY: usize = 4;
+
+/// Exact byte size of `SpaceTopology` (`216` bytes, `#[repr(C)]`, zero implicit padding).
+pub const POD_SIZE_SPACE_TOPOLOGY: usize = 216;
 
 /// Exact byte size of `PhysicalBoundSpec` (`8` bytes).
 pub const POD_SIZE_PHYSICAL_BOUND_SPEC: usize = 8;
@@ -267,6 +279,9 @@ pub const POD_SIZE_CUT_SHAPE: usize = 8;
 
 /// Exact byte size of `CutFaceRaw` (`20` bytes).
 pub const POD_SIZE_CUT_FACE_RAW: usize = 20;
+
+/// Exact byte size of `SeamPolicy` (`16` bytes, `MAX_TAG_CLAUSES * 2`).
+pub const POD_SIZE_SEAM_POLICY: usize = 16;
 
 /// Exact byte size of `SeamMatchInfo` (`16` bytes).
 pub const POD_SIZE_SEAM_MATCH_INFO: usize = 16;

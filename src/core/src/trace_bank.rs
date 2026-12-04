@@ -13,7 +13,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_PINNED};
 
-use crate::invariants::{POD_SIZE_TRACE_SLOT, TRACE_SLOT_FLAG_OCCUPIED};
+use crate::invariants::{POD_SIZE_TRACE_SLOT, TRACE_SLOT_FLAG_OCCUPIED, TRACE_SLOT_KNOWN_FLAGS};
 
 /// Compact 16-byte (`#[repr(C)]`, zero implicit padding) entry stored inside [`TraceBank`].
 #[repr(C)]
@@ -63,6 +63,29 @@ impl TraceSlot {
     #[must_use]
     pub const fn is_pinned(self) -> bool {
         (self.restrict_mask & RESTRICT_PINNED) != 0
+    }
+
+    /// Returns `true` when every member of this slot obeys occupancy, energy-trace, flag, and
+    /// restriction invariants.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        if (self.flags & !TRACE_SLOT_KNOWN_FLAGS) != 0 {
+            return false;
+        }
+        if !self.is_occupied() {
+            self.id == 0
+                && self.locality_sig == 0
+                && self.trace.level_q7 == 0
+                && self.trace.floor_q7 == 0
+                && self.trace.deposit_count == 0
+                && self.trace.emit_count == 0
+                && self.policy_tag.raw() == 0
+                && self.restrict_mask == 0
+                && self.age_epochs == 0
+        } else {
+            self.trace.is_valid() && (self.restrict_mask & !RESTRICT_KNOWN_MASK) == 0
+        }
     }
 }
 
@@ -177,6 +200,20 @@ impl<const N: usize> TraceBank<N> {
             i += 1;
         }
         count
+    }
+
+    /// Restores a persisted [`TraceSlot`] directly into `idx` fail-closed, preserving exact slot
+    /// index, `age_epochs`, `deposit_count`, `emit_count`, and occupancy flags.
+    ///
+    /// Returns `false` without mutating the bank when `idx >= N` or `!slot.is_valid()`.
+    #[inline]
+    #[must_use]
+    pub const fn restore_slot(&mut self, idx: usize, slot: TraceSlot) -> bool {
+        if idx >= N || !slot.is_valid() {
+            return false;
+        }
+        self.slots[idx] = slot;
+        true
     }
 
     /// Deposits energy into an existing slot matching `req.id`, or allocates an unoccupied /
@@ -412,5 +449,66 @@ mod tests {
         assert_eq!(rec.emitted_q7, 60);
         assert_eq!(rec.matched_bands, 2);
         assert_eq!(bank.get(0).unwrap().trace.level_q7, 40);
+    }
+
+    #[test]
+    fn trace_bank_restore_slot_preserves_age_counts_index_and_rejects_tamper() {
+        let mut live: TraceBank<3> = TraceBank::empty();
+        assert_eq!(
+            live.deposit(TraceDeposit {
+                id: 10,
+                locality_sig: 0xAA_BB_CC_DD,
+                policy_tag: PolicyTag::NONE,
+                restrict_mask: 0,
+                amount_q7: 2,
+                floor_q7: 0,
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            live.deposit(TraceDeposit {
+                id: 20,
+                locality_sig: 0x11_22_33_44,
+                policy_tag: PolicyTag::NONE,
+                restrict_mask: RESTRICT_PINNED,
+                amount_q7: 80,
+                floor_q7: 20,
+            }),
+            Some(1)
+        );
+        // Age and reclaim slot 0 while slot 1 stays at index 1 with non-zero age and emit_count.
+        for _ in 0..3 {
+            let _ = live.evaporate_all(2);
+        }
+        let _ = live
+            .recall_and_consume(0x11_22_00_00, FULL_SIG_MASK, 1, 15)
+            .unwrap();
+        assert!(!live.get(0).unwrap().is_occupied());
+        let snap1 = *live.get(1).unwrap();
+        assert_eq!(snap1.age_epochs, 3);
+        assert_eq!(snap1.trace.emit_count, 1);
+
+        let mut restored: TraceBank<3> = TraceBank::empty();
+        for idx in 0..3 {
+            assert!(restored.restore_slot(idx, *live.get(idx).unwrap()));
+        }
+        assert_eq!(restored, live);
+
+        // Both live and restored continue identically on the next turn.
+        assert_eq!(live.evaporate_all(2), restored.evaporate_all(2));
+        assert_eq!(live, restored);
+
+        // Fail-closed rejection of OOB index, unknown flags, bad trace, or dirty unoccupied slot.
+        assert!(!restored.restore_slot(3, snap1));
+        let mut bad_flags = snap1;
+        bad_flags.flags |= 0x80;
+        assert!(!restored.restore_slot(1, bad_flags));
+        let mut bad_trace = snap1;
+        bad_trace.trace.level_q7 = 10;
+        bad_trace.trace.floor_q7 = 30;
+        assert!(!restored.restore_slot(1, bad_trace));
+        let mut dirty_empty = TraceSlot::empty();
+        dirty_empty.age_epochs = 1;
+        assert!(!restored.restore_slot(0, dirty_empty));
     }
 }

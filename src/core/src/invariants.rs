@@ -178,6 +178,9 @@ pub const SECTION_KIND_TOPOLOGY: u16 = 4;
 /// Canonical `v0.7` section ID `5`: serialized 16x64 signed vector bank.
 pub const SECTION_KIND_VECTOR_BANK: u16 = 5;
 
+/// Canonical `v0.7` section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
+pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
+
 /// Reserved security section ID `0xFF01`: cryptographic content hash.
 pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
 
@@ -256,6 +259,9 @@ pub const CONTAINER_ERR_LOCAL_CONTAMINATION: u8 = 5;
 
 /// Trace slot flag bit `0`: slot is occupied by a live or pinned entry (`0x01`).
 pub const TRACE_SLOT_FLAG_OCCUPIED: u8 = 1 << 0;
+
+/// Bitmask of all defined `TRACE_SLOT_FLAG_*` bits (`0x01`).
+pub const TRACE_SLOT_KNOWN_FLAGS: u8 = TRACE_SLOT_FLAG_OCCUPIED;
 
 /// Reserved tail byte count inside 8-byte `BoundSummary` (`3` bytes).
 pub const BOUND_SUMMARY_RESERVED_LEN: usize = 3;

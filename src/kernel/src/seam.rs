@@ -143,8 +143,8 @@ use liminika_liminal::{
 use crate::bound::StepBudget;
 use crate::invariants::{
     CUT_SHAPE_RESERVED_LEN, MAX_SEAM_LINKS, MAX_SEAMS, MIN_OVERLAP_BITS, POD_SIZE_CUT_FACE_RAW,
-    POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_EMPTY,
-    SEAM_POLARITY_PREDICTED, SYNTH_DOMAIN_BIT,
+    POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, POD_SIZE_SEAM_POLICY, SEAM_POLARITY_ACTUAL,
+    SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_DOMAIN_BIT,
 };
 use crate::trace::{EnergyTrace, decay_q7_step};
 
@@ -215,6 +215,24 @@ impl CutShape {
             min_overlap_bits,
             reserved: [0; CUT_SHAPE_RESERVED_LEN],
         })
+    }
+
+    /// Returns `true` iff this [`CutShape`] satisfies non-empty mask, subset, minimum overlap, and
+    /// zero-reserved invariants.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        let mut i = 0usize;
+        while i < CUT_SHAPE_RESERVED_LEN {
+            if self.reserved[i] != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        self.channel_mask != 0
+            && (self.required_mask & !self.channel_mask) == 0
+            && self.min_overlap_bits >= MIN_OVERLAP_BITS
+            && (self.channel_mask.count_ones() as u8) >= self.min_overlap_bits
     }
 
     /// Evaluates symmetric overlap between `self` and `other`, returning `Some(overlap_mask)` when
@@ -457,6 +475,37 @@ impl CutFace<Predicted> {
                 energy_q7: trace.level_q7,
                 reserved: 0,
                 source_sig,
+            },
+            _polarity: PhantomData,
+        })
+    }
+
+    /// Reconstructs a confined [`CutFace<Predicted>`] from a persisted [`CutFaceRaw`] fail-closed.
+    ///
+    /// Rejects non-`Predicted` polarity, zero depth, invalid [`CutShape`], live
+    /// `POLICY_TAG_EGRESS_SINK`, unknown restriction bits, out-of-range energy, or non-zero
+    /// reserved bytes, and re-applies `Predicted` confinement tags and restriction rails while
+    /// preserving any additional taint bits carried in `raw`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_verified(raw: CutFaceRaw) -> Option<Self> {
+        if raw.polarity != SEAM_POLARITY_PREDICTED
+            || raw.depth == 0
+            || !raw.shape.is_valid()
+            || raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+            || (raw.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
+            || raw.energy_q7 == 0
+            || raw.energy_q7 > Q7_MAX
+            || raw.reserved != 0
+        {
+            return None;
+        }
+        let (policy_tag, restrict_mask) = confine_predicted(raw.policy_tag, raw.restrict_mask);
+        Some(Self {
+            raw: CutFaceRaw {
+                policy_tag,
+                restrict_mask,
+                ..raw
             },
             _polarity: PhantomData,
         })
@@ -982,6 +1031,7 @@ const _: () = {
     assert!(size_of::<CutFaceRaw>() == POD_SIZE_CUT_FACE_RAW);
     assert!(size_of::<CutFace<Actual>>() == POD_SIZE_CUT_FACE_RAW);
     assert!(size_of::<CutFace<Predicted>>() == POD_SIZE_CUT_FACE_RAW);
+    assert!(size_of::<SeamPolicy>() == POD_SIZE_SEAM_POLICY);
     assert!(size_of::<SeamMatchInfo>() == POD_SIZE_SEAM_MATCH_INFO);
     assert!(size_of::<SeamLink<VerifiedLink>>() == POD_SIZE_SEAM_MATCH_INFO);
 };
@@ -1030,5 +1080,47 @@ mod tests {
         let egress =
             CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
         assert!(match_verified(&secret_untrusted, &egress, &policy).is_none());
+    }
+
+    #[test]
+    fn predicted_from_raw_verified_roundtrips_and_rejects_tampered_inputs() {
+        let mut budget = StepBudget::new(4);
+        let shape = CutShape::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
+        let seed = CutFace::actual(
+            7,
+            shape,
+            PolicyTag::new(POLICY_TAG_SECRET),
+            RESTRICT_LOCAL_ONLY,
+            90,
+            0x1234_5678,
+        )
+        .unwrap();
+        let pred = seed.abstract_upward(&mut budget, 2).unwrap();
+        let restored = CutFace::<Predicted>::from_raw_verified(pred.into_raw()).unwrap();
+        assert_eq!(restored, pred);
+        assert!(restored.raw().policy_tag.has_any(POLICY_TAG_SECRET));
+        assert!(restored.raw().policy_tag.has_any(POLICY_TAG_UNTRUSTED_IN));
+
+        let mut bad = pred.into_raw();
+        bad.polarity = SEAM_POLARITY_ACTUAL;
+        assert!(CutFace::<Predicted>::from_raw_verified(bad).is_none());
+
+        let mut bad_egress = pred.into_raw();
+        bad_egress.policy_tag = bad_egress
+            .policy_tag
+            .union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
+        assert!(CutFace::<Predicted>::from_raw_verified(bad_egress).is_none());
+
+        let mut bad_depth = pred.into_raw();
+        bad_depth.depth = 0;
+        assert!(CutFace::<Predicted>::from_raw_verified(bad_depth).is_none());
+
+        let mut bad_energy = pred.into_raw();
+        bad_energy.energy_q7 = Q7_MAX + 1;
+        assert!(CutFace::<Predicted>::from_raw_verified(bad_energy).is_none());
+
+        let mut bad_reserved = pred.into_raw();
+        bad_reserved.reserved = 1;
+        assert!(CutFace::<Predicted>::from_raw_verified(bad_reserved).is_none());
     }
 }

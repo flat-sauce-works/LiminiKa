@@ -125,10 +125,12 @@
 //! ```
 
 use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
 
 use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
-    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, Q7_FAULT_BIT,
+    LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, POD_SIZE_LACUNA,
+    Q7_FAULT_BIT,
 };
 use crate::policy::PolicyEvalReport;
 
@@ -225,6 +227,23 @@ impl Lacuna {
             Self::Interior
         } else {
             Self::Exterior
+        }
+    }
+
+    /// Lossless upward boundary join (bounded join-semilattice):
+    /// `Unobserved < Interior < Exterior < Undefined`.
+    ///
+    /// Any observed [`Self::Exterior`] (or fail-closed [`Self::Undefined`]) reading lifts the
+    /// folded outcome and is never diluted or averaged away by surrounding [`Self::Interior`]
+    /// readings.
+    #[inline(always)]
+    #[must_use]
+    pub const fn fold_lossless(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Undefined, _) | (_, Self::Undefined) => Self::Undefined,
+            (Self::Exterior, _) | (_, Self::Exterior) => Self::Exterior,
+            (Self::Interior, _) | (_, Self::Interior) => Self::Interior,
+            (Self::Unobserved, Self::Unobserved) => Self::Unobserved,
         }
     }
 }
@@ -408,6 +427,11 @@ impl<T> Clearance<Commit, T> {
     }
 }
 
+const _: () = {
+    assert!(size_of::<Lacuna>() == POD_SIZE_LACUNA);
+    assert!(align_of::<Lacuna>() == POD_SIZE_LACUNA);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +449,44 @@ mod tests {
         assert!(Lacuna::Interior.observed() && Lacuna::Exterior.observed());
         assert_eq!(Lacuna::from_code(255), Lacuna::Undefined);
         assert_eq!(Lacuna::from_code(Lacuna::Exterior.code()), Lacuna::Exterior);
+    }
+
+    #[test]
+    fn lacuna_fold_lossless_satisfies_bounded_join_semilattice_laws() {
+        let all = [
+            Lacuna::Unobserved,
+            Lacuna::Interior,
+            Lacuna::Exterior,
+            Lacuna::Undefined,
+        ];
+        for &a in &all {
+            // Idempotence, identity (`Unobserved`), and absorbing element (`Undefined`).
+            assert_eq!(a.fold_lossless(a), a);
+            assert_eq!(a.fold_lossless(Lacuna::Unobserved), a);
+            assert_eq!(Lacuna::Unobserved.fold_lossless(a), a);
+            assert_eq!(a.fold_lossless(Lacuna::Undefined), Lacuna::Undefined);
+            assert_eq!(Lacuna::Undefined.fold_lossless(a), Lacuna::Undefined);
+            for &b in &all {
+                // Commutativity.
+                assert_eq!(a.fold_lossless(b), b.fold_lossless(a));
+                for &c in &all {
+                    // Associativity.
+                    assert_eq!(
+                        a.fold_lossless(b).fold_lossless(c),
+                        a.fold_lossless(b.fold_lossless(c))
+                    );
+                }
+            }
+        }
+        // Exterior lifts Interior and never dilutes back down.
+        assert_eq!(
+            Lacuna::Interior.fold_lossless(Lacuna::Exterior),
+            Lacuna::Exterior
+        );
+        assert_eq!(
+            Lacuna::Exterior.fold_lossless(Lacuna::Interior),
+            Lacuna::Exterior
+        );
     }
 
     #[test]

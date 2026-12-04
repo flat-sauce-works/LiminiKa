@@ -108,6 +108,13 @@ impl EnergyTrace {
         emitted
     }
 
+    /// Returns `true` when `level_q7` and `floor_q7` obey `floor_q7 <= level_q7 <= Q7_MAX`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        (self.level_q7 <= Q7_MAX) & (self.floor_q7 <= Q7_MAX) & (self.level_q7 >= self.floor_q7)
+    }
+
     /// Returns `true` when `level_q7` has settled at or below `floor_q7`.
     #[inline(always)]
     #[must_use]

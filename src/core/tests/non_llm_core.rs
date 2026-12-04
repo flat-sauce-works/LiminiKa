@@ -11,8 +11,8 @@
 //!   plus automatic reaping of expired hypotheses)
 
 use liminika_core::{
-    BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_from_decision, compose_signed_slots_16x64,
+    BoundBank, ComposeRequest, HorizonEntry, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit,
+    VECTOR_LEN, compose_from_decision, compose_signed_slots_16x64,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, ImprintedCut, KernelInput, KernelMode,
@@ -24,8 +24,8 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
-    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 #[test]
@@ -338,4 +338,148 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     assert_eq!(reaped_total, 1);
     assert!(horizon.is_empty());
     assert!(horizon.probe_actual(&anchor, &policy).is_none());
+}
+
+#[test]
+fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_HYPOTHESIS,
+    );
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+    let spec0 = PhysicalBoundSpec::new(24_000, 2_000, 2, 8, 32);
+    let spec1 = PhysicalBoundSpec::new(20_000, 1_500, 2, 8, 32);
+    let policy = KernelPolicy {
+        bound_spec: spec0,
+        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 4, 2),
+        contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+        seam_policy: SeamPolicy::with_egress_triad(),
+        step_budget_limit: 8,
+        max_k: 2,
+    };
+
+    // 1. Run all four organs into non-trivial active states (fault latch, headroom contraction,
+    //    trace aging/emission, horizon decay, residual trace accumulation).
+    let mut kstate_live = KernelState::new(8_000, 2);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    input.load_sample_q15 = 30_000;
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 100;
+    input.observations[1].lacuna_code = Lacuna::Exterior.code();
+    input.observations[1].confidence_q7 = 72;
+    input.observations[1].conflict_q7 = 48;
+    input.observations[1].locality_sig = 0x12_34_56_78;
+    let _ = step_kernel(&topo, &policy, &mut kstate_live, &input);
+    let _ = step_kernel(&topo, &policy, &mut kstate_live, &input);
+
+    let mut bbank_live = BoundBank::new([spec0, spec1], [8_000, 8_000]).unwrap();
+    let _ = bbank_live.observe_all(&[29_000, 12_000], &[false, true]);
+
+    let mut tbank_live: TraceBank<4> = TraceBank::empty();
+    let _ = tbank_live.deposit(TraceDeposit {
+        id: 1,
+        locality_sig: 0xAA_BB_CC_DD,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+        amount_q7: 2,
+        floor_q7: 0,
+    });
+    let _ = tbank_live.deposit(TraceDeposit {
+        id: 2,
+        locality_sig: 0x12_34_56_78,
+        policy_tag: PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        restrict_mask: RESTRICT_PINNED | RESTRICT_LOCAL_ONLY,
+        amount_q7: 90,
+        floor_q7: 16,
+    });
+    for _ in 0..3 {
+        let _ = tbank_live.evaporate_all(2);
+    }
+    let _ = tbank_live
+        .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20)
+        .unwrap();
+
+    let mut budget = StepBudget::new(4);
+    let shape = CutShape::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
+    let pred = CutFace::actual(7, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78)
+        .unwrap()
+        .abstract_upward(&mut budget, 2)
+        .unwrap();
+    let mut hmap_live: HorizonMap<4> = HorizonMap::empty();
+    assert!(hmap_live.retain_predicted(pred, kstate_live.epoch_id));
+    let _ = hmap_live.tick_decay(2);
+    let _ = hmap_live.tick_decay(2);
+
+    // 2. Page-out -> verified fail-closed page-in across all four organs.
+    let mut kstate_restored = KernelState::from_verified_parts(
+        kstate_live.epoch_id,
+        kstate_live.resource_bound,
+        kstate_live.residual_trace,
+        kstate_live.prev_active_mask,
+    )
+    .unwrap();
+    let mut bbank_restored =
+        BoundBank::from_parts(*bbank_live.specs(), *bbank_live.as_slice()).unwrap();
+    let mut tbank_restored: TraceBank<4> = TraceBank::empty();
+    for i in 0..4 {
+        assert!(tbank_restored.restore_slot(i, *tbank_live.get(i).unwrap()));
+    }
+    let mut hmap_restored: HorizonMap<4> = HorizonMap::empty();
+    for i in 0..4 {
+        if let Some(entry) = hmap_live.get(i) {
+            let face = CutFace::<Predicted>::from_raw_verified(entry.face.into_raw()).unwrap();
+            let rebuilt =
+                HorizonEntry::from_verified_parts(face, entry.trace, entry.born_epoch).unwrap();
+            assert!(hmap_restored.restore_entry(i, rebuilt));
+        }
+    }
+
+    assert_eq!(kstate_restored, kstate_live);
+    assert_eq!(bbank_restored, bbank_live);
+    assert_eq!(tbank_restored, tbank_live);
+    assert_eq!(hmap_restored, hmap_live);
+
+    // 3. Continued execution on original and restored organs must match bit-for-bit.
+    input.load_sample_q15 = 10_000;
+    let d_live = step_kernel(&topo, &policy, &mut kstate_live, &input);
+    let d_rest = step_kernel(&topo, &policy, &mut kstate_restored, &input);
+    assert_eq!(d_live, d_rest);
+    assert_eq!(kstate_live, kstate_restored);
+
+    assert_eq!(
+        bbank_live.observe_all(&[10_000, 10_000], &[false, false]),
+        bbank_restored.observe_all(&[10_000, 10_000], &[false, false])
+    );
+    assert_eq!(bbank_live, bbank_restored);
+
+    assert_eq!(tbank_live.evaporate_all(2), tbank_restored.evaporate_all(2));
+    assert_eq!(tbank_live, tbank_restored);
+
+    assert_eq!(hmap_live.tick_decay(2), hmap_restored.tick_decay(2));
+    let anchor = CutFace::actual(
+        9,
+        shape,
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        100,
+        0x12_34_56_78,
+    )
+    .unwrap();
+    assert_eq!(
+        hmap_live.probe_actual(&anchor, &policy.seam_policy),
+        hmap_restored.probe_actual(&anchor, &policy.seam_policy)
+    );
+    assert_eq!(hmap_live, hmap_restored);
 }

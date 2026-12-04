@@ -272,6 +272,9 @@ pub const PULSE_RESERVED_LEN: usize = 21;
 // 7. Compile-Time POD Byte Sizes
 // ===================================================================
 
+/// Exact byte size of `Lacuna` (`1` byte, `#[repr(u8)]`).
+pub const POD_SIZE_LACUNA: usize = 1;
+
 /// Exact byte size of `PolicyClause` (`4` bytes).
 pub const POD_SIZE_POLICY_CLAUSE: usize = 4;
 

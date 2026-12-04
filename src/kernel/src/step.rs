@@ -15,14 +15,13 @@ use core::mem::size_of;
 
 use liminika_liminal::{
     BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
-    CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
-    LACUNA_CODE_UNOBSERVED, Lacuna, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
-    PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED,
-    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
-    PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state,
-    restrict_blocks_egress,
+    CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
+    Lacuna, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED,
+    PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT,
+    PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO, PULSE_TRIGGER_RESIDUAL_ECHO,
+    PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT,
+    RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state, restrict_blocks_egress,
 };
 
 use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
@@ -68,6 +67,34 @@ impl KernelState {
             prev_active_mask: 0,
             reserved: 0,
         }
+    }
+
+    /// Returns `true` when `resource_bound`, `residual_trace`, and `reserved` all satisfy kernel
+    /// invariants.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.resource_bound.is_valid() && self.residual_trace.is_valid() && self.reserved == 0
+    }
+
+    /// Reconstructs a persisted [`KernelState`] fail-closed using single-source `Lv.1` invariant
+    /// validation.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_verified_parts(
+        epoch_id: u32,
+        resource_bound: ResourceBound,
+        residual_trace: EnergyTrace,
+        prev_active_mask: u16,
+    ) -> Option<Self> {
+        let state = Self {
+            epoch_id,
+            resource_bound,
+            residual_trace,
+            prev_active_mask,
+            reserved: 0,
+        };
+        if state.is_valid() { Some(state) } else { None }
     }
 }
 
@@ -219,8 +246,7 @@ pub fn step_kernel(
 
     let mut turn_taint_tags = PolicyTag::NONE;
     let mut turn_restrict_bits = 0u8;
-    let mut any_observed = false;
-    let mut any_exterior = false;
+    let mut folded_lacuna = Lacuna::Unobserved;
     let mut any_fault = false;
     let mut peak_conflict_q7 = 0u8;
     let mut peak_confidence_q7 = 0u8;
@@ -247,10 +273,11 @@ pub fn step_kernel(
         }
         if obs.is_fault() {
             any_fault = true;
+            folded_lacuna = folded_lacuna.fold_lossless(Lacuna::Undefined);
             continue;
         }
+        folded_lacuna = folded_lacuna.fold_lossless(lac);
         if lac.observed() {
-            any_observed = true;
             folded_sig ^= obs.locality_sig;
             if obs.conflict_q7 > peak_conflict_q7 {
                 peak_conflict_q7 = obs.conflict_q7;
@@ -260,9 +287,6 @@ pub fn step_kernel(
             }
             if obs.pressure_q15 > peak_pressure_q15 {
                 peak_pressure_q15 = obs.pressure_q15;
-            }
-            if matches!(lac, Lacuna::Exterior) {
-                any_exterior = true;
             }
             // Externalized residual ports NEVER self-deposit back into EnergyTrace.
             if !spec.is_residual() {
@@ -280,9 +304,11 @@ pub fn step_kernel(
         }
     }
 
-    if any_fault {
+    if any_fault || matches!(folded_lacuna, Lacuna::Undefined) {
         return build_fault_decision(state, policy, active_mask);
     }
+    let any_observed = folded_lacuna.observed();
+    let any_exterior = matches!(folded_lacuna, Lacuna::Exterior);
 
     // Update turn-cadence ResourceBound & EnergyTrace.
     let prev_baseline = state.resource_bound.baseline_q15;
@@ -445,13 +471,7 @@ pub fn step_kernel(
         PULSE_TRIGGER_NONE
     };
 
-    let lacuna_code = if any_exterior {
-        LACUNA_CODE_EXTERIOR
-    } else if any_observed {
-        LACUNA_CODE_INTERIOR
-    } else {
-        LACUNA_CODE_UNOBSERVED
-    };
+    let lacuna_code = folded_lacuna.code();
     let clearance_code = if seams.commit_clearances > 0 {
         CLEARANCE_CODE_COMMIT
     } else if seams.action_clearances > 0 {
@@ -550,5 +570,46 @@ mod tests {
         let fault = step_kernel(&topo, &policy, &mut state, &input);
         assert!(fault.pulse.is_fault());
         assert_eq!(fault.ensemble.ensemble_k, 0);
+    }
+
+    #[test]
+    fn kernel_state_from_verified_parts_roundtrips_and_rejects_invalid_state() {
+        let spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
+        let mut live = KernelState::new(8_192, 4);
+        live.epoch_id = 42;
+        live.prev_active_mask = 0b0101;
+        live.resource_bound.observe_load(spec, 30_000, false);
+        live.residual_trace.deposit(50);
+
+        let restored = KernelState::from_verified_parts(
+            live.epoch_id,
+            live.resource_bound,
+            live.residual_trace,
+            live.prev_active_mask,
+        )
+        .unwrap();
+        assert_eq!(restored, live);
+
+        // Fault-latched bound with non-zero headroom must fail closed.
+        let mut bad_bound = live.resource_bound;
+        bad_bound.status_flags |= crate::invariants::BOUND_FLAG_FAULT;
+        bad_bound.headroom_q7 = 10;
+        assert!(KernelState::from_verified_parts(1, bad_bound, live.residual_trace, 0).is_none());
+
+        // Headroom > Q7_UNIT must fail closed.
+        let mut over_bound = live.resource_bound;
+        over_bound.headroom_q7 = Q7_UNIT + 1;
+        assert!(KernelState::from_verified_parts(1, over_bound, live.residual_trace, 0).is_none());
+
+        // Trace level < floor must fail closed.
+        let mut bad_trace = live.residual_trace;
+        bad_trace.floor_q7 = 60;
+        bad_trace.level_q7 = 10;
+        assert!(KernelState::from_verified_parts(1, live.resource_bound, bad_trace, 0).is_none());
+
+        // Non-zero reserved member fails validation.
+        let mut bad_reserved = live;
+        bad_reserved.reserved = 1;
+        assert!(!bad_reserved.is_valid());
     }
 }

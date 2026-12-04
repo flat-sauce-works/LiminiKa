@@ -110,6 +110,37 @@ impl<const N: usize> BoundBank<N> {
         Some(Self { specs, bounds })
     }
 
+    /// Reconstructs a persisted [`BoundBank`] fail-closed from explicit axis specs and live
+    /// [`ResourceBound`] states, preserving contracted `headroom_q7`, `deficit_q7`,
+    /// `breach_streak`, and `BOUND_FLAG_WALL`/`BOUND_FLAG_FAULT` latches.
+    ///
+    /// Returns `None` if `N == 0` or any `spec` or `bound` fails validation.
+    #[inline]
+    #[must_use]
+    pub const fn from_parts(
+        specs: [PhysicalBoundSpec; N],
+        bounds: [ResourceBound; N],
+    ) -> Option<Self> {
+        if N == 0 {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < N {
+            if !specs[i].is_valid() || !bounds[i].is_valid() {
+                return None;
+            }
+            i += 1;
+        }
+        Some(Self { specs, bounds })
+    }
+
+    /// Borrows all configured axis [`PhysicalBoundSpec`] values.
+    #[inline(always)]
+    #[must_use]
+    pub const fn specs(&self) -> &[PhysicalBoundSpec; N] {
+        &self.specs
+    }
+
     /// Borrows axis `idx`'s live [`ResourceBound`] immutably.
     #[inline(always)]
     #[must_use]
@@ -199,5 +230,34 @@ mod tests {
         let s2 = bank.observe_all(&[10_000, 10_000, 10_000], &[false, false, false]);
         assert!(!s2.has_wall_or_fault());
         assert!(s2.min_headroom_q7 > s1.min_headroom_q7);
+    }
+
+    #[test]
+    fn bound_bank_from_parts_preserves_fault_and_headroom_and_rejects_invalid() {
+        let specs = [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+            PhysicalBoundSpec::new(20_000, 1_000, 2, 16, 40),
+        ];
+        let mut live = BoundBank::new(specs, [8_000, 8_000]).unwrap();
+        let _ = live.observe_all(&[30_000, 10_000], &[false, true]);
+        assert!(live.axis(0).unwrap().headroom_q7 < Q7_UNIT);
+        assert_eq!(live.axis(1).unwrap().headroom_q7, 0);
+        assert!(live.summary().has_wall_or_fault());
+
+        let mut restored = BoundBank::from_parts(*live.specs(), *live.as_slice()).unwrap();
+        assert_eq!(restored, live);
+        assert_eq!(restored.summary(), live.summary());
+
+        // Continued observation advances identically on live and restored banks.
+        let n1 = live.observe_all(&[12_000, 12_000], &[false, false]);
+        let n2 = restored.observe_all(&[12_000, 12_000], &[false, false]);
+        assert_eq!(n1, n2);
+        assert_eq!(live, restored);
+
+        // Tampered fault-latched bound with non-zero headroom must fail closed.
+        let mut bad_bounds = *live.as_slice();
+        bad_bounds[1].status_flags |= liminika_kernel::BOUND_FLAG_FAULT;
+        bad_bounds[1].headroom_q7 = 32;
+        assert!(BoundBank::from_parts(specs, bad_bounds).is_none());
     }
 }

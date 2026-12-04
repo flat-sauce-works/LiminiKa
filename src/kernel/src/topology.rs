@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PolicyClause, PolicyTag, Q7_MAX,
@@ -16,7 +16,8 @@ use liminika_liminal::{
 
 use crate::invariants::{
     DECAY_SHIFT_MAX, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
-    MAX_LANES, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC, POD_SIZE_RESONANCE_POLICY, PORT_ROLE_ANCHOR,
+    MAX_LANES, POD_SIZE_KERNEL_MODE, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC,
+    POD_SIZE_RESONANCE_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
     PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
     TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT,
     TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS,
@@ -362,9 +363,14 @@ impl SpaceTopology {
 }
 
 const _: () = {
+    assert!(size_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
+    assert!(align_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
+    assert!(size_of::<TopologyError>() == POD_SIZE_TOPOLOGY_ERROR);
+    assert!(align_of::<TopologyError>() == POD_SIZE_TOPOLOGY_ERROR);
     assert!(size_of::<PortSpec>() == POD_SIZE_PORT_SPEC);
     assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
     assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
+    assert!(size_of::<SpaceTopology>() == POD_SIZE_SPACE_TOPOLOGY);
 };
 
 #[cfg(test)]
