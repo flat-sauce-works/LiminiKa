@@ -29,7 +29,9 @@ use liminika_liminal::{
 use crate::llm::math::cosine_similarity;
 use crate::llm::pooling::{BasePriorProfile, NullCalibrationEnvelope};
 use crate::llm::prebake::PrebakeArtifact;
-use crate::llm::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy};
+use crate::llm::simhash::{
+    FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy, SimHashEncoder,
+};
 
 /// Port index 0: host-pinned self-anchor (`POLICY_TAG_PINNED_GUARD | RESTRICT_PINNED`).
 pub const PORT_ANCHOR: usize = 0;
@@ -343,7 +345,7 @@ pub struct LlmKernelBridge {
     base_prior: BasePriorProfile,
     null_envelope: NullCalibrationEnvelope,
     neutral_refs: Vec<Vec<f32>>,
-    simhash: RademacherSimHash,
+    simhash: SimHashEncoder,
     lane_steering_vectors: [[i8; VECTOR_LEN]; MAX_LANES],
     sig_policy: SigMatchPolicy,
     verify_exact: bool,
@@ -361,7 +363,8 @@ impl LlmKernelBridge {
     #[must_use]
     pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmBridgeConfig) -> Option<Self> {
         let activation_dim = artifact.fingerprint.activation_dim as usize;
-        let simhash = RademacherSimHash::new(activation_dim, artifact.simhash_seed)?;
+        let simhash =
+            SimHashEncoder::from_projection(activation_dim, &artifact.simhash_projection)?;
         let topology = build_default_llm_topology();
         if topology.validate().is_err() {
             return None;
@@ -424,10 +427,10 @@ impl LlmKernelBridge {
         &self.null_envelope
     }
 
-    /// Borrows the deterministic [`RademacherSimHash`] encoder.
+    /// Borrows the deterministic [`SimHashEncoder`].
     #[inline]
     #[must_use]
-    pub fn simhash(&self) -> &RademacherSimHash {
+    pub fn simhash(&self) -> &SimHashEncoder {
         &self.simhash
     }
 
@@ -928,6 +931,9 @@ mod tests {
             envelope,
             neutral_refs,
             lane_steering,
+            simhash_projection: crate::llm::simhash::SimHashProjection::RandomRademacher {
+                seed: crate::llm::simhash::DEFAULT_SIMHASH_SEED,
+            },
         }
     }
 
@@ -1069,6 +1075,7 @@ mod tests {
             prior_rank: 2,
             steer_max_rad: 0.12,
             sig_policy: SigMatchPolicy::LEGACY_3A,
+            simhash_mode: crate::llm::simhash::SimHashMode::AlignedRademacher,
         };
         let art = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
         let bridge = LlmKernelBridge::from_prebake(&art, LlmBridgeConfig::default());

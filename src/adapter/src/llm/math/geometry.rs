@@ -192,3 +192,108 @@ pub fn linear_cka(x: &[Vec<f32>], y: &[Vec<f32>]) -> f32 {
         (num / denom).clamp(0.0, 1.0) as f32
     }
 }
+
+/// Extracts up to `max_rank` deterministic top principal eigenvectors of the sample matrix
+/// `rows` (`n x d`, already mean-centered) via deflated power iteration (`f64` accumulation,
+/// zero RNG, zero external deps, zero `unsafe`).
+///
+/// Unlike taking individual high-norm outlier probes, each extracted basis vector maximizes
+/// variance *shared across the entire corpus* (`argmax ||X v||^2`), stripping common-mode
+/// pretraining cones without erasing isolated domain topics.
+#[must_use]
+pub fn extract_principal_components(rows: &[Vec<f32>], max_rank: usize) -> Vec<Vec<f32>> {
+    let Some(first) = rows.first() else {
+        return Vec::new();
+    };
+    let dim = first.len();
+    if dim == 0 || max_rank == 0 {
+        return Vec::new();
+    }
+    let mut work: Vec<Vec<f32>> = rows
+        .iter()
+        .filter(|r| r.len() == dim)
+        .map(|r| {
+            r.iter()
+                .map(|&v| if v.is_finite() { v } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let n = work.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let rank_cap = max_rank.min(n).min(dim);
+    let mut basis: Vec<Vec<f32>> = Vec::with_capacity(rank_cap);
+    const POWER_ITERS: usize = 20;
+
+    for _ in 0..rank_cap {
+        // Seed deterministically from the highest-energy remaining residual row.
+        let best_row = work
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (idx, l2_norm(r)))
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        let Some((seed_idx, seed_norm)) = best_row else {
+            break;
+        };
+        if seed_norm <= 1e-6 {
+            break;
+        }
+        let mut v = work[seed_idx].clone();
+        if normalize_in_place(&mut v) <= 1e-6 {
+            break;
+        }
+
+        let mut next = vec![0.0_f64; dim];
+        for _ in 0..POWER_ITERS {
+            next.fill(0.0);
+            for row in &work {
+                let proj = f64::from(dot_f32(row, &v));
+                for (acc, &x) in next.iter_mut().zip(row.iter()) {
+                    *acc += proj * f64::from(x);
+                }
+            }
+            for (dst, &src) in v.iter_mut().zip(next.iter()) {
+                *dst = src as f32;
+            }
+            // Re-orthogonalize against all previously extracted eigenvectors (2-pass).
+            for _ in 0..2 {
+                for b in &basis {
+                    let p = dot_f32(&v, b);
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        *vi -= p * bi;
+                    }
+                }
+            }
+            if normalize_in_place(&mut v) <= 1e-6 {
+                break;
+            }
+        }
+        if l2_norm(&v) <= 0.5 {
+            break;
+        }
+
+        // Canonicalize sign deterministically (largest-magnitude entry positive).
+        let pivot_neg = v
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()).then_with(|| b.0.cmp(&a.0)))
+            .is_some_and(|(_, &val)| val < 0.0);
+        if pivot_neg {
+            for x in &mut v {
+                *x = -*x;
+            }
+        }
+
+        // Deflate `work` along `v`.
+        for row in &mut work {
+            let p = dot_f32(row, &v);
+            for (ri, &vi) in row.iter_mut().zip(v.iter()) {
+                *ri -= p * vi;
+            }
+        }
+        basis.push(v);
+    }
+    basis
+}

@@ -12,6 +12,7 @@
 
 use core::f32::consts::PI;
 
+use crate::llm::math::{build_orthonormal_basis, dot_f32, extract_principal_components};
 use crate::llm::pooling::BasePriorProfile;
 
 /// Number of signature bits emitted by [`RademacherSimHash`] (`4` bands x `8` bits).
@@ -87,6 +88,223 @@ const fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// SimHash hyperplane projection strategy (all emit the identical `Lv.0` 32-bit `locality_sig`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimHashMode {
+    /// Deterministic SplitMix64 `{-1, +1}` Rademacher hyperplanes (`4 * dim` B, zero multiplies).
+    RandomRademacher = 0,
+    /// Model-aligned `sign(orthogonal_axis) in {-1, +1}` hyperplanes (`4 * dim` B, zero multiplies).
+    AlignedRademacher = 1,
+    /// Model-aligned continuous `f32` orthonormal axes (`32 * 4 * dim` B, dot products).
+    ContinuousOrthogonal = 2,
+}
+
+/// Serializable hyperplane payload carried inside a prebaked `.lmnkc` container.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimHashProjection {
+    /// Deterministic random Rademacher hyperplanes regenerated from `seed`.
+    RandomRademacher {
+        /// SplitMix64 seed.
+        seed: u64,
+    },
+    /// Prebaked `sign(axis)` packed into one `u32` word per coordinate (`dim` words total).
+    AlignedRademacher {
+        /// Packed 32-bit sign table (`bit b == 1` means `+1`, `0` means `-1`).
+        packed_signs: Vec<u32>,
+    },
+    /// Prebaked 32 continuous unit-norm orthogonal axes (`32 x dim`).
+    ContinuousOrthogonal {
+        /// 32 pairwise-orthogonal `f32` unit vectors.
+        axes: Vec<Vec<f32>>,
+    },
+}
+
+impl SimHashProjection {
+    /// Returns the discriminant [`SimHashMode`].
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> SimHashMode {
+        match self {
+            Self::RandomRademacher { .. } => SimHashMode::RandomRademacher,
+            Self::AlignedRademacher { .. } => SimHashMode::AlignedRademacher,
+            Self::ContinuousOrthogonal { .. } => SimHashMode::ContinuousOrthogonal,
+        }
+    }
+}
+
+/// Builds 32 deterministic pairwise-orthonormal `f32` axes aligned with the dominant directions of
+/// `residuals`, padding any remaining axes (if `residuals` spans `< 32` dimensions) with
+/// orthogonalized SplitMix64 vectors so all 32 axes are unit-norm and mutually orthogonal.
+#[must_use]
+pub fn build_orthogonal_simhash_axes(
+    residuals: &[Vec<f32>],
+    dim: usize,
+    seed: u64,
+) -> Option<Vec<Vec<f32>>> {
+    if dim < SIMHASH_BITS {
+        return None;
+    }
+    // Extract true top principal components of the residualized neutral corpus first, then
+    // complete to 32 mutually orthogonal axes with deterministic SplitMix64 directions if needed.
+    let mut candidates = extract_principal_components(residuals, SIMHASH_BITS);
+    if candidates.len() < SIMHASH_BITS {
+        let mut rng = seed ^ 0xA5A5_5A5A_1357_9BDF;
+        let extra_needed = (SIMHASH_BITS - candidates.len()).saturating_add(16);
+        for _ in 0..extra_needed {
+            let mut v = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                let x = splitmix64(&mut rng);
+                let f = (((x >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                v.push(f);
+            }
+            candidates.push(v);
+        }
+    }
+
+    let axes = build_orthonormal_basis(&candidates, SIMHASH_BITS);
+    if axes.len() == SIMHASH_BITS {
+        Some(axes)
+    } else {
+        None
+    }
+}
+
+/// Binarizes 32 continuous `f32` axes into a compact L1-resident packed `{-1, +1}` table
+/// (`dim` `u32` words = `4 * dim` bytes; `9.2 KiB` for `dim = 2304`).
+#[must_use]
+pub fn pack_axes_to_rademacher_signs(axes: &[Vec<f32>], dim: usize) -> Option<Vec<u32>> {
+    if dim == 0 || axes.len() != SIMHASH_BITS || axes.iter().any(|a| a.len() != dim) {
+        return None;
+    }
+    let mut packed = vec![0u32; dim];
+    for (b, axis) in axes.iter().enumerate() {
+        let bit = 1u32 << b;
+        for (dst, &val) in packed.iter_mut().zip(axis.iter()) {
+            if !val.is_finite() {
+                return None;
+            }
+            if val >= 0.0 {
+                *dst |= bit;
+            }
+        }
+    }
+    Some(packed)
+}
+
+/// Runtime 32-bit SimHash encoder supporting all three [`SimHashMode`] projections under one
+/// uniform API (`0` external deps, `0` `unsafe`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimHashEncoder {
+    /// Packed `{-1, +1}` Rademacher encoder (used for both random and aligned sign tables).
+    PackedRademacher {
+        /// Underlying 12 KiB L1-resident packed encoder.
+        inner: RademacherSimHash,
+        /// Provenance mode (`RandomRademacher` vs `AlignedRademacher`).
+        mode: SimHashMode,
+    },
+    /// Continuous `f32` orthonormal axis encoder (`32 x dim`).
+    ContinuousOrthogonal {
+        /// Input dimension.
+        dim: usize,
+        /// 32 pairwise-orthogonal unit vectors.
+        axes: Vec<Vec<f32>>,
+    },
+}
+
+impl SimHashEncoder {
+    /// Compiles a [`SimHashProjection`] into a runtime [`SimHashEncoder`], returning `None`
+    /// fail-closed on dimension or non-finite faults.
+    #[must_use]
+    pub fn from_projection(dim: usize, proj: &SimHashProjection) -> Option<Self> {
+        if dim == 0 {
+            return None;
+        }
+        match proj {
+            SimHashProjection::RandomRademacher { seed } => Some(Self::PackedRademacher {
+                inner: RademacherSimHash::new(dim, *seed)?,
+                mode: SimHashMode::RandomRademacher,
+            }),
+            SimHashProjection::AlignedRademacher { packed_signs } => {
+                if packed_signs.len() != dim {
+                    return None;
+                }
+                Some(Self::PackedRademacher {
+                    inner: RademacherSimHash::from_packed_signs(dim, 0, packed_signs.clone())?,
+                    mode: SimHashMode::AlignedRademacher,
+                })
+            }
+            SimHashProjection::ContinuousOrthogonal { axes } => {
+                if axes.len() != SIMHASH_BITS
+                    || axes
+                        .iter()
+                        .any(|a| a.len() != dim || a.iter().any(|x| !x.is_finite()))
+                {
+                    return None;
+                }
+                Some(Self::ContinuousOrthogonal {
+                    dim,
+                    axes: axes.clone(),
+                })
+            }
+        }
+    }
+
+    /// Returns the active [`SimHashMode`].
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> SimHashMode {
+        match self {
+            Self::PackedRademacher { mode, .. } => *mode,
+            Self::ContinuousOrthogonal { .. } => SimHashMode::ContinuousOrthogonal,
+        }
+    }
+
+    /// Returns the runtime projection table footprint in bytes.
+    #[inline]
+    #[must_use]
+    pub fn table_bytes(&self) -> usize {
+        match self {
+            Self::PackedRademacher { inner, .. } => inner.packed_signs().len() * 4,
+            Self::ContinuousOrthogonal { dim, .. } => SIMHASH_BITS * dim * 4,
+        }
+    }
+
+    /// Encodes `vec` into a 32-bit `locality_sig` (`0` fail-closed on mismatch or non-finite).
+    #[must_use]
+    pub fn encode(&self, vec: &[f32]) -> u32 {
+        match self {
+            Self::PackedRademacher { inner, .. } => inner.encode(vec),
+            Self::ContinuousOrthogonal { dim, axes } => {
+                if vec.len() != *dim || vec.iter().any(|x| !x.is_finite()) {
+                    return 0;
+                }
+                let mut sig = 0u32;
+                for (b, axis) in axes.iter().enumerate() {
+                    if dot_f32(vec, axis) >= 0.0 {
+                        sig |= 1u32 << b;
+                    }
+                }
+                sig
+            }
+        }
+    }
+
+    /// Residualizes `vec` through `prior` and encodes into a 32-bit `locality_sig`.
+    #[must_use]
+    pub fn encode_residualized(&self, vec: &[f32], prior: &BasePriorProfile) -> u32 {
+        if prior.sample_count == 0 || prior.mean.len() != vec.len() {
+            return self.encode(vec);
+        }
+        let (residual, rho) = prior.residualize(vec);
+        if rho > 1e-6 && residual.len() == vec.len() {
+            self.encode(&residual)
+        } else {
+            self.encode(vec)
+        }
+    }
+}
+
 /// Deterministic 32-hyperplane Rademacher SimHash encoder (`0` external deps, `0` `unsafe`).
 ///
 /// Stores one packed `u32` sign word per input coordinate (`4 * dim` bytes total; `12 KiB` for
@@ -119,6 +337,26 @@ impl RademacherSimHash {
             seed,
             packed_signs,
         })
+    }
+
+    /// Wraps an externally prebaked packed sign table (`packed_signs.len() == dim`).
+    #[must_use]
+    pub fn from_packed_signs(dim: usize, seed: u64, packed_signs: Vec<u32>) -> Option<Self> {
+        if dim == 0 || packed_signs.len() != dim {
+            return None;
+        }
+        Some(Self {
+            dim,
+            seed,
+            packed_signs,
+        })
+    }
+
+    /// Borrows the packed 32-bit sign table (`dim` words).
+    #[inline]
+    #[must_use]
+    pub fn packed_signs(&self) -> &[u32] {
+        &self.packed_signs
     }
 
     /// Returns the expected input vector dimension.

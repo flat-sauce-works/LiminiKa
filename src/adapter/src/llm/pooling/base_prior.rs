@@ -4,7 +4,7 @@
 //! Neutral startup base-prior probes and deterministic anisotropic subspace centering
 //! ([`BasePriorProfile`]) for pre-RoPE LLM query activations (`0` external deps, `0` `unsafe`).
 
-use crate::llm::math::{build_orthonormal_basis, l2_norm, project_orthogonal_residual};
+use crate::llm::math::{extract_principal_components, project_orthogonal_residual};
 
 /// Embedded 24-prompt multilingual neutral startup prior probe corpus.
 pub const DEFAULT_STARTUP_PRIOR_PROBES_RAW: &str = include_str!("startup_prior_probes.txt");
@@ -84,22 +84,19 @@ impl BasePriorProfile {
             };
         }
 
-        // Center each probe and sort by descending residual energy for deterministic basis order.
-        let mut centered: Vec<(f32, Vec<f32>)> = probes
+        // Center probes and extract true top-`max_rank` principal eigenvectors of the shared
+        // covariance matrix (`X^T X`) so only corpus-wide pretraining modes are stripped.
+        let centered: Vec<Vec<f32>> = probes
             .iter()
             .filter(|r| r.len() == dim)
             .map(|r| {
-                let c: Vec<f32> = r
-                    .iter()
+                r.iter()
                     .zip(mean.iter())
                     .map(|(&v, &m)| if v.is_finite() { v - m } else { 0.0 })
-                    .collect();
-                (l2_norm(&c), c)
+                    .collect()
             })
             .collect();
-        centered.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let ordered: Vec<Vec<f32>> = centered.into_iter().map(|(_, c)| c).collect();
-        let common_basis = build_orthonormal_basis(&ordered, max_rank);
+        let common_basis = extract_principal_components(&centered, max_rank);
 
         Self {
             sample_count: valid_count,
