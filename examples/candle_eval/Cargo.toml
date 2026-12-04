@@ -20,7 +20,10 @@ cuda = ["candle-core/cuda", "candle-nn/cuda"]
 candle-core = "0.8"
 candle-nn = "0.8"
 liminika-adapter = { path = "../../src/adapter" }
+liminika-cli = { path = "../../src/cli" }
 liminika-core = { path = "../../src/core" }
+liminika-dsl = { path = "../../src/dsl" }
+liminika-host = { path = "../../src/host" }
 liminika-kernel = { path = "../../src/kernel" }
 liminika-liminal = { path = "../../src/liminal" }
 serde = { version = "1.0", features = ["derive"] }
@@ -42,6 +45,10 @@ path = "src/bin/v07_bench.rs"
 [[bin]]
 name = "v07_ministral_bench"
 path = "src/bin/v07_ministral_bench.rs"
+
+[[bin]]
+name = "v07_phase4d_e2e"
+path = "src/bin/v07_phase4d_e2e.rs"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

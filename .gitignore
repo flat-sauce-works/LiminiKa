@@ -160,6 +160,7 @@ snapshots/*
 .env
 .env.*
 !.env.example
+# Local and test Ed25519 signing seeds (keep test keys inside /.scratch/)
 *.pem
 *.key
 *.crt
