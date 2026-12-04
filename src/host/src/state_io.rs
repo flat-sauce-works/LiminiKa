@@ -1,0 +1,784 @@
+// name: src/host/src/state_io.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Universal `.lmnkl` dormant state codec (`CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`) and
+//! fail-closed persistent equilibrium store ([`EquilibriumStore`]).
+//!
+//! - Uses **strictly** `Lv.1`/`Lv.2` SSOT verified restore APIs (`KernelState::from_verified_parts`,
+//!   `TraceBank::restore_slot`, `BoundBank::from_parts`, `CutFace::<Predicted>::from_raw_verified`,
+//!   `HorizonEntry::from_verified_parts`, `HorizonMap::restore_entry`).
+//! - Confines wall-clock timestamps (`last_active_unix_sec`) exclusively to the host layer and
+//!   applies absence-time evaporation safely (`saturating_sub`, `RESTRICT_PINNED` immune).
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use liminika_core::{
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
+    HorizonEntry, HorizonMap, SECTION_KIND_BOUND_BANK, SECTION_KIND_HORIZON_MAP,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
+};
+use liminika_kernel::{
+    CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, PhysicalBoundSpec, ResourceBound,
+};
+use liminika_liminal::{BoundaryPulse, PolicyTag, Predicted};
+
+use crate::integrity::{
+    IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
+    verify_container_integrity,
+};
+use crate::path_guard::{PathGuardError, validate_confined_relative_path};
+use crate::telemetry::HOST_BOUND_AXES;
+
+/// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
+pub const SECTION_HOST_META: u16 = 0x0100;
+
+/// Current `.lmnkl` host metadata schema version (`1`).
+pub const LMNKL_SCHEMA_VERSION: u32 = 1;
+
+/// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`16`).
+pub const HOST_TRACE_CAP: usize = 16;
+
+/// Default stack capacity of [`HorizonMap`] persisted inside `.lmnkl` (`16`).
+pub const HOST_HORIZON_CAP: usize = 16;
+
+/// Upper cap on absence evaporation ticks applied on reload (`255`).
+pub const MAX_ABSENCE_TICKS: u32 = 255;
+
+const HOST_META_BYTES: usize = 88;
+const KERNEL_STATE_BYTES: usize = 20;
+const TRACE_SLOT_BYTES: usize = 16;
+const BOUND_AXIS_BYTES: usize = 16;
+const HORIZON_RECORD_BYTES: usize = 30;
+
+/// Host-only metadata stored in section `0x0100` of a `.lmnkl` local state container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMeta {
+    /// Host metadata schema version ([`LMNKL_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
+    pub logical_epoch_id: u32,
+    /// Host wall-clock timestamp in Unix seconds when this state was last active.
+    pub last_active_unix_sec: u64,
+    /// Seconds per absence evaporation tick (`0` disables wall-clock evaporation for determinism).
+    pub evaporation_unit_sec: u32,
+    /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed on reload.
+    pub topology_crc32: u32,
+    /// Latest dormant `64 B` [`BoundaryPulse`] for zero-unfold startup seeding.
+    pub last_pulse: BoundaryPulse,
+}
+
+/// Complete persisted four-organ dormant state for one space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DormantSpaceState {
+    /// Host metadata and dormant `BoundaryPulse`.
+    pub meta: HostMeta,
+    /// `Lv.1` persistent cross-turn kernel state.
+    pub kernel_state: KernelState,
+    /// `Lv.2` long-term consumptive decay memory bank.
+    pub trace_bank: TraceBank<HOST_TRACE_CAP>,
+    /// `Lv.2` multi-axis physical resource bound bank.
+    pub bound_bank: BoundBank<HOST_BOUND_AXES>,
+    /// `Lv.2` cross-turn unresolved `Predicted` hypothesis map.
+    pub horizon_map: HorizonMap<HOST_HORIZON_CAP>,
+}
+
+impl DormantSpaceState {
+    /// Applies wall-clock absence evaporation safely (`now.saturating_sub(last_active_unix_sec)`),
+    /// returning the number of logical evaporation ticks applied (`0..=255`).
+    ///
+    /// - Clock rollback (`now < last_active_unix_sec`) yields `0` ticks (safe fail-closed).
+    /// - `evaporation_unit_sec == 0` yields `0` ticks (deterministic test mode).
+    /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
+    pub fn apply_absence_evaporation(
+        &mut self,
+        now_unix_sec: u64,
+        decay_shift: u8,
+        residual_floor_q7: u8,
+    ) -> u32 {
+        let unit = u64::from(self.meta.evaporation_unit_sec);
+        if unit == 0 {
+            return 0;
+        }
+        let elapsed = now_unix_sec.saturating_sub(self.meta.last_active_unix_sec);
+        let ticks = (elapsed / unit).min(u64::from(MAX_ABSENCE_TICKS)) as u32;
+        for _ in 0..ticks {
+            let _ = self.trace_bank.evaporate_all(decay_shift);
+            let _ = self.horizon_map.tick_decay(decay_shift);
+            self.kernel_state
+                .residual_trace
+                .evaporate(decay_shift, residual_floor_q7);
+        }
+        if ticks > 0 {
+            self.meta.last_active_unix_sec = now_unix_sec;
+        }
+        ticks
+    }
+}
+
+/// Persistence policy controlling whether [`EquilibriumStore`] may write `.lmnkl` files to disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistenceMode {
+    /// Normal disk-backed `.lmnkl` persistence with atomic writes and `.corrupt` quarantine.
+    Persistent,
+    /// Strictly volatile mode: any disk write attempt fails with [`StateIoError::EphemeralPersistDenied`].
+    Ephemeral,
+}
+
+/// Structured fail-closed error returned by `.lmnkl` codec and [`EquilibriumStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateIoError {
+    /// Underlying `Lv.2` container error.
+    Container(ContainerError),
+    /// Cryptographic integrity verification or sealing error.
+    Integrity(IntegrityError),
+    /// Path guard validation error.
+    PathGuard(PathGuardError),
+    /// Filesystem I/O failure.
+    Io(String),
+    /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
+    MissingLocalSnapshotFlags,
+    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`].
+    UnsupportedSchema(u32),
+    /// Persisted `topology_crc32` disagreed with the expected blueprint topology.
+    TopologyCrcMismatch {
+        /// Expected CRC32 from the active blueprint/atlas.
+        expected: u32,
+        /// Observed CRC32 inside the `.lmnkl` container.
+        found: u32,
+    },
+    /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore validation.
+    InvalidSectionPayload(String),
+    /// Attempted to persist state while store is configured in [`PersistenceMode::Ephemeral`].
+    EphemeralPersistDenied,
+}
+
+impl fmt::Display for StateIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Container(e) => write!(f, "container error: {e:?}"),
+            Self::Integrity(e) => write!(f, "integrity error: {e}"),
+            Self::PathGuard(e) => write!(f, "path guard error: {e}"),
+            Self::Io(msg) => write!(f, "state I/O error: {msg}"),
+            Self::MissingLocalSnapshotFlags => f.write_str(
+                ".lmnkl container missing CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT",
+            ),
+            Self::UnsupportedSchema(v) => write!(f, "unsupported .lmnkl schema version {v}"),
+            Self::TopologyCrcMismatch { expected, found } => write!(
+                f,
+                ".lmnkl topology_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
+            ),
+            Self::InvalidSectionPayload(msg) => write!(f, "invalid .lmnkl section payload: {msg}"),
+            Self::EphemeralPersistDenied => {
+                f.write_str("disk persistence denied in ephemeral mode")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StateIoError {}
+
+impl From<ContainerError> for StateIoError {
+    fn from(e: ContainerError) -> Self {
+        Self::Container(e)
+    }
+}
+
+impl From<IntegrityError> for StateIoError {
+    fn from(e: IntegrityError) -> Self {
+        Self::Integrity(e)
+    }
+}
+
+impl From<PathGuardError> for StateIoError {
+    fn from(e: PathGuardError) -> Self {
+        Self::PathGuard(e)
+    }
+}
+
+/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` bytes sealed with
+/// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, SHA-256 (`0xFF01`), and optional Ed25519
+/// signature (`0xFF02`).
+///
+/// # Errors
+/// Returns [`StateIoError`] if sealing or container framing fails.
+pub fn encode_lmnkl(
+    state: &DormantSpaceState,
+    signing_key: Option<&SigningKeyPair>,
+) -> Result<Vec<u8>, StateIoError> {
+    let meta_bytes = encode_host_meta(&state.meta);
+    let kstate_bytes = encode_kernel_state(&state.kernel_state);
+    let trace_bytes = encode_trace_bank(&state.trace_bank);
+    let bound_bytes = encode_bound_bank(&state.bound_bank);
+    let horizon_bytes = encode_horizon_map(&state.horizon_map);
+
+    let sections = [
+        SectionInput {
+            kind: SECTION_HOST_META,
+            flags: 0,
+            payload: &meta_bytes,
+        },
+        SectionInput {
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            payload: &kstate_bytes,
+        },
+        SectionInput {
+            kind: SECTION_KIND_TRACE_BANK,
+            flags: 0,
+            payload: &trace_bytes,
+        },
+        SectionInput {
+            kind: SECTION_KIND_BOUND_BANK,
+            flags: 0,
+            payload: &bound_bytes,
+        },
+        SectionInput {
+            kind: SECTION_KIND_HORIZON_MAP,
+            flags: 0,
+            payload: &horizon_bytes,
+        },
+    ];
+    let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
+    let sealed = seal_container_sections(
+        flags,
+        state.meta.topology_crc32,
+        state.meta.last_active_unix_sec,
+        &sections,
+        signing_key,
+    )?;
+    Ok(sealed)
+}
+
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four organs via
+/// `Lv.1`/`Lv.2` SSOT verified restore APIs.
+///
+/// # Errors
+/// Returns [`StateIoError`] on CRC32/integrity failure, missing `LOCAL | SNAPSHOT` flags,
+/// `topology_crc32` mismatch, or invalid organ invariants.
+pub fn decode_lmnkl(
+    bytes: &[u8],
+    expected_topology_crc32: u32,
+    policy: &IntegrityPolicy,
+) -> Result<DormantSpaceState, StateIoError> {
+    let _report = verify_container_integrity(bytes, policy)?;
+    let view = ContainerView::parse(bytes)?;
+    let hdr = view.header();
+    let req_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
+    if (hdr.container_flags & req_flags) != req_flags {
+        return Err(StateIoError::MissingLocalSnapshotFlags);
+    }
+    if hdr.topology_crc32 != expected_topology_crc32 {
+        return Err(StateIoError::TopologyCrcMismatch {
+            expected: expected_topology_crc32,
+            found: hdr.topology_crc32,
+        });
+    }
+
+    let (_, meta_raw) = view.find_section(SECTION_HOST_META).ok_or_else(|| {
+        StateIoError::InvalidSectionPayload("missing 0x0100 host meta".to_string())
+    })?;
+    let meta = decode_host_meta(meta_raw)?;
+    if meta.schema_version != LMNKL_SCHEMA_VERSION {
+        return Err(StateIoError::UnsupportedSchema(meta.schema_version));
+    }
+    if meta.topology_crc32 != expected_topology_crc32 {
+        return Err(StateIoError::TopologyCrcMismatch {
+            expected: expected_topology_crc32,
+            found: meta.topology_crc32,
+        });
+    }
+
+    let (_, kstate_raw) = view
+        .find_section(SECTION_KIND_KERNEL_STATE)
+        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing kernel state".to_string()))?;
+    let kernel_state = decode_kernel_state(kstate_raw)?;
+
+    let (_, trace_raw) = view
+        .find_section(SECTION_KIND_TRACE_BANK)
+        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing trace bank".to_string()))?;
+    let trace_bank = decode_trace_bank(trace_raw)?;
+
+    let (_, bound_raw) = view
+        .find_section(SECTION_KIND_BOUND_BANK)
+        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing bound bank".to_string()))?;
+    let bound_bank = decode_bound_bank(bound_raw)?;
+
+    let (_, horizon_raw) = view
+        .find_section(SECTION_KIND_HORIZON_MAP)
+        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing horizon map".to_string()))?;
+    let horizon_map = decode_horizon_map(horizon_raw)?;
+
+    Ok(DormantSpaceState {
+        meta,
+        kernel_state,
+        trace_bank,
+        bound_bank,
+        horizon_map,
+    })
+}
+
+/// Disk-backed `.lmnkl` equilibrium store enforcing `path_guard`, atomic writes, `.corrupt`
+/// quarantine on tampered/mismatched loads, and hard refusal in [`PersistenceMode::Ephemeral`].
+#[derive(Debug, Clone)]
+pub struct EquilibriumStore {
+    root_dir: PathBuf,
+    mode: PersistenceMode,
+    integrity_policy: IntegrityPolicy,
+}
+
+impl EquilibriumStore {
+    /// Creates an [`EquilibriumStore`] rooted at `root_dir`.
+    #[must_use]
+    pub fn new(
+        root_dir: PathBuf,
+        mode: PersistenceMode,
+        integrity_policy: IntegrityPolicy,
+    ) -> Self {
+        Self {
+            root_dir,
+            mode,
+            integrity_policy,
+        }
+    }
+
+    /// Returns the configured [`PersistenceMode`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn mode(&self) -> PersistenceMode {
+        self.mode
+    }
+
+    /// Atomically saves `state` to `rel_path` beneath `root_dir` (`.tmp` -> `sync_all` -> rename).
+    ///
+    /// # Errors
+    /// Returns [`StateIoError::EphemeralPersistDenied`] in ephemeral mode, or path/encoding/I/O
+    /// errors on failure.
+    pub fn save_state(
+        &self,
+        rel_path: &str,
+        state: &DormantSpaceState,
+        signing_key: Option<&SigningKeyPair>,
+    ) -> Result<PathBuf, StateIoError> {
+        if self.mode == PersistenceMode::Ephemeral {
+            return Err(StateIoError::EphemeralPersistDenied);
+        }
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        let encoded = encode_lmnkl(state, signing_key)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| StateIoError::Io(e.to_string()))?;
+        }
+        let tmp_path = append_suffix(&target, ".tmp");
+        {
+            let mut file = File::create(&tmp_path).map_err(|e| StateIoError::Io(e.to_string()))?;
+            file.write_all(&encoded)
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
+        }
+        if target.exists() {
+            fs::remove_file(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        }
+        fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        Ok(target)
+    }
+
+    /// Loads and verifies `.lmnkl` state from `rel_path`.
+    ///
+    /// Returns `Ok(None)` when the file does not yet exist (blank dormant space). On CRC32,
+    /// integrity, flag, or `topology_crc32` failure, quarantines the offending file to
+    /// `<file>.corrupt` (in persistent mode) and returns `Err(...)` fail-closed.
+    ///
+    /// # Errors
+    /// Returns [`StateIoError`] on path guard rejection, I/O error, or verification failure.
+    pub fn load_state(
+        &self,
+        rel_path: &str,
+        expected_topology_crc32: u32,
+    ) -> Result<Option<DormantSpaceState>, StateIoError> {
+        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
+        if !target.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        match decode_lmnkl(&bytes, expected_topology_crc32, &self.integrity_policy) {
+            Ok(state) => Ok(Some(state)),
+            Err(err) => {
+                if self.mode == PersistenceMode::Persistent {
+                    let corrupt_path = append_suffix(&target, ".corrupt");
+                    if corrupt_path.exists() {
+                        let _ = fs::remove_file(&corrupt_path);
+                    }
+                    let _ = fs::rename(&target, &corrupt_path);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    out[0..4].copy_from_slice(&p.epoch_id.to_le_bytes());
+    out[4..8].copy_from_slice(&p.locality_sig.to_le_bytes());
+    out[8..10].copy_from_slice(&p.source_port_mask.to_le_bytes());
+    out[10..12].copy_from_slice(&p.selected_port_mask.to_le_bytes());
+    out[12..14].copy_from_slice(&p.dropped_port_mask.to_le_bytes());
+    out[14..16].copy_from_slice(&p.vetoed_clause_mask.to_le_bytes());
+    out[16..18].copy_from_slice(&p.egress_blocked_mask.to_le_bytes());
+    out[18..20].copy_from_slice(&p.pulse_flags.to_le_bytes());
+    out[20..22].copy_from_slice(&p.pressure_q15.to_le_bytes());
+    out[22..24].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
+    out[24] = p.active_lane_mask;
+    out[25] = p.primary_lane;
+    out[26] = p.ensemble_k;
+    out[27] = p.tag_violation_mask;
+    out[28] = p.active_tag_mask;
+    out[29] = p.taint_restrict_mask;
+    out[30] = p.state_code;
+    out[31] = p.trigger_code;
+    out[32] = p.headroom_q7;
+    out[33] = p.deficit_q7;
+    out[34] = p.conflict_q7;
+    out[35] = p.residual_q7;
+    out[36] = p.verified_link_count;
+    out[37] = p.bridged_link_count;
+    out[38] = p.latent_echo_count;
+    out[39] = p.budget_remaining;
+    out[40] = p.confidence_q7;
+    out[41] = p.action_clearance_count;
+    out[42] = p.commit_clearance_count;
+    out[43..64].copy_from_slice(&p.reserved);
+    out
+}
+
+fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
+    if b.len() != 64 {
+        return Err(StateIoError::InvalidSectionPayload(
+            "dormant BoundaryPulse must be 64 bytes".to_string(),
+        ));
+    }
+    let mut reserved = [0u8; 21];
+    reserved.copy_from_slice(&b[43..64]);
+    let pulse = BoundaryPulse {
+        epoch_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        source_port_mask: u16::from_le_bytes([b[8], b[9]]),
+        selected_port_mask: u16::from_le_bytes([b[10], b[11]]),
+        dropped_port_mask: u16::from_le_bytes([b[12], b[13]]),
+        vetoed_clause_mask: u16::from_le_bytes([b[14], b[15]]),
+        egress_blocked_mask: u16::from_le_bytes([b[16], b[17]]),
+        pulse_flags: u16::from_le_bytes([b[18], b[19]]),
+        pressure_q15: u16::from_le_bytes([b[20], b[21]]),
+        pressure_delta_q15: i16::from_le_bytes([b[22], b[23]]),
+        active_lane_mask: b[24],
+        primary_lane: b[25],
+        ensemble_k: b[26],
+        tag_violation_mask: b[27],
+        active_tag_mask: b[28],
+        taint_restrict_mask: b[29],
+        state_code: b[30],
+        trigger_code: b[31],
+        headroom_q7: b[32],
+        deficit_q7: b[33],
+        conflict_q7: b[34],
+        residual_q7: b[35],
+        verified_link_count: b[36],
+        bridged_link_count: b[37],
+        latent_echo_count: b[38],
+        budget_remaining: b[39],
+        confidence_q7: b[40],
+        action_clearance_count: b[41],
+        commit_clearance_count: b[42],
+        reserved,
+    };
+    if !pulse.validate_invariants() {
+        return Err(StateIoError::InvalidSectionPayload(
+            "dormant BoundaryPulse failed invariant check".to_string(),
+        ));
+    }
+    Ok(pulse)
+}
+
+fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
+    let mut out = [0u8; HOST_META_BYTES];
+    out[0..4].copy_from_slice(&m.schema_version.to_le_bytes());
+    out[4..8].copy_from_slice(&m.logical_epoch_id.to_le_bytes());
+    out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
+    out[16..20].copy_from_slice(&m.evaporation_unit_sec.to_le_bytes());
+    out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
+    out[24..88].copy_from_slice(&encode_pulse_le(&m.last_pulse));
+    out
+}
+
+fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
+    if b.len() != HOST_META_BYTES {
+        return Err(StateIoError::InvalidSectionPayload(format!(
+            "host meta expected {HOST_META_BYTES} bytes, got {}",
+            b.len()
+        )));
+    }
+    Ok(HostMeta {
+        schema_version: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        logical_epoch_id: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        last_active_unix_sec: u64::from_le_bytes([
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ]),
+        evaporation_unit_sec: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+        topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
+        last_pulse: decode_pulse_le(&b[24..88])?,
+    })
+}
+
+fn encode_resource_bound(rb: &ResourceBound) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..2].copy_from_slice(&rb.baseline_q15.to_le_bytes());
+    out[2] = rb.headroom_q7;
+    out[3] = rb.deficit_q7;
+    out[4] = rb.breach_streak;
+    out[5] = rb.status_flags;
+    out[6..8].copy_from_slice(&rb.reserved);
+    out
+}
+
+fn decode_resource_bound(b: &[u8]) -> ResourceBound {
+    ResourceBound {
+        baseline_q15: u16::from_le_bytes([b[0], b[1]]),
+        headroom_q7: b[2],
+        deficit_q7: b[3],
+        breach_streak: b[4],
+        status_flags: b[5],
+        reserved: [b[6], b[7]],
+    }
+}
+
+fn encode_energy_trace(tr: &EnergyTrace) -> [u8; 4] {
+    [tr.level_q7, tr.floor_q7, tr.deposit_count, tr.emit_count]
+}
+
+fn decode_energy_trace(b: &[u8]) -> EnergyTrace {
+    EnergyTrace {
+        level_q7: b[0],
+        floor_q7: b[1],
+        deposit_count: b[2],
+        emit_count: b[3],
+    }
+}
+
+fn encode_kernel_state(ks: &KernelState) -> [u8; KERNEL_STATE_BYTES] {
+    let mut out = [0u8; KERNEL_STATE_BYTES];
+    out[0..4].copy_from_slice(&ks.epoch_id.to_le_bytes());
+    out[4..12].copy_from_slice(&encode_resource_bound(&ks.resource_bound));
+    out[12..16].copy_from_slice(&encode_energy_trace(&ks.residual_trace));
+    out[16..18].copy_from_slice(&ks.prev_active_mask.to_le_bytes());
+    out[18..20].copy_from_slice(&ks.reserved.to_le_bytes());
+    out
+}
+
+fn decode_kernel_state(b: &[u8]) -> Result<KernelState, StateIoError> {
+    if b.len() != KERNEL_STATE_BYTES {
+        return Err(StateIoError::InvalidSectionPayload(
+            "kernel state must be 20 bytes".to_string(),
+        ));
+    }
+    let reserved = u16::from_le_bytes([b[18], b[19]]);
+    if reserved != 0 {
+        return Err(StateIoError::InvalidSectionPayload(
+            "kernel state reserved bytes non-zero".to_string(),
+        ));
+    }
+    let epoch_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let resource_bound = decode_resource_bound(&b[4..12]);
+    let residual_trace = decode_energy_trace(&b[12..16]);
+    let prev_active_mask = u16::from_le_bytes([b[16], b[17]]);
+    KernelState::from_verified_parts(epoch_id, resource_bound, residual_trace, prev_active_mask)
+        .ok_or_else(|| {
+            StateIoError::InvalidSectionPayload(
+                "KernelState::from_verified_parts rejected persisted state".to_string(),
+            )
+        })
+}
+
+fn encode_trace_bank(bank: &TraceBank<HOST_TRACE_CAP>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HOST_TRACE_CAP * TRACE_SLOT_BYTES);
+    for idx in 0..HOST_TRACE_CAP {
+        let s = bank.get(idx).copied().unwrap_or_else(TraceSlot::empty);
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.extend_from_slice(&s.locality_sig.to_le_bytes());
+        out.extend_from_slice(&encode_energy_trace(&s.trace));
+        out.push(s.policy_tag.raw());
+        out.push(s.restrict_mask);
+        out.push(s.age_epochs);
+        out.push(s.flags);
+    }
+    out
+}
+
+fn decode_trace_bank(b: &[u8]) -> Result<TraceBank<HOST_TRACE_CAP>, StateIoError> {
+    if b.len() != HOST_TRACE_CAP * TRACE_SLOT_BYTES {
+        return Err(StateIoError::InvalidSectionPayload(
+            "trace bank byte length mismatch".to_string(),
+        ));
+    }
+    let mut bank = TraceBank::empty();
+    for idx in 0..HOST_TRACE_CAP {
+        let off = idx * TRACE_SLOT_BYTES;
+        let sl = &b[off..off + TRACE_SLOT_BYTES];
+        let slot = TraceSlot {
+            id: u32::from_le_bytes([sl[0], sl[1], sl[2], sl[3]]),
+            locality_sig: u32::from_le_bytes([sl[4], sl[5], sl[6], sl[7]]),
+            trace: decode_energy_trace(&sl[8..12]),
+            policy_tag: PolicyTag::new(sl[12]),
+            restrict_mask: sl[13],
+            age_epochs: sl[14],
+            flags: sl[15],
+        };
+        if !bank.restore_slot(idx, slot) {
+            return Err(StateIoError::InvalidSectionPayload(format!(
+                "TraceBank::restore_slot rejected slot {idx}"
+            )));
+        }
+    }
+    Ok(bank)
+}
+
+fn encode_bound_bank(bank: &BoundBank<HOST_BOUND_AXES>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HOST_BOUND_AXES * BOUND_AXIS_BYTES);
+    let specs = bank.specs();
+    let bounds = bank.as_slice();
+    for i in 0..HOST_BOUND_AXES {
+        let sp = specs[i];
+        out.extend_from_slice(&sp.ceiling_q15.to_le_bytes());
+        out.extend_from_slice(&sp.floor_q15.to_le_bytes());
+        out.push(sp.ema_shift);
+        out.push(sp.recovery_q7);
+        out.push(sp.min_headroom_q7);
+        out.push(sp.reserved);
+        out.extend_from_slice(&encode_resource_bound(&bounds[i]));
+    }
+    out
+}
+
+fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<HOST_BOUND_AXES>, StateIoError> {
+    if b.len() != HOST_BOUND_AXES * BOUND_AXIS_BYTES {
+        return Err(StateIoError::InvalidSectionPayload(
+            "bound bank byte length mismatch".to_string(),
+        ));
+    }
+    let mut specs = [PhysicalBoundSpec::new(1, 0, 1, 1, 0); HOST_BOUND_AXES];
+    let mut bounds = [ResourceBound::new(0); HOST_BOUND_AXES];
+    for i in 0..HOST_BOUND_AXES {
+        let off = i * BOUND_AXIS_BYTES;
+        let sl = &b[off..off + BOUND_AXIS_BYTES];
+        specs[i] = PhysicalBoundSpec {
+            ceiling_q15: u16::from_le_bytes([sl[0], sl[1]]),
+            floor_q15: u16::from_le_bytes([sl[2], sl[3]]),
+            ema_shift: sl[4],
+            recovery_q7: sl[5],
+            min_headroom_q7: sl[6],
+            reserved: sl[7],
+        };
+        bounds[i] = decode_resource_bound(&sl[8..16]);
+    }
+    BoundBank::from_parts(specs, bounds).ok_or_else(|| {
+        StateIoError::InvalidSectionPayload(
+            "BoundBank::from_parts rejected persisted bounds".to_string(),
+        )
+    })
+}
+
+fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
+    let mut count = 0u16;
+    for idx in 0..HOST_HORIZON_CAP {
+        if map.get(idx).is_some() {
+            count += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(2 + (count as usize) * HORIZON_RECORD_BYTES);
+    out.extend_from_slice(&count.to_le_bytes());
+    for idx in 0..HOST_HORIZON_CAP {
+        if let Some(entry) = map.get(idx) {
+            let r = entry.face.raw();
+            out.extend_from_slice(&(idx as u16).to_le_bytes());
+            out.extend_from_slice(&r.domain_id.to_le_bytes());
+            out.push(r.polarity);
+            out.push(r.depth);
+            out.extend_from_slice(&r.shape.channel_mask.to_le_bytes());
+            out.extend_from_slice(&r.shape.required_mask.to_le_bytes());
+            out.push(r.shape.min_overlap_bits);
+            out.extend_from_slice(&r.shape.reserved);
+            out.push(r.policy_tag.raw());
+            out.push(r.restrict_mask);
+            out.push(r.energy_q7);
+            out.push(r.reserved);
+            out.extend_from_slice(&r.source_sig.to_le_bytes());
+            out.extend_from_slice(&encode_energy_trace(&entry.trace));
+            out.extend_from_slice(&entry.born_epoch.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoError> {
+    if b.len() < 2 {
+        return Err(StateIoError::InvalidSectionPayload(
+            "horizon map header truncated".to_string(),
+        ));
+    }
+    let count = u16::from_le_bytes([b[0], b[1]]) as usize;
+    if count > HOST_HORIZON_CAP || b.len() != 2 + count * HORIZON_RECORD_BYTES {
+        return Err(StateIoError::InvalidSectionPayload(
+            "horizon map record length mismatch".to_string(),
+        ));
+    }
+    let mut map = HorizonMap::empty();
+    for rec_i in 0..count {
+        let off = 2 + rec_i * HORIZON_RECORD_BYTES;
+        let sl = &b[off..off + HORIZON_RECORD_BYTES];
+        let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
+        let raw = CutFaceRaw {
+            domain_id: u16::from_le_bytes([sl[2], sl[3]]),
+            polarity: sl[4],
+            depth: sl[5],
+            shape: CutShape {
+                channel_mask: u16::from_le_bytes([sl[6], sl[7]]),
+                required_mask: u16::from_le_bytes([sl[8], sl[9]]),
+                min_overlap_bits: sl[10],
+                reserved: [sl[11], sl[12], sl[13]],
+            },
+            policy_tag: PolicyTag::new(sl[14]),
+            restrict_mask: sl[15],
+            energy_q7: sl[16],
+            reserved: sl[17],
+            source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
+        };
+        let trace = decode_energy_trace(&sl[22..26]);
+        let born_epoch = u32::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
+
+        let face = CutFace::<Predicted>::from_raw_verified(raw).ok_or_else(|| {
+            StateIoError::InvalidSectionPayload(format!(
+                "CutFace::<Predicted>::from_raw_verified rejected record {rec_i}"
+            ))
+        })?;
+        let entry =
+            HorizonEntry::from_verified_parts(face, trace, born_epoch).ok_or_else(|| {
+                StateIoError::InvalidSectionPayload(format!(
+                    "HorizonEntry::from_verified_parts rejected record {rec_i}"
+                ))
+            })?;
+        if !map.restore_entry(slot_idx, entry) {
+            return Err(StateIoError::InvalidSectionPayload(format!(
+                "HorizonMap::restore_entry rejected slot {slot_idx}"
+            )));
+        }
+    }
+    Ok(map)
+}

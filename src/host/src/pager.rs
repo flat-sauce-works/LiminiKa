@@ -1,0 +1,526 @@
+// name: src/host/src/pager.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Virtual-memory on-demand [`PageManager`] scaling from `16 -> 256 -> 4,096` spaces within a
+//! fixed LRU working set (`0` CPU and `0` organ residency for dormant spaces).
+//!
+//! Only resonant subspace ports unfold within a bounded [`liminika_kernel::StepBudget`] (`2..=3`
+//! hops max), run `Lv.1 step_kernel`, update the separated [`DynamicSpaceTable`]
+//! `64 B BoundaryPulse` in O(1), and fold back into their parent strictly through `Lv.0`
+//! [`liminika_liminal::PortObservation::from_cross_space_pulse`] (enforcing `Lacuna::Exterior`
+//! demotion and privilege stripping across space boundaries).
+
+use std::fmt;
+use std::sync::Arc;
+
+use liminika_core::{BoundBank, HorizonMap, TraceBank};
+use liminika_kernel::{
+    ContactLens, KernelDecision, KernelInput, KernelPolicy, KernelState,
+    LENS_FLAG_EXTERIOR_AS_PREDICTED, PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SeamPolicy,
+    SpaceTopology, StepBudget, step_kernel,
+};
+use liminika_liminal::{
+    BoundaryPulse, Clearance, Commit, Lacuna, MAX_PORTS, PortObservation, Q15_UNIT,
+};
+
+use crate::atlas::{
+    AtlasBlueprint, AtlasError, DynamicSpaceTable, SpaceId, TopologyAtlas, compute_topology_crc32,
+};
+use crate::integrity::SigningKeyPair;
+use crate::state_io::{
+    DormantSpaceState, EquilibriumStore, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta,
+    LMNKL_SCHEMA_VERSION, PersistenceMode, StateIoError,
+};
+use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
+
+/// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
+pub const DEFAULT_LRU_CAPACITY: usize = 8;
+
+/// Default maximum resonant child subspaces unfolded per parent step (`2`).
+pub const DEFAULT_MAX_UNFOLDS_PER_PARENT: usize = 2;
+
+/// Minimum matching 8-bit `locality_sig` bands required to trigger an on-demand subspace unfold.
+pub const RESONANCE_MIN_BANDS: u8 = 2;
+
+/// Cold static specification retained for on-demand instantiation when a dormant space pages in.
+#[derive(Debug, Clone)]
+struct ColdSpaceSpec {
+    topology: SpaceTopology,
+    bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    resonance: ResonancePolicy,
+    evaporation_unit_sec: u32,
+}
+
+/// Active unfolded space resident inside the bounded LRU working set.
+#[derive(Debug, Clone)]
+struct ResidentSpace {
+    id: SpaceId,
+    lru_tick: u64,
+    state: DormantSpaceState,
+}
+
+/// Summary of one child subspace unfolded during a paged hierarchical turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnfoldedChildOutcome {
+    /// Child space identifier.
+    pub child_id: SpaceId,
+    /// Parent port index receiving the folded observation.
+    pub parent_port: u8,
+    /// Child's lossless internal [`Lacuna`] inspected directly from its `64 B BoundaryPulse`.
+    pub child_internal_lacuna: Lacuna,
+    /// Strictly demoted `16 B` [`PortObservation`] delivered to the parent space.
+    pub folded_observation: PortObservation,
+    /// Resulting `64 B` [`BoundaryPulse`] recorded into [`DynamicSpaceTable`].
+    pub child_pulse: BoundaryPulse,
+}
+
+/// Observable execution report returned by [`PageManager::step_space`].
+#[derive(Debug, Clone)]
+pub struct PagedStepReport {
+    /// Root space decision emitted by `Lv.1 step_kernel`.
+    pub root_decision: KernelDecision,
+    /// Outcomes of every child subspace unfolded during this turn.
+    pub unfolded_children: Vec<UnfoldedChildOutcome>,
+    /// Number of dormant child spaces skipped without unfolding (`0 CPU`).
+    pub dormant_skipped: usize,
+    /// Number of LRU evictions performed while servicing this turn.
+    pub evictions: usize,
+    /// Remaining [`StepBudget`] hops at turn completion.
+    pub budget_remaining: u8,
+}
+
+/// Structured error returned by [`PageManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PagerError {
+    /// Atlas compilation or mutation error.
+    Atlas(AtlasError),
+    /// `.lmnkl` state persistence or verification error.
+    StateIo(StateIoError),
+    /// Referenced [`SpaceId`] does not exist in the active [`TopologyAtlas`].
+    UnknownSpace(SpaceId),
+    /// Internal blueprint lacked a valid `BoundBank` configuration.
+    InvalidBoundSpec(SpaceId),
+}
+
+impl fmt::Display for PagerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Atlas(e) => write!(f, "atlas error: {e}"),
+            Self::StateIo(e) => write!(f, "state I/O error: {e}"),
+            Self::UnknownSpace(id) => write!(f, "unknown space id {}", id.0),
+            Self::InvalidBoundSpec(id) => {
+                write!(f, "space {} has invalid bound specs", id.0)
+            }
+        }
+    }
+}
+
+impl std::error::Error for PagerError {}
+
+impl From<AtlasError> for PagerError {
+    fn from(e: AtlasError) -> Self {
+        Self::Atlas(e)
+    }
+}
+
+impl From<StateIoError> for PagerError {
+    fn from(e: StateIoError) -> Self {
+        Self::StateIo(e)
+    }
+}
+
+/// Virtual-memory on-demand hierarchical space pager over immutable [`TopologyAtlas`] and
+/// separated mutable [`DynamicSpaceTable`].
+pub struct PageManager {
+    atlas: Arc<TopologyAtlas>,
+    dynamic: DynamicSpaceTable,
+    cold_specs: Vec<ColdSpaceSpec>,
+    store: EquilibriumStore,
+    signing_key: Option<SigningKeyPair>,
+    lru_capacity: usize,
+    max_unfolds_per_parent: usize,
+    lru_clock: u64,
+    resident: Vec<ResidentSpace>,
+}
+
+impl PageManager {
+    /// Builds a [`PageManager`] from an [`AtlasBlueprint`] with all spaces initially dormant
+    /// (`0` resident organs until unfolded).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if blueprint validation or static taint auditing fails.
+    pub fn from_blueprint(
+        blueprint: &AtlasBlueprint,
+        store: EquilibriumStore,
+        signing_key: Option<SigningKeyPair>,
+        lru_capacity: usize,
+        evaporation_unit_sec: u32,
+    ) -> Result<Self, PagerError> {
+        let atlas = TopologyAtlas::from_blueprint(blueprint)?;
+        let dynamic = DynamicSpaceTable::for_atlas(&atlas);
+        let cold_specs: Vec<ColdSpaceSpec> = blueprint
+            .spaces
+            .iter()
+            .map(|sp| ColdSpaceSpec {
+                topology: sp.topology,
+                bound_specs: sp.bound_specs,
+                resonance: sp.resonance,
+                evaporation_unit_sec,
+            })
+            .collect();
+        let cap = lru_capacity.max(1);
+        Ok(Self {
+            atlas,
+            dynamic,
+            cold_specs,
+            store,
+            signing_key,
+            lru_capacity: cap,
+            max_unfolds_per_parent: DEFAULT_MAX_UNFOLDS_PER_PARENT,
+            lru_clock: 0,
+            resident: Vec::with_capacity(cap),
+        })
+    }
+
+    /// Borrows the immutable structural [`TopologyAtlas`].
+    #[inline(always)]
+    #[must_use]
+    pub fn atlas(&self) -> &Arc<TopologyAtlas> {
+        &self.atlas
+    }
+
+    /// Borrows the separated mutable [`DynamicSpaceTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn dynamic(&self) -> &DynamicSpaceTable {
+        &self.dynamic
+    }
+
+    /// Borrows the underlying [`EquilibriumStore`].
+    #[inline(always)]
+    #[must_use]
+    pub fn store(&self) -> &EquilibriumStore {
+        &self.store
+    }
+
+    /// Returns the number of spaces currently resident in the bounded LRU working set.
+    #[inline(always)]
+    #[must_use]
+    pub fn resident_count(&self) -> usize {
+        self.resident.len()
+    }
+
+    /// Configures maximum resonant children unfolded per parent turn (`>= 1`).
+    pub fn set_max_unfolds_per_parent(&mut self, max_unfolds: usize) {
+        self.max_unfolds_per_parent = max_unfolds.max(1);
+    }
+
+    /// Atomically swaps the immutable [`TopologyAtlas`] only upon consuming a valid `Lv.1`
+    /// [`Clearance<Commit, SeamMatchInfo>`], flushing and clearing the resident LRU working set.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
+    pub fn commit_atlas_mutation(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        evaporation_unit_sec: u32,
+    ) -> Result<(), PagerError> {
+        let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
+        if self.store.mode() == PersistenceMode::Persistent {
+            self.flush_all()?;
+        }
+        self.resident.clear();
+        self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);
+        self.cold_specs = next_blueprint
+            .spaces
+            .iter()
+            .map(|sp| ColdSpaceSpec {
+                topology: sp.topology,
+                bound_specs: sp.bound_specs,
+                resonance: sp.resonance,
+                evaporation_unit_sec,
+            })
+            .collect();
+        self.atlas = next_atlas;
+        Ok(())
+    }
+
+    /// Flushes all dirty resident spaces to `.lmnkl` files via [`EquilibriumStore`].
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] in [`PersistenceMode::Ephemeral`] or on disk I/O failure.
+    pub fn flush_all(&mut self) -> Result<usize, PagerError> {
+        let mut flushed = 0usize;
+        for slot in &self.resident {
+            if self.dynamic.is_dirty(slot.id)
+                && let Some(loc) = self.atlas.locator(slot.id)
+                && let Some(ref state_rel) = loc.state_rel
+            {
+                let _ = self
+                    .store
+                    .save_state(state_rel, &slot.state, self.signing_key.as_ref())?;
+                self.dynamic.clear_dirty(slot.id);
+                flushed += 1;
+            }
+        }
+        Ok(flushed)
+    }
+
+    /// Executes one hierarchical turn rooted at `root_id` with bounded [`StepBudget`] on-demand
+    /// unfolding, hardware telemetry contraction, and strict cross-space pulse folding.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if `root_id` is unknown or `.lmnkl` state reload fails closed.
+    pub fn step_space(
+        &mut self,
+        root_id: SpaceId,
+        base_input: &KernelInput,
+        query_sig: u32,
+        telemetry: &dyn HostTelemetrySource,
+        hop_budget: &mut StepBudget,
+        now_unix_sec: u64,
+    ) -> Result<PagedStepReport, PagerError> {
+        if self.atlas.node(root_id).is_none() {
+            return Err(PagerError::UnknownSpace(root_id));
+        }
+
+        let mut unfolded_children = Vec::new();
+        let mut dormant_skipped = 0usize;
+        let mut evictions = 0usize;
+
+        // 1. Discover resonant children using zero-unfold hints and dormant 64 B pulses.
+        let children: Vec<SpaceId> = self.atlas.children(root_id).to_vec();
+        let mut resonant_candidates: Vec<(SpaceId, u8, u8)> = Vec::new();
+        for child_id in children {
+            let Some(child_node) = self.atlas.node(child_id) else {
+                continue;
+            };
+            let dormant_sig = self.dynamic.pulse(child_id).map_or(0, |p| p.locality_sig);
+            let bands_hint = count_matching_bands(query_sig, child_node.locality_sig_hint);
+            let bands_pulse = if dormant_sig == 0 {
+                0
+            } else {
+                count_matching_bands(query_sig, dormant_sig)
+            };
+            let best_bands = bands_hint.max(bands_pulse);
+            if best_bands >= RESONANCE_MIN_BANDS {
+                resonant_candidates.push((child_id, child_node.parent_port, best_bands));
+            } else {
+                dormant_skipped += 1;
+            }
+        }
+
+        // Highest-resonance first, deterministic tie-break by SpaceId.
+        resonant_candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut parent_input = *base_input;
+        let mut unfolded_count = 0usize;
+
+        // 2. Unfold up to `max_unfolds_per_parent` resonant children bounded by `hop_budget`.
+        for (child_id, parent_port, _bands) in resonant_candidates {
+            if unfolded_count >= self.max_unfolds_per_parent || !hop_budget.try_consume() {
+                dormant_skipped += 1;
+                continue;
+            }
+            let (child_decision, child_evictions) = self.execute_single_space(
+                child_id,
+                base_input,
+                query_sig,
+                telemetry,
+                now_unix_sec,
+            )?;
+            evictions += child_evictions;
+            unfolded_count += 1;
+
+            let child_pulse = child_decision.pulse;
+            let child_internal_lacuna = child_pulse.lacuna();
+            let emitted_tags = self
+                .atlas
+                .node(child_id)
+                .map_or(liminika_liminal::PolicyTag::NONE, |n| n.transitive_tags)
+                .union(liminika_liminal::PolicyTag::new(
+                    child_pulse.active_tag_mask,
+                ));
+
+            // Strict Lv.0 zero-trust cross-space fold (always demotes observed child to Exterior).
+            let folded_obs = PortObservation::from_cross_space_pulse(&child_pulse, emitted_tags, 0);
+            let port_idx = parent_port as usize;
+            if port_idx < MAX_PORTS {
+                parent_input.observations[port_idx] = folded_obs;
+                parent_input.scope.read_mask |= 1u16 << port_idx;
+            }
+
+            unfolded_children.push(UnfoldedChildOutcome {
+                child_id,
+                parent_port,
+                child_internal_lacuna,
+                folded_observation: folded_obs,
+                child_pulse,
+            });
+        }
+
+        // 3. Execute root space with folded child observations and live telemetry.
+        let (root_decision, root_evictions) =
+            self.execute_single_space(root_id, &parent_input, query_sig, telemetry, now_unix_sec)?;
+        evictions += root_evictions;
+
+        Ok(PagedStepReport {
+            root_decision,
+            unfolded_children,
+            dormant_skipped,
+            evictions,
+            budget_remaining: hop_budget.remaining(),
+        })
+    }
+
+    fn execute_single_space(
+        &mut self,
+        id: SpaceId,
+        input: &KernelInput,
+        query_sig: u32,
+        telemetry: &dyn HostTelemetrySource,
+        now_unix_sec: u64,
+    ) -> Result<(KernelDecision, usize), PagerError> {
+        let (res_idx, evictions) = self.ensure_resident(id, now_unix_sec)?;
+        let cold = &self.cold_specs[id.index()];
+        let loads = telemetry.sample_q15();
+        let faults = telemetry.faults();
+
+        let slot = &mut self.resident[res_idx];
+        let summary = slot.state.bound_bank.observe_all(&loads, &faults);
+        let peak_load = loads[0].max(loads[1]).min(Q15_UNIT);
+
+        let mut live_input = *input;
+        live_input.load_sample_q15 = live_input.load_sample_q15.max(peak_load).min(Q15_UNIT);
+        live_input.external_fault = live_input.external_fault || faults[0] || faults[1];
+
+        let policy = KernelPolicy {
+            bound_spec: cold.bound_specs[0],
+            resonance: cold.resonance,
+            contact_lens: ContactLens::open(query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: summary.scale_width(4),
+        };
+        let decision = step_kernel(
+            &cold.topology,
+            &policy,
+            &mut slot.state.kernel_state,
+            &live_input,
+        );
+        slot.state.meta.logical_epoch_id = slot.state.kernel_state.epoch_id;
+        slot.state.meta.last_active_unix_sec = now_unix_sec;
+        slot.state.meta.last_pulse = decision.pulse;
+
+        // O(1) update to separated mutable DynamicSpaceTable (immutable TopologyAtlas untouched).
+        self.dynamic.record_pulse(id, decision.pulse);
+        Ok((decision, evictions))
+    }
+
+    fn ensure_resident(
+        &mut self,
+        id: SpaceId,
+        now_unix_sec: u64,
+    ) -> Result<(usize, usize), PagerError> {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
+            self.resident[pos].lru_tick = self.lru_clock;
+            return Ok((pos, 0));
+        }
+
+        let mut evictions = 0usize;
+        if self.resident.len() >= self.lru_capacity {
+            let victim_pos = self
+                .resident
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.lru_tick)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let victim = self.resident.remove(victim_pos);
+            if self.store.mode() == PersistenceMode::Persistent
+                && self.dynamic.is_dirty(victim.id)
+                && let Some(loc) = self.atlas.locator(victim.id)
+                && let Some(ref state_rel) = loc.state_rel
+            {
+                let _ =
+                    self.store
+                        .save_state(state_rel, &victim.state, self.signing_key.as_ref())?;
+                self.dynamic.clear_dirty(victim.id);
+            }
+            evictions += 1;
+        }
+
+        let cold = self
+            .cold_specs
+            .get(id.index())
+            .ok_or(PagerError::UnknownSpace(id))?;
+        let expected_crc = self.atlas.node(id).map_or_else(
+            || compute_topology_crc32(&cold.topology),
+            |n| n.topology_crc32,
+        );
+
+        let loaded_opt = if let Some(loc) = self.atlas.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            self.store.load_state(state_rel, expected_crc)?
+        } else {
+            None
+        };
+
+        let mut state = match loaded_opt {
+            Some(mut persisted) => {
+                let _ = persisted.apply_absence_evaporation(
+                    now_unix_sec,
+                    cold.resonance.decay_shift,
+                    cold.resonance.floor_q7,
+                );
+                self.dynamic
+                    .seed_dormant_pulse(id, persisted.meta.last_pulse);
+                persisted
+            }
+            None => {
+                let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
+                    .ok_or(PagerError::InvalidBoundSpec(id))?;
+                DormantSpaceState {
+                    meta: HostMeta {
+                        schema_version: LMNKL_SCHEMA_VERSION,
+                        logical_epoch_id: 0,
+                        last_active_unix_sec: now_unix_sec,
+                        evaporation_unit_sec: cold.evaporation_unit_sec,
+                        topology_crc32: expected_crc,
+                        last_pulse: BoundaryPulse::zeroed(),
+                    },
+                    kernel_state: KernelState::new(0, cold.resonance.floor_q7),
+                    trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
+                    bound_bank,
+                    horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
+                }
+            }
+        };
+        state.meta.last_active_unix_sec = now_unix_sec;
+
+        self.resident.push(ResidentSpace {
+            id,
+            lru_tick: self.lru_clock,
+            state,
+        });
+        Ok((self.resident.len() - 1, evictions))
+    }
+}
+
+#[inline(always)]
+fn count_matching_bands(a: u32, b: u32) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let mut matched = 0u8;
+    for band in 0..4u32 {
+        let shift = band * 8;
+        if ((a >> shift) & 0xFF) == ((b >> shift) & 0xFF) {
+            matched += 1;
+        }
+    }
+    matched
+}

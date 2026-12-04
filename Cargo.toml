@@ -6,6 +6,7 @@ members = [
   "src/liminal",
   "src/kernel",
   "src/core",
+  "src/host",
   "src/adapter",
   "xtask",
 ]
@@ -13,6 +14,7 @@ default-members = [
   "src/liminal",
   "src/kernel",
   "src/core",
+  "src/host",
   "src/adapter",
 ]
 exclude = [
@@ -32,6 +34,12 @@ license = "MIT OR Apache-2.0"
 authors = ["flat-sauce-works"]
 repository = "https://github.com/flat-sauce-works/LiminiKa"
 readme = "README.md"
+
+[workspace.dependencies]
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "std", "zeroize"] }
+getrandom = "0.3"
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

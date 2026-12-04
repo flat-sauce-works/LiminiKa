@@ -1,0 +1,732 @@
+// name: src/host/src/atlas.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Runtime domain-agnostic metacognitive registry: immutable [`TopologyAtlas`] (structural SSOT
+//! sealed by separated `public_base_crc32` and `active_map_crc32`) paired with a strictly separated
+//! mutable [`DynamicSpaceTable`] (`64 B` dormant [`liminika_liminal::BoundaryPulse`] array with
+//! O(1) turn updates).
+//!
+//! Structural mutations require consuming a
+//! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::SeamMatchInfo`]`>`
+//! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use liminika_core::compute_crc32_ieee;
+use liminika_kernel::{
+    PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SpaceTopology, TopologyError,
+};
+use liminika_liminal::{
+    BoundaryPulse, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, Commit, Lacuna, MAX_POLICY_CLAUSES,
+    MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_POLICY_VETO, PolicyTag, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    propagate_upward, restrict_blocks_egress,
+};
+
+use crate::path_guard::{PathGuardError, validate_archive_relative_path};
+use crate::telemetry::HOST_BOUND_AXES;
+
+/// Unique dense index identifying one space inside a [`TopologyAtlas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpaceId(pub u32);
+
+impl SpaceId {
+    /// Returns the dense zero-based array index of this space.
+    #[inline(always)]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Opaque handle linking a space to an external domain executor slot (e.g., an isolated adapter
+/// index) without exposing any executor-specific structures inside `liminika-host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExecutorSlotId(pub u32);
+
+/// Relative backing storage paths for a dormant space (validated through `path_guard`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLocator {
+    /// Relative POSIX path of the portable `.lmnk` boundary blueprint.
+    pub blueprint_rel: String,
+    /// Optional relative POSIX path of the local-only `.lmnkl` dormant state file.
+    pub state_rel: Option<String>,
+}
+
+/// Declarative blueprint describing one space node before compiling into an immutable
+/// [`TopologyAtlas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceBlueprint {
+    /// Human-readable space label (used in diagnostics and Mermaid projection).
+    pub name: String,
+    /// Parent index inside [`AtlasBlueprint::spaces`] (`None` for root spaces).
+    pub parent: Option<usize>,
+    /// Port index on the parent space where this child folds (`0..MAX_PORTS`).
+    pub parent_port: u8,
+    /// Structural `PORT_ROLE_*` role bits assigned to this node.
+    pub role_flags: u8,
+    /// `true` when this space is strictly local-only (never exported into `.lmnkp`).
+    pub is_local_only: bool,
+    /// Static 4x8-bit locality signature hint for zero-unfold dormant resonance matching.
+    pub locality_sig_hint: u32,
+    /// Immutable flat 16-port / 8-lane topology of this space.
+    pub topology: SpaceTopology,
+    /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
+    pub bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    /// Residual trace operating mode (`Strict` vs `Echo`) and evaporation parameters.
+    pub resonance: ResonancePolicy,
+    /// Backing storage locator for `.lmnk` / `.lmnkl`.
+    pub page_locator: PageLocator,
+    /// Optional opaque executor slot handle.
+    pub executor_slot: Option<ExecutorSlotId>,
+}
+
+/// Complete declarative graph blueprint compiled into an immutable [`TopologyAtlas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtlasBlueprint {
+    /// Ordered space definitions (`0..spaces.len()`).
+    pub spaces: Vec<SpaceBlueprint>,
+}
+
+/// Lean immutable registry descriptor for one space inside [`TopologyAtlas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceNode {
+    /// Dense space identifier.
+    pub id: SpaceId,
+    /// Parent space identifier (`None` for roots).
+    pub parent: Option<SpaceId>,
+    /// Port index on parent (`0..MAX_PORTS`).
+    pub parent_port: u8,
+    /// Structural `PORT_ROLE_*` bits.
+    pub role_flags: u8,
+    /// `true` when confined strictly to local execution and `.lmnkl` state.
+    pub is_local_only: bool,
+    /// Transitive upward-propagated policy tags from this space and all descendants.
+    pub transitive_tags: PolicyTag,
+    /// Transitive upward-propagated restriction bits from this space and all descendants.
+    pub transitive_restrict: u8,
+    /// 4x8-bit locality signature hint for dormant resonance routing.
+    pub locality_sig_hint: u32,
+    /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
+    pub topology_crc32: u32,
+    /// Optional opaque executor slot handle.
+    pub executor_slot: Option<ExecutorSlotId>,
+}
+
+/// Structured fail-closed error returned while constructing or mutating a [`TopologyAtlas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtlasError {
+    /// Blueprint contained zero spaces or exceeded `u32::MAX` capacity.
+    EmptyBlueprint,
+    /// Space topology failed `Lv.1` [`SpaceTopology::validate`].
+    InvalidTopology {
+        /// Offending space index.
+        space_index: usize,
+        /// Underlying `Lv.1` validation error.
+        error: TopologyError,
+    },
+    /// Physical bound specification or resonance policy failed `Lv.1` validation.
+    InvalidPolicy {
+        /// Offending space index.
+        space_index: usize,
+    },
+    /// Backing storage path failed `path_guard` validation.
+    InvalidLocator {
+        /// Offending space index.
+        space_index: usize,
+        /// Underlying path guard error.
+        error: PathGuardError,
+    },
+    /// Parent reference was out of range or pointed to self.
+    InvalidParent {
+        /// Offending space index.
+        space_index: usize,
+        /// Invalid parent index.
+        parent_index: usize,
+    },
+    /// Child attached to an out-of-range or duplicate parent port slot.
+    InvalidParentPort {
+        /// Offending space index.
+        space_index: usize,
+        /// Parent space index.
+        parent_index: usize,
+        /// Port slot index.
+        port: u8,
+    },
+    /// Blueprint graph contains a cycle (must be a strict acyclic forest/DAG).
+    CycleDetected,
+    /// Pre-unfold transitive taint audit detected an uncontained `LOCAL_ONLY`/`SECRET+UNTRUSTED`
+    /// flow directly into an `EGRESS_SINK` lane.
+    IndirectEgressHazard {
+        /// Parent space index where the hazard surfaced.
+        parent_index: usize,
+        /// Port index receiving the tainted child edge.
+        port: u8,
+    },
+    /// Structural mutation clearance carried `UNTRUSTED_IN` or `RESTRICT_EPHEMERAL`.
+    UntrustedMutationClearance,
+}
+
+impl fmt::Display for AtlasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBlueprint => f.write_str("atlas blueprint must contain at least one space"),
+            Self::InvalidTopology { space_index, error } => {
+                write!(
+                    f,
+                    "space {space_index} failed topology validation: {error:?}"
+                )
+            }
+            Self::InvalidPolicy { space_index } => {
+                write!(
+                    f,
+                    "space {space_index} has invalid bound spec or resonance policy"
+                )
+            }
+            Self::InvalidLocator { space_index, error } => {
+                write!(
+                    f,
+                    "space {space_index} has invalid storage locator: {error}"
+                )
+            }
+            Self::InvalidParent {
+                space_index,
+                parent_index,
+            } => write!(
+                f,
+                "space {space_index} references invalid parent {parent_index}"
+            ),
+            Self::InvalidParentPort {
+                space_index,
+                parent_index,
+                port,
+            } => write!(
+                f,
+                "space {space_index} binds invalid or duplicate port {port} on parent {parent_index}"
+            ),
+            Self::CycleDetected => f.write_str("atlas blueprint contains a cyclic parent chain"),
+            Self::IndirectEgressHazard { parent_index, port } => write!(
+                f,
+                "static taint audit rejected uncontained egress hazard on space {parent_index} port {port}"
+            ),
+            Self::UntrustedMutationClearance => {
+                f.write_str("structural mutation clearance carries untrusted or ephemeral taint")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtlasError {}
+
+/// Computes a deterministic canonical Little-Endian IEEE 802.3 CRC32 over [`SpaceTopology`].
+#[must_use]
+pub fn compute_topology_crc32(topology: &SpaceTopology) -> u32 {
+    let mut buf = Vec::with_capacity(216);
+    buf.extend_from_slice(&topology.valid_port_mask.to_le_bytes());
+    buf.extend_from_slice(&topology.pinned_port_mask.to_le_bytes());
+    buf.push(topology.port_count);
+    buf.push(topology.lane_count);
+    buf.push(topology.flags);
+    buf.push(topology.reserved);
+    for port in &topology.ports {
+        buf.push(port.policy_tag.raw());
+        buf.push(port.restrict_mask);
+        buf.push(port.role_flags);
+        buf.push(port.reserved);
+    }
+    for lane in &topology.lanes {
+        buf.extend_from_slice(&lane.port_mask.to_le_bytes());
+        buf.extend_from_slice(&lane.required_mask.to_le_bytes());
+        buf.push(lane.base_priority_q7);
+        buf.push(lane.lane_flags);
+        buf.extend_from_slice(&lane.reserved);
+    }
+    for clause in &topology.policy_clauses[..MAX_POLICY_CLAUSES] {
+        buf.extend_from_slice(&clause.watch_mask.to_le_bytes());
+        buf.extend_from_slice(&clause.bad_pattern.to_le_bytes());
+    }
+    for tclause in &topology.tag_clauses[..MAX_TAG_CLAUSES] {
+        buf.push(tclause.watch_mask);
+        buf.push(tclause.bad_pattern);
+    }
+    compute_crc32_ieee(&buf)
+}
+
+/// Immutable RAM-resident structural registry of spaces (domain-agnostic, lock-free via `Arc`).
+///
+/// Mutable per-turn pulses and step counters live strictly outside this struct inside
+/// [`DynamicSpaceTable`] so normal turns never rebuild or clone the structural graph.
+#[derive(Debug, Clone)]
+pub struct TopologyAtlas {
+    public_base_crc32: u32,
+    active_map_crc32: u32,
+    nodes: Box<[SpaceNode]>,
+    child_ranges: Box<[(u32, u16)]>,
+    child_ids: Box<[SpaceId]>,
+    names: Box<[String]>,
+    locators: Box<[PageLocator]>,
+}
+
+impl TopologyAtlas {
+    /// Compiles and statically audits an [`AtlasBlueprint`] into an immutable
+    /// `Arc<TopologyAtlas>` fail-closed.
+    ///
+    /// Enforces:
+    /// 1. Every `SpaceTopology`, `PhysicalBoundSpec`, `ResonancePolicy`, and `PageLocator` validity.
+    /// 2. Unique parent-port bindings and strict acyclicity (zero cycles).
+    /// 3. Pre-unfold transitive taint audit rejecting static indirect leaks of `LOCAL_ONLY` or
+    ///    `SECRET | UNTRUSTED_IN` into `EGRESS_SINK` lanes.
+    /// 4. Separated `public_base_crc32` (portable spaces only) and `active_map_crc32` (all spaces).
+    ///
+    /// # Errors
+    /// Returns [`AtlasError`] on any structural, validation, cycle, or static taint violation.
+    pub fn from_blueprint(blueprint: &AtlasBlueprint) -> Result<Arc<Self>, AtlasError> {
+        let n = blueprint.spaces.len();
+        if n == 0 || u32::try_from(n).is_err() {
+            return Err(AtlasError::EmptyBlueprint);
+        }
+
+        let mut topo_crcs = Vec::with_capacity(n);
+        let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indegree: Vec<usize> = vec![0; n];
+
+        for (idx, sp) in blueprint.spaces.iter().enumerate() {
+            if let Err(error) = sp.topology.validate() {
+                return Err(AtlasError::InvalidTopology {
+                    space_index: idx,
+                    error,
+                });
+            }
+            if !sp.resonance.is_valid() || sp.bound_specs.iter().any(|b| !b.is_valid()) {
+                return Err(AtlasError::InvalidPolicy { space_index: idx });
+            }
+            if let Err(error) = validate_archive_relative_path(&sp.page_locator.blueprint_rel) {
+                return Err(AtlasError::InvalidLocator {
+                    space_index: idx,
+                    error,
+                });
+            }
+            if let Some(ref state_rel) = sp.page_locator.state_rel
+                && let Err(error) = validate_archive_relative_path(state_rel)
+            {
+                return Err(AtlasError::InvalidLocator {
+                    space_index: idx,
+                    error,
+                });
+            }
+            if let Some(p_idx) = sp.parent {
+                if p_idx >= n || p_idx == idx {
+                    return Err(AtlasError::InvalidParent {
+                        space_index: idx,
+                        parent_index: p_idx,
+                    });
+                }
+                let p_count = blueprint.spaces[p_idx].topology.port_count;
+                if sp.parent_port as usize >= MAX_PORTS
+                    || sp.parent_port >= p_count
+                    || !bound_ports.insert((p_idx, sp.parent_port))
+                {
+                    return Err(AtlasError::InvalidParentPort {
+                        space_index: idx,
+                        parent_index: p_idx,
+                        port: sp.parent_port,
+                    });
+                }
+                adj[p_idx].push(idx);
+                indegree[idx] += 1;
+            }
+            topo_crcs.push(compute_topology_crc32(&sp.topology));
+        }
+
+        // Kahn topological ordering to prove strict acyclicity (roots first, leaves last).
+        let mut topo_order = Vec::with_capacity(n);
+        let mut queue: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
+        let mut head = 0usize;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            topo_order.push(u);
+            for &v in &adj[u] {
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    queue.push(v);
+                }
+            }
+        }
+        if topo_order.len() != n {
+            return Err(AtlasError::CycleDetected);
+        }
+
+        // Bottom-up transitive taint propagation and static indirect egress hazard audit.
+        let mut trans_tags = vec![PolicyTag::NONE; n];
+        let mut trans_restrict = vec![0u8; n];
+        for &u in topo_order.iter().rev() {
+            let sp = &blueprint.spaces[u];
+            let mut u_tags = PolicyTag::NONE;
+            let mut u_res = 0u8;
+            if sp.is_local_only {
+                u_tags = u_tags.union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
+                u_res = propagate_upward(u_res, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+            }
+            let mut eff_port_tags = [PolicyTag::NONE; MAX_PORTS];
+            let mut eff_port_res = [0u8; MAX_PORTS];
+            let p_cnt = (sp.topology.port_count as usize).min(MAX_PORTS);
+            for p in 0..p_cnt {
+                eff_port_tags[p] = sp.topology.ports[p].policy_tag;
+                eff_port_res[p] = sp.topology.ports[p].restrict_mask;
+                u_tags = u_tags.union(eff_port_tags[p]);
+                u_res = propagate_upward(u_res, eff_port_res[p]);
+            }
+
+            // Fold child subtrees into their bound ports and audit static lanes.
+            for &child_idx in &adj[u] {
+                let p = blueprint.spaces[child_idx].parent_port as usize;
+                let prop_tags =
+                    PolicyTag::new(trans_tags[child_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
+                let prop_res = trans_restrict[child_idx];
+                eff_port_tags[p] = eff_port_tags[p].union(prop_tags);
+                eff_port_res[p] = propagate_upward(eff_port_res[p], prop_res);
+                u_tags = u_tags.union(prop_tags);
+                u_res = propagate_upward(u_res, prop_res);
+
+                // Audit every lane touching this child port for uncontained egress hazard.
+                let l_cnt = sp.topology.lane_count as usize;
+                let child_bit = 1u16 << p;
+                for lane in sp.topology.lanes.iter().copied().take(l_cnt) {
+                    if (lane.port_mask & child_bit) == 0 {
+                        continue;
+                    }
+                    let mut lane_tags = PolicyTag::NONE;
+                    let mut lane_res = 0u8;
+                    for q in 0..p_cnt {
+                        if ((lane.port_mask >> q) & 1) != 0 {
+                            lane_tags = lane_tags.union(eff_port_tags[q]);
+                            lane_res = propagate_upward(lane_res, eff_port_res[q]);
+                        }
+                    }
+                    let has_egress = lane_tags.has_any(POLICY_TAG_EGRESS_SINK);
+                    let triad_hit = (lane_tags.raw() & POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK)
+                        == POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK;
+                    if has_egress && (restrict_blocks_egress(lane_res) || triad_hit) {
+                        return Err(AtlasError::IndirectEgressHazard {
+                            parent_index: u,
+                            port: p as u8,
+                        });
+                    }
+                }
+            }
+            trans_tags[u] = u_tags;
+            trans_restrict[u] = u_res;
+        }
+
+        // Pack CSR child slices and compute separated public vs active CRC32 digests.
+        let mut child_ranges = Vec::with_capacity(n);
+        let mut child_ids = Vec::with_capacity(n);
+        for children in &adj {
+            let offset = child_ids.len() as u32;
+            let len = children.len() as u16;
+            child_ranges.push((offset, len));
+            for &c in children {
+                child_ids.push(SpaceId(c as u32));
+            }
+        }
+
+        let mut pub_hash_buf = Vec::new();
+        let mut act_hash_buf = Vec::new();
+        let mut nodes = Vec::with_capacity(n);
+        let mut names = Vec::with_capacity(n);
+        let mut locators = Vec::with_capacity(n);
+
+        for (idx, sp) in blueprint.spaces.iter().enumerate() {
+            let node = SpaceNode {
+                id: SpaceId(idx as u32),
+                parent: sp.parent.map(|p| SpaceId(p as u32)),
+                parent_port: sp.parent_port,
+                role_flags: sp.role_flags,
+                is_local_only: sp.is_local_only,
+                transitive_tags: trans_tags[idx],
+                transitive_restrict: trans_restrict[idx],
+                locality_sig_hint: sp.locality_sig_hint,
+                topology_crc32: topo_crcs[idx],
+                executor_slot: sp.executor_slot,
+            };
+            append_active_node_digest(&mut act_hash_buf, &node, &sp.name);
+            if !sp.is_local_only {
+                append_public_node_digest(&mut pub_hash_buf, &node, &sp.name);
+            }
+            nodes.push(node);
+            names.push(sp.name.clone());
+            locators.push(sp.page_locator.clone());
+        }
+
+        let public_base_crc32 = compute_crc32_ieee(&pub_hash_buf);
+        let active_map_crc32 = compute_crc32_ieee(&act_hash_buf);
+
+        Ok(Arc::new(Self {
+            public_base_crc32,
+            active_map_crc32,
+            nodes: nodes.into_boxed_slice(),
+            child_ranges: child_ranges.into_boxed_slice(),
+            child_ids: child_ids.into_boxed_slice(),
+            names: names.into_boxed_slice(),
+            locators: locators.into_boxed_slice(),
+        }))
+    }
+
+    /// Atomically constructs a replacement immutable `Arc<TopologyAtlas>` **only** after consuming
+    /// a `Lv.1`-minted [`Clearance<Commit, SeamMatchInfo>`].
+    ///
+    /// Because `Clearance::mint_verified` is strictly confined to `src/kernel/src/seam.rs`, no
+    /// untrusted (`UNTRUSTED_IN`) or ephemeral (`RESTRICT_EPHEMERAL`) proposal can ever acquire
+    /// commit clearance to mutate the live topology graph.
+    ///
+    /// # Errors
+    /// Returns [`AtlasError`] if the clearance carries unexpected taint or `next_blueprint` fails
+    /// structural or static safety validation.
+    pub fn commit_mutation(
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+    ) -> Result<Arc<Self>, AtlasError> {
+        let info = clearance.into_inner();
+        if info
+            .combined_tags
+            .has_any(liminika_liminal::POLICY_TAG_UNTRUSTED_IN)
+            || (info.combined_restrict & RESTRICT_EPHEMERAL) != 0
+        {
+            return Err(AtlasError::UntrustedMutationClearance);
+        }
+        Self::from_blueprint(next_blueprint)
+    }
+
+    /// Returns total number of registered spaces.
+    #[inline(always)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` when zero spaces are registered.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// CRC32 over strictly portable (`!is_local_only`) spaces, invariant under local-only overlays.
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_base_crc32(&self) -> u32 {
+        self.public_base_crc32
+    }
+
+    /// CRC32 over the complete active graph (portable plus local-only spaces).
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_map_crc32(&self) -> u32 {
+        self.active_map_crc32
+    }
+
+    /// Borrows immutable descriptor for `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn node(&self, id: SpaceId) -> Option<&SpaceNode> {
+        self.nodes.get(id.index())
+    }
+
+    /// Borrows human-readable space name for `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn name(&self, id: SpaceId) -> Option<&str> {
+        self.names.get(id.index()).map(String::as_str)
+    }
+
+    /// Borrows backing [`PageLocator`] for `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn locator(&self, id: SpaceId) -> Option<&PageLocator> {
+        self.locators.get(id.index())
+    }
+
+    /// Returns the slice of direct child [`SpaceId`] entries folded into `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn children(&self, id: SpaceId) -> &[SpaceId] {
+        let Some(&(offset, len)) = self.child_ranges.get(id.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + (len as usize);
+        &self.child_ids[start..end]
+    }
+
+    /// Estimates resident RAM footprint of this immutable atlas in bytes.
+    #[must_use]
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let base = std::mem::size_of_val(self.nodes.as_ref())
+            + std::mem::size_of_val(self.child_ranges.as_ref())
+            + std::mem::size_of_val(self.child_ids.as_ref())
+            + std::mem::size_of_val(self.names.as_ref())
+            + std::mem::size_of_val(self.locators.as_ref());
+        let name_bytes: usize = self.names.iter().map(String::len).sum();
+        let loc_bytes: usize = self
+            .locators
+            .iter()
+            .map(|l| l.blueprint_rel.len() + l.state_rel.as_ref().map_or(0, String::len))
+            .sum();
+        base + name_bytes + loc_bytes
+    }
+
+    /// Projects this immutable atlas (plus optional live [`DynamicSpaceTable`] telemetry) into a
+    /// human-readable Mermaid `flowchart TD` diagram directly from the runtime SSOT.
+    #[must_use]
+    pub fn render_mermaid(&self, dynamic: Option<&DynamicSpaceTable>) -> String {
+        let mut out = String::from("flowchart TD\n");
+        for node in self.nodes.iter() {
+            let id = node.id;
+            let label = self.name(id).unwrap_or("space");
+            let scope_badge = if node.is_local_only {
+                "LocalOnly"
+            } else {
+                "Portable"
+            };
+            let state_badge = match dynamic.and_then(|d| d.pulse(id)) {
+                None => "Dormant",
+                Some(p) if p.is_fault() => "Fault",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 => "Veto",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0 => "Calm",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0 => "Exterior",
+                Some(p) if matches!(p.lacuna(), Lacuna::Interior) => "Interior",
+                Some(_) => "Dormant",
+            };
+            out.push_str(&format!(
+                "  S{}[\"{} [{}, {}]\"]\n",
+                id.0, label, scope_badge, state_badge
+            ));
+        }
+        for node in self.nodes.iter() {
+            if let Some(parent) = node.parent {
+                out.push_str(&format!(
+                    "  S{} -->|\"p{} tags=0x{:02X}\"| S{}\n",
+                    parent.0,
+                    node.parent_port,
+                    node.transitive_tags.raw(),
+                    node.id.0
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn append_public_node_digest(buf: &mut Vec<u8>, node: &SpaceNode, name: &str) {
+    buf.extend_from_slice(&node.id.0.to_le_bytes());
+    buf.extend_from_slice(&node.parent.map_or(u32::MAX, |p| p.0).to_le_bytes());
+    buf.push(node.parent_port);
+    buf.push(node.role_flags);
+    buf.extend_from_slice(&node.locality_sig_hint.to_le_bytes());
+    buf.extend_from_slice(&node.topology_crc32.to_le_bytes());
+    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(name.as_bytes());
+}
+
+fn append_active_node_digest(buf: &mut Vec<u8>, node: &SpaceNode, name: &str) {
+    append_public_node_digest(buf, node, name);
+    buf.push(u8::from(node.is_local_only));
+    buf.push(node.transitive_tags.raw());
+    buf.push(node.transitive_restrict);
+}
+
+/// Strictly separated mutable runtime table holding dormant `64 B` [`BoundaryPulse`] summaries,
+/// step counters, and dirty flags with O(1) per-turn updates (zero cloning of [`TopologyAtlas`]).
+#[derive(Debug, Clone)]
+pub struct DynamicSpaceTable {
+    pulses: Box<[BoundaryPulse]>,
+    step_counts: Box<[u32]>,
+    dirty: Box<[bool]>,
+}
+
+impl DynamicSpaceTable {
+    /// Allocates a zeroed dormant [`DynamicSpaceTable`] sized to `atlas.len()`.
+    #[must_use]
+    pub fn for_atlas(atlas: &TopologyAtlas) -> Self {
+        let n = atlas.len();
+        Self {
+            pulses: vec![BoundaryPulse::zeroed(); n].into_boxed_slice(),
+            step_counts: vec![0u32; n].into_boxed_slice(),
+            dirty: vec![false; n].into_boxed_slice(),
+        }
+    }
+
+    /// Records the latest `64 B` [`BoundaryPulse`] emitted by `id` in O(1) without touching the
+    /// immutable [`TopologyAtlas`].
+    #[inline]
+    pub fn record_pulse(&mut self, id: SpaceId, pulse: BoundaryPulse) {
+        let idx = id.index();
+        if idx < self.pulses.len() {
+            self.pulses[idx] = pulse;
+            self.step_counts[idx] = self.step_counts[idx].saturating_add(1);
+            self.dirty[idx] = true;
+        }
+    }
+
+    /// Seeds a dormant `64 B` [`BoundaryPulse`] from a persisted `.lmnkl` header without marking
+    /// the space dirty.
+    #[inline]
+    pub fn seed_dormant_pulse(&mut self, id: SpaceId, pulse: BoundaryPulse) {
+        let idx = id.index();
+        if idx < self.pulses.len() {
+            self.pulses[idx] = pulse;
+            self.dirty[idx] = false;
+        }
+    }
+
+    /// Borrows the latest `64 B` [`BoundaryPulse`] for `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn pulse(&self, id: SpaceId) -> Option<&BoundaryPulse> {
+        self.pulses.get(id.index())
+    }
+
+    /// Inspects the child's lossless internal [`Lacuna`] (`Interior` vs `Exterior` vs
+    /// `Unobserved`) directly from its retained `64 B` [`BoundaryPulse`], without relaxing the
+    /// cross-space zero-trust demotion applied by `PortObservation::from_cross_space_pulse`.
+    #[inline(always)]
+    #[must_use]
+    pub fn space_lacuna(&self, id: SpaceId) -> Lacuna {
+        self.pulse(id).map_or(Lacuna::Unobserved, |p| p.lacuna())
+    }
+
+    /// Returns the number of live steps executed by `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn step_count(&self, id: SpaceId) -> u32 {
+        self.step_counts.get(id.index()).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` when `id` has unflushed runtime changes.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_dirty(&self, id: SpaceId) -> bool {
+        self.dirty.get(id.index()).copied().unwrap_or(false)
+    }
+
+    /// Marks `id` clean after flushing its `.lmnkl` snapshot.
+    #[inline(always)]
+    pub fn clear_dirty(&mut self, id: SpaceId) {
+        if let Some(slot) = self.dirty.get_mut(id.index()) {
+            *slot = false;
+        }
+    }
+
+    /// Returns the RAM footprint of this mutable pulse table in bytes (`~69 B` / space).
+    #[must_use]
+    pub fn estimated_ram_bytes(&self) -> usize {
+        std::mem::size_of_val(self.pulses.as_ref())
+            + std::mem::size_of_val(self.step_counts.as_ref())
+            + std::mem::size_of_val(self.dirty.as_ref())
+    }
+}

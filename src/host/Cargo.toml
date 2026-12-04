@@ -1,0 +1,31 @@
+# name: src/host/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "host", "storage", "topology", "paging"]
+categories = ["algorithms", "data-structures", "cryptography"]
+description = "Domain-agnostic non-LLM host substrate (integrity, TopologyAtlas, .lmnkl state, on-demand pager)"
+readme.workspace = true
+
+[lib]
+name = "liminika_host"
+crate-type = ["rlib"]
+
+[dependencies]
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+liminika-core = { version = "0.7.0", path = "../core" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
+sha2.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
