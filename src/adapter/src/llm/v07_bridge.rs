@@ -448,6 +448,13 @@ impl LlmKernelBridge {
         &self.horizon_map
     }
 
+    /// Borrows the lightweight [`ShortTextMemory`] paired with `TraceBank` / `HorizonMap`.
+    #[inline]
+    #[must_use]
+    pub fn text_memory(&self) -> &ShortTextMemory<DEFAULT_MEMORY_CAPACITY> {
+        &self.text_memory
+    }
+
     /// Executes one full turn through tare subtraction, 4x8-bit SimHash, `BoundBank`, `TraceBank`,
     /// `HorizonMap`, single-path `step_kernel`, and `compose_from_decision`.
     #[must_use]

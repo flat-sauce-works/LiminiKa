@@ -256,6 +256,21 @@ impl VerifyingPublicKey {
         Self::from_slice(&buf)
     }
 
+    /// Writes this 32-byte verifying public key to `path` after validating `path` through
+    /// `path_guard`.
+    ///
+    /// # Errors
+    /// Returns [`IntegrityError`] on path guard rejection or filesystem I/O failure.
+    pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
+        validate_local_output_path(path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        }
+        std::fs::write(path, self.0).map_err(|e| IntegrityError::Io(e.to_string()))
+    }
+
     /// Returns the raw 32-byte public key.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
@@ -307,6 +322,54 @@ impl SigningKeyPair {
             seed: Zeroizing::new(seed),
             public: VerifyingPublicKey(pub_bytes),
         }
+    }
+
+    /// Loads a raw 32-byte Ed25519 signing seed from `path` with bounded reads
+    /// (`MAX_KEY_FILE_BYTES`), scrubbing the temporary read buffer via [`Zeroizing`].
+    ///
+    /// # Errors
+    /// Returns [`IntegrityError`] on path guard rejection, I/O error, or invalid seed length.
+    pub fn load_raw_file(path: &Path) -> Result<Self, IntegrityError> {
+        validate_local_output_path(path)?;
+        let file = File::open(path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let mut buf = Zeroizing::new(Vec::new());
+        file.take(MAX_KEY_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        if (buf.len() as u64) > MAX_KEY_FILE_BYTES || buf.len() != SECRET_KEY_SEED_BYTES {
+            return Err(IntegrityError::InvalidKey(format!(
+                "expected {SECRET_KEY_SEED_BYTES} signing seed bytes, got {}",
+                buf.len()
+            )));
+        }
+        let mut arr = [0u8; SECRET_KEY_SEED_BYTES];
+        arr.copy_from_slice(&buf);
+        let kp = Self::from_seed(arr);
+        arr.zeroize();
+        Ok(kp)
+    }
+
+    /// Writes the 32-byte raw signing seed to `path` after validating `path` through `path_guard`.
+    ///
+    /// On Unix platforms, restricts file permissions to owner read/write (`0o600`).
+    ///
+    /// # Errors
+    /// Returns [`IntegrityError`] on path guard rejection or filesystem I/O failure.
+    pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
+        validate_local_output_path(path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        }
+        std::fs::write(path, *self.seed).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(path, perms).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Returns the paired [`VerifyingPublicKey`].

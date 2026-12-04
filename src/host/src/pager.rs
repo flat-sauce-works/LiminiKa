@@ -24,7 +24,8 @@ use liminika_liminal::{
 };
 
 use crate::atlas::{
-    AtlasBlueprint, AtlasError, DynamicSpaceTable, SpaceId, TopologyAtlas, compute_topology_crc32,
+    AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
+    compute_topology_crc32,
 };
 use crate::integrity::SigningKeyPair;
 use crate::state_io::{
@@ -76,6 +77,36 @@ pub struct UnfoldedChildOutcome {
     pub child_pulse: BoundaryPulse,
 }
 
+/// Domain-agnostic lifecycle observer notified synchronously when [`PageManager`] activates or
+/// evicts a space carrying an opaque [`ExecutorSlotId`].
+///
+/// Eviction callbacks fire strictly **before** the incoming space's activation callback so upper
+/// domain runtimes can reclaim RAM caches before loading replacement working-set artifacts.
+pub trait ExecutorSlotHook {
+    /// Invoked when `space_id` bound to `slot` becomes resident or is refreshed in the LRU cache.
+    fn on_slot_activated(&mut self, space_id: SpaceId, slot: ExecutorSlotId);
+
+    /// Invoked immediately when `space_id` bound to `slot` is evicted from the LRU working set.
+    fn on_slot_evicted(&mut self, space_id: SpaceId, slot: ExecutorSlotId);
+}
+
+/// Borrowed inputs for one paged hierarchical turn executed by
+/// [`PageManager::step_space_with_hook`].
+pub struct PagedStepRequest<'a> {
+    /// Root space identifier to execute.
+    pub root_id: SpaceId,
+    /// Base `Lv.1` kernel observation packet.
+    pub base_input: &'a KernelInput,
+    /// Query 4x8-bit locality signature for zero-unfold child resonance discovery.
+    pub query_sig: u32,
+    /// Live hardware telemetry source feeding `BoundBank`.
+    pub telemetry: &'a dyn HostTelemetrySource,
+    /// Shared recursive hop budget bounding subspace unfolding.
+    pub hop_budget: &'a mut StepBudget,
+    /// Current wall-clock UNIX timestamp in seconds.
+    pub now_unix_sec: u64,
+}
+
 /// Observable execution report returned by [`PageManager::step_space`].
 #[derive(Debug, Clone)]
 pub struct PagedStepReport {
@@ -89,6 +120,12 @@ pub struct PagedStepReport {
     pub evictions: usize,
     /// Remaining [`StepBudget`] hops at turn completion.
     pub budget_remaining: u8,
+    /// Spaces evicted from the LRU working set during this turn (in eviction order).
+    pub evicted_spaces: Vec<SpaceId>,
+    /// Opaque [`ExecutorSlotId`] handles evicted during this turn (in eviction order).
+    pub evicted_slots: Vec<ExecutorSlotId>,
+    /// Opaque [`ExecutorSlotId`] handles activated or refreshed during this turn (in access order).
+    pub activated_slots: Vec<ExecutorSlotId>,
 }
 
 /// Structured error returned by [`PageManager`].
@@ -212,6 +249,22 @@ impl PageManager {
         self.resident.len()
     }
 
+    /// Returns the configured maximum LRU working-set capacity.
+    #[inline(always)]
+    #[must_use]
+    pub const fn lru_capacity(&self) -> usize {
+        self.lru_capacity
+    }
+
+    /// Returns the opaque [`ExecutorSlotId`] handles currently resident in the LRU working set.
+    #[must_use]
+    pub fn resident_executor_slots(&self) -> Vec<ExecutorSlotId> {
+        self.resident
+            .iter()
+            .filter_map(|r| self.atlas.node(r.id).and_then(|n| n.executor_slot))
+            .collect()
+    }
+
     /// Configures maximum resonant children unfolded per parent turn (`>= 1`).
     pub fn set_max_unfolds_per_parent(&mut self, max_unfolds: usize) {
         self.max_unfolds_per_parent = max_unfolds.max(1);
@@ -284,21 +337,48 @@ impl PageManager {
         hop_budget: &mut StepBudget,
         now_unix_sec: u64,
     ) -> Result<PagedStepReport, PagerError> {
-        if self.atlas.node(root_id).is_none() {
-            return Err(PagerError::UnknownSpace(root_id));
+        self.step_space_with_hook(
+            PagedStepRequest {
+                root_id,
+                base_input,
+                query_sig,
+                telemetry,
+                hop_budget,
+                now_unix_sec,
+            },
+            None,
+        )
+    }
+
+    /// Executes one multi-hop recursive hierarchical turn while synchronously notifying an
+    /// optional domain-agnostic [`ExecutorSlotHook`] on every LRU eviction and slot activation.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if `req.root_id` is unknown or `.lmnkl` state reload fails closed.
+    pub fn step_space_with_hook(
+        &mut self,
+        req: PagedStepRequest<'_>,
+        hook: Option<&mut dyn ExecutorSlotHook>,
+    ) -> Result<PagedStepReport, PagerError> {
+        if self.atlas.node(req.root_id).is_none() {
+            return Err(PagerError::UnknownSpace(req.root_id));
         }
 
         let mut ctx = RecursiveStepCtx {
-            base_input,
-            query_sig,
-            telemetry,
-            hop_budget,
-            now_unix_sec,
+            base_input: req.base_input,
+            query_sig: req.query_sig,
+            telemetry: req.telemetry,
+            hop_budget: req.hop_budget,
+            now_unix_sec: req.now_unix_sec,
             unfolded: Vec::new(),
             dormant_skipped: 0,
             evictions: 0,
+            evicted_spaces: Vec::new(),
+            evicted_slots: Vec::new(),
+            activated_slots: Vec::new(),
+            hook,
         };
-        let root_decision = self.step_space_recursive(root_id, 0, &mut ctx)?;
+        let root_decision = self.step_space_recursive(req.root_id, 0, &mut ctx)?;
 
         Ok(PagedStepReport {
             root_decision,
@@ -306,6 +386,9 @@ impl PageManager {
             dormant_skipped: ctx.dormant_skipped,
             evictions: ctx.evictions,
             budget_remaining: ctx.hop_budget.remaining(),
+            evicted_spaces: ctx.evicted_spaces,
+            evicted_slots: ctx.evicted_slots,
+            activated_slots: ctx.activated_slots,
         })
     }
 
@@ -313,7 +396,7 @@ impl PageManager {
         &mut self,
         space_id: SpaceId,
         depth: u8,
-        ctx: &mut RecursiveStepCtx<'_>,
+        ctx: &mut RecursiveStepCtx<'_, '_>,
     ) -> Result<KernelDecision, PagerError> {
         // 1. Discover resonant children using zero-unfold hints and dormant 64 B pulses.
         let children: Vec<SpaceId> = self.atlas.children(space_id).to_vec();
@@ -387,14 +470,7 @@ impl PageManager {
         }
 
         // 3. Execute current space with folded child observations and live telemetry.
-        let (decision, local_evictions) = self.execute_single_space(
-            space_id,
-            &parent_input,
-            ctx.query_sig,
-            ctx.telemetry,
-            ctx.now_unix_sec,
-        )?;
-        ctx.evictions += local_evictions;
+        let decision = self.execute_single_space(space_id, &parent_input, ctx)?;
         Ok(decision)
     }
 
@@ -402,14 +478,12 @@ impl PageManager {
         &mut self,
         id: SpaceId,
         input: &KernelInput,
-        query_sig: u32,
-        telemetry: &dyn HostTelemetrySource,
-        now_unix_sec: u64,
-    ) -> Result<(KernelDecision, usize), PagerError> {
-        let (res_idx, evictions) = self.ensure_resident(id, now_unix_sec)?;
+        ctx: &mut RecursiveStepCtx<'_, '_>,
+    ) -> Result<KernelDecision, PagerError> {
+        let res_idx = self.ensure_resident(id, ctx)?;
         let cold = &self.cold_specs[id.index()];
-        let loads = telemetry.sample_q15();
-        let faults = telemetry.faults();
+        let loads = ctx.telemetry.sample_q15();
+        let faults = ctx.telemetry.faults();
 
         let slot = &mut self.resident[res_idx];
         let summary = slot.state.bound_bank.observe_all(&loads, &faults);
@@ -422,7 +496,7 @@ impl PageManager {
         let policy = KernelPolicy {
             bound_spec: cold.bound_specs[0],
             resonance: cold.resonance,
-            contact_lens: ContactLens::open(query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            contact_lens: ContactLens::open(ctx.query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 8,
             max_k: summary.scale_width(4),
@@ -434,26 +508,31 @@ impl PageManager {
             &live_input,
         );
         slot.state.meta.logical_epoch_id = slot.state.kernel_state.epoch_id;
-        slot.state.meta.last_active_unix_sec = now_unix_sec;
+        slot.state.meta.last_active_unix_sec = ctx.now_unix_sec;
         slot.state.meta.last_pulse = decision.pulse;
 
         // O(1) update to separated mutable DynamicSpaceTable (immutable TopologyAtlas untouched).
         self.dynamic.record_pulse(id, decision.pulse);
-        Ok((decision, evictions))
+        Ok(decision)
     }
 
     fn ensure_resident(
         &mut self,
         id: SpaceId,
-        now_unix_sec: u64,
-    ) -> Result<(usize, usize), PagerError> {
+        ctx: &mut RecursiveStepCtx<'_, '_>,
+    ) -> Result<usize, PagerError> {
         self.lru_clock = self.lru_clock.wrapping_add(1);
         if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
             self.resident[pos].lru_tick = self.lru_clock;
-            return Ok((pos, 0));
+            if let Some(exec_slot) = self.atlas.node(id).and_then(|n| n.executor_slot) {
+                ctx.activated_slots.push(exec_slot);
+                if let Some(hook) = ctx.hook.as_deref_mut() {
+                    hook.on_slot_activated(id, exec_slot);
+                }
+            }
+            return Ok(pos);
         }
 
-        let mut evictions = 0usize;
         if self.resident.len() >= self.lru_capacity {
             let victim_pos = self
                 .resident
@@ -473,7 +552,14 @@ impl PageManager {
                         .save_state(state_rel, &victim.state, self.signing_key.as_ref())?;
                 self.dynamic.clear_dirty(victim.id);
             }
-            evictions += 1;
+            ctx.evictions += 1;
+            ctx.evicted_spaces.push(victim.id);
+            if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {
+                ctx.evicted_slots.push(victim_slot);
+                if let Some(hook) = ctx.hook.as_deref_mut() {
+                    hook.on_slot_evicted(victim.id, victim_slot);
+                }
+            }
         }
 
         let cold = self
@@ -496,7 +582,7 @@ impl PageManager {
         let mut state = match loaded_opt {
             Some(mut persisted) => {
                 let _ = persisted.apply_absence_evaporation(
-                    now_unix_sec,
+                    ctx.now_unix_sec,
                     cold.resonance.decay_shift,
                     cold.resonance.floor_q7,
                 );
@@ -511,7 +597,7 @@ impl PageManager {
                     meta: HostMeta {
                         schema_version: LMNKL_SCHEMA_VERSION,
                         logical_epoch_id: 0,
-                        last_active_unix_sec: now_unix_sec,
+                        last_active_unix_sec: ctx.now_unix_sec,
                         evaporation_unit_sec: cold.evaporation_unit_sec,
                         topology_crc32: expected_crc,
                         last_pulse: BoundaryPulse::zeroed(),
@@ -523,18 +609,24 @@ impl PageManager {
                 }
             }
         };
-        state.meta.last_active_unix_sec = now_unix_sec;
+        state.meta.last_active_unix_sec = ctx.now_unix_sec;
 
         self.resident.push(ResidentSpace {
             id,
             lru_tick: self.lru_clock,
             state,
         });
-        Ok((self.resident.len() - 1, evictions))
+        if let Some(exec_slot) = self.atlas.node(id).and_then(|n| n.executor_slot) {
+            ctx.activated_slots.push(exec_slot);
+            if let Some(hook) = ctx.hook.as_deref_mut() {
+                hook.on_slot_activated(id, exec_slot);
+            }
+        }
+        Ok(self.resident.len() - 1)
     }
 }
 
-struct RecursiveStepCtx<'a> {
+struct RecursiveStepCtx<'a, 'h> {
     base_input: &'a KernelInput,
     query_sig: u32,
     telemetry: &'a dyn HostTelemetrySource,
@@ -543,6 +635,10 @@ struct RecursiveStepCtx<'a> {
     unfolded: Vec<UnfoldedChildOutcome>,
     dormant_skipped: usize,
     evictions: usize,
+    evicted_spaces: Vec<SpaceId>,
+    evicted_slots: Vec<ExecutorSlotId>,
+    activated_slots: Vec<ExecutorSlotId>,
+    hook: Option<&'h mut dyn ExecutorSlotHook>,
 }
 
 #[inline(always)]

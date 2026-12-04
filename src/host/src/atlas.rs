@@ -44,7 +44,7 @@ impl SpaceId {
 
 /// Opaque handle linking a space to an external domain executor slot (e.g., an isolated adapter
 /// index) without exposing any executor-specific structures inside `liminika-host`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExecutorSlotId(pub u32);
 
 /// Relative backing storage paths for a dormant space (validated through `path_guard`).
