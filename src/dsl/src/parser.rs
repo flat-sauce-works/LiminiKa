@@ -1,152 +1,308 @@
 // name: src/dsl/src/parser.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency recursive-descent parser for `.lmnk` declarative files.
+//! Zero-dependency deterministic recursive-descent lexer and parser for universal zero-knob
+//! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
+
+use std::fmt;
 
 use crate::ast::{
-    AttractRule, AttractorsBlock, Declaration, PersonaDecl, RepelRule, SessionDecl, SpaceDecl,
-    SpaceKind, SpaceRestrict, TargetDecl,
+    DslDocument, DslHashSpec, DslPolicyTag, DslPortRole, DslRestrict, LaneDecl, ParentPortRef,
+    PortDecl, ResourceDecl, SpaceDecl, Span,
 };
 
-/// Hard upper bound on `.lmnk` source text size (`1 MiB`).
+/// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
 pub const LMNK_DSL_MAX_INPUT_BYTES: usize = 1024 * 1024;
-/// Hard upper bound on lexed `.lmnk` tokens.
-pub const LMNK_DSL_MAX_TOKENS: usize = 65_536;
-/// Hard upper bound on top-level `.lmnk` declarations.
-pub const LMNK_DSL_MAX_DECLARATIONS: usize = 256;
-/// Hard upper bound on `attract` + `repel` rules per persona block.
-pub const LMNK_DSL_MAX_RULES_PER_PERSONA: usize = 1_024;
+/// Hard upper bound on lexed `.lmnk` lexemes (`65,536`).
+pub const LMNK_DSL_MAX_LEXEMES: usize = 65_536;
+/// Hard upper bound on identifier UTF-8 byte length (`64`).
+pub const LMNK_DSL_MAX_IDENT_LEN: usize = 64;
+/// Hard upper bound on declared spaces per document (`4,096`).
+pub const LMNK_DSL_MAX_SPACES: usize = 4_096;
 /// Hard upper bound on recursive `space` nesting depth (`16`).
-pub const LMNK_DSL_MAX_SPACE_DEPTH: usize = 16;
-/// Hard upper bound on flattened space slots per composite `space` declaration (`16`).
-pub const LMNK_DSL_MAX_SPACES_PER_MAP: usize = 16;
+pub const LMNK_DSL_MAX_NEST_DEPTH: usize = 16;
+/// Hard upper bound on top-level `resource` declarations (`256`).
+pub const LMNK_DSL_MAX_RESOURCES: usize = 256;
+/// Hard upper bound on ports per space (`16`).
+pub const LMNK_DSL_MAX_PORTS_PER_SPACE: usize = 16;
+/// Hard upper bound on lanes per space (`8`).
+pub const LMNK_DSL_MAX_LANES_PER_SPACE: usize = 8;
 
-#[derive(Debug, Clone, PartialEq)]
-enum Token<'a> {
+/// Structured fail-closed error emitted by `.lmnk` lexing, parsing, and semantic validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DslErrorKind {
+    /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).
+    LimitExceeded,
+    /// Lexical error (control character, unterminated string, invalid integer, floating-point knob).
+    LexError,
+    /// Grammar or unexpected lexeme error.
+    SyntaxError,
+    /// Duplicate space, resource, port, or lane identifier.
+    DuplicateName,
+    /// Reference to an unknown parent space, parent port, lane port, or resource.
+    UnknownReference,
+    /// Malformed SHA-256 or BLAKE3 hex digest or duplicate digest property.
+    InvalidDigest,
+    /// Portable space placed beneath a `local_only` ancestor (breaks `--detach-local` integrity).
+    PortableUnderLocalParent,
+    /// Document contains zero spaces or violates structural slot bounds.
+    InvalidStructure,
+}
+
+/// Positioned `.lmnk` diagnostic carrying [`DslErrorKind`], [`Span`], and English message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DslError {
+    /// Error category.
+    pub kind: DslErrorKind,
+    /// Source line/column span.
+    pub span: Span,
+    /// Human-readable English diagnostic.
+    pub message: String,
+}
+
+impl DslError {
+    /// Constructs a [`DslError`].
+    #[must_use]
+    pub fn new(kind: DslErrorKind, span: Span, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            span,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DslError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}: {}", self.span, self.kind, self.message)
+    }
+}
+
+impl std::error::Error for DslError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LexemeKind<'a> {
     Ident(&'a str),
     Str(&'a str),
-    Number(f32),
+    Int(u32),
     LBrace,
     RBrace,
-    At,
     Eq,
     Pipe,
 }
 
-fn push_token<'a>(out: &mut Vec<Token<'a>>, tok: Token<'a>) -> Result<(), String> {
-    if out.len() >= LMNK_DSL_MAX_TOKENS {
-        return Err(format!(
-            ".lmnk token count exceeds maximum {LMNK_DSL_MAX_TOKENS}"
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lexeme<'a> {
+    kind: LexemeKind<'a>,
+    span: Span,
+}
+
+fn push_lexeme<'a>(out: &mut Vec<Lexeme<'a>>, lex: Lexeme<'a>) -> Result<(), DslError> {
+    if out.len() >= LMNK_DSL_MAX_LEXEMES {
+        return Err(DslError::new(
+            DslErrorKind::LimitExceeded,
+            lex.span,
+            format!(".lmnk lexeme count exceeds maximum {LMNK_DSL_MAX_LEXEMES}"),
         ));
     }
-    out.push(tok);
+    out.push(lex);
     Ok(())
 }
 
-fn tokenize(src: &str) -> Result<Vec<Token<'_>>, String> {
+fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, DslError> {
     if src.len() > LMNK_DSL_MAX_INPUT_BYTES {
-        return Err(format!(
-            ".lmnk input size ({} B) exceeds maximum {LMNK_DSL_MAX_INPUT_BYTES}",
-            src.len()
+        return Err(DslError::new(
+            DslErrorKind::LimitExceeded,
+            Span { line: 1, col: 1 },
+            format!(
+                ".lmnk input size ({} B) exceeds maximum {LMNK_DSL_MAX_INPUT_BYTES}",
+                src.len()
+            ),
         ));
     }
+
     let bytes = src.as_bytes();
     let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
     let mut out = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
+        if b == b'\n' {
             i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            col += 1;
             continue;
         }
         // Skip `#` and `//` line comments.
         if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
+                col += 1;
             }
             continue;
         }
+
+        let span = Span { line, col };
         match b {
             b'{' => {
-                push_token(&mut out, Token::LBrace)?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::LBrace,
+                        span,
+                    },
+                )?;
                 i += 1;
+                col += 1;
             }
             b'}' => {
-                push_token(&mut out, Token::RBrace)?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::RBrace,
+                        span,
+                    },
+                )?;
                 i += 1;
-            }
-            b'@' => {
-                push_token(&mut out, Token::At)?;
-                i += 1;
+                col += 1;
             }
             b'=' => {
-                push_token(&mut out, Token::Eq)?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Eq,
+                        span,
+                    },
+                )?;
                 i += 1;
+                col += 1;
             }
             b'|' => {
-                push_token(&mut out, Token::Pipe)?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Pipe,
+                        span,
+                    },
+                )?;
                 i += 1;
+                col += 1;
             }
             b'"' => {
                 i += 1;
+                col += 1;
                 let start = i;
                 while i < bytes.len() && bytes[i] != b'"' {
                     let ch = bytes[i];
                     if ch == b'\n' {
-                        return Err("unterminated string literal in .lmnk".to_string());
+                        return Err(DslError::new(
+                            DslErrorKind::LexError,
+                            span,
+                            "unterminated string literal",
+                        ));
                     }
                     if ch < 0x20 || ch == 0x7F {
-                        return Err(format!(
-                            "control character 0x{ch:02X} rejected inside .lmnk string literal"
+                        return Err(DslError::new(
+                            DslErrorKind::LexError,
+                            Span { line, col },
+                            format!("disallowed control byte 0x{ch:02X} in string literal"),
                         ));
                     }
                     i += 1;
+                    col += 1;
                 }
                 if i >= bytes.len() {
-                    return Err("unterminated string literal at EOF".to_string());
+                    return Err(DslError::new(
+                        DslErrorKind::LexError,
+                        span,
+                        "unterminated string literal at EOF",
+                    ));
                 }
-                push_token(&mut out, Token::Str(&src[start..i]))?;
+                let text = &src[start..i];
                 i += 1;
+                col += 1;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Str(text),
+                        span,
+                    },
+                )?;
             }
-            c if c.is_ascii_digit() || c == b'-' => {
+            c if c.is_ascii_digit() => {
                 let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
                     i += 1;
-                }
-                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-                    i += 1;
-                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                        i += 1;
-                    }
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
+                    col += 1;
                 }
                 let raw = &src[start..i];
-                let val = raw
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid numeric literal '{raw}'"))?;
-                if !val.is_finite() {
-                    return Err(format!("non-finite numeric literal '{raw}'"));
+                if raw.contains('.') {
+                    return Err(DslError::new(
+                        DslErrorKind::LexError,
+                        span,
+                        format!("floating-point literal `{raw}` is forbidden in zero-knob .lmnk"),
+                    ));
                 }
-                push_token(&mut out, Token::Number(val))?;
+                let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+                let val = if let Some(hex) = cleaned
+                    .strip_prefix("0x")
+                    .or_else(|| cleaned.strip_prefix("0X"))
+                {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    cleaned.parse::<u32>()
+                }
+                .map_err(|_| {
+                    DslError::new(
+                        DslErrorKind::LexError,
+                        span,
+                        format!("invalid unsigned 32-bit integer literal `{raw}`"),
+                    )
+                })?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Int(val),
+                        span,
+                    },
+                )?;
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
                 let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
+                    col += 1;
                 }
-                push_token(&mut out, Token::Ident(&src[start..i]))?;
+                let ident = &src[start..i];
+                if ident.len() > LMNK_DSL_MAX_IDENT_LEN {
+                    return Err(DslError::new(
+                        DslErrorKind::LimitExceeded,
+                        span,
+                        format!("identifier `{ident}` exceeds max length {LMNK_DSL_MAX_IDENT_LEN}"),
+                    ));
+                }
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Ident(ident),
+                        span,
+                    },
+                )?;
             }
             other => {
-                return Err(format!(
-                    "unexpected character '{}' in .lmnk at byte {}",
-                    other as char, i
+                return Err(DslError::new(
+                    DslErrorKind::LexError,
+                    span,
+                    format!("unexpected character `{}` (0x{other:02X})", other as char),
                 ));
             }
         }
@@ -154,453 +310,593 @@ fn tokenize(src: &str) -> Result<Vec<Token<'_>>, String> {
     Ok(out)
 }
 
-struct Cursor<'a> {
-    toks: &'a [Token<'a>],
+struct Parser<'a> {
+    lexemes: Vec<Lexeme<'a>>,
     pos: usize,
 }
 
-impl<'a> Cursor<'a> {
-    fn peek(&self) -> Option<&Token<'a>> {
-        self.toks.get(self.pos)
+impl<'a> Parser<'a> {
+    fn new(lexemes: Vec<Lexeme<'a>>) -> Self {
+        Self { lexemes, pos: 0 }
     }
 
-    fn next(&mut self) -> Option<&Token<'a>> {
-        let t = self.toks.get(self.pos);
-        if t.is_some() {
-            self.pos += 1;
-        }
-        t
+    fn peek(&self) -> Option<&Lexeme<'a>> {
+        self.lexemes.get(self.pos)
     }
 
-    fn expect_ident(&mut self, ctx: &str) -> Result<String, String> {
-        match self.next() {
-            Some(Token::Ident(s)) => Ok((*s).to_string()),
-            other => Err(format!("expected identifier for {ctx}, found {other:?}")),
-        }
+    fn current_span(&self) -> Span {
+        self.peek()
+            .or_else(|| self.lexemes.last())
+            .map_or(Span { line: 1, col: 1 }, |l| l.span)
     }
 
-    fn expect_str(&mut self, ctx: &str) -> Result<String, String> {
-        match self.next() {
-            Some(Token::Str(s)) => Ok((*s).to_string()),
-            other => Err(format!(
-                "expected string literal for {ctx}, found {other:?}"
+    fn next(&mut self) -> Result<Lexeme<'a>, DslError> {
+        let Some(lex) = self.lexemes.get(self.pos).cloned() else {
+            return Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                self.current_span(),
+                "unexpected end of file",
+            ));
+        };
+        self.pos += 1;
+        Ok(lex)
+    }
+
+    fn expect_ident(&mut self) -> Result<(&'a str, Span), DslError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Ident(s) => Ok((s, lex.span)),
+            _ => Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                lex.span,
+                "expected identifier",
             )),
         }
     }
 
-    fn expect_number(&mut self, ctx: &str) -> Result<f32, String> {
-        match self.next() {
-            Some(Token::Number(v)) => Ok(*v),
-            other => Err(format!("expected number for {ctx}, found {other:?}")),
+    fn expect_str(&mut self) -> Result<(&'a str, Span), DslError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Str(s) => Ok((s, lex.span)),
+            _ => Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                lex.span,
+                "expected string literal",
+            )),
         }
     }
 
-    fn expect_lbrace(&mut self, ctx: &str) -> Result<(), String> {
-        match self.next() {
-            Some(Token::LBrace) => Ok(()),
-            other => Err(format!("expected '{{' for {ctx}, found {other:?}")),
+    fn expect_int(&mut self) -> Result<(u32, Span), DslError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Int(v) => Ok((v, lex.span)),
+            _ => Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                lex.span,
+                "expected unsigned integer literal",
+            )),
         }
     }
 
-    fn expect_at(&mut self, ctx: &str) -> Result<(), String> {
-        match self.next() {
-            Some(Token::At) => Ok(()),
-            other => Err(format!("expected '@' for {ctx}, found {other:?}")),
+    fn expect_bool(&mut self) -> Result<bool, DslError> {
+        let (ident, span) = self.expect_ident()?;
+        match ident {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                span,
+                format!("expected boolean `true` or `false`, found `{other}`"),
+            )),
         }
     }
 
-    fn expect_eq(&mut self, ctx: &str) -> Result<(), String> {
-        match self.next() {
-            Some(Token::Eq) => Ok(()),
-            other => Err(format!("expected '=' for {ctx}, found {other:?}")),
+    fn expect_eq(&mut self) -> Result<(), DslError> {
+        let lex = self.next()?;
+        if lex.kind == LexemeKind::Eq {
+            Ok(())
+        } else {
+            Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                lex.span,
+                "expected `=`",
+            ))
         }
     }
-}
 
-fn parse_attractors_block(cur: &mut Cursor<'_>) -> Result<AttractorsBlock, String> {
-    cur.expect_lbrace("attractors")?;
-    let mut block = AttractorsBlock::default();
-    loop {
-        match cur.peek() {
-            Some(Token::RBrace) => {
-                cur.next();
-                break;
-            }
-            Some(Token::Ident("attract")) => {
-                if block.attract_rules.len() + block.repel_rules.len()
-                    >= LMNK_DSL_MAX_RULES_PER_PERSONA
-                {
-                    return Err(format!(
-                        "attractors rule count exceeds maximum {LMNK_DSL_MAX_RULES_PER_PERSONA}"
+    fn expect_lbrace(&mut self) -> Result<(), DslError> {
+        let lex = self.next()?;
+        if lex.kind == LexemeKind::LBrace {
+            Ok(())
+        } else {
+            Err(DslError::new(
+                DslErrorKind::SyntaxError,
+                lex.span,
+                "expected `{`",
+            ))
+        }
+    }
+
+    fn parse_pipe_idents(&mut self) -> Result<Vec<(&'a str, Span)>, DslError> {
+        let mut items = vec![self.expect_ident()?];
+        while matches!(self.peek().map(|l| &l.kind), Some(LexemeKind::Pipe)) {
+            let _ = self.next()?;
+            items.push(self.expect_ident()?);
+        }
+        Ok(items)
+    }
+
+    fn parse_document(&mut self) -> Result<DslDocument, DslError> {
+        let mut resources = Vec::new();
+        let mut spaces = Vec::new();
+
+        while let Some(peek) = self.peek().cloned() {
+            match peek.kind {
+                LexemeKind::Ident("resource") => {
+                    if resources.len() >= LMNK_DSL_MAX_RESOURCES {
+                        return Err(DslError::new(
+                            DslErrorKind::LimitExceeded,
+                            peek.span,
+                            format!("resource count exceeds maximum {LMNK_DSL_MAX_RESOURCES}"),
+                        ));
+                    }
+                    resources.push(self.parse_resource()?);
+                }
+                LexemeKind::Ident("space") => {
+                    self.parse_space(None, 0, &mut spaces)?;
+                }
+                _ => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyntaxError,
+                        peek.span,
+                        "expected top-level `resource` or `space` declaration",
                     ));
                 }
-                cur.next();
-                let source_path = cur.expect_str("attract source path")?;
-                cur.expect_at("attract weight")?;
-                let weight = cur.expect_number("attract weight")?;
-                block.attract_rules.push(AttractRule {
-                    source_path,
-                    weight,
-                });
-            }
-            Some(Token::Ident("repel")) => {
-                if block.attract_rules.len() + block.repel_rules.len()
-                    >= LMNK_DSL_MAX_RULES_PER_PERSONA
-                {
-                    return Err(format!(
-                        "attractors rule count exceeds maximum {LMNK_DSL_MAX_RULES_PER_PERSONA}"
-                    ));
-                }
-                cur.next();
-                let target_pattern = cur.expect_str("repel pattern")?;
-                cur.expect_at("repel weight")?;
-                let weight = cur.expect_number("repel weight")?;
-                block.repel_rules.push(RepelRule {
-                    target_pattern,
-                    weight,
-                });
-            }
-            other => {
-                return Err(format!("unexpected token in attractors block: {other:?}"));
             }
         }
-    }
-    Ok(block)
-}
 
-fn parse_persona_decl(cur: &mut Cursor<'_>) -> Result<PersonaDecl, String> {
-    let name = cur.expect_ident("persona name")?;
-    let mut parent_preset = None;
-    if matches!(cur.peek(), Some(Token::Ident("extends"))) {
-        cur.next();
-        parent_preset = Some(cur.expect_str("persona extends")?);
+        Ok(DslDocument { resources, spaces })
     }
-    cur.expect_lbrace("persona body")?;
-    let mut attractors = AttractorsBlock::default();
-    let mut seen_attractors = false;
-    loop {
-        match cur.peek() {
-            Some(Token::RBrace) => {
-                cur.next();
+
+    fn parse_resource(&mut self) -> Result<ResourceDecl, DslError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+
+        let mut path: Option<String> = None;
+        let mut digest: Option<DslHashSpec> = None;
+
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(DslError::new(
+                    DslErrorKind::SyntaxError,
+                    kw_span,
+                    "unterminated `resource` block",
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
                 break;
             }
-            Some(Token::Ident("attractors")) => {
-                if seen_attractors {
-                    return Err(format!("duplicate 'attractors' block in persona '{name}'"));
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            let (val, vspan) = self.expect_str()?;
+            match key {
+                "path" => {
+                    if path.is_some() {
+                        return Err(DslError::new(
+                            DslErrorKind::SyntaxError,
+                            kspan,
+                            "duplicate `path` entry in resource block",
+                        ));
+                    }
+                    path = Some(val.to_string());
                 }
-                seen_attractors = true;
-                cur.next();
-                attractors = parse_attractors_block(cur)?;
-            }
-            other => {
-                return Err(format!("unexpected token in persona '{name}': {other:?}"));
+                "sha256" => {
+                    if digest.is_some() {
+                        return Err(DslError::new(
+                            DslErrorKind::InvalidDigest,
+                            kspan,
+                            "resource must declare exactly one digest (`sha256` or `blake3`)",
+                        ));
+                    }
+                    digest = Some(DslHashSpec::Sha256(val.to_ascii_lowercase()));
+                }
+                "blake3" => {
+                    if digest.is_some() {
+                        return Err(DslError::new(
+                            DslErrorKind::InvalidDigest,
+                            kspan,
+                            "resource must declare exactly one digest (`sha256` or `blake3`)",
+                        ));
+                    }
+                    digest = Some(DslHashSpec::Blake3(val.to_ascii_lowercase()));
+                }
+                other => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyntaxError,
+                        vspan,
+                        format!("unknown property `{other}` in resource block"),
+                    ));
+                }
             }
         }
-    }
-    Ok(PersonaDecl {
-        name,
-        parent_preset,
-        attractors,
-    })
-}
 
-fn parse_session_decl(cur: &mut Cursor<'_>) -> Result<SessionDecl, String> {
-    let name = cur.expect_ident("session name")?;
-    match cur.next() {
-        Some(Token::Ident("using")) => {}
-        other => {
-            return Err(format!(
-                "expected 'using' after session '{name}', found {other:?}"
+        let path = path.ok_or_else(|| {
+            DslError::new(
+                DslErrorKind::InvalidStructure,
+                kw_span,
+                format!("resource `{name}` missing required `path` property"),
+            )
+        })?;
+        let digest = digest.ok_or_else(|| {
+            DslError::new(
+                DslErrorKind::InvalidDigest,
+                kw_span,
+                format!("resource `{name}` missing required `sha256` or `blake3` digest"),
+            )
+        })?;
+
+        Ok(ResourceDecl {
+            name: name.to_string(),
+            path,
+            digest,
+            span: kw_span,
+        })
+    }
+
+    fn parse_space(
+        &mut self,
+        enclosing_parent: Option<&str>,
+        depth: usize,
+        out_spaces: &mut Vec<SpaceDecl>,
+    ) -> Result<(), DslError> {
+        let (_, kw_span) = self.expect_ident()?;
+        if depth >= LMNK_DSL_MAX_NEST_DEPTH {
+            return Err(DslError::new(
+                DslErrorKind::LimitExceeded,
+                kw_span,
+                format!("space nesting depth exceeds maximum {LMNK_DSL_MAX_NEST_DEPTH}"),
             ));
         }
-    }
-    let persona_ref = cur.expect_ident("session persona reference")?;
-    let mut target_ref = None;
-    if matches!(cur.peek(), Some(Token::Ident("on"))) {
-        cur.next();
-        target_ref = Some(cur.expect_ident("session target reference")?);
-    }
-    cur.expect_lbrace("session body")?;
-    let mut mode = None;
-    loop {
-        match cur.peek() {
-            Some(Token::RBrace) => {
-                cur.next();
+        if out_spaces.len() >= LMNK_DSL_MAX_SPACES {
+            return Err(DslError::new(
+                DslErrorKind::LimitExceeded,
+                kw_span,
+                format!("space count exceeds maximum {LMNK_DSL_MAX_SPACES}"),
+            ));
+        }
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+
+        let my_idx = out_spaces.len();
+        out_spaces.push(SpaceDecl {
+            name: name.to_string(),
+            parent: enclosing_parent.map(str::to_string),
+            parent_port: None,
+            roles: Vec::new(),
+            tags: Vec::new(),
+            restricts: Vec::new(),
+            local_only: false,
+            allow_bypass: false,
+            allow_zoom: false,
+            state_path: None,
+            sig_hint: 0,
+            evaporation_unit_sec: None,
+            uses: Vec::new(),
+            ports: Vec::new(),
+            lanes: Vec::new(),
+            span: kw_span,
+        });
+
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(DslError::new(
+                    DslErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `space {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
                 break;
             }
-            Some(Token::Ident("mode")) => {
-                if mode.is_some() {
-                    return Err(format!("duplicate 'mode' field in session '{name}'"));
+            match peek.kind {
+                LexemeKind::Ident("space") => {
+                    self.parse_space(Some(name), depth + 1, out_spaces)?;
                 }
-                cur.next();
-                cur.expect_eq("session mode")?;
-                mode = Some(cur.expect_ident("session mode value")?);
-            }
-            other => {
-                return Err(format!("unexpected token in session '{name}': {other:?}"));
+                LexemeKind::Ident("port") => {
+                    let port = self.parse_port()?;
+                    if out_spaces[my_idx].ports.len() >= LMNK_DSL_MAX_PORTS_PER_SPACE {
+                        return Err(DslError::new(
+                            DslErrorKind::LimitExceeded,
+                            port.span,
+                            format!(
+                                "space `{name}` exceeds max {LMNK_DSL_MAX_PORTS_PER_SPACE} ports"
+                            ),
+                        ));
+                    }
+                    out_spaces[my_idx].ports.push(port);
+                }
+                LexemeKind::Ident("lane") => {
+                    let lane = self.parse_lane()?;
+                    if out_spaces[my_idx].lanes.len() >= LMNK_DSL_MAX_LANES_PER_SPACE {
+                        return Err(DslError::new(
+                            DslErrorKind::LimitExceeded,
+                            lane.span,
+                            format!(
+                                "space `{name}` exceeds max {LMNK_DSL_MAX_LANES_PER_SPACE} lanes"
+                            ),
+                        ));
+                    }
+                    out_spaces[my_idx].lanes.push(lane);
+                }
+                _ => {
+                    let (key, kspan) = self.expect_ident()?;
+                    self.expect_eq()?;
+                    self.apply_space_property(&mut out_spaces[my_idx], key, kspan)?;
+                }
             }
         }
+        Ok(())
     }
-    Ok(SessionDecl {
-        name,
-        persona_ref,
-        target_ref,
-        mode,
-    })
-}
 
-fn parse_target_decl(cur: &mut Cursor<'_>) -> Result<TargetDecl, String> {
-    let name = cur.expect_ident("target name")?;
-    cur.expect_lbrace("target body")?;
-    let mut target = TargetDecl {
-        name: name.clone(),
-        ..Default::default()
-    };
-    let mut seen_model = false;
-    let mut seen_vram = false;
-    let mut seen_export = false;
-    loop {
-        match cur.peek() {
-            Some(Token::RBrace) => {
-                cur.next();
+    fn apply_space_property(
+        &mut self,
+        sp: &mut SpaceDecl,
+        key: &str,
+        kspan: Span,
+    ) -> Result<(), DslError> {
+        match key {
+            "parent" => {
+                let (p, _) = self.expect_ident()?;
+                sp.parent = Some(p.to_string());
+            }
+            "parent_port" => {
+                let lex = self.next()?;
+                match lex.kind {
+                    LexemeKind::Ident(n) => {
+                        sp.parent_port = Some(ParentPortRef::Named(n.to_string()));
+                    }
+                    LexemeKind::Int(v) => {
+                        let slot = u8::try_from(v).map_err(|_| {
+                            DslError::new(
+                                DslErrorKind::InvalidStructure,
+                                lex.span,
+                                "parent_port slot out of u8 range",
+                            )
+                        })?;
+                        sp.parent_port = Some(ParentPortRef::Slot(slot));
+                    }
+                    _ => {
+                        return Err(DslError::new(
+                            DslErrorKind::SyntaxError,
+                            lex.span,
+                            "expected port identifier or integer slot for `parent_port`",
+                        ));
+                    }
+                }
+            }
+            "role" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.roles.push(parse_role(tok, span)?);
+                }
+            }
+            "tags" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.tags.push(parse_tag(tok, span)?);
+                }
+            }
+            "restrict" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.restricts.push(parse_restrict(tok, span)?);
+                }
+            }
+            "local_only" => {
+                sp.local_only = self.expect_bool()?;
+            }
+            "allow_bypass" => {
+                sp.allow_bypass = self.expect_bool()?;
+            }
+            "allow_zoom" => {
+                sp.allow_zoom = self.expect_bool()?;
+            }
+            "state" => {
+                let (s, _) = self.expect_str()?;
+                sp.state_path = Some(s.to_string());
+            }
+            "sig_hint" => {
+                let (v, _) = self.expect_int()?;
+                sp.sig_hint = v;
+            }
+            "evaporation_unit_sec" => {
+                let (v, _) = self.expect_int()?;
+                sp.evaporation_unit_sec = Some(v);
+            }
+            "uses" => {
+                for (r, _) in self.parse_pipe_idents()? {
+                    sp.uses.push(r.to_string());
+                }
+            }
+            other => {
+                return Err(DslError::new(
+                    DslErrorKind::SyntaxError,
+                    kspan,
+                    format!("unknown or disallowed property `{other}` in zero-knob .lmnk space"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_port(&mut self) -> Result<PortDecl, DslError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+        let mut decl = PortDecl {
+            name: name.to_string(),
+            slot: None,
+            roles: Vec::new(),
+            tags: Vec::new(),
+            restricts: Vec::new(),
+            span: kw_span,
+        };
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(DslError::new(
+                    DslErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `port {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
                 break;
             }
-            Some(Token::Ident("model")) => {
-                if seen_model {
-                    return Err(format!("duplicate 'model' field in target '{name}'"));
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            match key {
+                "slot" => {
+                    let (v, span) = self.expect_int()?;
+                    let slot = u8::try_from(v).map_err(|_| {
+                        DslError::new(DslErrorKind::InvalidStructure, span, "port slot > 255")
+                    })?;
+                    decl.slot = Some(slot);
                 }
-                seen_model = true;
-                cur.next();
-                cur.expect_eq("target model")?;
-                target.model_path = cur.expect_str("target model path")?;
-                if target.model_path.trim().is_empty() {
-                    return Err(format!("target '{name}' model path must not be empty"));
+                "role" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.roles.push(parse_role(t, s)?);
+                    }
                 }
-            }
-            Some(Token::Ident("vram_budget_mb")) => {
-                if seen_vram {
-                    return Err(format!(
-                        "duplicate 'vram_budget_mb' field in target '{name}'"
+                "tags" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.tags.push(parse_tag(t, s)?);
+                    }
+                }
+                "restrict" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.restricts.push(parse_restrict(t, s)?);
+                    }
+                }
+                other => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyntaxError,
+                        kspan,
+                        format!("unknown property `{other}` in port block"),
                     ));
                 }
-                seen_vram = true;
-                cur.next();
-                cur.expect_eq("target vram_budget_mb")?;
-                let v = cur.expect_number("target vram_budget_mb")?;
-                if !v.is_finite() || v.fract() != 0.0 || !(1.0..=65536.0).contains(&v) {
-                    return Err(format!(
-                        "target '{name}' vram_budget_mb ({v}) must be an integer in 1..=65536"
-                    ));
-                }
-                target.vram_budget_mb = v as u32;
-            }
-            Some(Token::Ident("export")) => {
-                if seen_export {
-                    return Err(format!("duplicate 'export' field in target '{name}'"));
-                }
-                seen_export = true;
-                cur.next();
-                cur.expect_eq("target export")?;
-                target.export_path = cur.expect_str("target export path")?;
-                if target.export_path.trim().is_empty() {
-                    return Err(format!("target '{name}' export path must not be empty"));
-                }
-            }
-            other => {
-                return Err(format!("unexpected token in target '{name}': {other:?}"));
             }
         }
+        Ok(decl)
     }
-    Ok(target)
+
+    fn parse_lane(&mut self) -> Result<LaneDecl, DslError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+        let mut decl = LaneDecl {
+            name: name.to_string(),
+            ports: Vec::new(),
+            required: Vec::new(),
+            bypass_ok: false,
+            speculative: false,
+            egress_path: false,
+            span: kw_span,
+        };
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(DslError::new(
+                    DslErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `lane {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
+                break;
+            }
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            match key {
+                "ports" => {
+                    for (p, _) in self.parse_pipe_idents()? {
+                        decl.ports.push(p.to_string());
+                    }
+                }
+                "required" => {
+                    for (p, _) in self.parse_pipe_idents()? {
+                        decl.required.push(p.to_string());
+                    }
+                }
+                "bypass_ok" => decl.bypass_ok = self.expect_bool()?,
+                "speculative" => decl.speculative = self.expect_bool()?,
+                "egress_path" => decl.egress_path = self.expect_bool()?,
+                other => {
+                    return Err(DslError::new(
+                        DslErrorKind::SyntaxError,
+                        kspan,
+                        format!("unknown property `{other}` in lane block"),
+                    ));
+                }
+            }
+        }
+        Ok(decl)
+    }
 }
 
-fn parse_space_kind_ident(ident: &str, space_name: &str) -> Result<SpaceKind, String> {
+fn parse_role(ident: &str, span: Span) -> Result<DslPortRole, DslError> {
     match ident {
-        "source" => Ok(SpaceKind::Source),
-        "sink" => Ok(SpaceKind::Sink),
-        "composite" => Ok(SpaceKind::Composite),
-        "external_io" => Ok(SpaceKind::ExternalIo),
-        "mutable" => Ok(SpaceKind::Mutable),
-        "neural" => Ok(SpaceKind::Neural),
-        other => Err(format!(
-            "unknown space kind '{other}' in space '{space_name}'"
+        "anchor" => Ok(DslPortRole::Anchor),
+        "hypothesis" => Ok(DslPortRole::Hypothesis),
+        "subspace" => Ok(DslPortRole::Subspace),
+        "read_only" => Ok(DslPortRole::ReadOnly),
+        "residual" => Ok(DslPortRole::Residual),
+        "temporal" => Ok(DslPortRole::Temporal),
+        other => Err(DslError::new(
+            DslErrorKind::SyntaxError,
+            span,
+            format!("unknown port role `{other}`"),
         )),
     }
 }
 
-fn push_space_restrict_ident(
-    ident: &str,
-    space_name: &str,
-    out: &mut Vec<SpaceRestrict>,
-) -> Result<(), String> {
+fn parse_tag(ident: &str, span: Span) -> Result<DslPolicyTag, DslError> {
     match ident {
-        "local_only" => out.push(SpaceRestrict::LocalOnly),
-        "no_egress" => out.push(SpaceRestrict::NoEgress),
-        "immutable" => out.push(SpaceRestrict::Immutable),
-        "pinned" => out.push(SpaceRestrict::Pinned),
-        "ephemeral" => out.push(SpaceRestrict::Ephemeral),
-        "private" => {
-            out.push(SpaceRestrict::LocalOnly);
-            out.push(SpaceRestrict::NoEgress);
-        }
-        other => {
-            return Err(format!(
-                "unknown space restrict '{other}' in space '{space_name}'"
-            ));
-        }
+        "secret" => Ok(DslPolicyTag::Secret),
+        "untrusted_in" => Ok(DslPolicyTag::UntrustedIn),
+        "egress_sink" => Ok(DslPolicyTag::EgressSink),
+        "destructive" => Ok(DslPolicyTag::Destructive),
+        "pinned_guard" => Ok(DslPolicyTag::PinnedGuard),
+        "local_only" => Ok(DslPolicyTag::LocalOnly),
+        other => Err(DslError::new(
+            DslErrorKind::SyntaxError,
+            span,
+            format!("unknown policy tag `{other}`"),
+        )),
     }
-    Ok(())
 }
 
-fn parse_space_decl(cur: &mut Cursor<'_>, depth: usize) -> Result<SpaceDecl, String> {
-    if depth >= LMNK_DSL_MAX_SPACE_DEPTH {
-        return Err(format!(
-            "space nesting depth exceeds maximum {LMNK_DSL_MAX_SPACE_DEPTH}"
-        ));
+fn parse_restrict(ident: &str, span: Span) -> Result<DslRestrict, DslError> {
+    match ident {
+        "local_only" => Ok(DslRestrict::LocalOnly),
+        "no_egress" => Ok(DslRestrict::NoEgress),
+        "ephemeral" => Ok(DslRestrict::Ephemeral),
+        "immutable" => Ok(DslRestrict::Immutable),
+        "pinned" => Ok(DslRestrict::Pinned),
+        other => Err(DslError::new(
+            DslErrorKind::SyntaxError,
+            span,
+            format!("unknown restriction `{other}`"),
+        )),
     }
-    let name = cur.expect_ident("space name")?;
-    cur.expect_lbrace("space body")?;
-
-    let mut decl = SpaceDecl {
-        name: name.clone(),
-        ..Default::default()
-    };
-    let mut seen_kind = false;
-    let mut seen_restrict = false;
-    let mut seen_overlay = false;
-    let mut seen_source = false;
-    let mut seen_weight = false;
-
-    loop {
-        match cur.peek() {
-            Some(Token::RBrace) => {
-                cur.next();
-                break;
-            }
-            Some(Token::Ident("kind")) => {
-                if seen_kind {
-                    return Err(format!("duplicate 'kind' field in space '{name}'"));
-                }
-                seen_kind = true;
-                cur.next();
-                cur.expect_eq("space kind")?;
-                let first = cur.expect_ident("space kind flag")?;
-                decl.kinds.push(parse_space_kind_ident(&first, &name)?);
-                while matches!(cur.peek(), Some(Token::Pipe)) {
-                    cur.next();
-                    let next_flag = cur.expect_ident("space kind flag after '|'")?;
-                    decl.kinds.push(parse_space_kind_ident(&next_flag, &name)?);
-                }
-            }
-            Some(Token::Ident("restrict")) => {
-                if seen_restrict {
-                    return Err(format!("duplicate 'restrict' field in space '{name}'"));
-                }
-                seen_restrict = true;
-                cur.next();
-                cur.expect_eq("space restrict")?;
-                let first = cur.expect_ident("space restrict flag")?;
-                push_space_restrict_ident(&first, &name, &mut decl.restricts)?;
-                while matches!(cur.peek(), Some(Token::Pipe)) {
-                    cur.next();
-                    let next_flag = cur.expect_ident("space restrict flag after '|'")?;
-                    push_space_restrict_ident(&next_flag, &name, &mut decl.restricts)?;
-                }
-            }
-            Some(Token::Ident("overlay")) => {
-                if seen_overlay {
-                    return Err(format!("duplicate 'overlay' field in space '{name}'"));
-                }
-                seen_overlay = true;
-                cur.next();
-                cur.expect_eq("space overlay")?;
-                decl.overlay_target = Some(cur.expect_ident("space overlay target")?);
-            }
-            Some(Token::Ident("source")) => {
-                if seen_source {
-                    return Err(format!("duplicate 'source' field in space '{name}'"));
-                }
-                seen_source = true;
-                cur.next();
-                cur.expect_eq("space source")?;
-                decl.source_path = Some(cur.expect_str("space source path")?);
-            }
-            Some(Token::Ident("weight")) => {
-                if seen_weight {
-                    return Err(format!("duplicate 'weight' field in space '{name}'"));
-                }
-                seen_weight = true;
-                cur.next();
-                cur.expect_eq("space weight")?;
-                let w = cur.expect_number("space weight")?;
-                if !w.is_finite() || !(0.0..=1.0).contains(&w) {
-                    return Err(format!(
-                        "space '{name}' weight ({w}) must be finite and in 0.0..=1.0"
-                    ));
-                }
-                decl.weight = Some(w);
-            }
-            Some(Token::Ident("space")) => {
-                cur.next();
-                if decl.children.len() >= LMNK_DSL_MAX_SPACES_PER_MAP {
-                    return Err(format!(
-                        "space '{name}' child count exceeds maximum {LMNK_DSL_MAX_SPACES_PER_MAP}"
-                    ));
-                }
-                decl.children.push(parse_space_decl(cur, depth + 1)?);
-            }
-            other => {
-                return Err(format!("unexpected token in space '{name}': {other:?}"));
-            }
-        }
-    }
-
-    Ok(decl)
 }
 
-/// Parses a complete `.lmnk` specification into top-level AST [`Declaration`] entries.
+/// Parses raw `.lmnk` source text into an unvalidated [`DslDocument`].
 ///
 /// # Errors
-/// Returns a descriptive syntax error string when tokenization, resource limits, or grammar matching fails.
-pub fn parse_lmnk_program(input: &str) -> Result<Vec<Declaration>, String> {
-    let tokens = tokenize(input)?;
-    let mut cur = Cursor {
-        toks: &tokens,
-        pos: 0,
-    };
-    let mut decls = Vec::new();
-    while let Some(tok) = cur.peek() {
-        if decls.len() >= LMNK_DSL_MAX_DECLARATIONS {
-            return Err(format!(
-                ".lmnk declaration count exceeds maximum {LMNK_DSL_MAX_DECLARATIONS}"
-            ));
-        }
-        match tok {
-            Token::Ident("persona") => {
-                cur.next();
-                decls.push(Declaration::Persona(parse_persona_decl(&mut cur)?));
-            }
-            Token::Ident("session") => {
-                cur.next();
-                decls.push(Declaration::Session(parse_session_decl(&mut cur)?));
-            }
-            Token::Ident("target") => {
-                cur.next();
-                decls.push(Declaration::Target(parse_target_decl(&mut cur)?));
-            }
-            Token::Ident("space") => {
-                cur.next();
-                decls.push(Declaration::Space(parse_space_decl(&mut cur, 0)?));
-            }
-            other => {
-                return Err(format!(
-                    "expected top-level declaration ('persona', 'session', 'target', 'space'), found {other:?}"
-                ));
-            }
-        }
-    }
-    if decls.is_empty() {
-        return Err("empty .lmnk specification (expected at least one declaration)".to_string());
-    }
-    Ok(decls)
+/// Returns [`DslError`] on lexical, syntax, or DoS limit violations.
+pub fn parse_lmnk_raw(src: &str) -> Result<DslDocument, DslError> {
+    let lexemes = lex(src)?;
+    let mut parser = Parser::new(lexemes);
+    parser.parse_document()
 }

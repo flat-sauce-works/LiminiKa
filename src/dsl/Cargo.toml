@@ -7,7 +7,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "dsl", "boundary", "topology", "zero-knob"]
+categories = ["parsing", "config"]
+description = "Zero-dependency, zero-knob declarative .lmnk boundary blueprint parser and validator"
+readme.workspace = true
+
+[lib]
+name = "liminika_dsl"
+crate-type = ["rlib"]
 
 [dependencies]
 

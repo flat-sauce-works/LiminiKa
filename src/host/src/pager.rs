@@ -66,6 +66,8 @@ pub struct UnfoldedChildOutcome {
     pub child_id: SpaceId,
     /// Parent port index receiving the folded observation.
     pub parent_port: u8,
+    /// Recursive hop depth from the turn's root space (`1` = direct child, `2` = grandchild, ...).
+    pub hop_depth: u8,
     /// Child's lossless internal [`Lacuna`] inspected directly from its `64 B BoundaryPulse`.
     pub child_internal_lacuna: Lacuna,
     /// Strictly demoted `16 B` [`PortObservation`] delivered to the parent space.
@@ -165,7 +167,7 @@ impl PageManager {
                 topology: sp.topology,
                 bound_specs: sp.bound_specs,
                 resonance: sp.resonance,
-                evaporation_unit_sec,
+                evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
             })
             .collect();
         let cap = lru_capacity.max(1);
@@ -239,7 +241,7 @@ impl PageManager {
                 topology: sp.topology,
                 bound_specs: sp.bound_specs,
                 resonance: sp.resonance,
-                evaporation_unit_sec,
+                evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
             })
             .collect();
         self.atlas = next_atlas;
@@ -267,8 +269,9 @@ impl PageManager {
         Ok(flushed)
     }
 
-    /// Executes one hierarchical turn rooted at `root_id` with bounded [`StepBudget`] on-demand
-    /// unfolding, hardware telemetry contraction, and strict cross-space pulse folding.
+    /// Executes one multi-hop recursive hierarchical turn rooted at `root_id` with shared
+    /// [`StepBudget`] on-demand unfolding (`16 -> 256 -> 4,096`), hardware telemetry contraction,
+    /// and strict cross-space pulse folding at every hop.
     ///
     /// # Errors
     /// Returns [`PagerError`] if `root_id` is unknown or `.lmnkl` state reload fails closed.
@@ -285,52 +288,71 @@ impl PageManager {
             return Err(PagerError::UnknownSpace(root_id));
         }
 
-        let mut unfolded_children = Vec::new();
-        let mut dormant_skipped = 0usize;
-        let mut evictions = 0usize;
+        let mut ctx = RecursiveStepCtx {
+            base_input,
+            query_sig,
+            telemetry,
+            hop_budget,
+            now_unix_sec,
+            unfolded: Vec::new(),
+            dormant_skipped: 0,
+            evictions: 0,
+        };
+        let root_decision = self.step_space_recursive(root_id, 0, &mut ctx)?;
 
+        Ok(PagedStepReport {
+            root_decision,
+            unfolded_children: ctx.unfolded,
+            dormant_skipped: ctx.dormant_skipped,
+            evictions: ctx.evictions,
+            budget_remaining: ctx.hop_budget.remaining(),
+        })
+    }
+
+    fn step_space_recursive(
+        &mut self,
+        space_id: SpaceId,
+        depth: u8,
+        ctx: &mut RecursiveStepCtx<'_>,
+    ) -> Result<KernelDecision, PagerError> {
         // 1. Discover resonant children using zero-unfold hints and dormant 64 B pulses.
-        let children: Vec<SpaceId> = self.atlas.children(root_id).to_vec();
+        let children: Vec<SpaceId> = self.atlas.children(space_id).to_vec();
         let mut resonant_candidates: Vec<(SpaceId, u8, u8)> = Vec::new();
         for child_id in children {
             let Some(child_node) = self.atlas.node(child_id) else {
                 continue;
             };
             let dormant_sig = self.dynamic.pulse(child_id).map_or(0, |p| p.locality_sig);
-            let bands_hint = count_matching_bands(query_sig, child_node.locality_sig_hint);
+            let bands_hint = count_matching_bands(ctx.query_sig, child_node.locality_sig_hint);
             let bands_pulse = if dormant_sig == 0 {
                 0
             } else {
-                count_matching_bands(query_sig, dormant_sig)
+                count_matching_bands(ctx.query_sig, dormant_sig)
             };
             let best_bands = bands_hint.max(bands_pulse);
             if best_bands >= RESONANCE_MIN_BANDS {
                 resonant_candidates.push((child_id, child_node.parent_port, best_bands));
             } else {
-                dormant_skipped += 1;
+                ctx.dormant_skipped += 1;
             }
         }
 
         // Highest-resonance first, deterministic tie-break by SpaceId.
         resonant_candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-        let mut parent_input = *base_input;
+        let mut parent_input = *ctx.base_input;
         let mut unfolded_count = 0usize;
 
-        // 2. Unfold up to `max_unfolds_per_parent` resonant children bounded by `hop_budget`.
+        // 2. Recursively unfold up to `max_unfolds_per_parent` resonant children bounded by shared
+        //    `hop_budget` across `16 -> 256 -> 4,096` hierarchy levels.
         for (child_id, parent_port, _bands) in resonant_candidates {
-            if unfolded_count >= self.max_unfolds_per_parent || !hop_budget.try_consume() {
-                dormant_skipped += 1;
+            if unfolded_count >= self.max_unfolds_per_parent || !ctx.hop_budget.try_consume() {
+                ctx.dormant_skipped += 1;
                 continue;
             }
-            let (child_decision, child_evictions) = self.execute_single_space(
-                child_id,
-                base_input,
-                query_sig,
-                telemetry,
-                now_unix_sec,
-            )?;
-            evictions += child_evictions;
+            let next_depth = depth.saturating_add(1);
+            let insert_pos = ctx.unfolded.len();
+            let child_decision = self.step_space_recursive(child_id, next_depth, ctx)?;
             unfolded_count += 1;
 
             let child_pulse = child_decision.pulse;
@@ -351,27 +373,29 @@ impl PageManager {
                 parent_input.scope.read_mask |= 1u16 << port_idx;
             }
 
-            unfolded_children.push(UnfoldedChildOutcome {
-                child_id,
-                parent_port,
-                child_internal_lacuna,
-                folded_observation: folded_obs,
-                child_pulse,
-            });
+            ctx.unfolded.insert(
+                insert_pos,
+                UnfoldedChildOutcome {
+                    child_id,
+                    parent_port,
+                    hop_depth: next_depth,
+                    child_internal_lacuna,
+                    folded_observation: folded_obs,
+                    child_pulse,
+                },
+            );
         }
 
-        // 3. Execute root space with folded child observations and live telemetry.
-        let (root_decision, root_evictions) =
-            self.execute_single_space(root_id, &parent_input, query_sig, telemetry, now_unix_sec)?;
-        evictions += root_evictions;
-
-        Ok(PagedStepReport {
-            root_decision,
-            unfolded_children,
-            dormant_skipped,
-            evictions,
-            budget_remaining: hop_budget.remaining(),
-        })
+        // 3. Execute current space with folded child observations and live telemetry.
+        let (decision, local_evictions) = self.execute_single_space(
+            space_id,
+            &parent_input,
+            ctx.query_sig,
+            ctx.telemetry,
+            ctx.now_unix_sec,
+        )?;
+        ctx.evictions += local_evictions;
+        Ok(decision)
     }
 
     fn execute_single_space(
@@ -508,6 +532,17 @@ impl PageManager {
         });
         Ok((self.resident.len() - 1, evictions))
     }
+}
+
+struct RecursiveStepCtx<'a> {
+    base_input: &'a KernelInput,
+    query_sig: u32,
+    telemetry: &'a dyn HostTelemetrySource,
+    hop_budget: &'a mut StepBudget,
+    now_unix_sec: u64,
+    unfolded: Vec<UnfoldedChildOutcome>,
+    dormant_skipped: usize,
+    evictions: usize,
 }
 
 #[inline(always)]

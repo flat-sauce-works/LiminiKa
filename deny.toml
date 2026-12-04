@@ -42,6 +42,11 @@ allow-wildcard-paths = true
 # Highlight all duplicate crates in output
 highlight = "all"
 
+# Benign transitive split: sha2 0.10 / curve25519-dalek 4.1 use cpufeatures 0.2 while blake3 1.8 uses 0.3
+skip = [
+    { crate = "cpufeatures", version = "0.2.17", reason = "sha2/curve25519-dalek use 0.2 while blake3 1.8 uses 0.3" },
+]
+
 [advisories]
 # Scope for unmaintained dependency warnings ("all", "workspace", "transitive", or "none")
 unmaintained = "all"

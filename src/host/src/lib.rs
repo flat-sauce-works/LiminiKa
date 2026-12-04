@@ -4,13 +4,18 @@
 //! Domain-agnostic host substrate (`liminika-host`, `Lv.3`, executor-agnostic,
 //! `#![forbid(unsafe_code)]`).
 //!
-//! Built strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, and `Lv.2 liminika-core`
-//! plus audited cryptographic crates (`sha2`, `ed25519-dalek`, `zeroize`, `getrandom`):
+//! Built strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, `Lv.2 liminika-core`, and
+//! `Lv.3 liminika-dsl` plus audited cryptographic crates (`sha2`, `blake3`, `ed25519-dalek`,
+//! `zeroize`, `getrandom`):
 //! - [`path_guard`]: Two-track POSIX archive & local filesystem path sanitizer with symlink guard.
-//! - [`integrity`]: `0xFF01` SHA-256 + `0xFF02` Ed25519 `verify_strict` container sealing.
+//! - [`integrity`]: `0xFF01` SHA-256 / `0xFF03` BLAKE3 + `0xFF02` Ed25519 `verify_strict` sealing.
 //! - [`telemetry`]: Hardware/domain physical telemetry trait feeding `Lv.2 BoundBank`.
 //! - [`atlas`]: Immutable `Arc<TopologyAtlas>` structural SSOT + separated mutable
 //!   [`DynamicSpaceTable`] + `Clearance<Commit>` mutation gate + Mermaid projection.
+//! - [`dsl_bridge`]: Zero-duplication `.lmnk` [`liminika_dsl::DslDocument`] -> [`TopologyAtlas`]
+//!   compiler bridge.
+//! - [`package`]: 64B-aligned Store-only `.lmnkp` packer/verifier with triple hard-reject and
+//!   content-addressed immutable resource containers (`CONTAINER_FLAG_IMMUTABLE`).
 //! - [`state_io`]: Universal `.lmnkl` dormant state codec + atomic [`EquilibriumStore`] with
 //!   wall-clock absence evaporation and fail-closed `.corrupt` quarantine.
 //! - [`pager`]: Virtual-memory on-demand [`PageManager`] scaling `16 -> 256 -> 4,096` spaces.
@@ -20,8 +25,12 @@
 
 /// Immutable structural `TopologyAtlas` SSOT, separated `DynamicSpaceTable`, and Mermaid export.
 pub mod atlas;
-/// Audited SHA-256 (`0xFF01`) and strict Ed25519 (`0xFF02`) container integrity layer.
+/// Zero-duplication `.lmnk` DSL -> `AtlasBlueprint` / `TopologyAtlas` compiler bridge.
+pub mod dsl_bridge;
+/// Audited SHA-256 (`0xFF01`) / BLAKE3 (`0xFF03`) and strict Ed25519 (`0xFF02`) integrity layer.
 pub mod integrity;
+/// 64B-aligned Store-only `.lmnkp` packer/verifier with triple hard-reject & immutable resources.
+pub mod package;
 /// Virtual-memory on-demand hierarchical space pager (`16 -> 256 -> 4,096`).
 pub mod pager;
 /// OS-independent two-track path sanitizer and confined-directory symlink guard.
@@ -41,7 +50,9 @@ pub const EXT_CACHE: &str = "lmnkc";
 pub const EXT_PACKAGE: &str = "lmnkp";
 
 pub use self::atlas::*;
+pub use self::dsl_bridge::*;
 pub use self::integrity::*;
+pub use self::package::*;
 pub use self::pager::*;
 pub use self::path_guard::*;
 pub use self::state_io::*;

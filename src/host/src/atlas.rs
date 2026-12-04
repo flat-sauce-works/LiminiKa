@@ -82,6 +82,8 @@ pub struct SpaceBlueprint {
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
+    /// Optional per-space wall-clock evaporation step in seconds (`None` uses pager default).
+    pub evaporation_unit_sec: Option<u32>,
 }
 
 /// Complete declarative graph blueprint compiled into an immutable [`TopologyAtlas`].
@@ -166,6 +168,13 @@ pub enum AtlasError {
         /// Port index receiving the tainted child edge.
         port: u8,
     },
+    /// Portable (`!is_local_only`) child declared under a `local_only` parent space.
+    PortableUnderLocalParent {
+        /// Offending portable child space index.
+        space_index: usize,
+        /// Local-only parent space index.
+        parent_index: usize,
+    },
     /// Structural mutation clearance carried `UNTRUSTED_IN` or `RESTRICT_EPHEMERAL`.
     UntrustedMutationClearance,
 }
@@ -211,6 +220,13 @@ impl fmt::Display for AtlasError {
             Self::IndirectEgressHazard { parent_index, port } => write!(
                 f,
                 "static taint audit rejected uncontained egress hazard on space {parent_index} port {port}"
+            ),
+            Self::PortableUnderLocalParent {
+                space_index,
+                parent_index,
+            } => write!(
+                f,
+                "portable space {space_index} cannot attach under local_only parent {parent_index}"
             ),
             Self::UntrustedMutationClearance => {
                 f.write_str("structural mutation clearance carries untrusted or ephemeral taint")
@@ -321,6 +337,12 @@ impl TopologyAtlas {
             if let Some(p_idx) = sp.parent {
                 if p_idx >= n || p_idx == idx {
                     return Err(AtlasError::InvalidParent {
+                        space_index: idx,
+                        parent_index: p_idx,
+                    });
+                }
+                if !sp.is_local_only && blueprint.spaces[p_idx].is_local_only {
+                    return Err(AtlasError::PortableUnderLocalParent {
                         space_index: idx,
                         parent_index: p_idx,
                     });
@@ -454,9 +476,10 @@ impl TopologyAtlas {
                 topology_crc32: topo_crcs[idx],
                 executor_slot: sp.executor_slot,
             };
-            append_active_node_digest(&mut act_hash_buf, &node, &sp.name);
+            let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
+            append_active_node_digest(&mut act_hash_buf, &node, &sp.name, parent_name);
             if !sp.is_local_only {
-                append_public_node_digest(&mut pub_hash_buf, &node, &sp.name);
+                append_public_node_digest(&mut pub_hash_buf, &node, &sp.name, parent_name);
             }
             nodes.push(node);
             names.push(sp.name.clone());
@@ -622,9 +645,20 @@ impl TopologyAtlas {
     }
 }
 
-fn append_public_node_digest(buf: &mut Vec<u8>, node: &SpaceNode, name: &str) {
-    buf.extend_from_slice(&node.id.0.to_le_bytes());
-    buf.extend_from_slice(&node.parent.map_or(u32::MAX, |p| p.0).to_le_bytes());
+fn append_public_node_digest(
+    buf: &mut Vec<u8>,
+    node: &SpaceNode,
+    name: &str,
+    parent_name: Option<&str>,
+) {
+    match parent_name {
+        Some(pn) => {
+            buf.push(1);
+            buf.extend_from_slice(&(pn.len() as u32).to_le_bytes());
+            buf.extend_from_slice(pn.as_bytes());
+        }
+        None => buf.push(0),
+    }
     buf.push(node.parent_port);
     buf.push(node.role_flags);
     buf.extend_from_slice(&node.locality_sig_hint.to_le_bytes());
@@ -633,8 +667,15 @@ fn append_public_node_digest(buf: &mut Vec<u8>, node: &SpaceNode, name: &str) {
     buf.extend_from_slice(name.as_bytes());
 }
 
-fn append_active_node_digest(buf: &mut Vec<u8>, node: &SpaceNode, name: &str) {
-    append_public_node_digest(buf, node, name);
+fn append_active_node_digest(
+    buf: &mut Vec<u8>,
+    node: &SpaceNode,
+    name: &str,
+    parent_name: Option<&str>,
+) {
+    buf.extend_from_slice(&node.id.0.to_le_bytes());
+    buf.extend_from_slice(&node.parent.map_or(u32::MAX, |p| p.0).to_le_bytes());
+    append_public_node_digest(buf, node, name, parent_name);
     buf.push(u8::from(node.is_local_only));
     buf.push(node.transitive_tags.raw());
     buf.push(node.transitive_restrict);

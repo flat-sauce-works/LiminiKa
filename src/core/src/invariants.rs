@@ -187,6 +187,9 @@ pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
 /// Reserved security section ID `0xFF02`: detached container signature.
 pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
 
+/// Reserved security section ID `0xFF03`: cryptographic BLAKE3 content hash (`32` bytes).
+pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF03;
+
 /// Byte width of a little-endian `u16` (`2`).
 pub const U16_BYTES: usize = 2;
 

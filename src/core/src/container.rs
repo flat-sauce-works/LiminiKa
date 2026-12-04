@@ -28,10 +28,11 @@ use crate::invariants::{
     HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_TABLE_OFFSET,
     HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION,
     MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH,
-    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH,
-    SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE,
-    SECTION_KIND_TOPOLOGY, SECTION_KIND_TRACE_BANK, SECTION_KIND_VECTOR_BANK,
-    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
+    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK,
+    SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY, SECTION_KIND_TRACE_BANK,
+    SECTION_KIND_VECTOR_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
+    U64_BYTES,
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
@@ -123,7 +124,7 @@ const fn align_up_64(value: usize) -> Option<usize> {
 /// Returns `true` iff `kind` obeys the `v0.7` section namespace contract:
 /// - `0x0000..=0x00FF`: strict canonical `v0.7` core section IDs (`1..=6`) only
 /// - `0x0100..=0xFEFF`: open custom host namespace
-/// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`) only.
+/// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
 #[inline(always)]
 #[must_use]
 pub const fn is_valid_section_kind(kind: u16) -> bool {
@@ -138,7 +139,10 @@ pub const fn is_valid_section_kind(kind: u16) -> bool {
                 | SECTION_KIND_KERNEL_STATE
         )
     } else if kind >= SECTION_NS_SECURITY_MIN {
-        matches!(kind, SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE)
+        matches!(
+            kind,
+            SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE | SECTION_KIND_BLAKE3_DIGEST
+        )
     } else {
         true
     }
@@ -599,6 +603,7 @@ mod tests {
         assert!(!is_valid_section_kind(0xFF99));
         assert!(is_valid_section_kind(SECTION_KIND_CONTENT_HASH));
         assert!(is_valid_section_kind(SECTION_KIND_SIGNATURE));
+        assert!(is_valid_section_kind(SECTION_KIND_BLAKE3_DIGEST));
 
         // LOCAL + PORTABLE_PACKAGE double hard-reject.
         assert_eq!(

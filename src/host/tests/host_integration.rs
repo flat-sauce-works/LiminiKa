@@ -127,6 +127,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
+        evaporation_unit_sec: None,
     });
 
     // Level 1: 15 children attached to root ports 1..=15.
@@ -153,6 +154,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 state_rel: None,
             },
             executor_slot: None,
+            evaporation_unit_sec: None,
         });
     }
 
@@ -183,6 +185,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             });
         }
     }
@@ -207,6 +210,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             });
         }
     }
@@ -230,6 +234,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             });
         }
     }
@@ -273,7 +278,8 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     let elapsed_us = t0.elapsed().as_micros();
     assert!(elapsed_us < 100_000);
     assert_eq!(rep_int.unfolded_children.len(), 2);
-    assert_eq!(rep_int.dormant_skipped, 13);
+    // 13 skipped at root + 15 skipped under h1_0 + 15 skipped under h1_1 = 43.
+    assert_eq!(rep_int.dormant_skipped, 43);
     assert!(pager.resident_count() <= 8);
 
     // Child 1 had internal Lacuna::Interior hit, yet parent received strict Lacuna::Exterior!
@@ -486,6 +492,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
             SpaceBlueprint {
                 name: "public_sub".to_string(),
@@ -502,6 +509,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
         ],
     };
@@ -524,6 +532,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             state_rel: Some("local/vault.lmnkl".to_string()),
         },
         executor_slot: None,
+        evaporation_unit_sec: None,
     });
     let atlas_with_local = TopologyAtlas::from_blueprint(&with_local_bp).expect("overlay atlas");
     assert_eq!(
@@ -581,6 +590,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
             SpaceBlueprint {
                 name: "secret_sub".to_string(),
@@ -597,6 +607,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
         ],
     };
@@ -661,6 +672,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 state_rel: None,
             },
             executor_slot: None,
+            evaporation_unit_sec: None,
         }],
     };
     let mut bp2 = bp1.clone();
@@ -679,6 +691,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             state_rel: None,
         },
         executor_slot: None,
+        evaporation_unit_sec: None,
     });
 
     let root_dir = unique_temp_dir("mutate");
@@ -729,6 +742,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
             SpaceBlueprint {
                 name: "b".to_string(),
@@ -745,6 +759,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                     state_rel: None,
                 },
                 executor_slot: None,
+                evaporation_unit_sec: None,
             },
         ],
     };
@@ -753,6 +768,222 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         TopologyAtlas::commit_mutation(commit_clearance_2, &cyclic_bp).unwrap_err(),
         AtlasError::CycleDetected
     );
+
+    let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
+    // 4-level 4,096-space hierarchy where a targeted resonance chain `r -> h1_0 -> h2_16 -> h3_241`
+    // shares the resonant prefix `0xAA_BB_CC_xx` across 3 recursive hops.
+    let mut spaces = Vec::with_capacity(4_096);
+    let root_topo = make_hub_topology(16);
+    let hub_topo = make_hub_topology(16);
+    let leaf_topo = make_leaf_topology(false);
+    let bounds = default_bounds();
+    let resonance = default_resonance();
+
+    spaces.push(SpaceBlueprint {
+        name: "r".to_string(),
+        parent: None,
+        parent_port: 0,
+        role_flags: PORT_ROLE_ANCHOR,
+        is_local_only: false,
+        locality_sig_hint: 0x01_02_03_04,
+        topology: root_topo,
+        bound_specs: bounds,
+        resonance,
+        page_locator: PageLocator {
+            blueprint_rel: "r.lmnk".to_string(),
+            state_rel: None,
+        },
+        executor_slot: Some(ExecutorSlotId(0)),
+        evaporation_unit_sec: Some(86_400),
+    });
+
+    for i in 0..15usize {
+        let sig = if i == 0 {
+            0xAA_BB_CC_11
+        } else {
+            0x10_00_00_00u32.wrapping_add((i as u32) * 0x01_02_03)
+        };
+        spaces.push(SpaceBlueprint {
+            name: format!("h1_{i}"),
+            parent: Some(0),
+            parent_port: (i + 1) as u8,
+            role_flags: PORT_ROLE_SUBSPACE,
+            is_local_only: false,
+            locality_sig_hint: sig,
+            topology: hub_topo,
+            bound_specs: bounds,
+            resonance,
+            page_locator: PageLocator {
+                blueprint_rel: format!("h1/{i}.lmnk"),
+                state_rel: None,
+            },
+            executor_slot: None,
+            evaporation_unit_sec: Some(3_600),
+        });
+    }
+
+    let l1_start = 1usize;
+    let l2_start = spaces.len();
+    for p in 0..15usize {
+        for c in 0..15usize {
+            let idx = spaces.len();
+            let sig = if p == 0 && c == 0 {
+                0xAA_BB_CC_22
+            } else {
+                0x20_00_00_00u32.wrapping_add(idx as u32)
+            };
+            spaces.push(SpaceBlueprint {
+                name: format!("h2_{idx}"),
+                parent: Some(l1_start + p),
+                parent_port: (c + 1) as u8,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: sig,
+                topology: hub_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: format!("h2/{idx}.lmnk"),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                evaporation_unit_sec: Some(600),
+            });
+        }
+    }
+
+    let l3_start = spaces.len();
+    for p in 0..225usize {
+        for c in 0..15usize {
+            let idx = spaces.len();
+            let sig = if p == 0 && c == 0 {
+                0xAA_BB_CC_33
+            } else {
+                0x30_00_00_00u32.wrapping_add(idx as u32)
+            };
+            let topo = if p < 32 { hub_topo } else { leaf_topo };
+            spaces.push(SpaceBlueprint {
+                name: format!("h3_{idx}"),
+                parent: Some(l2_start + p),
+                parent_port: (c + 1) as u8,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: sig,
+                topology: topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: format!("h3/{idx}.lmnk"),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                evaporation_unit_sec: Some(60),
+            });
+        }
+    }
+
+    for p in 0..32usize {
+        for c in 0..15usize {
+            let idx = spaces.len();
+            spaces.push(SpaceBlueprint {
+                name: format!("l4_{idx}"),
+                parent: Some(l3_start + p),
+                parent_port: (c + 1) as u8,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: 0x40_00_00_00u32.wrapping_add(idx as u32),
+                topology: leaf_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: format!("l4/{idx}.lmnk"),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                evaporation_unit_sec: Some(60),
+            });
+        }
+    }
+    assert_eq!(spaces.len(), 4_096);
+
+    let blueprint = AtlasBlueprint { spaces };
+    let root_dir = unique_temp_dir("multihop_4096");
+    let store = EquilibriumStore::new(
+        root_dir.clone(),
+        PersistenceMode::Ephemeral,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let mut pager = PageManager::from_blueprint(&blueprint, store, None, 8, 0).expect("pager");
+    // Unfold only the top 1 resonant child per parent so each hop descends cleanly 1 level deep.
+    pager.set_max_unfolds_per_parent(1);
+
+    let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 96;
+
+    // 1. With 3-hop budget, unfolding traverses r (0) -> h1_0 (1) -> h2_16 (2) -> h3_241 (3).
+    let mut budget_3 = StepBudget::new(3);
+    let outcome_3 = pager
+        .step_space(
+            SpaceId(0),
+            &input,
+            0xAA_BB_CC_11,
+            &telemetry,
+            &mut budget_3,
+            1_700_000_000,
+        )
+        .expect("3-hop recursive step");
+
+    assert_eq!(outcome_3.unfolded_children.len(), 3);
+    assert_eq!(budget_3.used, 3);
+    assert_eq!(outcome_3.unfolded_children[0].hop_depth, 1);
+    assert_eq!(outcome_3.unfolded_children[1].hop_depth, 2);
+    assert_eq!(outcome_3.unfolded_children[2].hop_depth, 3);
+    assert_eq!(outcome_3.unfolded_children[0].child_id, SpaceId(1));
+    assert_eq!(
+        outcome_3.unfolded_children[1].child_id,
+        SpaceId(l2_start as u32)
+    );
+    assert_eq!(
+        outcome_3.unfolded_children[2].child_id,
+        SpaceId(l3_start as u32)
+    );
+
+    // Zero-trust invariant: every cross-space observation injected at every hop is demoted to
+    // Exterior with PORT_OBS_FLAG_CROSS_SPACE set!
+    for child in &outcome_3.unfolded_children {
+        assert_eq!(child.folded_observation.lacuna(), Lacuna::Exterior);
+        assert_ne!(
+            child.folded_observation.obs_flags & PORT_OBS_FLAG_CROSS_SPACE,
+            0
+        );
+    }
+
+    // 2. With 2-hop budget, unfolding deterministically stops at depth 2 (never reaches L3!).
+    let mut budget_2 = StepBudget::new(2);
+    let outcome_2 = pager
+        .step_space(
+            SpaceId(0),
+            &input,
+            0xAA_BB_CC_11,
+            &telemetry,
+            &mut budget_2,
+            1_700_000_010,
+        )
+        .expect("2-hop recursive step");
+    assert_eq!(outcome_2.unfolded_children.len(), 2);
+    assert_eq!(budget_2.used, 2);
+    assert_eq!(outcome_2.unfolded_children[0].hop_depth, 1);
+    assert_eq!(outcome_2.unfolded_children[1].hop_depth, 2);
+
+    // Resident organs remain strictly bounded (<= 4 of 4,096 spaces!).
+    assert!(pager.resident_count() <= 4);
 
     let _ = fs::remove_dir_all(&root_dir);
 }

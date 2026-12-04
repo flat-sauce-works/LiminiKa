@@ -21,6 +21,7 @@ pub const ACTIVE_V07_CRATES: &[&str] = &[
     "src/liminal",
     "src/kernel",
     "src/core",
+    "src/dsl",
     "src/host",
     "src/adapter",
     "xtask",
@@ -28,6 +29,10 @@ pub const ACTIVE_V07_CRATES: &[&str] = &[
 
 /// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
 pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
+
+/// Zero-knob declarative `.lmnk` blueprint DSL crates (`Lv.3`, `std`, zero `unsafe`, zero float,
+/// zero external deps, domain-agnostic vocabulary).
+pub const DSL_CRATES: &[&str] = &["src/dsl"];
 
 /// Domain-agnostic non-LLM host crates (`Lv.3`, `std`, audited crypto allowlist only, 0 LLM deps).
 pub const HOST_CRATES: &[&str] = &["src/host"];
@@ -40,6 +45,7 @@ pub const FORBID_UNSAFE_CRATES: &[&str] = &[
     "src/liminal",
     "src/kernel",
     "src/core",
+    "src/dsl",
     "src/host",
     "src/adapter",
 ];
@@ -49,12 +55,14 @@ pub const ZERO_EXTERNAL_DEP_PACKAGES: &[&str] = &[
     "liminika-liminal",
     "liminika-kernel",
     "liminika-core",
+    "liminika-dsl",
     "liminika-adapter",
     "xtask",
 ];
 
 /// Audited permissive external cryptographic crates permitted exclusively in `liminika-host`.
-pub const ALLOWED_HOST_EXTERNAL_DEPS: &[&str] = &["ed25519-dalek", "getrandom", "sha2", "zeroize"];
+pub const ALLOWED_HOST_EXTERNAL_DEPS: &[&str] =
+    &["blake3", "ed25519-dalek", "getrandom", "sha2", "zeroize"];
 
 /// Canonical path of the auto-generated workspace architecture map checked for staleness.
 pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/ARCHITECTURE_MAP.md";
@@ -219,11 +227,15 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
 
     let pkgs = parse_cargo_lock(&text);
     let zero_dep_set: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES.iter().copied().collect();
-    let host_allowed_direct: BTreeSet<&str> =
-        ["liminika-liminal", "liminika-kernel", "liminika-core"]
-            .into_iter()
-            .chain(ALLOWED_HOST_EXTERNAL_DEPS.iter().copied())
-            .collect();
+    let host_allowed_direct: BTreeSet<&str> = [
+        "liminika-liminal",
+        "liminika-kernel",
+        "liminika-core",
+        "liminika-dsl",
+    ]
+    .into_iter()
+    .chain(ALLOWED_HOST_EXTERNAL_DEPS.iter().copied())
+    .collect();
     let mut seen_local = BTreeSet::new();
 
     for pkg in &pkgs {
@@ -296,12 +308,15 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
             "src/core/Cargo.toml",
             &["liminika-liminal", "liminika-kernel"],
         ),
+        ("src/dsl/Cargo.toml", &[]),
         (
             "src/host/Cargo.toml",
             &[
                 "liminika-liminal",
                 "liminika-kernel",
                 "liminika-core",
+                "liminika-dsl",
+                "blake3",
                 "ed25519-dalek",
                 "getrandom",
                 "sha2",
@@ -364,13 +379,22 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "std",
         "alloc",
     ];
-    let host_forbidden: &[&str] = &["liminika_adapter", "liminika_dsl", "liminika_cli"];
+    let dsl_forbidden: &[&str] = &[
+        "liminika_liminal",
+        "liminika_kernel",
+        "liminika_core",
+        "liminika_host",
+        "liminika_adapter",
+        "liminika_cli",
+    ];
+    let host_forbidden: &[&str] = &["liminika_adapter", "liminika_cli"];
     let adapter_forbidden: &[&str] = &["liminika_dsl", "liminika_cli"];
 
     for (crate_dir, forbidden) in [
         ("src/liminal", liminal_forbidden),
         ("src/kernel", kernel_forbidden),
         ("src/core", core_forbidden),
+        ("src/dsl", dsl_forbidden),
         ("src/host", host_forbidden),
         ("src/adapter", adapter_forbidden),
     ] {
@@ -453,7 +477,11 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
             ));
         }
     }
-    for &crate_dir in HOST_CRATES.iter().chain(ADAPTER_CRATES.iter()) {
+    for &crate_dir in DSL_CRATES
+        .iter()
+        .chain(HOST_CRATES.iter())
+        .chain(ADAPTER_CRATES.iter())
+    {
         let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
         let rel_lib = rel_posix(repo_root, &lib_rs);
         match fs::read_to_string(&lib_rs) {
@@ -1000,6 +1028,7 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
 
     for &crate_dir in ACTIVE_V07_CRATES {
         let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
+        let is_dsl = DSL_CRATES.contains(&crate_dir);
         let is_host = HOST_CRATES.contains(&crate_dir);
         let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
         let crate_root = repo_root.join(crate_dir);
@@ -1066,6 +1095,13 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                 if !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str()) {
                     violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 }
+                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+            } else if is_dsl {
+                let code_only = extract_non_test_code(&raw);
+                let code_no_attrs = strip_attributes_preserve_lines(&code_only);
+                violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
             } else if is_host {
                 violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
@@ -1145,6 +1181,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         ("src/liminal", "Lv0", "Lv.0"),
         ("src/kernel", "Lv1", "Lv.1"),
         ("src/core", "Lv2", "Lv.2"),
+        ("src/dsl", "Lv3Dsl", "Lv.3 DSL"),
         ("src/host", "Lv3Host", "Lv.3 Host"),
         ("src/adapter", "Lv3Adapter", "Lv.3 Adapter"),
         ("xtask", "Xtask", "Tooling"),
@@ -1203,7 +1240,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         let forbids_unsafe = entry_raw
             .lines()
             .any(|l| l.trim() == "#![forbid(unsafe_code)]");
-        let zero_float = PURE_NO_STD_CRATES.contains(&dir);
+        let zero_float = PURE_NO_STD_CRATES.contains(&dir) || DSL_CRATES.contains(&dir);
 
         out.push(CrateSummary {
             dir,

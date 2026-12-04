@@ -1,11 +1,13 @@
 // name: src/host/src/integrity.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Cryptographic integrity (`ContentHash 0xFF01` SHA-256) and detached signature
-//! (`Signature 0xFF02` Ed25519 `verify_strict`) built directly over `Lv.2` `liminika-core`
-//! containers using audited external crates (`sha2`, `ed25519-dalek`, `zeroize`, `getrandom`).
+//! Cryptographic integrity (`0xFF01` SHA-256 default, `0xFF03` BLAKE3 optional) and detached
+//! Ed25519 signature (`0xFF02`, `verify_strict`) built directly over `Lv.2` `liminika-core`
+//! containers and `.lmnkp` archives using audited crates (`sha2`, `blake3`, `ed25519-dalek`,
+//! `zeroize`, `getrandom`).
 //!
-//! Zero custom cryptographic primitives appear anywhere in this module.
+//! Weak hash algorithms (MD5, SHA-1) are absent at the type level, and every Ed25519 signature
+//! binds the [`HashAlgorithm`] discriminator to prevent cross-algorithm downgrade or swapping.
 
 use std::fmt;
 use std::fs::File;
@@ -15,15 +17,16 @@ use std::path::Path;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_core::{
     CONTAINER_HEADER_BYTES, ContainerError, ContainerHeader, ContainerView, SEC_OFF_FLAGS,
-    SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_CONTENT_HASH,
-    SECTION_KIND_SIGNATURE, SectionInput, encode_container, required_container_len,
+    SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST,
+    SECTION_KIND_CONTENT_HASH, SECTION_KIND_SIGNATURE, SectionInput, encode_container,
+    required_container_len,
 };
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::path_guard::{PathGuardError, validate_local_output_path};
 
-/// Exact byte length of a SHA-256 `ContentHash` (`0xFF01`) digest (`32`).
+/// Exact byte length of a SHA-256 (`0xFF01`) or BLAKE3 (`0xFF03`) content digest (`32`).
 pub const CONTENT_HASH_BYTES: usize = 32;
 
 /// Exact byte length of an Ed25519 `Signature` (`0xFF02`) payload (`64`).
@@ -35,19 +38,71 @@ pub const PUBLIC_KEY_BYTES: usize = 32;
 /// Exact byte length of an Ed25519 secret signing seed (`32`).
 pub const SECRET_KEY_SEED_BYTES: usize = 32;
 
+/// Canonical `.lmnkp` archive entry name for SHA-256 content hash (`32` raw bytes).
+pub const ARCHIVE_ENTRY_SHA256: &str = "integrity.sha256";
+
+/// Canonical `.lmnkp` archive entry name for BLAKE3 content hash (`32` raw bytes).
+pub const ARCHIVE_ENTRY_BLAKE3: &str = "integrity.blake3";
+
+/// Canonical `.lmnkp` archive entry name for detached Ed25519 signature (`64` raw bytes).
+pub const ARCHIVE_ENTRY_SIGNATURE: &str = "signature.ed25519";
+
 const CONTAINER_HASH_DOMAIN: &[u8] = b"LMNK-V07-CONTENT-HASH-V1\0";
-const CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V07-SIGNATURE-V1\0";
+const CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V07-SIGNATURE-V2\0";
+const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNKP-V07-CONTENT-HASH-V1\0";
+const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNKP-V07-SIGNATURE-V2\0";
 const MAX_KEY_FILE_BYTES: u64 = 1024;
+
+/// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HashAlgorithm {
+    /// Universal default: SHA-256 (`0xFF01` / `integrity.sha256`).
+    #[default]
+    Sha256,
+    /// Modern high-throughput alternative: BLAKE3 (`0xFF03` / `integrity.blake3`).
+    Blake3,
+}
+
+impl HashAlgorithm {
+    /// Returns the canonical `Lv.2` security section ID (`0xFF01` or `0xFF03`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn section_kind(self) -> u16 {
+        match self {
+            Self::Sha256 => SECTION_KIND_CONTENT_HASH,
+            Self::Blake3 => SECTION_KIND_BLAKE3_DIGEST,
+        }
+    }
+
+    /// Returns the canonical `.lmnkp` archive integrity entry name.
+    #[inline(always)]
+    #[must_use]
+    pub const fn archive_entry_name(self) -> &'static str {
+        match self {
+            Self::Sha256 => ARCHIVE_ENTRY_SHA256,
+            Self::Blake3 => ARCHIVE_ENTRY_BLAKE3,
+        }
+    }
+}
+
+impl fmt::Display for HashAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sha256 => f.write_str("sha256"),
+            Self::Blake3 => f.write_str("blake3"),
+        }
+    }
+}
 
 /// Cryptographic trust level established after verifying an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityTrustLevel {
     /// Artifact carries neither a content hash nor a signature (permitted only by `AllowUnsigned`).
     Unsigned,
-    /// Artifact carries a verified SHA-256 `ContentHash` (`0xFF01`).
+    /// Artifact carries a verified SHA-256 (`0xFF01`) or BLAKE3 (`0xFF03`) content hash.
     ContentHashVerified,
-    /// Artifact carries both a verified SHA-256 `ContentHash` and a strictly verified Ed25519
-    /// signature matching the caller-supplied trusted [`VerifyingPublicKey`].
+    /// Artifact carries both a verified content hash and a strictly verified Ed25519 signature
+    /// bound to the exact [`HashAlgorithm`] and trusted [`VerifyingPublicKey`].
     SignatureVerified,
 }
 
@@ -61,30 +116,33 @@ impl fmt::Display for IntegrityTrustLevel {
     }
 }
 
-/// Caller-enforced verification policy for `v0.7` `LMNK` binary containers.
+/// Caller-enforced verification policy for `v0.7` `LMNK` binary containers and `.lmnkp` packages.
 ///
-/// Regardless of policy, any present but corrupted, mismatched, malformed, or standalone
-/// integrity section fails closed.
+/// Regardless of policy, any present but corrupted, mismatched, malformed, conflicting, or
+/// standalone integrity payload fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityPolicy {
-    /// Allows unsigned local containers while still failing closed on tampered integrity sections.
+    /// Allows unsigned local artifacts while still failing closed on tampered integrity payloads.
     AllowUnsigned,
-    /// Requires a valid SHA-256 `ContentHash` (`0xFF01`); rejects unsigned containers.
+    /// Requires a valid SHA-256 or BLAKE3 content hash; rejects unsigned artifacts.
     RequireContentHash,
-    /// Requires both a valid SHA-256 `ContentHash` and strict Ed25519 signature by the given key.
+    /// Requires both a valid content hash and strict Ed25519 signature by the given key.
     RequireSignature(VerifyingPublicKey),
 }
 
-/// Verification summary emitted by [`verify_container_integrity`].
+/// Verification summary emitted by [`verify_container_integrity`] and
+/// [`verify_archive_entries_integrity`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegrityReport {
     /// Established trust level.
     pub trust_level: IntegrityTrustLevel,
-    /// Recomputed canonical SHA-256 content hash over header invariants and non-security sections.
+    /// Hash algorithm verified (defaults to [`HashAlgorithm::Sha256`] when unsigned).
+    pub algorithm: HashAlgorithm,
+    /// Recomputed canonical 32-byte content hash.
     pub computed_hash: [u8; CONTENT_HASH_BYTES],
-    /// Embedded `0xFF01` content hash if present.
+    /// Embedded content hash if present.
     pub embedded_hash: Option<[u8; CONTENT_HASH_BYTES]>,
-    /// Embedded `0xFF02` signature if present.
+    /// Embedded `0xFF02` / `signature.ed25519` signature if present.
     pub embedded_signature: Option<[u8; SIGNATURE_BYTES]>,
 }
 
@@ -101,13 +159,13 @@ pub enum IntegrityError {
     Rng(String),
     /// Key bytes had an invalid length or failed Ed25519 curve validation.
     InvalidKey(String),
-    /// Integrity section (`0xFF01` or `0xFF02`) had an unexpected byte length.
+    /// Integrity payload had an unexpected byte length or conflicting dual hash sections.
     MalformedPayload(String),
-    /// `0xFF02` signature appeared without a paired `0xFF01` content hash.
+    /// Signature appeared without a paired SHA-256 (`0xFF01`) or BLAKE3 (`0xFF03`) digest.
     SignatureWithoutContentHash,
-    /// Embedded SHA-256 hash disagreed with the recomputed canonical transcript hash.
+    /// Embedded content hash disagreed with the recomputed canonical transcript hash.
     ContentHashMismatch,
-    /// Strict Ed25519 signature verification failed.
+    /// Strict Ed25519 signature verification failed (including cross-algorithm swap).
     SignatureVerificationFailed,
     /// Artifact did not meet the caller's minimum [`IntegrityPolicy`].
     PolicyRequirementUnmet(String),
@@ -123,9 +181,9 @@ impl fmt::Display for IntegrityError {
             Self::InvalidKey(msg) => write!(f, "invalid Ed25519 key: {msg}"),
             Self::MalformedPayload(msg) => write!(f, "malformed integrity payload: {msg}"),
             Self::SignatureWithoutContentHash => {
-                f.write_str("signature section 0xFF02 present without content hash 0xFF01")
+                f.write_str("signature 0xFF02 present without content hash (0xFF01 or 0xFF03)")
             }
-            Self::ContentHashMismatch => f.write_str("SHA-256 content hash mismatch"),
+            Self::ContentHashMismatch => f.write_str("cryptographic content hash mismatch"),
             Self::SignatureVerificationFailed => {
                 f.write_str("Ed25519 verify_strict signature verification failed")
             }
@@ -257,62 +315,186 @@ impl SigningKeyPair {
         self.public
     }
 
-    /// Signs a 32-byte container content hash under the `v0.7` signature domain separator.
+    /// Signs a 32-byte container digest bound to `algo.section_kind()` (`0xFF01` or `0xFF03`).
     #[must_use]
-    pub fn sign_container_hash(
+    pub fn sign_container_digest(
         &self,
+        algo: HashAlgorithm,
         content_hash: &[u8; CONTENT_HASH_BYTES],
     ) -> [u8; SIGNATURE_BYTES] {
         let signing = SigningKey::from_bytes(&self.seed);
-        let mut msg = [0u8; 22 + CONTENT_HASH_BYTES];
-        msg[..CONTAINER_SIG_DOMAIN.len()].copy_from_slice(CONTAINER_SIG_DOMAIN);
-        msg[CONTAINER_SIG_DOMAIN.len()..].copy_from_slice(content_hash);
+        let msg = build_bound_sig_message(CONTAINER_SIG_DOMAIN, algo, content_hash);
+        let sig: Signature = signing.sign(&msg);
+        sig.to_bytes()
+    }
+
+    /// Signs a 32-byte `.lmnkp` archive digest bound to `algo.section_kind()`.
+    #[must_use]
+    pub fn sign_archive_digest(
+        &self,
+        algo: HashAlgorithm,
+        content_hash: &[u8; CONTENT_HASH_BYTES],
+    ) -> [u8; SIGNATURE_BYTES] {
+        let signing = SigningKey::from_bytes(&self.seed);
+        let msg = build_bound_sig_message(ARCHIVE_SIG_DOMAIN, algo, content_hash);
         let sig: Signature = signing.sign(&msg);
         sig.to_bytes()
     }
 }
 
-/// Computes a raw SHA-256 digest over arbitrary bytes (used for content-addressed resource refs).
-#[must_use]
-pub fn compute_sha256_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
+fn build_bound_sig_message(
+    domain: &[u8],
+    algo: HashAlgorithm,
+    digest: &[u8; CONTENT_HASH_BYTES],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(domain.len() + 2 + CONTENT_HASH_BYTES);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&algo.section_kind().to_le_bytes());
+    msg.extend_from_slice(digest);
+    msg
 }
 
-/// Computes the canonical domain-separated SHA-256 transcript over container header invariants
-/// and non-security sections in exact container order.
+/// Computes a raw 32-byte digest over `data` using the selected audited [`HashAlgorithm`].
 #[must_use]
-pub fn compute_container_content_hash(
+pub fn compute_digest_bytes(algo: HashAlgorithm, data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
+    match algo {
+        HashAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            hasher.finalize().into()
+        }
+        HashAlgorithm::Blake3 => *blake3::hash(data).as_bytes(),
+    }
+}
+
+/// Computes a raw SHA-256 digest over `data` (convenience wrapper over [`compute_digest_bytes`]).
+#[must_use]
+pub fn compute_sha256_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
+    compute_digest_bytes(HashAlgorithm::Sha256, data)
+}
+
+/// Computes a raw BLAKE3 digest over `data` (convenience wrapper over [`compute_digest_bytes`]).
+#[must_use]
+pub fn compute_blake3_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
+    compute_digest_bytes(HashAlgorithm::Blake3, data)
+}
+
+/// Encodes a 32-byte digest as lowercase hexadecimal (64 ASCII characters).
+#[must_use]
+pub fn digest_to_hex(digest: &[u8; CONTENT_HASH_BYTES]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(CONTENT_HASH_BYTES * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Parses a 64-character ASCII hexadecimal digest into 32 raw bytes.
+///
+/// # Errors
+/// Returns [`IntegrityError::MalformedPayload`] if length is not `64` or any nibble is non-hex.
+pub fn parse_hex_digest(hex: &str) -> Result<[u8; CONTENT_HASH_BYTES], IntegrityError> {
+    if hex.len() != CONTENT_HASH_BYTES * 2 {
+        return Err(IntegrityError::MalformedPayload(format!(
+            "expected {} hex chars for 32-byte digest, got {}",
+            CONTENT_HASH_BYTES * 2,
+            hex.len()
+        )));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; CONTENT_HASH_BYTES];
+    for i in 0..CONTENT_HASH_BYTES {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, IntegrityError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(IntegrityError::MalformedPayload(format!(
+            "invalid hex byte 0x{b:02X} in digest"
+        ))),
+    }
+}
+
+fn is_security_section_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        SECTION_KIND_CONTENT_HASH | SECTION_KIND_SIGNATURE | SECTION_KIND_BLAKE3_DIGEST
+    )
+}
+
+/// Computes the canonical domain-separated digest over container header invariants and
+/// non-security sections in exact container order using `algo`.
+#[must_use]
+pub fn compute_container_digest(
+    algo: HashAlgorithm,
     header: &ContainerHeader,
     sections: &[SectionInput<'_>],
 ) -> [u8; CONTENT_HASH_BYTES] {
-    let mut hasher = Sha256::new();
-    hasher.update(CONTAINER_HASH_DOMAIN);
-    hasher.update(header.magic.to_le_bytes());
-    hasher.update(header.version.to_le_bytes());
-    hasher.update(header.topology_crc32.to_le_bytes());
-    hasher.update(header.container_flags.to_le_bytes());
-    hasher.update(header.timestamp_epoch_sec.to_le_bytes());
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(CONTAINER_HASH_DOMAIN);
+    transcript.extend_from_slice(&algo.section_kind().to_le_bytes());
+    transcript.extend_from_slice(&header.magic.to_le_bytes());
+    transcript.extend_from_slice(&header.version.to_le_bytes());
+    transcript.extend_from_slice(&header.topology_crc32.to_le_bytes());
+    transcript.extend_from_slice(&header.container_flags.to_le_bytes());
+    transcript.extend_from_slice(&header.timestamp_epoch_sec.to_le_bytes());
 
     for sec in sections {
-        if sec.kind == SECTION_KIND_CONTENT_HASH || sec.kind == SECTION_KIND_SIGNATURE {
+        if is_security_section_kind(sec.kind) {
             continue;
         }
-        hasher.update(sec.kind.to_le_bytes());
-        hasher.update(sec.flags.to_le_bytes());
-        hasher.update((sec.payload.len() as u64).to_le_bytes());
-        hasher.update(sec.payload);
+        transcript.extend_from_slice(&sec.kind.to_le_bytes());
+        transcript.extend_from_slice(&sec.flags.to_le_bytes());
+        transcript.extend_from_slice(&(sec.payload.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(sec.payload);
     }
-    hasher.finalize().into()
+    compute_digest_bytes(algo, &transcript)
 }
 
-/// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with `0xFF01`
-/// SHA-256 and, when `signing_key` is `Some`, a strict Ed25519 `0xFF02` signature.
+/// Computes the canonical domain-separated digest over `.lmnkp` archive entries sorted by UTF-8
+/// entry name (excluding integrity/signature entries).
+#[must_use]
+pub fn compute_archive_entries_digest(
+    algo: HashAlgorithm,
+    entries: &[(&str, &[u8])],
+) -> [u8; CONTENT_HASH_BYTES] {
+    let mut filtered: Vec<(&str, &[u8])> = entries
+        .iter()
+        .copied()
+        .filter(|&(name, _)| {
+            name != ARCHIVE_ENTRY_SHA256
+                && name != ARCHIVE_ENTRY_BLAKE3
+                && name != ARCHIVE_ENTRY_SIGNATURE
+        })
+        .collect();
+    filtered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(ARCHIVE_HASH_DOMAIN);
+    transcript.extend_from_slice(&algo.section_kind().to_le_bytes());
+    for (name, payload) in filtered {
+        transcript.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(name.as_bytes());
+        transcript.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(payload);
+    }
+    compute_digest_bytes(algo, &transcript)
+}
+
+/// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with the universal
+/// default SHA-256 (`0xFF01`) and optional Ed25519 signature (`0xFF02`).
 ///
 /// # Errors
-/// Returns [`IntegrityError`] if `sections` violate container limits or flags (e.g.,
-/// `LOCAL | PORTABLE_PACKAGE` contamination).
+/// Returns [`IntegrityError`] if `sections` violate container limits or flags.
 pub fn seal_container_sections(
     container_flags: u32,
     topology_crc32: u32,
@@ -320,8 +502,31 @@ pub fn seal_container_sections(
     sections: &[SectionInput<'_>],
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, IntegrityError> {
+    seal_container_sections_with_hash(
+        HashAlgorithm::Sha256,
+        container_flags,
+        topology_crc32,
+        timestamp_epoch_sec,
+        sections,
+        signing_key,
+    )
+}
+
+/// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with `algo`
+/// (`0xFF01` SHA-256 or `0xFF03` BLAKE3) and optional algorithm-bound Ed25519 signature (`0xFF02`).
+///
+/// # Errors
+/// Returns [`IntegrityError`] if `sections` pre-populate security kinds or violate container limits.
+pub fn seal_container_sections_with_hash(
+    algo: HashAlgorithm,
+    container_flags: u32,
+    topology_crc32: u32,
+    timestamp_epoch_sec: u64,
+    sections: &[SectionInput<'_>],
+    signing_key: Option<&SigningKeyPair>,
+) -> Result<Vec<u8>, IntegrityError> {
     for sec in sections {
-        if sec.kind == SECTION_KIND_CONTENT_HASH || sec.kind == SECTION_KIND_SIGNATURE {
+        if is_security_section_kind(sec.kind) {
             return Err(IntegrityError::MalformedPayload(
                 "caller must not pre-populate security sections before sealing".to_string(),
             ));
@@ -340,13 +545,13 @@ pub fn seal_container_sections(
         reserved_future: [0; liminika_core::CONTAINER_RESERVED_LEN],
         header_crc32: 0,
     };
-    let hash = compute_container_content_hash(&pseudo_header, sections);
-    let sig_opt = signing_key.map(|kp| kp.sign_container_hash(&hash));
+    let hash = compute_container_digest(algo, &pseudo_header, sections);
+    let sig_opt = signing_key.map(|kp| kp.sign_container_digest(algo, &hash));
 
     let mut all_sections: Vec<SectionInput<'_>> = Vec::with_capacity(sections.len() + 2);
     all_sections.extend_from_slice(sections);
     all_sections.push(SectionInput {
-        kind: SECTION_KIND_CONTENT_HASH,
+        kind: algo.section_kind(),
         flags: 0,
         payload: &hash,
     });
@@ -371,12 +576,12 @@ pub fn seal_container_sections(
     Ok(out)
 }
 
-/// Parses a `v0.7` `LMNK` binary container and verifies its SHA-256 (`0xFF01`) and Ed25519
-/// (`0xFF02`, `verify_strict`) security sections against `policy` fail-closed.
+/// Parses a `v0.7` `LMNK` binary container and verifies its SHA-256 (`0xFF01`) or BLAKE3
+/// (`0xFF03`) digest and algorithm-bound Ed25519 (`0xFF02`, `verify_strict`) signature fail-closed.
 ///
 /// # Errors
-/// Returns [`IntegrityError`] on container corruption, tampering, malformed integrity payloads,
-/// standalone signatures, or unmet [`IntegrityPolicy`].
+/// Returns [`IntegrityError`] on container corruption, tampering, conflicting dual hash sections,
+/// standalone signatures, algorithm downgrade/swap, or unmet [`IntegrityPolicy`].
 pub fn verify_container_integrity(
     bytes: &[u8],
     policy: &IntegrityPolicy,
@@ -385,7 +590,8 @@ pub fn verify_container_integrity(
     let header = view.header();
 
     let mut non_security: Vec<SectionInput<'_>> = Vec::with_capacity(view.section_count());
-    let mut embedded_hash: Option<[u8; CONTENT_HASH_BYTES]> = None;
+    let mut embedded_sha256: Option<[u8; CONTENT_HASH_BYTES]> = None;
+    let mut embedded_blake3: Option<[u8; CONTENT_HASH_BYTES]> = None;
     let mut embedded_signature: Option<[u8; SIGNATURE_BYTES]> = None;
 
     for idx in 0..view.section_count() {
@@ -416,7 +622,15 @@ pub fn verify_container_integrity(
                     payload.len()
                 ))
             })?;
-            embedded_hash = Some(arr);
+            embedded_sha256 = Some(arr);
+        } else if kind == SECTION_KIND_BLAKE3_DIGEST {
+            let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
+                IntegrityError::MalformedPayload(format!(
+                    "expected {CONTENT_HASH_BYTES} bytes for 0xFF03, got {}",
+                    payload.len()
+                ))
+            })?;
+            embedded_blake3 = Some(arr);
         } else if kind == SECTION_KIND_SIGNATURE {
             let arr: [u8; SIGNATURE_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
@@ -434,12 +648,104 @@ pub fn verify_container_integrity(
         }
     }
 
-    let computed_hash = compute_container_content_hash(header, &non_security);
+    let (algo, embedded_hash) = match (embedded_sha256, embedded_blake3) {
+        (Some(_), Some(_)) => {
+            return Err(IntegrityError::MalformedPayload(
+                "conflicting dual hash sections (both 0xFF01 and 0xFF03 present)".to_string(),
+            ));
+        }
+        (Some(h), None) => (HashAlgorithm::Sha256, Some(h)),
+        (None, Some(h)) => (HashAlgorithm::Blake3, Some(h)),
+        (None, None) => (HashAlgorithm::Sha256, None),
+    };
 
+    let computed_hash = compute_container_digest(algo, header, &non_security);
+    finalize_integrity_verification(
+        CONTAINER_SIG_DOMAIN,
+        algo,
+        computed_hash,
+        embedded_hash,
+        embedded_signature,
+        policy,
+    )
+}
+
+/// Verifies `.lmnkp` archive entries (`integrity.sha256` or `integrity.blake3`, plus optional
+/// `signature.ed25519`) against `policy` fail-closed.
+///
+/// # Errors
+/// Returns [`IntegrityError`] on conflicting hashes, tampered payloads, standalone signatures,
+/// cross-algorithm swap, or unmet [`IntegrityPolicy`].
+pub fn verify_archive_entries_integrity(
+    entries: &[(&str, &[u8])],
+    policy: &IntegrityPolicy,
+) -> Result<IntegrityReport, IntegrityError> {
+    let mut embedded_sha256: Option<[u8; CONTENT_HASH_BYTES]> = None;
+    let mut embedded_blake3: Option<[u8; CONTENT_HASH_BYTES]> = None;
+    let mut embedded_signature: Option<[u8; SIGNATURE_BYTES]> = None;
+
+    for &(name, payload) in entries {
+        if name == ARCHIVE_ENTRY_SHA256 {
+            let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
+                IntegrityError::MalformedPayload(format!(
+                    "expected {CONTENT_HASH_BYTES} bytes for {name}, got {}",
+                    payload.len()
+                ))
+            })?;
+            embedded_sha256 = Some(arr);
+        } else if name == ARCHIVE_ENTRY_BLAKE3 {
+            let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
+                IntegrityError::MalformedPayload(format!(
+                    "expected {CONTENT_HASH_BYTES} bytes for {name}, got {}",
+                    payload.len()
+                ))
+            })?;
+            embedded_blake3 = Some(arr);
+        } else if name == ARCHIVE_ENTRY_SIGNATURE {
+            let arr: [u8; SIGNATURE_BYTES] = payload.try_into().map_err(|_| {
+                IntegrityError::MalformedPayload(format!(
+                    "expected {SIGNATURE_BYTES} bytes for {name}, got {}",
+                    payload.len()
+                ))
+            })?;
+            embedded_signature = Some(arr);
+        }
+    }
+
+    let (algo, embedded_hash) = match (embedded_sha256, embedded_blake3) {
+        (Some(_), Some(_)) => {
+            return Err(IntegrityError::MalformedPayload(
+                "conflicting dual archive hash entries (integrity.sha256 and integrity.blake3)"
+                    .to_string(),
+            ));
+        }
+        (Some(h), None) => (HashAlgorithm::Sha256, Some(h)),
+        (None, Some(h)) => (HashAlgorithm::Blake3, Some(h)),
+        (None, None) => (HashAlgorithm::Sha256, None),
+    };
+
+    let computed_hash = compute_archive_entries_digest(algo, entries);
+    finalize_integrity_verification(
+        ARCHIVE_SIG_DOMAIN,
+        algo,
+        computed_hash,
+        embedded_hash,
+        embedded_signature,
+        policy,
+    )
+}
+
+fn finalize_integrity_verification(
+    sig_domain: &[u8],
+    algo: HashAlgorithm,
+    computed_hash: [u8; CONTENT_HASH_BYTES],
+    embedded_hash: Option<[u8; CONTENT_HASH_BYTES]>,
+    embedded_signature: Option<[u8; SIGNATURE_BYTES]>,
+    policy: &IntegrityPolicy,
+) -> Result<IntegrityReport, IntegrityError> {
     if embedded_signature.is_some() && embedded_hash.is_none() {
         return Err(IntegrityError::SignatureWithoutContentHash);
     }
-
     if let Some(emb) = embedded_hash
         && emb != computed_hash
     {
@@ -448,12 +754,12 @@ pub fn verify_container_integrity(
 
     let trust_level = match (policy, embedded_hash, embedded_signature) {
         (IntegrityPolicy::RequireSignature(trusted_pk), Some(_), Some(sig_bytes)) => {
-            verify_sig_strict(*trusted_pk, &computed_hash, &sig_bytes)?;
+            verify_sig_strict(sig_domain, *trusted_pk, algo, &computed_hash, &sig_bytes)?;
             IntegrityTrustLevel::SignatureVerified
         }
         (IntegrityPolicy::RequireSignature(_), _, None) => {
             return Err(IntegrityError::PolicyRequirementUnmet(
-                "signature section 0xFF02 required by policy".to_string(),
+                "Ed25519 signature required by policy".to_string(),
             ));
         }
         (IntegrityPolicy::RequireContentHash, Some(_), _) => {
@@ -461,7 +767,7 @@ pub fn verify_container_integrity(
         }
         (IntegrityPolicy::RequireContentHash, None, _) => {
             return Err(IntegrityError::PolicyRequirementUnmet(
-                "content hash section 0xFF01 required by policy".to_string(),
+                "content hash (0xFF01 or 0xFF03) required by policy".to_string(),
             ));
         }
         (IntegrityPolicy::AllowUnsigned, Some(_), _) => IntegrityTrustLevel::ContentHashVerified,
@@ -473,6 +779,7 @@ pub fn verify_container_integrity(
 
     Ok(IntegrityReport {
         trust_level,
+        algorithm: algo,
         computed_hash,
         embedded_hash,
         embedded_signature,
@@ -480,15 +787,15 @@ pub fn verify_container_integrity(
 }
 
 fn verify_sig_strict(
+    domain: &[u8],
     trusted_pk: VerifyingPublicKey,
+    algo: HashAlgorithm,
     content_hash: &[u8; CONTENT_HASH_BYTES],
     sig_bytes: &[u8; SIGNATURE_BYTES],
 ) -> Result<(), IntegrityError> {
     let vk = trusted_pk.to_dalek()?;
     let sig = Signature::from_bytes(sig_bytes);
-    let mut msg = [0u8; 22 + CONTENT_HASH_BYTES];
-    msg[..CONTAINER_SIG_DOMAIN.len()].copy_from_slice(CONTAINER_SIG_DOMAIN);
-    msg[CONTAINER_SIG_DOMAIN.len()..].copy_from_slice(content_hash);
+    let msg = build_bound_sig_message(domain, algo, content_hash);
     vk.verify_strict(&msg, &sig)
         .map_err(|_| IntegrityError::SignatureVerificationFailed)
 }
@@ -502,7 +809,7 @@ mod tests {
     };
 
     #[test]
-    fn seal_verify_strict_tamper_reorder_and_standalone_signature_fail_closed() {
+    fn seal_verify_strict_sha256_and_blake3_reject_tamper_reorder_and_algo_swap() {
         let kp = SigningKeyPair::generate().expect("CSPRNG keygen");
         let wrong_kp = SigningKeyPair::from_seed([0x5Au8; SECRET_KEY_SEED_BYTES]);
 
@@ -517,105 +824,96 @@ mod tests {
             payload: b"bound-bank-bytes-v07",
         };
         let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
-        let signed = seal_container_sections(
+
+        for algo in [HashAlgorithm::Sha256, HashAlgorithm::Blake3] {
+            let signed = seal_container_sections_with_hash(
+                algo,
+                flags,
+                0x1234_5678,
+                1_700_000_000,
+                &[sec_a, sec_b],
+                Some(&kp),
+            )
+            .expect("seal signed");
+
+            let rep = verify_container_integrity(
+                &signed,
+                &IntegrityPolicy::RequireSignature(kp.verifying_key()),
+            )
+            .expect("verified");
+            assert_eq!(rep.trust_level, IntegrityTrustLevel::SignatureVerified);
+            assert_eq!(rep.algorithm, algo);
+            assert!(matches!(
+                verify_container_integrity(
+                    &signed,
+                    &IntegrityPolicy::RequireSignature(wrong_kp.verifying_key())
+                ),
+                Err(IntegrityError::SignatureVerificationFailed)
+            ));
+        }
+
+        // Cross-algorithm swap attack: take valid SHA-256 signature and pair with BLAKE3 digest.
+        let sha_signed = seal_container_sections_with_hash(
+            HashAlgorithm::Sha256,
             flags,
             0x1234_5678,
             1_700_000_000,
             &[sec_a, sec_b],
             Some(&kp),
         )
-        .expect("seal signed");
-
-        // Valid signature passes RequireSignature with trusted key, fails with wrong key.
-        let rep = verify_container_integrity(
-            &signed,
-            &IntegrityPolicy::RequireSignature(kp.verifying_key()),
-        )
-        .expect("verified");
-        assert_eq!(rep.trust_level, IntegrityTrustLevel::SignatureVerified);
-        assert!(matches!(
-            verify_container_integrity(
-                &signed,
-                &IntegrityPolicy::RequireSignature(wrong_kp.verifying_key())
-            ),
-            Err(IntegrityError::SignatureVerificationFailed)
-        ));
-
-        // 1-bit payload tamper with recomputed CRC32 still fails SHA-256 content hash check.
-        let view = ContainerView::parse(&signed).unwrap();
-        let (_, hash_payload) = view.find_section(SECTION_KIND_CONTENT_HASH).unwrap();
-        let (_, sig_payload) = view.find_section(SECTION_KIND_SIGNATURE).unwrap();
-        let mut tampered_a = sec_a.payload.to_vec();
-        tampered_a[0] ^= 0x01;
-        let tampered_secs = [
-            SectionInput {
-                kind: SECTION_KIND_TRACE_BANK,
-                flags: 0,
-                payload: &tampered_a,
-            },
-            sec_b,
-            SectionInput {
-                kind: SECTION_KIND_CONTENT_HASH,
-                flags: 0,
-                payload: hash_payload,
-            },
-            SectionInput {
-                kind: SECTION_KIND_SIGNATURE,
-                flags: 0,
-                payload: sig_payload,
-            },
-        ];
-        let mut tampered_buf = vec![0u8; required_container_len(&tampered_secs).unwrap()];
-        encode_container(
+        .unwrap();
+        let blake_signed = seal_container_sections_with_hash(
+            HashAlgorithm::Blake3,
             flags,
             0x1234_5678,
             1_700_000_000,
-            &tampered_secs,
-            &mut tampered_buf,
+            &[sec_a, sec_b],
+            Some(&kp),
         )
         .unwrap();
-        assert_eq!(
-            verify_container_integrity(&tampered_buf, &IntegrityPolicy::AllowUnsigned).unwrap_err(),
-            IntegrityError::ContentHashMismatch
-        );
-
-        // Section reorder attack fails SHA-256 content hash check.
-        let reordered_secs = [
-            sec_b,
+        let sha_view = ContainerView::parse(&sha_signed).unwrap();
+        let blake_view = ContainerView::parse(&blake_signed).unwrap();
+        let (_, sha_sig) = sha_view.find_section(SECTION_KIND_SIGNATURE).unwrap();
+        let (_, blake_hash) = blake_view.find_section(SECTION_KIND_BLAKE3_DIGEST).unwrap();
+        let swapped_secs = [
             sec_a,
+            sec_b,
             SectionInput {
-                kind: SECTION_KIND_CONTENT_HASH,
+                kind: SECTION_KIND_BLAKE3_DIGEST,
                 flags: 0,
-                payload: hash_payload,
+                payload: blake_hash,
             },
             SectionInput {
                 kind: SECTION_KIND_SIGNATURE,
                 flags: 0,
-                payload: sig_payload,
+                payload: sha_sig,
             },
         ];
-        let mut reordered_buf = vec![0u8; required_container_len(&reordered_secs).unwrap()];
+        let mut swapped_buf = vec![0u8; required_container_len(&swapped_secs).unwrap()];
         encode_container(
             flags,
             0x1234_5678,
             1_700_000_000,
-            &reordered_secs,
-            &mut reordered_buf,
+            &swapped_secs,
+            &mut swapped_buf,
         )
         .unwrap();
         assert_eq!(
-            verify_container_integrity(&reordered_buf, &IntegrityPolicy::AllowUnsigned)
-                .unwrap_err(),
-            IntegrityError::ContentHashMismatch
+            verify_container_integrity(
+                &swapped_buf,
+                &IntegrityPolicy::RequireSignature(kp.verifying_key())
+            )
+            .unwrap_err(),
+            IntegrityError::SignatureVerificationFailed
         );
 
-        // Standalone 0xFF02 without 0xFF01 fails closed.
+        // Standalone 0xFF02 without digest fails closed.
         let solo_sig_secs = [
             sec_a,
             SectionInput {
                 kind: SECTION_KIND_SIGNATURE,
                 flags: 0,
-                payload: sig_payload,
+                payload: sha_sig,
             },
         ];
         let mut solo_buf = vec![0u8; required_container_len(&solo_sig_secs).unwrap()];
@@ -632,7 +930,9 @@ mod tests {
             IntegrityError::SignatureWithoutContentHash
         );
 
-        // Invalid key length rejected.
+        // Hex roundtrip and invalid key length check.
+        let d = compute_blake3_bytes(b"liminika-v07");
+        assert_eq!(parse_hex_digest(&digest_to_hex(&d)).unwrap(), d);
         assert!(matches!(
             VerifyingPublicKey::from_slice(&[0u8; 16]),
             Err(IntegrityError::InvalidKey(_))

@@ -9,14 +9,16 @@
 flowchart TD
   Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 1590 prod LOC)"]
   Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3578 prod LOC)"]
-  Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2268 prod LOC)"]
-  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 4 audited ext deps, 2996 prod LOC)"]
+  Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2275 prod LOC)"]
+  Lv3Dsl["Lv.3 DSL liminika-dsl<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1646 prod LOC)"]
+  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 5115 prod LOC)"]
   Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 3996 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3160 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3197 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
   Lv3Host --> Lv2
+  Lv3Host --> Lv3Dsl
   Lv3Host --> Lv1
   Lv3Host --> Lv0
   Lv3Adapter --> Lv2
@@ -30,8 +32,9 @@ flowchart TD
 | :--- | :--- | :--- | ---: | ---: | :--- |
 | Lv.0 | `liminika-liminal` | `src/liminal` | 1590 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
 | Lv.1 | `liminika-kernel` | `src/kernel` | 3578 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.2 | `liminika-core` | `src/core` | 2268 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.3 Host | `liminika-host` | `src/host` | 2996 | 4 | `std`, `0 unsafe` |
+| Lv.2 | `liminika-core` | `src/core` | 2275 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
+| Lv.3 DSL | `liminika-dsl` | `src/dsl` | 1646 | 0 | `std`, `0 unsafe`, `0 float` |
+| Lv.3 Host | `liminika-host` | `src/host` | 5115 | 5 | `std`, `0 unsafe` |
 | Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 3996 | 0 | `std`, `0 unsafe` |
-| Tooling | `xtask` | `xtask` | 3160 | 0 | `std`, `0 unsafe` |
-| **Total** | **6 crates** | — | **17588** | — | Unidirectional DAG verified |
+| Tooling | `xtask` | `xtask` | 3197 | 0 | `std`, `0 unsafe` |
+| **Total** | **7 crates** | — | **21397** | — | Unidirectional DAG verified |
