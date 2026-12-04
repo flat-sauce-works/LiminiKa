@@ -23,7 +23,7 @@ use liminika_core::{
 use liminika_kernel::{
     CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, PhysicalBoundSpec, ResourceBound,
 };
-use liminika_liminal::{BoundaryPulse, PolicyTag, Predicted};
+use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PolicyTag, Predicted};
 
 use crate::integrity::{
     IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
@@ -31,6 +31,7 @@ use crate::integrity::{
 };
 use crate::path_guard::{PathGuardError, validate_confined_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
+use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
 pub const SECTION_HOST_META: u16 = 0x0100;
@@ -59,11 +60,11 @@ pub struct HostMeta {
     /// Host metadata schema version ([`LMNKL_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
-    pub logical_epoch_id: u32,
+    pub logical_epoch_id: LogicalEpoch,
     /// Host wall-clock timestamp in Unix seconds when this state was last active.
-    pub last_active_unix_sec: u64,
-    /// Seconds per absence evaporation tick (`0` disables wall-clock evaporation for determinism).
-    pub evaporation_unit_sec: u32,
+    pub last_active_unix_sec: WallClockSec,
+    /// Seconds per absence evaporation tick (`EvaporationUnitSec::DISABLED` disables evaporation).
+    pub evaporation_unit_sec: EvaporationUnitSec,
     /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed on reload.
     pub topology_crc32: u32,
     /// Latest dormant `64 B` [`BoundaryPulse`] for zero-unfold startup seeding.
@@ -94,16 +95,15 @@ impl DormantSpaceState {
     /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
     pub fn apply_absence_evaporation(
         &mut self,
-        now_unix_sec: u64,
+        now_unix_sec: WallClockSec,
         decay_shift: u8,
         residual_floor_q7: u8,
     ) -> u32 {
-        let unit = u64::from(self.meta.evaporation_unit_sec);
-        if unit == 0 {
-            return 0;
-        }
-        let elapsed = now_unix_sec.saturating_sub(self.meta.last_active_unix_sec);
-        let ticks = (elapsed / unit).min(u64::from(MAX_ABSENCE_TICKS)) as u32;
+        let ticks = now_unix_sec.evaporation_ticks_since(
+            self.meta.last_active_unix_sec,
+            self.meta.evaporation_unit_sec,
+            MAX_ABSENCE_TICKS,
+        );
         for _ in 0..ticks {
             let _ = self.trace_bank.evaporate_all(decay_shift);
             let _ = self.horizon_map.tick_decay(decay_shift);
@@ -112,7 +112,8 @@ impl DormantSpaceState {
                 .evaporate(decay_shift, residual_floor_q7);
         }
         if ticks > 0 {
-            self.meta.last_active_unix_sec = now_unix_sec;
+            self.meta.last_active_unix_sec =
+                self.meta.last_active_unix_sec.high_water(now_unix_sec);
         }
         ticks
     }
@@ -199,7 +200,7 @@ impl From<PathGuardError> for StateIoError {
 }
 
 /// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` bytes sealed with
-/// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, SHA-256 (`0xFF01`), and optional Ed25519
+/// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, BLAKE3 (`0xFF03`), and optional Ed25519
 /// signature (`0xFF02`).
 ///
 /// # Errors
@@ -245,7 +246,7 @@ pub fn encode_lmnkl(
     let sealed = seal_container_sections(
         flags,
         state.meta.topology_crc32,
-        state.meta.last_active_unix_sec,
+        state.meta.last_active_unix_sec.raw(),
         &sections,
         signing_key,
     )?;
@@ -295,6 +296,12 @@ pub fn decode_lmnkl(
         .find_section(SECTION_KIND_KERNEL_STATE)
         .ok_or_else(|| StateIoError::InvalidSectionPayload("missing kernel state".to_string()))?;
     let kernel_state = decode_kernel_state(kstate_raw)?;
+    if meta.logical_epoch_id != kernel_state.epoch_id {
+        return Err(StateIoError::InvalidSectionPayload(format!(
+            "host meta logical_epoch_id ({}) disagreed with kernel_state.epoch_id ({})",
+            meta.logical_epoch_id, kernel_state.epoch_id
+        )));
+    }
 
     let (_, trace_raw) = view
         .find_section(SECTION_KIND_TRACE_BANK)
@@ -469,7 +476,7 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
     let mut reserved = [0u8; 21];
     reserved.copy_from_slice(&b[43..64]);
     let pulse = BoundaryPulse {
-        epoch_id: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        epoch_id: LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]),
         locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
         source_port_mask: u16::from_le_bytes([b[8], b[9]]),
         selected_port_mask: u16::from_le_bytes([b[10], b[11]]),
@@ -528,11 +535,11 @@ fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
     }
     Ok(HostMeta {
         schema_version: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        logical_epoch_id: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        last_active_unix_sec: u64::from_le_bytes([
+        logical_epoch_id: LogicalEpoch::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        last_active_unix_sec: WallClockSec::from_le_bytes([
             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
         ]),
-        evaporation_unit_sec: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+        evaporation_unit_sec: EvaporationUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
         last_pulse: decode_pulse_le(&b[24..88])?,
     })
@@ -595,7 +602,7 @@ fn decode_kernel_state(b: &[u8]) -> Result<KernelState, StateIoError> {
             "kernel state reserved bytes non-zero".to_string(),
         ));
     }
-    let epoch_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let epoch_id = LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let resource_bound = decode_resource_bound(&b[4..12]);
     let residual_trace = decode_energy_trace(&b[12..16]);
     let prev_active_mask = u16::from_le_bytes([b[16], b[17]]);
@@ -616,7 +623,7 @@ fn encode_trace_bank(bank: &TraceBank<HOST_TRACE_CAP>) -> Vec<u8> {
         out.extend_from_slice(&encode_energy_trace(&s.trace));
         out.push(s.policy_tag.raw());
         out.push(s.restrict_mask);
-        out.push(s.age_epochs);
+        out.push(s.age_epochs.raw());
         out.push(s.flags);
     }
     out
@@ -638,7 +645,7 @@ fn decode_trace_bank(b: &[u8]) -> Result<TraceBank<HOST_TRACE_CAP>, StateIoError
             trace: decode_energy_trace(&sl[8..12]),
             policy_tag: PolicyTag::new(sl[12]),
             restrict_mask: sl[13],
-            age_epochs: sl[14],
+            age_epochs: AgeEpochs::new(sl[14]),
             flags: sl[15],
         };
         if !bank.restore_slot(idx, slot) {
@@ -761,7 +768,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
             source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
         };
         let trace = decode_energy_trace(&sl[22..26]);
-        let born_epoch = u32::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
+        let born_epoch = LogicalEpoch::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
 
         let face = CutFace::<Predicted>::from_raw_verified(raw).ok_or_else(|| {
             StateIoError::InvalidSectionPayload(format!(

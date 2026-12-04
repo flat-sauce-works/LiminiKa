@@ -143,6 +143,7 @@ datasets/*
 # Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
 # Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package)
 *.lmnkl
+*.lmnkl.corrupt
 *.lmnkc
 *.lmnkp
 *.sta

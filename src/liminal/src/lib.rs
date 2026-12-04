@@ -27,9 +27,12 @@ pub mod policy;
 pub mod pulse;
 /// Directed scope coordinates and compact 16-byte port observations.
 pub mod scope;
+/// Clockless zero-overhead logical epoch and saturating age primitives.
+pub mod time;
 
 pub use self::axiom::*;
 pub use self::invariants::*;
 pub use self::policy::*;
 pub use self::pulse::*;
 pub use self::scope::*;
+pub use self::time::*;

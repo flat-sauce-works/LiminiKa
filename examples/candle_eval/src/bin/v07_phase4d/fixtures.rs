@@ -8,8 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use liminika_host::{
-    AtlasBlueprint, ExecutorSlotId, HostTelemetrySource, PageLocator, SpaceBlueprint,
-    default_host_bounds, default_host_resonance,
+    AtlasBlueprint, EvaporationUnitSec, ExecutorSlotId, HostTelemetrySource, PageLocator,
+    SpaceBlueprint, default_host_bounds, default_host_resonance,
 };
 use liminika_kernel::{
     KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
@@ -17,8 +17,8 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_ZOOM,
 };
 use liminika_liminal::{
-    LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 /// Grounded corpus anchor text groups parsed from fixture files.
@@ -483,7 +483,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
                 state_rel: Some(format!("state/space_{idx:04}.lmnkl")),
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            evaporation_unit_sec: Some(600),
+            evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
         });
     }
     AtlasBlueprint { spaces }
@@ -518,8 +518,8 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         deficit_q7: 0,
         confidence_q7: 120,
         obs_flags: 0,
-        age_epochs: 0,
-        source_epoch_low16: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
     };
     input.load_sample_q15 = vram_q15;
     input.scope = ScopeFrame::new(1, 1, 0, 0);
@@ -540,8 +540,8 @@ pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         deficit_q7: 64,
         confidence_q7: 110,
         obs_flags: 0,
-        age_epochs: 0,
-        source_epoch_low16: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
     };
     input.scope = ScopeFrame::new(0b11, 1, 0, 0);
     input

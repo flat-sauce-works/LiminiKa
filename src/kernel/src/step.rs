@@ -16,12 +16,13 @@ use core::mem::size_of;
 use liminika_liminal::{
     BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
     CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
-    Lacuna, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
-    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED,
-    PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT,
-    PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO, PULSE_TRIGGER_RESIDUAL_ECHO,
-    PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT,
-    RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state, restrict_blocks_egress,
+    Lacuna, LogicalEpoch, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED,
+    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
+    PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX,
+    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state,
+    restrict_blocks_egress,
 };
 
 use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
@@ -44,7 +45,7 @@ use crate::trace::EnergyTrace;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KernelState {
     /// Monotonic logical epoch counter incremented once per turn.
-    pub epoch_id: u32,
+    pub epoch_id: LogicalEpoch,
     /// Turn-cadence continuous physical bound (load EMA + headroom + deficit).
     pub resource_bound: ResourceBound,
     /// Turn-cadence consumptive residual energy trace.
@@ -61,7 +62,7 @@ impl KernelState {
     #[must_use]
     pub const fn new(initial_load_q15: u16, residual_floor_q7: u8) -> Self {
         Self {
-            epoch_id: 0,
+            epoch_id: LogicalEpoch::ZERO,
             resource_bound: ResourceBound::new(initial_load_q15),
             residual_trace: EnergyTrace::new(0, residual_floor_q7),
             prev_active_mask: 0,
@@ -82,7 +83,7 @@ impl KernelState {
     #[inline(always)]
     #[must_use]
     pub const fn from_verified_parts(
-        epoch_id: u32,
+        epoch_id: LogicalEpoch,
         resource_bound: ResourceBound,
         residual_trace: EnergyTrace,
         prev_active_mask: u16,
@@ -221,7 +222,7 @@ pub fn step_kernel(
     state: &mut KernelState,
     input: &KernelInput,
 ) -> KernelDecision {
-    state.epoch_id = state.epoch_id.wrapping_add(1);
+    state.epoch_id = state.epoch_id.next();
     let active_mask = input.scope.active_mask();
 
     // Stage 1: Fail-Closed Precheck.
@@ -576,7 +577,7 @@ mod tests {
     fn kernel_state_from_verified_parts_roundtrips_and_rejects_invalid_state() {
         let spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
         let mut live = KernelState::new(8_192, 4);
-        live.epoch_id = 42;
+        live.epoch_id = LogicalEpoch::new(42);
         live.prev_active_mask = 0b0101;
         live.resource_bound.observe_load(spec, 30_000, false);
         live.residual_trace.deposit(50);
@@ -594,18 +595,42 @@ mod tests {
         let mut bad_bound = live.resource_bound;
         bad_bound.status_flags |= crate::invariants::BOUND_FLAG_FAULT;
         bad_bound.headroom_q7 = 10;
-        assert!(KernelState::from_verified_parts(1, bad_bound, live.residual_trace, 0).is_none());
+        assert!(
+            KernelState::from_verified_parts(
+                LogicalEpoch::new(1),
+                bad_bound,
+                live.residual_trace,
+                0
+            )
+            .is_none()
+        );
 
         // Headroom > Q7_UNIT must fail closed.
         let mut over_bound = live.resource_bound;
         over_bound.headroom_q7 = Q7_UNIT + 1;
-        assert!(KernelState::from_verified_parts(1, over_bound, live.residual_trace, 0).is_none());
+        assert!(
+            KernelState::from_verified_parts(
+                LogicalEpoch::new(1),
+                over_bound,
+                live.residual_trace,
+                0
+            )
+            .is_none()
+        );
 
         // Trace level < floor must fail closed.
         let mut bad_trace = live.residual_trace;
         bad_trace.floor_q7 = 60;
         bad_trace.level_q7 = 10;
-        assert!(KernelState::from_verified_parts(1, live.resource_bound, bad_trace, 0).is_none());
+        assert!(
+            KernelState::from_verified_parts(
+                LogicalEpoch::new(1),
+                live.resource_bound,
+                bad_trace,
+                0
+            )
+            .is_none()
+        );
 
         // Non-zero reserved member fails validation.
         let mut bad_reserved = live;

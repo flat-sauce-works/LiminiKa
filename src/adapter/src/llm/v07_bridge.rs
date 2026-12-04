@@ -70,7 +70,7 @@ pub struct ShortTextEntry {
     /// Compact prompt or context text fragment.
     pub text: String,
     /// Logical epoch when this fragment was stored.
-    pub born_epoch: u32,
+    pub born_epoch: liminika_liminal::LogicalEpoch,
     /// `true` when this fragment touched `PORT_SECRET` (never recalled toward egress).
     pub is_secret: bool,
 }
@@ -222,7 +222,7 @@ pub struct LlmTurnInput {
 #[derive(Debug, Clone)]
 pub struct LlmTurnOutcome {
     /// Logical epoch assigned by `Lv.1 step_kernel`.
-    pub epoch_id: u32,
+    pub epoch_id: liminika_liminal::LogicalEpoch,
     /// Raw `Lv.1` [`KernelDecision`] emitted by `step_kernel`.
     pub decision: KernelDecision,
     /// Tare-subtracted input [`Lacuna`] (`Interior` vs `Exterior`).
@@ -628,7 +628,7 @@ impl LlmKernelBridge {
         kernel_input.load_sample_q15 = load_sample_q15;
         kernel_input.external_fault = input.external_fault;
 
-        let next_epoch_low16 = self.state.epoch_id.wrapping_add(1) as u16;
+        let next_epoch_low16 = self.state.epoch_id.next().low16();
         kernel_input.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -639,7 +639,7 @@ impl LlmKernelBridge {
             deficit_q7: 0,
             confidence_q7: Q7_MAX,
             obs_flags: 0,
-            age_epochs: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
             source_epoch_low16: next_epoch_low16,
         };
         kernel_input.observations[PORT_USER_INPUT] = PortObservation {
@@ -655,7 +655,7 @@ impl LlmKernelBridge {
             deficit_q7: bound_summary.max_deficit_q7,
             confidence_q7: coherence_excess_q7.max(novelty_excess_q7),
             obs_flags: 0,
-            age_epochs: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
             source_epoch_low16: next_epoch_low16,
         };
         if input.reads_secret {
@@ -669,7 +669,7 @@ impl LlmKernelBridge {
                 deficit_q7: 0,
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
-                age_epochs: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: next_epoch_low16,
             };
         }
@@ -684,7 +684,7 @@ impl LlmKernelBridge {
                 deficit_q7: 0,
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
-                age_epochs: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: next_epoch_low16,
             };
         }
@@ -703,7 +703,7 @@ impl LlmKernelBridge {
                 deficit_q7: 0,
                 confidence_q7: residual_energy,
                 obs_flags: 0,
-                age_epochs: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: next_epoch_low16,
             };
             kernel_input.lane_scores_q7[LANE_MEMORY_STEER] = residual_energy

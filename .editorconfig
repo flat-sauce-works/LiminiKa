@@ -12,8 +12,13 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-# Rust, C/C++, CUDA, and Metal source files
-[*.{rs,c,h,cpp,hpp,cc,cxx,cu,cuh,metal,mm}]
+# Rust source files (aligned with xtask 120-column ceiling)
+[*.rs]
+indent_size = 4
+max_line_length = 120
+
+# C/C++, CUDA, and Metal source files (aligned with .clang-format ColumnLimit: 100)
+[*.{c,h,cpp,hpp,cc,cxx,cu,cuh,metal,mm}]
 indent_size = 4
 max_line_length = 100
 
@@ -38,6 +43,7 @@ trim_trailing_whitespace = false
 # LiminiKa DSL Source Files
 [*.lmnk]
 indent_size = 4
+max_line_length = 120
 
 # Force tab indentation for Makefiles
 [{Makefile,*.mk}]

@@ -35,9 +35,9 @@ impl fmt::Display for Span {
 /// Two-choice cryptographic hash specification for immutable `.lmnk` resource references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DslHashSpec {
-    /// Universal default: lowercase 64-hex SHA-256 digest.
+    /// Explicit compatibility option: lowercase 64-hex SHA-256 digest.
     Sha256(String),
-    /// Modern parallel alternative: lowercase 64-hex BLAKE3 digest.
+    /// Modern parallel default: lowercase 64-hex BLAKE3 digest.
     Blake3(String),
 }
 

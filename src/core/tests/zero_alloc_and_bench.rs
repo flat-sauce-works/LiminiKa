@@ -201,7 +201,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
 
         let mut budget = StepBudget::new(2);
         if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
-            let _ = hmap.retain_predicted(pred, step as u32);
+            let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
         }
         let _ = hmap.tick_decay(2);
         let _ = hmap.probe_actual(&actual_b, &policy.seam_policy);
@@ -293,7 +293,7 @@ fn release_lv2_core_latency_probe() {
         let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10);
         let mut budget = StepBudget::new(2);
         if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
-            let _ = hmap.retain_predicted(pred, step as u32);
+            let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
         }
         let _ = hmap.tick_decay(2);
         if let Some(hit) = hmap.probe_actual(&actual_b, &policy.seam_policy) {

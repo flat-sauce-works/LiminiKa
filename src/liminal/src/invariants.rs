@@ -286,3 +286,12 @@ pub const POD_SIZE_POLICY_EVAL_REPORT: usize = 8;
 
 /// Exact byte size of `ScopeFrame` (`8` bytes).
 pub const POD_SIZE_SCOPE_FRAME: usize = 8;
+
+/// Exact byte size of `LogicalEpoch` (`4` bytes, `#[repr(transparent)]` over `u32`).
+pub const POD_SIZE_LOGICAL_EPOCH: usize = 4;
+
+/// Exact byte size of `EpochLow16` (`2` bytes, `#[repr(transparent)]` over `u16`).
+pub const POD_SIZE_EPOCH_LOW16: usize = 2;
+
+/// Exact byte size of `AgeEpochs` (`1` byte, `#[repr(transparent)]` over `u8`).
+pub const POD_SIZE_AGE_EPOCHS: usize = 1;

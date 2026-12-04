@@ -187,7 +187,7 @@ pub const fn stamp_contact_channels(
     if obs.pressure_q15 > 0 {
         bits |= IMPRINT_PRESSURE;
     }
-    if obs.age_epochs == 0 {
+    if obs.age_epochs.is_fresh() {
         bits |= IMPRINT_FRESH;
     }
     if spec.is_anchor() {

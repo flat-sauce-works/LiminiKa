@@ -1,8 +1,8 @@
 // name: src/host/src/integrity.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Cryptographic integrity (`0xFF01` SHA-256 default, `0xFF03` BLAKE3 optional) and detached
-//! Ed25519 signature (`0xFF02`, `verify_strict`) built directly over `Lv.2` `liminika-core`
+//! Cryptographic integrity (`0xFF03` BLAKE3 default, `0xFF01` SHA-256 explicit compatibility) and
+//! detached Ed25519 signature (`0xFF02`, `verify_strict`) built directly over `Lv.2` `liminika-core`
 //! containers and `.lmnkp` archives using audited crates (`sha2`, `blake3`, `ed25519-dalek`,
 //! `zeroize`, `getrandom`).
 //!
@@ -56,11 +56,11 @@ const MAX_KEY_FILE_BYTES: u64 = 1024;
 /// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HashAlgorithm {
-    /// Universal default: SHA-256 (`0xFF01` / `integrity.sha256`).
+    /// Modern high-throughput default: BLAKE3 (`0xFF03` / `integrity.blake3`).
     #[default]
-    Sha256,
-    /// Modern high-throughput alternative: BLAKE3 (`0xFF03` / `integrity.blake3`).
     Blake3,
+    /// Explicit compatibility option: SHA-256 (`0xFF01` / `integrity.sha256`).
+    Sha256,
 }
 
 impl HashAlgorithm {
@@ -136,7 +136,7 @@ pub enum IntegrityPolicy {
 pub struct IntegrityReport {
     /// Established trust level.
     pub trust_level: IntegrityTrustLevel,
-    /// Hash algorithm verified (defaults to [`HashAlgorithm::Sha256`] when unsigned).
+    /// Hash algorithm verified (defaults to [`HashAlgorithm::Blake3`] when unsigned).
     pub algorithm: HashAlgorithm,
     /// Recomputed canonical 32-byte content hash.
     pub computed_hash: [u8; CONTENT_HASH_BYTES],
@@ -553,8 +553,8 @@ pub fn compute_archive_entries_digest(
     compute_digest_bytes(algo, &transcript)
 }
 
-/// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with the universal
-/// default SHA-256 (`0xFF01`) and optional Ed25519 signature (`0xFF02`).
+/// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with the default
+/// BLAKE3 (`0xFF03`) digest and optional Ed25519 signature (`0xFF02`).
 ///
 /// # Errors
 /// Returns [`IntegrityError`] if `sections` violate container limits or flags.
@@ -566,7 +566,7 @@ pub fn seal_container_sections(
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, IntegrityError> {
     seal_container_sections_with_hash(
-        HashAlgorithm::Sha256,
+        HashAlgorithm::default(),
         container_flags,
         topology_crc32,
         timestamp_epoch_sec,
@@ -719,7 +719,7 @@ pub fn verify_container_integrity(
         }
         (Some(h), None) => (HashAlgorithm::Sha256, Some(h)),
         (None, Some(h)) => (HashAlgorithm::Blake3, Some(h)),
-        (None, None) => (HashAlgorithm::Sha256, None),
+        (None, None) => (HashAlgorithm::default(), None),
     };
 
     let computed_hash = compute_container_digest(algo, header, &non_security);
@@ -784,7 +784,7 @@ pub fn verify_archive_entries_integrity(
         }
         (Some(h), None) => (HashAlgorithm::Sha256, Some(h)),
         (None, Some(h)) => (HashAlgorithm::Blake3, Some(h)),
-        (None, None) => (HashAlgorithm::Sha256, None),
+        (None, None) => (HashAlgorithm::default(), None),
     };
 
     let computed_hash = compute_archive_entries_digest(algo, entries);
@@ -991,6 +991,43 @@ mod tests {
         assert_eq!(
             verify_container_integrity(&solo_buf, &IntegrityPolicy::AllowUnsigned).unwrap_err(),
             IntegrityError::SignatureWithoutContentHash
+        );
+
+        // Default sealing uses BLAKE3 (0xFF03), explicit SHA-256 (0xFF01) stays compatible, and
+        // silent cross-algorithm downgrade/fallback is strictly forbidden.
+        assert_eq!(HashAlgorithm::default(), HashAlgorithm::Blake3);
+        let default_sealed =
+            seal_container_sections(flags, 0x1234_5678, 1_700_000_000, &[sec_a, sec_b], None)
+                .expect("default seal");
+        let default_rep =
+            verify_container_integrity(&default_sealed, &IntegrityPolicy::RequireContentHash)
+                .expect("verify default blake3");
+        assert_eq!(default_rep.algorithm, HashAlgorithm::Blake3);
+
+        // Putting a valid SHA-256 digest into a 0xFF03 BLAKE3 section must NOT silently fall back!
+        let (_, sha_hash) = sha_view.find_section(SECTION_KIND_CONTENT_HASH).unwrap();
+        let downgrade_secs = [
+            sec_a,
+            sec_b,
+            SectionInput {
+                kind: SECTION_KIND_BLAKE3_DIGEST,
+                flags: 0,
+                payload: sha_hash,
+            },
+        ];
+        let mut downgrade_buf = vec![0u8; required_container_len(&downgrade_secs).unwrap()];
+        encode_container(
+            flags,
+            0x1234_5678,
+            1_700_000_000,
+            &downgrade_secs,
+            &mut downgrade_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_container_integrity(&downgrade_buf, &IntegrityPolicy::RequireContentHash)
+                .unwrap_err(),
+            IntegrityError::ContentHashMismatch
         );
 
         // Hex roundtrip and invalid key length check.

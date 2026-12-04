@@ -17,15 +17,15 @@ use liminika_core::{BoundBank, HorizonMap, TraceBank};
 use liminika_kernel::{
     ContactLens, KernelDecision, KernelInput, KernelPolicy, KernelState,
     LENS_FLAG_EXTERIOR_AS_PREDICTED, PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SeamPolicy,
-    SpaceTopology, StepBudget, step_kernel,
+    StepBudget, step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, Clearance, Commit, Lacuna, MAX_PORTS, PortObservation, Q15_UNIT,
+    AgeEpochs, BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, MAX_PORTS, PortObservation,
+    Q15_UNIT,
 };
 
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
-    compute_topology_crc32,
 };
 use crate::integrity::SigningKeyPair;
 use crate::state_io::{
@@ -33,6 +33,7 @@ use crate::state_io::{
     LMNKL_SCHEMA_VERSION, PersistenceMode, StateIoError,
 };
 use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
+use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
 pub const DEFAULT_LRU_CAPACITY: usize = 8;
@@ -43,13 +44,15 @@ pub const DEFAULT_MAX_UNFOLDS_PER_PARENT: usize = 2;
 /// Minimum matching 8-bit `locality_sig` bands required to trigger an on-demand subspace unfold.
 pub const RESONANCE_MIN_BANDS: u8 = 2;
 
-/// Cold static specification retained for on-demand instantiation when a dormant space pages in.
-#[derive(Debug, Clone)]
+/// Cold static policy retained for on-demand instantiation when a dormant space pages in.
+///
+/// The `216 B` [`liminika_kernel::SpaceTopology`] is interned inside [`TopologyAtlas`] (shared
+/// template table + `u16` index per space) rather than duplicated per space here.
+#[derive(Debug, Clone, Copy)]
 struct ColdSpaceSpec {
-    topology: SpaceTopology,
     bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
     resonance: ResonancePolicy,
-    evaporation_unit_sec: u32,
+    evaporation_unit_sec: EvaporationUnitSec,
 }
 
 /// Active unfolded space resident inside the bounded LRU working set.
@@ -103,8 +106,8 @@ pub struct PagedStepRequest<'a> {
     pub telemetry: &'a dyn HostTelemetrySource,
     /// Shared recursive hop budget bounding subspace unfolding.
     pub hop_budget: &'a mut StepBudget,
-    /// Current wall-clock UNIX timestamp in seconds.
-    pub now_unix_sec: u64,
+    /// Current host wall-clock timestamp in UNIX seconds.
+    pub now_unix_sec: WallClockSec,
 }
 
 /// Observable execution report returned by [`PageManager::step_space`].
@@ -193,7 +196,7 @@ impl PageManager {
         store: EquilibriumStore,
         signing_key: Option<SigningKeyPair>,
         lru_capacity: usize,
-        evaporation_unit_sec: u32,
+        evaporation_unit_sec: EvaporationUnitSec,
     ) -> Result<Self, PagerError> {
         let atlas = TopologyAtlas::from_blueprint(blueprint)?;
         let dynamic = DynamicSpaceTable::for_atlas(&atlas);
@@ -201,7 +204,6 @@ impl PageManager {
             .spaces
             .iter()
             .map(|sp| ColdSpaceSpec {
-                topology: sp.topology,
                 bound_specs: sp.bound_specs,
                 resonance: sp.resonance,
                 evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
@@ -279,7 +281,7 @@ impl PageManager {
         &mut self,
         clearance: Clearance<Commit, SeamMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        evaporation_unit_sec: u32,
+        evaporation_unit_sec: EvaporationUnitSec,
     ) -> Result<(), PagerError> {
         let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
         if self.store.mode() == PersistenceMode::Persistent {
@@ -291,7 +293,6 @@ impl PageManager {
             .spaces
             .iter()
             .map(|sp| ColdSpaceSpec {
-                topology: sp.topology,
                 bound_specs: sp.bound_specs,
                 resonance: sp.resonance,
                 evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
@@ -335,7 +336,7 @@ impl PageManager {
         query_sig: u32,
         telemetry: &dyn HostTelemetrySource,
         hop_budget: &mut StepBudget,
-        now_unix_sec: u64,
+        now_unix_sec: WallClockSec,
     ) -> Result<PagedStepReport, PagerError> {
         self.step_space_with_hook(
             PagedStepRequest {
@@ -449,7 +450,11 @@ impl PageManager {
                 ));
 
             // Strict Lv.0 zero-trust cross-space fold (always demotes observed child to Exterior).
-            let folded_obs = PortObservation::from_cross_space_pulse(&child_pulse, emitted_tags, 0);
+            let folded_obs = PortObservation::from_cross_space_pulse(
+                &child_pulse,
+                emitted_tags,
+                AgeEpochs::ZERO,
+            );
             let port_idx = parent_port as usize;
             if port_idx < MAX_PORTS {
                 parent_input.observations[port_idx] = folded_obs;
@@ -481,6 +486,10 @@ impl PageManager {
         ctx: &mut RecursiveStepCtx<'_, '_>,
     ) -> Result<KernelDecision, PagerError> {
         let res_idx = self.ensure_resident(id, ctx)?;
+        let topology = self
+            .atlas
+            .topology(id)
+            .ok_or(PagerError::UnknownSpace(id))?;
         let cold = &self.cold_specs[id.index()];
         let loads = ctx.telemetry.sample_q15();
         let faults = ctx.telemetry.faults();
@@ -501,14 +510,13 @@ impl PageManager {
             step_budget_limit: 8,
             max_k: summary.scale_width(4),
         };
-        let decision = step_kernel(
-            &cold.topology,
-            &policy,
-            &mut slot.state.kernel_state,
-            &live_input,
-        );
+        let decision = step_kernel(topology, &policy, &mut slot.state.kernel_state, &live_input);
         slot.state.meta.logical_epoch_id = slot.state.kernel_state.epoch_id;
-        slot.state.meta.last_active_unix_sec = ctx.now_unix_sec;
+        slot.state.meta.last_active_unix_sec = slot
+            .state
+            .meta
+            .last_active_unix_sec
+            .high_water(ctx.now_unix_sec);
         slot.state.meta.last_pulse = decision.pulse;
 
         // O(1) update to separated mutable DynamicSpaceTable (immutable TopologyAtlas untouched).
@@ -566,10 +574,11 @@ impl PageManager {
             .cold_specs
             .get(id.index())
             .ok_or(PagerError::UnknownSpace(id))?;
-        let expected_crc = self.atlas.node(id).map_or_else(
-            || compute_topology_crc32(&cold.topology),
-            |n| n.topology_crc32,
-        );
+        let expected_crc = self
+            .atlas
+            .node(id)
+            .ok_or(PagerError::UnknownSpace(id))?
+            .topology_crc32;
 
         let loaded_opt = if let Some(loc) = self.atlas.locator(id)
             && let Some(ref state_rel) = loc.state_rel
@@ -596,7 +605,7 @@ impl PageManager {
                 DormantSpaceState {
                     meta: HostMeta {
                         schema_version: LMNKL_SCHEMA_VERSION,
-                        logical_epoch_id: 0,
+                        logical_epoch_id: LogicalEpoch::ZERO,
                         last_active_unix_sec: ctx.now_unix_sec,
                         evaporation_unit_sec: cold.evaporation_unit_sec,
                         topology_crc32: expected_crc,
@@ -609,7 +618,8 @@ impl PageManager {
                 }
             }
         };
-        state.meta.last_active_unix_sec = ctx.now_unix_sec;
+        state.meta.last_active_unix_sec =
+            state.meta.last_active_unix_sec.high_water(ctx.now_unix_sec);
 
         self.resident.push(ResidentSpace {
             id,
@@ -631,7 +641,7 @@ struct RecursiveStepCtx<'a, 'h> {
     query_sig: u32,
     telemetry: &'a dyn HostTelemetrySource,
     hop_budget: &'a mut StepBudget,
-    now_unix_sec: u64,
+    now_unix_sec: WallClockSec,
     unfolded: Vec<UnfoldedChildOutcome>,
     dormant_skipped: usize,
     evictions: usize,

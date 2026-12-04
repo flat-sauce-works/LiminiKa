@@ -15,7 +15,7 @@
 
 use core::mem::{align_of, size_of};
 
-use liminika_liminal::{Q7_MAX, Q7_UNIT};
+use liminika_liminal::{AgeEpochs, Q7_MAX, Q7_UNIT};
 
 use crate::invariants::{
     DECAY_SHIFT_MAX, HALF_LIFE_SHIFT_MAX, HALVING_ZERO_CAP, POD_SIZE_ENERGY_TRACE,
@@ -131,7 +131,7 @@ impl EnergyTrace {
 #[must_use]
 pub const fn attenuate_by_age(
     value_q7: u8,
-    age_epochs: u8,
+    age_epochs: AgeEpochs,
     half_life_shift: u8,
     pinned: bool,
 ) -> u8 {
@@ -140,7 +140,8 @@ pub const fn attenuate_by_age(
     } else {
         value_q7
     };
-    if pinned || age_epochs == 0 || clamped == 0 {
+    let age_raw = age_epochs.raw();
+    if pinned || age_raw == 0 || clamped == 0 {
         return clamped;
     }
     let shift = if half_life_shift == 0 {
@@ -150,11 +151,11 @@ pub const fn attenuate_by_age(
     } else {
         half_life_shift as u32
     };
-    let halvings = (age_epochs as u32) >> shift;
+    let halvings = (age_raw as u32) >> shift;
     if halvings >= HALVING_ZERO_CAP {
         return 0;
     }
-    let rem = (age_epochs as u32) & ((1u32 << shift) - 1);
+    let rem = (age_raw as u32) & ((1u32 << shift) - 1);
     let base = (clamped as u32) >> halvings;
     let frac_drop = (base * rem) >> (shift + 1);
     (base - frac_drop) as u8
@@ -216,7 +217,7 @@ mod tests {
         assert_eq!(fires, 10);
         assert!(trace.is_settled());
 
-        assert_eq!(attenuate_by_age(128, 8, 3, false), 64);
-        assert_eq!(attenuate_by_age(128, 255, 1, true), 128);
+        assert_eq!(attenuate_by_age(128, AgeEpochs::new(8), 3, false), 64);
+        assert_eq!(attenuate_by_age(128, AgeEpochs::MAX, 1, true), 128);
     }
 }

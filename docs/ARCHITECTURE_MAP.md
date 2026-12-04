@@ -7,14 +7,14 @@
 
 ```mermaid
 flowchart TD
-  Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 1590 prod LOC)"]
-  Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3578 prod LOC)"]
-  Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2275 prod LOC)"]
+  Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 1854 prod LOC)"]
+  Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3580 prod LOC)"]
+  Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2279 prod LOC)"]
   Lv3Dsl["Lv.3 DSL liminika-dsl<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1646 prod LOC)"]
-  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 5274 prod LOC)"]
+  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 6497 prod LOC)"]
   Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 4003 prod LOC)"]
   Lv3Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1406 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3263 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3269 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -37,12 +37,12 @@ flowchart TD
 
 | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |
 | :--- | :--- | :--- | ---: | ---: | :--- |
-| Lv.0 | `liminika-liminal` | `src/liminal` | 1590 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.1 | `liminika-kernel` | `src/kernel` | 3578 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.2 | `liminika-core` | `src/core` | 2275 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
+| Lv.0 | `liminika-liminal` | `src/liminal` | 1854 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
+| Lv.1 | `liminika-kernel` | `src/kernel` | 3580 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
+| Lv.2 | `liminika-core` | `src/core` | 2279 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
 | Lv.3 DSL | `liminika-dsl` | `src/dsl` | 1646 | 0 | `std`, `0 unsafe`, `0 float` |
-| Lv.3 Host | `liminika-host` | `src/host` | 5274 | 5 | `std`, `0 unsafe` |
+| Lv.3 Host | `liminika-host` | `src/host` | 6497 | 5 | `std`, `0 unsafe` |
 | Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 4003 | 0 | `std`, `0 unsafe` |
 | Lv.3 CLI | `liminika-cli` | `src/cli` | 1406 | 0 | `std`, `0 unsafe` |
-| Tooling | `xtask` | `xtask` | 3263 | 0 | `std`, `0 unsafe` |
-| **Total** | **8 crates** | — | **23035** | — | Unidirectional DAG verified |
+| Tooling | `xtask` | `xtask` | 3269 | 0 | `std`, `0 unsafe` |
+| **Total** | **8 crates** | — | **24534** | — | Unidirectional DAG verified |

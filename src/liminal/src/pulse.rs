@@ -13,6 +13,7 @@ use crate::invariants::{
     PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
 };
+use crate::time::LogicalEpoch;
 
 /// Packs a 2-bit `Lacuna` code and a 2-bit `CLEARANCE_CODE_*` into a 4-bit pulse state code.
 #[inline(always)]
@@ -33,7 +34,7 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
     /// Monotonic logical step or epoch counter.
-    pub epoch_id: u32,
+    pub epoch_id: LogicalEpoch,
     /// 4x8-bit locality signature emitted across the outer boundary.
     pub locality_sig: u32,
     /// Active observed source ports in this step.
@@ -107,7 +108,7 @@ impl BoundaryPulse {
     #[must_use]
     pub const fn zeroed() -> Self {
         Self {
-            epoch_id: 0,
+            epoch_id: LogicalEpoch::ZERO,
             locality_sig: 0,
             source_port_mask: 0,
             selected_port_mask: 0,

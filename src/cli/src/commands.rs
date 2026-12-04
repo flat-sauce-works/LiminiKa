@@ -6,7 +6,7 @@
 //!
 //! Supported subcommands:
 //! - `check <file.lmnk> [--detach-local]`
-//! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash sha256|blake3]`
+//! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256]`
 //!   `[--sign-key <key>] [--asset-root <dir>]`
 //! - `verify <file.lmnkp> [--pubkey <pub>]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local]`
@@ -51,7 +51,7 @@ pub enum CliCommand {
         output: PathBuf,
         /// Strip `local_only` subtrees before packing.
         detach_local: bool,
-        /// Cryptographic content digest algorithm (`sha256` default or `blake3`).
+        /// Cryptographic content digest algorithm (`blake3` default or `sha256` compat).
         hash: HashAlgorithm,
         /// Optional path to a raw 32-byte Ed25519 signing seed file.
         sign_key: Option<PathBuf>,
@@ -203,7 +203,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut detach_local = false;
-    let mut hash = HashAlgorithm::Sha256;
+    let mut hash = HashAlgorithm::default();
     let mut sign_key: Option<PathBuf> = None;
     let mut asset_root: Option<PathBuf> = None;
 
@@ -218,7 +218,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
             "--detach-local" => detach_local = true,
             "--hash" => {
                 let val = it.next().ok_or_else(|| {
-                    CliError::Usage("missing value for `--hash sha256|blake3`".to_string())
+                    CliError::Usage("missing value for `--hash blake3|sha256`".to_string())
                 })?;
                 hash = parse_hash_algorithm(&val)?;
             }
@@ -253,7 +253,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let (Some(input), Some(output)) = (input, output) else {
         return Err(CliError::Usage(
             "liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] \
-             [--hash sha256|blake3] [--sign-key <key>] [--asset-root <dir>]"
+             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>]"
                 .to_string(),
         ));
     };
@@ -460,7 +460,7 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
              \n\
              Usage:\n\
                liminika check <file.lmnk> [--detach-local]\n\
-               liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash sha256|blake3] \
+               liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256] \
              [--sign-key <key>] [--asset-root <dir>]\n\
                liminika verify <file.lmnkp> [--pubkey <pub>]\n\
                liminika inspect <file.lmnk> [--mermaid] [--detach-local]\n\
@@ -740,6 +740,17 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_cli_args(["pack", "a.lmnk", "--out", "a.lmnkp"]).unwrap(),
+            CliCommand::Pack {
+                input: PathBuf::from("a.lmnk"),
+                output: PathBuf::from("a.lmnkp"),
+                detach_local: false,
+                hash: HashAlgorithm::Blake3,
+                sign_key: None,
+                asset_root: None,
+            }
+        );
+        assert_eq!(
             parse_cli_args([
                 "pack",
                 "a.lmnk",
@@ -747,7 +758,7 @@ mod tests {
                 "a.lmnkp",
                 "--detach-local",
                 "--hash",
-                "blake3",
+                "sha256",
                 "--sign-key",
                 "k.key",
             ])
@@ -756,7 +767,7 @@ mod tests {
                 input: PathBuf::from("a.lmnk"),
                 output: PathBuf::from("a.lmnkp"),
                 detach_local: true,
-                hash: HashAlgorithm::Blake3,
+                hash: HashAlgorithm::Sha256,
                 sign_key: Some(PathBuf::from("k.key")),
                 asset_root: None,
             }

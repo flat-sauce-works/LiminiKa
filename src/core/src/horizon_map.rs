@@ -27,7 +27,7 @@
 use core::mem::size_of;
 
 use liminika_kernel::{BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged};
-use liminika_liminal::{Actual, Predicted};
+use liminika_liminal::{Actual, LogicalEpoch, Predicted};
 
 use crate::invariants::POD_SIZE_HORIZON_ENTRY;
 
@@ -41,7 +41,7 @@ pub struct HorizonEntry {
     /// Turn-cadence consumptive energy decay tracker (`4` bytes).
     pub trace: EnergyTrace,
     /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
-    pub born_epoch: u32,
+    pub born_epoch: LogicalEpoch,
 }
 
 impl HorizonEntry {
@@ -53,7 +53,7 @@ impl HorizonEntry {
     pub const fn from_verified_parts(
         face: CutFace<Predicted>,
         trace: EnergyTrace,
-        born_epoch: u32,
+        born_epoch: LogicalEpoch,
     ) -> Option<Self> {
         if !trace.is_valid()
             || trace.level_q7 == 0
@@ -82,7 +82,7 @@ pub struct HorizonMatch {
     /// Remaining hypothesis energy in Q0.7 at the moment of match (`1..=127`).
     pub remaining_energy_q7: u8,
     /// Logical epoch when the retained hypothesis was originally created.
-    pub born_epoch: u32,
+    pub born_epoch: LogicalEpoch,
 }
 
 /// Fixed-capacity `#![no_std]` / `0 alloc` cross-turn map of unresolved `Predicted` cut faces.
@@ -166,7 +166,11 @@ impl<const N: usize> HorizonMap<N> {
     /// deterministically evicts the lowest-energy (oldest on tie) hypothesis. Returns `false` if
     /// `N == 0` or `face` has zero energy.
     #[inline]
-    pub const fn retain_predicted(&mut self, face: CutFace<Predicted>, epoch: u32) -> bool {
+    pub const fn retain_predicted(
+        &mut self,
+        face: CutFace<Predicted>,
+        epoch: LogicalEpoch,
+    ) -> bool {
         let energy = face.raw().energy_q7;
         if N == 0 || energy == 0 {
             return false;
@@ -207,7 +211,7 @@ impl<const N: usize> HorizonMap<N> {
             if let (Some(cand), Some(cur)) = (self.entries[k], self.entries[victim]) {
                 let weaker = cand.trace.level_q7 < cur.trace.level_q7
                     || (cand.trace.level_q7 == cur.trace.level_q7
-                        && cand.born_epoch < cur.born_epoch);
+                        && cand.born_epoch.raw() < cur.born_epoch.raw());
                 if weaker {
                     victim = k;
                 }
@@ -257,7 +261,7 @@ impl<const N: usize> HorizonMap<N> {
         let mut best_link: Option<SeamLink<BridgedLink>> = None;
         let mut best_overlap = 0u8;
         let mut best_energy = 0u8;
-        let mut best_born = 0u32;
+        let mut best_born = LogicalEpoch::ZERO;
 
         let mut i = 0usize;
         while i < N {
@@ -313,7 +317,7 @@ mod tests {
         let synth = echo.synthesize_predicted(&mut budget, 2).unwrap();
 
         let mut map: HorizonMap<4> = HorizonMap::empty();
-        assert!(map.retain_predicted(synth, 10));
+        assert!(map.retain_predicted(synth, LogicalEpoch::new(10)));
         assert_eq!(map.len(), 1);
 
         // Two quiet turns decay energy without expiring.
@@ -325,11 +329,11 @@ mod tests {
         let anchor =
             CutFace::actual(3, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
         let hit = map.probe_actual(&anchor, &policy).unwrap();
-        assert_eq!(hit.born_epoch, 10);
+        assert_eq!(hit.born_epoch, LogicalEpoch::new(10));
         assert!(map.is_empty());
 
         // Decayed hypothesis auto-reaps and never false-triggers later.
-        assert!(map.retain_predicted(synth, 20));
+        assert!(map.retain_predicted(synth, LogicalEpoch::new(20)));
         for _ in 0..20 {
             let _ = map.tick_decay(1);
         }
@@ -346,7 +350,7 @@ mod tests {
         let pred = seed.abstract_upward(&mut budget, 2).unwrap();
 
         let mut live: HorizonMap<4> = HorizonMap::empty();
-        assert!(live.retain_predicted(pred, 77));
+        assert!(live.retain_predicted(pred, LogicalEpoch::new(77)));
         assert_eq!(live.tick_decay(2), 0);
         assert_eq!(live.tick_decay(2), 0);
         let snap = *live.get(0).unwrap();

@@ -11,7 +11,7 @@ use core::mem::size_of;
 use liminika_kernel::{
     EnergyTrace, MIN_OVERLAP_BITS, SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
 };
-use liminika_liminal::{PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_PINNED};
+use liminika_liminal::{AgeEpochs, PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_PINNED};
 
 use crate::invariants::{POD_SIZE_TRACE_SLOT, TRACE_SLOT_FLAG_OCCUPIED, TRACE_SLOT_KNOWN_FLAGS};
 
@@ -30,7 +30,7 @@ pub struct TraceSlot {
     /// Static and confinement restriction bits (`RESTRICT_*`, including `RESTRICT_PINNED`).
     pub restrict_mask: u8,
     /// Saturating logical age in turns since last deposition (`0..=255`).
-    pub age_epochs: u8,
+    pub age_epochs: AgeEpochs,
     /// Slot occupancy flags (`TRACE_SLOT_FLAG_*`).
     pub flags: u8,
 }
@@ -46,7 +46,7 @@ impl TraceSlot {
             trace: EnergyTrace::empty(),
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
-            age_epochs: 0,
+            age_epochs: AgeEpochs::ZERO,
             flags: 0,
         }
     }
@@ -82,7 +82,7 @@ impl TraceSlot {
                 && self.trace.emit_count == 0
                 && self.policy_tag.raw() == 0
                 && self.restrict_mask == 0
-                && self.age_epochs == 0
+                && self.age_epochs.is_fresh()
         } else {
             self.trace.is_valid() && (self.restrict_mask & !RESTRICT_KNOWN_MASK) == 0
         }
@@ -240,7 +240,7 @@ impl<const N: usize> TraceBank<N> {
                     self.slots[i].trace.level_q7 = updated.level_q7;
                 }
                 self.slots[i].trace.deposit(req.amount_q7);
-                self.slots[i].age_epochs = 0;
+                self.slots[i].age_epochs = AgeEpochs::ZERO;
                 return Some(i);
             }
             i += 1;
@@ -272,7 +272,7 @@ impl<const N: usize> TraceBank<N> {
                         let v = self.slots[victim];
                         let weaker = s.trace.level_q7 < v.trace.level_q7
                             || (s.trace.level_q7 == v.trace.level_q7
-                                && s.age_epochs > v.age_epochs);
+                                && s.age_epochs.raw() > v.age_epochs.raw());
                         if weaker {
                             victim = k;
                         }
@@ -296,7 +296,7 @@ impl<const N: usize> TraceBank<N> {
             trace,
             policy_tag: req.policy_tag,
             restrict_mask: clean_restrict,
-            age_epochs: 0,
+            age_epochs: AgeEpochs::ZERO,
             flags: TRACE_SLOT_FLAG_OCCUPIED,
         };
         Some(target)
@@ -313,7 +313,7 @@ impl<const N: usize> TraceBank<N> {
         let mut i = 0usize;
         while i < N {
             if self.slots[i].is_occupied() {
-                self.slots[i].age_epochs = self.slots[i].age_epochs.saturating_add(1);
+                self.slots[i].age_epochs = self.slots[i].age_epochs.increment();
                 if !self.slots[i].is_pinned() {
                     let floor = self.slots[i].trace.floor_q7;
                     self.slots[i].trace.evaporate(decay_shift, floor);
@@ -485,7 +485,7 @@ mod tests {
             .unwrap();
         assert!(!live.get(0).unwrap().is_occupied());
         let snap1 = *live.get(1).unwrap();
-        assert_eq!(snap1.age_epochs, 3);
+        assert_eq!(snap1.age_epochs, AgeEpochs::new(3));
         assert_eq!(snap1.trace.emit_count, 1);
 
         let mut restored: TraceBank<3> = TraceBank::empty();
@@ -508,7 +508,7 @@ mod tests {
         bad_trace.trace.floor_q7 = 30;
         assert!(!restored.restore_slot(1, bad_trace));
         let mut dirty_empty = TraceSlot::empty();
-        dirty_empty.age_epochs = 1;
+        dirty_empty.age_epochs = AgeEpochs::new(1);
         assert!(!restored.restore_slot(0, dirty_empty));
     }
 }

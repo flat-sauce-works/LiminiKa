@@ -298,7 +298,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     assert_ne!(synth.raw().domain_id & SYNTH_DOMAIN_BIT, 0);
 
     let mut horizon: HorizonMap<8> = HorizonMap::empty();
-    assert!(horizon.retain_predicted(synth, 1));
+    assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(1)));
     assert_eq!(horizon.len(), 1);
 
     // Turns t = 2..=4: Quiet unrelated turns decay energy without losing the hypothesis.
@@ -320,7 +320,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     )
     .unwrap();
     let hit = horizon.probe_actual(&anchor, &policy).unwrap();
-    assert_eq!(hit.born_epoch, 1);
+    assert_eq!(hit.born_epoch, liminika_liminal::LogicalEpoch::new(1));
     assert_eq!(hit.remaining_energy_q7, energy_after_decay);
     assert!(horizon.is_empty());
 
@@ -330,7 +330,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     assert!(verified.mint_commit_clearance(&policy).is_none());
 
     // Expiration proof: a hypothesis left unattended decays to 0 and never false-triggers later.
-    assert!(horizon.retain_predicted(synth, 10));
+    assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(10)));
     let mut reaped_total = 0usize;
     for _ in 0..64 {
         reaped_total += horizon.tick_decay(2);

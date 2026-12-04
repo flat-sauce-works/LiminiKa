@@ -219,10 +219,11 @@ fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
 }
 
 /// Verifies per-crate external dependency policy across `Cargo.lock`:
-/// - `liminika-liminal`, `liminika-kernel`, `liminika-core`, `liminika-adapter`, and `xtask`
-///   have strictly zero direct or transitive external dependencies.
-/// - `liminika-host` depends directly only on `Lv.0`–`Lv.2` plus audited cryptographic crates
-///   (`ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
+/// - `liminika-liminal`, `liminika-kernel`, `liminika-core`, `liminika-dsl`, `liminika-adapter`,
+///   and `xtask` have strictly zero direct or transitive external dependencies.
+/// - `liminika-host` depends directly only on `Lv.0`–`Lv.2`, `liminika-dsl`, and audited
+///   cryptographic crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
+/// - `liminika-cli` depends directly only on internal workspace crates (zero direct external deps).
 /// - All external packages originate strictly from standard crates.io (zero git/unknown registries).
 pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
@@ -399,6 +400,7 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     let liminal_forbidden: &[&str] = &[
         "liminika_kernel",
         "liminika_core",
+        "liminika_host",
         "liminika_adapter",
         "liminika_dsl",
         "liminika_cli",
@@ -407,6 +409,7 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     ];
     let kernel_forbidden: &[&str] = &[
         "liminika_core",
+        "liminika_host",
         "liminika_adapter",
         "liminika_dsl",
         "liminika_cli",
@@ -414,6 +417,7 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "alloc",
     ];
     let core_forbidden: &[&str] = &[
+        "liminika_host",
         "liminika_adapter",
         "liminika_dsl",
         "liminika_cli",
@@ -1186,8 +1190,9 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Runs the full `v0.7` verification suite across active crates (`liminal`, `kernel`, `core`,
-/// `host`, `adapter`, `xtask`) and checks `docs/ARCHITECTURE_MAP.md` freshness.
+/// Runs the full `v0.7` verification suite across all 8 active crates (`liminal`, `kernel`,
+/// `core`, `dsl`, `host`, `adapter`, `cli`, `xtask`) and checks `docs/ARCHITECTURE_MAP.md`
+/// freshness.
 pub fn run_v07_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));

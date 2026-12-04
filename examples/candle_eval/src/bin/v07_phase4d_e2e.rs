@@ -38,10 +38,11 @@ use liminika_cli::{
 };
 use liminika_dsl::parse_and_validate_lmnk;
 use liminika_host::{
-    AtlasBlueprint, EquilibriumStore, ExecutorSlotId, HashAlgorithm, IntegrityPolicy,
-    LmnkPackageError, PageManager, PagedStepRequest, PersistenceMode, SigningKeyPair, SpaceId,
-    TopologyAtlas, VerifyingPublicKey, compile_dsl_to_blueprint, default_host_bounds,
-    default_host_resonance, pack_lmnk_to_lmnkp, verify_lmnkp,
+    AtlasBlueprint, EquilibriumStore, EvaporationUnitSec, ExecutorSlotId, HashAlgorithm,
+    IntegrityPolicy, LmnkPackageError, PageManager, PagedStepRequest, PersistenceMode,
+    SigningKeyPair, SpaceId, TopologyAtlas, VerifyingPublicKey, WallClockSec,
+    compile_dsl_to_blueprint, default_host_bounds, default_host_resonance, pack_lmnk_to_lmnkp,
+    verify_lmnkp,
 };
 use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
 
@@ -521,7 +522,13 @@ fn mount_paged_runtime(
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(cfg.verifying_key),
     );
-    let pager = PageManager::from_blueprint(&bp, store, Some(cfg.signing_key), cfg.lru_cap, 60)?;
+    let pager = PageManager::from_blueprint(
+        &bp,
+        store,
+        Some(cfg.signing_key),
+        cfg.lru_cap,
+        EvaporationUnitSec::new(60),
+    )?;
     let mut llm_cache = LlmSlotCache::new(
         cfg.cache_dir,
         cfg.expected_fp,
@@ -572,7 +579,7 @@ fn force_evict_via_aux_sweep(
             query_sig: qsig,
             telemetry: &telemetry,
             hop_budget: &mut budget,
-            now_unix_sec: *now_sec,
+            now_unix_sec: WallClockSec::new(*now_sec),
         })?;
         assert_eq!(step.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
     }
@@ -608,7 +615,7 @@ fn reload_space_prebake(
         query_sig: qsig,
         telemetry: &telemetry,
         hop_budget: &mut budget,
-        now_unix_sec: *now_sec,
+        now_unix_sec: WallClockSec::new(*now_sec),
     })?;
     assert_eq!(step.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
     let slot = runtime
@@ -891,7 +898,7 @@ fn run_proof1_paired_accuracy(
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut excite_budget,
-        now_unix_sec: now_sec,
+        now_unix_sec: WallClockSec::new(now_sec),
     })?;
     let absence_residual_before = excited.pager_report.root_decision.pulse.residual_q7;
     let flushed_count = runtime.pager_mut().flush_all()?;
@@ -939,7 +946,7 @@ fn run_proof1_paired_accuracy(
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut evap_budget,
-        now_unix_sec: now_sec,
+        now_unix_sec: WallClockSec::new(now_sec),
     })?;
     let pre_evap_res = pre_evap.pager_report.root_decision.pulse.residual_q7;
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
@@ -951,7 +958,7 @@ fn run_proof1_paired_accuracy(
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut post_evap_budget,
-        now_unix_sec: now_sec,
+        now_unix_sec: WallClockSec::new(now_sec),
     })?;
     let absence_residual_after = post_evap.pager_report.root_decision.pulse.residual_q7;
     let absence_evap_decay_ok = absence_residual_after < pre_evap_res;
@@ -1260,7 +1267,7 @@ fn verify_cross_model_fingerprint_firewall(
             query_sig: space_sig(target_space.0),
             telemetry: &telemetry,
             hop_budget: &mut budget,
-            now_unix_sec: *now_sec,
+            now_unix_sec: WallClockSec::new(*now_sec),
         })
         .err();
 
@@ -1368,7 +1375,7 @@ fn run_proof2_and_proof3_scaling_and_latency(
                 query_sig: qsig,
                 telemetry: &telemetry,
                 hop_budget: &mut budget,
-                now_unix_sec: 1_760_000_000 + (idx as u64),
+                now_unix_sec: WallClockSec::new(1_760_000_000 + (idx as u64)),
             })?;
             if step.resident_llm_slots > lru_cap || step.resident_pager_spaces > lru_cap {
                 return Err(format!("LRU cap {lru_cap} exceeded at N={n_spaces}").into());
@@ -1496,7 +1503,7 @@ fn run_proof2_and_proof3_scaling_and_latency(
             query_sig: qsig,
             telemetry: &telemetry,
             hop_budget: &mut budget,
-            now_unix_sec: 1_760_010_000 + (i as u64),
+            now_unix_sec: WallClockSec::new(1_760_010_000 + (i as u64)),
         })?;
         full_step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }

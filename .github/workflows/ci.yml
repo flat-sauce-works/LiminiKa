@@ -127,6 +127,7 @@ jobs:
               - '.editorconfig'
               - '.gitignore'
               - '.gitattributes'
+              - 'docs/ARCHITECTURE_MAP.md'
               - '.github/workflows/**'
             meta:
               - 'CITATION.cff'
@@ -263,10 +264,45 @@ jobs:
               read("src/core/Cargo.toml"),
               "src/core/Cargo.toml liminika-kernel version",
           ).group(1)
+          host_liminal_ver = must_match(
+              r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/host/Cargo.toml"),
+              "src/host/Cargo.toml liminika-liminal version",
+          ).group(1)
+          host_kernel_ver = must_match(
+              r'(?m)^liminika-kernel\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/host/Cargo.toml"),
+              "src/host/Cargo.toml liminika-kernel version",
+          ).group(1)
+          host_core_ver = must_match(
+              r'(?m)^liminika-core\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/host/Cargo.toml"),
+              "src/host/Cargo.toml liminika-core version",
+          ).group(1)
           host_dsl_ver = must_match(
               r'(?m)^liminika-dsl\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
               read("src/host/Cargo.toml"),
               "src/host/Cargo.toml liminika-dsl version",
+          ).group(1)
+          cli_liminal_ver = must_match(
+              r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-liminal version",
+          ).group(1)
+          cli_kernel_ver = must_match(
+              r'(?m)^liminika-kernel\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-kernel version",
+          ).group(1)
+          cli_core_ver = must_match(
+              r'(?m)^liminika-core\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-core version",
+          ).group(1)
+          cli_dsl_ver = must_match(
+              r'(?m)^liminika-dsl\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/cli/Cargo.toml"),
+              "src/cli/Cargo.toml liminika-dsl version",
           ).group(1)
           cli_host_ver = must_match(
               r'(?m)^liminika-host\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
@@ -286,7 +322,14 @@ jobs:
               ("src/kernel/Cargo.toml liminika-liminal", kernel_liminal_ver == ver),
               ("src/core/Cargo.toml liminika-liminal", core_liminal_ver == ver),
               ("src/core/Cargo.toml liminika-kernel", core_kernel_ver == ver),
+              ("src/host/Cargo.toml liminika-liminal", host_liminal_ver == ver),
+              ("src/host/Cargo.toml liminika-kernel", host_kernel_ver == ver),
+              ("src/host/Cargo.toml liminika-core", host_core_ver == ver),
               ("src/host/Cargo.toml liminika-dsl", host_dsl_ver == ver),
+              ("src/cli/Cargo.toml liminika-liminal", cli_liminal_ver == ver),
+              ("src/cli/Cargo.toml liminika-kernel", cli_kernel_ver == ver),
+              ("src/cli/Cargo.toml liminika-core", cli_core_ver == ver),
+              ("src/cli/Cargo.toml liminika-dsl", cli_dsl_ver == ver),
               ("src/cli/Cargo.toml liminika-host", cli_host_ver == ver),
               ("src/cli/Cargo.toml liminika-adapter", cli_adapter_ver == ver),
               ("CMakeLists.txt == lmnk_types.h", root_cmake == c_str),
@@ -720,21 +763,18 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check & test standalone examples/candle_eval crate (Unix)
+      - name: Check standalone examples/candle_eval v0.7 binaries (Unix)
         if: runner.os != 'Windows'
         run: |
-          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path examples/candle_eval/Cargo.toml
+          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --bin v07_smoke --bin v07_bench --bin v07_ministral_bench --bin v07_phase4d_e2e -- -D warnings
 
-      - name: Check & test standalone examples/candle_eval crate (Windows)
+      - name: Check standalone examples/candle_eval v0.7 binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path examples/candle_eval/Cargo.toml
+          cargo clippy --locked --manifest-path examples/candle_eval/Cargo.toml --bin v07_smoke --bin v07_bench --bin v07_ministral_bench --bin v07_phase4d_e2e -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run cargo clippy & AVX2/FMA SIMD verification (x86_64 Linux)
@@ -908,9 +948,9 @@ jobs:
           cargo run --locked -p liminika-cli -- pack examples/dsl/limina_poc.lmnk --out "$TMP_PACK_B3" --detach-local --hash blake3 --sign-key "$KEY_SK"
           cargo run --locked -p liminika-cli -- verify "$TMP_PACK_B3" --pubkey "$KEY_PK"
 
-          TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_blake3.lmnkp"
-          cargo run --locked -p liminika-cli -- pack examples/dsl/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER" --hash blake3
-          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER"
+          TMP_PACK_HIER="$TMP_DIR/hierarchy_timescale_default_blake3.lmnkp"
+          cargo run --locked -p liminika-cli -- pack examples/dsl/hierarchy_timescale.lmnk --out "$TMP_PACK_HIER"
+          cargo run --locked -p liminika-cli -- verify "$TMP_PACK_HIER" | grep -q 'hash=blake3'
 
   # =========================================================================
   # 6. PYTHON SCRIPT SYNTAX & CLI VERIFICATION

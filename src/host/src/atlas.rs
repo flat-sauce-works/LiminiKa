@@ -10,7 +10,7 @@
 //! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::SeamMatchInfo`]`>`
 //! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -28,6 +28,7 @@ use liminika_liminal::{
 
 use crate::path_guard::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
+use crate::time::EvaporationUnitSec;
 
 /// Unique dense index identifying one space inside a [`TopologyAtlas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -82,8 +83,8 @@ pub struct SpaceBlueprint {
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-    /// Optional per-space wall-clock evaporation step in seconds (`None` uses pager default).
-    pub evaporation_unit_sec: Option<u32>,
+    /// Optional per-space wall-clock evaporation step (`None` uses pager default).
+    pub evaporation_unit_sec: Option<EvaporationUnitSec>,
 }
 
 /// Complete declarative graph blueprint compiled into an immutable [`TopologyAtlas`].
@@ -177,6 +178,8 @@ pub enum AtlasError {
     },
     /// Structural mutation clearance carried `UNTRUSTED_IN` or `RESTRICT_EPHEMERAL`.
     UntrustedMutationClearance,
+    /// Distinct [`SpaceTopology`] templates exceeded the `u16` intern table limit (`65,535`).
+    TopologyTemplateOverflow,
 }
 
 impl fmt::Display for AtlasError {
@@ -231,6 +234,9 @@ impl fmt::Display for AtlasError {
             Self::UntrustedMutationClearance => {
                 f.write_str("structural mutation clearance carries untrusted or ephemeral taint")
             }
+            Self::TopologyTemplateOverflow => {
+                f.write_str("distinct SpaceTopology templates exceeded u16 intern table limit")
+            }
         }
     }
 }
@@ -284,6 +290,8 @@ pub struct TopologyAtlas {
     child_ids: Box<[SpaceId]>,
     names: Box<[String]>,
     locators: Box<[PageLocator]>,
+    topology_templates: Box<[SpaceTopology]>,
+    topology_indices: Box<[u16]>,
 }
 
 impl TopologyAtlas {
@@ -462,8 +470,27 @@ impl TopologyAtlas {
         let mut nodes = Vec::with_capacity(n);
         let mut names = Vec::with_capacity(n);
         let mut locators = Vec::with_capacity(n);
+        let mut topology_templates: Vec<SpaceTopology> = Vec::new();
+        let mut topology_indices: Vec<u16> = Vec::with_capacity(n);
+        let mut crc_buckets: HashMap<u32, Vec<u16>> = HashMap::new();
 
         for (idx, sp) in blueprint.spaces.iter().enumerate() {
+            let topo_crc = topo_crcs[idx];
+            let bucket = crc_buckets.entry(topo_crc).or_default();
+            let tmpl_idx = if let Some(&existing) = bucket
+                .iter()
+                .find(|&&ti| topology_templates[usize::from(ti)] == sp.topology)
+            {
+                existing
+            } else {
+                let next_idx = u16::try_from(topology_templates.len())
+                    .map_err(|_| AtlasError::TopologyTemplateOverflow)?;
+                topology_templates.push(sp.topology);
+                bucket.push(next_idx);
+                next_idx
+            };
+            topology_indices.push(tmpl_idx);
+
             let node = SpaceNode {
                 id: SpaceId(idx as u32),
                 parent: sp.parent.map(|p| SpaceId(p as u32)),
@@ -473,7 +500,7 @@ impl TopologyAtlas {
                 transitive_tags: trans_tags[idx],
                 transitive_restrict: trans_restrict[idx],
                 locality_sig_hint: sp.locality_sig_hint,
-                topology_crc32: topo_crcs[idx],
+                topology_crc32: topo_crc,
                 executor_slot: sp.executor_slot,
             };
             let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
@@ -497,6 +524,8 @@ impl TopologyAtlas {
             child_ids: child_ids.into_boxed_slice(),
             names: names.into_boxed_slice(),
             locators: locators.into_boxed_slice(),
+            topology_templates: topology_templates.into_boxed_slice(),
+            topology_indices: topology_indices.into_boxed_slice(),
         }))
     }
 
@@ -586,6 +615,30 @@ impl TopologyAtlas {
         &self.child_ids[start..end]
     }
 
+    /// Borrows the deduplicated shared [`SpaceTopology`] template assigned to `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn topology(&self, id: SpaceId) -> Option<&SpaceTopology> {
+        let &tmpl_idx = self.topology_indices.get(id.index())?;
+        self.topology_templates.get(usize::from(tmpl_idx))
+    }
+
+    /// Returns the number of unique deduplicated [`SpaceTopology`] templates held by this atlas.
+    #[inline(always)]
+    #[must_use]
+    pub fn topology_template_count(&self) -> usize {
+        self.topology_templates.len()
+    }
+
+    /// Returns the total byte footprint of the interned [`SpaceTopology`] template table and
+    /// per-space `u16` index array.
+    #[inline(always)]
+    #[must_use]
+    pub fn topology_storage_bytes(&self) -> usize {
+        std::mem::size_of_val(self.topology_templates.as_ref())
+            + std::mem::size_of_val(self.topology_indices.as_ref())
+    }
+
     /// Estimates resident RAM footprint of this immutable atlas in bytes.
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
@@ -593,7 +646,8 @@ impl TopologyAtlas {
             + std::mem::size_of_val(self.child_ranges.as_ref())
             + std::mem::size_of_val(self.child_ids.as_ref())
             + std::mem::size_of_val(self.names.as_ref())
-            + std::mem::size_of_val(self.locators.as_ref());
+            + std::mem::size_of_val(self.locators.as_ref())
+            + self.topology_storage_bytes();
         let name_bytes: usize = self.names.iter().map(String::len).sum();
         let loc_bytes: usize = self
             .locators

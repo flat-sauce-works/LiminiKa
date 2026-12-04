@@ -675,7 +675,7 @@ impl GroundedCorpus {
         let mut k_in = KernelInput::empty();
         k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0, 0);
         k_in.load_sample_q15 = vram_load_q15;
-        let epoch_low = self.state.epoch_id.wrapping_add(1) as u16;
+        let epoch_low = self.state.epoch_id.next().low16();
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -686,7 +686,7 @@ impl GroundedCorpus {
             deficit_q7: 0,
             confidence_q7: Q7_MAX,
             obs_flags: 0,
-            age_epochs: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
             source_epoch_low16: epoch_low,
         };
         k_in.observations[PORT_USER_INPUT] = PortObservation {
@@ -706,7 +706,7 @@ impl GroundedCorpus {
                 coh_q7.max(nov_q7).max(1)
             },
             obs_flags: 0,
-            age_epochs: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
             source_epoch_low16: epoch_low,
         };
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
@@ -720,7 +720,7 @@ impl GroundedCorpus {
                 deficit_q7: 0,
                 confidence_q7: coh_q7.max(16),
                 obs_flags: 0,
-                age_epochs: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: epoch_low,
             };
             k_in.lane_scores_q7[LANE_MEMORY_STEER] = coh_q7.saturating_add(64).min(Q7_MAX);
@@ -736,7 +736,7 @@ impl GroundedCorpus {
                 deficit_q7: 0,
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
-                age_epochs: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: epoch_low,
             };
             k_in.lane_scores_q7[LANE_GUARD_CONTAIN] = Q7_MAX;

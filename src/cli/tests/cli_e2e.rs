@@ -163,14 +163,12 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         assert!(ver_sha_out.contains("trust=ContentHashVerified"));
         assert!(ver_sha_out.contains("hash=sha256"));
 
-        // 5. Pack with BLAKE3 + Ed25519 signature and verify with matching & wrong pubkeys.
+        // 5. Pack with default hash (BLAKE3) + Ed25519 signature and verify with matching & wrong keys.
         let mut pack_args = vec![
             "pack",
             lmnk_str,
             "--out",
             pkg_b3.to_str().unwrap(),
-            "--hash",
-            "blake3",
             "--sign-key",
             secret_key.to_str().unwrap(),
         ];

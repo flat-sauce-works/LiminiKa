@@ -20,9 +20,9 @@ use liminika_adapter::llm::{
 };
 use liminika_cli::{GPU_VRAM_DELTA_BYTES, LlmSlotCache, PagedLlmRuntime, RuntimeBridgeError};
 use liminika_host::{
-    AtlasBlueprint, EquilibriumStore, ExecutorSlotId, HostTelemetrySource, IntegrityPolicy,
-    PageLocator, PageManager, PagedStepRequest, PersistenceMode, SpaceBlueprint, SpaceId,
-    default_host_bounds, default_host_resonance,
+    AtlasBlueprint, EquilibriumStore, EvaporationUnitSec, ExecutorSlotId, HostTelemetrySource,
+    IntegrityPolicy, PageLocator, PageManager, PagedStepRequest, PersistenceMode, SpaceBlueprint,
+    SpaceId, WallClockSec, default_host_bounds, default_host_resonance,
 };
 use liminika_kernel::{
     KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
@@ -30,8 +30,8 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_ZOOM,
 };
 use liminika_liminal::{
-    LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -178,7 +178,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        evaporation_unit_sec: Some(3600),
+        evaporation_unit_sec: Some(EvaporationUnitSec::new(3600)),
     });
 
     // Indices 1..=4: 4 branch hubs attached to root ports 1..=4.
@@ -199,7 +199,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            evaporation_unit_sec: Some(1800),
+            evaporation_unit_sec: Some(EvaporationUnitSec::new(1800)),
         });
     }
 
@@ -224,7 +224,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(next_idx as u32)),
-                evaporation_unit_sec: Some(600),
+                evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
             });
             next_idx += 1;
         }
@@ -245,8 +245,8 @@ fn calm_kernel_input(query_sig: u32) -> KernelInput {
         deficit_q7: 0,
         confidence_q7: 120,
         obs_flags: 0,
-        age_epochs: 0,
-        source_epoch_low16: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
     };
     input.scope = ScopeFrame::new(1, 1, 0, 0);
     input
@@ -294,8 +294,14 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
         PersistenceMode::Ephemeral,
         IntegrityPolicy::AllowUnsigned,
     );
-    let pager = PageManager::from_blueprint(&blueprint, store, None, lru_cap, 3600)
-        .expect("build 32-space pager");
+    let pager = PageManager::from_blueprint(
+        &blueprint,
+        store,
+        None,
+        lru_cap,
+        EvaporationUnitSec::new(3600),
+    )
+    .expect("build 32-space pager");
     let mut llm_cache =
         LlmSlotCache::new(&cache_dir, expected_fp, LlmBridgeConfig::default(), lru_cap);
 
@@ -343,7 +349,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
             query_sig: space_sig(5),
             telemetry: &telemetry,
             hop_budget: &mut budget,
-            now_unix_sec: 1_700_000_000,
+            now_unix_sec: WallClockSec::new(1_700_000_000),
         })
         .expect("initial step on leaf 5");
     assert_eq!(init_step.gpu_vram_delta_bytes, 0);
@@ -379,7 +385,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
                 query_sig: qsig,
                 telemetry: &telemetry,
                 hop_budget: &mut hop_budget,
-                now_unix_sec: 1_700_000_100 + u64::from(idx),
+                now_unix_sec: WallClockSec::new(1_700_000_100 + u64::from(idx)),
             })
             .expect("paged step must succeed");
 
@@ -422,7 +428,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
             query_sig: space_sig(5),
             telemetry: &telemetry,
             hop_budget: &mut reload_budget,
-            now_unix_sec: 1_700_000_500,
+            now_unix_sec: WallClockSec::new(1_700_000_500),
         })
         .expect("re-expand leaf 5 from SSD .lmnkc");
     assert_eq!(reloaded_step.gpu_vram_delta_bytes, 0);
@@ -482,7 +488,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
             query_sig: space_sig(10),
             telemetry: &telemetry,
             hop_budget: &mut bad_budget,
-            now_unix_sec: 1_700_000_600,
+            now_unix_sec: WallClockSec::new(1_700_000_600),
         })
         .expect_err("foreign model .lmnkc must fail closed");
 
@@ -552,7 +558,9 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         PersistenceMode::Ephemeral,
         IntegrityPolicy::AllowUnsigned,
     );
-    let pager = PageManager::from_blueprint(&bp, store, None, lru_cap, 3600).expect("build pager");
+    let pager =
+        PageManager::from_blueprint(&bp, store, None, lru_cap, EvaporationUnitSec::new(3600))
+            .expect("build pager");
     let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
     for idx in 0..32u32 {
         let slot = ExecutorSlotId(idx);
@@ -575,7 +583,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
             query_sig: shared_b0_b1,
             telemetry: &telemetry,
             hop_budget: &mut budget1,
-            now_unix_sec: 1_700_010_000,
+            now_unix_sec: WallClockSec::new(1_700_010_000),
         })
         .expect("multihop turn 1");
     assert!(
@@ -598,7 +606,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
             query_sig: shared_b2_b3,
             telemetry: &telemetry,
             hop_budget: &mut budget2,
-            now_unix_sec: 1_700_010_010,
+            now_unix_sec: WallClockSec::new(1_700_010_010),
         })
         .expect("multihop turn 2");
     assert!(

@@ -9,14 +9,15 @@ use core::mem::{align_of, size_of};
 use crate::axiom::Lacuna;
 use crate::invariants::{
     ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
-    LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, LOW16_MASK, MAX_PORTS, NESTING_FANOUT,
-    POD_SIZE_SCOPE_FRAME, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_SPACE,
-    PORT_OBS_FLAG_FAULT, PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_VETOED, PULSE_FLAG_OBSERVED,
-    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_SEAM_ACTIVE, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
+    LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT,
+    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_VETOED, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_SEAM_ACTIVE, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SCOPE_FLAG_STRICT_READ_WRITE,
+    SCOPE_KNOWN_FLAGS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
+use crate::time::{AgeEpochs, EpochLow16};
 
 /// Portable 8-byte (`#[repr(C)]`, zero implicit padding) runtime scope coordinate specifying
 /// focal port(s) and directed read/write masks across a 16-port space.
@@ -133,9 +134,9 @@ pub struct PortObservation {
     /// Bitwise OR of `PORT_OBS_FLAG_*` provenance and fault indicators.
     pub obs_flags: u8,
     /// Saturating logical age in steps since emission (`0..=255`).
-    pub age_epochs: u8,
+    pub age_epochs: AgeEpochs,
     /// Low 16 bits of the emitting logical epoch identifier.
-    pub source_epoch_low16: u16,
+    pub source_epoch_low16: EpochLow16,
 }
 
 impl PortObservation {
@@ -153,8 +154,8 @@ impl PortObservation {
             deficit_q7: 0,
             confidence_q7: 0,
             obs_flags: 0,
-            age_epochs: 0,
-            source_epoch_low16: 0,
+            age_epochs: AgeEpochs::ZERO,
+            source_epoch_low16: EpochLow16::ZERO,
         }
     }
 
@@ -190,7 +191,7 @@ impl PortObservation {
     pub const fn from_cross_space_pulse(
         pulse: &BoundaryPulse,
         emitted_tags: PolicyTag,
-        age_epochs: u8,
+        age_epochs: AgeEpochs,
     ) -> Self {
         let has_fault = pulse.is_fault();
         let is_observed = (pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0;
@@ -232,7 +233,7 @@ impl PortObservation {
             },
             obs_flags,
             age_epochs,
-            source_epoch_low16: (pulse.epoch_id & LOW16_MASK) as u16,
+            source_epoch_low16: pulse.epoch_id.low16(),
         }
     }
 }
@@ -279,7 +280,7 @@ mod tests {
     #[test]
     fn cross_space_folding_preserves_locality_sig_and_strips_privileges() {
         let mut pulse = BoundaryPulse::zeroed();
-        pulse.epoch_id = 0x0001_002A;
+        pulse.epoch_id = crate::time::LogicalEpoch::new(0x0001_002A);
         pulse.locality_sig = 0xA1B2_C3D4;
         pulse.confidence_q7 = 112;
         pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
@@ -291,7 +292,7 @@ mod tests {
                 | POLICY_TAG_APPROVAL_GATE
                 | POLICY_TAG_PINNED_GUARD,
         );
-        let obs = PortObservation::from_cross_space_pulse(&pulse, emitted, 2);
+        let obs = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::new(2));
         assert_eq!(obs.lacuna(), Lacuna::Exterior);
         assert_eq!(obs.locality_sig, 0xA1B2_C3D4);
         assert_eq!(
@@ -299,11 +300,11 @@ mod tests {
             POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY
         );
         assert_eq!(obs.restrict_mask, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
-        assert_eq!(obs.source_epoch_low16, 0x002A);
+        assert_eq!(obs.source_epoch_low16, EpochLow16::new(0x002A));
 
         pulse.taint_restrict_mask |= RESTRICT_PINNED;
         pulse.pulse_flags |= PULSE_FLAG_FAULT;
-        let fault = PortObservation::from_cross_space_pulse(&pulse, emitted, 0);
+        let fault = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::ZERO);
         assert_eq!(fault.lacuna(), Lacuna::Undefined);
         assert!(fault.is_fault());
         assert_eq!(fault.confidence_q7, 0);

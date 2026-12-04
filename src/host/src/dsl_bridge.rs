@@ -24,6 +24,7 @@ use liminika_liminal::{
 
 use crate::atlas::{AtlasBlueprint, AtlasError, PageLocator, SpaceBlueprint, TopologyAtlas};
 use crate::telemetry::HOST_BOUND_AXES;
+use crate::time::EvaporationUnitSec;
 
 /// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning knobs.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
@@ -188,7 +189,7 @@ pub fn compile_dsl_to_blueprint(
                 state_rel: sp.state_path.clone(),
             },
             executor_slot: None,
-            evaporation_unit_sec: sp.evaporation_unit_sec,
+            evaporation_unit_sec: sp.evaporation_unit_sec.map(EvaporationUnitSec::new),
         });
     }
 
