@@ -7,23 +7,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 publish = false
+description = "Thin v0.7 CLI dispatcher and ExecutorSlotId-to-LlmSlot runtime bridge"
+
+[lib]
+name = "liminika_cli"
+path = "src/lib.rs"
 
 [[bin]]
 name = "liminika"
 path = "src/main.rs"
 
-[features]
-default = []
-
 [dependencies]
-liminika-adapter = { path = "../adapter" }
-liminika-core = { path = "../core" }
-liminika-dsl = { path = "../dsl" }
+liminika-adapter = { version = "0.7.0", path = "../adapter" }
+liminika-core = { version = "0.7.0", path = "../core" }
+liminika-dsl = { version = "0.7.0", path = "../dsl" }
+liminika-host = { version = "0.7.0", path = "../host" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
 
 [lints]
 workspace = true
-
-[[test]]
-name = "fuzz_regression"
-path = "../../tests/integration/fuzz_regression.rs"

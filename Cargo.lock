@@ -227,6 +227,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "liminika-cli"
+version = "0.7.0"
+dependencies = [
+ "liminika-adapter",
+ "liminika-core",
+ "liminika-dsl",
+ "liminika-host",
+ "liminika-kernel",
+ "liminika-liminal",
+]
+
+[[package]]
 name = "liminika-core"
 version = "0.7.0"
 dependencies = [

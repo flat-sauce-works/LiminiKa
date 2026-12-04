@@ -9,6 +9,7 @@ members = [
   "src/dsl",
   "src/host",
   "src/adapter",
+  "src/cli",
   "xtask",
 ]
 default-members = [
@@ -18,9 +19,9 @@ default-members = [
   "src/dsl",
   "src/host",
   "src/adapter",
+  "src/cli",
 ]
 exclude = [
-  "src/cli",
   "fuzz",
   "examples/candle_eval",
 ]
