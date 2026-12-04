@@ -28,8 +28,8 @@ use std::time::Instant;
 use candle_core::Device;
 use liminika_adapter::llm::{
     BakeConfig, FNV1A64_OFFSET, LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome,
-    PrebakeArtifact, PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, active_layers_mask,
-    bake_from_probes, composed_vector_phase_deltas_rad, cosine_similarity,
+    PrebakeArtifact, PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode,
+    active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad, cosine_similarity,
     default_startup_prior_probes, fnv1a64_update,
 };
 use liminika_core::ContainerView;
@@ -55,7 +55,7 @@ struct CliOptions {
 
 fn parse_cli(repo_root: &Path) -> Result<CliOptions, String> {
     let mut opts = CliOptions {
-        cache_path: repo_root.join("target").join("v07_prebake_cache.lmnkc"),
+        cache_path: repo_root.join("target").join("v07_prebake_phi4.lmnkc"),
         rebuild_cache: false,
         run_audit: false,
         run_ab_test: false,
@@ -206,9 +206,10 @@ fn load_or_bake_prebake(
 
     let bake_cfg = BakeConfig {
         cka_target_layers: 4,
-        prior_rank: 3,
+        prior_rank: 8,
         steer_max_rad: STEER_MAX_RAD,
         sig_policy: SigMatchPolicy::HAMMING_3B,
+        simhash_mode: SimHashMode::AlignedRademacher,
     };
     let artifact = bake_from_probes(&per_layer_probes, &probes, expected_fp, geom, bake_cfg)
         .ok_or("failed to bake PrebakeArtifact")?;

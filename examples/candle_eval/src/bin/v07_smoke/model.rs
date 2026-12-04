@@ -77,6 +77,7 @@ impl GpuSteer {
 
     /// Applies the steering rotation to a full `[1, heads, seq, head_dim]` tensor (rotary channels
     /// only; pass-through channels are untouched). Used by the numerical parity harness.
+    #[allow(dead_code)]
     pub fn apply_to_q(&self, q: &Tensor) -> CResult<Tensor> {
         let half = ROTARY_DIM / 2;
         let x1 = q.narrow(D::Minus1, 0, half)?;
@@ -167,6 +168,10 @@ pub struct Phi4MiniGguf {
     device: Device,
 }
 
+/// Return type of [`Phi4MiniGguf::generate_greedy_with_offset`].
+#[allow(dead_code)]
+pub type GenWithLogitsResult = Result<(GenReport, Option<Vec<f32>>), Box<dyn std::error::Error>>;
+
 /// Deterministic greedy generation report.
 pub struct GenReport {
     pub text: String,
@@ -244,6 +249,7 @@ impl Phi4MiniGguf {
         &self.device
     }
 
+    #[allow(dead_code)]
     pub fn rope(&self) -> &RotaryTable {
         &self.rope
     }
@@ -338,15 +344,26 @@ impl Phi4MiniGguf {
         Ok(captured)
     }
 
-    /// Runs one autoregressive step (prefill or single-token decode). Steering rotations are applied
-    /// entirely on-device on `steer_layer_mask` layers (zero host transfers).
-    pub fn forward_step(
+    /// Current cached KV sequence length (`0` when empty).
+    #[allow(dead_code)]
+    pub fn kv_len(&self) -> usize {
+        self.layers
+            .first()
+            .and_then(|l| l.kv_cache.as_ref())
+            .and_then(|(k, _)| k.dim(2).ok())
+            .unwrap_or(0)
+    }
+
+    /// Runs one autoregressive step (prefill or single-token decode), optionally returning the
+    /// full `f32` logit vector of the last position (for exact KL / delta-log-prob benchmarks).
+    pub fn forward_step_with_logits(
         &mut self,
         tokens: &[u32],
         offset: usize,
         steer: Option<&GpuSteer>,
         steer_layer_mask: u64,
-    ) -> CResult<u32> {
+        capture_logits: bool,
+    ) -> CResult<(u32, Option<Vec<f32>>)> {
         let seq_len = tokens.len();
         let ids_cpu = Tensor::new(tokens, &Device::Cpu)?.unsqueeze(0)?;
         let mut h = self.embed_cpu.forward(&ids_cpu)?.to_device(&self.device)?;
@@ -422,32 +439,67 @@ impl Phi4MiniGguf {
 
         let last_h = h.i((0, seq_len - 1, ..))?.unsqueeze(0)?;
         let norm_last = self.output_norm.forward(&last_h)?;
-        let logits = self.lm_head.forward(&norm_last)?.squeeze(0)?;
-        let next_tok = logits.to_dtype(DType::F32)?.argmax(0)?.to_scalar::<u32>()?;
-        Ok(next_tok)
+        let logits_f32 = self
+            .lm_head
+            .forward(&norm_last)?
+            .squeeze(0)?
+            .to_dtype(DType::F32)?;
+        let next_tok = logits_f32.argmax(0)?.to_scalar::<u32>()?;
+        let captured = if capture_logits {
+            Some(logits_f32.to_vec1::<f32>()?)
+        } else {
+            None
+        };
+        Ok((next_tok, captured))
     }
 
-    /// Deterministic greedy decoding (argmax) with identical inputs across experimental arms.
-    pub fn generate_greedy(
+    /// Runs one autoregressive step (prefill or single-token decode). Steering rotations are applied
+    /// entirely on-device on `steer_layer_mask` layers (zero host transfers).
+    pub fn forward_step(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        steer: Option<&GpuSteer>,
+        steer_layer_mask: u64,
+    ) -> CResult<u32> {
+        Ok(self
+            .forward_step_with_logits(tokens, offset, steer, steer_layer_mask, false)?
+            .0)
+    }
+
+    /// Deterministic greedy decoding starting at `offset` (preserving persistent KV cache when
+    /// `offset > 0`), optionally capturing first-prefill logits for exact KL / `delta_log_prob`.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn generate_greedy_with_offset(
         &mut self,
         tokenizer: &Tokenizer,
         prompt: &str,
+        offset: usize,
         steer: Option<&GpuSteer>,
         steer_layer_mask: u64,
         max_tokens: usize,
-    ) -> Result<GenReport, Box<dyn std::error::Error>> {
-        self.clear_kv_cache();
+        capture_first_logits: bool,
+    ) -> GenWithLogitsResult {
+        if offset == 0 {
+            self.clear_kv_cache();
+        }
         let enc = tokenizer
             .encode(prompt, false)
             .map_err(|e| format!("tokenize failed: {e}"))?;
         let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
 
         let t_start = Instant::now();
-        let mut next_tok = self.forward_step(&prompt_ids, 0, steer, steer_layer_mask)?;
+        let (mut next_tok, first_logits) = self.forward_step_with_logits(
+            &prompt_ids,
+            offset,
+            steer,
+            steer_layer_mask,
+            capture_first_logits,
+        )?;
         let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut generated = Vec::with_capacity(max_tokens);
-        let mut pos = prompt_ids.len();
+        let mut pos = offset + prompt_ids.len();
         let t_decode = Instant::now();
         while generated.len() < max_tokens && next_tok != EOS_END && next_tok != EOS_EOT {
             generated.push(next_tok);
@@ -456,6 +508,11 @@ impl Phi4MiniGguf {
             }
             next_tok = self.forward_step(&[next_tok], pos, steer, steer_layer_mask)?;
             pos += 1;
+        }
+        // In persistent-KV multi-turn mode, append `<|end|>` to KV so the next turn sees a clean
+        // turn boundary identical to `v0.6.0`'s `multi_turn.rs`.
+        if offset > 0 || self.kv_len() > 0 {
+            let _ = self.forward_step(&[EOS_END], pos, None, 0);
         }
         let decode_s = t_decode.elapsed().as_secs_f64();
         let decode_toks = generated.len().saturating_sub(1);
@@ -467,12 +524,38 @@ impl Phi4MiniGguf {
         let text = tokenizer
             .decode(&generated, true)
             .map_err(|e| format!("decode failed: {e}"))?;
-        Ok(GenReport {
-            text,
-            token_ids: generated,
-            ttft_ms,
-            tok_per_s,
-        })
+        Ok((
+            GenReport {
+                text,
+                token_ids: generated,
+                ttft_ms,
+                tok_per_s,
+            },
+            first_logits,
+        ))
+    }
+
+    /// Deterministic greedy decoding (argmax) with identical inputs across experimental arms.
+    #[allow(dead_code)]
+    pub fn generate_greedy(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt: &str,
+        steer: Option<&GpuSteer>,
+        steer_layer_mask: u64,
+        max_tokens: usize,
+    ) -> Result<GenReport, Box<dyn std::error::Error>> {
+        self.clear_kv_cache();
+        let (rep, _) = self.generate_greedy_with_offset(
+            tokenizer,
+            prompt,
+            0,
+            steer,
+            steer_layer_mask,
+            max_tokens,
+            false,
+        )?;
+        Ok(rep)
     }
 }
 
@@ -496,6 +579,12 @@ fn build_causal_mask(seq_len: usize, offset: usize, dev: &Device) -> CResult<Ten
         }
     }
     Tensor::from_vec(data, (1, 1, seq_len, total), dev)
+}
+
+/// Formats a Phi-4 follow-up turn appended onto an active persistent KV cache.
+#[allow(dead_code)]
+pub fn format_phi4_followup(user: &str) -> String {
+    format!("<|user|>{user}<|end|><|assistant|>")
 }
 
 /// Formats a Phi-4 chat prompt (`<|system|>`, `<|user|>`, `<|assistant|>`).

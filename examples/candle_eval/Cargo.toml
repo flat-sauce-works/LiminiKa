@@ -35,6 +35,10 @@ path = "src/main.rs"
 name = "v07_smoke"
 path = "src/bin/v07_smoke.rs"
 
+[[bin]]
+name = "v07_bench"
+path = "src/bin/v07_bench.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"

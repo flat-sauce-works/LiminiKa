@@ -7,11 +7,14 @@
 //!    plus continuous-turn `TraceBank` / `HorizonMap` live behavior.
 //! 3. Turn 3A deterministic greedy A/B/C controlled study isolating repetition causes.
 
+use std::time::Instant;
+
 use candle_core::{DType, Tensor};
 use liminika_adapter::llm::{
     LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
-    SigMatchPolicy, apply_composed_vector_rope_steering, composed_vector_phase_deltas_rad,
-    cosine_similarity,
+    SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_composed_vector_rope_steering,
+    build_orthogonal_simhash_axes, composed_vector_phase_deltas_rad, cosine_similarity,
+    pack_axes_to_rademacher_signs,
 };
 use liminika_core::ComposedVector64;
 use tokenizers::Tokenizer;
@@ -211,85 +214,223 @@ pub fn run_simhash_16slot_audit(
     artifact: &PrebakeArtifact,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
-    println!("[TASK 3A] 16-Slot Multi-Memory SimHash Collision Audit (Phi-4-mini Q4_K)");
+    println!("[TASK 1] 3-Way SimHash Hyperplane Comparison & 16-Slot Audit (Phi-4-mini)");
     println!("========================================================================");
 
     let dim = artifact.fingerprint.activation_dim as usize;
-    let simhash = RademacherSimHash::new(dim, artifact.simhash_seed)
-        .ok_or("failed to init RademacherSimHash")?;
+    let ortho_axes =
+        build_orthogonal_simhash_axes(&artifact.neutral_refs, dim, artifact.simhash_seed)
+            .ok_or("failed to build orthogonal axes")?;
+    let aligned_signs =
+        pack_axes_to_rademacher_signs(&ortho_axes, dim).ok_or("failed to pack aligned signs")?;
+
+    let projections = [
+        (
+            "1. Random Rademacher (+-1)",
+            SimHashProjection::RandomRademacher {
+                seed: artifact.simhash_seed,
+            },
+        ),
+        (
+            "2. Aligned Rademacher (sign(PCA) +-1)",
+            SimHashProjection::AlignedRademacher {
+                packed_signs: aligned_signs,
+            },
+        ),
+        (
+            "3. Continuous Orthogonal (f32 axes)",
+            SimHashProjection::ContinuousOrthogonal { axes: ortho_axes },
+        ),
+    ];
 
     let mut mem_q = Vec::with_capacity(16);
     let mut mem_res = Vec::with_capacity(16);
-    let mut mem_sig = Vec::with_capacity(16);
     for prompt in &AUDIT_MEMORIES {
         let q = extract_pooled_prompt(model, tokenizer, prompt, artifact.layer_mask)?;
         let (res, _) = artifact.base_prior.residualize(&q);
-        let sig = simhash.encode(&res);
         mem_q.push(q);
         mem_res.push(res);
-        mem_sig.push(sig);
     }
 
     let mut pos_q = Vec::with_capacity(16);
     let mut pos_res = Vec::with_capacity(16);
-    let mut pos_sig = Vec::with_capacity(16);
     for prompt in &AUDIT_POSITIVES {
         let q = extract_pooled_prompt(model, tokenizer, prompt, artifact.layer_mask)?;
         let (res, _) = artifact.base_prior.residualize(&q);
-        let sig = simhash.encode(&res);
         pos_q.push(q);
         pos_res.push(res);
-        pos_sig.push(sig);
     }
 
     let mut neg_q = Vec::with_capacity(16);
     let mut neg_res = Vec::with_capacity(16);
-    let mut neg_sig = Vec::with_capacity(16);
     for prompt in &AUDIT_NEGATIVES {
         let q = extract_pooled_prompt(model, tokenizer, prompt, artifact.layer_mask)?;
         let (res, _) = artifact.base_prior.residualize(&q);
-        let sig = simhash.encode(&res);
         neg_q.push(q);
         neg_res.push(res);
-        neg_sig.push(sig);
     }
 
-    // Print summary distribution of true-positive vs negative cosines and 32-bit Hamming distances.
     let mut pos_cos_sum = 0.0_f64;
-    let mut pos_h_sum = 0.0_f64;
+    let mut neg_max_cos_sum = 0.0_f64;
+    let mut cross_mem_cos_max = -1.0_f32;
+    let mut cross_mem_above_hi = 0usize;
     for i in 0..16 {
         pos_cos_sum += f64::from(cosine_similarity(&pos_res[i], &mem_res[i]));
-        pos_h_sum += f64::from(RademacherSimHash::hamming_distance(pos_sig[i], mem_sig[i]));
-    }
-    let mut neg_max_cos_sum = 0.0_f64;
-    let mut neg_min_h_sum = 0.0_f64;
-    for i in 0..16 {
         let max_c = mem_res
             .iter()
             .map(|m| cosine_similarity(&neg_res[i], m))
             .fold(-1.0_f32, f32::max);
-        let min_h = mem_sig
-            .iter()
-            .map(|&s| RademacherSimHash::hamming_distance(neg_sig[i], s))
-            .min()
-            .unwrap_or(32);
         neg_max_cos_sum += f64::from(max_c);
-        neg_min_h_sum += f64::from(min_h);
+        for j in (i + 1)..16 {
+            let cm = cosine_similarity(&mem_res[i], &mem_res[j]);
+            if cm > cross_mem_cos_max {
+                cross_mem_cos_max = cm;
+            }
+            if cm > artifact.envelope.calibrated_min_coherence {
+                cross_mem_above_hi += 1;
+            }
+        }
     }
     println!(
-        "Activation geometry (n=16 domains, null calibrated_min_coherence={:.4}):",
-        artifact.envelope.calibrated_min_coherence
+        "Prebake v2 Activation Geometry (probes={}, prior_rank={}, null_min_coh={:.4}, null_max_unexp={:.4}):",
+        artifact.base_prior.sample_count,
+        artifact.base_prior.common_basis.len(),
+        artifact.envelope.calibrated_min_coherence,
+        artifact.envelope.calibrated_max_unexplained
     );
     println!(
-        "  Matched Positives (16 pairs): mean_cos={:.4}, mean_hamming={:.2}/32",
+        "  Matched Positives (16 pairs): mean_cos={:.4} | Unrelated Negs (16x16): mean_max_cos={:.4} | Cross-Memory max_cos={:.4} (pairs>hi={}/120)",
         pos_cos_sum / 16.0,
-        pos_h_sum / 16.0
-    );
-    println!(
-        "  Unrelated Negatives (16 x 16): mean_max_cos={:.4}, mean_min_hamming={:.2}/32",
         neg_max_cos_sum / 16.0,
-        neg_min_h_sum / 16.0
+        cross_mem_cos_max,
+        cross_mem_above_hi
     );
+
+    println!(
+        "\n{:<38} | {:>7} | {:>7} | {:>6} | {:>6} | {:>9} | {:>9} | {:>9} | {:>7}",
+        "SimHash Mode (H<=12 / H<=13 + ExactCos)",
+        "TableKB",
+        "Enc ns",
+        "Pos H",
+        "Neg H",
+        "Rec@1(12)",
+        "Rec@1(13)",
+        "NegFPR",
+        "AvgC(12/13)"
+    );
+    println!("{}", "-".repeat(120));
+
+    let mut active_mem_sig = Vec::new();
+    let mut active_pos_sig = Vec::new();
+    let mut active_neg_sig = Vec::new();
+
+    for (mode_label, proj) in &projections {
+        let enc = SimHashEncoder::from_projection(dim, proj).ok_or("encoder init failed")?;
+        let t_enc = Instant::now();
+        let mut sink = 0u32;
+        for _ in 0..100 {
+            for r in &mem_res {
+                sink ^= enc.encode(r);
+            }
+        }
+        let enc_ns = (t_enc.elapsed().as_nanos() as f64) / 1600.0;
+        let _ = sink;
+
+        let ms: Vec<u32> = mem_res.iter().map(|r| enc.encode(r)).collect();
+        let ps: Vec<u32> = pos_res.iter().map(|r| enc.encode(r)).collect();
+        let ns: Vec<u32> = neg_res.iter().map(|r| enc.encode(r)).collect();
+
+        let mean_pos_h = (0..16)
+            .map(|i| RademacherSimHash::hamming_distance(ps[i], ms[i]) as f64)
+            .sum::<f64>()
+            / 16.0;
+        let mean_neg_min_h = (0..16)
+            .map(|i| {
+                ms.iter()
+                    .map(|&s| RademacherSimHash::hamming_distance(ns[i], s))
+                    .min()
+                    .unwrap_or(32) as f64
+            })
+            .sum::<f64>()
+            / 16.0;
+
+        let eval_h = |max_h: u8| -> (usize, usize, f64) {
+            let pol = SigMatchPolicy {
+                band_mask: 0xFFFF_FFFF,
+                min_bands: 0,
+                max_hamming: max_h,
+            };
+            let mut rec = 0usize;
+            let mut fp = 0usize;
+            let mut cands = 0usize;
+            for i in 0..16 {
+                let mut best: Option<(usize, f32)> = None;
+                for j in 0..16 {
+                    if !pol.accepts(ps[i], ms[j]) {
+                        continue;
+                    }
+                    cands += 1;
+                    let c = cosine_similarity(&pos_res[i], &mem_res[j]);
+                    if artifact.envelope.coherence_excess_z(c) <= 0.0 {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, bc)| c > bc) {
+                        best = Some((j, c));
+                    }
+                }
+                if best.is_some_and(|(idx, _)| idx == i) {
+                    rec += 1;
+                }
+            }
+            for i in 0..16 {
+                let mut hit = false;
+                for j in 0..16 {
+                    if !pol.accepts(ns[i], ms[j]) {
+                        continue;
+                    }
+                    cands += 1;
+                    let c = cosine_similarity(&neg_res[i], &mem_res[j]);
+                    if artifact.envelope.coherence_excess_z(c) > 0.0 {
+                        hit = true;
+                    }
+                }
+                if hit {
+                    fp += 1;
+                }
+            }
+            (rec, fp, (cands as f64) / 32.0)
+        };
+
+        let (rec12, fp12, avg12) = eval_h(12);
+        let (rec13, fp13, avg13) = eval_h(13);
+        println!(
+            "{:<38} | {:>6.1}K | {:>6.0}ns | {:>6.2} | {:>6.2} | {:>2}/16 {:>3.0}% | {:>2}/16 {:>3.0}% | {:>2}/{:>2} ({:>2}%) | {:>4.2}/{:>4.2}",
+            mode_label,
+            (enc.table_bytes() as f64) / 1024.0,
+            enc_ns,
+            mean_pos_h,
+            mean_neg_min_h,
+            rec12,
+            (rec12 as f64) * 100.0 / 16.0,
+            rec13,
+            (rec13 as f64) * 100.0 / 16.0,
+            fp12,
+            fp13,
+            (fp13 as f64) * 100.0 / 16.0,
+            avg12,
+            avg13
+        );
+
+        if enc.mode() == artifact.simhash_projection.mode() {
+            active_mem_sig = ms;
+            active_pos_sig = ps;
+            active_neg_sig = ns;
+        }
+    }
+
+    let mem_sig = active_mem_sig;
+    let pos_sig = active_pos_sig;
+    let neg_sig = active_neg_sig;
 
     let specs = [
         PolicyAuditSpec {
