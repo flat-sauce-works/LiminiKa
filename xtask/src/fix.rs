@@ -82,7 +82,6 @@ const EXCLUDED_DIRS: &[&str] = &[
 
 const BINARY_OR_NON_LF_EXTS: &[&str] = &[
     "lmnkc",
-    "lmnkd",
     "lmnkl",
     "lmnkp",
     "safetensors",
@@ -685,9 +684,9 @@ mod tests {
         assert!(should_skip_rel_path("LICENSE-MIT"));
         assert!(should_skip_rel_path("LICENSE.md"));
         assert!(should_skip_rel_path("containers/foo.lmnkc"));
-        assert!(should_skip_rel_path("data/map.lmnkd"));
         assert!(should_skip_rel_path("local/ov.lmnkl"));
         assert!(should_skip_rel_path("pkg/out.lmnkp"));
+        assert!(!should_skip_rel_path("examples/dsl/demo.lmnk"));
         assert!(should_skip_rel_path("scripts/run.bat"));
         assert!(should_skip_rel_path(".agent/skills/liminika-dev/SKILL.md"));
         assert!(!should_skip_rel_path("xtask/src/fix.rs"));

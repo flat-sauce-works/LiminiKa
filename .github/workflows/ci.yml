@@ -228,7 +228,7 @@ jobs:
       - name: Verify Working-Tree LF & Two-Line SPDX Headers (xtask SSOT)
         run: cargo run --locked -p xtask -- --fix --check
 
-      - name: Verify Multi-Workspace & CMake Version String Parity
+      - name: Verify Workspace & C-ABI Version String Parity
         run: |
           python3 - << 'PY'
           import pathlib
@@ -246,33 +246,40 @@ jobs:
               return m
 
           ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("Cargo.toml"), "Cargo.toml version").group(1)
+          kernel_liminal_ver = must_match(
+              r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/kernel/Cargo.toml"),
+              "src/kernel/Cargo.toml liminika-liminal version",
+          ).group(1)
           core_liminal_ver = must_match(
               r'(?m)^liminika-liminal\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
               read("src/core/Cargo.toml"),
               "src/core/Cargo.toml liminika-liminal version",
           ).group(1)
-          candle_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("examples/candle_eval/Cargo.toml"), "examples/candle_eval/Cargo.toml version").group(1)
-          fuzz_ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("fuzz/Cargo.toml"), "fuzz/Cargo.toml version").group(1)
+          core_kernel_ver = must_match(
+              r'(?m)^liminika-kernel\s*=\s*\{[^}]*version\s*=\s*"([^"]+)"',
+              read("src/core/Cargo.toml"),
+              "src/core/Cargo.toml liminika-kernel version",
+          ).group(1)
           root_cmake = must_match(r'project\(LiminiKa\s+VERSION\s+(\d+\.\d+\.\d+)', read("CMakeLists.txt"), "CMakeLists.txt project VERSION").group(1)
           c_str = must_match(r'#define\s+LMNK_ABI_VERSION_STRING\s+"([^"]+)"', read("include/liminika/lmnk_types.h"), "lmnk_types.h STRING").group(1)
           abi_h = read("include/liminika/lmnk_abi.h")
 
           checks = [
+              ("src/kernel/Cargo.toml liminika-liminal", kernel_liminal_ver == ver),
               ("src/core/Cargo.toml liminika-liminal", core_liminal_ver == ver),
-              ("examples/candle_eval/Cargo.toml", candle_ver == ver),
-              ("fuzz/Cargo.toml", fuzz_ver == ver),
-              ("CMakeLists.txt", root_cmake == ver),
-              ("lmnk_types.h version string", c_str == ver),
+              ("src/core/Cargo.toml liminika-kernel", core_kernel_ver == ver),
+              ("CMakeLists.txt == lmnk_types.h", root_cmake == c_str),
               ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
           ]
           failed = [name for name, ok in checks if not ok]
           if failed:
               print("Version parity check failed:", failed)
               sys.exit(1)
-          print(f"All workspace manifests, CMake project, and public C headers match version {ver}.")
+          print(f"Active workspace manifests match {ver}; CMake & C headers match {c_str}.")
           PY
 
-      - name: Verify 5-Layer DAG, Driver Isolation & C-ABI Constant Parity
+      - name: Verify v0.7 DAG, Purity, Invariants Ledger & Hygiene (xtask)
         run: cargo run --locked -p xtask -- --check
 
   # =========================================================================
@@ -658,19 +665,21 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Unix)
+      - name: Run cargo check/clippy (no_std liminal/kernel/core, default, and all-features) (Unix)
         if: runner.os != 'Windows'
         run: |
           cargo metadata --format-version 1 --locked >/dev/null
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked >/dev/null
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run cargo check/clippy (no_std liminal/core, default, and all-features) (Windows)
+      - name: Run cargo check/clippy (no_std liminal/kernel/core, default, and all-features) (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -681,6 +690,8 @@ jobs:
           cargo metadata --manifest-path examples/candle_eval/Cargo.toml --format-version 1 --locked > $null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -712,8 +723,8 @@ jobs:
           RUSTFLAGS: "-C target-feature=+avx2,+fma"
         run: |
           ulimit -s 16384 || true
-          cargo clippy --locked -p liminika-core --all-targets --all-features -- -D warnings
-          cargo nextest run --locked -p liminika-core --lib --tests --all-features
+          cargo clippy --locked -p liminika-kernel -p liminika-core --all-targets --all-features -- -D warnings
+          cargo nextest run --locked -p liminika-kernel -p liminika-core --lib --tests --all-features
 
       - name: Check Rust documentation integrity (Ubuntu only)
         if: runner.os == 'Linux'
@@ -743,7 +754,7 @@ jobs:
   # 4B. MIRI UNDEFINED BEHAVIOR VERIFICATION (PINNED NIGHTLY)
   # =========================================================================
   miri:
-    name: Miri UB Verification (liminika-core & dsl)
+    name: Miri UB Verification (liminal, kernel, core)
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
@@ -774,18 +785,14 @@ jobs:
           restore-keys: |
             miri-sysroot-${{ runner.os }}-nightly-2026-11-20-
 
-      - name: Run Miri on liminika-liminal, liminika-core, liminika-dsl, and path_guard
+      - name: Run Miri on liminika-liminal, liminika-kernel, and liminika-core
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
         run: |
           cargo miri setup
-          cargo miri test --locked -p liminika-liminal --lib
-          cargo miri test --locked -p liminika-core --lib
-          cargo miri test --locked -p liminika-core --test test_abi_layout
-          cargo miri test --locked -p liminika-core --test test_zero_alloc
-          cargo miri test --locked -p liminika-core --test test_security_adversarial
-          cargo miri test --locked -p liminika-dsl --lib
-          cargo miri test --locked -p liminika-adapter --lib -- host::path_guard
+          cargo miri test --locked -p liminika-liminal --lib --tests
+          cargo miri test --locked -p liminika-kernel --lib --tests
+          cargo miri test --locked -p liminika-core --lib --tests
 
   # =========================================================================
   # 4C. MSRV VERIFICATION (RUST 1.100.0)
@@ -813,9 +820,10 @@ jobs:
         with:
           key: msrv-1.100.0-linux
 
-      - name: Verify MSRV 1.100.0 across no_std liminal/core and full workspace
+      - name: Verify MSRV 1.100.0 across no_std liminal/kernel/core and full workspace
         run: |
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features

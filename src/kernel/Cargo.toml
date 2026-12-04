@@ -19,7 +19,7 @@ name = "liminika_kernel"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-liminal = { path = "../liminal" }
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
 
 [lints]
 workspace = true

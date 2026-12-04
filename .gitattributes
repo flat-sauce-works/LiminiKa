@@ -8,9 +8,8 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
-# Binary containers, model weights, shaders, and images
+# Binary containers (universal 4-extension model: .lmnk is UTF-8 text), weights, shaders, images
 *.lmnkc binary
-*.lmnkd binary
 *.lmnkl binary
 *.lmnkp binary
 *.safetensors binary

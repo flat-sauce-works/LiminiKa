@@ -138,8 +138,11 @@ datasets/*
 !datasets/.gitkeep
 
 # -----------------------------------------------------------------------------
-# LiminiKa Runtime State & Binary Containers
+# LiminiKa Runtime State & Binary Containers (Universal 4-Extension Model)
 # -----------------------------------------------------------------------------
+# Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
+# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package)
+*.lmnkl
 *.lmnkc
 *.lmnkp
 *.sta

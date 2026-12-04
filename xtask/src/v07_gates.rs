@@ -165,6 +165,7 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
 /// - `src/liminal`: 0 dependencies
 /// - `src/kernel`: `liminika-liminal` only
 /// - `src/core`: `liminika-liminal` and `liminika-kernel` only
+/// - `src/adapter`: `liminika-liminal`, `liminika-kernel`, and `liminika-core` only
 /// - `xtask`: 0 dependencies
 pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
@@ -945,7 +946,8 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Runs the full `v0.7` verification suite across active crates (`liminal`, `kernel`, `core`, `xtask`).
+/// Runs the full `v0.7` verification suite across active crates (`liminal`, `kernel`, `core`,
+/// `adapter`, `xtask`).
 pub fn run_v07_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     violations.extend(check_lockfile_zero_external_deps(repo_root));
