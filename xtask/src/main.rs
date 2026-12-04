@@ -195,16 +195,26 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
-    if args.mermaid_workspace
-        && let Err(e) = emit_diagram(
-            &v07_gates::render_v07_mermaid_workspace(),
+    if args.mermaid_workspace {
+        let is_markdown = args
+            .output
+            .as_deref()
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        let rendered = if is_markdown {
+            v07_gates::render_v07_architecture_map_md(&root)
+        } else {
+            v07_gates::render_v07_mermaid_workspace(&root)
+        };
+        if let Err(e) = emit_diagram(
+            &rendered,
             args.output.as_deref(),
             "workspace Mermaid diagram",
             printed_any,
-        )
-    {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
     }
 
     exit_code

@@ -6,7 +6,7 @@
 //! isolation, unconditional `#![forbid(unsafe_code)]` across all active crates, clearance grant
 //! confinement, and file-hygiene gates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -21,6 +21,7 @@ pub const ACTIVE_V07_CRATES: &[&str] = &[
     "src/liminal",
     "src/kernel",
     "src/core",
+    "src/host",
     "src/adapter",
     "xtask",
 ];
@@ -28,11 +29,35 @@ pub const ACTIVE_V07_CRATES: &[&str] = &[
 /// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
 pub const PURE_NO_STD_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core"];
 
-/// Domain-isolated `std` adapter crates (`Lv.3`, zero `unsafe`, LLM/host strict separation).
+/// Domain-agnostic non-LLM host crates (`Lv.3`, `std`, audited crypto allowlist only, 0 LLM deps).
+pub const HOST_CRATES: &[&str] = &["src/host"];
+
+/// Domain-isolated `std` adapter crates (`Lv.3`, zero `unsafe`, zero external deps).
 pub const ADAPTER_CRATES: &[&str] = &["src/adapter"];
 
 /// Crates requiring `#![forbid(unsafe_code)]` unconditionally (`Lv.0`..`Lv.3`).
-pub const FORBID_UNSAFE_CRATES: &[&str] = &["src/liminal", "src/kernel", "src/core", "src/adapter"];
+pub const FORBID_UNSAFE_CRATES: &[&str] = &[
+    "src/liminal",
+    "src/kernel",
+    "src/core",
+    "src/host",
+    "src/adapter",
+];
+
+/// Workspace crates required to maintain strictly zero external dependencies in `Cargo.lock`.
+pub const ZERO_EXTERNAL_DEP_PACKAGES: &[&str] = &[
+    "liminika-liminal",
+    "liminika-kernel",
+    "liminika-core",
+    "liminika-adapter",
+    "xtask",
+];
+
+/// Audited permissive external cryptographic crates permitted exclusively in `liminika-host`.
+pub const ALLOWED_HOST_EXTERNAL_DEPS: &[&str] = &["ed25519-dalek", "getrandom", "sha2", "zeroize"];
+
+/// Canonical path of the auto-generated workspace architecture map checked for staleness.
+pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/ARCHITECTURE_MAP.md";
 
 /// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
 /// definition and `Lv.1` seam resolution gate only).
@@ -112,49 +137,142 @@ fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
         ) || section.ends_with(".dependencies")
             || section.ends_with(".dev-dependencies")
             || section.ends_with(".build-dependencies");
-        if in_deps && let Some((key, val)) = line.split_once('=') {
-            deps.push((idx + 1, key.trim().to_string(), val.trim().to_string()));
+        if in_deps && let Some((raw_key, val)) = line.split_once('=') {
+            let key = raw_key.trim();
+            let base_key = key.split('.').next().unwrap_or(key).trim();
+            deps.push((idx + 1, base_key.to_string(), val.trim().to_string()));
         }
     }
     deps
 }
 
-/// Verifies `Cargo.lock` contains only active `v0.7` workspace crates and zero external packages.
-pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
+struct LockPackage {
+    name: String,
+    source: Option<String>,
+    deps: Vec<String>,
+}
+
+fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
+    let mut pkgs = Vec::new();
+    let mut cur: Option<LockPackage> = None;
+    let mut in_deps = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if let Some(prev) = cur.take() {
+                pkgs.push(prev);
+            }
+            cur = Some(LockPackage {
+                name: String::new(),
+                source: None,
+                deps: Vec::new(),
+            });
+            in_deps = false;
+            continue;
+        }
+        let Some(pkg) = cur.as_mut() else {
+            continue;
+        };
+        if in_deps {
+            if line == "]" {
+                in_deps = false;
+            } else if let Some(rest) = line.strip_prefix('"') {
+                let inner = rest.trim_end_matches(',').trim_end_matches('"');
+                if let Some(dep_name) = inner.split_whitespace().next() {
+                    pkg.deps.push(dep_name.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(name) = rest.strip_suffix('"')
+        {
+            pkg.name = name.to_string();
+        } else if let Some(rest) = line.strip_prefix("source = \"")
+            && let Some(src) = rest.strip_suffix('"')
+        {
+            pkg.source = Some(src.to_string());
+        } else if line == "dependencies = [" {
+            in_deps = true;
+        }
+    }
+    if let Some(last) = cur {
+        pkgs.push(last);
+    }
+    pkgs
+}
+
+/// Verifies per-crate external dependency policy across `Cargo.lock`:
+/// - `liminika-liminal`, `liminika-kernel`, `liminika-core`, `liminika-adapter`, and `xtask`
+///   have strictly zero direct or transitive external dependencies.
+/// - `liminika-host` depends directly only on `Lv.0`–`Lv.2` plus audited cryptographic crates
+///   (`ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
+/// - All external packages originate strictly from standard crates.io (zero git/unknown registries).
+pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let lock_path = repo_root.join("Cargo.lock");
     let Ok(text) = fs::read_to_string(&lock_path) else {
         violations.push("Lockfile gate: missing Cargo.lock".to_string());
         return violations;
     };
-    let allowed: BTreeSet<&str> = [
-        "liminika-liminal",
-        "liminika-kernel",
-        "liminika-core",
-        "liminika-adapter",
-        "xtask",
-    ]
-    .into_iter()
-    .collect();
-    let mut current_pkg = String::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("name = \"")
-            && let Some(name) = rest.strip_suffix('"')
-        {
-            current_pkg = name.to_string();
-            if !allowed.contains(name) {
+
+    let pkgs = parse_cargo_lock(&text);
+    let zero_dep_set: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES.iter().copied().collect();
+    let host_allowed_direct: BTreeSet<&str> =
+        ["liminika-liminal", "liminika-kernel", "liminika-core"]
+            .into_iter()
+            .chain(ALLOWED_HOST_EXTERNAL_DEPS.iter().copied())
+            .collect();
+    let mut seen_local = BTreeSet::new();
+
+    for pkg in &pkgs {
+        if let Some(ref src) = pkg.source {
+            if src != "registry+https://github.com/rust-lang/crates.io-index" {
                 violations.push(format!(
-                    "Lockfile zero-external-dep gate: Cargo.lock:{}: unexpected package `{name}`",
-                    idx + 1
+                    "Lockfile dep gate: `{}` uses disallowed source `{src}`",
+                    pkg.name
                 ));
             }
+            if zero_dep_set.contains(pkg.name.as_str()) || pkg.name == "liminika-host" {
+                violations.push(format!(
+                    "Lockfile dep gate: local crate `{}` unexpectedly has external source `{src}`",
+                    pkg.name
+                ));
+            }
+            continue;
         }
-        if line.starts_with("source = ") {
+
+        seen_local.insert(pkg.name.as_str());
+        if zero_dep_set.contains(pkg.name.as_str()) {
+            for dep in &pkg.deps {
+                if !zero_dep_set.contains(dep.as_str()) {
+                    violations.push(format!(
+                        "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
+                        pkg.name
+                    ));
+                }
+            }
+        } else if pkg.name == "liminika-host" {
+            for dep in &pkg.deps {
+                if !host_allowed_direct.contains(dep.as_str()) {
+                    violations.push(format!(
+                        "Lockfile host allowlist gate: `liminika-host` depends on disallowed `{dep}`"
+                    ));
+                }
+            }
+        } else {
             violations.push(format!(
-                "Lockfile zero-external-dep gate: Cargo.lock:{}: external registry/git source \
-                 for `{current_pkg}`",
-                idx + 1
+                "Lockfile dep gate: unexpected local package `{}`",
+                pkg.name
+            ));
+        }
+    }
+
+    for &req in ZERO_EXTERNAL_DEP_PACKAGES.iter().chain(&["liminika-host"]) {
+        if !seen_local.contains(req) {
+            violations.push(format!(
+                "Lockfile dep gate: missing required local package `{req}` in Cargo.lock"
             ));
         }
     }
@@ -165,6 +283,8 @@ pub fn check_lockfile_zero_external_deps(repo_root: &Path) -> Vec<String> {
 /// - `src/liminal`: 0 dependencies
 /// - `src/kernel`: `liminika-liminal` only
 /// - `src/core`: `liminika-liminal` and `liminika-kernel` only
+/// - `src/host`: `liminika-liminal`, `liminika-kernel`, `liminika-core`, and audited crypto crates
+///   only (strictly 0 LLM/`liminika-adapter` dependencies)
 /// - `src/adapter`: `liminika-liminal`, `liminika-kernel`, and `liminika-core` only
 /// - `xtask`: 0 dependencies
 pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
@@ -175,6 +295,18 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         (
             "src/core/Cargo.toml",
             &["liminika-liminal", "liminika-kernel"],
+        ),
+        (
+            "src/host/Cargo.toml",
+            &[
+                "liminika-liminal",
+                "liminika-kernel",
+                "liminika-core",
+                "ed25519-dalek",
+                "getrandom",
+                "sha2",
+                "zeroize",
+            ],
         ),
         (
             "src/adapter/Cargo.toml",
@@ -232,12 +364,14 @@ pub fn check_v07_dependency_dag(repo_root: &Path) -> Vec<String> {
         "std",
         "alloc",
     ];
+    let host_forbidden: &[&str] = &["liminika_adapter", "liminika_dsl", "liminika_cli"];
     let adapter_forbidden: &[&str] = &["liminika_dsl", "liminika_cli"];
 
     for (crate_dir, forbidden) in [
         ("src/liminal", liminal_forbidden),
         ("src/kernel", kernel_forbidden),
         ("src/core", core_forbidden),
+        ("src/host", host_forbidden),
         ("src/adapter", adapter_forbidden),
     ] {
         let src_dir = repo_root.join(crate_dir).join("src");
@@ -319,7 +453,7 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
             ));
         }
     }
-    for &crate_dir in ADAPTER_CRATES {
+    for &crate_dir in HOST_CRATES.iter().chain(ADAPTER_CRATES.iter()) {
         let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
         let rel_lib = rel_posix(repo_root, &lib_rs);
         match fs::read_to_string(&lib_rs) {
@@ -327,13 +461,13 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
                 for req in ["#![forbid(unsafe_code)]", "#![deny(missing_docs)]"] {
                     if !raw.contains(req) {
                         violations.push(format!(
-                            "Adapter purity gate: {rel_lib}: missing mandatory attribute `{req}`"
+                            "Lv.3 purity gate: {rel_lib}: missing mandatory attribute `{req}`"
                         ));
                     }
                 }
             }
             Err(_) => {
-                violations.push(format!("Adapter purity gate: missing {rel_lib}"));
+                violations.push(format!("Lv.3 purity gate: missing {rel_lib}"));
             }
         }
     }
@@ -866,6 +1000,7 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
 
     for &crate_dir in ACTIVE_V07_CRATES {
         let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
+        let is_host = HOST_CRATES.contains(&crate_dir);
         let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
@@ -932,6 +1067,10 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
                     violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 }
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+            } else if is_host {
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
             } else if is_adapter {
                 violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
                 violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
@@ -947,13 +1086,14 @@ pub fn check_active_v07_sources(repo_root: &Path) -> Vec<String> {
 }
 
 /// Runs the full `v0.7` verification suite across active crates (`liminal`, `kernel`, `core`,
-/// `adapter`, `xtask`).
+/// `host`, `adapter`, `xtask`) and checks `docs/ARCHITECTURE_MAP.md` freshness.
 pub fn run_v07_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    violations.extend(check_lockfile_zero_external_deps(repo_root));
+    violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
     violations.extend(check_v07_dependency_dag(repo_root));
     violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
     violations.extend(check_active_v07_sources(repo_root));
+    violations.extend(check_architecture_map_freshness(repo_root));
     violations
 }
 
@@ -987,22 +1127,222 @@ pub fn format_v07_hotspots(repo_root: &Path) -> String {
     out
 }
 
-/// Renders a Mermaid flowchart TD of active `v0.7` workspace crates.
-pub fn render_v07_mermaid_workspace() -> String {
-    String::from(
-        "flowchart TD\n\
-         \x20\x20Lv0[\"Lv.0 liminika-liminal<br/>(#![no_std], 0 deps, 0 float)\"]\n\
-         \x20\x20Lv1[\"Lv.1 liminika-kernel<br/>(#![no_std], single-path, 0 float)\"]\n\
-         \x20\x20Lv2[\"Lv.2 liminika-core<br/>(#![no_std], 0 float, 0 unsafe)\"]\n\
-         \x20\x20Lv3[\"Lv.3 liminika-adapter<br/>(std, 0 deps, 0 unsafe, llm/)\"]\n\
-         \x20\x20Xtask[\"xtask<br/>(0 deps, v0.7 gates)\"]\n\
-         \x20\x20Lv1 --> Lv0\n\
-         \x20\x20Lv2 --> Lv1\n\
-         \x20\x20Lv2 --> Lv0\n\
-         \x20\x20Lv3 --> Lv2\n\
-         \x20\x20Lv3 --> Lv1\n\
-         \x20\x20Lv3 --> Lv0\n",
-    )
+struct CrateSummary {
+    dir: &'static str,
+    node_id: &'static str,
+    level: &'static str,
+    pkg_name: String,
+    prod_loc: usize,
+    internal_deps: Vec<String>,
+    external_dep_count: usize,
+    is_no_std: bool,
+    forbids_unsafe: bool,
+    zero_float: bool,
+}
+
+fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
+    let specs: &[(&str, &str, &str)] = &[
+        ("src/liminal", "Lv0", "Lv.0"),
+        ("src/kernel", "Lv1", "Lv.1"),
+        ("src/core", "Lv2", "Lv.2"),
+        ("src/host", "Lv3Host", "Lv.3 Host"),
+        ("src/adapter", "Lv3Adapter", "Lv.3 Adapter"),
+        ("xtask", "Xtask", "Tooling"),
+    ];
+    let local_pkg_names: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES
+        .iter()
+        .copied()
+        .chain(["liminika-host"])
+        .collect();
+
+    let mut out = Vec::with_capacity(specs.len());
+    for &(dir, node_id, level) in specs {
+        let manifest_path = repo_root.join(dir).join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path).unwrap_or_default();
+        let pkg_name = manifest
+            .lines()
+            .find_map(|l| {
+                let t = l.trim();
+                t.strip_prefix("name = \"")
+                    .and_then(|r| r.strip_suffix('"'))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| dir.to_string());
+
+        let mut internal_deps = Vec::new();
+        let mut external_dep_count = 0usize;
+        for (_, dep, _) in parse_manifest_deps(&manifest) {
+            if local_pkg_names.contains(dep.as_str()) {
+                internal_deps.push(dep);
+            } else {
+                external_dep_count += 1;
+            }
+        }
+        internal_deps.sort();
+
+        let src_dir = repo_root.join(dir).join("src");
+        let mut prod_loc = 0usize;
+        if src_dir.is_dir() {
+            for rs_file in walk_rs_files(&src_dir) {
+                if is_test_path(&rs_file) {
+                    continue;
+                }
+                let raw = fs::read_to_string(&rs_file).unwrap_or_default();
+                let lines: Vec<&str> = raw.lines().collect();
+                prod_loc += strip_cfg_test_tail(&lines).len();
+            }
+        }
+
+        let entry_path = if src_dir.join("lib.rs").is_file() {
+            src_dir.join("lib.rs")
+        } else {
+            src_dir.join("main.rs")
+        };
+        let entry_raw = fs::read_to_string(&entry_path).unwrap_or_default();
+        let is_no_std = entry_raw.lines().any(|l| l.trim() == "#![no_std]");
+        let forbids_unsafe = entry_raw
+            .lines()
+            .any(|l| l.trim() == "#![forbid(unsafe_code)]");
+        let zero_float = PURE_NO_STD_CRATES.contains(&dir);
+
+        out.push(CrateSummary {
+            dir,
+            node_id,
+            level,
+            pkg_name,
+            prod_loc,
+            internal_deps,
+            external_dep_count,
+            is_no_std,
+            forbids_unsafe,
+            zero_float,
+        });
+    }
+    out
+}
+
+/// Dynamically renders a Mermaid `flowchart TD` of active `v0.7` workspace crates from live
+/// manifests, production LOC counts, external dependency counts, and crate attributes.
+pub fn render_v07_mermaid_workspace(repo_root: &Path) -> String {
+    let summaries = collect_crate_summaries(repo_root);
+    let id_by_pkg: BTreeMap<&str, &str> = summaries
+        .iter()
+        .map(|s| (s.pkg_name.as_str(), s.node_id))
+        .collect();
+
+    let mut out = String::from("flowchart TD\n");
+    for s in &summaries {
+        let mut badges = Vec::new();
+        if s.is_no_std {
+            badges.push("#![no_std]");
+        } else {
+            badges.push("std");
+        }
+        if s.forbids_unsafe {
+            badges.push("0 unsafe");
+        }
+        if s.zero_float {
+            badges.push("0 float");
+        }
+        let ext_label = if s.external_dep_count == 0 {
+            "0 ext deps".to_string()
+        } else {
+            format!("{} audited ext deps", s.external_dep_count)
+        };
+        out.push_str(&format!(
+            "  {}[\"{} {}<br/>({}, {}, {} prod LOC)\"]\n",
+            s.node_id,
+            s.level,
+            s.pkg_name,
+            badges.join(", "),
+            ext_label,
+            s.prod_loc
+        ));
+    }
+    for s in &summaries {
+        for dep in &s.internal_deps {
+            if let Some(&target_id) = id_by_pkg.get(dep.as_str()) {
+                out.push_str(&format!("  {} --> {}\n", s.node_id, target_id));
+            }
+        }
+    }
+    out
+}
+
+/// Renders the auto-generated `docs/ARCHITECTURE_MAP.md` Markdown report directly from live
+/// workspace manifests, source files, and `Cargo.lock`.
+pub fn render_v07_architecture_map_md(repo_root: &Path) -> String {
+    let summaries = collect_crate_summaries(repo_root);
+    let mermaid = render_v07_mermaid_workspace(repo_root);
+    let total_loc: usize = summaries.iter().map(|s| s.prod_loc).sum();
+
+    let mut out = String::from(
+        "# LiminiKa `v0.7.0` Workspace Architecture Map\n\n\
+         > Auto-generated by `cargo xtask --mermaid-workspace --output docs/ARCHITECTURE_MAP.md`.\n\
+         > Verified automatically for staleness by `cargo xtask --check`.\n\n\
+         ## Crate Dependency DAG\n\n\
+         ```mermaid\n",
+    );
+    out.push_str(&mermaid);
+    out.push_str(
+        "```\n\n\
+         ## Active Crate Inventory\n\n\
+         | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |\n\
+         | :--- | :--- | :--- | ---: | ---: | :--- |\n",
+    );
+    for s in &summaries {
+        let mut badges = Vec::new();
+        badges.push(if s.is_no_std { "`#![no_std]`" } else { "`std`" });
+        if s.forbids_unsafe {
+            badges.push("`0 unsafe`");
+        }
+        if s.zero_float {
+            badges.push("`0 float`");
+        }
+        out.push_str(&format!(
+            "| {} | `{}` | `{}` | {} | {} | {} |\n",
+            s.level,
+            s.pkg_name,
+            s.dir,
+            s.prod_loc,
+            s.external_dep_count,
+            badges.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "| **Total** | **{} crates** | — | **{}** | — | Unidirectional DAG verified |\n",
+        summaries.len(),
+        total_loc
+    ));
+    out
+}
+
+/// Verifies that `docs/ARCHITECTURE_MAP.md` (when present) matches live workspace state exactly,
+/// preventing stale architecture documentation from drifting out of sync with code.
+pub fn check_architecture_map_freshness(repo_root: &Path) -> Vec<String> {
+    let map_path = repo_root.join(ARCHITECTURE_MAP_REL_PATH);
+    if !map_path.is_file() {
+        return Vec::new();
+    }
+    let expected = render_v07_architecture_map_md(repo_root);
+    let Ok(actual) = fs::read_to_string(&map_path) else {
+        return vec![format!(
+            "Architecture map gate: failed to read {ARCHITECTURE_MAP_REL_PATH}"
+        )];
+    };
+    if actual.contains('\r') {
+        return vec![format!(
+            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} contains CR (`\\r`); regenerate with \
+             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
+    }
+    if actual != expected {
+        return vec![format!(
+            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} is stale; regenerate with \
+             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
