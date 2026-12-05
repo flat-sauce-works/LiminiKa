@@ -3,11 +3,12 @@
 
 [package]
 name = "liminika-fuzz"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 publish = false
+description = "Isolated libfuzzer-sys fuzzing targets for LiminiKa .lmnk, .lmnkc, .lmnkl, and .lmnkp codecs"
 
 [package.metadata]
 cargo-fuzz = true
@@ -17,9 +18,11 @@ resolver = "3"
 
 [dependencies]
 libfuzzer-sys = "0.4"
-liminika-adapter = { path = "../src/adapter" }
-liminika-core = { path = "../src/core" }
-liminika-dsl = { path = "../src/dsl" }
+liminika-core = { path = "../crates/core" }
+liminika-host = { path = "../crates/host" }
+liminika-llm = { path = "../adapters/llm", default-features = false }
+liminika-spec = { path = "../crates/spec" }
+liminika-store = { path = "../crates/store" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -47,15 +50,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "lmnk_dsl"
-path = "fuzz_targets/lmnk_dsl.rs"
+name = "lmnk_spec"
+path = "fuzz_targets/lmnk_spec.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "lmnk_timeline"
-path = "fuzz_targets/lmnk_timeline.rs"
+name = "lmnkl_state"
+path = "fuzz_targets/lmnkl_state.rs"
 test = false
 doc = false
 bench = false

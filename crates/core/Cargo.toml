@@ -1,0 +1,26 @@
+# name: crates/core/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "no-std", "zero-alloc", "fixed-point", "data-plane"]
+categories = ["no-std", "algorithms", "data-structures"]
+description = "Domain-agnostic #![no_std] zero-float data-plane kernels and macro organs for LiminiKa"
+readme.workspace = true
+
+[lib]
+name = "liminika_core"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+
+[lints]
+workspace = true

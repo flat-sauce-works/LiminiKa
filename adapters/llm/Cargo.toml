@@ -1,0 +1,36 @@
+# name: adapters/llm/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Official LLM domain adapter over LiminiKa (math, null calibration, SimHash, RoPE steering, and optional runtime bridge)"
+
+[lib]
+name = "liminika_llm"
+crate-type = ["rlib"]
+
+[features]
+default = ["runtime"]
+runtime = ["dep:liminika-host", "dep:liminika-store", "dep:liminika-spec"]
+
+[dependencies]
+liminika-core = { version = "0.7.0", path = "../../crates/core" }
+liminika-host = { version = "0.7.0", path = "../../crates/host", optional = true }
+liminika-kernel = { version = "0.7.0", path = "../../crates/kernel" }
+liminika-liminal = { version = "0.7.0", path = "../../crates/liminal" }
+liminika-spec = { version = "0.7.0", path = "../../crates/spec", optional = true }
+liminika-store = { version = "0.7.0", path = "../../crates/store", optional = true }
+
+[[test]]
+name = "runtime_bridge_e2e"
+required-features = ["runtime"]
+
+[lints]
+workspace = true

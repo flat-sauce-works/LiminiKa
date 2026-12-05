@@ -1,0 +1,313 @@
+// name: crates/liminal/src/scope.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Level 0 common wire types: directed scope coordinate ([`ScopeFrame`], 8 B) and compact port
+//! observation ([`PortObservation`], 16 B, `locality_sig` only, never an integrity digest).
+
+use core::mem::{align_of, size_of};
+
+use crate::axiom::Lacuna;
+use crate::invariants::{
+    ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
+    LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT,
+    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_VETOED, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_SEAM_ACTIVE, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SCOPE_FLAG_STRICT_READ_WRITE,
+    SCOPE_KNOWN_FLAGS,
+};
+use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
+use crate::pulse::BoundaryPulse;
+use crate::time::{AgeEpochs, EpochLow16};
+
+/// Portable 8-byte (`#[repr(C)]`, zero implicit padding) runtime scope coordinate specifying
+/// focal port(s) and directed read/write masks across a 16-port space.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ScopeFrame {
+    /// Bitmask of focal (perspective-origin) port(s) for this step.
+    pub focal_mask: u16,
+    /// Bitmask of ports read as inputs during this step (taint sources).
+    pub read_mask: u16,
+    /// Bitmask of ports written as targets during this step (egress or mutation sinks).
+    pub write_mask: u16,
+    /// Bitwise OR of `SCOPE_FLAG_*` behavioral flags.
+    pub flags: u16,
+}
+
+impl ScopeFrame {
+    /// Returns an empty inert [`ScopeFrame`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
+
+    /// Constructs a [`ScopeFrame`] with explicit focal, read, write, and flag bitmasks.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(focal_mask: u16, read_mask: u16, write_mask: u16, flags: u16) -> Self {
+        Self {
+            focal_mask,
+            read_mask,
+            write_mask,
+            flags,
+        }
+    }
+
+    /// Returns the union of all participating ports (`focal_mask | read_mask | write_mask`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn active_mask(self) -> u16 {
+        self.focal_mask | self.read_mask | self.write_mask
+    }
+
+    /// Returns `true` when no port bits are active.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.active_mask() == 0
+    }
+
+    /// Validates structural invariants against a populated `valid_port_mask`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self, valid_port_mask: u16) -> bool {
+        let flags_ok = (self.flags & !SCOPE_KNOWN_FLAGS) == 0;
+        let ports_ok = (self.active_mask() & !valid_port_mask) == 0;
+        let strict = (self.flags & SCOPE_FLAG_STRICT_READ_WRITE) != 0;
+        let strict_ok = !strict
+            || ((self.read_mask != 0)
+                & (self.write_mask != 0)
+                & ((self.focal_mask & !(self.read_mask | self.write_mask)) == 0));
+        flags_ok & ports_ok & strict_ok
+    }
+
+    /// Returns `true` when any read port carries `NO_EGRESS` or `LOCAL_ONLY` while the write set
+    /// targets at least one port tagged [`POLICY_TAG_EGRESS_SINK`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn blocks_write_egress(
+        self,
+        port_restricts: &[u8; MAX_PORTS],
+        port_tags: &[PolicyTag; MAX_PORTS],
+    ) -> bool {
+        let mut read_taint = 0u8;
+        let mut write_tags = 0u8;
+        let mut i = 0usize;
+        while i < MAX_PORTS {
+            if ((self.read_mask >> i) & 1) != 0 {
+                read_taint = propagate_upward(read_taint, port_restricts[i]);
+            }
+            if ((self.write_mask >> i) & 1) != 0 {
+                write_tags |= port_tags[i].raw();
+            }
+            i += 1;
+        }
+        restrict_blocks_egress(read_taint) & ((write_tags & POLICY_TAG_EGRESS_SINK) != 0)
+    }
+}
+
+/// Portable 16-byte (`#[repr(C, align(4))]`, zero implicit padding) single-step port observation.
+///
+/// Carries strictly a 4x8-bit neighborhood locality signature (`locality_sig`) for contact
+/// imprinting; integrity digests belong exclusively to the storage layer and never share this
+/// structure.
+#[repr(C, align(4))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct PortObservation {
+    /// 4x8-bit locality-preserving neighborhood signature for contact band matching.
+    pub locality_sig: u32,
+    /// Externally tare-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
+    pub pressure_q15: u16,
+    /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`).
+    pub lacuna_code: u8,
+    /// Effective 8-bit [`PolicyTag`] bitset.
+    pub policy_tag: u8,
+    /// Upward-taintable restriction bits (`RESTRICT_UPWARD_TAINT_MASK`).
+    pub restrict_mask: u8,
+    /// Externally tare-subtracted conflict excess in Q0.7 (`0..=127`).
+    pub conflict_q7: u8,
+    /// Externally tare-subtracted scarcity excess in Q0.7 (`0..=128`).
+    pub deficit_q7: u8,
+    /// Effective signal strength in Q0.7 (`0..=128`).
+    pub confidence_q7: u8,
+    /// Bitwise OR of `PORT_OBS_FLAG_*` provenance and fault indicators.
+    pub obs_flags: u8,
+    /// Saturating logical age in steps since emission (`0..=255`).
+    pub age_epochs: AgeEpochs,
+    /// Low 16 bits of the emitting logical epoch identifier.
+    pub source_epoch_low16: EpochLow16,
+}
+
+impl PortObservation {
+    /// Returns an inert zero-aperture [`Lacuna::Unobserved`] observation.
+    #[inline(always)]
+    #[must_use]
+    pub const fn unobserved() -> Self {
+        Self {
+            locality_sig: 0,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_UNOBSERVED,
+            policy_tag: 0,
+            restrict_mask: 0,
+            conflict_q7: 0,
+            deficit_q7: 0,
+            confidence_q7: 0,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            source_epoch_low16: EpochLow16::ZERO,
+        }
+    }
+
+    /// Decodes `lacuna_code` fail-closed into [`Lacuna`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn lacuna(self) -> Lacuna {
+        Lacuna::from_code(self.lacuna_code)
+    }
+
+    /// Returns the decoded [`PolicyTag`] bitset.
+    #[inline(always)]
+    #[must_use]
+    pub const fn tags(self) -> PolicyTag {
+        PolicyTag::new(self.policy_tag)
+    }
+
+    /// Returns `true` when this observation carries a terminal fault or `Lacuna::Undefined`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_fault(self) -> bool {
+        ((self.obs_flags & PORT_OBS_FLAG_FAULT) != 0) | (self.lacuna_code == LACUNA_CODE_UNDEFINED)
+    }
+
+    /// Conservatively folds a 64-byte [`BoundaryPulse`] and its emitted [`PolicyTag`] from an
+    /// external space into a 16-byte [`PortObservation`]:
+    /// - Faults map irreversibly to `Lacuna::Undefined` with zero confidence.
+    /// - Observed cross-space pulses demote to `Lacuna::Exterior`.
+    /// - Hazard tags and `LOCAL_ONLY` propagate monotonically while privilege qualifiers are
+    ///   stripped.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_cross_space_pulse(
+        pulse: &BoundaryPulse,
+        emitted_tags: PolicyTag,
+        age_epochs: AgeEpochs,
+    ) -> Self {
+        let has_fault = pulse.is_fault();
+        let is_observed = (pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0;
+        let lacuna_code = if has_fault {
+            LACUNA_CODE_UNDEFINED
+        } else if is_observed {
+            LACUNA_CODE_EXTERIOR
+        } else {
+            LACUNA_CODE_UNOBSERVED
+        };
+        let propagated_tags = emitted_tags.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK;
+        let local_taint = if (propagated_tags & POLICY_TAG_LOCAL_ONLY) != 0 {
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS
+        } else {
+            0
+        };
+        let mut obs_flags = PORT_OBS_FLAG_CROSS_SPACE;
+        if has_fault {
+            obs_flags |= PORT_OBS_FLAG_FAULT;
+        }
+        if (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 {
+            obs_flags |= PORT_OBS_FLAG_VETOED;
+        }
+        if (pulse.pulse_flags & PULSE_FLAG_SEAM_ACTIVE) != 0 {
+            obs_flags |= PORT_OBS_FLAG_RESOLVED;
+        }
+        Self {
+            locality_sig: pulse.locality_sig,
+            pressure_q15: pulse.pressure_q15,
+            lacuna_code,
+            policy_tag: propagated_tags,
+            restrict_mask: propagate_upward(pulse.taint_restrict_mask, local_taint),
+            conflict_q7: pulse.conflict_q7,
+            deficit_q7: pulse.deficit_q7,
+            confidence_q7: if is_observed && !has_fault {
+                pulse.confidence_q7
+            } else {
+                0
+            },
+            obs_flags,
+            age_epochs,
+            source_epoch_low16: pulse.epoch_id.low16(),
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ScopeFrame>() == POD_SIZE_SCOPE_FRAME);
+    assert!(size_of::<PortObservation>() == ATOMIC_OBSERVATION_BYTES);
+    assert!(align_of::<PortObservation>() == NESTING_FANOUT);
+};
+
+#[cfg(test)]
+mod tests {
+    use core::mem::offset_of;
+
+    use super::*;
+    use crate::invariants::{
+        POLICY_TAG_APPROVAL_GATE, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+        POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT, RESTRICT_PINNED,
+    };
+
+    #[test]
+    fn scope_and_port_observation_layout_zero_padding() {
+        assert_eq!(offset_of!(ScopeFrame, write_mask), 4);
+        assert_eq!(offset_of!(PortObservation, pressure_q15), 4);
+        assert_eq!(offset_of!(PortObservation, lacuna_code), 6);
+        assert_eq!(offset_of!(PortObservation, obs_flags), 12);
+        assert_eq!(offset_of!(PortObservation, source_epoch_low16), 14);
+    }
+
+    #[test]
+    fn write_egress_requires_tainted_read_and_egress_target() {
+        let mut restricts = [0u8; MAX_PORTS];
+        let mut tags = [PolicyTag::NONE; MAX_PORTS];
+        restricts[0] = RESTRICT_NO_EGRESS;
+        tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
+        let scope = ScopeFrame::new(1, 0b01, 0b100, 0);
+        assert!(scope.blocks_write_egress(&restricts, &tags));
+        assert!(!ScopeFrame::new(1, 0b10, 0b100, 0).blocks_write_egress(&restricts, &tags));
+        assert!(!ScopeFrame::new(1, 0b01, 0b010, 0).blocks_write_egress(&restricts, &tags));
+        assert!(scope.is_valid(0b111));
+        assert!(!scope.is_valid(0b011));
+    }
+
+    #[test]
+    fn cross_space_folding_preserves_locality_sig_and_strips_privileges() {
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = crate::time::LogicalEpoch::new(0x0001_002A);
+        pulse.locality_sig = 0xA1B2_C3D4;
+        pulse.confidence_q7 = 112;
+        pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
+        pulse.pulse_flags = PULSE_FLAG_OBSERVED | PULSE_FLAG_SEAM_ACTIVE;
+        let emitted = PolicyTag::new(
+            POLICY_TAG_SECRET
+                | POLICY_TAG_UNTRUSTED_IN
+                | POLICY_TAG_LOCAL_ONLY
+                | POLICY_TAG_APPROVAL_GATE
+                | POLICY_TAG_PINNED_GUARD,
+        );
+        let obs = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::new(2));
+        assert_eq!(obs.lacuna(), Lacuna::Exterior);
+        assert_eq!(obs.locality_sig, 0xA1B2_C3D4);
+        assert_eq!(
+            obs.policy_tag,
+            POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY
+        );
+        assert_eq!(obs.restrict_mask, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+        assert_eq!(obs.source_epoch_low16, EpochLow16::new(0x002A));
+
+        pulse.taint_restrict_mask |= RESTRICT_PINNED;
+        pulse.pulse_flags |= PULSE_FLAG_FAULT;
+        let fault = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::ZERO);
+        assert_eq!(fault.lacuna(), Lacuna::Undefined);
+        assert!(fault.is_fault());
+        assert_eq!(fault.confidence_q7, 0);
+        assert_eq!(fault.restrict_mask & RESTRICT_PINNED, 0);
+    }
+}

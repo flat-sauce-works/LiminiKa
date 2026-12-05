@@ -1,0 +1,193 @@
+// name: crates/spec/src/lib.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Zero-dependency, zero-knob declarative `.lmnk` boundary specification parser and structural
+//! validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
+//! WASM-compatible).
+//!
+//! Parses `.lmnk` source text into [`SpecDocument`], enforces DoS bounds and tree-integrity
+//! invariants (including hard rejection of portable spaces beneath `local_only` parents), and
+//! supports deterministic local-space detachment ([`SpecDocument::detach_local`]) and canonical
+//! formatting ([`SpecDocument::render_canonical`]).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+/// Zero-knob `.lmnk` declarative AST types and canonical renderer.
+pub mod ast;
+/// Deterministic DoS-bounded recursive-descent lexer and parser.
+pub mod parser;
+/// Fail-closed structural and `local_only` subtree validator.
+pub mod validate;
+
+pub use self::ast::*;
+pub use self::parser::*;
+pub use self::validate::*;
+
+/// Parses and structurally validates `.lmnk` source text fail-closed.
+///
+/// # Errors
+/// Returns [`SpecError`] on any lexical, syntax, limit, digest, or structural violation.
+pub fn parse_and_validate_lmnk(src: &str) -> Result<SpecDocument, SpecError> {
+    let doc = parse_lmnk_raw(src)?;
+    validate_document(&doc)?;
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SAMPLE_BLAKE3: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn parses_zero_knob_hierarchy_resources_and_detaches_local_cleanly() {
+        let src = format!(
+            r#"
+// Universal zero-knob blueprint
+resource ref_table {{
+    path = "assets/ref_table.bin"
+    sha256 = "{SAMPLE_SHA256}"
+}}
+
+resource fast_table {{
+    path = "assets/fast_table.bin"
+    blake3 = "{SAMPLE_BLAKE3}"
+}}
+
+space root {{
+    role = anchor
+    allow_bypass = true
+    evaporation_unit_sec = 3600
+
+    port p0 {{
+        slot = 0
+        role = anchor
+        tags = pinned_guard
+        restrict = pinned
+    }}
+    port p1 {{
+        slot = 1
+        role = subspace
+    }}
+    port p2 {{
+        slot = 2
+        role = subspace
+    }}
+    lane main {{
+        ports = p0 | p1
+        required = p0
+        bypass_ok = true
+    }}
+
+    space public_sub {{
+        parent_port = p1
+        role = subspace
+        uses = ref_table
+        sig_hint = 0xAABBCCDD
+    }}
+
+    space local_vault {{
+        parent_port = p2
+        role = subspace
+        local_only = true
+        state = "local/vault.lmnkl"
+        evaporation_unit_sec = 60
+        restrict = local_only | no_egress
+        uses = fast_table
+    }}
+}}
+"#
+        );
+
+        let doc = parse_and_validate_lmnk(&src).expect("valid .lmnk");
+        assert_eq!(doc.resources.len(), 2);
+        assert_eq!(doc.spaces.len(), 3);
+        assert!(doc.has_local_elements());
+
+        let detached = doc.detach_local();
+        assert!(!detached.has_local_elements());
+        assert_eq!(detached.spaces.len(), 2);
+        assert_eq!(detached.resources.len(), 1);
+        assert_eq!(detached.resources[0].name, "ref_table");
+
+        // Canonical render roundtrips idempotently.
+        let rendered = detached.render_canonical();
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical");
+        assert_eq!(reparsed.spaces.len(), detached.spaces.len());
+        assert_eq!(reparsed.resources.len(), detached.resources.len());
+        assert_eq!(reparsed.resources[0].name, detached.resources[0].name);
+        assert_eq!(reparsed.resources[0].path, detached.resources[0].path);
+        assert_eq!(reparsed.resources[0].digest, detached.resources[0].digest);
+        assert_eq!(reparsed.render_canonical(), rendered);
+    }
+
+    #[test]
+    fn rejects_portable_child_under_local_only_parent_and_float_knobs() {
+        let bad_tree = r#"
+space root {
+    local_only = true
+    port p0 { slot = 0 role = anchor }
+    port p1 { slot = 1 role = subspace }
+    space leaked_portable {
+        parent_port = p1
+        role = subspace
+    }
+}
+"#;
+        let err = parse_and_validate_lmnk(bad_tree).unwrap_err();
+        assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
+
+        let float_knob = r#"
+space root {
+    weight = 0.85
+}
+"#;
+        let err2 = parse_and_validate_lmnk(float_knob).unwrap_err();
+        assert_eq!(err2.kind, SpecErrorKind::LexError);
+
+        let bad_digest = r#"
+resource bad {
+    path = "a.bin"
+    sha256 = "not_a_64_char_hex"
+}
+space root {}
+"#;
+        let err3 = parse_and_validate_lmnk(bad_digest).unwrap_err();
+        assert_eq!(err3.kind, SpecErrorKind::InvalidDigest);
+
+        for root_with_parent_port in [
+            "space root {\n    parent_port = ghost\n}\n",
+            "space root {\n    parent_port = 0\n}\n",
+        ] {
+            let err4 = parse_and_validate_lmnk(root_with_parent_port).unwrap_err();
+            assert_eq!(err4.kind, SpecErrorKind::InvalidStructure);
+        }
+    }
+
+    #[test]
+    fn allows_mixed_explicit_and_implicit_port_slots_in_any_order() {
+        let src = r#"
+space root {
+    port p_explicit_one {
+        slot = 1
+        role = subspace
+    }
+    port p_implicit_zero {
+        role = anchor
+    }
+    port p_implicit_two {
+        role = subspace
+    }
+    lane main {
+        ports = p_implicit_zero | p_explicit_one | p_implicit_two
+        required = p_implicit_zero
+    }
+}
+"#;
+        let doc =
+            parse_and_validate_lmnk(src).expect("mixed explicit/implicit slots must validate");
+        assert_eq!(doc.spaces[0].ports.len(), 3);
+    }
+}

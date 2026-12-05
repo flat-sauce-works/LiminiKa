@@ -4,14 +4,22 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use liminika_adapter::{
-    EquilibriumConfig, EquilibriumState, IntegrityPolicy, verify_lmnkc_integrity,
-};
-use liminika_core::runtime::LmnkContainerView;
+use liminika_core::ContainerView;
+use liminika_llm::{PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout};
+use liminika_store::{IntegrityPolicy, verify_container_integrity};
 
 fuzz_target!(|data: &[u8]| {
-    let _ = LmnkContainerView::parse(data);
-    let _ = verify_lmnkc_integrity(data, &IntegrityPolicy::AllowUnsigned);
-    let _ = verify_lmnkc_integrity(data, &IntegrityPolicy::RequireContentHash);
-    let _ = EquilibriumState::from_lmnkc_bytes(data, EquilibriumConfig::default());
+    let _ = ContainerView::parse(data);
+    let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
+    let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let fp = PrebakeFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
+    let _ = PrebakeArtifact::decode(data, &fp);
 });

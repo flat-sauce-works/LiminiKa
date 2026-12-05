@@ -1,0 +1,93 @@
+# Adapters & External Applications (`v0.7.0`)
+
+LiminiKa separates its domain-agnostic core runtime (`crates/`) from official minimal domain adapters (`adapters/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on either an official adapter or the core runtime crates directly.
+
+```text
+[Your External App Repo]
+        |
+        +--> adapters/llm (`liminika-llm`)           # Official local LLM steering adapter
+        +--> crates/{liminal,kernel,core,spec,host}  # Domain-agnostic core runtime (0 LLM, WASM-ready)
+        +--> crates/store (`liminika-store`)         # Optional local .lmnkl/.lmnkp I/O & crypto
+        +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0700 C-ABI
+```
+
+---
+
+## 1. External LLM Applications (`liminika-llm`)
+
+### 1.1 Default `runtime` Feature & `prelude`
+
+With default features enabled (`default = ["runtime"]`), `liminika-llm` exposes `liminika_llm::prelude::*` along with re-exported `host`, `store`, and `spec` modules so an application can run single-space or multi-space paged steering without manually stitching crate versions:
+
+```toml
+[dependencies]
+liminika-llm = { path = "../LiminiKa/adapters/llm" }
+```
+
+**Single-space bridge flow**:
+1. Collect neutral probe activations once per base model (for example using `default_startup_prior_probes()`), then call `bake_from_probes(...)` to build a model-level `PrebakeArtifact` (or load a cached `.lmnkc` via `PrebakeArtifact::decode`).
+2. Construct an isolated `LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())` for the active space.
+3. On each turn, pass the pooled query activation (`pooled_q`), host load samples, and taint flags (`reads_secret`, `requests_egress`, `external_fault`) into `bridge.process_turn(&LlmTurnInput { .. })`.
+4. When `outcome.steering_vector` is `Some(vec)`, convert it to phase deltas via `composed_vector_phase_deltas_rad(...)` and apply norm-preserving RoPE steering with `apply_rope_phase_deltas_f32(...)` strictly on the CKA-selected layers (`artifact.layer_mask`). When `outcome.input_lacuna == Lacuna::Unobserved` or `outcome.egress_blocked` is true, skip steering completely.
+
+**Multi-space paged runtime flow (`0 B` GPU VRAM delta)**:
+1. Parse and compile a `.lmnk` topology into an `Arc<TopologyAtlas>` with `compile_lmnk_source_to_atlas(...)`.
+2. Mount a `PageManager` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) with an `LlmSlotCache` as its `ExecutorSlotHook`.
+3. `LlmSlotCache` automatically shares one immutable `Arc<PrebakeArtifact>` per `PrebakeFingerprint` across every space using the same model (`< 1 MiB` constant calibration RAM) while bounding resident slot RAM by exact byte budget and preserving a 2-slot focus floor (active space + immediate parent hub).
+4. Drive multi-space steps through `PagedLlmRuntime`, optionally coupling host telemetry (`HostTelemetrySource`) and contention arbitration (`ResourceBroker` + `LlmBrokerDomain`) so background spaces demote (`Tier0 -> Tier1 -> Tier2`) without perturbing the focused space.
+
+### 1.2 Minimal Core Mode (`--no-default-features`)
+
+If your application manages its own persistence, topology, or host runtime and needs only the LLM geometry, CKA layer selection, null calibration, SimHash, `.lmnkc` codec, and `LlmKernelBridge`, disable the default `runtime` feature:
+
+```toml
+[dependencies]
+liminika-llm = { path = "../LiminiKa/adapters/llm", default-features = false }
+```
+
+This builds `liminika-llm` strictly over `Lv.0..=Lv.2` (`liminika-liminal`, `liminika-kernel`, `liminika-core`) with zero dependency on `liminika-host`, `liminika-store`, or `liminika-spec`.
+
+---
+
+## 2. Custom Non-LLM Domain Adapters (`crates/` Core Runtime)
+
+Non-LLM applications—such as game AI agents, real-time control loops, browser/WASM simulations, or local automation controllers—can depend directly on the core runtime crates without pulling in any floating-point LLM math or external crypto libraries:
+
+| Target Need | Crates to Depend On | Guarantees |
+| :--- | :--- | :--- |
+| Minimal `#![no_std]` kernel arbitration | `liminika-liminal`, `liminika-kernel`, `liminika-core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, `0 alloc`, WASM |
+| Declarative `.lmnk` parsing & detachment | `+ liminika-spec` | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `0 ext`, WASM |
+| Multi-space paging, observers & broker | `+ liminika-host` | `std`, `0 unsafe`, `0 std::fs`, `0 ext`, WASM |
+| Atomic `.lmnkl` persistence & `.lmnkp` signing | `+ liminika-store` | `std`, `0 unsafe`, 5 audited Ed2024 crypto crates |
+
+### Extension Traits in `crates/host`
+
+Custom adapters integrate cleanly by implementing four domain-agnostic traits in `liminika-host`:
+
+- **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `liminika_store::LocalStateStore` for atomic filesystem persistence).
+- **`ExecutorSlotHook`**: Receives `on_slot_activated` / `on_slot_evicted` notifications from `PageManager` to load or evict domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
+- **`HostTelemetrySource`**: Reports generic `AxisReading` samples across `AxisId(0..8)` (e.g., frame budget, RAM pressure, thermal headroom) to `ResourceBroker`.
+- **`BrokerDomain`**: Receives `reclaim_one`, `sleep_domain`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration.
+
+### Heavy Third-Party Dependencies
+
+If a future adapter requires heavy third-party runtimes (e.g., ML inference engines, database drivers, or network stacks), keep it either in an external application repository or in an isolated workspace (following `eval/candle_eval/`), never inside the root `Cargo.lock`.
+
+---
+
+## 3. Native C11 / C++20 Integrations (`crates/ffi` + `ffi/`)
+
+For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
+
+- **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity organs `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and strict ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
+- All memory ownership remains strictly with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
+
+---
+
+## 4. Related Documents
+
+- [Architecture Overview](../architecture/overview.md) & [Live Workspace Map](../architecture/ARCHITECTURE_MAP.md)
+- [Declarative `.lmnk` Specification](../specs/lmnk_spec.md)
+- [Container & Package Specification](../specs/container_spec.md)
+- [Getting Started](./getting_started.md) & [Testing & Verification](./testing.md)

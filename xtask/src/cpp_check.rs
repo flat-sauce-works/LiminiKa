@@ -115,7 +115,7 @@ fn discover_native_tools() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>
 }
 
 fn collect_public_headers(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = root.join("include/liminika");
+    let dir = root.join("ffi/include/liminika");
     let mut headers: Vec<PathBuf> = fs::read_dir(&dir)
         .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
         .flatten()
@@ -157,13 +157,9 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
     }
 
     let headers = collect_public_headers(root)?;
-    let c_example = root.join("examples/c_api/phi4_gguf_hook_example.c");
-    let cpp_smoke = root.join("tests/ffi/test_c_abi_smoke.cpp");
-    let c_example_std = if cfg!(windows) {
-        "-std=c11"
-    } else {
-        "-std=gnu11"
-    };
+    let c_example = root.join("ffi/examples/minimal_kernel_example.c");
+    let cpp_smoke = root.join("ffi/tests/test_c_abi_smoke.cpp");
+    let c_example_std = "-std=c11";
 
     if let Some(c_cc) = c_cc_opt.as_deref() {
         for hdr in &headers {
@@ -181,7 +177,7 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
                     "-Wpedantic".into(),
                     "-Wconversion".into(),
                     "-Wstrict-prototypes".into(),
-                    "-Iinclude".into(),
+                    "-Iffi/include".into(),
                     "-fsyntax-only".into(),
                     "-x".into(),
                     "c".into(),
@@ -200,11 +196,11 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
                 "-Wconversion".into(),
                 "-Wno-unused-parameter".into(),
                 "-Wstrict-prototypes".into(),
-                "-Iinclude".into(),
+                "-Iffi/include".into(),
                 "-fsyntax-only".into(),
-                "examples/c_api/phi4_gguf_hook_example.c".into(),
+                "ffi/examples/minimal_kernel_example.c".into(),
             ];
-            run_cmd(c_cc, &args, root, "C11 example phi4_gguf_hook_example.c")?;
+            run_cmd(c_cc, &args, root, "C11 example minimal_kernel_example.c")?;
         }
     } else {
         println!(
@@ -226,7 +222,7 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
                 "-Werror".into(),
                 "-Wpedantic".into(),
                 "-Wconversion".into(),
-                "-Iinclude".into(),
+                "-Iffi/include".into(),
                 "-fsyntax-only".into(),
                 "-x".into(),
                 "c++".into(),
@@ -243,15 +239,15 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
                 "-Wpedantic".into(),
                 "-Wconversion".into(),
                 "-Wno-unused-parameter".into(),
-                "-Iinclude".into(),
+                "-Iffi/include".into(),
                 "-fsyntax-only".into(),
-                "tests/ffi/test_c_abi_smoke.cpp".into(),
+                "ffi/tests/test_c_abi_smoke.cpp".into(),
             ];
             run_cmd(
                 cxx_cc,
                 &args,
                 root,
-                "C++20 smoke tests/ffi/test_c_abi_smoke.cpp",
+                "C++20 smoke ffi/tests/test_c_abi_smoke.cpp",
             )?;
         }
     } else {
@@ -271,10 +267,10 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
             );
         }
         if c_example.is_file() {
-            args.push("examples/c_api/phi4_gguf_hook_example.c".into());
+            args.push("ffi/examples/minimal_kernel_example.c".into());
         }
         if cpp_smoke.is_file() {
-            args.push("tests/ffi/test_c_abi_smoke.cpp".into());
+            args.push("ffi/tests/test_c_abi_smoke.cpp".into());
         }
         run_cmd(cfmt, &args, root, "clang-format --dry-run --Werror")?;
     } else {
@@ -316,16 +312,23 @@ fn run_wsl_cpp_checks(root: &Path) -> Result<(), String> {
         "  echo 'missing gcc/g++ or clang/clang++ inside WSL' >&2\n",
         "  exit 1\n",
         "fi\n",
-        "for h in include/liminika/*.h; do\n",
-        "  \"$C_CC\" -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wstrict-prototypes -Iinclude -fsyntax-only -x c \"$h\"\n",
-        "  \"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion -Iinclude -fsyntax-only -x c++ \"$h\"\n",
+        "for h in ffi/include/liminika/*.h; do\n",
+        "  \"$C_CC\" -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "-Wstrict-prototypes -Iffi/include -fsyntax-only -x c \"$h\"\n",
+        "  \"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "-Iffi/include -fsyntax-only -x c++ \"$h\"\n",
         "done\n",
-        "\"$C_CC\" -std=gnu11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter -Wstrict-prototypes -Iinclude -fsyntax-only examples/c_api/phi4_gguf_hook_example.c\n",
-        "\"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter -Iinclude -fsyntax-only tests/ffi/test_c_abi_smoke.cpp\n",
+        "\"$C_CC\" -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "-Wno-unused-parameter -Wstrict-prototypes -Iffi/include -fsyntax-only ",
+        "ffi/examples/minimal_kernel_example.c\n",
+        "\"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "-Wno-unused-parameter -Iffi/include -fsyntax-only ffi/tests/test_c_abi_smoke.cpp\n",
         "if command -v clang-format >/dev/null 2>&1; then\n",
-        "  clang-format --dry-run --Werror -style=file include/liminika/*.h examples/c_api/phi4_gguf_hook_example.c tests/ffi/test_c_abi_smoke.cpp\n",
+        "  clang-format --dry-run --Werror -style=file ffi/include/liminika/*.h ",
+        "ffi/examples/minimal_kernel_example.c ffi/tests/test_c_abi_smoke.cpp\n",
         "fi\n",
-        "echo \"WSL Linux C/C++ checks passed (C=$(\"$C_CC\" --version | head -n 1), C++=$(\"$CXX_CC\" --version | head -n 1)).\"\n",
+        "echo \"WSL Linux C/C++ checks passed (C=$(\"$C_CC\" --version | head -n 1), ",
+        "C++=$(\"$CXX_CC\" --version | head -n 1)).\"\n",
     );
 
     let mut child = Command::new(&wsl)

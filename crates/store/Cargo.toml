@@ -1,0 +1,34 @@
+# name: crates/store/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "storage", "cryptography", "packaging", "persistence"]
+categories = ["cryptography", "filesystem", "encoding"]
+description = "Cold persistence, cryptographic integrity (BLAKE3/SHA-256/Ed25519), .lmnkl state I/O, and .lmnkp packaging"
+readme.workspace = true
+
+[lib]
+name = "liminika_store"
+crate-type = ["rlib"]
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+liminika-core = { version = "0.7.0", path = "../core" }
+liminika-host = { version = "0.7.0", path = "../host" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
+liminika-spec = { version = "0.7.0", path = "../spec" }
+sha2.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

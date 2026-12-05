@@ -1,0 +1,393 @@
+// name: crates/store/tests/store_integration.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Disk-backed persistence and cryptographic integrity integration proofs for `liminika-store`:
+//! 1. 100-generation evaporation + Ed25519-signed `.lmnkl` restart roundtrip via `LocalStateStore`
+//!    + wall-clock absence evaporation + clock-rollback safety + `.corrupt` quarantine.
+//! 2. `LocalStateStore` ephemeral persistence hard-denial.
+//! 3. 4-organ epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
+//! 4. End-to-end `PageManager` wired to `Box::new(LocalStateStore)` restart roundtrip.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
+use liminika_host::{
+    AtlasBlueprint, DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP,
+    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator, PageManager, PersistenceMode,
+    SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec, compute_topology_crc32,
+};
+use liminika_kernel::{
+    CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use liminika_liminal::{
+    AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
+    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+};
+use liminika_store::{
+    IntegrityPolicy, LocalStateStore, SigningKeyPair, StateIoError, decode_lmnkl, encode_lmnkl,
+};
+
+fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+    [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+    ]
+}
+
+fn default_resonance() -> ResonancePolicy {
+    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+}
+
+fn make_leaf_topology(local_only: bool) -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 2;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = if local_only {
+        PortSpec::new(
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            PORT_ROLE_HYPOTHESIS,
+        )
+    } else {
+        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS)
+    };
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "liminika_store_{label}_{}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
+    let root_dir = unique_temp_dir("evap100");
+    let kp = SigningKeyPair::generate().expect("keygen");
+    let verifying_key = kp.verifying_key();
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireSignature(verifying_key),
+    )
+    .with_signing_key(kp);
+
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let bounds = default_bounds();
+    let mut bbank = BoundBank::new(bounds, [8_000, 8_000]).unwrap();
+    let _ = bbank.observe_all(&[30_000, 10_000], &[false, true]);
+    assert!(bbank.summary().has_wall_or_fault());
+
+    let mut tbank: TraceBank<HOST_TRACE_CAP> = TraceBank::empty();
+    let _ = tbank.deposit(TraceDeposit {
+        id: 1,
+        locality_sig: 0xAA_BB_CC_DD,
+        policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        restrict_mask: RESTRICT_PINNED,
+        amount_q7: 90,
+        floor_q7: 40,
+    });
+    let _ = tbank.deposit(TraceDeposit {
+        id: 2,
+        locality_sig: 0x11_22_33_44,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+        amount_q7: 60,
+        floor_q7: 0,
+    });
+
+    for _ in 0..100 {
+        let _ = tbank.evaporate_all(2);
+    }
+    assert_eq!(tbank.active_count(), 1);
+    assert_eq!(tbank.pinned_count(), 1);
+    assert_eq!(tbank.get(0).unwrap().age_epochs, AgeEpochs::new(100));
+    assert_eq!(tbank.get(0).unwrap().trace.level_q7, 90);
+
+    let _ = tbank.deposit(TraceDeposit {
+        id: 3,
+        locality_sig: 0x55_66_77_88,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+        amount_q7: 40,
+        floor_q7: 0,
+    });
+    let mut hmap: HorizonMap<HOST_HORIZON_CAP> = HorizonMap::empty();
+    let mut budget = StepBudget::new(4);
+    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let pred = CutFace::actual(7, shape, PolicyTag::NONE, 0, 50, 0x55_66_77_88)
+        .unwrap()
+        .abstract_upward(&mut budget, 2)
+        .unwrap();
+    assert!(hmap.retain_predicted(pred, LogicalEpoch::new(100)));
+    let _ = hmap.tick_decay(2);
+
+    let mut kstate = KernelState::new(8_000, 0);
+    kstate.epoch_id = LogicalEpoch::new(100);
+    kstate.residual_trace.deposit(32);
+
+    let live = DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(100),
+            last_active_unix_sec: WallClockSec::new(1_700_000_000),
+            evaporation_unit_sec: EvaporationUnitSec::new(60),
+            topology_crc32: topo_crc,
+            last_pulse: BoundaryPulse::zeroed(),
+        },
+        kernel_state: kstate,
+        trace_bank: tbank,
+        bound_bank: bbank,
+        horizon_map: hmap,
+    };
+
+    let saved_path = store
+        .save_state_file("local/space0.lmnkl", &live)
+        .expect("save signed .lmnkl");
+    assert!(saved_path.exists());
+
+    let mut reloaded = store
+        .load_state_file("local/space0.lmnkl", topo_crc)
+        .expect("load verified")
+        .expect("some state");
+    assert_eq!(reloaded, live);
+    assert!(reloaded.bound_bank.summary().has_wall_or_fault());
+
+    let rollback_ticks = reloaded.apply_absence_evaporation(WallClockSec::new(1_699_999_000), 2, 0);
+    assert_eq!(rollback_ticks, 0);
+    assert_eq!(reloaded, live);
+
+    let before_unpinned = reloaded.trace_bank.get(1).unwrap().trace.level_q7;
+    let applied = reloaded.apply_absence_evaporation(WallClockSec::new(1_700_000_300), 2, 0);
+    assert_eq!(applied, 5);
+    assert_eq!(reloaded.trace_bank.get(0).unwrap().trace.level_q7, 90);
+    assert!(reloaded.trace_bank.get(1).unwrap().trace.level_q7 < before_unpinned);
+
+    let mismatch = store.load_state_file("local/space0.lmnkl", topo_crc ^ 0xFFFF);
+    assert!(matches!(
+        mismatch,
+        Err(StateIoError::TopologyCrcMismatch { .. })
+    ));
+    let corrupt_path = root_dir.join("local/space0.lmnkl.corrupt");
+    assert!(corrupt_path.exists());
+    assert!(!saved_path.exists());
+
+    let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
+    let root_dir = unique_temp_dir("ephemeral_and_pager");
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let bounds = default_bounds();
+
+    // 1. Ephemeral LocalStateStore refuses disk persistence.
+    let eph_store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Ephemeral,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let mut state = DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(9),
+            last_active_unix_sec: WallClockSec::new(1_700_000_000),
+            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            topology_crc32: topo_crc,
+            last_pulse: BoundaryPulse::zeroed(),
+        },
+        kernel_state: KernelState::new(0, 0),
+        trace_bank: TraceBank::empty(),
+        bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
+        horizon_map: HorizonMap::empty(),
+    };
+    assert_eq!(
+        eph_store
+            .save_state_file("state.lmnkl", &state)
+            .unwrap_err(),
+        StateIoError::EphemeralPersistDenied
+    );
+
+    // 2. 4-organ epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
+    state.kernel_state.epoch_id = LogicalEpoch::new(10);
+    let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
+    assert!(matches!(
+        decode_lmnkl(&encoded, topo_crc, &IntegrityPolicy::RequireContentHash),
+        Err(StateIoError::InvalidSectionPayload(_))
+    ));
+
+    // 3. PageManager wired to Box<LocalStateStore> flushes and reloads cleanly across restart.
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            is_local_only: true,
+            locality_sig_hint: 0xAA_BB_CC_DD,
+            topology: topo,
+            bound_specs: bounds,
+            resonance: default_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "root.lmnk".to_string(),
+                state_rel: Some("local/root.lmnkl".to_string()),
+            },
+            executor_slot: None,
+            evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+        }],
+    };
+    let kp = SigningKeyPair::generate().expect("keygen");
+    let vk = kp.verifying_key();
+    let store1 = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireSignature(vk),
+    )
+    .with_signing_key(kp);
+    let mut pager1 =
+        PageManager::from_blueprint(&bp, Box::new(store1), 4, EvaporationUnitSec::new(60))
+            .expect("pager1");
+    let telemetry = StaticTelemetrySource::new([5_000, 4_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 96;
+    let mut budget = StepBudget::new(2);
+    let _ = pager1
+        .step_space(
+            SpaceId(0),
+            &input,
+            0xAA_BB_CC_DD,
+            &telemetry,
+            &mut budget,
+            WallClockSec::new(1_700_000_000),
+        )
+        .expect("step1");
+    assert_eq!(pager1.flush_all().expect("flush"), 1);
+    assert!(root_dir.join("local/root.lmnkl").exists());
+
+    let store2 = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireSignature(vk),
+    );
+    let mut pager2 =
+        PageManager::from_blueprint(&bp, Box::new(store2), 4, EvaporationUnitSec::new(60))
+            .expect("pager2");
+    let mut budget2 = StepBudget::new(2);
+    let rep2 = pager2
+        .step_space(
+            SpaceId(0),
+            &input,
+            0xAA_BB_CC_DD,
+            &telemetry,
+            &mut budget2,
+            WallClockSec::new(1_700_000_120),
+        )
+        .expect("step2 after disk reload");
+    assert_eq!(rep2.root_decision.pulse.epoch_id, LogicalEpoch::new(2));
+
+    let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
+    let root_dir = unique_temp_dir("atomic_tmp_guard");
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let make_state = |epoch: u32| {
+        let mut ks = KernelState::new(0, 0);
+        ks.epoch_id = LogicalEpoch::new(epoch);
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = LogicalEpoch::new(epoch);
+        DormantSpaceState {
+            meta: HostMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(epoch),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                topology_crc32: topo_crc,
+                last_pulse: pulse,
+            },
+            kernel_state: ks,
+            trace_bank: TraceBank::empty(),
+            bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
+            horizon_map: HorizonMap::empty(),
+        }
+    };
+    let state = make_state(1);
+
+    // 1. Pre-existing regular stale `.tmp` is cleaned and replaced cleanly without orphan `.tmp`.
+    let target = root_dir.join("local/space.lmnkl");
+    fs::create_dir_all(target.parent().unwrap()).expect("mkdir");
+    let tmp_path = root_dir.join("local/space.lmnkl.tmp");
+    fs::write(&tmp_path, b"stale-temp-bytes").expect("write stale tmp");
+    let saved = store
+        .save_state_file("local/space.lmnkl", &state)
+        .expect("save over stale tmp");
+    assert_eq!(saved, target);
+    assert!(!tmp_path.exists());
+    let loaded = store
+        .load_state_file("local/space.lmnkl", topo_crc)
+        .expect("load")
+        .expect("some state");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(1));
+
+    // 2. Overwriting an existing state file succeeds cleanly and leaves no orphan `.tmp`.
+    let state2 = make_state(2);
+    store
+        .save_state_file("local/space.lmnkl", &state2)
+        .expect("overwrite save");
+    assert!(!tmp_path.exists());
+    let loaded2 = store
+        .load_state_file("local/space.lmnkl", topo_crc)
+        .expect("load2")
+        .expect("some state2");
+    assert_eq!(loaded2.meta.logical_epoch_id, LogicalEpoch::new(2));
+
+    // 3. If `.tmp` is a symlink on Unix, save fails closed without following it.
+    #[cfg(unix)]
+    {
+        let outside = root_dir.join("local/victim.bin");
+        fs::write(&outside, b"untouched").expect("write victim");
+        std::os::unix::fs::symlink(&outside, &tmp_path).expect("symlink");
+        let err = store
+            .save_state_file("local/space.lmnkl", &state2)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StateIoError::PathGuard(liminika_store::PathGuardError::SymlinkComponent(_))
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let _ = fs::remove_dir_all(&root_dir);
+}

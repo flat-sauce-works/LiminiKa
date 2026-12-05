@@ -1,0 +1,171 @@
+# Testing & Verification
+
+This document defines the complete local and CI verification matrix for LiminiKa (`v0.7.0`). Examples use POSIX shell syntax; on Windows PowerShell 5.1, check `$LASTEXITCODE` explicitly, run MSVC/CMake commands inside `vcvars64.bat`, and remove `target\doc` before clean rustdoc runs.
+
+---
+
+## 1. Hygiene, Formatting, Dependency & License Audit
+
+```bash
+# Single-source LF & two-line SPDX header check (omit `--check` to auto-fix + format)
+cargo xtask --fix --check
+
+# Rust Edition 2024 formatting across root workspace, eval/candle_eval, and fuzz targets
+cargo fmt --all -- --check
+cargo fmt --manifest-path eval/candle_eval/Cargo.toml -- --check
+rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
+
+# Lockfile integrity and permissive license / advisory audit
+cargo metadata --format-version 1 --locked > /dev/null
+cargo metadata --manifest-path eval/candle_eval/Cargo.toml --format-version 1 --locked > /dev/null
+cargo tree -d --locked
+cargo deny check advisories bans licenses sources
+```
+
+---
+
+## 2. Static Architecture Gate (`cargo xtask`)
+
+Zero-dependency `xtask` (`xtask/src/`) enforces structural and purity invariants across all 10 workspace crates:
+
+```bash
+cargo xtask --check --hotspots
+cargo xtask --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
+```
+
+`--check` enforces hard errors for:
+
+- **10-crate unidirectional DAG**: `crates/*` forbidden from depending on `adapters/*`; `crates/ffi` restricted strictly to `crates/{liminal,kernel,core}` with zero reverse deps; `crates/store` sole crate with external crypto crates; `adapters/llm` core (`--no-default-features`) isolated from `host`/`store`/`spec`.
+- **Zero-`std::fs` purity**: `crates/spec` and `crates/host` (including tests) contain zero `std::fs` usage.
+- **Unsafe & FFI boundary**: All 9 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `catch_unwind`, `0 c_void`, and `0 float`.
+- **Single-ledger constants & purity**: `invariants.rs` magic-number bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and vocabulary purity across `crates/*`.
+- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md).
+
+---
+
+## 3. Core Targets (`#![no_std]` & 5-Crate `wasm32`), Clippy & Rustdoc
+
+Unset `RUSTFLAGS` before `wasm32-unknown-unknown` builds so x86-64 target features do not leak:
+
+```bash
+# Strict #![no_std] host builds (Lv.0..=Lv.2)
+cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+
+# 5-crate WebAssembly portability (liminal, kernel, core, spec, host)
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-host --lib --crate-type rlib -- -D warnings
+
+# Clippy (-D warnings) across default, all-features, minimal adapter, and isolated eval
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets --features cuda -- -D warnings
+
+# Clean rustdoc with warnings denied
+rm -rf target/doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features -j 1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p liminika-llm --no-default-features -j 1
+```
+
+---
+
+## 4. Unit, Integration, Doc, Zero-Alloc & AVX2+FMA Suites
+
+```bash
+# Full workspace unit, integration, doc (including compile_fail proofs), and minimal adapter tests
+cargo test --locked --workspace --all-targets --all-features
+cargo test --locked --workspace --doc --all-features
+cargo test --locked -p liminika-llm --no-default-features
+
+# Zero-heap-allocation proofs (0 calls / 0 B on kernel, core, and ffi)
+cargo test --locked -p liminika-kernel --test zero_alloc
+cargo test --locked -p liminika-core --test zero_alloc_and_bench
+cargo test --locked -p liminika-ffi --test zero_alloc
+
+# AVX2 + FMA SIMD auto-vectorization check (x86_64; unset RUSTFLAGS immediately after)
+RUSTFLAGS="-C target-feature=+avx2,+fma" \
+  cargo clippy --locked -p liminika-kernel -p liminika-core --all-targets --all-features -- -D warnings
+RUSTFLAGS="-C target-feature=+avx2,+fma" \
+  cargo test --locked -p liminika-kernel -p liminika-core --lib --tests --all-features
+```
+
+---
+
+## 5. Strict Provenance Miri (4 Crates, UB = 0)
+
+Pinned nightly Miri validates strict pointer provenance and symbolic alignment across all 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`):
+
+```bash
+MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" \
+  cargo +nightly-2026-11-20 miri test --locked -p liminika-liminal --lib --tests
+MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" \
+  cargo +nightly-2026-11-20 miri test --locked -p liminika-kernel --lib --tests
+MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" \
+  cargo +nightly-2026-11-20 miri test --locked -p liminika-core --lib --tests
+MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" \
+  cargo +nightly-2026-11-20 miri test --locked -p liminika-ffi --lib --tests
+```
+
+On Windows, if the global Miri sysroot cache is read-only or locked, set `MIRI_SYSROOT` to a workspace-local `target/miri-sysroot` and run `cargo +nightly-2026-11-20 miri setup` first.
+
+---
+
+## 6. Native C11 / C++20 CTest & Header Self-Containment (`ffi/`)
+
+```bash
+# 1. Build liminika-ffi static/shared libraries
+cargo build --locked --release -p liminika-ffi
+
+# 2. Configure, build, and test C11 minimal_kernel_example + C++20 test_c_abi_smoke
+cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+# 3. Strict C11/C++20 header self-containment & clang-format check
+cargo xtask --check-cpp        # Native Clang/GCC
+cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++
+```
+
+On Linux, CI additionally builds and runs CTest with `-fsanitize=address,undefined -fno-omit-frame-pointer`. On Windows MSVC (`vcvars64.bat`), each header under `ffi/include/liminika/` (`lmnk_config.h`, `lmnk_types.h`, `lmnk_abi.h`) is verified cleanly with `/std:c11 /TC /W4 /WX` and `/std:c++20 /TP /W4 /WX /permissive-`. See [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) for the full C-ABI contract.
+
+---
+
+## 7. Spec Validation E2E, Fuzz Targets & 3-Layer CI
+
+### Spec & Package CLI E2E (`examples/spec/`)
+
+Mirrors the `spec-validation` CI job across all tracked `.lmnk` files:
+
+```bash
+for f in examples/spec/*.lmnk; do
+  cargo run --locked -p liminika-cli -- check "$f"
+  cargo run --locked -p liminika-cli -- inspect "$f" --mermaid | grep -q '^flowchart TD$'
+done
+```
+
+### Continuous Fuzzing (`fuzz/`)
+
+`fuzz/` is an isolated `v0.7.0` Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
+
+- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, and canonical renderer.
+- `lmnkc_container`: Untrusted `LMNK` `0x0000_0700` binary container parsing (`ContainerView::parse`).
+- `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-organ epoch parity checks.
+- `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and triple hard-reject wall.
+
+Run on Linux/macOS with nightly `cargo-fuzz`:
+
+```bash
+cd fuzz && cargo +nightly fuzz run lmnkc_container
+```
+
+### Three-Layer GitHub Actions CI (`.github/workflows/`)
+
+- **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (`cargo deny check licenses bans sources` + copyleft keyword scan).
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, 10-crate + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval`), `miri` (4 crates), `msrv-check` (`1.100.0`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline`).
+- **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `ARCHITECTURE_MAP.md` refresh committing directly for same-repo branches or uploading an `autofix.patch` artifact for external forks.

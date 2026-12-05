@@ -5,6 +5,9 @@
 # Ignore licensing checks for private workspace crates
 private = { ignore = true }
 
+# Allow unused entries in the permissive allow-list (e.g. zero-dependency core builds)
+unused-allowed-license = "allow"
+
 # List of explicitly allowed permissive licenses
 # Reference: https://spdx.org/licenses/
 allow = [
@@ -53,11 +56,9 @@ unknown-registry = "deny"
 # Deny dependencies from unknown Git repositories
 unknown-git = "deny"
 
-# Explicitly allow standard crates.io index (Alias, Git, and Sparse indices)
+# Explicitly allow standard crates.io index (covers both git and sparse protocols)
 allow-registry = [
     "https://github.com/rust-lang/crates.io-index",
-    "https://index.crates.io/",
-    "sparse+https://index.crates.io/",
 ]
 
 allow-git = []
