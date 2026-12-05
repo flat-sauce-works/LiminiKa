@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
-    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_TRACE_BANK, SectionInput,
+    CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
+    CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_TRACE_BANK, SectionInput,
 };
 use liminika_host::{
     AtlasBlueprint, AtlasError, PageLocator, SpaceBlueprint, TopologyAtlas, WallClockSec,
@@ -25,8 +26,8 @@ use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
     LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, SigningKeyPair,
     compile_lmnk_source_to_atlas, compute_digest_bytes, default_host_bounds,
-    default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections_with_hash,
-    verify_lmnkp,
+    default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections,
+    seal_container_sections_with_hash, verify_lmnkp,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -401,4 +402,50 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             );
         }
     }
+}
+
+#[test]
+fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
+    let portable_container = seal_container_sections(
+        CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
+        0x1122_3344,
+        WallClockSec::new(1_700_000_000),
+        &[SectionInput {
+            kind: SECTION_KIND_TRACE_BANK,
+            flags: 0,
+            payload: b"portable-asset",
+        }],
+        None,
+    )
+    .expect("seal portable container");
+    let local_container = seal_container_sections(
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        0x1122_3344,
+        WallClockSec::new(1_700_000_000),
+        &[SectionInput {
+            kind: 0x0001,
+            flags: 0,
+            payload: b"smuggled-local-state",
+        }],
+        None,
+    )
+    .expect("seal local container");
+
+    let mut smuggled = portable_container;
+    smuggled.extend_from_slice(&local_container);
+
+    let mut builder = LmnkPackageBuilder::new();
+    builder
+        .add_manifest_json(r#"{"version":"0.7.0"}"#.to_string())
+        .unwrap();
+    builder
+        .add_source_lmnk(b"space root {}\n".to_vec())
+        .unwrap();
+    let err = builder
+        .add_entry("resources/smuggled.bin", smuggled, true)
+        .unwrap_err();
+    assert!(
+        matches!(err, LmnkPackageError::MalformedArchive(_)),
+        "expected Wall 2 to reject smuggled trailing bytes, got {err:?}"
+    );
 }

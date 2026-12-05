@@ -61,11 +61,6 @@ pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; disjointness from inputs verified.
-        let dst = match unsafe { ptr_util::read_mut(out) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
         if let Err(code) = validate_struct_size::<LmnkComposeSlotsParams>(p.struct_size) {
             return code;
         }
@@ -103,7 +98,12 @@ pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
             reject_mask: p.reject_mask,
             global_scale_q7: p.global_scale_q7,
         };
-        *dst = compose_signed_slots_16x64(&stack_slots, &req);
-        LMNK_OK
+        let composed = compose_signed_slots_16x64(&stack_slots, &req);
+        // SAFETY: Non-null, alignment, and disjointness from inputs verified above; `write_out`
+        // does not require prior initialization of `out`.
+        match unsafe { ptr_util::write_out(out, composed) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
+        }
     })
 }

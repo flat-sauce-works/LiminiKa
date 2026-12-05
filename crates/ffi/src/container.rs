@@ -173,19 +173,18 @@ pub unsafe extern "C" fn lmnk_container_write(
             Ok(len) => len,
             Err(e) => return map_container_err(e),
         };
-        // SAFETY: `read_mut` validates non-null and alignment; disjointness from inputs and
-        // `out_buf` was verified above.
-        let written_dst = match unsafe { ptr_util::read_mut(out_written) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
         if out_capacity < required {
-            *written_dst = required;
+            // SAFETY: Non-null, alignment, and disjointness of `out_written` verified above;
+            // `write_out` avoids forming `&mut usize` over uninitialized storage.
+            if let Err(code) = unsafe { ptr_util::write_out(out_written, required) } {
+                return code;
+            }
             return LMNK_ERR_BUFFER_TOO_SMALL;
         }
-        // SAFETY: `read_slice_mut` validates non-null, alignment, and bounds; disjointness from
-        // `params`, `out_written`, `sections`, and every section payload was verified above.
-        let out_slice = match unsafe { ptr_util::read_slice_mut(out_buf, out_capacity) } {
+        // SAFETY: Non-null, alignment, `out_capacity >= required`, and disjointness from `params`,
+        // `out_written`, `sections`, and every section payload were verified above. Zeroing
+        // `[..required]` first ensures `&mut [u8]` never exposes uninitialized caller memory.
+        let out_slice = match unsafe { ptr_util::zero_and_slice_mut(out_buf, required) } {
             Ok(s) => s,
             Err(code) => return code,
         };
@@ -198,8 +197,11 @@ pub unsafe extern "C" fn lmnk_container_write(
             out_slice,
         ) {
             Ok(written) => {
-                *written_dst = written;
-                LMNK_OK
+                // SAFETY: Non-null, alignment, and disjointness of `out_written` verified above.
+                match unsafe { ptr_util::write_out(out_written, written) } {
+                    Ok(()) => LMNK_OK,
+                    Err(code) => code,
+                }
             }
             Err(e) => map_container_err(e),
         }
@@ -240,12 +242,13 @@ pub unsafe extern "C" fn lmnk_container_verify(
             Ok(s) => s,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; disjointness from `bytes` verified.
-        let out = match unsafe { ptr_util::read_mut(report_out) } {
+        // SAFETY: Non-null, alignment, and disjointness from `bytes` verified above; reads only
+        // the leading `struct_size` member initialized by caller.
+        let report_size = match unsafe { ptr_util::read_leading_struct_size(report_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkContainerVerifyReport>(out.struct_size) {
+        if let Err(code) = validate_struct_size::<LmnkContainerVerifyReport>(report_size) {
             return code;
         }
 
@@ -254,7 +257,7 @@ pub unsafe extern "C" fn lmnk_container_verify(
             Err(e) => return map_container_err(e),
         };
         let hdr = view.header();
-        *out = LmnkContainerVerifyReport {
+        let report = LmnkContainerVerifyReport {
             struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
             magic: hdr.magic,
             version: hdr.version,
@@ -270,7 +273,12 @@ pub unsafe extern "C" fn lmnk_container_verify(
             is_portable: u8::from((hdr.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0),
             reserved: [0; 14],
         };
-        LMNK_OK
+        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids forming
+        // `&mut` over uninitialized tail members.
+        match unsafe { ptr_util::write_out(report_out, report) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
+        }
     })
 }
 
@@ -311,12 +319,13 @@ pub unsafe extern "C" fn lmnk_container_find_section(
             Ok(s) => s,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; disjointness from `bytes` verified.
-        let out = match unsafe { ptr_util::read_mut(view_out) } {
+        // SAFETY: Non-null, alignment, and disjointness from `bytes` verified above; reads only
+        // the leading `struct_size` member initialized by caller.
+        let view_size = match unsafe { ptr_util::read_leading_struct_size(view_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkContainerSectionView>(out.struct_size) {
+        if let Err(code) = validate_struct_size::<LmnkContainerSectionView>(view_size) {
             return code;
         }
 
@@ -325,7 +334,7 @@ pub unsafe extern "C" fn lmnk_container_find_section(
             Err(e) => return map_container_err(e),
         };
         let Some((entry, payload)) = view.find_section(kind) else {
-            *out = LmnkContainerSectionView {
+            let empty_view = LmnkContainerSectionView {
                 struct_size: size_of::<LmnkContainerSectionView>() as u32,
                 kind: 0,
                 flags: 0,
@@ -336,14 +345,18 @@ pub unsafe extern "C" fn lmnk_container_find_section(
                 payload_ptr: ptr::null(),
                 payload_len: 0,
             };
+            // SAFETY: Non-null, alignment, and disjointness verified above.
+            if let Err(code) = unsafe { ptr_util::write_out(view_out, empty_view) } {
+                return code;
+            }
             return LMNK_ERR_NOT_FOUND;
         };
 
-        // SAFETY: `ContainerView::parse` verified `entry.offset + entry.length <= total_size <=
+        // SAFETY: `ContainerView::parse` verified `entry.offset + entry.length <= total_size ==
         // byte_len`, so `bytes.add(entry.offset as usize)` stays strictly in-bounds of the
         // original allocation and preserves caller provenance.
         let payload_ptr = unsafe { bytes.add(entry.offset as usize) };
-        *out = LmnkContainerSectionView {
+        let found_view = LmnkContainerSectionView {
             struct_size: size_of::<LmnkContainerSectionView>() as u32,
             kind: entry.kind,
             flags: entry.flags,
@@ -354,6 +367,11 @@ pub unsafe extern "C" fn lmnk_container_find_section(
             payload_ptr,
             payload_len: payload.len(),
         };
-        LMNK_OK
+        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids forming
+        // `&mut` over uninitialized tail members.
+        match unsafe { ptr_util::write_out(view_out, found_view) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
+        }
     })
 }

@@ -6,7 +6,7 @@
 //! bad `struct_size`, invalid discriminants, corrupt states, small buffers, and 1-bit tamper).
 
 use core::ffi::CStr;
-use core::mem::{align_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr;
 
 use liminika_core::{
@@ -953,4 +953,318 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     // Verify alignment constants are powers of two.
     assert!(align_of::<LmnkAbiInfo>().is_power_of_two());
     assert!(align_of::<BoundaryPulse>() == 64);
+}
+
+#[test]
+fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
+    // 1. lmnk_abi_info with uninitialized output except leading `struct_size`.
+    let mut abi_uninit = MaybeUninit::<LmnkAbiInfo>::uninit();
+    // SAFETY: Writing `struct_size` to the leading field of `LmnkAbiInfo` initializes the field
+    // read by `lmnk_abi_info` before it writes the full struct.
+    unsafe {
+        ptr::addr_of_mut!((*abi_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkAbiInfo>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: `abi_uninit` is valid, aligned, and has `struct_size` initialized.
+        unsafe { lmnk_abi_info(abi_uninit.as_mut_ptr()) },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_abi_info` succeeded and initialized the entire `LmnkAbiInfo` struct.
+    let abi_info = unsafe { abi_uninit.assume_init() };
+    assert_eq!(abi_info.abi_version_hex, LMNK_ABI_VERSION_HEX);
+
+    // 2. Kernel init + step into completely uninitialized outputs, plus overlap rejection.
+    let topo = build_test_topology();
+    let (ffi_policy, _rust_policy) = build_test_policy();
+    let mut kstate_uninit = MaybeUninit::<KernelState>::uninit();
+    assert_eq!(
+        // SAFETY: `kstate_uninit` is valid and aligned for `KernelState`.
+        unsafe { lmnk_kernel_state_init(8_192, 0, kstate_uninit.as_mut_ptr()) },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_kernel_state_init` initialized `kstate_uninit`.
+    let mut kstate = unsafe { kstate_uninit.assume_init() };
+
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b0011, 0b0001, 0, 0);
+    input.load_sample_q15 = 6_000;
+    input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    input.observations[0].confidence_q7 = 100;
+    let params = LmnkKernelStepParams {
+        struct_size: size_of::<LmnkKernelStepParams>() as u32,
+        scope: input.scope,
+        observations: input.observations,
+        load_sample_q15: input.load_sample_q15,
+        external_fault: 0,
+        reserved: 0,
+        lane_scores_q7: input.lane_scores_q7,
+    };
+    let mut pulse_uninit = MaybeUninit::<BoundaryPulse>::uninit();
+    let mut dec_uninit = MaybeUninit::<LmnkKernelStepDecision>::uninit();
+    // SAFETY: Initialize only the leading `struct_size` field of `dec_uninit`.
+    unsafe {
+        ptr::addr_of_mut!((*dec_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkKernelStepDecision>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut kstate,
+                &params,
+                pulse_uninit.as_mut_ptr(),
+                dec_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_kernel_step` initialized both `pulse_uninit` and `dec_uninit`.
+    let pulse = unsafe { pulse_uninit.assume_init() };
+    // SAFETY: `lmnk_kernel_step` initialized `dec_uninit`.
+    let dec = unsafe { dec_uninit.assume_init() };
+    assert_eq!(pulse.epoch_id.raw(), 1);
+    assert_eq!(dec.struct_size, size_of::<LmnkKernelStepDecision>() as u32);
+
+    // Overlapping `pulse_out` and `state_inout` (aliasing via union-like byte buffer).
+    #[repr(C, align(64))]
+    struct OverlapBuf([u8; 512]);
+    let mut ov = OverlapBuf([0u8; 512]);
+    let ov_base = ov.0.as_mut_ptr();
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection before any reference is formed.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                ov_base.cast::<KernelState>(),
+                &params,
+                ov_base.cast::<BoundaryPulse>(),
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 3. Composer into completely uninitialized `ComposedVector64`.
+    let flat = [1i8; SLOT_COUNT * VECTOR_LEN];
+    let comp_params = LmnkComposeSlotsParams {
+        struct_size: size_of::<LmnkComposeSlotsParams>() as u32,
+        weights_q7: [64; SLOT_COUNT],
+        source_mask: 1,
+        pull_mask: 1,
+        reject_mask: 0,
+        slot_count: 1,
+        global_scale_q7: 64,
+        reserved: [0; 4],
+    };
+    let mut comp_uninit = MaybeUninit::<ComposedVector64>::uninit();
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(
+                flat.as_ptr(),
+                flat.len(),
+                &comp_params,
+                comp_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_compose_signed_slots_16x64` initialized `comp_uninit`.
+    let _comp_out = unsafe { comp_uninit.assume_init() };
+
+    // 4. TraceBank INIT into uninit bank + uninit result, plus overlap rejection.
+    let mut tbank_uninit = MaybeUninit::<LmnkTraceBank>::uninit();
+    let tp_init = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_INIT,
+        ..Default::default()
+    };
+    let mut tr_uninit = MaybeUninit::<LmnkTraceBankStepResult>::uninit();
+    // SAFETY: Initialize only the leading `struct_size` field of `tr_uninit`.
+    unsafe {
+        ptr::addr_of_mut!((*tr_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkTraceBankStepResult>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_trace_bank_step(tbank_uninit.as_mut_ptr(), &tp_init, tr_uninit.as_mut_ptr())
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_trace_bank_step(INIT)` initialized both `tbank_uninit` and `tr_uninit`.
+    let mut tbank = unsafe { tbank_uninit.assume_init() };
+    // SAFETY: `tr_uninit` was initialized by `lmnk_trace_bank_step`.
+    let tr = unsafe { tr_uninit.assume_init() };
+    assert_eq!(tr.active_count, 0);
+    let tbank_ptr = ptr::from_mut(&mut tbank);
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `result_out`.
+        unsafe {
+            lmnk_trace_bank_step(
+                tbank_ptr,
+                &tp_init,
+                tbank_ptr.cast::<LmnkTraceBankStepResult>(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 5. BoundBank INIT into uninit bank + uninit summary, plus overlap rejection.
+    let mut bbank_uninit = MaybeUninit::<LmnkBoundBank>::uninit();
+    let bp_init = LmnkBoundBankObserveParams {
+        struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+        op: LMNK_BOUND_OP_INIT,
+        axis_count: 1,
+        reserved: [0; 3],
+        specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); LMNK_BOUND_BANK_MAX_AXES],
+        samples_q15: [8_000; LMNK_BOUND_BANK_MAX_AXES],
+        fault_mask: 0,
+        reserved_tail: [0; 3],
+    };
+    let mut bsum_uninit = MaybeUninit::<BoundSummary>::uninit();
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_bound_bank_observe(
+                bbank_uninit.as_mut_ptr(),
+                &bp_init,
+                bsum_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_bound_bank_observe(INIT)` initialized both outputs.
+    let mut bbank = unsafe { bbank_uninit.assume_init() };
+    // SAFETY: `bsum_uninit` was initialized by `lmnk_bound_bank_observe`.
+    let _bsum = unsafe { bsum_uninit.assume_init() };
+    let bbank_ptr = ptr::from_mut(&mut bbank);
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection between `bank_inout` and `summary_out`.
+        unsafe { lmnk_bound_bank_observe(bbank_ptr, &bp_init, bbank_ptr.cast::<BoundSummary>()) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 6. HorizonMap INIT into uninit map + uninit result, plus overlap rejection.
+    let mut hmap_uninit = MaybeUninit::<LmnkHorizonMap>::uninit();
+    let hp_init = LmnkHorizonMapStepParams {
+        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
+        op: LMNK_HORIZON_OP_INIT,
+        epoch_id: 0,
+        face: CutFaceRaw::empty(),
+        seam_policy: SeamPolicy::with_egress_triad(),
+        decay_shift: 1,
+        reserved: [0; 3],
+    };
+    let mut hr_uninit = MaybeUninit::<LmnkHorizonMapStepResult>::uninit();
+    // SAFETY: Initialize only the leading `struct_size` field of `hr_uninit`.
+    unsafe {
+        ptr::addr_of_mut!((*hr_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkHorizonMapStepResult>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_horizon_map_step(hmap_uninit.as_mut_ptr(), &hp_init, hr_uninit.as_mut_ptr())
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_horizon_map_step(INIT)` initialized both outputs.
+    let mut hmap = unsafe { hmap_uninit.assume_init() };
+    // SAFETY: `hr_uninit` was initialized by `lmnk_horizon_map_step`.
+    let hr = unsafe { hr_uninit.assume_init() };
+    assert_eq!(hr.active_count, 0);
+    let hmap_ptr = ptr::from_mut(&mut hmap);
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection between `map_inout` and `result_out`.
+        unsafe {
+            lmnk_horizon_map_step(
+                hmap_ptr,
+                &hp_init,
+                hmap_ptr.cast::<LmnkHorizonMapStepResult>(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 7. Container write/verify/find into completely uninitialized buffers and output structs.
+    let payload = [0x5Au8; 17];
+    let sec_in = LmnkSectionInput {
+        payload: payload.as_ptr(),
+        payload_len: payload.len(),
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        reserved: 0,
+    };
+    let wp = LmnkContainerWriteParams {
+        struct_size: size_of::<LmnkContainerWriteParams>() as u32,
+        container_flags: CONTAINER_FLAG_SNAPSHOT,
+        topology_crc32: 0xDEAD_BEEF,
+        reserved: 0,
+        timestamp_epoch_sec: 1_700_000_000,
+    };
+    let mut raw_uninit = [MaybeUninit::<u8>::uninit(); 256];
+    let mut written_uninit = MaybeUninit::<usize>::uninit();
+    assert_eq!(
+        // SAFETY: Uninitialized `out_buf` and `out_written` are initialized by `lmnk_container_write`.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                &sec_in,
+                1,
+                raw_uninit.as_mut_ptr().cast::<u8>(),
+                raw_uninit.len(),
+                written_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_container_write` wrote `written_uninit` and `raw_uninit[..written]`.
+    let written = unsafe { written_uninit.assume_init() };
+    let mut rep_uninit = MaybeUninit::<LmnkContainerVerifyReport>::uninit();
+    // SAFETY: Initialize only the leading `struct_size` field of `rep_uninit`.
+    unsafe {
+        ptr::addr_of_mut!((*rep_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkContainerVerifyReport>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: `raw_uninit[..written]` was initialized by `lmnk_container_write`.
+        unsafe {
+            lmnk_container_verify(
+                raw_uninit.as_ptr().cast::<u8>(),
+                written,
+                rep_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_container_verify` initialized `rep_uninit`.
+    let rep = unsafe { rep_uninit.assume_init() };
+    assert_eq!(rep.total_size as usize, written);
+
+    let mut view_uninit = MaybeUninit::<LmnkContainerSectionView>::uninit();
+    // SAFETY: Initialize only the leading `struct_size` field of `view_uninit`.
+    unsafe {
+        ptr::addr_of_mut!((*view_uninit.as_mut_ptr()).struct_size)
+            .write(size_of::<LmnkContainerSectionView>() as u32);
+    }
+    assert_eq!(
+        // SAFETY: `raw_uninit[..written]` is initialized and `view_uninit` has `struct_size`.
+        unsafe {
+            lmnk_container_find_section(
+                raw_uninit.as_ptr().cast::<u8>(),
+                written,
+                SECTION_KIND_KERNEL_STATE,
+                view_uninit.as_mut_ptr(),
+            )
+        },
+        LMNK_OK
+    );
+    // SAFETY: `lmnk_container_find_section` initialized `view_uninit`.
+    let view = unsafe { view_uninit.assume_init() };
+    assert_eq!(view.payload_len, payload.len());
 }

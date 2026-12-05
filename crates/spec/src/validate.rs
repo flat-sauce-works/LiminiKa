@@ -118,7 +118,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
 
         let mut p_names = BTreeSet::new();
         let mut used_slots = BTreeSet::new();
-        for (default_slot, p) in sp.ports.iter().enumerate() {
+        for p in &sp.ports {
             if !p_names.insert(p.name.as_str()) {
                 return Err(SpecError::new(
                     SpecErrorKind::DuplicateName,
@@ -126,24 +126,47 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     format!("duplicate port `{}` in space `{}`", p.name, sp.name),
                 ));
             }
-            let slot = p.slot.unwrap_or(default_slot as u8);
-            if (slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
-                return Err(SpecError::new(
-                    SpecErrorKind::InvalidStructure,
-                    p.span,
-                    format!(
-                        "port `{}` slot {slot} exceeds max {}",
-                        p.name,
-                        LMNK_SPEC_MAX_PORTS_PER_SPACE - 1
-                    ),
-                ));
+            if let Some(slot) = p.slot {
+                if (slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        p.span,
+                        format!(
+                            "port `{}` slot {slot} exceeds max {}",
+                            p.name,
+                            LMNK_SPEC_MAX_PORTS_PER_SPACE - 1
+                        ),
+                    ));
+                }
+                if !used_slots.insert(slot) {
+                    return Err(SpecError::new(
+                        SpecErrorKind::DuplicateName,
+                        p.span,
+                        format!("duplicate port slot {slot} in space `{}`", sp.name),
+                    ));
+                }
             }
-            if !used_slots.insert(slot) {
-                return Err(SpecError::new(
-                    SpecErrorKind::DuplicateName,
-                    p.span,
-                    format!("duplicate port slot {slot} in space `{}`", sp.name),
-                ));
+        }
+        let mut next_auto: u8 = 0;
+        for p in &sp.ports {
+            if p.slot.is_none() {
+                while (next_auto as usize) < LMNK_SPEC_MAX_PORTS_PER_SPACE
+                    && used_slots.contains(&next_auto)
+                {
+                    next_auto += 1;
+                }
+                if (next_auto as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        p.span,
+                        format!(
+                            "port `{}` exceeds max {} slots in space `{}`",
+                            p.name, LMNK_SPEC_MAX_PORTS_PER_SPACE, sp.name
+                        ),
+                    ));
+                }
+                used_slots.insert(next_auto);
+                next_auto += 1;
             }
         }
 

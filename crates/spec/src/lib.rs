@@ -165,4 +165,29 @@ space root {}
             assert_eq!(err4.kind, SpecErrorKind::InvalidStructure);
         }
     }
+
+    #[test]
+    fn allows_mixed_explicit_and_implicit_port_slots_in_any_order() {
+        let src = r#"
+space root {
+    port p_explicit_one {
+        slot = 1
+        role = subspace
+    }
+    port p_implicit_zero {
+        role = anchor
+    }
+    port p_implicit_two {
+        role = subspace
+    }
+    lane main {
+        ports = p_implicit_zero | p_explicit_one | p_implicit_two
+        required = p_implicit_zero
+    }
+}
+"#;
+        let doc =
+            parse_and_validate_lmnk(src).expect("mixed explicit/implicit slots must validate");
+        assert_eq!(doc.spaces[0].ports.len(), 3);
+    }
 }

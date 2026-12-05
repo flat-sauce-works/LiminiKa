@@ -91,16 +91,23 @@ pub unsafe extern "C" fn lmnk_kernel_state_init(
     state_out: *mut KernelState,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees valid storage.
-        let out = match unsafe { ptr_util::read_mut(state_out) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+        if let Err(code) = ptr_util::check_ptr_align(state_out) {
+            return code;
+        }
         if initial_load_q15 > Q15_UNIT || residual_floor_q7 > Q7_MAX {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        *out = KernelState::new(initial_load_q15, residual_floor_q7);
-        LMNK_OK
+        // SAFETY: Non-null and alignment checked above; caller guarantees exclusive writable
+        // storage for `KernelState` (prior initialization is not required).
+        match unsafe {
+            ptr_util::write_out(
+                state_out,
+                KernelState::new(initial_load_q15, residual_floor_q7),
+            )
+        } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
+        }
     })
 }
 
@@ -124,46 +131,84 @@ pub unsafe extern "C" fn lmnk_kernel_step(
     decision_out: *mut LmnkKernelStepDecision,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        if let Err(code) = ptr_util::check_ptr_align(topology) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(policy) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(state_inout) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(pulse_out) {
+            return code;
+        }
+        if !decision_out.is_null()
+            && let Err(code) = ptr_util::check_ptr_align(decision_out)
+        {
+            return code;
+        }
+
+        let topo_r = (topology.addr(), size_of::<SpaceTopology>());
+        let policy_r = (policy.addr(), size_of::<LmnkKernelPolicy>());
+        let state_r = (state_inout.addr(), size_of::<KernelState>());
+        let params_r = (params.addr(), size_of::<LmnkKernelStepParams>());
+        let pulse_r = (pulse_out.addr(), size_of::<BoundaryPulse>());
+        let dec_r = if decision_out.is_null() {
+            (0usize, 0usize)
+        } else {
+            (decision_out.addr(), size_of::<LmnkKernelStepDecision>())
+        };
+        if ptr_util::ranges_overlap(state_r.0, state_r.1, topo_r.0, topo_r.1)
+            || ptr_util::ranges_overlap(state_r.0, state_r.1, policy_r.0, policy_r.1)
+            || ptr_util::ranges_overlap(state_r.0, state_r.1, params_r.0, params_r.1)
+            || ptr_util::ranges_overlap(state_r.0, state_r.1, pulse_r.0, pulse_r.1)
+            || ptr_util::ranges_overlap(state_r.0, state_r.1, dec_r.0, dec_r.1)
+            || ptr_util::ranges_overlap(pulse_r.0, pulse_r.1, topo_r.0, topo_r.1)
+            || ptr_util::ranges_overlap(pulse_r.0, pulse_r.1, policy_r.0, policy_r.1)
+            || ptr_util::ranges_overlap(pulse_r.0, pulse_r.1, params_r.0, params_r.1)
+            || ptr_util::ranges_overlap(pulse_r.0, pulse_r.1, dec_r.0, dec_r.1)
+            || ptr_util::ranges_overlap(dec_r.0, dec_r.1, topo_r.0, topo_r.1)
+            || ptr_util::ranges_overlap(dec_r.0, dec_r.1, policy_r.0, policy_r.1)
+            || ptr_util::ranges_overlap(dec_r.0, dec_r.1, params_r.0, params_r.1)
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+
+        if !decision_out.is_null() {
+            // SAFETY: Non-null, alignment, and disjointness verified above; reads only the leading
+            // `struct_size` initialized by caller.
+            let dec_size = match unsafe { ptr_util::read_leading_struct_size(decision_out) } {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            if let Err(code) = validate_struct_size::<LmnkKernelStepDecision>(dec_size) {
+                return code;
+            }
+        }
+
+        // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
         let topo = match unsafe { ptr_util::read_ref(topology) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
         let raw_policy = match unsafe { ptr_util::read_ref(policy) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
+        // SAFETY: Non-null, alignment, and disjointness from all other pointers verified above.
         let state = match unsafe { ptr_util::read_mut(state_inout) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
         let step_params = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
-        };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let pulse_dst = match unsafe { ptr_util::read_mut(pulse_out) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        let decision_dst = if decision_out.is_null() {
-            None
-        } else {
-            // SAFETY: Non-null checked above; `read_mut` checks alignment and caller guarantees
-            // exclusive initialized storage.
-            match unsafe { ptr_util::read_mut(decision_out) } {
-                Ok(v) => {
-                    if let Err(code) = validate_struct_size::<LmnkKernelStepDecision>(v.struct_size)
-                    {
-                        return code;
-                    }
-                    Some(v)
-                }
-                Err(code) => return code,
-            }
         };
 
         if let Err(code) = validate_struct_size::<LmnkKernelStepParams>(step_params.struct_size) {
@@ -191,9 +236,13 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             lane_scores_q7: step_params.lane_scores_q7,
         };
         let decision = step_kernel(topo, &decoded_policy, state, &input);
-        *pulse_dst = decision.pulse;
-        if let Some(dst) = decision_dst {
-            *dst = LmnkKernelStepDecision {
+        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes without
+        // requiring prior initialization of `pulse_out`.
+        if let Err(code) = unsafe { ptr_util::write_out(pulse_out, decision.pulse) } {
+            return code;
+        }
+        if !decision_out.is_null() {
+            let dec_val = LmnkKernelStepDecision {
                 struct_size: size_of::<LmnkKernelStepDecision>() as u32,
                 primary_lane: decision.ensemble.primary_lane,
                 active_lane_mask: decision.ensemble.active_lane_mask,
@@ -213,6 +262,11 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 seam_link_count: decision.seams.link_count,
                 seam_vetoed_pairs: decision.seams.vetoed_pairs,
             };
+            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes
+            // without requiring prior initialization of tail members.
+            if let Err(code) = unsafe { ptr_util::write_out(decision_out, dec_val) } {
+                return code;
+            }
         }
         LMNK_OK
     })

@@ -424,21 +424,23 @@ impl ResourceBroker {
         // Step 2: All matching domains are at their accuracy floor -> only after sustained
         // `sleep_hold`, put the stalest unfocused domain cleanly to sleep (`Tier2`) so the focused
         // domain keeps 100% of its accuracy floor.
-        if pressure_hold.reached(self.policy.sleep_hold) || any_must_sleep {
-            if pressure_hold.reached(self.policy.sleep_hold) {
-                for &(idx, focused, _dt, domain_id) in &candidates {
-                    if !focused && domains[idx].sleep_domain() {
-                        return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
-                    }
+        let any_unfocused_awake = candidates.iter().any(|&(_, focused, _, _)| !focused);
+        if pressure_hold.reached(self.policy.sleep_hold) {
+            for &(idx, focused, _dt, domain_id) in &candidates {
+                if !focused && domains[idx].sleep_domain() {
+                    return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
                 }
             }
-            // Only focused domain(s) remain awake at accuracy floor -> protect 100% floor.
-            if let Some(&(_, _, _, focused_id)) = candidates.iter().find(|c| c.1) {
-                return Some(BrokerAction::FocusedFloorProtected {
-                    axis,
-                    domain_id: focused_id,
-                });
-            }
+        }
+        // Only when no unfocused awake domain remains, protect the focused domain's 100% floor.
+        if !any_unfocused_awake
+            && (pressure_hold.reached(self.policy.sleep_hold) || any_must_sleep)
+            && let Some(&(_, _, _, focused_id)) = candidates.iter().find(|c| c.1)
+        {
+            return Some(BrokerAction::FocusedFloorProtected {
+                axis,
+                domain_id: focused_id,
+            });
         }
 
         None
@@ -812,5 +814,76 @@ mod tests {
         assert!(!r1.wall_or_fault);
         assert_eq!(r1.headroom_q7, Q7_UNIT);
         assert!(AxisReading::from_bound_bank(&bank, AxisId::new(2).unwrap()).is_none());
+    }
+
+    #[test]
+    fn broker_waits_for_sleep_hold_before_reporting_focused_floor_protected() {
+        let policy = BrokerPolicy {
+            pressure_enter_headroom_q7: 40,
+            pressure_exit_headroom_q7: 80,
+            evict_hold: HoldTicks::new(1),
+            sleep_hold: HoldTicks::new(3),
+            restore_hold: HoldTicks::new(2),
+        };
+        let mut broker = ResourceBroker::new(policy).expect("valid policy");
+        let axis0 = AxisId::new(0).unwrap();
+        let mut obs = ObserverIndex::new(8, 8);
+        let ch0 = ObserverChannel::new(0).unwrap();
+        obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
+        obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(2));
+        let now = LogicalEpoch::new(10);
+
+        // Both focused and unfocused domains are already at their accuracy floor (0 elastic slots).
+        let mut domains = vec![
+            MockDomain::new(1, 0, axis0.bit(), true, 0),
+            MockDomain::new(2, 1, axis0.bit(), false, 0),
+        ];
+
+        // Ticks 1 and 2 (< sleep_hold=3): unfocused domain is still awake awaiting sleep_hold,
+        // so broker must NOT prematurely report FocusedFloorProtected.
+        for _ in 0..2 {
+            let dec = broker.arbitrate_tick(
+                &[AxisReading::new(axis0, 20, false)],
+                &mut domains,
+                &obs,
+                now,
+            );
+            assert!(
+                dec.actions.is_empty(),
+                "expected no premature action before sleep_hold, got {:?}",
+                dec.actions
+            );
+        }
+
+        // Tick 3 (== sleep_hold): puts unfocused domain to sleep cleanly.
+        let dec3 = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 20, false)],
+            &mut domains,
+            &obs,
+            now,
+        );
+        assert_eq!(
+            dec3.actions,
+            vec![BrokerAction::PutDomainToSleep {
+                axis: axis0,
+                domain_id: DomainId(2),
+            }]
+        );
+        assert!(domains[1].is_sleeping());
+
+        // Tick 4: no unfocused awake domain remains -> now emits FocusedFloorProtected.
+        let dec4 = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 20, false)],
+            &mut domains,
+            &obs,
+            now,
+        );
+        assert_eq!(
+            dec4.actions,
+            vec![BrokerAction::FocusedFloorProtected {
+                axis: axis0,
+                domain_id: DomainId(1),
+            }]
+        );
     }
 }

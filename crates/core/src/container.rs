@@ -441,7 +441,7 @@ impl<'a> ContainerView<'a> {
         let total_size = usize::try_from(hdr.total_size).map_err(|_| ContainerError::Corrupted)?;
         if !(CONTAINER_HEADER_BYTES..=MAX_CONTAINER_BYTES).contains(&total_size)
             || (total_size & CONTAINER_ALIGN_MASK) != 0
-            || bytes.len() < total_size
+            || bytes.len() != total_size
         {
             return Err(ContainerError::Corrupted);
         }
@@ -456,6 +456,13 @@ impl<'a> ContainerView<'a> {
         let mut min_offset = align_up_64(table_end).ok_or(ContainerError::Corrupted)?;
         if min_offset > total_size {
             return Err(ContainerError::Corrupted);
+        }
+        let mut pad = table_end;
+        while pad < min_offset {
+            if bytes[pad] != 0 {
+                return Err(ContainerError::Corrupted);
+            }
+            pad += 1;
         }
 
         let mut seen_kinds = [0u16; MAX_CONTAINER_SECTIONS as usize];
@@ -478,7 +485,7 @@ impl<'a> ContainerView<'a> {
 
             let off = entry.offset as usize;
             let len = entry.length as usize;
-            if (off & CONTAINER_ALIGN_MASK) != 0 || off < min_offset {
+            if (off & CONTAINER_ALIGN_MASK) != 0 || off != min_offset {
                 return Err(ContainerError::Corrupted);
             }
             let end = off.checked_add(len).ok_or(ContainerError::Corrupted)?;
@@ -489,14 +496,25 @@ impl<'a> ContainerView<'a> {
             if compute_crc32_ieee(payload) != entry.payload_crc32 {
                 return Err(ContainerError::Corrupted);
             }
-            min_offset = align_up_64(end).ok_or(ContainerError::Corrupted)?;
+            let next_offset = align_up_64(end).ok_or(ContainerError::Corrupted)?;
+            if next_offset > total_size {
+                return Err(ContainerError::Corrupted);
+            }
+            let mut sec_pad = end;
+            while sec_pad < next_offset {
+                if bytes[sec_pad] != 0 {
+                    return Err(ContainerError::Corrupted);
+                }
+                sec_pad += 1;
+            }
+            min_offset = next_offset;
             i += 1;
         }
+        if min_offset != total_size {
+            return Err(ContainerError::Corrupted);
+        }
 
-        Ok(Self {
-            bytes: &bytes[..total_size],
-            header: hdr,
-        })
+        Ok(Self { bytes, header: hdr })
     }
 
     /// Returns the validated 64-byte [`ContainerHeader`].
@@ -615,6 +633,56 @@ mod tests {
                 &mut buf
             ),
             Err(ContainerError::LocalContamination)
+        );
+    }
+
+    #[test]
+    fn container_parse_rejects_trailing_bytes_nonzero_padding_and_slack() {
+        let sec = SectionInput {
+            kind: SECTION_KIND_TRACE_BANK,
+            flags: 0,
+            payload: b"canonical",
+        };
+        let mut buf = [0u8; 320];
+        let written =
+            encode_container(CONTAINER_FLAG_IMMUTABLE, 0xCAFE, 42, &[sec], &mut buf).unwrap();
+        assert_eq!(written, 192);
+        assert!(ContainerView::parse(&buf[..written]).is_ok());
+
+        // 1. Trailing bytes past `total_size` must fail closed.
+        let mut with_trailing = [0u8; 256];
+        with_trailing[..written].copy_from_slice(&buf[..written]);
+        assert_eq!(
+            ContainerView::parse(&with_trailing[..written + 64]).unwrap_err(),
+            ContainerError::Corrupted
+        );
+
+        // 2. Non-zero padding byte after section directory (`table_end..128`) must fail closed.
+        let mut bad_dir_pad = buf;
+        bad_dir_pad[CONTAINER_HEADER_BYTES + SECTION_ENTRY_BYTES] = 0xFF;
+        assert_eq!(
+            ContainerView::parse(&bad_dir_pad[..written]).unwrap_err(),
+            ContainerError::Corrupted
+        );
+
+        // 3. Non-zero padding byte after section payload (`128 + 9..192`) must fail closed.
+        let mut bad_sec_pad = buf;
+        bad_sec_pad[128 + sec.payload.len()] = 0x01;
+        assert_eq!(
+            ContainerView::parse(&bad_sec_pad[..written]).unwrap_err(),
+            ContainerError::Corrupted
+        );
+
+        // 4. Trailing slack inside `total_size` (with recomputed header CRC32) must fail closed.
+        let mut slack = [0u8; 256];
+        slack[..written].copy_from_slice(&buf[..written]);
+        let new_total = (written + 64) as u64;
+        slack[16..24].copy_from_slice(&new_total.to_le_bytes());
+        let new_crc = compute_crc32_ieee(&slack[..CONTAINER_HEADER_CRC_SPAN]);
+        slack[60..64].copy_from_slice(&new_crc.to_le_bytes());
+        assert_eq!(
+            ContainerView::parse(&slack[..written + 64]).unwrap_err(),
+            ContainerError::Corrupted
         );
     }
 }

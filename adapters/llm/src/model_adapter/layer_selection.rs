@@ -67,6 +67,13 @@ pub fn select_layers_by_cka(
             layer_scores: Vec::new(),
         };
     }
+    if num_layers == 1 {
+        return LayerSelectionResult {
+            layer_mask: 1u64,
+            primary_probe_layer: 0,
+            layer_scores: vec![(0, 1.0)],
+        };
+    }
     let start = ((num_layers as f32) * DEFAULT_CANDIDATE_BAND_START_RATIO).floor() as usize;
     let band_start = start.max(1).min(num_layers - 1);
     let mut scores: Vec<(usize, f32)> = Vec::with_capacity(num_layers - band_start);
@@ -87,5 +94,28 @@ pub fn select_layers_by_cka(
         layer_mask: clip_layer_mask(mask, num_layers),
         primary_probe_layer,
         layer_scores: scores,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_layers_by_cka_handles_single_and_empty_layer_models_without_underflow() {
+        let empty = select_layers_by_cka(&[], 2);
+        assert_eq!(empty.layer_mask, 0);
+        assert_eq!(empty.primary_probe_layer, 0);
+        assert!(empty.layer_scores.is_empty());
+
+        let single_probe = vec![vec![vec![1.0f32, 0.0], vec![0.0, 1.0]]];
+        let zero_target = select_layers_by_cka(&single_probe, 0);
+        assert_eq!(zero_target.layer_mask, 0);
+        assert!(zero_target.layer_scores.is_empty());
+
+        let single = select_layers_by_cka(&single_probe, 1);
+        assert_eq!(single.layer_mask, 1u64);
+        assert_eq!(single.primary_probe_layer, 0);
+        assert_eq!(single.layer_scores, vec![(0, 1.0)]);
     }
 }

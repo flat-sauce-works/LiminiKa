@@ -70,12 +70,48 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     Ok(())
 }
 
+/// Returns `true` when `meta` describes a symbolic link or (on Windows) an NTFS reparse point
+/// such as a directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink/reparse point or
+/// cannot be inspected for any reason other than `ErrorKind::NotFound`.
+pub(crate) fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(PathGuardError::SymlinkComponent(label.to_string()));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PathGuardError::DisallowedPathSyntax(format!(
+            "failed to inspect path component `{label}`: {e}"
+        ))),
+    }
+}
+
 /// Validates and joins a strict relative path `relative` under `root`, rejecting traversal,
-/// reserved names, and any existing symlink prefix along the resolved path.
+/// reserved names, and any existing symlink or Windows NTFS reparse-point prefix along the
+/// resolved path.
 ///
 /// # Errors
 /// Returns [`PathGuardError`] if `relative` fails Track A validation, the combined path fails
-/// Track B validation, or any existing component beneath `root` is a symbolic link.
+/// Track B validation, or any existing component beneath `root` is a symbolic link or reparse
+/// point.
 pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,
@@ -84,11 +120,7 @@ pub fn validate_confined_relative_path(
     let mut cur = root.to_path_buf();
     for segment in relative.split('/') {
         cur.push(segment);
-        if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            return Err(PathGuardError::SymlinkComponent(segment.to_string()));
-        }
+        reject_symlink_or_reparse_at(&cur, segment)?;
     }
     validate_local_output_path(&cur)?;
     Ok(cur)

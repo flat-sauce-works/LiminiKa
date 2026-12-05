@@ -71,18 +71,41 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
     result_out: *mut LmnkTraceBankStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        if let Err(code) = ptr_util::check_ptr_align(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(result_out) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            bank_inout.addr(),
+            size_of::<LmnkTraceBank>(),
+            params.addr(),
+            size_of::<LmnkTraceBankStepParams>(),
+        ) || ptr_util::ranges_overlap(
+            bank_inout.addr(),
+            size_of::<LmnkTraceBank>(),
+            result_out.addr(),
+            size_of::<LmnkTraceBankStepResult>(),
+        ) || ptr_util::ranges_overlap(
+            result_out.addr(),
+            size_of::<LmnkTraceBankStepResult>(),
+            params.addr(),
+            size_of::<LmnkTraceBankStepParams>(),
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let res = match unsafe { ptr_util::read_mut(result_out) } {
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` initialized by caller.
+        let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -90,7 +113,7 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
         if let Err(code) = validate_struct_size::<LmnkTraceBankStepParams>(p.struct_size) {
             return code;
         }
-        if let Err(code) = validate_struct_size::<LmnkTraceBankStepResult>(res.struct_size) {
+        if let Err(code) = validate_struct_size::<LmnkTraceBankStepResult>(res_size) {
             return code;
         }
         if p.reserved != [0; 5] {
@@ -112,12 +135,31 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
             reserved: [0; 3],
         };
 
-        match p.op {
-            LMNK_TRACE_OP_INIT => {
-                bank_pod.slots = [TraceSlot::empty(); LMNK_TRACE_BANK_CAPACITY];
-                *res = out;
-                LMNK_OK
+        if p.op == LMNK_TRACE_OP_INIT {
+            let init_bank = LmnkTraceBank {
+                slots: [TraceSlot::empty(); LMNK_TRACE_BANK_CAPACITY],
+            };
+            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
+            // forming `&mut` over uninitialized `bank_inout` during `INIT`.
+            if let Err(code) = unsafe { ptr_util::write_out(bank_inout, init_bank) } {
+                return code;
             }
+            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
+            // forming `&mut` over uninitialized tail members of `result_out`.
+            return match unsafe { ptr_util::write_out(result_out, out) } {
+                Ok(()) => LMNK_OK,
+                Err(code) => code,
+            };
+        }
+
+        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
+        // initialized `LmnkTraceBank`.
+        let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+
+        match p.op {
             LMNK_TRACE_OP_DEPOSIT => {
                 if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
                     || p.amount_q7 > Q7_MAX
@@ -146,8 +188,6 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 out.active_count = bank.active_count() as u16;
                 out.pinned_count = bank.pinned_count() as u16;
                 out.found = 1;
-                *res = out;
-                LMNK_OK
             }
             LMNK_TRACE_OP_RECALL => {
                 if p.threshold_q7 > Q7_MAX || p.emit_cost_q7 > Q7_MAX {
@@ -174,8 +214,6 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 store_trace_bank(&bank, bank_pod);
                 out.active_count = bank.active_count() as u16;
                 out.pinned_count = bank.pinned_count() as u16;
-                *res = out;
-                LMNK_OK
             }
             LMNK_TRACE_OP_EVAPORATE => {
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
@@ -190,10 +228,14 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 out.active_count = bank.active_count() as u16;
                 out.pinned_count = bank.pinned_count() as u16;
                 out.reclaimed_count = reclaimed as u16;
-                *res = out;
-                LMNK_OK
             }
-            _ => LMNK_ERR_INVALID_ARGUMENT,
+            _ => return LMNK_ERR_INVALID_ARGUMENT,
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes the
+        // complete result struct without requiring prior tail initialization.
+        match unsafe { ptr_util::write_out(result_out, out) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
         }
     })
 }
@@ -300,18 +342,35 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
     summary_out: *mut BoundSummary,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        if let Err(code) = ptr_util::check_ptr_align(bank_inout) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(summary_out) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            bank_inout.addr(),
+            size_of::<LmnkBoundBank>(),
+            params.addr(),
+            size_of::<LmnkBoundBankObserveParams>(),
+        ) || ptr_util::ranges_overlap(
+            bank_inout.addr(),
+            size_of::<LmnkBoundBank>(),
+            summary_out.addr(),
+            size_of::<BoundSummary>(),
+        ) || ptr_util::ranges_overlap(
+            summary_out.addr(),
+            size_of::<BoundSummary>(),
+            params.addr(),
+            size_of::<LmnkBoundBankObserveParams>(),
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above.
         let p = match unsafe { ptr_util::read_ref(params) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let summary_dst = match unsafe { ptr_util::read_mut(summary_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -324,18 +383,43 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
         }
 
         let summary_res = match p.op {
-            LMNK_BOUND_OP_INIT => match p.axis_count {
-                1 => init_bound_bank_n::<1>(bank_pod, p),
-                2 => init_bound_bank_n::<2>(bank_pod, p),
-                3 => init_bound_bank_n::<3>(bank_pod, p),
-                4 => init_bound_bank_n::<4>(bank_pod, p),
-                5 => init_bound_bank_n::<5>(bank_pod, p),
-                6 => init_bound_bank_n::<6>(bank_pod, p),
-                7 => init_bound_bank_n::<7>(bank_pod, p),
-                8 => init_bound_bank_n::<8>(bank_pod, p),
-                _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-            },
+            LMNK_BOUND_OP_INIT => {
+                let mut init_pod = LmnkBoundBank {
+                    axis_count: 0,
+                    reserved: [0; 3],
+                    specs: [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES],
+                    bounds: [ZERO_RESOURCE_BOUND; LMNK_BOUND_BANK_MAX_AXES],
+                };
+                let res = match p.axis_count {
+                    1 => init_bound_bank_n::<1>(&mut init_pod, p),
+                    2 => init_bound_bank_n::<2>(&mut init_pod, p),
+                    3 => init_bound_bank_n::<3>(&mut init_pod, p),
+                    4 => init_bound_bank_n::<4>(&mut init_pod, p),
+                    5 => init_bound_bank_n::<5>(&mut init_pod, p),
+                    6 => init_bound_bank_n::<6>(&mut init_pod, p),
+                    7 => init_bound_bank_n::<7>(&mut init_pod, p),
+                    8 => init_bound_bank_n::<8>(&mut init_pod, p),
+                    _ => Err(LMNK_ERR_INVALID_ARGUMENT),
+                };
+                match res {
+                    Ok(summary) => {
+                        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out`
+                        // avoids forming `&mut` over uninitialized `bank_inout` during `INIT`.
+                        if let Err(code) = unsafe { ptr_util::write_out(bank_inout, init_pod) } {
+                            return code;
+                        }
+                        Ok(summary)
+                    }
+                    Err(code) => Err(code),
+                }
+            }
             LMNK_BOUND_OP_OBSERVE => {
+                // SAFETY: Non-null, alignment, and disjointness verified above; `OBSERVE` requires
+                // an initialized `LmnkBoundBank`.
+                let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 if bank_pod.reserved != [0; 3]
                     || bank_pod.axis_count == 0
                     || (bank_pod.axis_count as usize) > LMNK_BOUND_BANK_MAX_AXES
@@ -370,8 +454,12 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
 
         match summary_res {
             Ok(summary) => {
-                *summary_dst = summary;
-                LMNK_OK
+                // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
+                // forming `&mut` over uninitialized `summary_out`.
+                match unsafe { ptr_util::write_out(summary_out, summary) } {
+                    Ok(()) => LMNK_OK,
+                    Err(code) => code,
+                }
             }
             Err(code) => code,
         }
@@ -453,18 +541,41 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
     result_out: *mut LmnkHorizonMapStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        if let Err(code) = ptr_util::check_ptr_align(map_inout) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(result_out) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            map_inout.addr(),
+            size_of::<LmnkHorizonMap>(),
+            params.addr(),
+            size_of::<LmnkHorizonMapStepParams>(),
+        ) || ptr_util::ranges_overlap(
+            map_inout.addr(),
+            size_of::<LmnkHorizonMap>(),
+            result_out.addr(),
+            size_of::<LmnkHorizonMapStepResult>(),
+        ) || ptr_util::ranges_overlap(
+            result_out.addr(),
+            size_of::<LmnkHorizonMapStepResult>(),
+            params.addr(),
+            size_of::<LmnkHorizonMapStepParams>(),
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let res = match unsafe { ptr_util::read_mut(result_out) } {
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` initialized by caller.
+        let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -472,7 +583,7 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
         if let Err(code) = validate_struct_size::<LmnkHorizonMapStepParams>(p.struct_size) {
             return code;
         }
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepResult>(res.struct_size) {
+        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepResult>(res_size) {
             return code;
         }
         if p.reserved != [0; 3] {
@@ -491,12 +602,31 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
             reserved: 0,
         };
 
-        match p.op {
-            LMNK_HORIZON_OP_INIT => {
-                map_pod.slots = [LmnkHorizonSlot::default(); LMNK_HORIZON_MAP_CAPACITY];
-                *res = out;
-                LMNK_OK
+        if p.op == LMNK_HORIZON_OP_INIT {
+            let init_map = LmnkHorizonMap {
+                slots: [LmnkHorizonSlot::default(); LMNK_HORIZON_MAP_CAPACITY],
+            };
+            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
+            // forming `&mut` over uninitialized `map_inout` during `INIT`.
+            if let Err(code) = unsafe { ptr_util::write_out(map_inout, init_map) } {
+                return code;
             }
+            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
+            // forming `&mut` over uninitialized tail members of `result_out`.
+            return match unsafe { ptr_util::write_out(result_out, out) } {
+                Ok(()) => LMNK_OK,
+                Err(code) => code,
+            };
+        }
+
+        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
+        // initialized `LmnkHorizonMap`.
+        let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+
+        match p.op {
             LMNK_HORIZON_OP_RETAIN => {
                 if p.face.polarity != SEAM_POLARITY_PREDICTED
                     || p.face.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
@@ -514,8 +644,6 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 store_horizon_map(&map, map_pod);
                 out.active_count = map.len() as u16;
                 out.retained = u8::from(retained);
-                *res = out;
-                LMNK_OK
             }
             LMNK_HORIZON_OP_PROBE => {
                 if p.face.polarity != SEAM_POLARITY_ACTUAL
@@ -557,8 +685,6 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 }
                 store_horizon_map(&map, map_pod);
                 out.active_count = map.len() as u16;
-                *res = out;
-                LMNK_OK
             }
             LMNK_HORIZON_OP_DECAY => {
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
@@ -572,10 +698,14 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 store_horizon_map(&map, map_pod);
                 out.active_count = map.len() as u16;
                 out.reaped_count = reaped as u16;
-                *res = out;
-                LMNK_OK
             }
-            _ => LMNK_ERR_INVALID_ARGUMENT,
+            _ => return LMNK_ERR_INVALID_ARGUMENT,
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes the
+        // complete result struct without requiring prior tail initialization.
+        match unsafe { ptr_util::write_out(result_out, out) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
         }
     })
 }

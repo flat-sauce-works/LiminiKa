@@ -171,31 +171,62 @@ pub(crate) mod ptr_util {
         Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
     }
 
-    /// Validates non-null, alignment, and `isize::MAX` byte ceiling before forming a mutable
-    /// slice.
+    /// Validates non-null and alignment on `ptr` and reads ONLY the leading `struct_size: u32`
+    /// member at offset `0` without forming `&mut T` over potentially uninitialized tail bytes.
     ///
     /// # Safety
-    /// When `ptr` is non-null and aligned, caller must ensure `len` initialized `T` elements are
-    /// exclusively accessible at `ptr` for `'a`.
+    /// When `ptr` is non-null and aligned for `T`, `T` must be `#[repr(C)]` with a leading
+    /// `struct_size: u32` member at offset `0` that the caller has initialized.
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_slice_mut<'a, T>(
-        ptr: *mut T,
+    pub(crate) unsafe fn read_leading_struct_size<T>(ptr: *mut T) -> Result<u32, LmnkStatus> {
+        check_ptr_align(ptr)?;
+        debug_assert!(size_of::<T>() >= size_of::<u32>());
+        debug_assert!(core::mem::align_of::<T>() >= core::mem::align_of::<u32>());
+        // SAFETY: Non-null and alignment for `T` (with `struct_size: u32` at offset 0) were
+        // verified above; caller guarantees the leading `u32` is initialized.
+        Ok(unsafe { ptr.cast::<u32>().read() })
+    }
+
+    /// Validates non-null and alignment on `ptr` and writes `val` directly via `ptr::write`
+    /// without forming `&mut T` over potentially uninitialized output memory.
+    ///
+    /// # Safety
+    /// When `ptr` is non-null and aligned, caller must ensure exclusive writable storage for
+    /// `size_of::<T>()` bytes at `ptr`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn write_out<T>(ptr: *mut T, val: T) -> Result<(), LmnkStatus> {
+        check_ptr_align(ptr)?;
+        // SAFETY: Non-null and alignment were verified above; caller guarantees exclusive writable
+        // storage at `ptr`. `ptr::write` does not read prior bytes.
+        unsafe { ptr.write(val) };
+        Ok(())
+    }
+
+    /// Validates non-null, alignment, and `isize::MAX` byte ceiling, zero-initializes `len` bytes
+    /// at `ptr`, and returns an exclusive byte slice over those `len` initialized bytes.
+    ///
+    /// # Safety
+    /// When `ptr` is non-null and aligned, caller must ensure `len` writable bytes are exclusively
+    /// accessible at `ptr` for `'a`.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn zero_and_slice_mut<'a>(
+        ptr: *mut u8,
         len: usize,
-    ) -> Result<&'a mut [T], LmnkStatus> {
-        if ptr.is_null() {
-            return Err(LMNK_ERR_NULL_POINTER);
-        }
-        if !ptr.is_aligned() {
-            return Err(LMNK_ERR_ALIGNMENT);
-        }
-        let elem_size = size_of::<T>().max(1);
-        if len > (isize::MAX as usize) / elem_size {
+    ) -> Result<&'a mut [u8], LmnkStatus> {
+        check_ptr_align(ptr)?;
+        if len > (isize::MAX as usize) {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        // SAFETY: Non-null, alignment, and byte-length bounds were checked above; caller
-        // guarantees `len` exclusively accessible initialized elements for `'a`.
-        Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
+        // SAFETY: Non-null, alignment, and `isize::MAX` bounds were verified above; caller
+        // guarantees `len` exclusively writable bytes at `ptr`. Zeroing first guarantees every
+        // byte in the resulting `&mut [u8]` is initialized.
+        unsafe {
+            ptr.write_bytes(0, len);
+            Ok(core::slice::from_raw_parts_mut(ptr, len))
+        }
     }
 }
 
@@ -271,15 +302,16 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_mut` checks non-null and alignment; caller satisfies validity contract.
-        let out = match unsafe { ptr_util::read_mut(info_out) } {
+        // SAFETY: `read_leading_struct_size` checks non-null and alignment and reads only the
+        // leading `struct_size` member initialized by caller.
+        let actual_size = match unsafe { ptr_util::read_leading_struct_size(info_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkAbiInfo>(out.struct_size) {
+        if let Err(code) = validate_struct_size::<LmnkAbiInfo>(actual_size) {
             return code;
         }
-        *out = LmnkAbiInfo {
+        let info = LmnkAbiInfo {
             struct_size: size_of::<LmnkAbiInfo>() as u32,
             abi_version_hex: LMNK_ABI_VERSION_HEX,
             capability_flags: compiled_capability_flags(),
@@ -295,6 +327,11 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             size_horizon_map: size_of::<LmnkHorizonMap>() as u32,
             reserved: [0; 2],
         };
-        LMNK_OK
+        // SAFETY: Non-null and alignment validated above; caller guarantees exclusive writable
+        // storage for `LmnkAbiInfo`.
+        match unsafe { ptr_util::write_out(info_out, info) } {
+            Ok(()) => LMNK_OK,
+            Err(code) => code,
+        }
     })
 }

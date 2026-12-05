@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -363,13 +363,27 @@ impl SigningKeyPair {
         {
             std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
         }
-        std::fs::write(path, *self.seed).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(path, perms).map_err(|e| IntegrityError::Io(e.to_string()))?;
+            file.set_permissions(perms)
+                .map_err(|e| IntegrityError::Io(e.to_string()))?;
         }
+        file.write_all(self.seed.as_slice())
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -1095,5 +1109,67 @@ mod tests {
                 "expected duplicate entry error, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn signed_container_rejects_trailing_bytes_and_nonzero_padding() {
+        let kp = SigningKeyPair::generate().expect("keygen");
+        let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
+        let sec = SectionInput {
+            kind: 0x0001,
+            flags: 0,
+            payload: b"odd-len-payload-17",
+        };
+        let sealed = seal_container_sections(
+            CONTAINER_FLAG_SNAPSHOT,
+            0xABCD_1234,
+            WallClockSec::new(1_700_000_000),
+            &[sec],
+            Some(&kp),
+        )
+        .expect("seal");
+        assert!(verify_container_integrity(&sealed, &policy).is_ok());
+
+        // Appending trailing smuggled bytes must fail closed.
+        let mut trailing = sealed.clone();
+        trailing.extend_from_slice(b"smuggled-tail");
+        assert!(matches!(
+            verify_container_integrity(&trailing, &policy),
+            Err(IntegrityError::Container(ContainerError::Corrupted))
+        ));
+
+        // Corrupting a zero-fill alignment pad byte must also fail closed.
+        let mut dirty_pad = sealed;
+        let pad_idx = 64 + 3 * SECTION_ENTRY_BYTES;
+        assert_eq!(dirty_pad[pad_idx], 0);
+        dirty_pad[pad_idx] = 0x55;
+        assert!(matches!(
+            verify_container_integrity(&dirty_pad, &policy),
+            Err(IntegrityError::Container(ContainerError::Corrupted))
+        ));
+    }
+
+    #[test]
+    fn signing_key_save_raw_file_roundtrips_cleanly() {
+        let kp = SigningKeyPair::generate().expect("keygen");
+        let dir =
+            std::env::temp_dir().join(format!("liminika_key_save_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret_path = dir.join("test.key");
+        kp.save_raw_file(&secret_path).expect("save_raw_file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secret_path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reloaded = SigningKeyPair::load_raw_file(&secret_path).expect("load_raw_file");
+        assert_eq!(reloaded.verifying_key(), kp.verifying_key());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

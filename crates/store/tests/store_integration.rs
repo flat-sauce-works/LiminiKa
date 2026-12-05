@@ -311,3 +311,80 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
 
     let _ = fs::remove_dir_all(&root_dir);
 }
+
+#[test]
+fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
+    let root_dir = unique_temp_dir("atomic_tmp_guard");
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let make_state = |epoch: u32| {
+        let mut ks = KernelState::new(0, 0);
+        ks.epoch_id = LogicalEpoch::new(epoch);
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = LogicalEpoch::new(epoch);
+        DormantSpaceState {
+            meta: HostMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(epoch),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                topology_crc32: topo_crc,
+                last_pulse: pulse,
+            },
+            kernel_state: ks,
+            trace_bank: TraceBank::empty(),
+            bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
+            horizon_map: HorizonMap::empty(),
+        }
+    };
+    let state = make_state(1);
+
+    // 1. Pre-existing regular stale `.tmp` is cleaned and replaced cleanly without orphan `.tmp`.
+    let target = root_dir.join("local/space.lmnkl");
+    fs::create_dir_all(target.parent().unwrap()).expect("mkdir");
+    let tmp_path = root_dir.join("local/space.lmnkl.tmp");
+    fs::write(&tmp_path, b"stale-temp-bytes").expect("write stale tmp");
+    let saved = store
+        .save_state_file("local/space.lmnkl", &state)
+        .expect("save over stale tmp");
+    assert_eq!(saved, target);
+    assert!(!tmp_path.exists());
+    let loaded = store
+        .load_state_file("local/space.lmnkl", topo_crc)
+        .expect("load")
+        .expect("some state");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(1));
+
+    // 2. Overwriting an existing state file succeeds cleanly and leaves no orphan `.tmp`.
+    let state2 = make_state(2);
+    store
+        .save_state_file("local/space.lmnkl", &state2)
+        .expect("overwrite save");
+    assert!(!tmp_path.exists());
+    let loaded2 = store
+        .load_state_file("local/space.lmnkl", topo_crc)
+        .expect("load2")
+        .expect("some state2");
+    assert_eq!(loaded2.meta.logical_epoch_id, LogicalEpoch::new(2));
+
+    // 3. If `.tmp` is a symlink on Unix, save fails closed without following it.
+    #[cfg(unix)]
+    {
+        let outside = root_dir.join("local/victim.bin");
+        fs::write(&outside, b"untouched").expect("write victim");
+        std::os::unix::fs::symlink(&outside, &tmp_path).expect("symlink");
+        let err = store
+            .save_state_file("local/space.lmnkl", &state2)
+            .unwrap_err();
+        assert!(matches!(err, StateIoError::Path(_)));
+        assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let _ = fs::remove_dir_all(&root_dir);
+}

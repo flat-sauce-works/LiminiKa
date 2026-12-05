@@ -11,7 +11,7 @@
 //!   pure in-memory, `0`-dependency, and WASM-compatible.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,9 @@ use crate::integrity::{
     IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
     verify_container_integrity,
 };
-use crate::path_guard::{PathGuardError, validate_confined_relative_path};
+use crate::path_guard::{
+    PathGuardError, reject_symlink_or_reparse_at, validate_confined_relative_path,
+};
 
 const HOST_META_BYTES: usize = 88;
 const KERNEL_STATE_BYTES: usize = 20;
@@ -320,20 +322,28 @@ impl LocalStateStore {
             fs::create_dir_all(parent).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
         let tmp_path = append_suffix(&target, ".tmp");
-        {
-            let mut file = File::create(&tmp_path).map_err(|e| StateIoError::Io(e.to_string()))?;
-            file.write_all(&encoded)
-                .map_err(|e| StateIoError::Io(e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| StateIoError::Io(e.to_string()))?;
+        reject_symlink_or_reparse_at(&tmp_path, ".tmp")?;
+        if fs::symlink_metadata(&tmp_path).is_ok() {
+            fs::remove_file(&tmp_path).map_err(|e| StateIoError::Io(e.to_string()))?;
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let cleanup = fs::remove_file(&tmp_path);
+            drop(cleanup);
+            return Err(StateIoError::Io(e.to_string()));
         }
         if let Err(rename_err) = fs::rename(&tmp_path, &target) {
-            if target.exists() {
-                fs::remove_file(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
-                fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
-            } else {
-                return Err(StateIoError::Io(rename_err.to_string()));
-            }
+            let cleanup = fs::remove_file(&tmp_path);
+            drop(cleanup);
+            return Err(StateIoError::Io(rename_err.to_string()));
         }
         Ok(target)
     }
