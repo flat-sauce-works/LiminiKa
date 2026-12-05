@@ -70,21 +70,19 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     Ok(())
 }
 
-/// Returns `true` when `meta` describes a symbolic link or (on Windows) an NTFS reparse point
-/// such as a directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+/// Returns `true` when `meta` describes a symbolic link or an NTFS reparse point such as a
+/// directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+#[cfg(windows)]
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns `true` when `meta` describes a symbolic link.
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 /// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink/reparse point or

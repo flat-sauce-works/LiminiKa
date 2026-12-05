@@ -381,7 +381,10 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         let err = store
             .save_state_file("local/space.lmnkl", &state2)
             .unwrap_err();
-        assert!(matches!(err, StateIoError::Path(_)));
+        assert!(matches!(
+            err,
+            StateIoError::PathGuard(liminika_store::PathGuardError::SymlinkComponent(_))
+        ));
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         let _ = fs::remove_file(&tmp_path);
     }
