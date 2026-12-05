@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use liminika_host::{PathGuardError, TopologyAtlas};
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
-    DslCompileError, HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES,
-    LmnkPackageError, SigningKeyPair, VerifyingPublicKey, compile_dsl_to_blueprint,
+    HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
+    SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
     default_host_bounds, default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp,
     validate_local_output_path, verify_lmnkp,
 };
@@ -93,7 +93,7 @@ pub enum CliError {
     /// Path guard rejection on an input or output filesystem path.
     PathGuard(PathGuardError),
     /// `.lmnk` specification parsing, compilation, or `TopologyAtlas` static audit failure.
-    Compile(DslCompileError),
+    Compile(SpecCompileError),
     /// `.lmnkp` packing or verification failure.
     Package(LmnkPackageError),
     /// Cryptographic key or integrity error.
@@ -123,8 +123,8 @@ impl From<PathGuardError> for CliError {
     }
 }
 
-impl From<DslCompileError> for CliError {
-    fn from(e: DslCompileError) -> Self {
+impl From<SpecCompileError> for CliError {
+    fn from(e: SpecCompileError) -> Self {
         Self::Compile(e)
     }
 }
@@ -521,15 +521,16 @@ fn blueprint_rel_label(path: &Path) -> String {
 
 fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<(), CliError> {
     let raw = read_lmnk_bounded(input)?;
-    let parsed = parse_and_validate_lmnk(&raw).map_err(DslCompileError::from)?;
+    let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
     let doc = if detach_local {
         parsed.detach_local()
     } else {
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp = compile_dsl_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
-    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(DslCompileError::from)?;
+    let bp =
+        compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
+    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     let local_count = (0..atlas.len())
         .filter(|&i| {
@@ -651,15 +652,16 @@ fn cmd_inspect<W: Write>(
     out: &mut W,
 ) -> Result<(), CliError> {
     let raw = read_lmnk_bounded(input)?;
-    let parsed = parse_and_validate_lmnk(&raw).map_err(DslCompileError::from)?;
+    let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
     let doc = if detach_local {
         parsed.detach_local()
     } else {
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp = compile_dsl_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
-    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(DslCompileError::from)?;
+    let bp =
+        compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
+    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     if mermaid {
         let diagram = atlas.render_mermaid(None);

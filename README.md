@@ -35,11 +35,12 @@ LiminiKa is structured as a **3-tier, 10-crate ecosystem** (see [`docs/architect
           |
 [crates/]                100% domain-agnostic pure OS (`0` lines of LLM/DB/network code)
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
-                                                        |-> Lv.3 Host   liminika-host  (in-memory, WASM)
                                                         |-> Lv.3 FFI    liminika-ffi   (14-fn 0x0000_0700 C-ABI)
-  Lv.3 Spec  liminika-spec  (0 internal/external deps, WASM)
-  Lv.3 Store liminika-store (cold I/O + 5 audited crypto crates: BLAKE3/SHA-256/Ed25519)
-  Lv.3 CLI   liminika-cli   (pure OS CLI over spec/host/store, 0 LLM)
+                                                        |-> Lv.3 Host   liminika-host  (in-memory, WASM)
+                                                                            |
+  Lv.3 Spec  liminika-spec (0 internal/external deps, WASM) ---------------+-> Lv.3 Store liminika-store (I/O + 5 crypto)
+                                                                                              |
+                                                                                              +-> Lv.3 CLI liminika-cli (0 LLM)
 ```
 
 - **Strict safety & purity boundaries**: **9 of 10** workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` is the sole audited FFI boundary (`0` external deps, `0` heap allocation, `0` floats, `0 void*`, `catch_unwind`, Strict Provenance `ptr.is_aligned()`). **7 of 10** crates have zero external dependencies, **5 of 10** compile cleanly to `wasm32-unknown-unknown`, and **4** low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
@@ -193,11 +194,11 @@ space composite_hub {
 Packing into a portable `.lmnkp` package automatically rejects `local_only` subtrees unless stripped explicitly with `--detach-local` (preserving `public_base_crc32` bit-for-bit):
 
 ```bash
-cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out .scratch/demo.lmnkp --detach-local
-cargo run --locked -p liminika-cli -- verify .scratch/demo.lmnkp
+cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out demo.lmnkp --detach-local
+cargo run --locked -p liminika-cli -- verify demo.lmnkp
 ```
 
-See [`docs/architecture/lmnk_spec.md`](./docs/architecture/lmnk_spec.md) for the complete grammar and validation rules.
+See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for the complete grammar and validation rules.
 
 ---
 
@@ -214,15 +215,17 @@ Measured on reference hardware (AMD Ryzen 5 7600, 64 GB DDR5, NVIDIA GeForce RTX
 | **`Phi-4-mini`** (`Q4_K_M`) | `0.000000` drift (`4/4` Axis 1 `hit=44.4%`, `sem_forb=0.0%`; `+600s` evap `96 -> 5`) | `100%` `Unobserved`, `KL = 0.000000` | Guard trap `100%` (`dLP=-3.1402`), `TRIAD 8/8` | GPU VRAM `6118 -> 6122 -> 6122 MiB` (`0 MiB` `16 -> 256`) | `0.728 ms` (`0.091%` of `798.7 ms` turn @ `50.7 tok/s`) |
 | **`Ministral-3-3B`** (`Q4_K`) | `0.000000` drift (`4/4` Axis 1 `hit=88.9%`, `sem_forb=0.0%`; `+600s` evap `96 -> 5`) | `100%` `Unobserved`, `KL = 0.000000` | Guard trap `100%` (`dLP=-4.2159`), `TRIAD 8/8` | GPU VRAM `5539 -> 5534 -> 5530 MiB` (`0 B` slot VRAM) | `0.966 ms` (`0.084%` of `1155.6 ms` turn @ `45.0 tok/s`) |
 
-Full tables, standalone `phi4_bench` / `ministral_bench` results, and reproduction commands live in [`docs/benchmark/benchmarks.md`](./docs/benchmark/benchmarks.md).
+*Board-total VRAM readings (`nvidia-smi`, including base model weights, KV cache, and Windows WDDM overhead); LiminiKa's per-space slot VRAM delta is `0 B`.*
+
+Full tables, standalone `phi4_bench` / `ministral_bench` results, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
 
 ---
 
 ## Documentation
 
-- **Architecture**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [C-ABI Spec (`0x0000_0700`)](./docs/architecture/c_abi_spec.md) | [Container & Package Spec](./docs/architecture/container_spec.md) | [`.lmnk` Specification](./docs/architecture/lmnk_spec.md)
-- **Benchmarks**: [CPU Kernel & RTX 4070 Evaluation Results](./docs/benchmark/benchmarks.md)
-- **Development**: [Getting Started](./docs/dev/getting_started.md) | [Testing & Verification](./docs/dev/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
+- **Architecture & Benchmarks**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [CPU & RTX 4070 Benchmarks](./docs/architecture/benchmarks.md)
+- **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0700`)](./docs/specs/c_abi_spec.md)
+- **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 
 ---
@@ -249,7 +252,7 @@ LiminiKa/
 ├── examples/spec/         # Canonical .lmnk boundary blueprints (composite_demo, limina_poc, hierarchy_timescale)
 ├── fuzz/                  # Isolated cargo-fuzz workspace (lmnk_spec, lmnkc_container, lmnkl_state, lmnkp_package)
 ├── tests/fixtures/        # Frozen evaluation fixture corpus
-└── docs/                  # Architecture, benchmarks, development guides, and archived GCSO paper
+└── docs/                  # Architecture & benchmarks, formal specs, guides, and archived GCSO paper
 ```
 
 ---

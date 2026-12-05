@@ -31,7 +31,7 @@ All measurements below are recorded directly from local runs on the reference ha
 
 ### 2.1 Pure Kernel Release Latencies (Ryzen 5 7600, `RUSTFLAGS="-C target-feature=+avx2,+fma"`)
 
-Measured via the built-in release latency probes in `crates/kernel/tests/zero_alloc.rs` and `crates/core/tests/zero_alloc_and_bench.rs` (100% `#![forbid(unsafe_code)]`, `0` heap allocations, `0` floating-point operations):
+Measured via the built-in release latency probes in [`crates/kernel/tests/zero_alloc.rs`](../../crates/kernel/tests/zero_alloc.rs) and [`crates/core/tests/zero_alloc_and_bench.rs`](../../crates/core/tests/zero_alloc_and_bench.rs) (100% `#![forbid(unsafe_code)]`, `0` heap allocations, `0` floating-point operations):
 
 | Benchmark | Crate | Iterations | Measured Latency |
 | :--- | :--- | ---: | ---: |
@@ -91,6 +91,8 @@ Exercises the entire `.lmnk -> .lmnkp (BLAKE3+Ed25519) -> .lmnkc -> .lmnkl` pipe
 | **Proof 2: Space Scaling (`1 -> 16 -> 256`)** | GPU VRAM `6118 -> 6122 -> 6122 MiB` (`0 MiB` `16 -> 256`, `slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) | GPU VRAM `5539 -> 5534 -> 5530 MiB` (`slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) |
 | **Proof 3: Cold Re-Expansion Latency (`n = 64`)** | `.lmnkc` cold load `P50 = 0.728 ms`, `P99 = 1.129 ms` (`0.0911%` / `0.1414%` of `798.7 ms` 1-turn gen @ `50.7 tok/s`); full paged cold step `P50 = 3.646 ms` | `.lmnkc` cold load `P50 = 0.966 ms`, `P99 = 1.371 ms` (`0.0836%` / `0.1186%` of `1155.6 ms` 1-turn gen @ `45.0 tok/s`); full paged cold step `P50 = 4.299 ms` |
 | **Proof 4: Live Cross-Space Isolation** | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact |
+
+*Note on GPU VRAM readings*: `6118 MiB` (`Phi-4-mini`) and `5539 MiB` (`Ministral-3-3B`) are board-total readings from `nvidia-smi` (base model weights, KV cache, CUDA context, and Windows WDDM desktop overhead). LiminiKa's per-space slot VRAM delta is `0 B`.
 
 ---
 

@@ -28,7 +28,7 @@ use liminika_core::{
 };
 use liminika_host::{AtlasBlueprint, HOST_BOUND_AXES, TopologyAtlas, WallClockSec};
 use liminika_kernel::{PhysicalBoundSpec, ResonancePolicy};
-use liminika_spec::{DslDocument, DslHashSpec, parse_and_validate_lmnk};
+use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
 use crate::integrity::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, HashAlgorithm,
@@ -42,7 +42,7 @@ use crate::path_guard::{
     validate_local_output_path,
 };
 use crate::spec_bridge::{
-    DslCompileError, compile_dsl_to_blueprint, default_host_bounds, default_host_resonance,
+    SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
 };
 
 /// Hard upper byte limit (`64 MiB`) enforced for any `.lmnkp` package.
@@ -124,7 +124,7 @@ pub enum LmnkPackageError {
     /// Cryptographic integrity (SHA-256 / BLAKE3 / Ed25519) check failed.
     Integrity(IntegrityError),
     /// `.lmnk` specification compilation or `TopologyAtlas` verification failed.
-    Compile(DslCompileError),
+    Compile(SpecCompileError),
     /// Filesystem or confinement path guard error.
     Io(String),
 }
@@ -174,8 +174,8 @@ impl From<IntegrityError> for LmnkPackageError {
     }
 }
 
-impl From<DslCompileError> for LmnkPackageError {
-    fn from(e: DslCompileError) -> Self {
+impl From<SpecCompileError> for LmnkPackageError {
+    fn from(e: SpecCompileError) -> Self {
         Self::Compile(e)
     }
 }
@@ -733,7 +733,7 @@ impl LmnkPackageOwned {
 }
 
 /// Verified `.lmnkp` package together with its cryptographic [`IntegrityReport`] and parsed
-/// portable [`DslDocument`].
+/// portable [`SpecDocument`].
 #[derive(Debug, Clone)]
 pub struct VerifiedPackage {
     /// Verified owned package archive.
@@ -741,7 +741,7 @@ pub struct VerifiedPackage {
     /// Cryptographic digest and Ed25519 verification report.
     pub integrity: IntegrityReport,
     /// Parsed and validated portable zero-knob `.lmnk` document from `source.lmnk`.
-    pub document: DslDocument,
+    pub document: SpecDocument,
 }
 
 impl VerifiedPackage {
@@ -749,13 +749,13 @@ impl VerifiedPackage {
     /// portable `source.lmnk` inside this `.lmnkp` package.
     ///
     /// # Errors
-    /// Returns [`DslCompileError`] if compilation or `TopologyAtlas` verification fails.
+    /// Returns [`SpecCompileError`] if compilation or `TopologyAtlas` verification fails.
     pub fn rebuild_atlas(
         &self,
         default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
         default_resonance: ResonancePolicy,
-    ) -> Result<(AtlasBlueprint, Arc<TopologyAtlas>), DslCompileError> {
-        let blueprint = compile_dsl_to_blueprint(
+    ) -> Result<(AtlasBlueprint, Arc<TopologyAtlas>), SpecCompileError> {
+        let blueprint = compile_spec_to_blueprint(
             &self.document,
             LMNKP_ENTRY_SOURCE,
             default_bounds,
@@ -830,7 +830,7 @@ impl VerifiedPackage {
 /// - When `detach_local == false`, any `local_only` space or `.lmnkl` state path is **hard-rejected**
 ///   with [`LmnkPackageError::LocalContamination`].
 /// - When `detach_local == true`, `local_only` subtrees and `.lmnkl` paths are cleanly stripped via
-///   [`DslDocument::detach_local`], preserving [`TopologyAtlas::public_base_crc32`] bit-for-bit.
+///   [`SpecDocument::detach_local`], preserving [`TopologyAtlas::public_base_crc32`] bit-for-bit.
 /// - Every referenced `resource` under `asset_root` is confined via `path_guard`, verified against
 ///   its declared `sha256` or `blake3` digest, and wrapped into a 64B-aligned `LMNK` container
 ///   (`CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE`).
@@ -839,13 +839,13 @@ impl VerifiedPackage {
 /// Returns [`LmnkPackageError`] on `.lmnk` spec or Atlas error, local/ephemeral contamination, missing or
 /// mismatched resource digest, or I/O/alignment error.
 pub fn pack_lmnk_to_lmnkp(
-    dsl_src: &str,
+    spec_src: &str,
     asset_root: Option<&Path>,
     detach_local: bool,
     hash_algo: HashAlgorithm,
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, LmnkPackageError> {
-    let raw_doc = parse_and_validate_lmnk(dsl_src).map_err(DslCompileError::from)?;
+    let raw_doc = parse_and_validate_lmnk(spec_src).map_err(SpecCompileError::from)?;
     if raw_doc.has_ephemeral_elements() {
         return Err(LmnkPackageError::EphemeralPersistenceDenied(
             "source .lmnk contains ephemeral restriction".to_string(),
@@ -871,13 +871,13 @@ pub fn pack_lmnk_to_lmnkp(
     }
 
     // Compile and statically audit the portable blueprint through TopologyAtlas SSOT.
-    let bp = compile_dsl_to_blueprint(
+    let bp = compile_spec_to_blueprint(
         &portable_doc,
         LMNKP_ENTRY_SOURCE,
         default_host_bounds(),
         default_host_resonance(),
     )?;
-    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(DslCompileError::from)?;
+    let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     let canonical_lmnk = portable_doc.render_canonical();
     let manifest = format_manifest_json(
@@ -919,8 +919,8 @@ pub fn pack_lmnk_to_lmnkp(
         }
 
         let (res_algo, expected_hex) = match &res.digest {
-            DslHashSpec::Sha256(h) => (HashAlgorithm::Sha256, h.as_str()),
-            DslHashSpec::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
+            SpecHash::Sha256(h) => (HashAlgorithm::Sha256, h.as_str()),
+            SpecHash::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = compute_digest_bytes(res_algo, &raw_bytes);
@@ -972,7 +972,7 @@ pub fn verify_lmnkp(
     let src_str = std::str::from_utf8(src_bytes).map_err(|_| {
         LmnkPackageError::MalformedArchive(format!("'{LMNKP_ENTRY_SOURCE}' is not valid UTF-8"))
     })?;
-    let document = parse_and_validate_lmnk(src_str).map_err(DslCompileError::from)?;
+    let document = parse_and_validate_lmnk(src_str).map_err(SpecCompileError::from)?;
     if document.has_local_elements() {
         return Err(LmnkPackageError::LocalContamination(
             "verified package source.lmnk still contains local elements".to_string(),
@@ -994,8 +994,8 @@ pub fn verify_lmnkp(
     for res in &verified.document.resources {
         let payload = verified.extract_immutable_resource(&res.name, policy)?;
         let (res_algo, expected_hex) = match &res.digest {
-            DslHashSpec::Sha256(h) => (HashAlgorithm::Sha256, h.as_str()),
-            DslHashSpec::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
+            SpecHash::Sha256(h) => (HashAlgorithm::Sha256, h.as_str()),
+            SpecHash::Blake3(h) => (HashAlgorithm::Blake3, h.as_str()),
         };
         let expected_bytes = parse_hex_digest(expected_hex)?;
         let actual_bytes = compute_digest_bytes(res_algo, payload);

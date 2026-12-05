@@ -5,10 +5,10 @@
 //! validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
 //! WASM-compatible).
 //!
-//! Parses `.lmnk` source text into [`DslDocument`], enforces DoS bounds and tree-integrity
+//! Parses `.lmnk` source text into [`SpecDocument`], enforces DoS bounds and tree-integrity
 //! invariants (including hard rejection of portable spaces beneath `local_only` parents), and
-//! supports deterministic local-space detachment ([`DslDocument::detach_local`]) and canonical
-//! formatting ([`DslDocument::render_canonical`]).
+//! supports deterministic local-space detachment ([`SpecDocument::detach_local`]) and canonical
+//! formatting ([`SpecDocument::render_canonical`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -27,8 +27,8 @@ pub use self::validate::*;
 /// Parses and structurally validates `.lmnk` source text fail-closed.
 ///
 /// # Errors
-/// Returns [`DslError`] on any lexical, syntax, limit, digest, or structural violation.
-pub fn parse_and_validate_lmnk(src: &str) -> Result<DslDocument, DslError> {
+/// Returns [`SpecError`] on any lexical, syntax, limit, digest, or structural violation.
+pub fn parse_and_validate_lmnk(src: &str) -> Result<SpecDocument, SpecError> {
     let doc = parse_lmnk_raw(src)?;
     validate_document(&doc)?;
     Ok(doc)
@@ -137,7 +137,7 @@ space root {
 }
 "#;
         let err = parse_and_validate_lmnk(bad_tree).unwrap_err();
-        assert_eq!(err.kind, DslErrorKind::PortableUnderLocalParent);
+        assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
         let float_knob = r#"
 space root {
@@ -145,7 +145,7 @@ space root {
 }
 "#;
         let err2 = parse_and_validate_lmnk(float_knob).unwrap_err();
-        assert_eq!(err2.kind, DslErrorKind::LexError);
+        assert_eq!(err2.kind, SpecErrorKind::LexError);
 
         let bad_digest = r#"
 resource bad {
@@ -155,6 +155,6 @@ resource bad {
 space root {}
 "#;
         let err3 = parse_and_validate_lmnk(bad_digest).unwrap_err();
-        assert_eq!(err3.kind, DslErrorKind::InvalidDigest);
+        assert_eq!(err3.kind, SpecErrorKind::InvalidDigest);
     }
 }

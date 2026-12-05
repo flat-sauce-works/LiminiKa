@@ -49,7 +49,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 ## Optional Local Checks
 
-Running checks locally is optional—CI validates PRs automatically. See [`docs/dev/testing.md`](./docs/dev/testing.md) for the complete matrix.
+Running checks locally is optional—CI validates PRs automatically. See [`docs/guides/testing.md`](./docs/guides/testing.md) for the complete matrix.
 
 ### One-Command Hygiene & Formatting Fixer
 

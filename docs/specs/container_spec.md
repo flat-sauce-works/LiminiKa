@@ -19,7 +19,7 @@ Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsaf
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
-| Offset | Type | Field | Invariant |
+| Offset | Type | Member | Invariant |
 | ---: | :--- | :--- | :--- |
 | `0..4` | `u32` | `magic` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian) |
 | `4..8` | `u32` | `version` | `0x0000_0700` (`CONTAINER_VERSION_V07`) |
@@ -88,13 +88,13 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
 Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-party archive dependencies):
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
-- **64-Byte Payload Alignment**: PKZIP extra-field ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
+- **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
 - **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.lmnk_asset` (64 B-aligned `PORTABLE_PACKAGE | IMMUTABLE` containers), `integrity.blake3` (default) or `integrity.sha256`, and optional `signature.ed25519`.
 - **Triple Hard-Reject Border Wall** (enforced on both packing and loading):
   1. **Extension wall**: Rejects any `.lmnkl` entry name (case-insensitive).
   2. **Binary content wall**: Inspects every entry beginning with `"LMNK"` magic regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
   3. **Source spec wall**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `local_only` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
-- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `DslDocument::detach_local()` before packing, preserving `TopologyAtlas::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
+- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyAtlas::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
 
 ---
 
@@ -103,9 +103,9 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.rs`:
 
 - **`.lmnkl` Codec & `LocalStateStore`**:
-  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container with atomic temp-file write + rename and optional Ed25519 signing.
+  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container with bounded reads (`<= 64 MiB`), atomic `.tmp -> sync_all -> rename` writes, and optional Ed25519 signing.
   - Enforces **4-organ epoch parity** on load and applies **absence evaporation** using `WallClockSec::evaporation_ticks_since()` with `.high_water()` NTP rollback protection.
-  - **Fail-closed `.corrupt` quarantine**: Corrupted or tampered `.lmnkl` files are atomically quarantined to `*.lmnkl.corrupt` instead of crashing or loading partial state.
+  - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
   - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).
-  - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`) and rejects symlink escapes and Win32 device namespaces (`\\.\`).
+  - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).

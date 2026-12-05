@@ -17,7 +17,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, SigningKeyPair, VerifyingPublicKey,
-    compile_dsl_to_blueprint, default_host_bounds, default_host_resonance, pack_lmnk_to_lmnkp,
+    compile_spec_to_blueprint, default_host_bounds, default_host_resonance, pack_lmnk_to_lmnkp,
     verify_lmnkp,
 };
 
@@ -425,7 +425,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
 
     let raw_lmnk = fs::read_to_string(paths.lmnk_path)?;
     let full_doc = parse_and_validate_lmnk(&raw_lmnk)?;
-    let full_bp = compile_dsl_to_blueprint(
+    let full_bp = compile_spec_to_blueprint(
         &full_doc,
         "full_stack_e2e.lmnk",
         default_host_bounds(),

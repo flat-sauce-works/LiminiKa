@@ -43,7 +43,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, LocalStateStore, SigningKeyPair,
-    VerifyingPublicKey, compile_dsl_to_blueprint, default_host_bounds, default_host_resonance,
+    VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
     pack_lmnk_to_lmnkp, verify_lmnkp,
 };
 
@@ -684,7 +684,7 @@ fn run_proof1_paired_accuracy(
     fs::write(&lmnk_path, &lmnk_src)?;
 
     let full_doc = parse_and_validate_lmnk(&lmnk_src)?;
-    let full_bp = compile_dsl_to_blueprint(
+    let full_bp = compile_spec_to_blueprint(
         &full_doc,
         "phase4d_e2e.lmnk",
         default_host_bounds(),

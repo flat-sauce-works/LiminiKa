@@ -4,8 +4,8 @@
 
 `liminika-spec` (`crates/spec`) is a zero-dependency (`0` internal deps, `0` external deps), `#![forbid(unsafe_code)]`, zero-float, zero-`std::fs`, `wasm32-unknown-unknown`-compatible recursive-descent lexer, parser, structural validator, local-subtree detacher, and canonical renderer for `.lmnk` boundary blueprints (`parse_and_validate_lmnk`).
 
-- **Zero-Knob Design**: `.lmnk` files declare **strictly structural topology, roles, policy tags, confinement restrictions, content-addressed resources, and discrete space-local time granularity** (`evaporation_unit_sec`). Floating-point tuning weights and empirical thresholds are lexically rejected (`DslErrorKind::LexError`).
-- **Compilation Bridge**: `crates/store/src/spec_bridge.rs` compiles a validated `DslDocument` into a `liminika-host::TopologyAtlas` (Kahn DAG ordering, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
+- **Zero-Knob Design**: `.lmnk` files declare strictly structural topology, roles, policy tags, confinement restrictions, content-addressed resources, and discrete space-local time granularity (`evaporation_unit_sec`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
+- **Compilation Bridge**: `crates/store/src/spec_bridge.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_atlas`) compiles a validated `SpecDocument` into a `liminika-host::TopologyAtlas` (Kahn DAG ordering, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
 
 ---
 
@@ -19,20 +19,20 @@
 - **Unsigned 32-bit integers**: Decimal (`0..=4294967295`) or hexadecimal (`0x...`). Negative numbers and floating-point literals (e.g., `0.85`) are rejected.
 - **Booleans**: `true` or `false`.
 - **String literals**: Single-line double-quoted `"..."` strings. Embedded newlines, NUL (`0x00`), ASCII control bytes (`< 0x20`), and DEL (`0x7F`) are rejected.
-- **Source Spans**: Every declaration and `DslError` carries a 1-based `Span { line, col }`.
+- **Source Spans**: Every declaration and `SpecError` carries a 1-based `Span { line, col }`.
 
 ### 2.2 Hard Parser & Validator Limits (`crates/spec/src/parser.rs`)
 
 | Constant | Limit | Purpose |
 | :--- | ---: | :--- |
-| `LMNK_DSL_MAX_INPUT_BYTES` | `1,048,576` B (`1 MiB`) | Upper bound on UTF-8 source byte size |
-| `LMNK_DSL_MAX_LEXEMES` | `65,536` lexemes | Upper bound on lexed token stream |
-| `LMNK_DSL_MAX_IDENT_LEN` | `64` bytes | Upper bound on identifier length |
-| `LMNK_DSL_MAX_SPACES` | `4,096` spaces | Upper bound on spaces per document |
-| `LMNK_DSL_MAX_NEST_DEPTH` | `16` levels | Upper bound on recursive `space` nesting |
-| `LMNK_DSL_MAX_RESOURCES` | `256` resources | Upper bound on top-level `resource` blocks |
-| `LMNK_DSL_MAX_PORTS_PER_SPACE` | `16` ports | Matches `Lv.0 MAX_PORTS` |
-| `LMNK_DSL_MAX_LANES_PER_SPACE` | `8` lanes | Matches `Lv.1 MAX_LANES` |
+| `LMNK_SPEC_MAX_INPUT_BYTES` | `1,048,576` B (`1 MiB`) | Upper bound on UTF-8 source byte size |
+| `LMNK_SPEC_MAX_LEXEMES` | `65,536` lexemes | Upper bound on lexed token stream |
+| `LMNK_SPEC_MAX_IDENT_LEN` | `64` bytes | Upper bound on identifier length |
+| `LMNK_SPEC_MAX_SPACES` | `4,096` spaces | Upper bound on spaces per document |
+| `LMNK_SPEC_MAX_NEST_DEPTH` | `16` levels | Upper bound on recursive `space` nesting |
+| `LMNK_SPEC_MAX_RESOURCES` | `256` resources | Upper bound on top-level `resource` blocks |
+| `LMNK_SPEC_MAX_PORTS_PER_SPACE` | `16` ports | Matches `Lv.0 MAX_PORTS` |
+| `LMNK_SPEC_MAX_LANES_PER_SPACE` | `8` lanes | Matches `Lv.1 MAX_LANES` |
 
 ---
 
@@ -83,10 +83,10 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 | Category | Keywords | Corresponding `Lv.0` / `Lv.1` Bit |
 | :--- | :--- | :--- |
-| **`role`** (`DslPortRole`) | `anchor`, `hypothesis`, `subspace`, `read_only`, `residual`, `temporal` | `PORT_ROLE_*` (`1<<0`..`1<<5`) |
-| **`tags`** (`DslPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`1<<0..3`, `1<<6..7`) |
-| **`restrict`** (`DslRestrict`) | `local_only`, `no_egress`, `ephemeral`, `immutable`, `pinned` | `RESTRICT_*` (`1<<0`..`1<<4`) |
-| **Resource digest** (`DslHashSpec`) | `blake3` (64 lowercase hex, default), `sha256` (64 lowercase hex, compat) | `0xFF03` / `0xFF01` |
+| **`role`** (`SpecPortRole`) | `anchor`, `hypothesis`, `subspace`, `read_only`, `residual`, `temporal` | `PORT_ROLE_*` (`1<<0`..`1<<5`) |
+| **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`1<<0..3`, `1<<6..7`) |
+| **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `immutable`, `pinned` | `RESTRICT_*` (`1<<0`..`1<<4`) |
+| **Resource digest** (`SpecHash`) | `blake3` (64 lowercase hex, default), `sha256` (64 lowercase hex, compat) | `0xFF03` / `0xFF01` |
 
 ---
 
@@ -94,11 +94,11 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 `validate_document` enforces fail-closed structural invariants:
 
-1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`DslErrorKind::DuplicateName`).
-2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`DslErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
-3. **Strict content-addressed digests**: Every `resource` must specify a POSIX relative `path` (free of `..` and control bytes) and exactly one valid 64-character lowercase hexadecimal `blake3` or `sha256` digest (`DslErrorKind::InvalidDigest`).
-4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`DslErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space.
-5. **Idempotent `detach_local()` & `render_canonical()`**: Calling `DslDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving the portable graph's `TopologyAtlas::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
+1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`SpecErrorKind::DuplicateName`).
+2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
+3. **Strict content-addressed digests**: Every `resource` must specify a POSIX relative `path` (free of `..` and control bytes) and exactly one valid 64-character lowercase hexadecimal `blake3` or `sha256` digest (`SpecErrorKind::InvalidDigest`).
+4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space.
+5. **Idempotent `detach_local()` & `render_canonical()`**: Calling `SpecDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving the portable graph's `TopologyAtlas::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
 
 ---
 
@@ -112,6 +112,8 @@ Three canonical specifications live in [`examples/spec/`](../../examples/spec/):
 
 ### CLI Workflow (`liminika-cli`)
 
+`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control:
+
 ```bash
 # 1. Validate and statically audit a .lmnk specification through TopologyAtlas
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
@@ -121,13 +123,13 @@ cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk --
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
 # 3. Generate Ed25519 keys, pack (BLAKE3 default, or --hash sha256), and verify
-cargo run --locked -p liminika-cli -- keygen --secret .scratch/dev.key --public .scratch/dev.pub
+cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
-  --out .scratch/composite_demo.lmnkp --detach-local --sign-key .scratch/dev.key
-cargo run --locked -p liminika-cli -- verify .scratch/composite_demo.lmnkp --pubkey .scratch/dev.pub
+  --out composite_demo.lmnkp --detach-local --sign-key dev.key
+cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
 
 # 4. Pack a 100% portable blueprint with explicit SHA-256 compatibility option
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
-  --out .scratch/hierarchy_sha256.lmnkp --hash sha256
-cargo run --locked -p liminika-cli -- verify .scratch/hierarchy_sha256.lmnkp
+  --out hierarchy_sha256.lmnkp --hash sha256
+cargo run --locked -p liminika-cli -- verify hierarchy_sha256.lmnkp
 ```

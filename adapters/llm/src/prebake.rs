@@ -615,6 +615,18 @@ pub struct BakeConfig {
     pub simhash_mode: SimHashMode,
 }
 
+impl Default for BakeConfig {
+    fn default() -> Self {
+        Self {
+            cka_target_layers: 4,
+            prior_rank: 8,
+            steer_max_rad: 0.12,
+            sig_policy: SigMatchPolicy::HAMMING_32,
+            simhash_mode: SimHashMode::AlignedRademacher,
+        }
+    }
+}
+
 fn pool_layers(per_layer: &[Vec<Vec<f32>>], mask: u64, probe_idx: usize, dim: usize) -> Vec<f32> {
     let mut acc = vec![0.0_f64; dim];
     let mut count = 0usize;

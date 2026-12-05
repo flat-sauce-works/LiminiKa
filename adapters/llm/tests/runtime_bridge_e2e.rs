@@ -961,3 +961,65 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
+    let tmp = fresh_temp_dir("broker_restore_requeue");
+    let cache_root = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let probe_texts = [
+        "restore probe 0",
+        "restore probe 1",
+        "restore probe 2",
+        "restore probe 3",
+        "restore probe 4",
+        "restore probe 5",
+        "restore probe 6",
+        "restore probe 7",
+    ];
+    let model_hash: u64 = 0xCAFE_1024;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x1024);
+
+    let mut cache = LlmSlotCache::new(&cache_root, fp, LlmBridgeConfig::default(), 4);
+    cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
+    cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+    let s1_path = cache.write_slot_cache(ExecutorSlotId(1), &art).unwrap();
+    cache.set_focus_floor(Some(ExecutorSlotId(0)), None);
+    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(domain.current_tier(), OffloadTier::Tier1);
+    assert_eq!(domain.queued_restore_count(), 1);
+
+    // Simulate transient disk outage by removing the evicted slot's cache file before restore.
+    fs::remove_file(&s1_path).unwrap();
+    assert!(!domain.restore_one(axis0));
+    assert_eq!(domain.queued_restore_count(), 1);
+    assert_eq!(domain.current_tier(), OffloadTier::Tier1);
+
+    // Restore file -> subsequent restore_one succeeds and returns to Tier0.
+    domain
+        .cache_mut()
+        .write_slot_cache(ExecutorSlotId(1), &art)
+        .unwrap();
+    assert!(domain.restore_one(axis0));
+    assert_eq!(domain.queued_restore_count(), 0);
+    assert_eq!(domain.current_tier(), OffloadTier::Tier0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

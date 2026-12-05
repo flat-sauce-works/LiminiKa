@@ -58,19 +58,18 @@ The `liminika` binary (`crates/cli`) validates `.lmnk` blueprints, renders SSOT 
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
-# Generate an Ed25519 keypair under .scratch/ (gitignored)
-mkdir -p .scratch
-cargo run --locked -p liminika-cli -- keygen --secret .scratch/dev.key --public .scratch/dev.pub
+# Generate a local Ed25519 keypair (never commit private keys)
+cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 
 # Pack composite_demo.lmnk into a signed BLAKE3 .lmnkp (detaching local_only subtrees) and verify
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
-  --out .scratch/composite_demo.lmnkp --detach-local --sign-key .scratch/dev.key
-cargo run --locked -p liminika-cli -- verify .scratch/composite_demo.lmnkp --pubkey .scratch/dev.pub
+  --out composite_demo.lmnkp --detach-local --sign-key dev.key
+cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
 
 # Pack a 100% portable blueprint using explicit SHA-256 compatibility mode
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
-  --out .scratch/hierarchy.lmnkp --hash sha256
-cargo run --locked -p liminika-cli -- verify .scratch/hierarchy.lmnkp
+  --out hierarchy.lmnkp --hash sha256
+cargo run --locked -p liminika-cli -- verify hierarchy.lmnkp
 ```
 
 Run `cargo run --locked -p liminika-cli -- --help` for full option details (`check`, `pack`, `verify`, `inspect`, `keygen`).
@@ -95,7 +94,7 @@ cargo xtask --check-cpp        # Native Clang/GCC
 cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++
 ```
 
-See the [C-ABI Specification](../architecture/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c) for API usage.
+See the [C-ABI Specification](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c) for API usage.
 
 ---
 
@@ -118,4 +117,7 @@ cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --featu
 cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin full_stack_e2e -- --model ministral
 ```
 
-See [Benchmarks & Evaluation Results](../benchmark/benchmarks.md) for measured metrics and [Testing & Verification](./testing.md) for the complete verification gate suite.
+Next steps:
+- [Adapters & External Apps](./adapters_and_apps.md) — integrating `liminika-llm` or building custom non-LLM adapters
+- [Benchmarks & Evaluation Results](../architecture/benchmarks.md) — measured CPU & RTX 4070 metrics
+- [Testing & Verification](./testing.md) — complete local and CI verification matrix

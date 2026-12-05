@@ -13,7 +13,7 @@
 //!   `verify_strict` sealing.
 //! - [`state_io`]: Universal `.lmnkl` dormant state codec + atomic [`LocalStateStore`]
 //!   implementing [`liminika_host::SpaceStateStore`] with fail-closed `.corrupt` quarantine.
-//! - [`spec_bridge`]: Zero-duplication `.lmnk` [`liminika_spec::DslDocument`] ->
+//! - [`spec_bridge`]: Zero-duplication `.lmnk` [`liminika_spec::SpecDocument`] ->
 //!   [`liminika_host::TopologyAtlas`] compiler bridge.
 //! - [`package`]: 64B-aligned Store-only `.lmnkp` packer/verifier with triple hard-reject and
 //!   content-addressed immutable resource containers (`CONTAINER_FLAG_IMMUTABLE`).

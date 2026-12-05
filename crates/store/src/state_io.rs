@@ -12,13 +12,14 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
-    HorizonEntry, HorizonMap, SECTION_KIND_BOUND_BANK, SECTION_KIND_HORIZON_MAP,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput, TraceBank, TraceSlot,
+    HorizonEntry, HorizonMap, MAX_CONTAINER_BYTES, SECTION_KIND_BOUND_BANK,
+    SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
+    TraceBank, TraceSlot,
 };
 use liminika_host::{
     DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP,
@@ -326,10 +327,14 @@ impl LocalStateStore {
             file.sync_all()
                 .map_err(|e| StateIoError::Io(e.to_string()))?;
         }
-        if target.exists() {
-            fs::remove_file(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        if let Err(rename_err) = fs::rename(&tmp_path, &target) {
+            if target.exists() {
+                fs::remove_file(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+                fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
+            } else {
+                return Err(StateIoError::Io(rename_err.to_string()));
+            }
         }
-        fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
         Ok(target)
     }
 
@@ -350,7 +355,21 @@ impl LocalStateStore {
         if !target.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        let file = File::open(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take((MAX_CONTAINER_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| StateIoError::Io(e.to_string()))?;
+        if bytes.len() > MAX_CONTAINER_BYTES {
+            if self.mode == PersistenceMode::Persistent {
+                let corrupt_path = append_suffix(&target, ".corrupt");
+                if corrupt_path.exists() {
+                    let _ = fs::remove_file(&corrupt_path);
+                }
+                let _ = fs::rename(&target, &corrupt_path);
+            }
+            return Err(StateIoError::Container(ContainerError::Corrupted));
+        }
         match decode_lmnkl(&bytes, expected_topology_crc32, &self.integrity_policy) {
             Ok(state) => Ok(Some(state)),
             Err(err) => {

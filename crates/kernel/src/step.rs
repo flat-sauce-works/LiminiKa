@@ -316,7 +316,14 @@ pub fn step_kernel(
     state
         .resource_bound
         .observe_load(policy.bound_spec, peak_pressure_q15, false);
-    let pressure_delta_q15 = (peak_pressure_q15.min(Q15_UNIT) as i32 - prev_baseline as i32) as i16;
+    let raw_delta = (peak_pressure_q15.min(Q15_UNIT) as i32) - (prev_baseline as i32);
+    let pressure_delta_q15 = if raw_delta > i16::MAX as i32 {
+        i16::MAX
+    } else if raw_delta < i16::MIN as i32 {
+        i16::MIN
+    } else {
+        raw_delta as i16
+    };
 
     if deposit_energy_q7 > 0 {
         state.residual_trace.deposit(deposit_energy_q7);
@@ -636,5 +643,35 @@ mod tests {
         let mut bad_reserved = live;
         bad_reserved.reserved = 1;
         assert!(!bad_reserved.is_valid());
+    }
+
+    #[test]
+    fn pressure_delta_saturates_at_i16_max_without_sign_inversion() {
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::empty();
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(0, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(1, 1, 2, 0);
+        input.load_sample_q15 = Q15_UNIT;
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(dec.pulse.pressure_delta_q15, i16::MAX);
     }
 }

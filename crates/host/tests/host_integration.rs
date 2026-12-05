@@ -1018,3 +1018,118 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     let _ = huge_sleep_strict.apply_absence_evaporation(WallClockSec::new(u64::MAX), 2, 0);
     assert_eq!(huge_sleep_strict.kernel_state.residual_trace.level_q7, 0);
 }
+
+#[test]
+fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
+    struct FailingSaveStore;
+
+    impl SpaceStateStore for FailingSaveStore {
+        fn mode(&self) -> PersistenceMode {
+            PersistenceMode::Persistent
+        }
+
+        fn load_state(
+            &self,
+            _rel_path: &str,
+            _expected_topology_crc32: u32,
+        ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+            Ok(None)
+        }
+
+        fn save_state(
+            &self,
+            _rel_path: &str,
+            _state: &DormantSpaceState,
+        ) -> Result<(), StateStoreError> {
+            Err(StateStoreError::Io("simulated disk full".to_string()))
+        }
+    }
+
+    let topo = make_leaf_topology(false);
+    let bounds = default_bounds();
+    let resonance = ResonancePolicy::new(KernelMode::Strict, 2, 8, 0);
+    let blueprint = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "s0".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: false,
+                locality_sig_hint: 0x11_22_33_44,
+                topology: topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "s0.lmnk".to_string(),
+                    state_rel: Some("s0.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(0)),
+                evaporation_unit_sec: None,
+            },
+            SpaceBlueprint {
+                name: "s1".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: false,
+                locality_sig_hint: 0x55_66_77_88,
+                topology: topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "s1.lmnk".to_string(),
+                    state_rel: Some("s1.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                evaporation_unit_sec: None,
+            },
+        ],
+    };
+
+    let mut pager = PageManager::from_blueprint(
+        &blueprint,
+        Box::new(FailingSaveStore),
+        1,
+        EvaporationUnitSec::DISABLED,
+    )
+    .expect("pager");
+    let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 100;
+
+    let mut b0 = StepBudget::new(2);
+    pager
+        .step_space(
+            SpaceId(0),
+            &input,
+            0x11_22_33_44,
+            &telemetry,
+            &mut b0,
+            WallClockSec::new(100),
+        )
+        .expect("load s0");
+    assert_eq!(pager.resident_count(), 1);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+
+    let mut b1 = StepBudget::new(2);
+    let err = pager
+        .step_space(
+            SpaceId(1),
+            &input,
+            0x55_66_77_88,
+            &telemetry,
+            &mut b1,
+            WallClockSec::new(101),
+        )
+        .expect_err("evicting dirty s0 must fail when store save fails");
+    assert!(matches!(
+        err,
+        liminika_host::PagerError::StateStore(StateStoreError::Io(_))
+    ));
+    assert_eq!(pager.resident_count(), 1);
+    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(0)]);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+}

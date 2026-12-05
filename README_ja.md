@@ -35,11 +35,12 @@ LiminiKa は **3 段エコシステム・10 クレート構成** を採用して
           |
 [crates/]                100% ドメイン非依存の純粋 OS 基盤（LLM / DB / ネットワークコード 0 行）
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
-                                                        |-> Lv.3 Host   liminika-host  （インメモリ・WASM）
                                                         |-> Lv.3 FFI    liminika-ffi   （14 関数 0x0000_0700 C-ABI）
-  Lv.3 Spec  liminika-spec  （内部・外部依存 0・WASM）
-  Lv.3 Store liminika-store （コールド I/O ＋ 監査済み 5 暗号クレート：BLAKE3 / SHA-256 / Ed25519）
-  Lv.3 CLI   liminika-cli   （spec / host / store 上の純粋 OS CLI・LLM 依存 0）
+                                                        |-> Lv.3 Host   liminika-host  （インメモリ・WASM）
+                                                                            |
+  Lv.3 Spec  liminika-spec（内部・外部依存 0・WASM） -----------------------+-> Lv.3 Store liminika-store（I/O ＋ 5 暗号）
+                                                                                              |
+                                                                                              +-> Lv.3 CLI liminika-cli（0 LLM）
 ```
 
 - **厳格な安全境界と純粋性**：全 10 クレート中 **9 クレート** で `#![forbid(unsafe_code)]` を強制し、`crates/ffi` のみを最小限の監査対象 FFI 境界（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`・Strict Provenance `ptr.is_aligned()`）として隔離しています。**7/10 クレート** が外部依存ゼロ、**5/10 クレート** が `wasm32-unknown-unknown` ビルドを通過し、低層 **4 クレート**（`liminal`/`kernel`/`core`/`ffi`）が Strict Provenance Miri で `UB = 0` を実証しています。
@@ -193,11 +194,11 @@ space composite_hub {
 可搬パッケージ（`.lmnkp`）へ梱包する際、`local_only` 部分木は `--detach-local` で明示分離しない限り自動で拒否されます（分離後も `public_base_crc32` はビット単位で一致します）：
 
 ```bash
-cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out .scratch/demo.lmnkp --detach-local
-cargo run --locked -p liminika-cli -- verify .scratch/demo.lmnkp
+cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out demo.lmnkp --detach-local
+cargo run --locked -p liminika-cli -- verify demo.lmnkp
 ```
 
-文法の全容とバリデーション規則は [`docs/architecture/lmnk_spec.md`](./docs/architecture/lmnk_spec.md) を参照してください。
+文法の全容とバリデーション規則は [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) を参照してください。
 
 ---
 
@@ -214,15 +215,17 @@ cargo run --locked -p liminika-cli -- verify .scratch/demo.lmnkp
 | **`Phi-4-mini`** (`Q4_K_M`) | 誤差 `0.000000`（Axis 1 `4/4` `hit=44.4%`、`sem_forb=0.0%`、`+600s` 蒸発 `96 -> 5`） | `Unobserved 100%`、`KL = 0.000000` | Guard 捕捉 `100%`（`dLP=-3.1402`）、`TRIAD 8/8` | GPU VRAM `6118 -> 6122 -> 6122 MiB`（`16 -> 256` 増分 `0 MiB`） | `0.728 ms`（`798.7 ms` 生成比 `0.091%` @ `50.7 tok/s`） |
 | **`Ministral-3-3B`** (`Q4_K`) | 誤差 `0.000000`（Axis 1 `4/4` `hit=88.9%`、`sem_forb=0.0%`、`+600s` 蒸発 `96 -> 5`） | `Unobserved 100%`、`KL = 0.000000` | Guard 捕捉 `100%`（`dLP=-4.2159`）、`TRIAD 8/8` | GPU VRAM `5539 -> 5534 -> 5530 MiB`（スロット VRAM 増分 `0 B`） | `0.966 ms`（`1155.6 ms` 生成比 `0.084%` @ `45.0 tok/s`） |
 
-詳細な数値表、`phi4_bench` / `ministral_bench` の結果、および再現コマンドは [`docs/benchmark/benchmarks.md`](./docs/benchmark/benchmarks.md) にまとめています。
+*GPU VRAM 値は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・Windows WDDM オーバーヘッドを含む）であり、LiminiKa の空間スロットあたりの VRAM 増分は `0 B` です。*
+
+詳細な数値表、`phi4_bench` / `ministral_bench` の結果、および再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
 
 ---
 
 ## ドキュメント (Documentation)
 
-- **アーキテクチャ**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペース地図](./docs/architecture/ARCHITECTURE_MAP.md) | [C-ABI 仕様 (`0x0000_0700`)](./docs/architecture/c_abi_spec.md) | [コンテナ・パッケージ仕様](./docs/architecture/container_spec.md) | [`.lmnk` 仕様](./docs/architecture/lmnk_spec.md)
-- **ベンチマーク**：[CPU カーネル ＆ RTX 4070 実測結果](./docs/benchmark/benchmarks.md)
-- **開発ガイド**：[Getting Started](./docs/dev/getting_started.md) | [Testing & Verification](./docs/dev/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
+- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペース地図](./docs/architecture/ARCHITECTURE_MAP.md) | [CPU ＆ RTX 4070 実測結果](./docs/architecture/benchmarks.md)
+- **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0700`)](./docs/specs/c_abi_spec.md)
+- **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
 
 ---
@@ -249,7 +252,7 @@ LiminiKa/
 ├── examples/spec/         # .lmnk 境界ブループリント標本（composite_demo / limina_poc / hierarchy_timescale）
 ├── fuzz/                  # 独立 cargo-fuzz ワークスペース（lmnk_spec / lmnkc_container / lmnkl_state / lmnkp_package）
 ├── tests/fixtures/        # 凍結評価フィクスチャ
-└── docs/                  # アーキテクチャ、ベンチマーク、開発ガイド、凍結 GCSO 論文アーカイブ
+└── docs/                  # アーキテクチャ・ベンチマーク、仕様書、開発ガイド、凍結 GCSO 論文アーカイブ
 ```
 
 ---

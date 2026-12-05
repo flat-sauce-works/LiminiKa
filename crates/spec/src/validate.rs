@@ -8,7 +8,7 @@
 //!   ASCII hex chars for SHA-256 or BLAKE3), valid port slot bounds (`0..16`), and valid lane
 //!   port references.
 //! - **Critical tree integrity invariant**: a portable (`!local_only`) space can NEVER be nested
-//!   under a `local_only` parent (`DslErrorKind::PortableUnderLocalParent`), ensuring
+//!   under a `local_only` parent (`SpecErrorKind::PortableUnderLocalParent`), ensuring
 //!   `--detach-local` never orphans portable subtrees or alters `public_base_crc32`.
 //!
 //! Full DAG acyclicity and transitive egress taint auditing are delegated without duplication to
@@ -16,29 +16,29 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{DslDocument, ParentPortRef, Span};
+use crate::ast::{ParentPortRef, Span, SpecDocument};
 use crate::parser::{
-    DslError, DslErrorKind, LMNK_DSL_MAX_LANES_PER_SPACE, LMNK_DSL_MAX_PORTS_PER_SPACE,
-    LMNK_DSL_MAX_SPACES,
+    LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
+    SpecErrorKind,
 };
 
 /// Validates structural, naming, digest, and `local_only` hierarchy invariants of `doc`.
 ///
 /// # Errors
-/// Returns [`DslError`] fail-closed on any structural or semantic violation.
-pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
+/// Returns [`SpecError`] fail-closed on any structural or semantic violation.
+pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
     if doc.spaces.is_empty() {
-        return Err(DslError::new(
-            DslErrorKind::InvalidStructure,
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
             Span { line: 1, col: 1 },
             ".lmnk document must declare at least one `space`",
         ));
     }
-    if doc.spaces.len() > LMNK_DSL_MAX_SPACES {
-        return Err(DslError::new(
-            DslErrorKind::LimitExceeded,
+    if doc.spaces.len() > LMNK_SPEC_MAX_SPACES {
+        return Err(SpecError::new(
+            SpecErrorKind::LimitExceeded,
             Span { line: 1, col: 1 },
-            format!("space count exceeds maximum {LMNK_DSL_MAX_SPACES}"),
+            format!("space count exceeds maximum {LMNK_SPEC_MAX_SPACES}"),
         ));
     }
 
@@ -46,23 +46,23 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
     let mut resource_names = BTreeSet::new();
     for res in &doc.resources {
         if !resource_names.insert(res.name.as_str()) {
-            return Err(DslError::new(
-                DslErrorKind::DuplicateName,
+            return Err(SpecError::new(
+                SpecErrorKind::DuplicateName,
                 res.span,
                 format!("duplicate resource `{}`", res.name),
             ));
         }
         if res.path.is_empty() {
-            return Err(DslError::new(
-                DslErrorKind::InvalidStructure,
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
                 res.span,
                 format!("resource `{}` path must not be empty", res.name),
             ));
         }
         let hex = res.digest.hex();
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(DslError::new(
-                DslErrorKind::InvalidDigest,
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidDigest,
                 res.span,
                 format!(
                     "resource `{}` {} digest must be exactly 64 hex chars",
@@ -79,28 +79,28 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
 
     for (idx, sp) in doc.spaces.iter().enumerate() {
         if space_index.insert(sp.name.as_str(), idx).is_some() {
-            return Err(DslError::new(
-                DslErrorKind::DuplicateName,
+            return Err(SpecError::new(
+                SpecErrorKind::DuplicateName,
                 sp.span,
                 format!("duplicate space `{}`", sp.name),
             ));
         }
-        if sp.ports.len() > LMNK_DSL_MAX_PORTS_PER_SPACE {
-            return Err(DslError::new(
-                DslErrorKind::LimitExceeded,
+        if sp.ports.len() > LMNK_SPEC_MAX_PORTS_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
                 sp.span,
                 format!(
-                    "space `{}` exceeds maximum {LMNK_DSL_MAX_PORTS_PER_SPACE} ports",
+                    "space `{}` exceeds maximum {LMNK_SPEC_MAX_PORTS_PER_SPACE} ports",
                     sp.name
                 ),
             ));
         }
-        if sp.lanes.len() > LMNK_DSL_MAX_LANES_PER_SPACE {
-            return Err(DslError::new(
-                DslErrorKind::LimitExceeded,
+        if sp.lanes.len() > LMNK_SPEC_MAX_LANES_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
                 sp.span,
                 format!(
-                    "space `{}` exceeds maximum {LMNK_DSL_MAX_LANES_PER_SPACE} lanes",
+                    "space `{}` exceeds maximum {LMNK_SPEC_MAX_LANES_PER_SPACE} lanes",
                     sp.name
                 ),
             ));
@@ -108,8 +108,8 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
 
         for u in &sp.uses {
             if !resource_names.contains(u.as_str()) {
-                return Err(DslError::new(
-                    DslErrorKind::UnknownReference,
+                return Err(SpecError::new(
+                    SpecErrorKind::UnknownReference,
                     sp.span,
                     format!("space `{}` references undeclared resource `{u}`", sp.name),
                 ));
@@ -120,27 +120,27 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
         let mut used_slots = BTreeSet::new();
         for (default_slot, p) in sp.ports.iter().enumerate() {
             if !p_names.insert(p.name.as_str()) {
-                return Err(DslError::new(
-                    DslErrorKind::DuplicateName,
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
                     p.span,
                     format!("duplicate port `{}` in space `{}`", p.name, sp.name),
                 ));
             }
             let slot = p.slot.unwrap_or(default_slot as u8);
-            if (slot as usize) >= LMNK_DSL_MAX_PORTS_PER_SPACE {
-                return Err(DslError::new(
-                    DslErrorKind::InvalidStructure,
+            if (slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
                     p.span,
                     format!(
                         "port `{}` slot {slot} exceeds max {}",
                         p.name,
-                        LMNK_DSL_MAX_PORTS_PER_SPACE - 1
+                        LMNK_SPEC_MAX_PORTS_PER_SPACE - 1
                     ),
                 ));
             }
             if !used_slots.insert(slot) {
-                return Err(DslError::new(
-                    DslErrorKind::DuplicateName,
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
                     p.span,
                     format!("duplicate port slot {slot} in space `{}`", sp.name),
                 ));
@@ -150,23 +150,23 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
         let mut lane_names = BTreeSet::new();
         for lane in &sp.lanes {
             if !lane_names.insert(lane.name.as_str()) {
-                return Err(DslError::new(
-                    DslErrorKind::DuplicateName,
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
                     lane.span,
                     format!("duplicate lane `{}` in space `{}`", lane.name, sp.name),
                 ));
             }
             if lane.ports.is_empty() {
-                return Err(DslError::new(
-                    DslErrorKind::InvalidStructure,
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
                     lane.span,
                     format!("lane `{}` must include at least one port", lane.name),
                 ));
             }
             for lp in &lane.ports {
                 if !p_names.contains(lp.as_str()) {
-                    return Err(DslError::new(
-                        DslErrorKind::UnknownReference,
+                    return Err(SpecError::new(
+                        SpecErrorKind::UnknownReference,
                         lane.span,
                         format!(
                             "lane `{}` references undeclared port `{lp}` in space `{}`",
@@ -177,8 +177,8 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
             }
             for rp in &lane.required {
                 if !lane.ports.contains(rp) {
-                    return Err(DslError::new(
-                        DslErrorKind::InvalidStructure,
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
                         lane.span,
                         format!(
                             "lane `{}` required port `{rp}` is not in lane `ports`",
@@ -196,8 +196,8 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
     for sp in &doc.spaces {
         if let Some(ref parent_name) = sp.parent {
             let Some(&p_idx) = space_index.get(parent_name.as_str()) else {
-                return Err(DslError::new(
-                    DslErrorKind::UnknownReference,
+                return Err(SpecError::new(
+                    SpecErrorKind::UnknownReference,
                     sp.span,
                     format!(
                         "space `{}` references undeclared parent `{parent_name}`",
@@ -207,8 +207,8 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
             };
             let parent_sp = &doc.spaces[p_idx];
             if parent_sp.is_local_only_effective() && !sp.is_local_only_effective() {
-                return Err(DslError::new(
-                    DslErrorKind::PortableUnderLocalParent,
+                return Err(SpecError::new(
+                    SpecErrorKind::PortableUnderLocalParent,
                     sp.span,
                     format!(
                         "portable space `{}` cannot reside under local_only parent `{parent_name}`",
@@ -220,8 +220,8 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
                 match pp {
                     ParentPortRef::Named(pname) => {
                         if !port_names_by_space[p_idx].contains(pname.as_str()) {
-                            return Err(DslError::new(
-                                DslErrorKind::UnknownReference,
+                            return Err(SpecError::new(
+                                SpecErrorKind::UnknownReference,
                                 sp.span,
                                 format!(
                                     "space `{}` references unknown parent port `{pname}` on `{parent_name}`",
@@ -231,9 +231,9 @@ pub fn validate_document(doc: &DslDocument) -> Result<(), DslError> {
                         }
                     }
                     ParentPortRef::Slot(slot) => {
-                        if (*slot as usize) >= LMNK_DSL_MAX_PORTS_PER_SPACE {
-                            return Err(DslError::new(
-                                DslErrorKind::InvalidStructure,
+                        if (*slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                            return Err(SpecError::new(
+                                SpecErrorKind::InvalidStructure,
                                 sp.span,
                                 format!("parent_port slot {slot} out of bounds"),
                             ));

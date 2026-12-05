@@ -178,4 +178,4 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-On Windows, run from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`). You can also verify header self-containment and `clang-format` cleanly with `cargo xtask --check-cpp`.
+On Windows, run from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`). Header self-containment and `clang-format` compliance can also be checked with `cargo xtask --check-cpp`.

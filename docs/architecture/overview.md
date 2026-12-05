@@ -30,9 +30,9 @@ LiminiKa organizes runtime concerns into three strict tiers:
 | Pure OS | Lv.0 | `liminika-liminal` | `crates/liminal` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Boundary axioms (`Lacuna`, `Polarity`, `Indivisible<T>`, `Clearance<Observed\|Action\|Commit, T>`), clockless `LogicalEpoch` time types, atomic bricks (`PortObservation` 16 B, `BoundaryPulse` 64 B), `PolicyTag`, `ScopeFrame`. |
 | Pure OS | Lv.1 | `liminika-kernel` | `crates/kernel` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Single-path `step_kernel()`, `SpaceTopology` (216 B), `KernelState` (20 B), two-clock `ResourceBound` + `StepBudget`, consumptive `EnergyTrace`, `ContactLens`, 3-mode seam resolution, 3-Way Turn-Taint TCAM, union-safe Top-K ensemble. |
 | Pure OS | Lv.2 | `liminika-core` | `crates/core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. `Aligned64<T>`, Slice-by-16 IEEE CRC32, auto-vectorized `compose_signed_slots_16x64`, 64 B-aligned `LMNK` `0x0000_0700` binary container codec, and fixed-capacity organs (`TraceBank`, `BoundBank`, `HorizonMap`). |
-| Pure OS | Lv.3 Spec | `liminika-spec` | `crates/spec` | `std`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 internal/external deps`. Zero-knob `.lmnk` AST, DoS-bounded recursive-descent parser, structural validator, `detach_local()`, and canonical renderer. |
+| Pure OS | Lv.3 Spec | `liminika-spec` | `crates/spec` | `std`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 internal/external deps`. Zero-knob `.lmnk` AST (`SpecDocument`), DoS-bounded recursive-descent parser, structural validator, `detach_local()`, and canonical renderer. |
 | Pure OS | Lv.3 Host | `liminika-host` | `crates/host` | `std`, `0 unsafe`, `0 fs/WASM`, `0 ext`. Pure in-memory host OS substrate: `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore` trait, `ObserverIndex`, `ResourceBroker`, `WallClockSec`, and Track A path sanitizer. |
-| Pure OS | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, `.lmnkl` codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
+| Pure OS | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, bounded `.lmnkl` codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
 | Pure OS | Lv.3 CLI | `liminika-cli` | `crates/cli` | `std`, `0 unsafe`, `0 direct ext`, `0 LLM`. Thin `liminika` binary (`check`, `pack`, `verify`, `inspect`, `keygen`). |
 | Pure OS | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0700` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
 | Official Adapter | Adapter LLM | `liminika-llm` | `adapters/llm` | `std`, `0 unsafe`, `0 direct ext`, `default = ["runtime"]` + `prelude`. Floating-point geometry, CKA layer selection, covariance-PCA `BasePriorProfile`, 2-fold `NullCalibrationEnvelope`, 4x8-bit Rademacher SimHash, `.lmnkc` prebake v2, RoPE steering, and optional `runtime_bridge`. `--no-default-features` builds zero-host/store/spec core. |
@@ -74,11 +74,11 @@ To keep `crates/host` strictly `0` external dependencies, `0 std::fs`, and `wasm
 
 - **`crates/host` (Hot In-Memory Substrate)**:
   - **`Arc<TopologyAtlas>` & `DynamicSpaceTable`**: Structural topology is immutable and read-mostly, compiled via Kahn DAG ordering with indirect egress audit and sibling-order-invariant `public_base_crc32`. **`SpaceTopology` template interning** deduplicates identical `216 B` topologies across `4,096` spaces (`884,736 B -> 8,624 B`, `102.6x`). Mutable runtime state lives separately in `DynamicSpaceTable`, gated by `Clearance<Commit>`.
-  - **`PageManager`**: Virtual-memory on-demand space paging (`16 -> 256 -> 4,096` spaces) delegating persistence strictly through `Box<dyn SpaceStateStore>` (with `NoopStateStore` for pure in-memory/WASM hosts) and notifying executors via `ExecutorSlotHook`.
+  - **`PageManager`**: Virtual-memory on-demand space paging (`16 -> 256 -> 4,096` spaces) delegating persistence strictly through `Box<dyn SpaceStateStore>` (with `NoopStateStore` for pure in-memory/WASM hosts), preserving dirty residents on eviction write failure, and notifying executors via `ExecutorSlotHook`.
   - **B x C Hybrid `ObserverIndex`**: Combines Tier 1 compact inline main-observer state (`12 B/space`) with a bounded Tier 2 LRU warm cache for multi-observer channels (`50.2–67.6 KiB` total at `4,096` spaces), failing closed to Tier 1 on eviction with zero aliasing.
   - **Generic `ResourceBroker`**: Single-broker contention arbiter over generic `AxisId(0..8)` telemetry gradients, 3-step `OffloadTier(0 -> 1 -> 2)` demotion, `max Delta t` single-slot eviction, width x `HoldTicks` hysteresis, and focused accuracy floor protection.
 - **`crates/store` (Cold Disk & Audited Crypto Substrate)**:
-  - Implements `LocalStateStore: SpaceStateStore` for atomic `.lmnkl` persistence, 4-organ epoch parity verification, `.corrupt` quarantine, and Track B symlink-confined path guards.
+  - Implements `LocalStateStore: SpaceStateStore` for atomic direct-rename `.lmnkl` persistence, `MAX_CONTAINER_BYTES`-bounded loads, 4-organ epoch parity verification, `.corrupt` quarantine, and Track B symlink/device-prefix confinement guards.
   - Owns all 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`) with BLAKE3 `0xFF03` default, SHA-256 `0xFF01` explicit compatibility, and algorithm-bound Ed25519 `0xFF02` `verify_strict`.
 
 ### 3.5 Official LLM Adapter (`adapters/llm` — `liminika-llm`)
@@ -89,11 +89,8 @@ To keep `crates/host` strictly `0` external dependencies, `0 std::fs`, and `wasm
 
 ---
 
-## 4. Related Specifications
+## 4. Related Specifications & Guides
 
-- [Live Workspace Architecture Map (`ARCHITECTURE_MAP.md`)](./ARCHITECTURE_MAP.md)
-- [Minimal C-ABI Specification (`0x0000_0700`)](./c_abi_spec.md)
-- [Container & Package Specification (`.lmnkc` / `.lmnkl` / `.lmnkp`)](./container_spec.md)
-- [Declarative `.lmnk` Specification](./lmnk_spec.md)
-- [Benchmarks & Evaluation Results](../benchmark/benchmarks.md)
-- [Getting Started](../dev/getting_started.md) & [Testing & Verification](../dev/testing.md)
+- **Architecture**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](./ARCHITECTURE_MAP.md) | [Benchmarks & Evaluation Results](./benchmarks.md)
+- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0700`)](../specs/c_abi_spec.md)
+- **Guides**: [Getting Started](../guides/getting_started.md) | [Adapters & External Apps](../guides/adapters_and_apps.md) | [Testing & Verification](../guides/testing.md)

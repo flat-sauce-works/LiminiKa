@@ -1,7 +1,7 @@
 // name: crates/store/src/spec_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-duplication bridge compiling a validated zero-knob [`liminika_spec::DslDocument`] into an
+//! Zero-duplication bridge compiling a validated zero-knob [`liminika_spec::SpecDocument`] into an
 //! [`liminika_host::AtlasBlueprint`] and immutable [`liminika_host::TopologyAtlas`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
@@ -25,7 +25,7 @@ use liminika_liminal::{
     MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_LOCAL_ONLY,
     RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
 };
-use liminika_spec::{DslDocument, DslError, ParentPortRef, SpaceDecl, parse_and_validate_lmnk};
+use liminika_spec::{ParentPortRef, SpaceDecl, SpecDocument, SpecError, parse_and_validate_lmnk};
 
 /// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning knobs.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
@@ -33,9 +33,9 @@ const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 /// Structured fail-closed error produced when compiling `.lmnk` into an [`AtlasBlueprint`] or
 /// [`TopologyAtlas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DslCompileError {
-    /// Lexical, syntactic, or structural DSL validation error.
-    Dsl(DslError),
+pub enum SpecCompileError {
+    /// Lexical, syntactic, or structural .lmnk specification validation error.
+    Spec(SpecError),
     /// Downstream [`TopologyAtlas::from_blueprint`] DAG or static taint audit error.
     Atlas(AtlasError),
     /// Space referenced an invalid or unresolvable parent port binding.
@@ -54,10 +54,10 @@ pub enum DslCompileError {
     },
 }
 
-impl fmt::Display for DslCompileError {
+impl fmt::Display for SpecCompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Dsl(e) => write!(f, "DSL error: {e}"),
+            Self::Spec(e) => write!(f, "spec error: {e}"),
             Self::Atlas(e) => write!(f, "atlas error: {e}"),
             Self::InvalidParentPortBinding { space, detail } => {
                 write!(f, "space '{space}' parent_port binding error: {detail}")
@@ -69,15 +69,15 @@ impl fmt::Display for DslCompileError {
     }
 }
 
-impl std::error::Error for DslCompileError {}
+impl std::error::Error for SpecCompileError {}
 
-impl From<DslError> for DslCompileError {
-    fn from(e: DslError) -> Self {
-        Self::Dsl(e)
+impl From<SpecError> for SpecCompileError {
+    fn from(e: SpecError) -> Self {
+        Self::Spec(e)
     }
 }
 
-impl From<AtlasError> for DslCompileError {
+impl From<AtlasError> for SpecCompileError {
     fn from(e: AtlasError) -> Self {
         Self::Atlas(e)
     }
@@ -98,21 +98,21 @@ pub const fn default_host_resonance() -> ResonancePolicy {
     ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
-/// Compiles a validated zero-knob [`DslDocument`] into an [`AtlasBlueprint`].
+/// Compiles a validated zero-knob [`SpecDocument`] into an [`AtlasBlueprint`].
 ///
 /// Each space's compiled [`SpaceTopology`] depends strictly on that space's own declaration
 /// (never on attached child nodes), guaranteeing bit-for-bit [`TopologyAtlas::public_base_crc32`]
-/// invariance when [`DslDocument::detach_local`] strips `local_only` subtrees.
+/// invariance when [`SpecDocument::detach_local`] strips `local_only` subtrees.
 ///
 /// # Errors
-/// Returns [`DslCompileError`] if parent references, port slots, or lane bindings cannot be
+/// Returns [`SpecCompileError`] if parent references, port slots, or lane bindings cannot be
 /// mapped cleanly onto `Lv.1` fixed limits.
-pub fn compile_dsl_to_blueprint(
-    doc: &DslDocument,
+pub fn compile_spec_to_blueprint(
+    doc: &SpecDocument,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
     default_resonance: ResonancePolicy,
-) -> Result<AtlasBlueprint, DslCompileError> {
+) -> Result<AtlasBlueprint, SpecCompileError> {
     let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(doc.spaces.len());
     for (idx, sp) in doc.spaces.iter().enumerate() {
         name_to_idx.insert(sp.name.as_str(), idx);
@@ -134,7 +134,7 @@ pub fn compile_dsl_to_blueprint(
     for (idx, sp) in doc.spaces.iter().enumerate() {
         let (parent_idx, parent_port) = if let Some(ref parent_name) = sp.parent {
             let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
-                DslCompileError::InvalidParentPortBinding {
+                SpecCompileError::InvalidParentPortBinding {
                     space: sp.name.clone(),
                     detail: format!("unknown parent space '{parent_name}'"),
                 }
@@ -144,7 +144,7 @@ pub fn compile_dsl_to_blueprint(
                 Some(ParentPortRef::Named(port_name)) => port_name_maps[p_idx]
                     .get(port_name)
                     .copied()
-                    .ok_or_else(|| DslCompileError::InvalidParentPortBinding {
+                    .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
                         space: sp.name.clone(),
                         detail: format!(
                             "parent space '{parent_name}' has no port named '{port_name}'"
@@ -198,27 +198,27 @@ pub fn compile_dsl_to_blueprint(
 }
 
 /// Parses, validates, compiles, and statically audits a raw `.lmnk` source string into a
-/// [`DslDocument`], [`AtlasBlueprint`], and immutable [`TopologyAtlas`].
+/// [`SpecDocument`], [`AtlasBlueprint`], and immutable [`TopologyAtlas`].
 ///
 /// # Errors
-/// Returns [`DslCompileError`] if parsing, DSL validation, compilation, or static `TopologyAtlas`
+/// Returns [`SpecCompileError`] if parsing, .lmnk specification validation, compilation, or static `TopologyAtlas`
 /// taint/DAG auditing fails.
 pub fn compile_lmnk_source_to_atlas(
     src: &str,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
     default_resonance: ResonancePolicy,
-) -> Result<(DslDocument, AtlasBlueprint, Arc<TopologyAtlas>), DslCompileError> {
+) -> Result<(SpecDocument, AtlasBlueprint, Arc<TopologyAtlas>), SpecCompileError> {
     let doc = parse_and_validate_lmnk(src)?;
     let blueprint =
-        compile_dsl_to_blueprint(&doc, blueprint_rel, default_bounds, default_resonance)?;
+        compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_resonance)?;
     let atlas = TopologyAtlas::from_blueprint(&blueprint)?;
     Ok((doc, blueprint, atlas))
 }
 
 fn compile_space_topology(
     sp: &SpaceDecl,
-) -> Result<(SpaceTopology, HashMap<String, u8>), DslCompileError> {
+) -> Result<(SpaceTopology, HashMap<String, u8>), SpecCompileError> {
     let mut topo = SpaceTopology::empty();
     if sp.allow_bypass {
         topo.flags |= TOPOLOGY_FLAG_ALLOW_BYPASS;
@@ -270,7 +270,7 @@ fn compile_space_topology(
         }
     } else {
         if sp.ports.len() > MAX_PORTS {
-            return Err(DslCompileError::TopologyLimit {
+            return Err(SpecCompileError::TopologyLimit {
                 space: sp.name.clone(),
                 detail: format!(
                     "port count {} exceeds MAX_PORTS ({MAX_PORTS})",
@@ -286,7 +286,7 @@ fn compile_space_topology(
             if let Some(s) = p.slot {
                 let s_idx = s as usize;
                 if s_idx >= MAX_PORTS || occupied[s_idx] {
-                    return Err(DslCompileError::TopologyLimit {
+                    return Err(SpecCompileError::TopologyLimit {
                         space: sp.name.clone(),
                         detail: format!("port '{}' slot {s} is out of range or duplicated", p.name),
                     });
@@ -302,7 +302,7 @@ fn compile_space_topology(
                 s
             } else {
                 let free = occupied.iter().position(|&used| !used).ok_or_else(|| {
-                    DslCompileError::TopologyLimit {
+                    SpecCompileError::TopologyLimit {
                         space: sp.name.clone(),
                         detail: format!("no free port slot left for '{}'", p.name),
                     }
@@ -369,7 +369,7 @@ fn compile_space_topology(
         );
     } else {
         if sp.lanes.len() > MAX_LANES {
-            return Err(DslCompileError::TopologyLimit {
+            return Err(SpecCompileError::TopologyLimit {
                 space: sp.name.clone(),
                 detail: format!(
                     "lane count {} exceeds MAX_LANES ({MAX_LANES})",
@@ -384,7 +384,7 @@ fn compile_space_topology(
                 let &slot =
                     port_name_map
                         .get(pname)
-                        .ok_or_else(|| DslCompileError::TopologyLimit {
+                        .ok_or_else(|| SpecCompileError::TopologyLimit {
                             space: sp.name.clone(),
                             detail: format!(
                                 "lane '{}' references unknown port '{pname}'",
@@ -398,7 +398,7 @@ fn compile_space_topology(
                 let &slot =
                     port_name_map
                         .get(rname)
-                        .ok_or_else(|| DslCompileError::TopologyLimit {
+                        .ok_or_else(|| SpecCompileError::TopologyLimit {
                             space: sp.name.clone(),
                             detail: format!(
                                 "lane '{}' required references unknown port '{rname}'",

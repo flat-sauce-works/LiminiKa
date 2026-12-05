@@ -39,7 +39,7 @@ cargo xtask --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
 - **Zero-`std::fs` purity**: `crates/spec` and `crates/host` (including tests) contain zero `std::fs` usage.
 - **Unsafe & FFI boundary**: All 9 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `catch_unwind`, `0 c_void`, and `0 float`.
 - **Single-ledger constants & purity**: `invariants.rs` magic-number bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and vocabulary purity across `crates/*`.
-- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date `docs/architecture/ARCHITECTURE_MAP.md`.
+- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md).
 
 ---
 
@@ -132,7 +132,7 @@ cargo xtask --check-cpp        # Native Clang/GCC
 cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++
 ```
 
-On Linux, CI additionally builds and runs CTest with `-fsanitize=address,undefined -fno-omit-frame-pointer`. On Windows MSVC (`vcvars64.bat`), each header under `ffi/include/liminika/` (`lmnk_config.h`, `lmnk_types.h`, `lmnk_abi.h`) is verified cleanly with `/std:c11 /TC /W4 /WX` and `/std:c++20 /TP /W4 /WX /permissive-`.
+On Linux, CI additionally builds and runs CTest with `-fsanitize=address,undefined -fno-omit-frame-pointer`. On Windows MSVC (`vcvars64.bat`), each header under `ffi/include/liminika/` (`lmnk_config.h`, `lmnk_types.h`, `lmnk_abi.h`) is verified cleanly with `/std:c11 /TC /W4 /WX` and `/std:c++20 /TP /W4 /WX /permissive-`. See [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) for the full C-ABI contract.
 
 ---
 

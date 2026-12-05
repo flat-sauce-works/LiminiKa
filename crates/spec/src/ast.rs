@@ -34,14 +34,14 @@ impl fmt::Display for Span {
 
 /// Two-choice cryptographic hash specification for immutable `.lmnk` resource references.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DslHashSpec {
+pub enum SpecHash {
     /// Explicit compatibility option: lowercase 64-hex SHA-256 digest.
     Sha256(String),
     /// Modern parallel default: lowercase 64-hex BLAKE3 digest.
     Blake3(String),
 }
 
-impl DslHashSpec {
+impl SpecHash {
     /// Returns the keyword name (`"sha256"` or `"blake3"`).
     #[must_use]
     pub const fn keyword(&self) -> &'static str {
@@ -68,14 +68,14 @@ pub struct ResourceDecl {
     /// Strict POSIX relative path to the immutable asset.
     pub path: String,
     /// Required SHA-256 or BLAKE3 content digest.
-    pub digest: DslHashSpec,
+    pub digest: SpecHash,
     /// Source span of the `resource` keyword.
     pub span: Span,
 }
 
 /// Structural port role flags mirroring `Lv.1 PORT_ROLE_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DslPortRole {
+pub enum SpecPortRole {
     /// Reference anchor (`PORT_ROLE_ANCHOR`).
     Anchor,
     /// Unverified hypothesis/external input (`PORT_ROLE_HYPOTHESIS`).
@@ -90,7 +90,7 @@ pub enum DslPortRole {
     Temporal,
 }
 
-impl DslPortRole {
+impl SpecPortRole {
     /// Returns the canonical `.lmnk` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
@@ -120,7 +120,7 @@ impl DslPortRole {
 
 /// Policy tag bits mirroring `Lv.0 POLICY_TAG_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DslPolicyTag {
+pub enum SpecPolicyTag {
     /// Sensitive/confidential data (`POLICY_TAG_SECRET`, bit 0).
     Secret,
     /// Untrusted external input (`POLICY_TAG_UNTRUSTED_IN`, bit 1).
@@ -135,7 +135,7 @@ pub enum DslPolicyTag {
     LocalOnly,
 }
 
-impl DslPolicyTag {
+impl SpecPolicyTag {
     /// Returns the canonical `.lmnk` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
@@ -165,7 +165,7 @@ impl DslPolicyTag {
 
 /// Static confinement restrictions mirroring `Lv.0 RESTRICT_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DslRestrict {
+pub enum SpecRestrict {
     /// Local-only (`RESTRICT_LOCAL_ONLY`, bit 0).
     LocalOnly,
     /// Never emit to egress (`RESTRICT_NO_EGRESS`, bit 1).
@@ -178,7 +178,7 @@ pub enum DslRestrict {
     Pinned,
 }
 
-impl DslRestrict {
+impl SpecRestrict {
     /// Returns the canonical `.lmnk` keyword.
     #[must_use]
     pub const fn keyword(self) -> &'static str {
@@ -212,11 +212,11 @@ pub struct PortDecl {
     /// Optional explicit port index (`0..16`); assigned sequentially if omitted.
     pub slot: Option<u8>,
     /// Port role flags (`PORT_ROLE_*`).
-    pub roles: Vec<DslPortRole>,
+    pub roles: Vec<SpecPortRole>,
     /// Policy tag flags (`POLICY_TAG_*`).
-    pub tags: Vec<DslPolicyTag>,
+    pub tags: Vec<SpecPolicyTag>,
     /// Confinement restriction flags (`RESTRICT_*`).
-    pub restricts: Vec<DslRestrict>,
+    pub restricts: Vec<SpecRestrict>,
     /// Source span of the `port` keyword.
     pub span: Span,
 }
@@ -259,11 +259,11 @@ pub struct SpaceDecl {
     /// Port slot on the parent space where this child folds.
     pub parent_port: Option<ParentPortRef>,
     /// Structural role flags (`PORT_ROLE_*`).
-    pub roles: Vec<DslPortRole>,
+    pub roles: Vec<SpecPortRole>,
     /// Space-level policy tags (`POLICY_TAG_*`).
-    pub tags: Vec<DslPolicyTag>,
+    pub tags: Vec<SpecPolicyTag>,
     /// Space-level confinement restrictions (`RESTRICT_*`).
-    pub restricts: Vec<DslRestrict>,
+    pub restricts: Vec<SpecRestrict>,
     /// `true` when confined strictly to local execution (hard-rejected in `.lmnkp` unless detached).
     pub local_only: bool,
     /// Enables calm stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
@@ -288,14 +288,14 @@ pub struct SpaceDecl {
 
 /// Validated zero-knob `.lmnk` blueprint document (flattened pre-order space list + resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DslDocument {
+pub struct SpecDocument {
     /// Top-level immutable resource references.
     pub resources: Vec<ResourceDecl>,
     /// Flattened hierarchy of declared spaces (parent precedes children for nested blocks).
     pub spaces: Vec<SpaceDecl>,
 }
 
-impl DslDocument {
+impl SpecDocument {
     /// Returns `true` when any declared space carries `local_only = true`, `POLICY_TAG_LOCAL_ONLY`,
     /// `RESTRICT_LOCAL_ONLY`, or a `.lmnkl` `state` path.
     #[must_use]
@@ -309,10 +309,10 @@ impl DslDocument {
     #[must_use]
     pub fn has_ephemeral_elements(&self) -> bool {
         self.spaces.iter().any(|s| {
-            s.restricts.contains(&DslRestrict::Ephemeral)
+            s.restricts.contains(&SpecRestrict::Ephemeral)
                 || s.ports
                     .iter()
-                    .any(|p| p.restricts.contains(&DslRestrict::Ephemeral))
+                    .any(|p| p.restricts.contains(&SpecRestrict::Ephemeral))
         })
     }
 
@@ -451,11 +451,11 @@ impl SpaceDecl {
     #[must_use]
     pub fn is_local_only_effective(&self) -> bool {
         self.local_only
-            || self.tags.contains(&DslPolicyTag::LocalOnly)
-            || self.restricts.contains(&DslRestrict::LocalOnly)
+            || self.tags.contains(&SpecPolicyTag::LocalOnly)
+            || self.restricts.contains(&SpecRestrict::LocalOnly)
             || self.ports.iter().any(|p| {
-                p.tags.contains(&DslPolicyTag::LocalOnly)
-                    || p.restricts.contains(&DslRestrict::LocalOnly)
+                p.tags.contains(&SpecPolicyTag::LocalOnly)
+                    || p.restricts.contains(&SpecRestrict::LocalOnly)
             })
     }
 }

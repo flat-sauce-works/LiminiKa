@@ -70,8 +70,12 @@ pub mod prelude {
         CorpusAnchor, CorpusAnchorInput, CorpusQueryOutcome, CorpusRegime, CorpusRole,
         GroundedCorpus,
     };
-    pub use crate::math::{RopeGeometry, RopeLayout};
-    pub use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
+    pub use crate::math::{
+        RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, composed_vector_phase_deltas_rad,
+    };
+    pub use crate::pooling::{
+        BasePriorProfile, NullCalibrationEnvelope, default_startup_prior_probes,
+    };
     pub use crate::prebake::{
         BakeConfig, PrebakeArtifact, PrebakeError, PrebakeFingerprint, bake_from_probes,
     };
@@ -83,10 +87,18 @@ pub mod prelude {
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     #[cfg(feature = "runtime")]
     pub use liminika_host::{
-        AtlasBlueprint, BrokerDomain, BrokerPolicy, DomainId, EvaporationUnitSec, ExecutorSlotId,
-        NoopStateStore, ObserverIndex, PageLocator, PageManager, PagedStepRequest, PersistenceMode,
-        ResourceBroker, SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
+        AtlasBlueprint, AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId,
+        EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource, NoopStateStore,
+        ObserverIndex, PageLocator, PageManager, PagedStepRequest, PersistenceMode, ResourceBroker,
+        SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
     };
+    pub use liminika_kernel::StepBudget;
+    pub use liminika_liminal::LogicalEpoch;
     #[cfg(feature = "runtime")]
-    pub use liminika_store::{IntegrityPolicy, LocalStateStore};
+    pub use liminika_spec::{SpecDocument, parse_and_validate_lmnk};
+    #[cfg(feature = "runtime")]
+    pub use liminika_store::{
+        IntegrityPolicy, LocalStateStore, compile_lmnk_source_to_atlas, compile_spec_to_blueprint,
+        default_host_bounds, default_host_resonance,
+    };
 }

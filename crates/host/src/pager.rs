@@ -543,15 +543,17 @@ impl PageManager {
                 .min_by_key(|(_, r)| r.lru_tick)
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            let victim = self.resident.remove(victim_pos);
+            let victim_id = self.resident[victim_pos].id;
             if self.store.mode() == PersistenceMode::Persistent
-                && self.dynamic.is_dirty(victim.id)
-                && let Some(loc) = self.atlas.locator(victim.id)
+                && self.dynamic.is_dirty(victim_id)
+                && let Some(loc) = self.atlas.locator(victim_id)
                 && let Some(ref state_rel) = loc.state_rel
             {
-                self.store.save_state(state_rel, &victim.state)?;
-                self.dynamic.clear_dirty(victim.id);
+                self.store
+                    .save_state(state_rel, &self.resident[victim_pos].state)?;
+                self.dynamic.clear_dirty(victim_id);
             }
+            let victim = self.resident.remove(victim_pos);
             ctx.evictions += 1;
             ctx.evicted_spaces.push(victim.id);
             if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {

@@ -41,9 +41,13 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     for comp in path.components() {
         match comp {
             Component::Prefix(prefix_comp) => {
-                if matches!(prefix_comp.kind(), Prefix::DeviceNS(_)) {
+                if matches!(
+                    prefix_comp.kind(),
+                    Prefix::DeviceNS(_) | Prefix::Verbatim(_)
+                ) {
                     return Err(PathGuardError::DisallowedPathSyntax(
-                        "Win32 device namespace prefix (\\\\.\\) is rejected".to_string(),
+                        "Win32 device or non-disk verbatim namespace prefix is rejected"
+                            .to_string(),
                     ));
                 }
                 last_was_normal = false;
@@ -114,7 +118,9 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
             {
                 &stripped[2..]
             } else {
-                stripped
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    "Win32 non-disk verbatim namespace prefix (\\\\?\\) is rejected".to_string(),
+                ));
             }
         } else {
             raw
@@ -169,6 +175,7 @@ mod tests {
             r"C:\out\trailing.",
             r"C:\out\trailing ",
             r"\\.\CON",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\escape.lmnkl",
             r"C:\",
             r"C:\out\",
         ] {

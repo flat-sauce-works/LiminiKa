@@ -912,11 +912,14 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             return true;
         }
         if let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
-            let loaded = self.cache.ensure_loaded(sid, slot_id).is_ok();
-            if self.dormant_restore_queue.is_empty() {
-                self.tier = OffloadTier::Tier0;
+            if self.cache.ensure_loaded(sid, slot_id).is_ok() {
+                if self.dormant_restore_queue.is_empty() {
+                    self.tier = OffloadTier::Tier0;
+                }
+                return true;
             }
-            return loaded;
+            self.dormant_restore_queue.push((sid, slot_id));
+            return false;
         }
         if self.tier != OffloadTier::Tier0 {
             self.tier = OffloadTier::Tier0;

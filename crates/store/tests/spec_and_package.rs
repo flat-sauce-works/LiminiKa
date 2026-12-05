@@ -20,7 +20,7 @@ use liminika_kernel::{
     PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, TagClause};
-use liminika_spec::{DslErrorKind, parse_and_validate_lmnk};
+use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
     LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, SigningKeyPair,
@@ -191,9 +191,9 @@ space hub_root {{
 }
 
 #[test]
-fn test_portable_under_local_parent_rejected_at_dsl_and_atlas_layers() {
+fn test_portable_under_local_parent_rejected_at_spec_and_atlas_layers() {
     // 1. Spec layer rejects portable child declared under a local_only parent.
-    let bad_dsl = r#"
+    let bad_spec = r#"
 space local_parent {
     local_only = true
     allow_zoom = true
@@ -203,8 +203,8 @@ space local_parent {
     }
 }
 "#;
-    let err = parse_and_validate_lmnk(bad_dsl).unwrap_err();
-    assert_eq!(err.kind, DslErrorKind::PortableUnderLocalParent);
+    let err = parse_and_validate_lmnk(bad_spec).unwrap_err();
+    assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
     // 2. Programmatic TopologyAtlas layer also rejects portable child under local_only parent.
     let mut topo = SpaceTopology::empty();
@@ -299,16 +299,16 @@ fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
     ));
 
     // Wall 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
-    let local_dsl = b"space s { local_only = true }".to_vec();
+    let local_spec = b"space s { local_only = true }".to_vec();
     assert!(matches!(
-        builder.add_entry("source.lmnk", local_dsl, false),
+        builder.add_entry("source.lmnk", local_spec, false),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
     // Wall 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
-    let ephemeral_dsl = b"space s { restrict = ephemeral }".to_vec();
+    let ephemeral_spec = b"space s { restrict = ephemeral }".to_vec();
     assert!(matches!(
-        builder.add_entry("source.lmnk", ephemeral_dsl, false),
+        builder.add_entry("source.lmnk", ephemeral_spec, false),
         Err(LmnkPackageError::EphemeralPersistenceDenied(_))
     ));
 
@@ -330,8 +330,8 @@ fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
     let dir = unique_temp_dir("load_path");
     let pkg_path = dir.join("valid.lmnkp");
     let kp = SigningKeyPair::generate().expect("keygen");
-    let clean_dsl = "space root { role = anchor allow_bypass = true }";
-    let pkg_bytes = pack_lmnk_to_lmnkp(clean_dsl, None, false, HashAlgorithm::Blake3, Some(&kp))
+    let clean_spec = "space root { role = anchor allow_bypass = true }";
+    let pkg_bytes = pack_lmnk_to_lmnkp(clean_spec, None, false, HashAlgorithm::Blake3, Some(&kp))
         .expect("pack clean");
     fs::write(&pkg_path, &pkg_bytes).expect("write pkg");
     let loaded = LmnkPackageOwned::load_from_path(&pkg_path).expect("load from path");

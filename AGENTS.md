@@ -87,4 +87,4 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 Regenerate the workspace map after structural changes:
 `cargo xtask --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md`.
-See [`docs/dev/testing.md`](./docs/dev/testing.md) for Windows MSVC/PowerShell notes and `eval/candle_eval` checks.
+See [`docs/guides/testing.md`](./docs/guides/testing.md) for Windows MSVC/PowerShell notes and `eval/candle_eval` checks.
