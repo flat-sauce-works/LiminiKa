@@ -55,7 +55,9 @@ jobs:
             cpp:
               - 'ffi/**'
               - 'crates/liminal/**'
+              - 'crates/kernel/**'
               - 'crates/core/**'
+              - 'crates/ffi/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'cmake/**'
@@ -252,6 +254,7 @@ jobs:
               ("crates/host/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
               ("crates/store/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host"]),
               ("crates/cli/Cargo.toml", ["liminika-spec", "liminika-host", "liminika-store"]),
+              ("crates/ffi/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
               ("adapters/llm/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host", "liminika-store"]),
           ]
           checks = []
@@ -290,7 +293,8 @@ jobs:
           checks.extend([
               ("eval/candle_eval/Cargo.toml version", candle_eval_ver == ver),
               ("fuzz/Cargo.toml version", fuzz_ver == ver),
-              ("ffi/CMakeLists.txt == lmnk_types.h", ffi_cmake == c_str),
+              ("ffi/CMakeLists.txt == workspace version", ffi_cmake == ver),
+              ("ffi/include/liminika/lmnk_types.h == workspace version", c_str == ver),
               ("lmnk_abi.h includes lmnk_types.h", '#include "lmnk_types.h"' in abi_h),
           ])
           failed = [name for name, ok in checks if not ok]
@@ -427,17 +431,17 @@ jobs:
         with:
           key: cpp-ffi-${{ runner.os }}
 
-      - name: Build Rust liminika-core staticlib (Unix)
+      - name: Build Rust liminika-ffi staticlib (Unix)
         if: runner.os != 'Windows'
-        run: cargo build --locked --release -p liminika-core
+        run: cargo build --locked --release -p liminika-ffi
 
-      - name: Build Rust liminika-core staticlib (Windows MSVC)
+      - name: Build Rust liminika-ffi staticlib (Windows MSVC)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --locked --release -p liminika-core
+          cargo build --locked --release -p liminika-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify C-ABI Header Self-Containment & Layout Static Assertions (Unix C11 & C++20)
@@ -782,7 +786,7 @@ jobs:
   # 4B. MIRI UNDEFINED BEHAVIOR VERIFICATION (PINNED NIGHTLY)
   # =========================================================================
   miri:
-    name: Miri UB Verification (liminal, kernel, core)
+    name: Miri UB Verification (liminal, kernel, core, ffi)
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
@@ -813,7 +817,7 @@ jobs:
           restore-keys: |
             miri-sysroot-${{ runner.os }}-nightly-2026-11-20-
 
-      - name: Run Miri on liminika-liminal, liminika-kernel, and liminika-core
+      - name: Run Miri on liminika-liminal, liminika-kernel, liminika-core, and liminika-ffi
         env:
           MIRIFLAGS: "-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance"
         run: |
@@ -821,6 +825,7 @@ jobs:
           cargo miri test --locked -p liminika-liminal --lib --tests
           cargo miri test --locked -p liminika-kernel --lib --tests
           cargo miri test --locked -p liminika-core --lib --tests
+          cargo miri test --locked -p liminika-ffi --lib --tests
 
   # =========================================================================
   # 4C. MSRV VERIFICATION (RUST 1.100.0)

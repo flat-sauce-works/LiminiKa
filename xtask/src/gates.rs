@@ -1,11 +1,11 @@
 // name: xtask/src/gates.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Clean-slate `v0.7` 3-tier architecture, unidirectional 9-crate DAG, zero-float,
+//! Clean-slate `v0.7` 3-tier architecture, unidirectional 10-crate DAG, zero-float,
 //! zero-`std::fs` (`crates/spec`, `crates/host`), domain-agnostic vocabulary across all
 //! `crates/*`, single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation,
-//! unconditional `#![forbid(unsafe_code)]` across all active crates, clearance grant
-//! confinement, and file-hygiene gates.
+//! unconditional `#![forbid(unsafe_code)]` across all 9 non-FFI crates, audited FFI boundary gate
+//! on `crates/ffi`, clearance grant confinement, and file-hygiene gates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,7 +18,7 @@ use crate::scanner::{
     strip_literals_preserve_lines, walk_rs_files,
 };
 
-/// Active `v0.7` workspace crate directories subject to `xtask --check` (9 crates).
+/// Active `v0.7` workspace crate directories subject to `xtask --check` (10 crates).
 pub const ACTIVE_CRATES: &[&str] = &[
     "crates/liminal",
     "crates/kernel",
@@ -27,6 +27,7 @@ pub const ACTIVE_CRATES: &[&str] = &[
     "crates/host",
     "crates/store",
     "crates/cli",
+    "crates/ffi",
     "adapters/llm",
     "xtask",
 ];
@@ -49,6 +50,11 @@ pub const STORE_CRATES: &[&str] = &["crates/store"];
 /// Thin pure-OS CLI dispatcher crates (`std`, zero `unsafe`, zero direct ext deps, zero adapter
 /// deps, domain-agnostic vocabulary).
 pub const CLI_CRATES: &[&str] = &["crates/cli"];
+
+/// Isolated pure-kernel C-ABI boundary crates (`std`, `#![deny(unsafe_code)]`,
+/// `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `0 c_void`, `0 float`,
+/// `0 ext deps`, domain-agnostic vocabulary).
+pub const FFI_BOUNDARY_CRATES: &[&str] = &["crates/ffi"];
 
 /// Official upper-tier domain adapter crates (`std`, zero `unsafe`, zero direct external deps).
 pub const ADAPTER_CRATES: &[&str] = &["adapters/llm"];
@@ -75,6 +81,7 @@ pub const ZERO_EXTERNAL_DEP_PACKAGES: &[&str] = &[
     "liminika-core",
     "liminika-spec",
     "liminika-host",
+    "liminika-ffi",
     "xtask",
 ];
 
@@ -351,8 +358,9 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Enforces unidirectional dependency edges across all 9 active workspace manifests and forbids
-/// any `crates/*` crate from depending on or referencing `adapters/*` (`liminika-llm`).
+/// Enforces unidirectional dependency edges across all 10 active workspace manifests and forbids
+/// any `crates/*` crate from depending on or referencing `adapters/*` (`liminika-llm`) or any
+/// non-FFI crate from depending on `liminika-ffi`.
 pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let rules: &[(&str, &[&str])] = &[
@@ -385,6 +393,10 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         (
             "crates/cli/Cargo.toml",
             &["liminika-spec", "liminika-host", "liminika-store"],
+        ),
+        (
+            "crates/ffi/Cargo.toml",
+            &["liminika-liminal", "liminika-kernel", "liminika-core"],
         ),
         (
             "adapters/llm/Cargo.toml",
@@ -432,6 +444,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         "liminika_host",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
         "liminika_llm",
         "std",
         "alloc",
@@ -442,6 +455,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         "liminika_host",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
         "liminika_llm",
         "std",
         "alloc",
@@ -451,6 +465,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         "liminika_host",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
         "liminika_llm",
         "std",
         "alloc",
@@ -462,21 +477,31 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         "liminika_host",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
         "liminika_llm",
     ];
     let host_forbidden: &[&str] = &[
         "liminika_spec",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
         "liminika_llm",
     ];
-    let store_forbidden: &[&str] = &["liminika_cli", "liminika_llm"];
-    let cli_forbidden: &[&str] = &["liminika_llm"];
+    let store_forbidden: &[&str] = &["liminika_cli", "liminika_ffi", "liminika_llm"];
+    let cli_forbidden: &[&str] = &["liminika_ffi", "liminika_llm"];
+    let ffi_forbidden: &[&str] = &[
+        "liminika_spec",
+        "liminika_host",
+        "liminika_store",
+        "liminika_cli",
+        "liminika_llm",
+    ];
     let adapter_core_forbidden: &[&str] = &[
         "liminika_spec",
         "liminika_host",
         "liminika_store",
         "liminika_cli",
+        "liminika_ffi",
     ];
 
     for (crate_dir, forbidden) in [
@@ -487,6 +512,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         ("crates/host", host_forbidden),
         ("crates/store", store_forbidden),
         ("crates/cli", cli_forbidden),
+        ("crates/ffi", ffi_forbidden),
     ] {
         let src_dir = repo_root.join(crate_dir).join("src");
         if !src_dir.is_dir() {
@@ -666,6 +692,29 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
             }
         }
     }
+    for &crate_dir in FFI_BOUNDARY_CRATES {
+        let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
+        let rel_lib = rel_posix(repo_root, &lib_rs);
+        match fs::read_to_string(&lib_rs) {
+            Ok(raw) => {
+                for req in [
+                    "#![deny(unsafe_code)]",
+                    "#![deny(unsafe_op_in_unsafe_fn)]",
+                    "#![deny(missing_docs)]",
+                    "catch_unwind",
+                ] {
+                    if !raw.contains(req) {
+                        violations.push(format!(
+                            "FFI boundary gate: {rel_lib}: missing mandatory guard `{req}`"
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                violations.push(format!("FFI boundary gate: missing {rel_lib}"));
+            }
+        }
+    }
     let xtask_main = repo_root.join("xtask/src/main.rs");
     match fs::read_to_string(&xtask_main) {
         Ok(raw) if !raw.contains("#![forbid(unsafe_code)]") => {
@@ -703,6 +752,76 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
                 violations.push(format!(
                     "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` is \
                      forbidden across all active v0.7 crates"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Audits production source inside `FFI_BOUNDARY_CRATES` (`crates/ffi`):
+/// - Enforces zero floats (`f32`/`f64`), zero `c_void`, zero `#![allow(unsafe_code)]`, and zero
+///   `#[allow(clippy::...)]`.
+/// - Enforces an immediately preceding `// SAFETY:` comment before every `unsafe { ... }` block.
+pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let code_only = extract_non_test_code(raw_source);
+    let code_no_attrs = strip_attributes_preserve_lines(&code_only);
+    violations.extend(scan_float_usage_in_source(&code_no_attrs, rel_path));
+
+    for (offset, ident) in iter_idents(&code_only) {
+        if ident == "c_void" {
+            let lineno = line_number_at(&code_only, offset);
+            violations.push(format!(
+                "FFI boundary gate: {rel_path}:{lineno}: `c_void` is forbidden (use strongly \
+                 typed pointers)"
+            ));
+        }
+    }
+
+    let prod_text = blank_cfg_test_modules(raw_source);
+    let lines: Vec<&str> = prod_text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.contains("#![allow(unsafe_code)]") {
+            violations.push(format!(
+                "FFI boundary gate: {rel_path}:{lineno}: crate-wide `#![allow(unsafe_code)]` is \
+                 forbidden (scope `#[allow(unsafe_code)]` to audited boundary items)"
+            ));
+        }
+        if trimmed.contains("allow(clippy::") {
+            violations.push(format!(
+                "FFI boundary gate: {rel_path}:{lineno}: `allow(clippy::...)` is forbidden"
+            ));
+        }
+        let code_line = line.split("//").next().unwrap_or("");
+        if code_line.contains("unsafe {") {
+            let mut has_safety = false;
+            let mut back = idx;
+            let mut checked = 0usize;
+            while back > 0 && checked < 6 {
+                back -= 1;
+                let prev = lines[back].trim();
+                if prev.contains("SAFETY:") {
+                    has_safety = true;
+                    break;
+                }
+                if prev.is_empty()
+                    || prev.starts_with("//")
+                    || prev.starts_with("#[")
+                    || prev.ends_with("match")
+                    || prev.ends_with('=')
+                {
+                    checked += 1;
+                    continue;
+                }
+                break;
+            }
+            if !has_safety {
+                violations.push(format!(
+                    "FFI boundary gate: {rel_path}:{lineno}: `unsafe {{ ... }}` block requires \
+                     an immediately preceding `// SAFETY:` justification comment"
                 ));
             }
         }
@@ -1200,6 +1319,7 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
         let is_store = STORE_CRATES.contains(&crate_dir);
         let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
         let is_cli = CLI_CRATES.contains(&crate_dir);
+        let is_ffi = FFI_BOUNDARY_CRATES.contains(&crate_dir);
         let crate_root = repo_root.join(crate_dir);
         if !crate_root.is_dir() {
             violations.push(format!("Active crate gate: missing directory {crate_dir}"));
@@ -1276,6 +1396,10 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
                 violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+            } else if is_ffi {
+                violations.extend(scan_ffi_boundary_source(&raw, &rel));
+                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
             } else if is_adapter {
                 violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
                 violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
@@ -1293,8 +1417,8 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-/// Runs the full verification suite across all 9 active workspace crates (`crates/{liminal,
-/// kernel,core,spec,host,store,cli}`, `adapters/llm`, `xtask`) and checks
+/// Runs the full verification suite across all 10 active workspace crates (`crates/{liminal,
+/// kernel,core,spec,host,store,cli,ffi}`, `adapters/llm`, `xtask`) and checks
 /// `docs/architecture/ARCHITECTURE_MAP.md` freshness.
 pub fn run_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
@@ -1378,6 +1502,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         (WorkspaceTier::PureOs, "crates/host", "Host", "Lv.3 Host"),
         (WorkspaceTier::PureOs, "crates/store", "Store", "Lv.3 Store"),
         (WorkspaceTier::PureOs, "crates/cli", "Cli", "Lv.3 CLI"),
+        (WorkspaceTier::PureOs, "crates/ffi", "Ffi", "Lv.3 FFI"),
         (
             WorkspaceTier::Adapter,
             "adapters/llm",
@@ -1440,7 +1565,9 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         let forbids_unsafe = entry_raw
             .lines()
             .any(|l| l.trim() == "#![forbid(unsafe_code)]");
-        let zero_float = PURE_NO_STD_CRATES.contains(&dir) || SPEC_CRATES.contains(&dir);
+        let zero_float = PURE_NO_STD_CRATES.contains(&dir)
+            || SPEC_CRATES.contains(&dir)
+            || FFI_BOUNDARY_CRATES.contains(&dir);
         let zero_fs = PURE_NO_STD_CRATES.contains(&dir) || ZERO_FS_CRATES.contains(&dir);
 
         out.push(CrateSummary {
@@ -1470,6 +1597,8 @@ fn format_mermaid_node(s: &CrateSummary) -> String {
     }
     if s.forbids_unsafe {
         badges.push("0 unsafe");
+    } else if FFI_BOUNDARY_CRATES.contains(&s.dir) {
+        badges.push("audited FFI unsafe");
     }
     if s.zero_float {
         badges.push("0 float");
@@ -1558,6 +1687,8 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
         badges.push(if s.is_no_std { "`#![no_std]`" } else { "`std`" });
         if s.forbids_unsafe {
             badges.push("`0 unsafe`");
+        } else if FFI_BOUNDARY_CRATES.contains(&s.dir) {
+            badges.push("`audited FFI unsafe`");
         }
         if s.zero_float {
             badges.push("`0 float`");
@@ -1787,5 +1918,33 @@ mod tests {
         assert!(
             scan_raw_cjk_in_source("// math: \u{2014} \u{00D7} \u{2264}\n", "ok.rs").is_empty()
         );
+    }
+
+    #[test]
+    fn ffi_boundary_gate_enforces_safety_comments_and_bans_c_void_and_floats() {
+        let good = concat!(
+            "#[allow(unsafe_code)]\n",
+            "pub unsafe fn ok(p: *const u32) -> u32 {\n",
+            "    // SAFETY: Caller guarantees valid pointer.\n",
+            "    unsafe { *p }\n",
+            "}\n",
+        );
+        assert!(scan_ffi_boundary_source(good, "crates/ffi/src/lib.rs").is_empty());
+
+        let bad = concat!(
+            "#![allow(unsafe_code)]\n",
+            "use core::ffi::c_void;\n",
+            "#[allow(clippy::all)]\n",
+            "pub unsafe fn bad(p: *const c_void) -> f32 {\n",
+            "    let _ = unsafe { p.cast::<u8>().read() };\n",
+            "    1.0\n",
+            "}\n",
+        );
+        let hits = scan_ffi_boundary_source(bad, "crates/ffi/src/bad.rs");
+        assert!(hits.iter().any(|h| h.contains("c_void")));
+        assert!(hits.iter().any(|h| h.contains("#![allow(unsafe_code)]")));
+        assert!(hits.iter().any(|h| h.contains("allow(clippy::")));
+        assert!(hits.iter().any(|h| h.contains("SAFETY:")));
+        assert!(hits.iter().any(|h| h.contains("Zero-float gate")));
     }
 }

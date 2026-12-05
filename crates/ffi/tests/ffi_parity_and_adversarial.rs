@@ -1,0 +1,827 @@
+// name: crates/ffi/tests/ffi_parity_and_adversarial.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 14 `0x0000_0700` C-ABI
+//! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
+//! bad `struct_size`, invalid discriminants, corrupt states, small buffers, and 1-bit tamper).
+
+use core::ffi::CStr;
+use core::mem::{align_of, size_of};
+use core::ptr;
+
+use liminika_core::{
+    BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, CONTAINER_MAGIC,
+    CONTAINER_VERSION_V07, ComposeRequest, ComposedVector64, HorizonMap,
+    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK, SLOT_COUNT, TraceBank, TraceDeposit,
+    VECTOR_LEN, compose_signed_slots_16x64,
+};
+use liminika_ffi::*;
+use liminika_kernel::{
+    ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_STRICT, KernelInput, KernelMode,
+    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy,
+    SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+};
+use liminika_liminal::{
+    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PULSE_FLAG_CALM_RETURN, PULSE_FLAG_FAULT, PULSE_TRIGGER_FAULT, PolicyTag, Predicted,
+    RESTRICT_EPHEMERAL, RESTRICT_PINNED, ScopeFrame, TagClause,
+};
+
+fn build_test_topology() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 3;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, 0);
+    topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.recompute_masks();
+    topo.lane_count = 2;
+    topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 95, LANE_FLAG_BYPASS_OK);
+    topo.lanes[1] = LaneSpec::new(0b0111, 0b0001, 80, LANE_FLAG_EGRESS_PATH);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn build_test_policy() -> (LmnkKernelPolicy, KernelPolicy) {
+    let bound_spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
+    let contact_lens = ContactLens::open(0, 0);
+    let seam_policy = SeamPolicy::with_egress_triad();
+    let ffi_policy = LmnkKernelPolicy {
+        struct_size: size_of::<LmnkKernelPolicy>() as u32,
+        bound_spec,
+        resonance: LmnkResonancePolicy {
+            mode: KERNEL_MODE_STRICT,
+            decay_shift: 2,
+            emit_cost_q7: 16,
+            floor_q7: 0,
+        },
+        contact_lens,
+        seam_policy,
+        step_budget_limit: 4,
+        max_k: 4,
+        reserved: [0; 2],
+    };
+    let rust_policy = KernelPolicy {
+        bound_spec,
+        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+        contact_lens,
+        seam_policy,
+        step_budget_limit: 4,
+        max_k: 4,
+    };
+    (ffi_policy, rust_policy)
+}
+
+#[test]
+fn handshake_exports_and_adversarial_checks() {
+    assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
+    // SAFETY: `lmnk_abi_version_string` returns a static NUL-terminated ASCII C string.
+    let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
+    assert_eq!(ver.to_str().unwrap(), "0.7.0");
+
+    for (code, expected) in [
+        (LMNK_OK, "LMNK_OK"),
+        (LMNK_ERR_INVALID_ARGUMENT, "LMNK_ERR_INVALID_ARGUMENT"),
+        (LMNK_ERR_BUFFER_TOO_SMALL, "LMNK_ERR_BUFFER_TOO_SMALL"),
+        (LMNK_ERR_PANIC_CAUGHT, "LMNK_ERR_PANIC_CAUGHT"),
+        (LMNK_ERR_NULL_POINTER, "LMNK_ERR_NULL_POINTER"),
+        (LMNK_ERR_INVALID_STATE, "LMNK_ERR_INVALID_STATE"),
+        (LMNK_ERR_VERSION_MISMATCH, "LMNK_ERR_VERSION_MISMATCH"),
+        (LMNK_ERR_ALIGNMENT, "LMNK_ERR_ALIGNMENT"),
+        (LMNK_ERR_CAPACITY_EXHAUSTED, "LMNK_ERR_CAPACITY_EXHAUSTED"),
+        (LMNK_ERR_NOT_FOUND, "LMNK_ERR_NOT_FOUND"),
+        (LMNK_ERR_CONTAINER_CORRUPTED, "LMNK_ERR_CONTAINER_CORRUPTED"),
+        (LMNK_ERR_TOPOLOGY_INVALID, "LMNK_ERR_TOPOLOGY_INVALID"),
+        (LMNK_ERR_EGRESS_BLOCKED, "LMNK_ERR_EGRESS_BLOCKED"),
+        (LMNK_ERR_LOCAL_CONTAMINATION, "LMNK_ERR_LOCAL_CONTAMINATION"),
+        (LMNK_ERR_STRUCT_SIZE, "LMNK_ERR_STRUCT_SIZE"),
+        (-9999, "LMNK_ERR_UNKNOWN"),
+    ] {
+        // SAFETY: `lmnk_status_to_string` always returns a static NUL-terminated C string.
+        let s = unsafe { CStr::from_ptr(lmnk_status_to_string(code)) };
+        assert_eq!(s.to_str().unwrap(), expected);
+    }
+
+    let mut info = LmnkAbiInfo {
+        struct_size: size_of::<LmnkAbiInfo>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is valid, aligned, and has `struct_size` initialized.
+    assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_OK);
+    assert_eq!(info.abi_version_hex, LMNK_ABI_VERSION_HEX);
+    assert_eq!(info.container_magic, CONTAINER_MAGIC);
+    assert_eq!(info.container_version_hex, CONTAINER_VERSION_V07);
+    assert_eq!(info.size_port_observation, 16);
+    assert_eq!(info.size_boundary_pulse, 64);
+    assert_eq!(info.size_space_topology, 216);
+    assert_eq!(info.size_kernel_state, 20);
+    assert_eq!(info.size_composed_vector64, 192);
+    assert_eq!(info.size_trace_bank, 256);
+    assert_eq!(info.size_bound_bank, 132);
+    assert_eq!(info.size_horizon_map, 512);
+    assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
+    assert_ne!(info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL, 0);
+    assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_V07_BLAKE3, 0);
+
+    // Adversarial: NULL, wrong struct_size, unaligned raw byte pointer (+1).
+    assert_eq!(
+        // SAFETY: Testing explicit fail-closed NULL check.
+        unsafe { lmnk_abi_info(ptr::null_mut()) },
+        LMNK_ERR_NULL_POINTER
+    );
+    info.struct_size = 8;
+    // SAFETY: Testing explicit fail-closed `struct_size` validation.
+    assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_ERR_STRUCT_SIZE);
+
+    let mut raw_bytes = [0u64; 16];
+    let unaligned = raw_bytes
+        .as_mut_ptr()
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast::<LmnkAbiInfo>();
+    // SAFETY: Testing explicit fail-closed alignment check before any dereference.
+    assert_eq!(unsafe { lmnk_abi_info(unaligned) }, LMNK_ERR_ALIGNMENT);
+}
+
+#[test]
+fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
+    let topo = build_test_topology();
+    let (ffi_policy, rust_policy) = build_test_policy();
+
+    // SAFETY: `topo` is valid and aligned.
+    assert_eq!(unsafe { lmnk_topology_validate(&topo) }, LMNK_OK);
+    assert_eq!(
+        // SAFETY: Testing fail-closed NULL check.
+        unsafe { lmnk_topology_validate(ptr::null()) },
+        LMNK_ERR_NULL_POINTER
+    );
+    let mut bad_topo = topo;
+    bad_topo.lanes[0].port_mask = 0b1000;
+    assert_eq!(
+        // SAFETY: `bad_topo` is valid storage with invalid lane mask.
+        unsafe { lmnk_topology_validate(&bad_topo) },
+        LMNK_ERR_TOPOLOGY_INVALID
+    );
+
+    let mut ffi_state = KernelState::default();
+    let mut rust_state = KernelState::new(8_192, 0);
+    assert_eq!(
+        // SAFETY: `ffi_state` is valid aligned writable storage.
+        unsafe { lmnk_kernel_state_init(8_192, 0, &mut ffi_state) },
+        LMNK_OK
+    );
+    assert_eq!(ffi_state, rust_state);
+    assert_eq!(
+        // SAFETY: Testing invalid load & floor bounds.
+        unsafe { lmnk_kernel_state_init(40_000, 0, &mut ffi_state) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        // SAFETY: Testing invalid floor bound.
+        unsafe { lmnk_kernel_state_init(8_192, 128, &mut ffi_state) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Step 1: calm interior early return — bit-exact parity with Rust `step_kernel`.
+    let mut rust_input = KernelInput::empty();
+    rust_input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010, 0);
+    rust_input.load_sample_q15 = 8_192;
+    rust_input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    rust_input.observations[0].confidence_q7 = 100;
+
+    let ffi_params = LmnkKernelStepParams {
+        struct_size: size_of::<LmnkKernelStepParams>() as u32,
+        scope: rust_input.scope,
+        observations: rust_input.observations,
+        load_sample_q15: rust_input.load_sample_q15,
+        external_fault: 0,
+        reserved: 0,
+        lane_scores_q7: rust_input.lane_scores_q7,
+    };
+    let mut ffi_pulse = BoundaryPulse::zeroed();
+    let mut ffi_dec = LmnkKernelStepDecision {
+        struct_size: size_of::<LmnkKernelStepDecision>() as u32,
+        ..Default::default()
+    };
+
+    let rust_dec = step_kernel(&topo, &rust_policy, &mut rust_state, &rust_input);
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut ffi_state,
+                &ffi_params,
+                &mut ffi_pulse,
+                &mut ffi_dec,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(ffi_pulse, rust_dec.pulse);
+    assert_eq!(ffi_state, rust_state);
+    assert_eq!(ffi_dec.early_calm_return, 1);
+    assert_ne!(ffi_pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+
+    // Step 2: TAINTED_EGRESS_TRIAD veto parity (even when lane 1 has higher dynamic score).
+    rust_input.scope = ScopeFrame::new(0b0001, 0b0011, 0b0100, 0);
+    rust_input.lane_scores_q7[1] = 120;
+    rust_input.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    rust_input.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+    rust_input.observations[1].confidence_q7 = 96;
+    let ffi_params_taint = LmnkKernelStepParams {
+        scope: rust_input.scope,
+        observations: rust_input.observations,
+        lane_scores_q7: rust_input.lane_scores_q7,
+        ..ffi_params
+    };
+    let rust_dec2 = step_kernel(&topo, &rust_policy, &mut rust_state, &rust_input);
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and non-overlapping.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut ffi_state,
+                &ffi_params_taint,
+                &mut ffi_pulse,
+                &mut ffi_dec,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(ffi_pulse, rust_dec2.pulse);
+    assert_eq!(ffi_pulse.selected_port_mask & 0b0100, 0);
+
+    // Step 3: external_fault = 1 with NULL optional decision_out.
+    let ffi_params_fault = LmnkKernelStepParams {
+        external_fault: 1,
+        ..ffi_params_taint
+    };
+    assert_eq!(
+        // SAFETY: `decision_out` is intentionally NULL (optional); other pointers are valid.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut ffi_state,
+                &ffi_params_fault,
+                &mut ffi_pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_OK
+    );
+    assert_ne!(ffi_pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
+    assert_eq!(ffi_pulse.trigger_code, PULSE_TRIGGER_FAULT);
+
+    // Adversarial: invalid mode enum discriminant (99), invalid external_fault (2), unaligned pulse.
+    let mut bad_policy = ffi_policy;
+    bad_policy.resonance.mode = 99;
+    assert_eq!(
+        // SAFETY: Testing invalid mode code rejection without creating an invalid Rust enum.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &bad_policy,
+                &mut ffi_state,
+                &ffi_params,
+                &mut ffi_pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    let bad_fault_params = LmnkKernelStepParams {
+        external_fault: 2,
+        ..ffi_params
+    };
+    assert_eq!(
+        // SAFETY: Testing invalid boolean sentinel value (> 1).
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut ffi_state,
+                &bad_fault_params,
+                &mut ffi_pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    let mut pulse_backing = [BoundaryPulse::zeroed(); 2];
+    let unaligned_pulse = pulse_backing
+        .as_mut_ptr()
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast::<BoundaryPulse>();
+    assert_eq!(
+        // SAFETY: Testing 64-byte alignment rejection before dereference.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut ffi_state,
+                &ffi_params,
+                unaligned_pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_ALIGNMENT
+    );
+}
+
+#[test]
+fn composer_export_matches_rust_bit_exact_and_rejects_adversarial_inputs() {
+    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
+    for (s, row) in slots.iter_mut().enumerate() {
+        for (e, cell) in row.iter_mut().enumerate() {
+            *cell = (((s as i32) * 19 - (e as i32) * 7 + 13) % 256 - 128) as i8;
+        }
+    }
+    slots[0][0] = i8::MIN;
+    slots[1][0] = 127;
+
+    let mut flat = [0i8; SLOT_COUNT * VECTOR_LEN];
+    for s in 0..SLOT_COUNT {
+        flat[s * VECTOR_LEN..(s + 1) * VECTOR_LEN].copy_from_slice(&slots[s]);
+    }
+
+    let weights = [40, 35, 25, 28, 12, 0, 18, 9, 50, 11, 0, 7, 19, 23, 5, 3];
+    let rust_req = ComposeRequest {
+        weights_q7: weights,
+        slot_count: 16,
+        source_mask: 0xFFFF,
+        pull_mask: 0b0011_0101_1010_1111,
+        reject_mask: 0b1100_1010_0101_0000,
+        global_scale_q7: 96,
+    };
+    let expected = compose_signed_slots_16x64(&slots, &rust_req);
+
+    let mut ffi_params = LmnkComposeSlotsParams {
+        struct_size: size_of::<LmnkComposeSlotsParams>() as u32,
+        weights_q7: weights,
+        source_mask: rust_req.source_mask,
+        pull_mask: rust_req.pull_mask,
+        reject_mask: rust_req.reject_mask,
+        slot_count: rust_req.slot_count,
+        global_scale_q7: rust_req.global_scale_q7,
+        reserved: [0; 4],
+    };
+    let mut ffi_out = ComposedVector64::zeroed();
+    assert_eq!(
+        // SAFETY: All pointers are valid, aligned, and `flat` has `16 * 64` bytes.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(flat.as_ptr(), flat.len(), &ffi_params, &mut ffi_out)
+        },
+        LMNK_OK
+    );
+    assert_eq!(ffi_out, expected);
+
+    // Adversarial: short slice, invalid global_scale_q7, unaligned output.
+    assert_eq!(
+        // SAFETY: Testing buffer-too-small check (`flat.len() - 1 < 1024`).
+        unsafe {
+            lmnk_compose_signed_slots_16x64(
+                flat.as_ptr(),
+                flat.len() - 1,
+                &ffi_params,
+                &mut ffi_out,
+            )
+        },
+        LMNK_ERR_BUFFER_TOO_SMALL
+    );
+    ffi_params.global_scale_q7 = 129;
+    assert_eq!(
+        // SAFETY: Testing invalid scale rejection.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(flat.as_ptr(), flat.len(), &ffi_params, &mut ffi_out)
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    ffi_params.global_scale_q7 = 96;
+    let mut out_backing = [ComposedVector64::zeroed(); 2];
+    let unaligned_out = out_backing
+        .as_mut_ptr()
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast::<ComposedVector64>();
+    assert_eq!(
+        // SAFETY: Testing 64-byte alignment rejection.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(flat.as_ptr(), flat.len(), &ffi_params, unaligned_out)
+        },
+        LMNK_ERR_ALIGNMENT
+    );
+}
+
+#[test]
+fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
+    // 1. TraceBank<16>
+    let mut tbank = LmnkTraceBank::default();
+    let mut rust_tbank = TraceBank::<16>::empty();
+    let mut tp = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_INIT,
+        ..Default::default()
+    };
+    let mut tr = LmnkTraceBankStepResult {
+        struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: All pointers are valid and aligned.
+        unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) },
+        LMNK_OK
+    );
+
+    // Fill all 16 slots with pinned entries, then confirm 17th fails with CAPACITY_EXHAUSTED.
+    tp.op = LMNK_TRACE_OP_DEPOSIT;
+    tp.restrict_mask = RESTRICT_PINNED;
+    tp.amount_q7 = 50;
+    tp.floor_q7 = 20;
+    for idx in 0..16u32 {
+        tp.id = idx + 1;
+        tp.locality_sig = 0xAA_BB_00_00 | idx;
+        assert_eq!(
+            // SAFETY: All pointers are valid and aligned.
+            unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) },
+            LMNK_OK
+        );
+        let _ = rust_tbank.deposit(TraceDeposit {
+            id: tp.id,
+            locality_sig: tp.locality_sig,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: tp.restrict_mask,
+            amount_q7: tp.amount_q7,
+            floor_q7: tp.floor_q7,
+        });
+    }
+    assert_eq!(tr.pinned_count, 16);
+    tp.id = 999;
+    assert_eq!(
+        // SAFETY: Testing capacity exhaustion when all 16 slots are pinned.
+        unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) },
+        LMNK_ERR_CAPACITY_EXHAUSTED
+    );
+    for (i, slot) in tbank.slots.iter().enumerate() {
+        assert_eq!(*slot, *rust_tbank.get(i).unwrap());
+    }
+
+    // Invalid op tag and dirty state rejection.
+    tp.op = 99;
+    assert_eq!(
+        // SAFETY: Testing fail-closed unknown op tag.
+        unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    tbank.slots[0].flags = 0x80;
+    tp.op = LMNK_TRACE_OP_EVAPORATE;
+    tp.decay_shift = 2;
+    assert_eq!(
+        // SAFETY: Testing fail-closed corrupt state validation.
+        unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) },
+        LMNK_ERR_INVALID_STATE
+    );
+
+    // 2. BoundBank<1..=8>
+    let mut bbank = LmnkBoundBank {
+        axis_count: 0,
+        reserved: [0; 3],
+        specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); LMNK_BOUND_BANK_MAX_AXES],
+        bounds: [liminika_kernel::ResourceBound::default(); LMNK_BOUND_BANK_MAX_AXES],
+    };
+    let mut bp = LmnkBoundBankObserveParams {
+        struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+        op: LMNK_BOUND_OP_INIT,
+        axis_count: 2,
+        reserved: [0; 3],
+        specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); LMNK_BOUND_BANK_MAX_AXES],
+        samples_q15: [8_000; LMNK_BOUND_BANK_MAX_AXES],
+        fault_mask: 0,
+        reserved_tail: [0; 3],
+    };
+    bp.specs[1] = PhysicalBoundSpec::new(20_000, 1_000, 2, 16, 40);
+    let mut rust_bbank = BoundBank::new([bp.specs[0], bp.specs[1]], [8_000, 8_000]).unwrap();
+    let mut bsum = BoundSummary::default();
+    assert_eq!(
+        // SAFETY: Valid aligned pointers.
+        unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
+        LMNK_OK
+    );
+    assert_eq!(bsum, rust_bbank.summary());
+
+    bp.op = LMNK_BOUND_OP_OBSERVE;
+    bp.samples_q15[0] = 30_000;
+    bp.samples_q15[1] = 10_000;
+    bp.fault_mask = 0b10;
+    assert_eq!(
+        // SAFETY: Valid aligned pointers.
+        unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
+        LMNK_OK
+    );
+    assert_eq!(
+        bsum,
+        rust_bbank.observe_all(&[30_000, 10_000], &[false, true])
+    );
+
+    // Out-of-range fault bit for 2-axis bank rejected fail-closed.
+    bp.fault_mask = 0b100;
+    assert_eq!(
+        // SAFETY: Testing invalid fault_mask bit beyond `axis_count`.
+        unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 3. HorizonMap<16>
+    let mut hmap = LmnkHorizonMap::default();
+    let mut rust_hmap = HorizonMap::<16>::empty();
+    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let pred_raw = CutFaceRaw {
+        domain_id: 7,
+        polarity: SEAM_POLARITY_PREDICTED,
+        depth: 1,
+        shape,
+        policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        restrict_mask: RESTRICT_EPHEMERAL,
+        energy_q7: 48,
+        reserved: 0,
+        source_sig: 0xAABB_CCDD,
+    };
+    let pred_face = CutFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
+    let mut hp = LmnkHorizonMapStepParams {
+        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
+        op: LMNK_HORIZON_OP_RETAIN,
+        epoch_id: 77,
+        face: pred_raw,
+        seam_policy: SeamPolicy::with_egress_triad(),
+        decay_shift: 2,
+        reserved: [0; 3],
+    };
+    let mut hr = LmnkHorizonMapStepResult {
+        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned pointers.
+        unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) },
+        LMNK_OK
+    );
+    assert!(rust_hmap.retain_predicted(pred_face, LogicalEpoch::new(77)));
+    assert_eq!(hr.active_count as usize, rust_hmap.len());
+
+    // Corrupt slot occupancy (2 > 1) rejected fail-closed.
+    hmap.slots[0].occupied = 2;
+    hp.op = LMNK_HORIZON_OP_DECAY;
+    assert_eq!(
+        // SAFETY: Testing corrupt occupied flag detection.
+        unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) },
+        LMNK_ERR_INVALID_STATE
+    );
+    hmap.slots[0].occupied = 1;
+
+    hp.op = LMNK_HORIZON_OP_PROBE;
+    hp.face = CutFaceRaw {
+        domain_id: 9,
+        polarity: SEAM_POLARITY_ACTUAL,
+        depth: 0,
+        shape,
+        policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        restrict_mask: 0,
+        energy_q7: 100,
+        reserved: 0,
+        source_sig: 0xAABB_CCDD,
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned pointers.
+        unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) },
+        LMNK_OK
+    );
+    let actual = CutFace::actual(
+        9,
+        shape,
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        0,
+        100,
+        0xAABB_CCDD,
+    )
+    .unwrap();
+    let rust_hit = rust_hmap.probe_actual(&actual, &hp.seam_policy).unwrap();
+    assert_eq!(hr.found, 1);
+    assert_eq!(hr.match_info, *rust_hit.link.info());
+    assert_eq!(hr.born_epoch, rust_hit.born_epoch.raw());
+}
+
+#[test]
+fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
+    let sec_state = [0x11u8; 20];
+    let sec_b3 = [0x33u8; 32];
+    let sec_sha = [0x44u8; 32];
+    let sec_sig = [0x55u8; 64];
+    let sec_custom = b"custom-host-ext";
+
+    let inputs = [
+        LmnkSectionInput {
+            payload: sec_state.as_ptr(),
+            payload_len: sec_state.len(),
+            kind: SECTION_KIND_KERNEL_STATE,
+            flags: 0,
+            reserved: 0,
+        },
+        LmnkSectionInput {
+            payload: sec_b3.as_ptr(),
+            payload_len: sec_b3.len(),
+            kind: SECTION_KIND_BLAKE3_DIGEST,
+            flags: 0,
+            reserved: 0,
+        },
+        LmnkSectionInput {
+            payload: sec_sha.as_ptr(),
+            payload_len: sec_sha.len(),
+            kind: SECTION_KIND_CONTENT_HASH,
+            flags: 0,
+            reserved: 0,
+        },
+        LmnkSectionInput {
+            payload: sec_sig.as_ptr(),
+            payload_len: sec_sig.len(),
+            kind: SECTION_KIND_SIGNATURE,
+            flags: 0,
+            reserved: 0,
+        },
+        LmnkSectionInput {
+            payload: sec_custom.as_ptr(),
+            payload_len: sec_custom.len(),
+            kind: 0x0200,
+            flags: 1,
+            reserved: 0,
+        },
+    ];
+
+    let mut wp = LmnkContainerWriteParams {
+        struct_size: size_of::<LmnkContainerWriteParams>() as u32,
+        container_flags: CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_IMMUTABLE,
+        topology_crc32: 0xCAFE_BABE,
+        reserved: 0,
+        timestamp_epoch_sec: 1_700_000_000,
+    };
+
+    let mut tiny = [0u8; 64];
+    let mut required = 0usize;
+    assert_eq!(
+        // SAFETY: Testing exact required-size reporting on `LMNK_ERR_BUFFER_TOO_SMALL`.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                inputs.len(),
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut required,
+            )
+        },
+        LMNK_ERR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(required % 64, 0);
+
+    let mut buf = [0u8; 1024];
+    let mut written = 0usize;
+    assert_eq!(
+        // SAFETY: All pointers are valid and `buf.len() >= required`.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                inputs.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(written, required);
+
+    let mut rep = LmnkContainerVerifyReport {
+        struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: `buf[..written]` is a valid encoded container.
+        unsafe { lmnk_container_verify(buf.as_ptr(), written, &mut rep) },
+        LMNK_OK
+    );
+    assert_eq!(rep.version, CONTAINER_VERSION_V07);
+    assert_eq!(rep.section_count, 5);
+    assert_eq!(rep.topology_crc32, 0xCAFE_BABE);
+
+    // Zero-copy section lookup preserves provenance and bytes under Miri Strict Provenance.
+    let mut view = LmnkContainerSectionView {
+        struct_size: size_of::<LmnkContainerSectionView>() as u32,
+        kind: 0,
+        flags: 0,
+        offset: 0,
+        length: 0,
+        payload_crc32: 0,
+        reserved: 0,
+        payload_ptr: ptr::null(),
+        payload_len: 0,
+    };
+    assert_eq!(
+        // SAFETY: Valid container and view output.
+        unsafe {
+            lmnk_container_find_section(
+                buf.as_ptr(),
+                written,
+                SECTION_KIND_BLAKE3_DIGEST,
+                &mut view,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(view.payload_len, 32);
+    // SAFETY: `payload_ptr` points inside `buf` for `payload_len` bytes.
+    let found_slice = unsafe { core::slice::from_raw_parts(view.payload_ptr, view.payload_len) };
+    assert_eq!(found_slice, &sec_b3);
+
+    // Absent section returns LMNK_ERR_NOT_FOUND.
+    assert_eq!(
+        // SAFETY: Valid container and view output.
+        unsafe {
+            lmnk_container_find_section(buf.as_ptr(), written, SECTION_KIND_TRACE_BANK, &mut view)
+        },
+        LMNK_ERR_NOT_FOUND
+    );
+    assert!(view.payload_ptr.is_null());
+
+    // 0-section empty container accepts NULL `sections` pointer.
+    let mut empty_buf = [0u8; 64];
+    let mut empty_written = 0usize;
+    assert_eq!(
+        // SAFETY: `section_count == 0` allows NULL `sections`.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                ptr::null(),
+                0,
+                empty_buf.as_mut_ptr(),
+                empty_buf.len(),
+                &mut empty_written,
+            )
+        },
+        LMNK_OK
+    );
+    assert_eq!(empty_written, 64);
+
+    // 1-bit tamper -> LMNK_ERR_CONTAINER_CORRUPTED.
+    let mut tampered = buf;
+    tampered[256] ^= 0x01;
+    assert_eq!(
+        // SAFETY: Valid slice with 1-bit flip.
+        unsafe { lmnk_container_verify(tampered.as_ptr(), written, &mut rep) },
+        LMNK_ERR_CONTAINER_CORRUPTED
+    );
+
+    // Version mismatch -> LMNK_ERR_VERSION_MISMATCH.
+    let mut old_ver = buf;
+    old_ver[4..8].copy_from_slice(&0x0000_0600u32.to_le_bytes());
+    assert_eq!(
+        // SAFETY: Valid slice with legacy v0.6.0 version.
+        unsafe { lmnk_container_verify(old_ver.as_ptr(), written, &mut rep) },
+        LMNK_ERR_VERSION_MISMATCH
+    );
+
+    // LOCAL | PORTABLE_PACKAGE -> LMNK_ERR_LOCAL_CONTAMINATION.
+    wp.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE;
+    assert_eq!(
+        // SAFETY: Testing local/portable double hard-reject.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                1,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        },
+        LMNK_ERR_LOCAL_CONTAMINATION
+    );
+
+    // Verify alignment constants are powers of two.
+    assert!(align_of::<LmnkAbiInfo>().is_power_of_two());
+    assert!(align_of::<BoundaryPulse>() == 64);
+}

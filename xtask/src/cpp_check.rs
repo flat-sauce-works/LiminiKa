@@ -157,13 +157,9 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
     }
 
     let headers = collect_public_headers(root)?;
-    let c_example = root.join("ffi/examples/phi4_gguf_hook_example.c");
+    let c_example = root.join("ffi/examples/minimal_kernel_example.c");
     let cpp_smoke = root.join("ffi/tests/test_c_abi_smoke.cpp");
-    let c_example_std = if cfg!(windows) {
-        "-std=c11"
-    } else {
-        "-std=gnu11"
-    };
+    let c_example_std = "-std=c11";
 
     if let Some(c_cc) = c_cc_opt.as_deref() {
         for hdr in &headers {
@@ -202,9 +198,9 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
                 "-Wstrict-prototypes".into(),
                 "-Iffi/include".into(),
                 "-fsyntax-only".into(),
-                "ffi/examples/phi4_gguf_hook_example.c".into(),
+                "ffi/examples/minimal_kernel_example.c".into(),
             ];
-            run_cmd(c_cc, &args, root, "C11 example phi4_gguf_hook_example.c")?;
+            run_cmd(c_cc, &args, root, "C11 example minimal_kernel_example.c")?;
         }
     } else {
         println!(
@@ -271,7 +267,7 @@ fn run_native_cpp_checks(root: &Path) -> Result<(), String> {
             );
         }
         if c_example.is_file() {
-            args.push("ffi/examples/phi4_gguf_hook_example.c".into());
+            args.push("ffi/examples/minimal_kernel_example.c".into());
         }
         if cpp_smoke.is_file() {
             args.push("ffi/tests/test_c_abi_smoke.cpp".into());
@@ -322,14 +318,14 @@ fn run_wsl_cpp_checks(root: &Path) -> Result<(), String> {
         "  \"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
         "-Iffi/include -fsyntax-only -x c++ \"$h\"\n",
         "done\n",
-        "\"$C_CC\" -std=gnu11 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
+        "\"$C_CC\" -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
         "-Wno-unused-parameter -Wstrict-prototypes -Iffi/include -fsyntax-only ",
-        "ffi/examples/phi4_gguf_hook_example.c\n",
+        "ffi/examples/minimal_kernel_example.c\n",
         "\"$CXX_CC\" -std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion ",
         "-Wno-unused-parameter -Iffi/include -fsyntax-only ffi/tests/test_c_abi_smoke.cpp\n",
         "if command -v clang-format >/dev/null 2>&1; then\n",
         "  clang-format --dry-run --Werror -style=file ffi/include/liminika/*.h ",
-        "ffi/examples/phi4_gguf_hook_example.c ffi/tests/test_c_abi_smoke.cpp\n",
+        "ffi/examples/minimal_kernel_example.c ffi/tests/test_c_abi_smoke.cpp\n",
         "fi\n",
         "echo \"WSL Linux C/C++ checks passed (C=$(\"$C_CC\" --version | head -n 1), ",
         "C++=$(\"$CXX_CC\" --version | head -n 1)).\"\n",

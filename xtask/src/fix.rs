@@ -141,7 +141,6 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if trimmed == "deny.toml"
         || trimmed.starts_with("docs/paper/")
         || trimmed.starts_with("tests/fixtures/")
-        || trimmed.starts_with("ffi/include/liminika/")
         || trimmed == "CITATION.cff"
     {
         return true;
@@ -679,7 +678,7 @@ mod tests {
         assert!(should_skip_rel_path("deny.toml"));
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
         assert!(should_skip_rel_path("tests/fixtures/gcso_eval_samples.txt"));
-        assert!(should_skip_rel_path("ffi/include/liminika/lmnk_abi.h"));
+        assert!(!should_skip_rel_path("ffi/include/liminika/lmnk_abi.h"));
         assert!(should_skip_rel_path("CITATION.cff"));
         assert!(should_skip_rel_path("LICENSE-MIT"));
         assert!(should_skip_rel_path("LICENSE.md"));

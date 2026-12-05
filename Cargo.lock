@@ -188,6 +188,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "liminika-ffi"
+version = "0.7.0"
+dependencies = [
+ "liminika-core",
+ "liminika-kernel",
+ "liminika-liminal",
+]
+
+[[package]]
 name = "liminika-host"
 version = "0.7.0"
 dependencies = [

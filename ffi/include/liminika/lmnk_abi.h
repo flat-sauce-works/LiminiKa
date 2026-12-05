@@ -3,20 +3,16 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Core Engine C-ABI v0.6.0 (`0x00000600`) Public Functional Interface (33 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.7.0 (`0x00000700`) Public Interface (14 exports).
  *
- * Exposes an exact 1:1, versioned parameter struct (`struct_size`), `float*`-only (`0 void*`)
- * C11/C++20 surface for `liminika-core`:
- * - Two-stage ABI handshake & configuration (`lmnk_abi_*`, `lmnk_config_*`)
- * - Zero-heap in-place and boxed `RuntimeContext` lifecycle, policy, decode step, state view,
- *   unified boundary pulse emission, and `.lmnk` snapshot persistence (`lmnk_context_*`)
- * - Hot-path RoPE steering, Procrustes Q7 recovery, arena-indexed Rank-1 evaluation,
- *   2-origin Gateway steering, 8-granule Lacuna partition evaluation, and Tier-1 standalone
- *   safety-envelope stepping (`lmnk_envelope_step`)
- * - Generic zero-copy `.lmnk` container write, verify, and section lookup (`lmnk_container_*`)
- * - Flattened composite-space map verification, shared stigmergic space board orchestration,
- *   fail-closed external I/O aperture projection, and non-saturating 16-slot Q7/Q15 phase
- *   composition (`lmnk_space_*`, `lmnk_compose_signed_slots_16x64`)
+ * Exposes a zero-allocation, zero-external-dependency, zero-`void*` C11/C++20 surface over
+ * `liminika-ffi` (`crates/ffi`, depending strictly on `liminika-liminal`, `liminika-kernel`, and
+ * `liminika-core`):
+ * 1. Version handshake & diagnostics (4 functions)
+ * 2. Single-path spatial kernel arbitration (3 functions)
+ * 3. Non-saturating 16x64 signed Q0.7/Q0.15 vector composition (1 function)
+ * 4. In-place fixed-capacity macro organs: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
+ * 5. Generic 64B-aligned `LMNK` `0x00000700` binary container I/O & verification (3 functions)
  */
 
 #ifndef LIMINIKA_LMNK_ABI_H
@@ -27,186 +23,134 @@
 LMNK_EXTERN_C_BEGIN
 
 /* -------------------------------------------------------------------------- */
-/* 1. Two-Stage Version Handshake & Configuration (6 functions)               */
+/* 1. Version Handshake & Diagnostics (4 functions)                           */
 /* -------------------------------------------------------------------------- */
+
+/** Returns the packed hexadecimal ABI version (`0x00000700`). */
 LMNK_NODISCARD LMNK_API uint32_t LMNK_CALL lmnk_abi_version_hex(void) LMNK_NOEXCEPT;
 
+/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.7.0"`). */
 LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_abi_version_string(void) LMNK_NOEXCEPT;
 
+/** Returns a static NUL-terminated symbolic name for `status`. */
 LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_status_to_string(lmnk_status_t status)
     LMNK_NOEXCEPT;
 
 /**
- * Populates a versioned handshake struct with ABI version, context size/alignment, snapshot budget,
- * topology CRC32, and runtime capability flags.
- * Caller must set `info_out->struct_size = sizeof(lmnk_abi_info_t)` before calling.
+ * Populates a versioned handshake struct with ABI version, capability flags, container constants,
+ * and key POD byte sizes (`0 alloc`).
+ * Caller must set `info_out->struct_size = sizeof(lmnk_abi_info_t)` (`64`) before calling.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_abi_info(lmnk_abi_info_t* LMNK_RESTRICT info_out) LMNK_NOEXCEPT;
 
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_config_init_default(lmnk_config_t* LMNK_RESTRICT config) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_config_validate(const lmnk_config_t* LMNK_RESTRICT config) LMNK_NOEXCEPT;
-
 /* -------------------------------------------------------------------------- */
-/* 2. RuntimeContext Lifecycle, Policy, Decode, State & Snapshot (12 functions)*/
+/* 2. Spatial Kernel Single-Path Arbitration (3 functions)                    */
 /* -------------------------------------------------------------------------- */
+
+/** Validates a 216-byte `lmnk_space_topology_t` fail-closed (`0 alloc`). */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_init_in_place(const lmnk_config_t* LMNK_RESTRICT config,
-                           uint8_t* LMNK_RESTRICT mem_out, size_t mem_bytes) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_deinit_in_place(lmnk_context_handle_t context) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_create(const lmnk_config_t* LMNK_RESTRICT config,
-                    lmnk_context_handle_t* LMNK_RESTRICT context_out) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_destroy(lmnk_context_handle_t context)
-    LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_reset(lmnk_context_handle_t context)
-    LMNK_NOEXCEPT;
+lmnk_topology_validate(const lmnk_space_topology_t* LMNK_RESTRICT topology) LMNK_NOEXCEPT;
 
 /**
- * Configures spine and/or anonymous compute-pool policies atomically (`0 alloc`).
- * Caller must set `policy->struct_size = sizeof(lmnk_runtime_policy_t)`.
+ * Initializes a clean 20-byte `lmnk_kernel_state_t` with `initial_load_q15` (`0..=32768`) and
+ * `residual_floor_q7` (`0..=127`).
  */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_configure_policy(
-    lmnk_context_handle_t context, const lmnk_runtime_policy_t* LMNK_RESTRICT policy) LMNK_NOEXCEPT;
-
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_begin_turn(lmnk_context_handle_t context,
-                        const lmnk_turn_begin_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_step_decode(
-    lmnk_context_handle_t context, const lmnk_decode_step_params_t* LMNK_RESTRICT params,
-    lmnk_decode_step_report_t* LMNK_RESTRICT report_out) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_get_state(lmnk_context_handle_t context,
-                       lmnk_runtime_state_view_t* LMNK_RESTRICT state_out) LMNK_NOEXCEPT;
+lmnk_kernel_state_init(uint16_t initial_load_q15, uint8_t residual_floor_q7,
+                       lmnk_kernel_state_t* LMNK_RESTRICT state_out) LMNK_NOEXCEPT;
 
 /**
- * Emits a unified 64-byte POD `lmnk_boundary_pulse_t` from `context` (`0 alloc`, `0 fdiv`).
- * Caller must set `params->struct_size = sizeof(lmnk_boundary_emit_params_t)`.
+ * Executes one single-path `Lv.1` arbitration step, updating `state_inout` in place and writing a
+ * 64-byte (`align(64)`) `lmnk_boundary_pulse_t` to `pulse_out` (`0 alloc`, `0 float`).
+ * `decision_out` is optional (`NULL` permitted); when non-`NULL`, caller must set
+ * `decision_out->struct_size = sizeof(lmnk_kernel_step_decision_t)` (`32`).
  */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_context_emit_boundary_pulse(
-    lmnk_context_handle_t context, const lmnk_boundary_emit_params_t* LMNK_RESTRICT params,
-    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
-
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_serialize(lmnk_context_handle_t context, uint8_t* LMNK_RESTRICT buffer,
-                       size_t* LMNK_RESTRICT buffer_size) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_context_deserialize(const uint8_t* LMNK_RESTRICT buffer, size_t buffer_size,
-                         lmnk_context_handle_t* LMNK_RESTRICT context_out) LMNK_NOEXCEPT;
+lmnk_kernel_step(const lmnk_space_topology_t* LMNK_RESTRICT topology,
+                 const lmnk_kernel_policy_t* LMNK_RESTRICT policy,
+                 lmnk_kernel_state_t* LMNK_RESTRICT state_inout,
+                 const lmnk_kernel_step_params_t* LMNK_RESTRICT params,
+                 lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out,
+                 lmnk_kernel_step_decision_t* LMNK_RESTRICT decision_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 3. Hot-Path Kernels, Lacuna & Tier-1 Standalone Envelope (6 functions)     */
+/* 3. Non-Saturating 16x64 Signed Vector Composer (1 function)                */
 /* -------------------------------------------------------------------------- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_rope_steer_q(const lmnk_rope_steer_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_rope_procrustes_q7(const lmnk_rope_procrustes_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_rank1_eval(const lmnk_rank1_eval_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_gateway_steer(const lmnk_gateway_steer_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_lacuna_partition_eval(const lmnk_lacuna_eval_params_t* LMNK_RESTRICT params,
-                           lmnk_lacuna_partition_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 /**
- * Evaluates one Tier-1 standalone safety-envelope step directly on `state_inout` (`0 alloc`).
- * Caller must set `params->struct_size = sizeof(lmnk_envelope_step_params_t)` (`128`).
- * When `LMNK_ENVELOPE_STEP_FLAG_DEFAULT_BOUNDS` is set, `params->bounds` is ignored and canonical
- * defaults are applied.
+ * Composes up to 16 signed Q0.7 vectors (`64` elements per slot, row-major) into a 192-byte
+ * (`align(64)`) dual-precision `lmnk_composed_vector64_t` (`0 alloc`, `0 float`).
+ * `slots_len` must be at least `params->slot_count * 64`.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_envelope_step(lmnk_envelope_state_t* LMNK_RESTRICT state_inout,
-                   const lmnk_envelope_step_params_t* LMNK_RESTRICT params,
-                   lmnk_envelope_feedback_t* LMNK_RESTRICT feedback_out) LMNK_NOEXCEPT;
+lmnk_compose_signed_slots_16x64(const int8_t* LMNK_RESTRICT slots_16x64, size_t slots_len,
+                                const lmnk_compose_slots_params_t* LMNK_RESTRICT params,
+                                lmnk_composed_vector64_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 4. Generic Unified `.lmnk` Container I/O (3 functions)                     */
+/* 4. In-Place Fixed-Capacity Macro Organs (3 functions)                      */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * Runs one `INIT`, `DEPOSIT`, `RECALL`, or `EVAPORATE` step on a caller-owned 256-byte
+ * `lmnk_trace_bank_t` (`0 alloc`, `0 float`).
+ */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_container_write(const lmnk_container_write_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
+lmnk_trace_bank_step(lmnk_trace_bank_t* LMNK_RESTRICT bank_inout,
+                     const lmnk_trace_bank_step_params_t* LMNK_RESTRICT params,
+                     lmnk_trace_bank_step_result_t* LMNK_RESTRICT result_out) LMNK_NOEXCEPT;
 
+/**
+ * Runs `INIT` or `OBSERVE` on a caller-owned 132-byte multi-axis `lmnk_bound_bank_t` (`1..=8`
+ * axes) and emits a folded 8-byte `lmnk_bound_summary_t` (`0 alloc`, `0 float`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_bound_bank_observe(lmnk_bound_bank_t* LMNK_RESTRICT bank_inout,
+                        const lmnk_bound_bank_observe_params_t* LMNK_RESTRICT params,
+                        lmnk_bound_summary_t* LMNK_RESTRICT summary_out) LMNK_NOEXCEPT;
+
+/**
+ * Runs one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step on a caller-owned 512-byte
+ * `lmnk_horizon_map_t` (`0 alloc`, `0 float`).
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_horizon_map_step(lmnk_horizon_map_t* LMNK_RESTRICT map_inout,
+                      const lmnk_horizon_map_step_params_t* LMNK_RESTRICT params,
+                      lmnk_horizon_map_step_result_t* LMNK_RESTRICT result_out) LMNK_NOEXCEPT;
+
+/* -------------------------------------------------------------------------- */
+/* 5. Generic `LMNK` `0x00000700` Binary Container I/O (3 functions)          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` `0x00000700` container
+ * inside `out_buf` (`0 alloc`, `0 void*`).
+ * When `out_capacity` is too small, writes the required byte length into `*out_written` and
+ * returns `LMNK_ERR_BUFFER_TOO_SMALL`.
+ */
+LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
+lmnk_container_write(const lmnk_container_write_params_t* LMNK_RESTRICT params,
+                     const lmnk_section_input_t* LMNK_RESTRICT sections, size_t section_count,
+                     uint8_t* LMNK_RESTRICT out_buf, size_t out_capacity,
+                     size_t* LMNK_RESTRICT out_written) LMNK_NOEXCEPT;
+
+/**
+ * Exhaustively verifies a `LMNK` `0x00000700` container buffer (magic, version, flags, local vs.
+ * portable isolation, 64B alignment, namespaces, and all header/section CRC32s) (`0 alloc`).
+ */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_verify(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len,
                       lmnk_container_verify_report_t* LMNK_RESTRICT report_out) LMNK_NOEXCEPT;
 
 /**
- * Verifies a `.lmnk` container buffer and returns a zero-copy view of section `kind`.
- * Returns `LMNK_ERR_ANCHOR_NOT_FOUND` when the container is valid but `kind` is absent.
+ * Verifies a `LMNK` `0x00000700` container buffer and emits a zero-copy typed view of section
+ * `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`).
+ * Returns `LMNK_ERR_NOT_FOUND` when the container is valid but `kind` is absent.
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_find_section(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len, uint16_t kind,
                             lmnk_container_section_view_t* LMNK_RESTRICT view_out) LMNK_NOEXCEPT;
-
-/* -------------------------------------------------------------------------- */
-/* 5. Composite Space Map, Shared Board & 16-Slot Composition (6 functions)   */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Verifies structural invariants, monotonic restrictions, topology binding, and both
- * `public_base_crc32` and `active_map_crc32` on a 128-byte `lmnk_space_map_t` (`0 alloc`).
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_space_map_verify(const lmnk_space_map_t* LMNK_RESTRICT map) LMNK_NOEXCEPT;
-
-/**
- * Validates `map` and initializes a 1,152-byte `lmnk_composite_space_board_t` with inert pulses
- * bound to `map->active_map_crc32` (`0 alloc`).
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_space_board_init(const lmnk_space_map_t* LMNK_RESTRICT map,
-                      lmnk_composite_space_board_t* LMNK_RESTRICT board_out) LMNK_NOEXCEPT;
-
-/**
- * Records a single slot observation on `board_inout` and runs two-pass upward taint propagation.
- * Caller must set `params->struct_size = sizeof(lmnk_space_observation_params_t)` (`32`).
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_record_observation(
-    lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
-    const lmnk_space_observation_params_t* LMNK_RESTRICT params) LMNK_NOEXCEPT;
-
-/**
- * Evaluates one composite-space arbitration step (`Spine` -> optional `Ego` -> `Envelope` ->
- * two-pass upward taint propagation) and writes the resolved pulse to `pulse_out` (`0 alloc`).
- * Caller must set `params->struct_size = sizeof(lmnk_space_board_step_params_t)` (`96`).
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_space_board_step(lmnk_composite_space_board_t* LMNK_RESTRICT board_inout,
-                      lmnk_envelope_state_t* LMNK_RESTRICT envelope_inout,
-                      const lmnk_space_board_step_params_t* LMNK_RESTRICT params,
-                      lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
-
-/**
- * Projects `slot_idx`'s pulse through an external I/O aperture. Zero-clears `*pulse_out` and
- * returns `LMNK_ERR_EGRESS_BLOCKED` whenever egress is prohibited by local suffix or taint.
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL lmnk_space_board_project_external_io(
-    const lmnk_composite_space_board_t* LMNK_RESTRICT board, uint16_t slot_idx,
-    lmnk_boundary_pulse_t* LMNK_RESTRICT pulse_out) LMNK_NOEXCEPT;
-
-/**
- * Composes up to 16 signed Q0.7 slot phase profiles (64 heads each) into a 192-byte
- * non-saturating `lmnk_composed_phase_deltas_t` (Q0.7 + sub-LSB Q0.15, `0 alloc`, `0 fdiv`).
- * Caller must set `params->struct_size = sizeof(lmnk_compose_slots_params_t)`.
- */
-LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_compose_signed_slots_16x64(const lmnk_compose_slots_params_t* LMNK_RESTRICT params,
-                                lmnk_composed_phase_deltas_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 LMNK_EXTERN_C_END
 

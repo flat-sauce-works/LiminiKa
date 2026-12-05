@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
 cmake_minimum_required(VERSION 3.18)
-project(LiminiKa VERSION 0.6.0 LANGUAGES C CXX)
+project(LiminiKa VERSION 0.7.0 LANGUAGES C CXX)
 
 # Enforce C11 and C++20 specifications for LiminiKa C-ABI compilation
 set(CMAKE_C_STANDARD 11)
@@ -25,6 +25,9 @@ option(LIMINIKA_ENABLE_AVX512 "Enable AVX-512 SIMD instructions" OFF)
 option(LIMINIKA_ENABLE_NEON "Enable ARM Neon SIMD instructions" OFF)
 option(LIMINIKA_ENABLE_SVE "Enable ARM SVE SIMD instructions" OFF)
 option(LIMINIKA_ENABLE_RVV "Enable RISC-V Vector SIMD instructions" OFF)
+
+# Optional explicit directory containing Rust-built `liminika_ffi` static library
+set(LMNK_RUST_LIB_DIR "" CACHE PATH "Directory containing Rust-built liminika_ffi library")
 
 # Enforce strict compiler warnings, 16MiB main-thread stack size, and SIMD flags
 if(MSVC)
@@ -97,30 +100,38 @@ endif()
 # Enable CTest (tests are registered in ffi/examples/CMakeLists.txt and ffi/tests/CMakeLists.txt)
 enable_testing()
 
-# Locate the Rust-built liminika_core static library (staticlib preferred so CTest runs standalone)
-find_library(LIMINIKA_CORE_LIB
-    NAMES libliminika_core.a liminika_core.lib liminika_core
-    PATHS "${CMAKE_SOURCE_DIR}/../target/release"
-          "${CMAKE_SOURCE_DIR}/../target/debug"
+# Locate the Rust-built liminika_ffi static library (staticlib preferred so CTest runs standalone)
+set(_LMNK_LIB_SEARCH_PATHS)
+if(LMNK_RUST_LIB_DIR)
+    list(APPEND _LMNK_LIB_SEARCH_PATHS "${LMNK_RUST_LIB_DIR}")
+endif()
+list(APPEND _LMNK_LIB_SEARCH_PATHS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/release"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../target/debug"
+)
+
+find_library(LIMINIKA_FFI_LIB
+    NAMES libliminika_ffi.a liminika_ffi.lib liminika_ffi
+    PATHS ${_LMNK_LIB_SEARCH_PATHS}
     NO_DEFAULT_PATH
 )
 
-if(NOT LIMINIKA_CORE_LIB)
+if(NOT LIMINIKA_FFI_LIB)
     message(FATAL_ERROR
-        "Rust static library `liminika_core` was not found in "
-        "`${CMAKE_SOURCE_DIR}/../target/release` or `${CMAKE_SOURCE_DIR}/../target/debug`. "
-        "Run `cargo build --release -p liminika-core` before configuring CMake, "
-        "or pass `-DLIMINIKA_CORE_LIB=/path/to/libliminika_core.a`."
+        "Rust static library `liminika_ffi` was not found in "
+        "`${_LMNK_LIB_SEARCH_PATHS}`. "
+        "Run `cargo build --release -p liminika-ffi` before configuring CMake, "
+        "or pass `-DLMNK_RUST_LIB_DIR=/path/to/target/release`."
     )
 endif()
 
-add_library(liminika_core_ffi INTERFACE)
-target_link_libraries(liminika_core_ffi INTERFACE
+add_library(liminika_ffi INTERFACE)
+target_link_libraries(liminika_ffi INTERFACE
     liminika_headers
-    "${LIMINIKA_CORE_LIB}"
+    "${LIMINIKA_FFI_LIB}"
 )
 if(WIN32)
-    target_link_libraries(liminika_core_ffi INTERFACE
+    target_link_libraries(liminika_ffi INTERFACE
         ws2_32
         userenv
         bcrypt
@@ -130,7 +141,7 @@ if(WIN32)
         dbghelp
     )
 elseif(UNIX)
-    target_link_libraries(liminika_core_ffi INTERFACE
+    target_link_libraries(liminika_ffi INTERFACE
         m
         pthread
         dl
