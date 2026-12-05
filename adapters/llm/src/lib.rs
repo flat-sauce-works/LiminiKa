@@ -88,9 +88,10 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use liminika_host::{
         AtlasBlueprint, AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId,
-        EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource, NoopStateStore,
-        ObserverIndex, PageLocator, PageManager, PagedStepRequest, PersistenceMode, ResourceBroker,
-        SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
+        EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks, HostTelemetrySource,
+        NoopStateStore, ObserverIndex, PageLocator, PageManager, PagedStepRequest, PersistenceMode,
+        ResourceBroker, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore,
+        TopologyAtlas, WallClockSec,
     };
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;

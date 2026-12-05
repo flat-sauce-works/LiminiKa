@@ -65,7 +65,7 @@ Non-LLM applications—such as game AI agents, real-time control loops, browser/
 Custom adapters integrate cleanly by implementing four domain-agnostic traits in `liminika-host`:
 
 - **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `liminika_store::LocalStateStore` for atomic filesystem persistence).
-- **`ExecutorSlotHook`**: Receives `on_slot_activated` / `on_slot_evicted` notifications from `PageManager` to load or evict domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
+- **`ExecutorSlotHook`**: Receives `on_slot_activated(&mut self, space_id, slot) -> Result<(), SlotHookError>` (aborting activation without inserting cold entries or dropping existing dirty residents on `Err`) and infallible `on_slot_evicted` (for RAM/handle reclamation only) from `PageManager` to manage domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
 - **`HostTelemetrySource`**: Reports generic `AxisReading` samples across `AxisId(0..8)` (e.g., frame budget, RAM pressure, thermal headroom) to `ResourceBroker`.
 - **`BrokerDomain`**: Receives `reclaim_one`, `sleep_domain`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration.
 

@@ -32,7 +32,7 @@ use liminika_core::compute_crc32_ieee;
 use liminika_host::{
     AxisId, BrokerDomain, DomainId, EXT_CACHE, ExecutorSlotHook, ExecutorSlotId, ObserverIndex,
     OffloadTier, PageManager, PagedStepReport, PagedStepRequest, PagerError, PathGuardError,
-    ReclaimResult, SpaceId, validate_archive_relative_path,
+    ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceId, validate_archive_relative_path,
 };
 use liminika_liminal::LogicalEpoch;
 use liminika_store::validate_confined_relative_path;
@@ -653,6 +653,7 @@ impl LlmSlotCache {
                 break;
             };
             self.resident.remove(&victim_id);
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
         }
 
@@ -663,6 +664,7 @@ impl LlmSlotCache {
                 break;
             };
             self.resident.remove(&victim_id);
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             self.stats.byte_budget_evictions += 1;
         }
@@ -720,6 +722,7 @@ impl LlmSlotCache {
     ) -> Option<(SpaceId, ExecutorSlotId)> {
         let (space_id, victim_id) = self.select_oldest_slot(true, observer_index, now_epoch)?;
         if self.resident.remove(&victim_id).is_some() {
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             Some((space_id, victim_id))
         } else {
@@ -730,6 +733,7 @@ impl LlmSlotCache {
     /// Immediately evicts `slot` from CPU RAM, releasing its per-space bridge state.
     pub fn evict_slot(&mut self, slot: ExecutorSlotId) -> bool {
         if self.resident.remove(&slot).is_some() {
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             true
         } else {
@@ -841,6 +845,14 @@ impl<'a> LlmBrokerDomain<'a> {
     pub fn queued_restore_count(&self) -> usize {
         self.dormant_restore_queue.len()
     }
+
+    /// Pushes `(space_id, slot_id)` to the back of the LIFO restore queue while deduplicating any
+    /// prior entry for `slot_id`.
+    fn enqueue_dormant_restore(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        self.dormant_restore_queue
+            .retain(|&(_, existing_slot)| existing_slot != slot_id);
+        self.dormant_restore_queue.push((space_id, slot_id));
+    }
 }
 
 impl BrokerDomain for LlmBrokerDomain<'_> {
@@ -876,7 +888,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             .cache
             .evict_oldest_unfocused(self.observer_index, self.now_epoch)
         {
-            self.dormant_restore_queue.push((sid, slot_id));
+            self.enqueue_dormant_restore(sid, slot_id);
             if self.tier == OffloadTier::Tier0 {
                 self.tier = OffloadTier::Tier1;
             }
@@ -891,7 +903,9 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             return false;
         }
         let evicted = self.cache.evict_all_resident();
-        self.dormant_restore_queue.extend(evicted);
+        for (sid, slot_id) in evicted {
+            self.enqueue_dormant_restore(sid, slot_id);
+        }
         self.tier = OffloadTier::Tier2;
         self.sleeping = true;
         true
@@ -904,21 +918,28 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         if self.sleeping {
             self.sleeping = false;
             self.tier = OffloadTier::Tier1;
-            if let Some((sid, slot_id)) = self.dormant_restore_queue.pop()
-                && self.cache.ensure_loaded(sid, slot_id).is_err()
-            {
-                self.dormant_restore_queue.push((sid, slot_id));
+            while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+                if self.cache.is_resident(slot_id) {
+                    continue;
+                }
+                if self.cache.ensure_loaded(sid, slot_id).is_err() {
+                    self.enqueue_dormant_restore(sid, slot_id);
+                }
+                break;
             }
             return true;
         }
-        if let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+        while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+            if self.cache.is_resident(slot_id) {
+                continue;
+            }
             if self.cache.ensure_loaded(sid, slot_id).is_ok() {
                 if self.dormant_restore_queue.is_empty() {
                     self.tier = OffloadTier::Tier0;
                 }
                 return true;
             }
-            self.dormant_restore_queue.push((sid, slot_id));
+            self.enqueue_dormant_restore(sid, slot_id);
             return false;
         }
         if self.tier != OffloadTier::Tier0 {
@@ -1018,10 +1039,11 @@ impl PagedLlmRuntime {
             cache: &mut self.llm_cache,
             first_error: None,
         };
-        let pager_report = self.pager.step_space_with_hook(req, Some(&mut sync))?;
+        let step_result = self.pager.step_space_with_hook(req, Some(&mut sync));
         if let Some(err) = sync.first_error {
             return Err(err);
         }
+        let pager_report = step_result?;
 
         Ok(PagedLlmStepOutcome {
             pager_report,
@@ -1062,14 +1084,38 @@ struct SlotSyncHook<'a> {
     first_error: Option<RuntimeBridgeError>,
 }
 
+fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
+    match err {
+        RuntimeBridgeError::UnregisteredSlot { .. } => SlotHookErrorKind::Unavailable,
+        RuntimeBridgeError::Prebake {
+            error: PrebakeError::FingerprintMismatch,
+            ..
+        }
+        | RuntimeBridgeError::PathGuard(_)
+        | RuntimeBridgeError::InvalidCacheExtension(_) => SlotHookErrorKind::Incompatible,
+        RuntimeBridgeError::Prebake { .. } | RuntimeBridgeError::BridgeConstructionFailed(_) => {
+            SlotHookErrorKind::Corrupted
+        }
+        RuntimeBridgeError::Io(_) => SlotHookErrorKind::Io,
+        RuntimeBridgeError::Pager(_) => SlotHookErrorKind::Other,
+    }
+}
+
 impl ExecutorSlotHook for SlotSyncHook<'_> {
-    fn on_slot_activated(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
-        if self.first_error.is_some() {
-            return;
-        }
+    fn on_slot_activated(
+        &mut self,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError> {
         if let Err(err) = self.cache.ensure_loaded(space_id, slot) {
-            self.first_error = Some(err);
+            let hook_err =
+                SlotHookError::new(classify_bridge_error(&err), space_id, slot, err.to_string());
+            if self.first_error.is_none() {
+                self.first_error = Some(err);
+            }
+            return Err(hook_err);
         }
+        Ok(())
     }
 
     fn on_slot_evicted(&mut self, _space_id: SpaceId, slot: ExecutorSlotId) {

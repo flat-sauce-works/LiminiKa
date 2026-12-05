@@ -664,7 +664,7 @@ impl TopologyAtlas {
         let mut out = String::from("flowchart TD\n");
         for node in self.nodes.iter() {
             let id = node.id;
-            let label = self.name(id).unwrap_or("space");
+            let label = escape_mermaid_label(self.name(id).unwrap_or("space"));
             let scope_badge = if node.is_local_only {
                 "LocalOnly"
             } else {
@@ -697,6 +697,34 @@ impl TopologyAtlas {
         }
         out
     }
+}
+
+/// Escapes syntax-sensitive Mermaid/HTML characters and sanitizes control characters inside a
+/// double-quoted node label in a single pass while keeping standard identifier text unchanged.
+fn escape_mermaid_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            c if c.is_control() => out.push(' '),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '#' => out.push_str("&#35;"),
+            '%' => out.push_str("&#37;"),
+            '`' => out.push_str("&#96;"),
+            '\\' => out.push_str("&#92;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '(' => out.push_str("&#40;"),
+            ')' => out.push_str("&#41;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            ';' => out.push_str("&#59;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn append_public_node_digest(

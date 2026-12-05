@@ -19,9 +19,10 @@ use std::time::Instant;
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AtlasBlueprint, AtlasError, DormantSpaceState, EvaporationUnitSec, ExecutorSlotId,
-    HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator,
-    PageManager, PersistenceMode, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
+    AtlasBlueprint, AtlasError, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
+    ExecutorSlotId, HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
+    NoopStateStore, PageLocator, PageManager, PagedStepRequest, PagerError, PersistenceMode,
+    SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
     StaticTelemetrySource, TopologyAtlas, WallClockSec, compute_topology_crc32,
     validate_archive_relative_path,
 };
@@ -1132,4 +1133,419 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
     assert_eq!(pager.resident_count(), 1);
     assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(0)]);
     assert!(pager.dynamic().is_dirty(SpaceId(0)));
+}
+
+#[test]
+fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() {
+    struct RecordingStore(Rc<RefCell<BTreeMap<String, DormantSpaceState>>>);
+
+    impl SpaceStateStore for RecordingStore {
+        fn mode(&self) -> PersistenceMode {
+            PersistenceMode::Persistent
+        }
+
+        fn load_state(
+            &self,
+            rel_path: &str,
+            _expected_topology_crc32: u32,
+        ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+            Ok(self.0.borrow().get(rel_path).cloned())
+        }
+
+        fn save_state(
+            &self,
+            rel_path: &str,
+            state: &DormantSpaceState,
+        ) -> Result<(), StateStoreError> {
+            self.0
+                .borrow_mut()
+                .insert(rel_path.to_string(), state.clone());
+            Ok(())
+        }
+    }
+
+    struct SelectiveFailHook {
+        fail_slot: Option<ExecutorSlotId>,
+        fail_kind: SlotHookErrorKind,
+        activated: Vec<ExecutorSlotId>,
+        evicted: Vec<ExecutorSlotId>,
+    }
+
+    impl ExecutorSlotHook for SelectiveFailHook {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if self.fail_slot == Some(slot) {
+                return Err(SlotHookError::new(
+                    self.fail_kind,
+                    space_id,
+                    slot,
+                    "simulated slot activation failure",
+                ));
+            }
+            self.activated.push(slot);
+            Ok(())
+        }
+
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, slot: ExecutorSlotId) {
+            self.evicted.push(slot);
+        }
+    }
+
+    let topo = make_leaf_topology(false);
+    let bounds = default_bounds();
+    let resonance = ResonancePolicy::new(KernelMode::Strict, 2, 8, 0);
+    let make_space = |name: &str, sig: u32, slot: u32| SpaceBlueprint {
+        name: name.to_string(),
+        parent: None,
+        parent_port: 0,
+        role_flags: PORT_ROLE_ANCHOR,
+        is_local_only: false,
+        locality_sig_hint: sig,
+        topology: topo,
+        bound_specs: bounds,
+        resonance,
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: Some(format!("{name}.lmnkl")),
+        },
+        executor_slot: Some(ExecutorSlotId(slot)),
+        evaporation_unit_sec: None,
+    };
+
+    let blueprint = AtlasBlueprint {
+        spaces: vec![
+            make_space("s0", 0x11_22_33_44, 0),
+            make_space("s1", 0x22_33_44_55, 1),
+            make_space("s2", 0x33_44_55_66, 2),
+        ],
+    };
+    let backing = Rc::new(RefCell::new(BTreeMap::new()));
+    let mut pager = PageManager::from_blueprint(
+        &blueprint,
+        Box::new(RecordingStore(Rc::clone(&backing))),
+        2,
+        EvaporationUnitSec::DISABLED,
+    )
+    .expect("pager");
+
+    let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 100;
+
+    // 1. Cold-miss hook failure leaves resident, dynamic pulse, and dirty state untouched.
+    let mut cold_fail_hook = SelectiveFailHook {
+        fail_slot: Some(ExecutorSlotId(0)),
+        fail_kind: SlotHookErrorKind::Unavailable,
+        activated: Vec::new(),
+        evicted: Vec::new(),
+    };
+    let mut budget = StepBudget::new(2);
+    let err = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(100),
+            },
+            Some(&mut cold_fail_hook),
+        )
+        .expect_err("cold-miss hook failure must propagate");
+    assert!(matches!(
+        err,
+        PagerError::SlotHook(ref e)
+            if e.kind() == SlotHookErrorKind::Unavailable
+                && e.space_id() == SpaceId(0)
+                && e.slot() == ExecutorSlotId(0)
+    ));
+    assert_eq!(pager.resident_count(), 0);
+    assert_eq!(
+        pager.dynamic().pulse(SpaceId(0)),
+        Some(&BoundaryPulse::zeroed())
+    );
+    assert!(!pager.dynamic().is_dirty(SpaceId(0)));
+    assert!(cold_fail_hook.activated.is_empty());
+
+    // 2. Populate s0 (LRU tick 1) and s1 (LRU tick 2) cleanly.
+    let mut ok_hook = SelectiveFailHook {
+        fail_slot: None,
+        fail_kind: SlotHookErrorKind::Other,
+        activated: Vec::new(),
+        evicted: Vec::new(),
+    };
+    for (sid, sig, ts) in [
+        (SpaceId(0), 0x11_22_33_44, 101),
+        (SpaceId(1), 0x22_33_44_55, 102),
+    ] {
+        let mut b = StepBudget::new(2);
+        pager
+            .step_space_with_hook(
+                PagedStepRequest {
+                    root_id: sid,
+                    base_input: &input,
+                    query_sig: sig,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: WallClockSec::new(ts),
+                },
+                Some(&mut ok_hook),
+            )
+            .expect("load space");
+    }
+    assert_eq!(pager.resident_count(), 2);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    let s0_pulse_before = *pager.dynamic().pulse(SpaceId(0)).expect("s0 pulse");
+    assert_eq!(s0_pulse_before.epoch_id, LogicalEpoch::new(1));
+
+    // 3. Cache-hit hook failure on dirty s0 must preserve s0 resident + dirty state and MUST NOT
+    //    advance s0's lru_tick or epoch_id.
+    let mut hit_fail_hook = SelectiveFailHook {
+        fail_slot: Some(ExecutorSlotId(0)),
+        fail_kind: SlotHookErrorKind::Incompatible,
+        activated: Vec::new(),
+        evicted: Vec::new(),
+    };
+    let mut b_hit = StepBudget::new(2);
+    let err_hit = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b_hit,
+                now_unix_sec: WallClockSec::new(103),
+            },
+            Some(&mut hit_fail_hook),
+        )
+        .expect_err("cache-hit hook failure must propagate");
+    assert!(matches!(
+        err_hit,
+        PagerError::SlotHook(ref e)
+            if e.kind() == SlotHookErrorKind::Incompatible
+                && e.space_id() == SpaceId(0)
+                && e.slot() == ExecutorSlotId(0)
+    ));
+    assert_eq!(pager.resident_count(), 2);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(pager.dynamic().pulse(SpaceId(0)), Some(&s0_pulse_before));
+    assert!(hit_fail_hook.activated.is_empty());
+
+    // 4. Stepping s2 must evict s0 (NOT s1), proving s0's lru_tick was not bumped on failed hit,
+    //    and must flush s0's intact dirty state to the backing store.
+    let mut b2 = StepBudget::new(2);
+    let rep2 = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(2),
+                base_input: &input,
+                query_sig: 0x33_44_55_66,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: WallClockSec::new(104),
+            },
+            Some(&mut ok_hook),
+        )
+        .expect("step s2");
+    assert_eq!(rep2.evicted_spaces, vec![SpaceId(0)]);
+    assert_eq!(rep2.evicted_slots, vec![ExecutorSlotId(0)]);
+    assert_eq!(
+        backing
+            .borrow()
+            .get("s0.lmnkl")
+            .expect("dirty s0 flushed on eviction")
+            .meta
+            .logical_epoch_id,
+        LogicalEpoch::new(1)
+    );
+}
+
+#[test]
+fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
+    struct FailOnSlot(ExecutorSlotId);
+
+    impl ExecutorSlotHook for FailOnSlot {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if slot == self.0 {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Corrupted,
+                    space_id,
+                    slot,
+                    "child payload corrupted",
+                ));
+            }
+            Ok(())
+        }
+
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let bounds = default_bounds();
+    let resonance = default_resonance();
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: false,
+                locality_sig_hint: 0x11_22_33_44,
+                topology: make_hub_topology(4),
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(0)),
+                evaporation_unit_sec: None,
+            },
+            SpaceBlueprint {
+                name: "child".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: 0xAA_BB_CC_DD,
+                topology: make_leaf_topology(false),
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "child.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                evaporation_unit_sec: None,
+            },
+        ],
+    };
+
+    let mut pager = PageManager::from_blueprint(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+    )
+    .expect("pager");
+    let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 100;
+
+    let mut hook = FailOnSlot(ExecutorSlotId(1));
+    let mut budget = StepBudget::new(4);
+    let err = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(200),
+            },
+            Some(&mut hook),
+        )
+        .expect_err("child activation failure must abort turn");
+    assert!(matches!(
+        err,
+        PagerError::SlotHook(ref e)
+            if e.kind() == SlotHookErrorKind::Corrupted
+                && e.space_id() == SpaceId(1)
+                && e.slot() == ExecutorSlotId(1)
+    ));
+    assert_eq!(pager.resident_count(), 0);
+    assert_eq!(
+        pager.dynamic().pulse(SpaceId(0)),
+        Some(&BoundaryPulse::zeroed())
+    );
+    assert_eq!(
+        pager.dynamic().pulse(SpaceId(1)),
+        Some(&BoundaryPulse::zeroed())
+    );
+}
+
+#[test]
+fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_names() {
+    let bounds = default_bounds();
+    let resonance = default_resonance();
+    let hub = make_hub_topology(4);
+    let leaf = make_leaf_topology(false);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "local_vault".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: true,
+                locality_sig_hint: 0,
+                topology: hub,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                evaporation_unit_sec: None,
+            },
+            SpaceBlueprint {
+                name: "evil\"];\nclick S1 \"<script>%%`{a}[b](c)#10;&\"".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: true,
+                locality_sig_hint: 0,
+                topology: leaf,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "evil.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                evaporation_unit_sec: None,
+            },
+        ],
+    };
+
+    let atlas = TopologyAtlas::from_blueprint(&bp).expect("atlas");
+    let mmd = atlas.render_mermaid(None);
+    let lines: Vec<&str> = mmd.lines().collect();
+    // Exact line count: header + 2 nodes + 1 edge (embedded \n/\r must never split lines).
+    assert_eq!(lines.len(), 4, "unexpected Mermaid lines:\n{mmd}");
+    assert_eq!(lines[0], "flowchart TD");
+    assert_eq!(lines[1], "  S0[\"local_vault [LocalOnly, Dormant]\"]");
+
+    let evil_line = lines[2];
+    assert!(evil_line.starts_with("  S1[\""));
+    assert!(evil_line.ends_with(" [LocalOnly, Dormant]\"]"));
+    let inner = &evil_line["  S1[\"".len()..evil_line.len() - " [LocalOnly, Dormant]\"]".len()];
+    assert!(!inner.contains('"'));
+    assert!(!inner.contains('<'));
+    assert!(!inner.contains('>'));
+    assert!(!inner.contains("%%"));
+    assert!(!inner.contains('`'));
+    assert!(!inner.contains('\n'));
+    assert!(!inner.contains('\r'));
+    assert!(inner.contains("&quot;"));
+    assert!(inner.contains("&lt;script&gt;"));
+    assert!(inner.contains("&#37;&#37;"));
+    assert!(inner.contains("&#96;"));
+    assert!(inner.contains("&#35;10&#59;"));
+    assert!(inner.contains("&amp;"));
 }

@@ -79,7 +79,7 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
   - `AllowUnsigned`: Accepts unsigned artifacts, but fails closed if any present digest or signature is malformed or tampered.
   - `RequireContentHash`: Requires a verified BLAKE3 or SHA-256 digest (`IntegrityTrustLevel::ContentHashVerified`).
   - `RequireSignature(VerifyingPublicKey)`: Requires both a verified content digest and a strict Ed25519 signature bound to the exact hash algorithm (`IntegrityTrustLevel::SignatureVerified`).
-- **Key Hygiene**: Secret 32-byte Ed25519 signing seeds are wrapped in `Zeroizing` buffers and never leave `crates/store` unzeroized.
+- **Key Hygiene**: Secret 32-byte Ed25519 signing seeds are wrapped in `Zeroizing` buffers, never leave `crates/store` unzeroized, and are written via `SigningKeyPair::save_raw_file` with symlink/reparse rejection and atomic same-directory rename from a pre-restricted temporary file (Unix `0o600`; Windows owner-only `*<SID>:(F)` ACL via `whoami.exe` / `icacls.exe` and exclusive `share_mode(0)`).
 
 ---
 

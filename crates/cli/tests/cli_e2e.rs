@@ -318,3 +318,102 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(windows)]
+fn os_specific_alias_pairs(abs_key: &Path) -> Vec<(String, String)> {
+    let abs_str = abs_key.to_str().unwrap();
+    let verbatim = format!(r"\\?\{}", abs_str.replace('/', "\\"));
+    vec![
+        ("Key.key".to_string(), "key.key".to_string()),
+        ("nested/Key.key".to_string(), "nested/key.key".to_string()),
+        (verbatim, abs_str.to_string()),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn os_specific_alias_pairs(_abs_key: &Path) -> Vec<(String, String)> {
+    vec![
+        ("Key.key".to_string(), "key.key".to_string()),
+        ("nested/Key.key".to_string(), "nested/key.key".to_string()),
+    ]
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_specific_alias_pairs(_abs_key: &Path) -> Vec<(String, String)> {
+    Vec::new()
+}
+
+#[test]
+fn cli_keygen_rejects_aliased_secret_and_public_paths_without_creating_files() {
+    let tmp = fresh_temp_dir("keygen_alias_guard");
+    let run_in_tmp = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_liminika"))
+            .current_dir(&tmp)
+            .args(args)
+            .output()
+            .expect("spawn liminika binary")
+    };
+
+    let abs_key = tmp.join("k.key");
+
+    // 1. Relative/dot/parent/absolute and non-existent nested parent aliases must all be rejected
+    //    before generating keys or creating directories.
+    let mut alias_pairs: Vec<(String, String)> = vec![
+        ("./k.key".to_string(), "k.key".to_string()),
+        ("sub/../k.key".to_string(), "k.key".to_string()),
+        ("k.key".to_string(), abs_key.to_str().unwrap().to_string()),
+        (
+            "nested/dir/k.key".to_string(),
+            "nested/other/../dir/k.key".to_string(),
+        ),
+    ];
+    alias_pairs.extend(os_specific_alias_pairs(&abs_key));
+
+    for (sec, pubp) in &alias_pairs {
+        let out = run_in_tmp(&["keygen", "--secret", sec, "--public", pubp]);
+        assert!(
+            !out.status.success(),
+            "expected keygen to reject aliased paths `{sec}` vs `{pubp}`"
+        );
+    }
+    assert!(
+        !abs_key.exists() && !tmp.join("nested").exists(),
+        "rejected keygen calls must not create key files or parent directories"
+    );
+
+    // 2. Asymmetric existing vs non-existing case-folding alias on Windows/macOS.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let existing = tmp.join("Existing.key");
+        fs::write(&existing, b"keep-me").unwrap();
+        let out = run_in_tmp(&[
+            "keygen",
+            "--secret",
+            "existing.key",
+            "--public",
+            "sub/../Existing.key",
+        ]);
+        assert!(
+            !out.status.success(),
+            "expected keygen to reject asymmetric existing/non-existing case alias"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+    }
+
+    // 3. Unix symlink alias pointing to the same target must also be rejected.
+    #[cfg(unix)]
+    {
+        let target = tmp.join("real.key");
+        fs::write(&target, b"keep-unix").unwrap();
+        let link = tmp.join("alias.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out = run_in_tmp(&["keygen", "--secret", "real.key", "--public", "alias.key"]);
+        assert!(
+            !out.status.success(),
+            "expected keygen to reject Unix symlink alias"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"keep-unix");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

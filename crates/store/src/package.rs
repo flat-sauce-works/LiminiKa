@@ -333,6 +333,7 @@ struct PendingEntry {
 pub struct LmnkPackageBuilder {
     entries: Vec<PendingEntry>,
     seen_names: HashSet<String>,
+    accumulated_bytes: usize,
 }
 
 impl LmnkPackageBuilder {
@@ -368,12 +369,33 @@ impl LmnkPackageBuilder {
                 payload.len()
             )));
         }
+        let entry_wire_bytes = PKZIP_LFH_FIXED_BYTES
+            .checked_add(PKZIP_CD_FIXED_BYTES)
+            .and_then(|v| v.checked_add(name.len()))
+            .and_then(|v| v.checked_add(name.len()))
+            .and_then(|v| v.checked_add(payload.len()))
+            .ok_or_else(|| {
+                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
+            })?;
+        let projected_total = self
+            .accumulated_bytes
+            .checked_add(entry_wire_bytes)
+            .and_then(|v| v.checked_add(PKZIP_EOCD_FIXED_BYTES))
+            .ok_or_else(|| {
+                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
+            })?;
+        if projected_total > LMNKP_MAX_PACKAGE_BYTES {
+            return Err(LmnkPackageError::LimitExceeded(format!(
+                "cumulative package size ({projected_total} B) exceeds maximum {LMNKP_MAX_PACKAGE_BYTES}"
+            )));
+        }
         let canonical = name.to_ascii_lowercase();
         if !self.seen_names.insert(canonical) {
             return Err(LmnkPackageError::InvalidEntryName(format!(
                 "duplicate entry '{name}' (case-insensitive collision)"
             )));
         }
+        self.accumulated_bytes += entry_wire_bytes;
         self.entries.push(PendingEntry {
             name,
             payload,
@@ -1148,10 +1170,10 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "compression method {cd_method} rejected (Store-only 0 required)"
             )));
         }
-        if (cd_flags & 0x0001) != 0 || (cd_flags & 0x0008) != 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "encrypted entries and data descriptors are rejected".to_string(),
-            ));
+        if (cd_flags & !PKZIP_FLAG_UTF8) != 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "unsupported ZIP flags 0x{cd_flags:04x} (only UTF-8 0x{PKZIP_FLAG_UTF8:04x} allowed)"
+            )));
         }
         if cd_comp_size != cd_uncomp_size {
             return Err(LmnkPackageError::HeaderMismatch(
@@ -1183,6 +1205,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let name = std::str::from_utf8(cd_name_bytes)
             .map_err(|_| LmnkPackageError::InvalidEntryName("non-UTF-8 entry name".to_string()))?
             .to_string();
+        if !name.is_ascii() && (cd_flags & PKZIP_FLAG_UTF8) == 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "non-ASCII entry '{name}' requires UTF-8 flag 0x{PKZIP_FLAG_UTF8:04x}"
+            )));
+        }
         validate_package_entry_name(&name)?;
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(LmnkPackageError::InvalidEntryName(format!(
@@ -1212,6 +1239,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let lfh_name_len = usize::from(read_u16_le(bytes, lfh_offset + 26)?);
         let lfh_extra_len = usize::from(read_u16_le(bytes, lfh_offset + 28)?);
 
+        if (lfh_flags & !PKZIP_FLAG_UTF8) != 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "unsupported LFH general purpose flags 0x{lfh_flags:04x} for '{name}'"
+            )));
+        }
         if lfh_flags != cd_flags
             || lfh_method != cd_method
             || lfh_crc32 != cd_crc32
