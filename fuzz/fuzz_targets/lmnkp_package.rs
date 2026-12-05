@@ -4,18 +4,12 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use liminika_adapter::{
-    IntegrityPolicy, LmnkPackageView, validate_archive_relative_path, verify_lmnkp_integrity,
-};
+use liminika_host::validate_archive_relative_path;
+use liminika_store::{IntegrityPolicy, verify_lmnkp};
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(view) = LmnkPackageView::parse(data) {
-        let _ = view.manifest_json();
-        let _ = view.compiled_lmnkc();
-        let _ = view.verify_integrity(&IntegrityPolicy::AllowUnsigned);
-    }
-    let _ = verify_lmnkp_integrity(data, &IntegrityPolicy::AllowUnsigned);
-    let _ = verify_lmnkp_integrity(data, &IntegrityPolicy::RequireContentHash);
+    let _ = verify_lmnkp(data.to_vec(), &IntegrityPolicy::AllowUnsigned);
+    let _ = verify_lmnkp(data.to_vec(), &IntegrityPolicy::RequireContentHash);
     if let Ok(path) = core::str::from_utf8(data) {
         let _ = validate_archive_relative_path(path);
     }

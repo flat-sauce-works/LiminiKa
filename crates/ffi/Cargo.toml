@@ -1,0 +1,27 @@
+# name: crates/ffi/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "ffi", "c-abi", "zero-alloc", "boundary"]
+categories = ["api-bindings", "external-ffi-bindings"]
+description = "Minimal zero-alloc, zero-external-dep C-ABI boundary over LiminiKa pure kernel crates (Lv.0-Lv.2)"
+readme.workspace = true
+
+[lib]
+name = "liminika_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-core = { version = "0.7.0", path = "../core" }
+
+[lints]
+workspace = true

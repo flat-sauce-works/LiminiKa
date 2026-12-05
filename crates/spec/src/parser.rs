@@ -1,0 +1,904 @@
+// name: crates/spec/src/parser.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Zero-dependency deterministic recursive-descent lexer and parser for universal zero-knob
+//! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
+
+use std::fmt;
+
+use crate::ast::{
+    LaneDecl, ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash,
+    SpecPolicyTag, SpecPortRole, SpecRestrict,
+};
+
+/// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
+pub const LMNK_SPEC_MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// Hard upper bound on lexed `.lmnk` lexemes (`65,536`).
+pub const LMNK_SPEC_MAX_LEXEMES: usize = 65_536;
+/// Hard upper bound on identifier UTF-8 byte length (`64`).
+pub const LMNK_SPEC_MAX_IDENT_LEN: usize = 64;
+/// Hard upper bound on declared spaces per document (`4,096`).
+pub const LMNK_SPEC_MAX_SPACES: usize = 4_096;
+/// Hard upper bound on recursive `space` nesting depth (`16`).
+pub const LMNK_SPEC_MAX_NEST_DEPTH: usize = 16;
+/// Hard upper bound on top-level `resource` declarations (`256`).
+pub const LMNK_SPEC_MAX_RESOURCES: usize = 256;
+/// Hard upper bound on ports per space (`16`).
+pub const LMNK_SPEC_MAX_PORTS_PER_SPACE: usize = 16;
+/// Hard upper bound on lanes per space (`8`).
+pub const LMNK_SPEC_MAX_LANES_PER_SPACE: usize = 8;
+
+/// Structured fail-closed error emitted by `.lmnk` lexing, parsing, and semantic validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecErrorKind {
+    /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).
+    LimitExceeded,
+    /// Lexical error (control character, unterminated string, invalid integer, floating-point knob).
+    LexError,
+    /// Grammar or unexpected lexeme error.
+    SyntaxError,
+    /// Duplicate space, resource, port, or lane identifier.
+    DuplicateName,
+    /// Reference to an unknown parent space, parent port, lane port, or resource.
+    UnknownReference,
+    /// Malformed SHA-256 or BLAKE3 hex digest or duplicate digest property.
+    InvalidDigest,
+    /// Portable space placed beneath a `local_only` ancestor (breaks `--detach-local` integrity).
+    PortableUnderLocalParent,
+    /// Document contains zero spaces or violates structural slot bounds.
+    InvalidStructure,
+}
+
+/// Positioned `.lmnk` diagnostic carrying [`SpecErrorKind`], [`Span`], and English message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecError {
+    /// Error category.
+    pub kind: SpecErrorKind,
+    /// Source line/column span.
+    pub span: Span,
+    /// Human-readable English diagnostic.
+    pub message: String,
+}
+
+impl SpecError {
+    /// Constructs a [`SpecError`].
+    #[must_use]
+    pub fn new(kind: SpecErrorKind, span: Span, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            span,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}: {}", self.span, self.kind, self.message)
+    }
+}
+
+impl std::error::Error for SpecError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LexemeKind<'a> {
+    Ident(&'a str),
+    Str(&'a str),
+    Int(u32),
+    LBrace,
+    RBrace,
+    Eq,
+    Pipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lexeme<'a> {
+    kind: LexemeKind<'a>,
+    span: Span,
+}
+
+fn push_lexeme<'a>(out: &mut Vec<Lexeme<'a>>, lex: Lexeme<'a>) -> Result<(), SpecError> {
+    if out.len() >= LMNK_SPEC_MAX_LEXEMES {
+        return Err(SpecError::new(
+            SpecErrorKind::LimitExceeded,
+            lex.span,
+            format!(".lmnk lexeme count exceeds maximum {LMNK_SPEC_MAX_LEXEMES}"),
+        ));
+    }
+    out.push(lex);
+    Ok(())
+}
+
+fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
+    if src.len() > LMNK_SPEC_MAX_INPUT_BYTES {
+        return Err(SpecError::new(
+            SpecErrorKind::LimitExceeded,
+            Span { line: 1, col: 1 },
+            format!(
+                ".lmnk input size ({} B) exceeds maximum {LMNK_SPEC_MAX_INPUT_BYTES}",
+                src.len()
+            ),
+        ));
+    }
+
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        // Skip `#` and `//` line comments.
+        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+
+        let span = Span { line, col };
+        match b {
+            b'{' => {
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::LBrace,
+                        span,
+                    },
+                )?;
+                i += 1;
+                col += 1;
+            }
+            b'}' => {
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::RBrace,
+                        span,
+                    },
+                )?;
+                i += 1;
+                col += 1;
+            }
+            b'=' => {
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Eq,
+                        span,
+                    },
+                )?;
+                i += 1;
+                col += 1;
+            }
+            b'|' => {
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Pipe,
+                        span,
+                    },
+                )?;
+                i += 1;
+                col += 1;
+            }
+            b'"' => {
+                i += 1;
+                col += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    let ch = bytes[i];
+                    if ch == b'\n' {
+                        return Err(SpecError::new(
+                            SpecErrorKind::LexError,
+                            span,
+                            "unterminated string literal",
+                        ));
+                    }
+                    if ch < 0x20 || ch == 0x7F {
+                        return Err(SpecError::new(
+                            SpecErrorKind::LexError,
+                            Span { line, col },
+                            format!("disallowed control byte 0x{ch:02X} in string literal"),
+                        ));
+                    }
+                    i += 1;
+                    col += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(SpecError::new(
+                        SpecErrorKind::LexError,
+                        span,
+                        "unterminated string literal at EOF",
+                    ));
+                }
+                let text = &src[start..i];
+                i += 1;
+                col += 1;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Str(text),
+                        span,
+                    },
+                )?;
+            }
+            c if c.is_ascii_digit() => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+                {
+                    i += 1;
+                    col += 1;
+                }
+                let raw = &src[start..i];
+                if raw.contains('.') {
+                    return Err(SpecError::new(
+                        SpecErrorKind::LexError,
+                        span,
+                        format!("floating-point literal `{raw}` is forbidden in zero-knob .lmnk"),
+                    ));
+                }
+                let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
+                let val = if let Some(hex) = cleaned
+                    .strip_prefix("0x")
+                    .or_else(|| cleaned.strip_prefix("0X"))
+                {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    cleaned.parse::<u32>()
+                }
+                .map_err(|_| {
+                    SpecError::new(
+                        SpecErrorKind::LexError,
+                        span,
+                        format!("invalid unsigned 32-bit integer literal `{raw}`"),
+                    )
+                })?;
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Int(val),
+                        span,
+                    },
+                )?;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                    col += 1;
+                }
+                let ident = &src[start..i];
+                if ident.len() > LMNK_SPEC_MAX_IDENT_LEN {
+                    return Err(SpecError::new(
+                        SpecErrorKind::LimitExceeded,
+                        span,
+                        format!(
+                            "identifier `{ident}` exceeds max length {LMNK_SPEC_MAX_IDENT_LEN}"
+                        ),
+                    ));
+                }
+                push_lexeme(
+                    &mut out,
+                    Lexeme {
+                        kind: LexemeKind::Ident(ident),
+                        span,
+                    },
+                )?;
+            }
+            other => {
+                return Err(SpecError::new(
+                    SpecErrorKind::LexError,
+                    span,
+                    format!("unexpected character `{}` (0x{other:02X})", other as char),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct Parser<'a> {
+    lexemes: Vec<Lexeme<'a>>,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(lexemes: Vec<Lexeme<'a>>) -> Self {
+        Self { lexemes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&Lexeme<'a>> {
+        self.lexemes.get(self.pos)
+    }
+
+    fn current_span(&self) -> Span {
+        self.peek()
+            .or_else(|| self.lexemes.last())
+            .map_or(Span { line: 1, col: 1 }, |l| l.span)
+    }
+
+    fn next(&mut self) -> Result<Lexeme<'a>, SpecError> {
+        let Some(lex) = self.lexemes.get(self.pos).cloned() else {
+            return Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                self.current_span(),
+                "unexpected end of file",
+            ));
+        };
+        self.pos += 1;
+        Ok(lex)
+    }
+
+    fn expect_ident(&mut self) -> Result<(&'a str, Span), SpecError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Ident(s) => Ok((s, lex.span)),
+            _ => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected identifier",
+            )),
+        }
+    }
+
+    fn expect_str(&mut self) -> Result<(&'a str, Span), SpecError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Str(s) => Ok((s, lex.span)),
+            _ => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected string literal",
+            )),
+        }
+    }
+
+    fn expect_int(&mut self) -> Result<(u32, Span), SpecError> {
+        let lex = self.next()?;
+        match lex.kind {
+            LexemeKind::Int(v) => Ok((v, lex.span)),
+            _ => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected unsigned integer literal",
+            )),
+        }
+    }
+
+    fn expect_bool(&mut self) -> Result<bool, SpecError> {
+        let (ident, span) = self.expect_ident()?;
+        match ident {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                span,
+                format!("expected boolean `true` or `false`, found `{other}`"),
+            )),
+        }
+    }
+
+    fn expect_eq(&mut self) -> Result<(), SpecError> {
+        let lex = self.next()?;
+        if lex.kind == LexemeKind::Eq {
+            Ok(())
+        } else {
+            Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected `=`",
+            ))
+        }
+    }
+
+    fn expect_lbrace(&mut self) -> Result<(), SpecError> {
+        let lex = self.next()?;
+        if lex.kind == LexemeKind::LBrace {
+            Ok(())
+        } else {
+            Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                lex.span,
+                "expected `{`",
+            ))
+        }
+    }
+
+    fn parse_pipe_idents(&mut self) -> Result<Vec<(&'a str, Span)>, SpecError> {
+        let mut items = vec![self.expect_ident()?];
+        while matches!(self.peek().map(|l| &l.kind), Some(LexemeKind::Pipe)) {
+            let _ = self.next()?;
+            items.push(self.expect_ident()?);
+        }
+        Ok(items)
+    }
+
+    fn parse_document(&mut self) -> Result<SpecDocument, SpecError> {
+        let mut resources = Vec::new();
+        let mut spaces = Vec::new();
+
+        while let Some(peek) = self.peek().cloned() {
+            match peek.kind {
+                LexemeKind::Ident("resource") => {
+                    if resources.len() >= LMNK_SPEC_MAX_RESOURCES {
+                        return Err(SpecError::new(
+                            SpecErrorKind::LimitExceeded,
+                            peek.span,
+                            format!("resource count exceeds maximum {LMNK_SPEC_MAX_RESOURCES}"),
+                        ));
+                    }
+                    resources.push(self.parse_resource()?);
+                }
+                LexemeKind::Ident("space") => {
+                    self.parse_space(None, 0, &mut spaces)?;
+                }
+                _ => {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        peek.span,
+                        "expected top-level `resource` or `space` declaration",
+                    ));
+                }
+            }
+        }
+
+        Ok(SpecDocument { resources, spaces })
+    }
+
+    fn parse_resource(&mut self) -> Result<ResourceDecl, SpecError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+
+        let mut path: Option<String> = None;
+        let mut digest: Option<SpecHash> = None;
+
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kw_span,
+                    "unterminated `resource` block",
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
+                break;
+            }
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            let (val, vspan) = self.expect_str()?;
+            match key {
+                "path" => {
+                    if path.is_some() {
+                        return Err(SpecError::new(
+                            SpecErrorKind::SyntaxError,
+                            kspan,
+                            "duplicate `path` entry in resource block",
+                        ));
+                    }
+                    path = Some(val.to_string());
+                }
+                "sha256" => {
+                    if digest.is_some() {
+                        return Err(SpecError::new(
+                            SpecErrorKind::InvalidDigest,
+                            kspan,
+                            "resource must declare exactly one digest (`sha256` or `blake3`)",
+                        ));
+                    }
+                    digest = Some(SpecHash::Sha256(val.to_ascii_lowercase()));
+                }
+                "blake3" => {
+                    if digest.is_some() {
+                        return Err(SpecError::new(
+                            SpecErrorKind::InvalidDigest,
+                            kspan,
+                            "resource must declare exactly one digest (`sha256` or `blake3`)",
+                        ));
+                    }
+                    digest = Some(SpecHash::Blake3(val.to_ascii_lowercase()));
+                }
+                other => {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        vspan,
+                        format!("unknown property `{other}` in resource block"),
+                    ));
+                }
+            }
+        }
+
+        let path = path.ok_or_else(|| {
+            SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                kw_span,
+                format!("resource `{name}` missing required `path` property"),
+            )
+        })?;
+        let digest = digest.ok_or_else(|| {
+            SpecError::new(
+                SpecErrorKind::InvalidDigest,
+                kw_span,
+                format!("resource `{name}` missing required `sha256` or `blake3` digest"),
+            )
+        })?;
+
+        Ok(ResourceDecl {
+            name: name.to_string(),
+            path,
+            digest,
+            span: kw_span,
+        })
+    }
+
+    fn parse_space(
+        &mut self,
+        enclosing_parent: Option<&str>,
+        depth: usize,
+        out_spaces: &mut Vec<SpaceDecl>,
+    ) -> Result<(), SpecError> {
+        let (_, kw_span) = self.expect_ident()?;
+        if depth >= LMNK_SPEC_MAX_NEST_DEPTH {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                kw_span,
+                format!("space nesting depth exceeds maximum {LMNK_SPEC_MAX_NEST_DEPTH}"),
+            ));
+        }
+        if out_spaces.len() >= LMNK_SPEC_MAX_SPACES {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                kw_span,
+                format!("space count exceeds maximum {LMNK_SPEC_MAX_SPACES}"),
+            ));
+        }
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+
+        let my_idx = out_spaces.len();
+        out_spaces.push(SpaceDecl {
+            name: name.to_string(),
+            parent: enclosing_parent.map(str::to_string),
+            parent_port: None,
+            roles: Vec::new(),
+            tags: Vec::new(),
+            restricts: Vec::new(),
+            local_only: false,
+            allow_bypass: false,
+            allow_zoom: false,
+            state_path: None,
+            sig_hint: 0,
+            evaporation_unit_sec: None,
+            uses: Vec::new(),
+            ports: Vec::new(),
+            lanes: Vec::new(),
+            span: kw_span,
+        });
+
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `space {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
+                break;
+            }
+            match peek.kind {
+                LexemeKind::Ident("space") => {
+                    self.parse_space(Some(name), depth + 1, out_spaces)?;
+                }
+                LexemeKind::Ident("port") => {
+                    let port = self.parse_port()?;
+                    if out_spaces[my_idx].ports.len() >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                        return Err(SpecError::new(
+                            SpecErrorKind::LimitExceeded,
+                            port.span,
+                            format!(
+                                "space `{name}` exceeds max {LMNK_SPEC_MAX_PORTS_PER_SPACE} ports"
+                            ),
+                        ));
+                    }
+                    out_spaces[my_idx].ports.push(port);
+                }
+                LexemeKind::Ident("lane") => {
+                    let lane = self.parse_lane()?;
+                    if out_spaces[my_idx].lanes.len() >= LMNK_SPEC_MAX_LANES_PER_SPACE {
+                        return Err(SpecError::new(
+                            SpecErrorKind::LimitExceeded,
+                            lane.span,
+                            format!(
+                                "space `{name}` exceeds max {LMNK_SPEC_MAX_LANES_PER_SPACE} lanes"
+                            ),
+                        ));
+                    }
+                    out_spaces[my_idx].lanes.push(lane);
+                }
+                _ => {
+                    let (key, kspan) = self.expect_ident()?;
+                    self.expect_eq()?;
+                    self.apply_space_property(&mut out_spaces[my_idx], key, kspan)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_space_property(
+        &mut self,
+        sp: &mut SpaceDecl,
+        key: &str,
+        kspan: Span,
+    ) -> Result<(), SpecError> {
+        match key {
+            "parent" => {
+                let (p, _) = self.expect_ident()?;
+                sp.parent = Some(p.to_string());
+            }
+            "parent_port" => {
+                let lex = self.next()?;
+                match lex.kind {
+                    LexemeKind::Ident(n) => {
+                        sp.parent_port = Some(ParentPortRef::Named(n.to_string()));
+                    }
+                    LexemeKind::Int(v) => {
+                        let slot = u8::try_from(v).map_err(|_| {
+                            SpecError::new(
+                                SpecErrorKind::InvalidStructure,
+                                lex.span,
+                                "parent_port slot out of u8 range",
+                            )
+                        })?;
+                        sp.parent_port = Some(ParentPortRef::Slot(slot));
+                    }
+                    _ => {
+                        return Err(SpecError::new(
+                            SpecErrorKind::SyntaxError,
+                            lex.span,
+                            "expected port identifier or integer slot for `parent_port`",
+                        ));
+                    }
+                }
+            }
+            "role" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.roles.push(parse_role(tok, span)?);
+                }
+            }
+            "tags" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.tags.push(parse_tag(tok, span)?);
+                }
+            }
+            "restrict" => {
+                for (tok, span) in self.parse_pipe_idents()? {
+                    sp.restricts.push(parse_restrict(tok, span)?);
+                }
+            }
+            "local_only" => {
+                sp.local_only = self.expect_bool()?;
+            }
+            "allow_bypass" => {
+                sp.allow_bypass = self.expect_bool()?;
+            }
+            "allow_zoom" => {
+                sp.allow_zoom = self.expect_bool()?;
+            }
+            "state" => {
+                let (s, _) = self.expect_str()?;
+                sp.state_path = Some(s.to_string());
+            }
+            "sig_hint" => {
+                let (v, _) = self.expect_int()?;
+                sp.sig_hint = v;
+            }
+            "evaporation_unit_sec" => {
+                let (v, _) = self.expect_int()?;
+                sp.evaporation_unit_sec = Some(v);
+            }
+            "uses" => {
+                for (r, _) in self.parse_pipe_idents()? {
+                    sp.uses.push(r.to_string());
+                }
+            }
+            other => {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kspan,
+                    format!("unknown or disallowed property `{other}` in zero-knob .lmnk space"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_port(&mut self) -> Result<PortDecl, SpecError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+        let mut decl = PortDecl {
+            name: name.to_string(),
+            slot: None,
+            roles: Vec::new(),
+            tags: Vec::new(),
+            restricts: Vec::new(),
+            span: kw_span,
+        };
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `port {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
+                break;
+            }
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            match key {
+                "slot" => {
+                    let (v, span) = self.expect_int()?;
+                    let slot = u8::try_from(v).map_err(|_| {
+                        SpecError::new(SpecErrorKind::InvalidStructure, span, "port slot > 255")
+                    })?;
+                    decl.slot = Some(slot);
+                }
+                "role" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.roles.push(parse_role(t, s)?);
+                    }
+                }
+                "tags" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.tags.push(parse_tag(t, s)?);
+                    }
+                }
+                "restrict" => {
+                    for (t, s) in self.parse_pipe_idents()? {
+                        decl.restricts.push(parse_restrict(t, s)?);
+                    }
+                }
+                other => {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        format!("unknown property `{other}` in port block"),
+                    ));
+                }
+            }
+        }
+        Ok(decl)
+    }
+
+    fn parse_lane(&mut self) -> Result<LaneDecl, SpecError> {
+        let (_, kw_span) = self.expect_ident()?;
+        let (name, _) = self.expect_ident()?;
+        self.expect_lbrace()?;
+        let mut decl = LaneDecl {
+            name: name.to_string(),
+            ports: Vec::new(),
+            required: Vec::new(),
+            bypass_ok: false,
+            speculative: false,
+            egress_path: false,
+            span: kw_span,
+        };
+        loop {
+            let Some(peek) = self.peek().cloned() else {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kw_span,
+                    format!("unterminated `lane {name}` block"),
+                ));
+            };
+            if peek.kind == LexemeKind::RBrace {
+                let _ = self.next()?;
+                break;
+            }
+            let (key, kspan) = self.expect_ident()?;
+            self.expect_eq()?;
+            match key {
+                "ports" => {
+                    for (p, _) in self.parse_pipe_idents()? {
+                        decl.ports.push(p.to_string());
+                    }
+                }
+                "required" => {
+                    for (p, _) in self.parse_pipe_idents()? {
+                        decl.required.push(p.to_string());
+                    }
+                }
+                "bypass_ok" => decl.bypass_ok = self.expect_bool()?,
+                "speculative" => decl.speculative = self.expect_bool()?,
+                "egress_path" => decl.egress_path = self.expect_bool()?,
+                other => {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        format!("unknown property `{other}` in lane block"),
+                    ));
+                }
+            }
+        }
+        Ok(decl)
+    }
+}
+
+fn parse_role(ident: &str, span: Span) -> Result<SpecPortRole, SpecError> {
+    match ident {
+        "anchor" => Ok(SpecPortRole::Anchor),
+        "hypothesis" => Ok(SpecPortRole::Hypothesis),
+        "subspace" => Ok(SpecPortRole::Subspace),
+        "read_only" => Ok(SpecPortRole::ReadOnly),
+        "residual" => Ok(SpecPortRole::Residual),
+        "temporal" => Ok(SpecPortRole::Temporal),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown port role `{other}`"),
+        )),
+    }
+}
+
+fn parse_tag(ident: &str, span: Span) -> Result<SpecPolicyTag, SpecError> {
+    match ident {
+        "secret" => Ok(SpecPolicyTag::Secret),
+        "untrusted_in" => Ok(SpecPolicyTag::UntrustedIn),
+        "egress_sink" => Ok(SpecPolicyTag::EgressSink),
+        "destructive" => Ok(SpecPolicyTag::Destructive),
+        "pinned_guard" => Ok(SpecPolicyTag::PinnedGuard),
+        "local_only" => Ok(SpecPolicyTag::LocalOnly),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown policy tag `{other}`"),
+        )),
+    }
+}
+
+fn parse_restrict(ident: &str, span: Span) -> Result<SpecRestrict, SpecError> {
+    match ident {
+        "local_only" => Ok(SpecRestrict::LocalOnly),
+        "no_egress" => Ok(SpecRestrict::NoEgress),
+        "ephemeral" => Ok(SpecRestrict::Ephemeral),
+        "immutable" => Ok(SpecRestrict::Immutable),
+        "pinned" => Ok(SpecRestrict::Pinned),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown restriction `{other}`"),
+        )),
+    }
+}
+
+/// Parses raw `.lmnk` source text into an unvalidated [`SpecDocument`].
+///
+/// # Errors
+/// Returns [`SpecError`] on lexical, syntax, or DoS limit violations.
+pub fn parse_lmnk_raw(src: &str) -> Result<SpecDocument, SpecError> {
+    let lexemes = lex(src)?;
+    let mut parser = Parser::new(lexemes);
+    parser.parse_document()
+}

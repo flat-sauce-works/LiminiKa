@@ -3,28 +3,36 @@
 
 [workspace]
 members = [
-  "src/liminal",
-  "src/core",
-  "src/dsl",
-  "src/adapter",
-  "src/cli",
+  "crates/liminal",
+  "crates/kernel",
+  "crates/core",
+  "crates/spec",
+  "crates/host",
+  "crates/store",
+  "crates/cli",
+  "crates/ffi",
+  "adapters/llm",
   "xtask",
 ]
 default-members = [
-  "src/liminal",
-  "src/core",
-  "src/dsl",
-  "src/adapter",
-  "src/cli",
+  "crates/liminal",
+  "crates/kernel",
+  "crates/core",
+  "crates/spec",
+  "crates/host",
+  "crates/store",
+  "crates/cli",
+  "crates/ffi",
+  "adapters/llm",
 ]
 exclude = [
   "fuzz",
-  "examples/candle_eval",
+  "eval/candle_eval",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -32,15 +40,13 @@ license = "MIT OR Apache-2.0"
 authors = ["flat-sauce-works"]
 repository = "https://github.com/flat-sauce-works/LiminiKa"
 readme = "README.md"
-keywords = ["llm", "liminika", "sheaf-theory", "zero-alloc", "c-abi"]
-categories = ["science", "embedded", "no-std", "hardware-support"]
 
 [workspace.dependencies]
-criterion = { version = "0.8", features = ["html_reports"] }
-ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "std", "zeroize"] }
-getrandom = "0.3"
-sha2 = { version = "0.10", default-features = false, features = ["std"] }
-zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = "0.4"
+sha2 = { version = "0.11", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

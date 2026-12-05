@@ -1,0 +1,29 @@
+# name: crates/cli/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Thin domain-agnostic CLI dispatcher for .lmnk specifications, .lmnkp packages, and Ed25519 keys"
+
+[lib]
+name = "liminika_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "liminika"
+path = "src/main.rs"
+
+[dependencies]
+liminika-host = { version = "0.7.0", path = "../host" }
+liminika-spec = { version = "0.7.0", path = "../spec" }
+liminika-store = { version = "0.7.0", path = "../store" }
+
+[lints]
+workspace = true

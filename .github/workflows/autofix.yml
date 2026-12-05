@@ -73,8 +73,12 @@ jobs:
             sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
           fi
 
-      - name: Run cargo xtask --fix
-        run: cargo run --locked -p xtask -- --fix
+      - name: Run cargo xtask --fix and refresh architecture map
+        run: |
+          cargo run --locked -p xtask -- --fix
+          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
+            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
+          fi
 
       - name: Commit and push hygiene fixes if changed
         env:
@@ -129,8 +133,12 @@ jobs:
             sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
           fi
 
-      - name: Run cargo xtask --fix
-        run: cargo run --locked -p xtask -- --fix
+      - name: Run cargo xtask --fix and refresh architecture map
+        run: |
+          cargo run --locked -p xtask -- --fix
+          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
+            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
+          fi
 
       - name: Commit and push hygiene fixes if changed
         env:
@@ -186,6 +194,9 @@ jobs:
         id: patch
         run: |
           cargo run --locked -p xtask -- --fix
+          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
+            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
+          fi
           if git diff --quiet; then
             echo "has_patch=false" >> "$GITHUB_OUTPUT"
             echo "No hygiene changes needed."

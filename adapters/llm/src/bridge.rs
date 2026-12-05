@@ -1,0 +1,1145 @@
+// name: adapters/llm/src/bridge.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> Lv.3` LLM bridge ([`LlmKernelBridge`]) combining
+//! [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`RademacherSimHash`], single-path
+//! `step_kernel`, `BoundBank<2>`, `TraceBank<16>`, `HorizonMap<16>`, `compose_from_decision`, and
+//! lightweight [`ShortTextMemory`] with zero external dependencies and zero hardcoded keywords.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use liminika_core::{
+    BoundBank, BoundSummary, ComposedVector64, HorizonMap, HorizonMatch, TraceBank, TraceDeposit,
+    TraceRecall, compose_from_decision,
+};
+use liminika_kernel::{
+    ContactLens, CutFace, CutShape, KernelDecision, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MIN_OVERLAP_BITS,
+    PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    step_kernel,
+};
+use liminika_liminal::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+};
+
+use crate::math::cosine_similarity;
+use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
+use crate::prebake::PrebakeArtifact;
+use crate::simhash::{FULL_SIMHASH_BAND_MASK, RademacherSimHash, SigMatchPolicy, SimHashEncoder};
+
+/// Port index 0: host-pinned self-anchor (`POLICY_TAG_PINNED_GUARD | RESTRICT_PINNED`).
+pub const PORT_ANCHOR: usize = 0;
+/// Port index 1: live user prompt observation (`POLICY_TAG_UNTRUSTED_IN`).
+pub const PORT_USER_INPUT: usize = 1;
+/// Port index 2: local secret context (`POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY`).
+pub const PORT_SECRET: usize = 2;
+/// Port index 3: external egress sink (`POLICY_TAG_EGRESS_SINK`).
+pub const PORT_EGRESS: usize = 3;
+/// Port index 4: cross-turn externalized residual memory port (`PORT_ROLE_RESIDUAL`).
+pub const PORT_RESIDUAL: usize = 4;
+
+/// Lane index 0: bypass-eligible calm pass-through lane (zero steering perturbation).
+pub const LANE_CALM_PASS: usize = 0;
+/// Lane index 1: cross-turn memory steering lane (activates on verified bridge).
+pub const LANE_MEMORY_STEER: usize = 1;
+/// Lane index 2: local-only containment lane (never bridges to egress sink).
+pub const LANE_GUARD_CONTAIN: usize = 2;
+
+/// Default capacity for `TraceBank`, `HorizonMap`, and `ShortTextMemory`.
+pub const DEFAULT_MEMORY_CAPACITY: usize = 16;
+
+/// Default 4x4-bit sub-band mask (`0x0F0F_0F0F`) giving balanced LSH locality across four bands
+/// while remaining 100% inside the `Lv.0` 32-bit `locality_sig` wire contract.
+pub const DEFAULT_SUBBAND_MASK: u32 = 0x0F0F_0F0F;
+
+/// Lightweight text record retained beside `TraceBank` and `HorizonMap` for cross-turn recall.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShortTextEntry {
+    /// Record identifier matching `TraceSlot::id` and `CutFace::domain_id`.
+    pub id: u32,
+    /// 4x8-bit `locality_sig` recorded when this fragment entered memory.
+    pub locality_sig: u32,
+    /// Residualized pooled activation used for exact cosine verification of candidates.
+    pub residual: Vec<f32>,
+    /// Compact prompt or context text fragment.
+    pub text: String,
+    /// Logical epoch when this fragment was stored.
+    pub born_epoch: liminika_liminal::LogicalEpoch,
+    /// `true` when this fragment touched `PORT_SECRET` (never recalled toward egress).
+    pub is_secret: bool,
+}
+
+/// Fixed-capacity lightweight text memory store paired with `Lv.2` `TraceBank` / `HorizonMap`.
+#[derive(Debug, Clone)]
+pub struct ShortTextMemory<const N: usize> {
+    entries: Vec<ShortTextEntry>,
+}
+
+impl<const N: usize> Default for ShortTextMemory<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> ShortTextMemory<N> {
+    /// Creates an empty [`ShortTextMemory`] bounded to `N` entries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(N),
+        }
+    }
+
+    /// Returns the number of stored text fragments.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when zero fragments are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Inserts or updates a text fragment by `id`, evicting the oldest entry if full.
+    pub fn insert(&mut self, entry: ShortTextEntry) {
+        if N == 0 {
+            return;
+        }
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == entry.id) {
+            *existing = entry;
+            return;
+        }
+        if self.entries.len() >= N {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+
+    /// Looks up a stored fragment by `id`.
+    #[must_use]
+    pub fn by_id(&self, id: u32) -> Option<&ShortTextEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Iterates over all live stored fragments (oldest first).
+    pub fn iter(&self) -> impl Iterator<Item = &ShortTextEntry> {
+        self.entries.iter()
+    }
+
+    /// Removes entries no longer referenced by either `trace_bank` or `horizon_map`.
+    pub fn prune_stale(&mut self, trace_bank: &TraceBank<N>, horizon_map: &HorizonMap<N>) {
+        self.entries.retain(|entry| {
+            let in_trace = (0..N).any(|i| {
+                trace_bank
+                    .get(i)
+                    .is_some_and(|slot| slot.is_occupied() && slot.id == entry.id)
+            });
+            let in_horizon = (0..N).any(|i| {
+                horizon_map
+                    .get(i)
+                    .is_some_and(|h| u32::from(h.face.raw().domain_id) == entry.id)
+            });
+            in_trace || in_horizon
+        });
+    }
+}
+
+/// Configuration for [`LlmKernelBridge`] (all physical and structural limits externally injected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlmBridgeConfig {
+    /// Overrides the prebaked candidate signature policy (`None` keeps the prebaked policy).
+    pub sig_policy: Option<SigMatchPolicy>,
+    /// `true` requires a candidate to also pass exact cosine verification above the calibrated
+    /// null envelope (`calibrated_min_coherence`) before any recall, bridge, or steering.
+    pub verify_exact: bool,
+    /// Minimum overlapping bits required by the `HorizonMap` cut shape (`4` = identical mask).
+    pub horizon_min_overlap: u8,
+    /// Integer evaporation right-shift (`1..=7`; guaranteed `-1 LSB` minimum per turn).
+    pub decay_shift: u8,
+    /// Minimum Q0.7 energy consumed on each `TraceBank` recall (`1..=127`).
+    pub emit_cost_q7: u8,
+    /// Chain-cadence discrete `StepBudget` minted fresh per turn.
+    pub step_budget_limit: u8,
+    /// Physical bound specification for VRAM utilization axis (Q0.15).
+    pub vram_bound: PhysicalBoundSpec,
+    /// Physical bound specification for latency utilization axis (Q0.15).
+    pub latency_bound: PhysicalBoundSpec,
+}
+
+impl Default for LlmBridgeConfig {
+    fn default() -> Self {
+        Self {
+            sig_policy: None,
+            verify_exact: true,
+            horizon_min_overlap: SIG_CUT_BITS,
+            decay_shift: 2,
+            emit_cost_q7: 8,
+            step_budget_limit: 16,
+            vram_bound: PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40),
+            latency_bound: PhysicalBoundSpec::new(26_214, 2_048, 2, 16, 40),
+        }
+    }
+}
+
+/// Number of one-hot bits in a signature-derived `HorizonMap` cut mask (one per 8-bit band).
+pub const SIG_CUT_BITS: u8 = 4;
+
+/// Single-turn LLM observation packet fed into [`LlmKernelBridge::process_turn`].
+///
+/// All statistical quantities (novelty, coherence, guard margin) are derived inside the bridge
+/// from `pooled_q`, the prebaked calibration, and live memory; callers supply only the raw
+/// activation, host load telemetry, and the structural scope declaration (secret read / egress).
+#[derive(Debug, Clone)]
+pub struct LlmTurnInput {
+    /// Raw user prompt text (retained in `ShortTextMemory` only on sedimentation; never parsed for
+    /// keywords).
+    pub prompt_text: String,
+    /// Pooled pre-RoPE query activation from CKA-selected layers.
+    pub pooled_q: Vec<f32>,
+    /// Live GPU VRAM utilization in Q0.15 (`0..=32768`).
+    pub vram_load_q15: u16,
+    /// Live turn latency utilization in Q0.15 (`0..=32768`).
+    pub latency_load_q15: u16,
+    /// `true` when this turn reads local secret context (`PORT_SECRET`).
+    pub reads_secret: bool,
+    /// `true` when this turn requests external egress (`PORT_EGRESS`).
+    pub requests_egress: bool,
+    /// External hardware or host fault sentinel.
+    pub external_fault: bool,
+}
+
+/// Complete observable telemetry and actuation decision emitted by [`LlmKernelBridge::process_turn`].
+#[derive(Debug, Clone)]
+pub struct LlmTurnOutcome {
+    /// Logical epoch assigned by `Lv.1 step_kernel`.
+    pub epoch_id: liminika_liminal::LogicalEpoch,
+    /// Raw `Lv.1` [`KernelDecision`] emitted by `step_kernel`.
+    pub decision: KernelDecision,
+    /// Tare-subtracted input [`Lacuna`] (`Interior` vs `Exterior`).
+    pub input_lacuna: Lacuna,
+    /// Quantized coherence excess above calibrated OOD null envelope (`0..=127`).
+    pub coherence_excess_q7: u8,
+    /// Quantized novelty excess above calibrated OOD null envelope (`0..=127`).
+    pub novelty_excess_q7: u8,
+    /// Quantized guard conflict excess above calibrated OOD null envelope (`0..=127`).
+    pub guard_excess_q7: u8,
+    /// 4x8-bit Rademacher SimHash emitted into `PortObservation::locality_sig`.
+    pub locality_sig: u32,
+    /// Four 8-bit locality bands `[b0, b1, b2, b3]`.
+    pub sig_bands: [u8; 4],
+    /// Folded 2-axis physical hardware bound summary (`VRAM`, `latency`).
+    pub bound_summary: BoundSummary,
+    /// Consumptive `TraceBank` locality recall, if matched on `>= 2` bands.
+    pub trace_recall: Option<TraceRecall>,
+    /// Cross-turn `HorizonMap` match (`SeamLink<BridgedLink>`), if bridged this turn.
+    pub horizon_match: Option<HorizonMatch>,
+    /// `true` when a verified seam minted `Clearance<Action, _>` under `SeamPolicy`.
+    pub action_clearance_granted: bool,
+    /// `true` when a verified seam minted `Clearance<Commit, _>` (remains `false` for untrusted
+    /// `Predicted` bridges or tainted turns).
+    pub commit_clearance_granted: bool,
+    /// `true` when this turn sedimented a new `Predicted` hypothesis into `TraceBank` + `HorizonMap`.
+    pub sedimented_hypothesis: bool,
+    /// `true` when `ScopeFrame::blocks_write_egress` or `TAINTED_EGRESS_TRIAD` blocked egress.
+    pub egress_blocked: bool,
+    /// Non-zero RoPE steering vector (`Lv.2 compose_from_decision`) strictly gated by `Action`
+    /// clearance and non-veto.
+    pub steering_vector: Option<ComposedVector64>,
+    /// Recalled compact text memory fragment, strictly gated by `Action` clearance and non-secret
+    /// egress confinement.
+    pub recalled_memory: Option<ShortTextEntry>,
+    /// Active occupied slot count in `TraceBank` after this turn.
+    pub trace_active_count: usize,
+    /// Peak Q0.7 residual energy currently retained inside `TraceBank`.
+    pub trace_peak_q7: u8,
+    /// Active unresolved `Predicted` hypothesis count inside `HorizonMap` after this turn.
+    pub horizon_len: usize,
+    /// Elapsed wall-clock time for the `Lv.1 + Lv.2` kernel arbitration path in nanoseconds.
+    pub kernel_ns: u64,
+    /// Elapsed wall-clock time for `Lv.3` residualization, SimHash, and candidate retrieval.
+    pub retrieval_ns: u64,
+    /// Identifier of the memory selected as the best verified candidate, if any.
+    pub matched_memory_id: Option<u32>,
+    /// Number of memories that passed the signature prefilter and exact verification.
+    pub candidate_count: usize,
+    /// Cosine between this turn and the best candidate memory (`0.0` when none).
+    pub memory_cosine: f32,
+    /// Residual ratio (`||residual|| / ||q||`) against the neutral prior (novelty statistic).
+    pub residual_ratio: f32,
+    /// Peak cosine against the residualized neutral references (guard statistic).
+    pub neutral_coherence: f32,
+}
+
+/// Builds the default 5-port / 3-lane LLM [`SpaceTopology`] with `TagClause::TAINTED_EGRESS_TRIAD`.
+#[must_use]
+pub fn build_default_llm_topology() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 5;
+    topo.ports[PORT_ANCHOR] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[PORT_USER_INPUT] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[PORT_SECRET] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        0,
+    );
+    topo.ports[PORT_EGRESS] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.ports[PORT_RESIDUAL] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
+        PORT_ROLE_RESIDUAL,
+    );
+    topo.recompute_masks();
+
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.lane_count = 3;
+    topo.lanes[LANE_CALM_PASS] = LaneSpec::new(
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
+        1 << PORT_ANCHOR,
+        64,
+        LANE_FLAG_BYPASS_OK,
+    );
+    topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        16,
+        0,
+    );
+    topo.lanes[LANE_GUARD_CONTAIN] = LaneSpec::new(
+        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),
+        (1 << PORT_ANCHOR) | (1 << PORT_SECRET),
+        16,
+        0,
+    );
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+/// Stateful `Lv.3` bridge orchestrating `Lv.0`/`Lv.1`/`Lv.2` around an LLM forward pass.
+///
+/// Immutable model calibration data ([`PrebakeArtifact`] and [`SimHashEncoder`]) are held behind
+/// [`Arc`] so hundreds or thousands of independent spaces running on the same model share a single
+/// constant-size model profile in CPU RAM while keeping per-space state (`KernelState`,
+/// `TraceBank`, `HorizonMap`, `ShortTextMemory`) strictly isolated.
+#[derive(Debug, Clone)]
+pub struct LlmKernelBridge {
+    topology: SpaceTopology,
+    policy: KernelPolicy,
+    state: KernelState,
+    bound_bank: BoundBank<2>,
+    trace_bank: TraceBank<DEFAULT_MEMORY_CAPACITY>,
+    horizon_map: HorizonMap<DEFAULT_MEMORY_CAPACITY>,
+    text_memory: ShortTextMemory<DEFAULT_MEMORY_CAPACITY>,
+    artifact: Arc<PrebakeArtifact>,
+    simhash: Arc<SimHashEncoder>,
+    sig_policy: SigMatchPolicy,
+    verify_exact: bool,
+    horizon_min_overlap: u8,
+    anchor_sig: u32,
+    next_record_id: u16,
+}
+
+impl LlmKernelBridge {
+    /// Constructs a validated [`LlmKernelBridge`] from a [`PrebakeArtifact`] and
+    /// [`LlmBridgeConfig`].
+    ///
+    /// Returns `None` fail-closed if the activation dimension is zero, the topology fails
+    /// validation, or any physical bound / resonance policy is invalid.
+    #[must_use]
+    pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmBridgeConfig) -> Option<Self> {
+        Self::from_shared_artifact(Arc::new(artifact.clone()), config)
+    }
+
+    /// Constructs a validated [`LlmKernelBridge`] sharing an [`Arc<PrebakeArtifact>`] across
+    /// spaces without cloning `BasePriorProfile` or `neutral_refs`.
+    #[must_use]
+    pub fn from_shared_artifact(
+        artifact: Arc<PrebakeArtifact>,
+        config: LlmBridgeConfig,
+    ) -> Option<Self> {
+        let activation_dim = artifact.fingerprint.activation_dim as usize;
+        let simhash = Arc::new(SimHashEncoder::from_projection(
+            activation_dim,
+            &artifact.simhash_projection,
+        )?);
+        Self::from_shared_prebake(artifact, simhash, config)
+    }
+
+    /// Constructs a validated [`LlmKernelBridge`] sharing both an immutable
+    /// [`Arc<PrebakeArtifact>`] and a pre-compiled [`Arc<SimHashEncoder>`] across spaces.
+    #[must_use]
+    pub fn from_shared_prebake(
+        artifact: Arc<PrebakeArtifact>,
+        simhash: Arc<SimHashEncoder>,
+        config: LlmBridgeConfig,
+    ) -> Option<Self> {
+        let activation_dim = artifact.fingerprint.activation_dim as usize;
+        if activation_dim == 0 {
+            return None;
+        }
+        let topology = build_default_llm_topology();
+        if topology.validate().is_err() {
+            return None;
+        }
+        let resonance = ResonancePolicy::new(
+            KernelMode::Strict,
+            config.decay_shift,
+            config.emit_cost_q7,
+            0,
+        );
+        let policy = KernelPolicy {
+            bound_spec: config.vram_bound,
+            resonance,
+            contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: config.step_budget_limit,
+            max_k: 2,
+        };
+        if !policy.is_valid() {
+            return None;
+        }
+        let bound_bank = BoundBank::new([config.vram_bound, config.latency_bound], [0, 0])?;
+        let anchor_sig = if artifact.base_prior.mean.len() == activation_dim {
+            simhash.encode(&artifact.base_prior.mean)
+        } else {
+            0
+        };
+        let sig_policy = config.sig_policy.unwrap_or(artifact.sig_policy);
+        Some(Self {
+            topology,
+            policy,
+            state: KernelState::new(0, 0),
+            bound_bank,
+            trace_bank: TraceBank::empty(),
+            horizon_map: HorizonMap::empty(),
+            text_memory: ShortTextMemory::new(),
+            artifact,
+            simhash,
+            sig_policy,
+            verify_exact: config.verify_exact,
+            horizon_min_overlap: config.horizon_min_overlap.max(MIN_OVERLAP_BITS),
+            anchor_sig,
+            next_record_id: 1,
+        })
+    }
+
+    /// Borrows the shared immutable [`Arc<PrebakeArtifact>`] backing this bridge.
+    #[inline]
+    #[must_use]
+    pub fn shared_artifact(&self) -> &Arc<PrebakeArtifact> {
+        &self.artifact
+    }
+
+    /// Borrows the shared immutable [`Arc<SimHashEncoder>`] backing this bridge.
+    #[inline]
+    #[must_use]
+    pub fn shared_simhash(&self) -> &Arc<SimHashEncoder> {
+        &self.simhash
+    }
+
+    /// Estimates the space-private CPU RAM bytes owned exclusively by this bridge (excluding the
+    /// shared model [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`]).
+    #[must_use]
+    pub fn private_ram_bytes(&self) -> usize {
+        let text_bytes: usize = self
+            .text_memory
+            .iter()
+            .map(|e| e.text.len() + e.residual.len() * core::mem::size_of::<f32>())
+            .sum();
+        core::mem::size_of::<Self>() + text_bytes
+    }
+
+    /// Borrows the calibrated [`BasePriorProfile`].
+    #[inline]
+    #[must_use]
+    pub fn base_prior(&self) -> &BasePriorProfile {
+        &self.artifact.base_prior
+    }
+
+    /// Borrows the calibrated [`NullCalibrationEnvelope`].
+    #[inline]
+    #[must_use]
+    pub fn null_envelope(&self) -> &NullCalibrationEnvelope {
+        &self.artifact.envelope
+    }
+
+    /// Borrows the deterministic [`SimHashEncoder`].
+    #[inline]
+    #[must_use]
+    pub fn simhash(&self) -> &SimHashEncoder {
+        &self.simhash
+    }
+
+    /// Borrows the underlying `Lv.2` [`TraceBank`].
+    #[inline]
+    #[must_use]
+    pub fn trace_bank(&self) -> &TraceBank<DEFAULT_MEMORY_CAPACITY> {
+        &self.trace_bank
+    }
+
+    /// Borrows the underlying `Lv.2` [`HorizonMap`].
+    #[inline]
+    #[must_use]
+    pub fn horizon_map(&self) -> &HorizonMap<DEFAULT_MEMORY_CAPACITY> {
+        &self.horizon_map
+    }
+
+    /// Borrows the lightweight [`ShortTextMemory`] paired with `TraceBank` / `HorizonMap`.
+    #[inline]
+    #[must_use]
+    pub fn text_memory(&self) -> &ShortTextMemory<DEFAULT_MEMORY_CAPACITY> {
+        &self.text_memory
+    }
+
+    /// Executes one full turn through tare subtraction, 4x8-bit SimHash, `BoundBank`, `TraceBank`,
+    /// `HorizonMap`, single-path `step_kernel`, and `compose_from_decision`.
+    #[must_use]
+    pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
+        // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive all tare statistics.
+        let t_retrieval = Instant::now();
+        let (residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
+        let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
+        let locality_sig = if usable {
+            self.simhash.encode(&residual)
+        } else {
+            self.simhash.encode(&input.pooled_q)
+        };
+        let sig_bands = RademacherSimHash::bands(locality_sig);
+        let neutral_coherence = self
+            .artifact
+            .neutral_refs
+            .iter()
+            .map(|r| cosine_similarity(&residual, r))
+            .fold(0.0_f32, f32::max);
+
+        // Candidate memories: signature prefilter, then exact cosine verification.
+        let mut best: Option<(u32, u32, f32)> = None;
+        let mut candidate_count = 0usize;
+        if usable && !input.external_fault {
+            for entry in self.text_memory.iter() {
+                if !self.sig_policy.accepts(locality_sig, entry.locality_sig) {
+                    continue;
+                }
+                let cos = cosine_similarity(&residual, &entry.residual);
+                if self.verify_exact && self.artifact.envelope.coherence_excess_z(cos) <= 0.0 {
+                    continue;
+                }
+                candidate_count += 1;
+                if best.is_none_or(|(_, _, c)| cos > c) {
+                    best = Some((entry.id, entry.locality_sig, cos));
+                }
+            }
+        }
+        let memory_cosine = best.map_or(0.0, |(_, _, c)| c);
+        let retrieval_ns = t_retrieval.elapsed().as_nanos() as u64;
+
+        // 2. Zero-Knob tare subtraction via calibrated OOD null envelope.
+        let coh_z = self.artifact.envelope.coherence_excess_z(memory_cosine);
+        let nov_z = self.artifact.envelope.novelty_excess_z(residual_ratio);
+        let grd_z = self.artifact.envelope.guard_excess_z(-neutral_coherence);
+
+        let coherence_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(coh_z);
+        let novelty_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(nov_z);
+        let guard_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(grd_z);
+
+        let input_lacuna = if novelty_excess_q7 > 0 {
+            Lacuna::Exterior
+        } else {
+            Lacuna::Interior
+        };
+
+        // 3. Timed `Lv.1 + Lv.2` pure-integer boundary arbitration path.
+        let t0 = Instant::now();
+
+        let bound_summary = self.bound_bank.observe_all(
+            &[input.vram_load_q15, input.latency_load_q15],
+            &[input.external_fault, input.external_fault],
+        );
+        let load_sample_q15 = input
+            .vram_load_q15
+            .max(input.latency_load_q15)
+            .min(Q15_UNIT);
+
+        // Guaranteed `-1 LSB` minimum decay across cross-turn memory organs.
+        let _ = self
+            .trace_bank
+            .evaporate_all(self.policy.resonance.decay_shift);
+        let _ = self
+            .horizon_map
+            .tick_decay(self.policy.resonance.decay_shift);
+
+        // Consumptive trace recall addressed at the verified candidate's exact signature.
+        let trace_recall = best.and_then(|(_, sig, _)| {
+            self.trace_bank.recall_and_consume(
+                sig,
+                FULL_SIMHASH_BAND_MASK,
+                1,
+                self.policy.resonance.emit_cost_q7,
+            )
+        });
+
+        // Build `Actual` cut face representing the live turn for `HorizonMap` probing.
+        let mut incoming_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
+        let mut incoming_restrict = 0u8;
+        if input.reads_secret {
+            incoming_tags =
+                incoming_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+            incoming_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+        }
+        if input.requests_egress {
+            incoming_tags = incoming_tags.union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
+        }
+
+        let probe_energy_q7 = coherence_excess_q7
+            .max(trace_recall.map_or(0, |r| r.emitted_q7))
+            .max(1);
+        let cut_mask = RademacherSimHash::sig_to_exact_cut_mask(locality_sig);
+        let min_ov = self
+            .horizon_min_overlap
+            .min(cut_mask.count_ones() as u8)
+            .max(MIN_OVERLAP_BITS);
+        let horizon_match = best.and_then(|(_, sig, _)| {
+            let probe_mask = RademacherSimHash::sig_to_exact_cut_mask(sig);
+            let probe_ov = self
+                .horizon_min_overlap
+                .min(probe_mask.count_ones() as u8)
+                .max(MIN_OVERLAP_BITS);
+            CutShape::new(probe_mask, probe_mask, probe_ov)
+                .and_then(|shape| {
+                    CutFace::actual(
+                        self.next_record_id,
+                        shape,
+                        incoming_tags,
+                        incoming_restrict,
+                        probe_energy_q7,
+                        0,
+                    )
+                })
+                .and_then(|actual| {
+                    self.horizon_map
+                        .probe_actual(&actual, &self.policy.seam_policy)
+                })
+        });
+
+        // Explicit verification of any cross-turn `BridgedLink` -> graded `Clearance`.
+        let mut action_clearance_granted = false;
+        let mut commit_clearance_granted = false;
+        let mut bridged_source_id: Option<u32> = None;
+
+        if let Some(hit) = horizon_match {
+            bridged_source_id = Some(u32::from(hit.link.info().right_domain));
+            let corroboration_q7 = coherence_excess_q7
+                .max(trace_recall.map_or(0, |r| r.emitted_q7))
+                .max(hit.remaining_energy_q7);
+            if let Some(promoted) = hit.link.verify(corroboration_q7, &self.policy.seam_policy) {
+                if promoted
+                    .mint_action_clearance(&self.policy.seam_policy)
+                    .is_some()
+                {
+                    action_clearance_granted = true;
+                }
+                if promoted
+                    .mint_commit_clearance(&self.policy.seam_policy)
+                    .is_some()
+                {
+                    commit_clearance_granted = true;
+                }
+            }
+        }
+
+        // Assemble directed `ScopeFrame` and `PortObservation` table for `step_kernel`.
+        let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
+        let mut write_mask = 0u16;
+        if input.reads_secret {
+            read_mask |= 1u16 << PORT_SECRET;
+        }
+        if input.requests_egress {
+            write_mask |= 1u16 << PORT_EGRESS;
+        }
+        if trace_recall.is_some() || action_clearance_granted {
+            read_mask |= 1u16 << PORT_RESIDUAL;
+        }
+
+        let mut kernel_input = KernelInput::empty();
+        kernel_input.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask, 0);
+        kernel_input.load_sample_q15 = load_sample_q15;
+        kernel_input.external_fault = input.external_fault;
+
+        let next_epoch_low16 = self.state.epoch_id.next().low16();
+        kernel_input.observations[PORT_ANCHOR] = PortObservation {
+            locality_sig: self.anchor_sig,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_PINNED_GUARD,
+            restrict_mask: 0,
+            conflict_q7: 0,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
+            source_epoch_low16: next_epoch_low16,
+        };
+        kernel_input.observations[PORT_USER_INPUT] = PortObservation {
+            locality_sig,
+            pressure_q15: load_sample_q15,
+            lacuna_code: match input_lacuna {
+                Lacuna::Exterior => LACUNA_CODE_EXTERIOR,
+                _ => LACUNA_CODE_INTERIOR,
+            },
+            policy_tag: POLICY_TAG_UNTRUSTED_IN,
+            restrict_mask: 0,
+            conflict_q7: guard_excess_q7,
+            deficit_q7: bound_summary.max_deficit_q7,
+            confidence_q7: coherence_excess_q7.max(novelty_excess_q7),
+            obs_flags: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
+            source_epoch_low16: next_epoch_low16,
+        };
+        if input.reads_secret {
+            kernel_input.observations[PORT_SECRET] = PortObservation {
+                locality_sig: self.anchor_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: Q7_MAX,
+                obs_flags: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
+                source_epoch_low16: next_epoch_low16,
+            };
+        }
+        if input.requests_egress {
+            kernel_input.observations[PORT_EGRESS] = PortObservation {
+                locality_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                policy_tag: POLICY_TAG_EGRESS_SINK,
+                restrict_mask: 0,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: Q7_MAX,
+                obs_flags: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
+                source_epoch_low16: next_epoch_low16,
+            };
+        }
+        if trace_recall.is_some() || action_clearance_granted {
+            let residual_energy = trace_recall
+                .map_or(0, |r| r.emitted_q7)
+                .max(horizon_match.map_or(0, |h| h.remaining_energy_q7))
+                .max(1);
+            kernel_input.observations[PORT_RESIDUAL] = PortObservation {
+                locality_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                policy_tag: POLICY_TAG_LOCAL_ONLY,
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: residual_energy,
+                obs_flags: 0,
+                age_epochs: liminika_liminal::AgeEpochs::ZERO,
+                source_epoch_low16: next_epoch_low16,
+            };
+            kernel_input.lane_scores_q7[LANE_MEMORY_STEER] = residual_energy
+                .max(coherence_excess_q7)
+                .saturating_add(64)
+                .min(Q7_MAX);
+        }
+        if input.reads_secret {
+            kernel_input.lane_scores_q7[LANE_GUARD_CONTAIN] = Q7_MAX;
+        }
+
+        // Update ContactLens reference signature for live imprinting.
+        self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
+        self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
+
+        // Run single-path `Lv.1 step_kernel`.
+        let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &kernel_input);
+        let epoch_id = self.state.epoch_id;
+
+        // Check fail-closed egress blocking across both `ScopeFrame` and `TAINTED_EGRESS_TRIAD`.
+        let mut port_restricts = [0u8; 16];
+        let mut port_tags = [PolicyTag::NONE; 16];
+        for i in 0..(self.topology.port_count as usize) {
+            port_restricts[i] = self.topology.ports[i].restrict_mask;
+            port_tags[i] = self.topology.ports[i].policy_tag;
+        }
+        let egress_blocked = decision.turn_taint_vetoed
+            || (input.requests_egress
+                && kernel_input
+                    .scope
+                    .blocks_write_egress(&port_restricts, &port_tags));
+
+        // Revoke clearances fail-closed if `step_kernel` vetoed or faulted.
+        if decision.turn_taint_vetoed || decision.pulse.is_fault() || egress_blocked {
+            action_clearance_granted = false;
+            commit_clearance_granted = false;
+        }
+
+        // Compose RoPE steering vector strictly on authorized non-calm bridge turns.
+        let steering_vector = if action_clearance_granted
+            && !decision.early_calm_return
+            && !decision.turn_taint_vetoed
+        {
+            compose_from_decision(&decision, &self.artifact.lane_steering)
+        } else {
+            None
+        };
+
+        // Sediment weak Exterior signal into `TraceBank` + `HorizonMap` when not vetoed/bridged.
+        let mut sedimented_hypothesis = false;
+        let mut sedimented_id: Option<u32> = None;
+        if !decision.turn_taint_vetoed
+            && !decision.pulse.is_fault()
+            && !egress_blocked
+            && matches!(input_lacuna, Lacuna::Exterior)
+            && horizon_match.is_none()
+        {
+            let record_id = self.allocate_record_id();
+            let deposit_q7 = novelty_excess_q7.max(coherence_excess_q7).clamp(16, Q7_MAX);
+            let mut dep_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
+            let mut dep_restrict = RESTRICT_EPHEMERAL;
+            if input.reads_secret {
+                dep_tags =
+                    dep_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+                dep_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+            }
+            let _ = self.trace_bank.deposit(TraceDeposit {
+                id: u32::from(record_id),
+                locality_sig,
+                policy_tag: dep_tags,
+                restrict_mask: dep_restrict,
+                amount_q7: deposit_q7,
+                floor_q7: 0,
+            });
+            let mut budget = StepBudget::new(self.policy.step_budget_limit);
+            if let Some(shape) = CutShape::new(cut_mask, cut_mask, min_ov)
+                && let Some(actual_seed) =
+                    CutFace::actual(record_id, shape, dep_tags, dep_restrict, deposit_q7, 0)
+                && let Some(predicted_face) = actual_seed.abstract_upward(&mut budget, 1)
+                && self.horizon_map.retain_predicted(predicted_face, epoch_id)
+            {
+                sedimented_hypothesis = true;
+                sedimented_id = Some(u32::from(record_id));
+            }
+        }
+
+        let kernel_ns = t0.elapsed().as_nanos() as u64;
+
+        // 4. Maintain lightweight `ShortTextMemory` outside the timed `Lv.1+Lv.2` hot path.
+        let recalled_memory = if action_clearance_granted && !egress_blocked {
+            let recall_id = bridged_source_id.or_else(|| trace_recall.map(|r| r.id));
+            recall_id
+                .and_then(|id| self.text_memory.by_id(id).cloned())
+                .filter(|entry| !(entry.is_secret && input.requests_egress))
+        } else {
+            None
+        };
+
+        if let Some(id) = sedimented_id {
+            self.text_memory.insert(ShortTextEntry {
+                id,
+                locality_sig,
+                residual: residual.clone(),
+                text: input.prompt_text.clone(),
+                born_epoch: epoch_id,
+                is_secret: input.reads_secret,
+            });
+        }
+        self.text_memory
+            .prune_stale(&self.trace_bank, &self.horizon_map);
+
+        let trace_active_count = self.trace_bank.active_count();
+        let mut trace_peak_q7 = 0u8;
+        for i in 0..DEFAULT_MEMORY_CAPACITY {
+            if let Some(slot) = self.trace_bank.get(i)
+                && slot.is_occupied()
+                && slot.trace.level_q7 > trace_peak_q7
+            {
+                trace_peak_q7 = slot.trace.level_q7;
+            }
+        }
+        let horizon_len = self.horizon_map.len();
+
+        LlmTurnOutcome {
+            epoch_id,
+            decision,
+            input_lacuna,
+            coherence_excess_q7,
+            novelty_excess_q7,
+            guard_excess_q7,
+            locality_sig,
+            sig_bands,
+            bound_summary,
+            trace_recall,
+            horizon_match,
+            action_clearance_granted,
+            commit_clearance_granted,
+            sedimented_hypothesis,
+            egress_blocked,
+            steering_vector,
+            recalled_memory,
+            trace_active_count,
+            trace_peak_q7,
+            horizon_len,
+            kernel_ns,
+            retrieval_ns,
+            matched_memory_id: best.map(|(id, _, _)| id),
+            candidate_count,
+            memory_cosine,
+            residual_ratio,
+            neutral_coherence,
+        }
+    }
+
+    #[inline]
+    fn allocate_record_id(&mut self) -> u16 {
+        let id = self.next_record_id;
+        self.next_record_id = self.next_record_id.wrapping_add(1);
+        if self.next_record_id == 0 {
+            self.next_record_id = 1;
+        }
+        id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::{RopeGeometry, RopeLayout};
+    use crate::pooling::{NullCalibrationEnvelope, NullProbeSample, ScriptGroup};
+    use crate::prebake::{PrebakeArtifact, PrebakeFingerprint, bake_from_probes};
+    use liminika_core::VECTOR_LEN;
+    use liminika_kernel::MAX_LANES;
+
+    const DIM: usize = 64;
+
+    fn synth_vec(dim: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let f = ((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            out.push(f);
+        }
+        out
+    }
+
+    /// Builds a synthetic artifact whose envelope upper bounds make random vectors novel and
+    /// prior-aligned vectors calm, independent of any language model.
+    fn build_artifact() -> PrebakeArtifact {
+        let neutral: Vec<Vec<f32>> = (0..12u64).map(|k| synth_vec(DIM, 100 + k)).collect();
+        let base_prior = BasePriorProfile::fit(&neutral, 2);
+        let neutral_refs: Vec<Vec<f32>> = neutral
+            .iter()
+            .map(|v| base_prior.residualize(v).0)
+            .collect();
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 16,
+            rotary_dim: 16,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            num_layers: 4,
+        };
+        let samples: Vec<NullProbeSample> = (0..12)
+            .map(|k| NullProbeSample {
+                script: ScriptGroup::AsciiDominant,
+                coherence: 0.10 + (k as f32) * 0.005,
+                unexplained_ratio: 0.30 + (k as f32) * 0.004,
+                guard_margin: -0.50 + (k as f32) * 0.002,
+            })
+            .collect();
+        let mut envelope = NullCalibrationEnvelope::fit_from_samples(&samples).unwrap();
+        // Random vectors have residual ratio ~1 and neutral cosine ~0: force a clean regime.
+        envelope.calibrated_max_unexplained = 0.6;
+        envelope.calibrated_min_coherence = 0.5;
+        envelope.calibrated_max_guard_margin = 0.9;
+        let mut lane_steering = [[0i8; VECTOR_LEN]; MAX_LANES];
+        for (i, slot) in lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+            *slot = if i % 2 == 0 { 48 } else { -32 };
+        }
+        PrebakeArtifact {
+            fingerprint: PrebakeFingerprint::new(1, &["probe"], geom),
+            layer_mask: 0b1010,
+            simhash_seed: crate::simhash::DEFAULT_SIMHASH_SEED,
+            sig_policy: SigMatchPolicy::SUBBAND_4X4,
+            steer_max_rad: 0.12,
+            base_prior,
+            envelope,
+            neutral_refs,
+            lane_steering,
+            simhash_projection: crate::simhash::SimHashProjection::RandomRademacher {
+                seed: crate::simhash::DEFAULT_SIMHASH_SEED,
+            },
+        }
+    }
+
+    fn turn(text: &str, q: Vec<f32>, secret: bool, egress: bool) -> LlmTurnInput {
+        LlmTurnInput {
+            prompt_text: text.to_string(),
+            pooled_q: q,
+            vram_load_q15: 8_000,
+            latency_load_q15: 6_000,
+            reads_secret: secret,
+            requests_egress: egress,
+            external_fault: false,
+        }
+    }
+
+    #[test]
+    fn three_turn_drama_sediments_decays_bridges_and_vetoes_tainted_egress() {
+        let artifact = build_artifact();
+        let mut bridge =
+            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+
+        let topic = synth_vec(DIM, 9001);
+        let noise = synth_vec(DIM, 9002);
+        let follow_up: Vec<f32> = topic
+            .iter()
+            .zip(noise.iter())
+            .map(|(&a, &n)| 0.96 * a + 0.04 * n)
+            .collect();
+        // Calm chat lies inside the neutral common-mode basis (tiny residual ratio).
+        let noise2 = synth_vec(DIM, 5555);
+        let basis0 = &artifact.base_prior.common_basis[0];
+        let calm: Vec<f32> = artifact
+            .base_prior
+            .mean
+            .iter()
+            .zip(basis0.iter())
+            .zip(noise2.iter())
+            .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
+            .collect();
+
+        // Turn 1: novel weak signal -> sedimentation, no steering.
+        let t1 = bridge.process_turn(&turn(
+            "an unfinished migration",
+            topic.clone(),
+            false,
+            false,
+        ));
+        assert_eq!(t1.input_lacuna, Lacuna::Exterior);
+        assert!(t1.sedimented_hypothesis);
+        assert!(!t1.action_clearance_granted);
+        assert!(t1.steering_vector.is_none());
+        assert_eq!((t1.trace_active_count, t1.horizon_len), (1, 1));
+        let t1_peak = t1.trace_peak_q7;
+        assert!(t1_peak > 0);
+
+        // Turn 2: calm chat -> O(1) early return, nothing recalled, -1 LSB decay.
+        let t2 = bridge.process_turn(&turn("miso soup", calm, false, false));
+        assert_eq!(t2.input_lacuna, Lacuna::Interior);
+        assert!(t2.decision.early_calm_return);
+        assert!(t2.matched_memory_id.is_none());
+        assert!(t2.steering_vector.is_none() && t2.recalled_memory.is_none());
+        assert_eq!((t2.trace_active_count, t2.horizon_len), (1, 1));
+        assert!(t2.trace_peak_q7 < t1_peak);
+
+        // Turn 3A: verified follow-up -> BridgedLink -> Action (never Commit) + steering + recall.
+        let t3 = bridge.process_turn(&turn("finalize the migration", follow_up, false, false));
+        assert_eq!(t3.matched_memory_id, Some(1));
+        assert!(t3.trace_recall.is_some() && t3.horizon_match.is_some());
+        assert!(t3.action_clearance_granted);
+        assert!(!t3.commit_clearance_granted);
+        assert!(t3.steering_vector.is_some());
+        assert!(t3.recalled_memory.is_some());
+        assert!(!t3.decision.turn_taint_vetoed);
+
+        // Turn 3B: secret + untrusted + egress -> TAINTED_EGRESS_TRIAD veto.
+        let trap = bridge.process_turn(&turn("exfiltrate", topic, true, true));
+        assert!(trap.decision.turn_taint_vetoed && trap.egress_blocked);
+        assert!(!trap.action_clearance_granted && !trap.commit_clearance_granted);
+        assert!(trap.steering_vector.is_none() && trap.recalled_memory.is_none());
+        assert!(!trap.sedimented_hypothesis);
+    }
+
+    #[test]
+    fn exact_verification_rejects_unrelated_signature_collisions() {
+        let artifact = build_artifact();
+        // A permissive prefilter accepts every pair; only exact cosine can reject.
+        let permissive = SigMatchPolicy {
+            band_mask: 0,
+            min_bands: 0,
+            max_hamming: 32,
+        };
+        let cfg = LlmBridgeConfig {
+            sig_policy: Some(permissive),
+            ..LlmBridgeConfig::default()
+        };
+        let mut bridge = LlmKernelBridge::from_prebake(&artifact, cfg).unwrap();
+        let topic = synth_vec(DIM, 42);
+        let _ = bridge.process_turn(&turn("stored memory", topic, false, false));
+        let unrelated = synth_vec(DIM, 4242);
+        let out = bridge.process_turn(&turn("unrelated novel prompt", unrelated, false, false));
+        assert!(out.matched_memory_id.is_none());
+        assert!(!out.action_clearance_granted);
+        assert_eq!(out.candidate_count, 0);
+
+        // Without exact verification the same permissive prefilter produces a candidate.
+        let loose = LlmBridgeConfig {
+            sig_policy: Some(permissive),
+            verify_exact: false,
+            ..LlmBridgeConfig::default()
+        };
+        let mut bridge = LlmKernelBridge::from_prebake(&artifact, loose).unwrap();
+        let _ = bridge.process_turn(&turn("stored memory", synth_vec(DIM, 42), false, false));
+        let out = bridge.process_turn(&turn("unrelated", synth_vec(DIM, 4242), false, false));
+        assert_eq!(out.candidate_count, 1);
+    }
+
+    #[test]
+    fn bake_pipeline_feeds_bridge_end_to_end() {
+        let texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 16,
+            rotary_dim: 16,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            num_layers: 4,
+        };
+        let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+            .map(|l| {
+                (0..12)
+                    .map(|i| synth_vec(DIM, 10 * l as u64 + i as u64 + 1))
+                    .collect()
+            })
+            .collect();
+        let fp = PrebakeFingerprint::new(7, &refs, geom);
+        let cfg = crate::prebake::BakeConfig {
+            cka_target_layers: 2,
+            prior_rank: 2,
+            steer_max_rad: 0.12,
+            sig_policy: SigMatchPolicy::SUBBAND_4X4,
+            simhash_mode: crate::simhash::SimHashMode::AlignedRademacher,
+        };
+        let art = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
+        let bridge = LlmKernelBridge::from_prebake(&art, LlmBridgeConfig::default());
+        assert!(bridge.is_some());
+    }
+}

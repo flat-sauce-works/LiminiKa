@@ -31,8 +31,8 @@ SESSION_STATE.md
 # -----------------------------------------------------------------------------
 target/
 **/target/
-examples/*/Cargo.lock
-!examples/candle_eval/Cargo.lock
+eval/*/Cargo.lock
+!eval/candle_eval/Cargo.lock
 fuzz/Cargo.lock
 fuzz/corpus/
 fuzz/artifacts/
@@ -42,6 +42,9 @@ fuzz/artifacts/
 *.profraw
 *.profdata
 *.lprof
+*.lcov
+flamegraph.svg
+perf.data*
 /coverage/
 *.gcov
 cargo-timing*.html
@@ -123,33 +126,28 @@ env/
 *.ggml
 *.pt
 *.pth
+*.ckpt
 *.onnx
 *.ot
 *.tflite
 
-# Keep directory structures via .gitkeep, ignore actual model/adapter contents
+# Keep directory structures via .gitkeep, ignore actual model/dataset contents
 models/*
 !models/.gitkeep
 weights/*
 !weights/.gitkeep
-adapters/*
-!adapters/.gitkeep
 datasets/*
 !datasets/.gitkeep
 
 # -----------------------------------------------------------------------------
-# LiminiKa Runtime State & Binary Containers
+# LiminiKa Runtime State & Binary Containers (Universal 4-Extension Model)
 # -----------------------------------------------------------------------------
+# Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
+# Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package)
+*.lmnkl
+*.lmnkl.corrupt
 *.lmnkc
 *.lmnkp
-*.sta
-
-containers/*
-!containers/.gitkeep
-deployments/*
-!deployments/.gitkeep
-snapshots/*
-!snapshots/.gitkeep
 
 # -----------------------------------------------------------------------------
 # Environment Variables, Secrets & Local Configs
@@ -157,7 +155,10 @@ snapshots/*
 .env
 .env.*
 !.env.example
+# Local and test Ed25519 signing seeds and PKCS#12 stores (keep test keys inside /.scratch/; *.pub is tracked)
 *.pem
+*.p12
+*.pfx
 *.key
 *.crt
 
@@ -186,6 +187,7 @@ nul
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+desktop.ini
 
 # IDEs & Editors
 .vscode/*
