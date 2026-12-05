@@ -18,12 +18,12 @@ This guide covers building LiminiKa (`v0.7.0`) locally, running `liminika-cli`, 
 
 The root workspace contains **10 crates** organized into three tiers (see [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md)):
 
-- **Pure OS (`crates/`, 100% domain-agnostic, zero LLM code)**:
+- **Core Runtime (`crates/`, 100% domain-agnostic, zero LLM code)**:
   - `crates/liminal` (`liminika-liminal`), `crates/kernel` (`liminika-kernel`), `crates/core` (`liminika-core`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
   - `crates/spec` (`liminika-spec`): `0` internal/external deps, `0 float`, `0 std::fs`, WASM.
   - `crates/host` (`liminika-host`): `0 ext`, `0 std::fs`, WASM in-memory host substrate.
   - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
-  - `crates/cli` (`liminika-cli`): pure OS `liminika` binary (`0` LLM).
+  - `crates/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
   - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0700` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
 - **Official Adapter (`adapters/`)**:
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).

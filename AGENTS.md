@@ -4,10 +4,10 @@ Repository map, hard invariants, and verification commands for LiminiKa (`v0.7.0
 
 ## 1. Repository Map (3-Tier, 10-Crate Workspace)
 
-External applications build on official minimal adapters (`adapters/`), which build on a domain-agnostic pure OS (`crates/`).
+External applications build on official minimal adapters (`adapters/`), which build on a domain-agnostic core runtime (`crates/`).
 Live DAG and crate inventory: [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md).
 
-### Pure OS (`crates/` — 0 LLM/DB/network code)
+### Core Runtime (`crates/` — 0 LLM/DB/network code)
 
 - `crates/liminal` (`liminika-liminal`, Lv.0): `#![no_std]`, `0 unsafe`, `0 float`, WASM, `0 ext`.
   `Lacuna`, `Polarity`, `Indivisible`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`.

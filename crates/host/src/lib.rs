@@ -1,7 +1,7 @@
 // name: crates/host/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure in-memory, domain-agnostic host OS substrate (`liminika-host`, `Lv.3`,
+//! Pure in-memory, domain-agnostic host runtime substrate (`liminika-host`, `Lv.3`,
 //! executor-agnostic, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
 //! WASM-compatible).
 //!

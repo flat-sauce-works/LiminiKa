@@ -39,7 +39,7 @@ pub const PURE_NO_STD_CRATES: &[&str] = &["crates/liminal", "crates/kernel", "cr
 /// zero external deps, zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
 pub const SPEC_CRATES: &[&str] = &["crates/spec"];
 
-/// Pure in-memory domain-agnostic host OS crates (`std`, zero `unsafe`, zero external deps,
+/// Pure in-memory domain-agnostic host runtime crates (`std`, zero `unsafe`, zero external deps,
 /// zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
 pub const HOST_CRATES: &[&str] = &["crates/host"];
 
@@ -47,7 +47,7 @@ pub const HOST_CRATES: &[&str] = &["crates/host"];
 /// only, domain-agnostic vocabulary).
 pub const STORE_CRATES: &[&str] = &["crates/store"];
 
-/// Thin pure-OS CLI dispatcher crates (`std`, zero `unsafe`, zero direct ext deps, zero adapter
+/// Thin core-runtime CLI dispatcher crates (`std`, zero `unsafe`, zero direct ext deps, zero adapter
 /// deps, domain-agnostic vocabulary).
 pub const CLI_CRATES: &[&str] = &["crates/cli"];
 
@@ -242,7 +242,7 @@ fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
 ///   and `xtask` have strictly zero direct or transitive external dependencies.
 /// - `liminika-store` is the sole crate permitted to depend directly on the 5 audited
 ///   cryptographic crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
-/// - `liminika-cli` depends directly only on pure OS crates (`spec`, `host`, `store`, 0 LLM).
+/// - `liminika-cli` depends directly only on core runtime crates (`spec`, `host`, `store`, 0 LLM).
 /// - `liminika-llm` depends directly only on internal workspace crates (0 direct external deps).
 /// - All external packages originate strictly from standard crates.io (zero git/unknown registries).
 pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
@@ -1463,7 +1463,7 @@ pub fn format_hotspots(repo_root: &Path) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkspaceTier {
-    PureOs,
+    CoreRuntime,
     Adapter,
     Tooling,
 }
@@ -1471,7 +1471,7 @@ enum WorkspaceTier {
 impl WorkspaceTier {
     const fn label(self) -> &'static str {
         match self {
-            Self::PureOs => "Pure OS (`crates/`)",
+            Self::CoreRuntime => "Core Runtime (`crates/`)",
             Self::Adapter => "Official Adapter (`adapters/`)",
             Self::Tooling => "Tooling",
         }
@@ -1495,14 +1495,29 @@ struct CrateSummary {
 
 fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
     let specs: &[(WorkspaceTier, &str, &str, &str)] = &[
-        (WorkspaceTier::PureOs, "crates/liminal", "Lv0", "Lv.0"),
-        (WorkspaceTier::PureOs, "crates/kernel", "Lv1", "Lv.1"),
-        (WorkspaceTier::PureOs, "crates/core", "Lv2", "Lv.2"),
-        (WorkspaceTier::PureOs, "crates/spec", "Spec", "Lv.3 Spec"),
-        (WorkspaceTier::PureOs, "crates/host", "Host", "Lv.3 Host"),
-        (WorkspaceTier::PureOs, "crates/store", "Store", "Lv.3 Store"),
-        (WorkspaceTier::PureOs, "crates/cli", "Cli", "Lv.3 CLI"),
-        (WorkspaceTier::PureOs, "crates/ffi", "Ffi", "Lv.3 FFI"),
+        (WorkspaceTier::CoreRuntime, "crates/liminal", "Lv0", "Lv.0"),
+        (WorkspaceTier::CoreRuntime, "crates/kernel", "Lv1", "Lv.1"),
+        (WorkspaceTier::CoreRuntime, "crates/core", "Lv2", "Lv.2"),
+        (
+            WorkspaceTier::CoreRuntime,
+            "crates/spec",
+            "Spec",
+            "Lv.3 Spec",
+        ),
+        (
+            WorkspaceTier::CoreRuntime,
+            "crates/host",
+            "Host",
+            "Lv.3 Host",
+        ),
+        (
+            WorkspaceTier::CoreRuntime,
+            "crates/store",
+            "Store",
+            "Lv.3 Store",
+        ),
+        (WorkspaceTier::CoreRuntime, "crates/cli", "Cli", "Lv.3 CLI"),
+        (WorkspaceTier::CoreRuntime, "crates/ffi", "Ffi", "Lv.3 FFI"),
         (
             WorkspaceTier::Adapter,
             "adapters/llm",
@@ -1622,7 +1637,7 @@ fn format_mermaid_node(s: &CrateSummary) -> String {
     )
 }
 
-/// Dynamically renders a 2-tier Mermaid `flowchart TD` separating Pure OS (`crates/`) from
+/// Dynamically renders a 2-tier Mermaid `flowchart TD` separating Core Runtime (`crates/`) from
 /// Official Adapters (`adapters/`) directly from live workspace manifests and production LOC.
 pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     let summaries = collect_crate_summaries(repo_root);
@@ -1632,8 +1647,11 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
         .collect();
 
     let mut out = String::from("flowchart TD\n");
-    out.push_str("  subgraph PureOS[\"crates/ (Pure OS — 100% Domain-Agnostic)\"]\n");
-    for s in summaries.iter().filter(|s| s.tier == WorkspaceTier::PureOs) {
+    out.push_str("  subgraph CoreRuntime[\"crates/ (Core Runtime — 100% Domain-Agnostic)\"]\n");
+    for s in summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::CoreRuntime)
+    {
         out.push_str(&format!("    {}\n", format_mermaid_node(s)));
     }
     out.push_str("  end\n");

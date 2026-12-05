@@ -1,6 +1,6 @@
 # LiminiKa Benchmarks & Evaluation Results (`v0.7.0`)
 
-All measurements below are recorded directly from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate architecture (`crates/` pure OS + `adapters/llm` + `eval/candle_eval`).
+All measurements below are recorded directly from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate architecture (`crates/` core runtime + `adapters/llm` + `eval/candle_eval`).
 
 ---
 

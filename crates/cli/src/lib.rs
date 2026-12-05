@@ -4,7 +4,7 @@
 //! Thin domain-agnostic CLI dispatcher (`liminika-cli`, `#![forbid(unsafe_code)]`,
 //! `0` domain-adapter dependencies, `0` direct external dependencies).
 //!
-//! Dispatches strictly over the pure OS crates (`liminika-spec`, `liminika-host`,
+//! Dispatches strictly over the core runtime crates (`liminika-spec`, `liminika-host`,
 //! `liminika-store`):
 //! - [`commands`]: Zero-external-dependency argument parser and thin subcommand dispatcher
 //!   (`check`, `pack`, `verify`, `inspect`, `keygen`).

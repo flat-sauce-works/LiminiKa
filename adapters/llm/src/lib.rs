@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Official LLM domain adapter (`liminika-llm`, `#![forbid(unsafe_code)]`, `0` direct external
-//! dependencies) riding cleanly above the pure domain-agnostic LiminiKa OS (`crates/`).
+//! dependencies) riding cleanly above the domain-agnostic LiminiKa core runtime (`crates/`).
 //!
 //! All LLM-specific floating-point math, OOD null calibration, 4x8-bit Rademacher SimHash
 //! encoding, `.lmnkc` prebake codec, and norm-preserving RoPE steering live here—leaving

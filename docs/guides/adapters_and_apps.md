@@ -1,12 +1,12 @@
 # Adapters & External Applications (`v0.7.0`)
 
-LiminiKa separates its domain-agnostic pure OS substrate (`crates/`) from official minimal domain adapters (`adapters/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on either an official adapter or the pure OS crates directly.
+LiminiKa separates its domain-agnostic core runtime (`crates/`) from official minimal domain adapters (`adapters/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on either an official adapter or the core runtime crates directly.
 
 ```text
 [Your External App Repo]
         |
         +--> adapters/llm (`liminika-llm`)           # Official local LLM steering adapter
-        +--> crates/{liminal,kernel,core,spec,host}  # Pure domain-agnostic OS (0 LLM, WASM-ready)
+        +--> crates/{liminal,kernel,core,spec,host}  # Domain-agnostic core runtime (0 LLM, WASM-ready)
         +--> crates/store (`liminika-store`)         # Optional local .lmnkl/.lmnkp I/O & crypto
         +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0700 C-ABI
 ```
@@ -49,9 +49,9 @@ This builds `liminika-llm` strictly over `Lv.0..=Lv.2` (`liminika-liminal`, `lim
 
 ---
 
-## 2. Custom Non-LLM Domain Adapters (`crates/` Pure OS)
+## 2. Custom Non-LLM Domain Adapters (`crates/` Core Runtime)
 
-Non-LLM applications—such as game AI agents, real-time control loops, browser/WASM simulations, or local automation controllers—can depend directly on the pure OS crates without pulling in any floating-point LLM math or external crypto libraries:
+Non-LLM applications—such as game AI agents, real-time control loops, browser/WASM simulations, or local automation controllers—can depend directly on the core runtime crates without pulling in any floating-point LLM math or external crypto libraries:
 
 | Target Need | Crates to Depend On | Guarantees |
 | :--- | :--- | :--- |
@@ -79,8 +79,8 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
-- **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (`step_kernel`, `compose_signed_slots_16x64`, `LMNK` container verification, and CRC32).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and strict ABI versioning (`LMNK_ABI_VERSION = 0x0000_0700`).
+- **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity organs `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and strict ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
 - All memory ownership remains strictly with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---

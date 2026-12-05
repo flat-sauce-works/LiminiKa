@@ -11,7 +11,7 @@ authors.workspace = true
 repository.workspace = true
 keywords = ["liminika", "host", "topology", "paging", "broker"]
 categories = ["algorithms", "data-structures"]
-description = "In-memory domain-agnostic host OS substrate (TopologyAtlas, PageManager, SpaceStateStore, observer index, ResourceBroker)"
+description = "In-memory domain-agnostic host runtime substrate (TopologyAtlas, PageManager, SpaceStateStore, observer index, ResourceBroker)"
 readme.workspace = true
 
 [lib]

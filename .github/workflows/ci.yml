@@ -685,7 +685,7 @@ jobs:
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
           fi
 
-      - name: Verify wasm32-unknown-unknown pure OS build (Linux)
+      - name: Verify wasm32-unknown-unknown core runtime build (Linux)
         if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown

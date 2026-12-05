@@ -6,20 +6,20 @@ For the live auto-generated Mermaid dependency graph and per-crate line counts, 
 
 ## 1. Three-Tier Ecosystem & Accuracy-First Philosophy
 
-LiminiKa organizes runtime concerns into three strict tiers:
+LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (paging, resource brokerage, and capability gates), organized into three strict tiers:
 
 ```text
 [External App Repos]     Companion apps, game AI, embedded controllers
           |
 [LiminiKa / adapters/]   Minimal official domain adapters (`adapters/llm` -> `liminika-llm`)
           |
-[LiminiKa / crates/]     100% domain-agnostic pure OS substrate (`0` lines of LLM/DB/network code)
+[LiminiKa / crates/]     100% domain-agnostic core runtime (`0` lines of LLM/DB/network code)
 ```
 
 - **Accuracy-First Hardware Trade-Off Hierarchy**:
   > **1. Accuracy & Fidelity (Non-Negotiable) > 2. GPU VRAM Conservation > 3. CPU L1/L2 Cache Locality > 4. System RAM, NVMe SSD & Spare CPU**
   Keeping GPU VRAM overhead minimal is a practical guideline to leave mainstream and mid-range local GPUs comfortable headroom—never a rule that sacrifices accuracy. Multi-space indices, dormant states, and calibration caches live in system RAM and NVMe SSD (`0 B` GPU VRAM delta across space scaling).
-- **Strict Pure OS Boundary**: `crates/*` is statically forbidden from depending on `adapters/*` or importing LLM-domain vocabulary. **9 of 10** workspace crates enforce `#![forbid(unsafe_code)]`, **7 of 10** carry zero external dependencies, and **5 of 10** compile cleanly to `wasm32-unknown-unknown`.
+- **Strict Core Runtime Boundary**: `crates/*` is statically forbidden from depending on `adapters/*` or importing LLM-domain vocabulary. **9 of 10** workspace crates enforce `#![forbid(unsafe_code)]`, **7 of 10** carry zero external dependencies, and **5 of 10** compile cleanly to `wasm32-unknown-unknown`.
 
 ---
 
@@ -27,14 +27,14 @@ LiminiKa organizes runtime concerns into three strict tiers:
 
 | Tier | Layer | Crate | Path | Purity & Key Responsibilities |
 | :--- | :--- | :--- | :--- | :--- |
-| Pure OS | Lv.0 | `liminika-liminal` | `crates/liminal` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Boundary axioms (`Lacuna`, `Polarity`, `Indivisible<T>`, `Clearance<Observed\|Action\|Commit, T>`), clockless `LogicalEpoch` time types, atomic bricks (`PortObservation` 16 B, `BoundaryPulse` 64 B), `PolicyTag`, `ScopeFrame`. |
-| Pure OS | Lv.1 | `liminika-kernel` | `crates/kernel` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Single-path `step_kernel()`, `SpaceTopology` (216 B), `KernelState` (20 B), two-clock `ResourceBound` + `StepBudget`, consumptive `EnergyTrace`, `ContactLens`, 3-mode seam resolution, 3-Way Turn-Taint TCAM, union-safe Top-K ensemble. |
-| Pure OS | Lv.2 | `liminika-core` | `crates/core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. `Aligned64<T>`, Slice-by-16 IEEE CRC32, auto-vectorized `compose_signed_slots_16x64`, 64 B-aligned `LMNK` `0x0000_0700` binary container codec, and fixed-capacity organs (`TraceBank`, `BoundBank`, `HorizonMap`). |
-| Pure OS | Lv.3 Spec | `liminika-spec` | `crates/spec` | `std`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 internal/external deps`. Zero-knob `.lmnk` AST (`SpecDocument`), DoS-bounded recursive-descent parser, structural validator, `detach_local()`, and canonical renderer. |
-| Pure OS | Lv.3 Host | `liminika-host` | `crates/host` | `std`, `0 unsafe`, `0 fs/WASM`, `0 ext`. Pure in-memory host OS substrate: `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore` trait, `ObserverIndex`, `ResourceBroker`, `WallClockSec`, and Track A path sanitizer. |
-| Pure OS | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, bounded `.lmnkl` codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
-| Pure OS | Lv.3 CLI | `liminika-cli` | `crates/cli` | `std`, `0 unsafe`, `0 direct ext`, `0 LLM`. Thin `liminika` binary (`check`, `pack`, `verify`, `inspect`, `keygen`). |
-| Pure OS | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0700` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
+| Core Runtime | Lv.0 | `liminika-liminal` | `crates/liminal` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Boundary axioms (`Lacuna`, `Polarity`, `Indivisible<T>`, `Clearance<Observed\|Action\|Commit, T>`), clockless `LogicalEpoch` time types, atomic bricks (`PortObservation` 16 B, `BoundaryPulse` 64 B), `PolicyTag`, `ScopeFrame`. |
+| Core Runtime | Lv.1 | `liminika-kernel` | `crates/kernel` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. Single-path `step_kernel()`, `SpaceTopology` (216 B), `KernelState` (20 B), two-clock `ResourceBound` + `StepBudget`, consumptive `EnergyTrace`, `ContactLens`, 3-mode seam resolution, 3-Way Turn-Taint TCAM, union-safe Top-K ensemble. |
+| Core Runtime | Lv.2 | `liminika-core` | `crates/core` | `#![no_std]`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 ext`. `Aligned64<T>`, Slice-by-16 IEEE CRC32, auto-vectorized `compose_signed_slots_16x64`, 64 B-aligned `LMNK` `0x0000_0700` binary container codec, and fixed-capacity organs (`TraceBank`, `BoundBank`, `HorizonMap`). |
+| Core Runtime | Lv.3 Spec | `liminika-spec` | `crates/spec` | `std`, `0 unsafe`, `0 float`, `0 fs/WASM`, `0 internal/external deps`. Zero-knob `.lmnk` AST (`SpecDocument`), DoS-bounded recursive-descent parser, structural validator, `detach_local()`, and canonical renderer. |
+| Core Runtime | Lv.3 Host | `liminika-host` | `crates/host` | `std`, `0 unsafe`, `0 fs/WASM`, `0 ext`. Pure in-memory host runtime substrate: `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore` trait, `ObserverIndex`, `ResourceBroker`, `WallClockSec`, and Track A path sanitizer. |
+| Core Runtime | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, bounded `.lmnkl` codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
+| Core Runtime | Lv.3 CLI | `liminika-cli` | `crates/cli` | `std`, `0 unsafe`, `0 direct ext`, `0 LLM`. Thin `liminika` binary (`check`, `pack`, `verify`, `inspect`, `keygen`). |
+| Core Runtime | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0700` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
 | Official Adapter | Adapter LLM | `liminika-llm` | `adapters/llm` | `std`, `0 unsafe`, `0 direct ext`, `default = ["runtime"]` + `prelude`. Floating-point geometry, CKA layer selection, covariance-PCA `BasePriorProfile`, 2-fold `NullCalibrationEnvelope`, 4x8-bit Rademacher SimHash, `.lmnkc` prebake v2, RoPE steering, and optional `runtime_bridge`. `--no-default-features` builds zero-host/store/spec core. |
 | Tooling | Tooling | `xtask` | `xtask` | `std`, `0 unsafe`, `0 ext`. Static DAG, purity, `invariants.rs` ledger, FFI boundary, hygiene `--fix`, `--check-cpp`, and `ARCHITECTURE_MAP.md` generator. |
 
