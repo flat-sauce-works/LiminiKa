@@ -1,0 +1,27 @@
+# name: crates/host/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["liminika", "host", "topology", "paging", "broker"]
+categories = ["algorithms", "data-structures"]
+description = "In-memory domain-agnostic host OS substrate (TopologyAtlas, PageManager, SpaceStateStore, telemetry broker)"
+readme.workspace = true
+
+[lib]
+name = "liminika_host"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-core = { version = "0.7.0", path = "../core" }
+liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-liminal = { version = "0.7.0", path = "../liminal" }
+
+[lints]
+workspace = true

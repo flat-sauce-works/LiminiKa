@@ -4,9 +4,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use liminika_adapter::llm::{PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout};
 use liminika_core::ContainerView;
-use liminika_host::{IntegrityPolicy, verify_container_integrity};
+use liminika_llm::{PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout};
+use liminika_store::{IntegrityPolicy, verify_container_integrity};
 
 fuzz_target!(|data: &[u8]| {
     let _ = ContainerView::parse(data);

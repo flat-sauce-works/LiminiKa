@@ -9,8 +9,8 @@
 
 mod cpp_check;
 mod fix;
+mod gates;
 mod scanner;
-mod v07_gates;
 
 use std::env;
 use std::fs;
@@ -46,7 +46,7 @@ fn print_help() {
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active v0.7 crates (8-crate workspace) (default).\n\
+           --check              Verify active v0.7 crates (9-crate workspace) (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
@@ -159,7 +159,7 @@ fn main() -> ExitCode {
     }
 
     if args.check && !args.fix {
-        let violations = v07_gates::run_v07_checks(&root);
+        let violations = gates::run_checks(&root);
         if !violations.is_empty() {
             println!("Error: v0.7 architecture, purity, invariants ledger, or hygiene violation:");
             for v in violations {
@@ -191,7 +191,7 @@ fn main() -> ExitCode {
         if printed_any {
             println!();
         }
-        print!("{}", v07_gates::format_v07_hotspots(&root));
+        print!("{}", gates::format_hotspots(&root));
         printed_any = true;
     }
 
@@ -202,9 +202,9 @@ fn main() -> ExitCode {
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
         let rendered = if is_markdown {
-            v07_gates::render_v07_architecture_map_md(&root)
+            gates::render_architecture_map_md(&root)
         } else {
-            v07_gates::render_v07_mermaid_workspace(&root)
+            gates::render_mermaid_workspace(&root)
         };
         if let Err(e) = emit_diagram(
             &rendered,

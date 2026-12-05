@@ -3,27 +3,29 @@
 
 [workspace]
 members = [
-  "src/liminal",
-  "src/kernel",
-  "src/core",
-  "src/dsl",
-  "src/host",
-  "src/adapter",
-  "src/cli",
+  "crates/liminal",
+  "crates/kernel",
+  "crates/core",
+  "crates/spec",
+  "crates/host",
+  "crates/store",
+  "crates/cli",
+  "adapters/llm",
   "xtask",
 ]
 default-members = [
-  "src/liminal",
-  "src/kernel",
-  "src/core",
-  "src/dsl",
-  "src/host",
-  "src/adapter",
-  "src/cli",
+  "crates/liminal",
+  "crates/kernel",
+  "crates/core",
+  "crates/spec",
+  "crates/host",
+  "crates/store",
+  "crates/cli",
+  "adapters/llm",
 ]
 exclude = [
   "fuzz",
-  "examples/candle_eval",
+  "eval/candle_eval",
 ]
 resolver = "3"
 

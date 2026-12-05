@@ -7,42 +7,52 @@
 
 ```mermaid
 flowchart TD
-  Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 1854 prod LOC)"]
-  Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3580 prod LOC)"]
-  Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2279 prod LOC)"]
-  Lv3Dsl["Lv.3 DSL liminika-dsl<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1646 prod LOC)"]
-  Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 6497 prod LOC)"]
-  Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 4089 prod LOC)"]
-  Lv3Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1858 prod LOC)"]
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3271 prod LOC)"]
+  subgraph PureOS["crates/ (Pure OS — 100% Domain-Agnostic)"]
+    Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 1854 prod LOC)"]
+    Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 3580 prod LOC)"]
+    Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2279 prod LOC)"]
+    Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1647 prod LOC)"]
+    Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 3186 prod LOC)"]
+    Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 3532 prod LOC)"]
+    Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 772 prod LOC)"]
+  end
+  subgraph Adapters["adapters/ (Official Minimal Adapters)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 5202 prod LOC)"]
+  end
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3427 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
-  Lv3Host --> Lv2
-  Lv3Host --> Lv3Dsl
-  Lv3Host --> Lv1
-  Lv3Host --> Lv0
-  Lv3Adapter --> Lv2
-  Lv3Adapter --> Lv1
-  Lv3Adapter --> Lv0
-  Lv3Cli --> Lv3Adapter
-  Lv3Cli --> Lv2
-  Lv3Cli --> Lv3Dsl
-  Lv3Cli --> Lv3Host
-  Lv3Cli --> Lv1
-  Lv3Cli --> Lv0
+  Host --> Lv2
+  Host --> Lv1
+  Host --> Lv0
+  Store --> Lv2
+  Store --> Host
+  Store --> Lv1
+  Store --> Lv0
+  Store --> Spec
+  Cli --> Host
+  Cli --> Spec
+  Cli --> Store
+  AdapterLlm --> Lv2
+  AdapterLlm --> Host
+  AdapterLlm --> Lv1
+  AdapterLlm --> Lv0
+  AdapterLlm --> Spec
+  AdapterLlm --> Store
 ```
 
 ## Active Crate Inventory
 
-| Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |
-| :--- | :--- | :--- | ---: | ---: | :--- |
-| Lv.0 | `liminika-liminal` | `src/liminal` | 1854 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.1 | `liminika-kernel` | `src/kernel` | 3580 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.2 | `liminika-core` | `src/core` | 2279 | 0 | `#![no_std]`, `0 unsafe`, `0 float` |
-| Lv.3 DSL | `liminika-dsl` | `src/dsl` | 1646 | 0 | `std`, `0 unsafe`, `0 float` |
-| Lv.3 Host | `liminika-host` | `src/host` | 6497 | 5 | `std`, `0 unsafe` |
-| Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 4089 | 0 | `std`, `0 unsafe` |
-| Lv.3 CLI | `liminika-cli` | `src/cli` | 1858 | 0 | `std`, `0 unsafe` |
-| Tooling | `xtask` | `xtask` | 3271 | 0 | `std`, `0 unsafe` |
-| **Total** | **8 crates** | — | **25074** | — | Unidirectional DAG verified |
+| Tier | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |
+| :--- | :--- | :--- | :--- | ---: | ---: | :--- |
+| Pure OS (`crates/`) | Lv.0 | `liminika-liminal` | `crates/liminal` | 1854 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure OS (`crates/`) | Lv.1 | `liminika-kernel` | `crates/kernel` | 3580 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure OS (`crates/`) | Lv.2 | `liminika-core` | `crates/core` | 2279 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure OS (`crates/`) | Lv.3 Spec | `liminika-spec` | `crates/spec` | 1647 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Pure OS (`crates/`) | Lv.3 Host | `liminika-host` | `crates/host` | 3186 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Pure OS (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 3532 | 5 | `std`, `0 unsafe` |
+| Pure OS (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 772 | 0 | `std`, `0 unsafe` |
+| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 5202 | 0 | `std`, `0 unsafe` |
+| Tooling | Tooling | `xtask` | `xtask` | 3427 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **9 crates** | — | **25479** | — | Unidirectional 2-tier DAG verified |

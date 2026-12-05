@@ -17,10 +17,11 @@ resolver = "3"
 
 [dependencies]
 libfuzzer-sys = "0.4"
-liminika-adapter = { path = "../src/adapter" }
-liminika-core = { path = "../src/core" }
-liminika-dsl = { path = "../src/dsl" }
-liminika-host = { path = "../src/host" }
+liminika-core = { path = "../crates/core" }
+liminika-host = { path = "../crates/host" }
+liminika-llm = { path = "../adapters/llm", default-features = false }
+liminika-spec = { path = "../crates/spec" }
+liminika-store = { path = "../crates/store" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -48,8 +49,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "lmnk_dsl"
-path = "fuzz_targets/lmnk_dsl.rs"
+name = "lmnk_spec"
+path = "fuzz_targets/lmnk_spec.rs"
 test = false
 doc = false
 bench = false

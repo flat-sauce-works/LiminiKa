@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use liminika_host::{IntegrityPolicy, decode_lmnkl};
+use liminika_store::{IntegrityPolicy, decode_lmnkl};
 
 fuzz_target!(|data: &[u8]| {
     let expected_crc = if data.len() >= 4 {

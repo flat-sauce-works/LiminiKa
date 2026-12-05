@@ -70,7 +70,6 @@ const EXCLUDED_DIRS: &[&str] = &[
     "__pycache__",
     ".cache",
     "models",
-    "containers",
     ".agent",
     ".agents",
     ".antigravity",
@@ -142,7 +141,7 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if trimmed == "deny.toml"
         || trimmed.starts_with("docs/paper/")
         || trimmed.starts_with("tests/fixtures/")
-        || trimmed.starts_with("include/liminika/")
+        || trimmed.starts_with("ffi/include/liminika/")
         || trimmed == "CITATION.cff"
     {
         return true;
@@ -453,12 +452,12 @@ fn run_rust_formatters(root: &Path) -> Result<usize, String> {
         ran += 1;
     }
 
-    if root.join("examples/candle_eval/Cargo.toml").is_file() {
+    if root.join("eval/candle_eval/Cargo.toml").is_file() {
         let candle_check = Command::new("cargo")
             .args([
                 "fmt",
                 "--manifest-path",
-                "examples/candle_eval/Cargo.toml",
+                "eval/candle_eval/Cargo.toml",
                 "--",
                 "--check",
             ])
@@ -471,7 +470,7 @@ fn run_rust_formatters(root: &Path) -> Result<usize, String> {
                 &[
                     "fmt".into(),
                     "--manifest-path".into(),
-                    "examples/candle_eval/Cargo.toml".into(),
+                    "eval/candle_eval/Cargo.toml".into(),
                 ],
                 root,
                 "cargo fmt (candle_eval)",
@@ -680,14 +679,14 @@ mod tests {
         assert!(should_skip_rel_path("deny.toml"));
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
         assert!(should_skip_rel_path("tests/fixtures/gcso_eval_samples.txt"));
-        assert!(should_skip_rel_path("include/liminika/lmnk_abi.h"));
+        assert!(should_skip_rel_path("ffi/include/liminika/lmnk_abi.h"));
         assert!(should_skip_rel_path("CITATION.cff"));
         assert!(should_skip_rel_path("LICENSE-MIT"));
         assert!(should_skip_rel_path("LICENSE.md"));
-        assert!(should_skip_rel_path("containers/foo.lmnkc"));
+        assert!(should_skip_rel_path("cache/foo.lmnkc"));
         assert!(should_skip_rel_path("local/ov.lmnkl"));
         assert!(should_skip_rel_path("pkg/out.lmnkp"));
-        assert!(!should_skip_rel_path("examples/dsl/demo.lmnk"));
+        assert!(!should_skip_rel_path("examples/spec/demo.lmnk"));
         assert!(should_skip_rel_path("scripts/run.bat"));
         assert!(should_skip_rel_path(".agent/skills/liminika-dev/SKILL.md"));
         assert!(!should_skip_rel_path("xtask/src/fix.rs"));

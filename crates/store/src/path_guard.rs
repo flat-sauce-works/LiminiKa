@@ -1,0 +1,184 @@
+// name: crates/store/src/path_guard.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Local filesystem path sanitizer and confined-directory symlink guard (Track B).
+//!
+//! Pure-string Track A validation ([`validate_archive_relative_path`], [`PathGuardError`],
+//! [`is_windows_reserved_device_name`], [`validate_path_segment`]) is defined in
+//! `liminika-host::path_policy` (zero `std::fs`, WASM-compatible) and re-exported here alongside
+//! local filesystem Track B checks:
+//! - [`validate_local_output_path`]: Local filesystem paths with Win32 device namespace
+//!   (`\\.\...`), ADS (`:`), and reserved device name protection.
+//! - [`validate_confined_relative_path`]: Confined join beneath a root directory rejecting
+//!   traversal and symbolic link prefixes.
+//! - [`validate_windows_style_output_path`]: OS-independent validator for Windows-style local
+//!   output path strings.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+pub use liminika_host::path_policy::{
+    MAX_ARCHIVE_PATH_BYTES, PathGuardError, is_windows_reserved_device_name,
+    validate_archive_relative_path, validate_path_segment,
+};
+
+/// **Track B**: Validates a local filesystem output file path via `Path::components()`.
+///
+/// # Errors
+/// Returns [`PathGuardError`] when any path component fails safety validation.
+pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
+    if path.as_os_str().is_empty() {
+        return Err(PathGuardError::EmptyPath);
+    }
+    let raw_str = path.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+    if raw_str.ends_with('/') || raw_str.ends_with('\\') {
+        return Err(PathGuardError::MissingFileName);
+    }
+
+    let mut saw_normal = false;
+    let mut last_was_normal = false;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix_comp) => {
+                if matches!(prefix_comp.kind(), Prefix::DeviceNS(_)) {
+                    return Err(PathGuardError::DisallowedPathSyntax(
+                        "Win32 device namespace prefix (\\\\.\\) is rejected".to_string(),
+                    ));
+                }
+                last_was_normal = false;
+            }
+            Component::RootDir | Component::CurDir | Component::ParentDir => {
+                last_was_normal = false;
+            }
+            Component::Normal(os_seg) => {
+                let seg = os_seg.to_str().ok_or(PathGuardError::InvalidUtf8)?;
+                validate_path_segment(seg)?;
+                saw_normal = true;
+                last_was_normal = true;
+            }
+        }
+    }
+
+    if !saw_normal || !last_was_normal {
+        return Err(PathGuardError::MissingFileName);
+    }
+    Ok(())
+}
+
+/// Validates and joins a strict relative path `relative` under `root`, rejecting traversal,
+/// reserved names, and any existing symlink prefix along the resolved path.
+///
+/// # Errors
+/// Returns [`PathGuardError`] if `relative` fails Track A validation, the combined path fails
+/// Track B validation, or any existing component beneath `root` is a symbolic link.
+pub fn validate_confined_relative_path(
+    root: &Path,
+    relative: &str,
+) -> Result<PathBuf, PathGuardError> {
+    validate_archive_relative_path(relative)?;
+    let mut cur = root.to_path_buf();
+    for segment in relative.split('/') {
+        cur.push(segment);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(PathGuardError::SymlinkComponent(segment.to_string()));
+        }
+    }
+    validate_local_output_path(&cur)?;
+    Ok(cur)
+}
+
+/// OS-independent validator for Windows-style local output path strings.
+///
+/// # Errors
+/// Returns [`PathGuardError`] on device prefixes, invalid segments, or missing file name.
+pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardError> {
+    if raw.is_empty() {
+        return Err(PathGuardError::EmptyPath);
+    }
+    if raw.starts_with(r"\\.\") || raw.starts_with(r"//./") {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            "Win32 device namespace prefix (\\\\.\\) is rejected".to_string(),
+        ));
+    }
+
+    let remainder =
+        if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
+            &raw[2..]
+        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            if stripped.len() >= 2
+                && stripped.as_bytes()[0].is_ascii_alphabetic()
+                && stripped.as_bytes()[1] == b':'
+            {
+                &stripped[2..]
+            } else {
+                stripped
+            }
+        } else {
+            raw
+        };
+
+    if remainder.is_empty() || remainder.ends_with('/') || remainder.ends_with('\\') {
+        return Err(PathGuardError::MissingFileName);
+    }
+
+    let mut saw_normal = false;
+    let mut last_was_normal = false;
+    for raw_seg in remainder.split(['/', '\\']) {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        if raw_seg == "." || raw_seg == ".." {
+            last_was_normal = false;
+            continue;
+        }
+        validate_path_segment(raw_seg)?;
+        saw_normal = true;
+        last_was_normal = true;
+    }
+
+    if !saw_normal || !last_was_normal {
+        return Err(PathGuardError::MissingFileName);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_and_confined_paths_accept_canonical_entries_and_reject_hazards() {
+        for good_win in [
+            r"C:\Users\dev\LiminiKa\out\space.lmnkl",
+            r"D:\packs\workshop\bundle.lmnkp",
+            r"C:/Users/dev/out/key.pub",
+        ] {
+            assert_eq!(validate_windows_style_output_path(good_win), Ok(()));
+            #[cfg(windows)]
+            assert_eq!(validate_local_output_path(Path::new(good_win)), Ok(()));
+        }
+
+        for bad_win in [
+            r"C:\Users\dev\CON.lmnkl",
+            r"C:\Users\AUX\out.lmnkc",
+            r"D:\out\lpt¹.lmnkp",
+            r"C:\out\file.lmnkl:hidden_stream",
+            r"C:\out\trailing.",
+            r"C:\out\trailing ",
+            r"\\.\CON",
+            r"C:\",
+            r"C:\out\",
+        ] {
+            assert!(validate_windows_style_output_path(bad_win).is_err());
+            #[cfg(windows)]
+            assert!(validate_local_output_path(Path::new(bad_win)).is_err());
+        }
+
+        let root = std::env::temp_dir();
+        assert!(validate_confined_relative_path(&root, "spaces/root.lmnkl").is_ok());
+        assert!(validate_confined_relative_path(&root, "../escape.lmnkl").is_err());
+    }
+}
