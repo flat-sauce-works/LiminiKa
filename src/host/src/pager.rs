@@ -529,7 +529,7 @@ impl PageManager {
         id: SpaceId,
         ctx: &mut RecursiveStepCtx<'_, '_>,
     ) -> Result<usize, PagerError> {
-        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock = self.lru_clock.saturating_add(1);
         if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
             self.resident[pos].lru_tick = self.lru_clock;
             if let Some(exec_slot) = self.atlas.node(id).and_then(|n| n.executor_slot) {

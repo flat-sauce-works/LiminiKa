@@ -573,7 +573,7 @@ impl LlmSlotCache {
         space_id: SpaceId,
         slot: ExecutorSlotId,
     ) -> Result<&mut LlmSlot, RuntimeBridgeError> {
-        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock = self.lru_clock.saturating_add(1);
         if self.resident.contains_key(&slot) {
             self.stats.cache_hits += 1;
             let entry = self
@@ -622,12 +622,15 @@ impl LlmSlotCache {
         let (shared_artifact, shared_simhash) =
             self.intern_shared_model(slot, payload_crc32, decoded)?;
 
-        let bridge = LlmKernelBridge::from_shared_prebake(
+        let Some(bridge) = LlmKernelBridge::from_shared_prebake(
             Arc::clone(&shared_artifact),
             shared_simhash,
             self.bridge_config,
-        )
-        .ok_or(RuntimeBridgeError::BridgeConstructionFailed(slot))?;
+        ) else {
+            drop(shared_artifact);
+            let _ = self.purge_unused_shared_models();
+            return Err(RuntimeBridgeError::BridgeConstructionFailed(slot));
+        };
 
         let new_slot = LlmSlot {
             slot_id: slot,
@@ -744,6 +747,7 @@ impl LlmSlotCache {
         pairs.sort_by_key(|&(tick, _, slot)| (tick, slot));
         let count = pairs.len() as u64;
         self.resident.clear();
+        let _ = self.purge_unused_shared_models();
         self.stats.ram_evictions += count;
         pairs
             .into_iter()

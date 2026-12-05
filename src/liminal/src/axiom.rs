@@ -213,17 +213,17 @@ impl Lacuna {
         matches!(self, Self::Interior | Self::Exterior)
     }
 
-    /// Classifies a Q0.7 reading `(observed, delta_q7)` against `eps_self_q7`.
+    /// Classifies a Q0.7 reading `(observed, delta_q7)` against `eps_interior_q7`.
     ///
     /// Any input with bit 7 set (`Q7_FAULT_BIT`) classifies fail-closed as [`Self::Undefined`].
     #[inline(always)]
     #[must_use]
-    pub const fn from_q7(observed: bool, delta_q7: u8, eps_self_q7: u8) -> Self {
-        if ((delta_q7 | eps_self_q7) & Q7_FAULT_BIT) != 0 {
+    pub const fn from_q7(observed: bool, delta_q7: u8, eps_interior_q7: u8) -> Self {
+        if ((delta_q7 | eps_interior_q7) & Q7_FAULT_BIT) != 0 {
             Self::Undefined
         } else if !observed {
             Self::Unobserved
-        } else if delta_q7 <= eps_self_q7 {
+        } else if delta_q7 <= eps_interior_q7 {
             Self::Interior
         } else {
             Self::Exterior

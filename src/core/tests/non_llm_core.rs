@@ -53,7 +53,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
     // Lane 0: Safe bypass-eligible lane (port 3) -> vector [+40; 64]
-    // Lane 1: High-priority egress lane (port 2) -> sentinel vector [+127; 64] (must NEVER leak!)
+    // Lane 1: High-priority egress lane (port 2) -> sentinel vector [+127; 64] (must never leak).
     // Lane 2: Second safe local lane (port 0 + port 3) -> vector [-20; 64]
     topo.lane_count = 3;
     topo.lanes[0] = LaneSpec::new(1 << 3, 1 << 3, 50, LANE_FLAG_BYPASS_OK);
@@ -88,7 +88,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     assert!(compose_from_decision(&calm_dec, &lane_vecs).is_none());
 
     // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lanes 0 & 2
-    //    are legally adopted -> composed output must stay strictly within [-20, 40] (0-bit leak!).
+    //    are legally adopted -> composed output must stay strictly within [-20, 40] (0-bit leak).
     let mut state = KernelState::new(4_096, 0);
     let mut attack_in = KernelInput::empty();
     attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);

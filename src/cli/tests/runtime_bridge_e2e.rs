@@ -809,6 +809,17 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     assert!(cache_a.stats().byte_budget_evictions >= 3);
     assert_eq!(cache_a.resident_count(), 3);
 
+    // Edge case: sub-model byte budget (`1 B < shared_model_ram_bytes`) must never infinite-loop
+    // and must keep the protected focus floor (primary + parent) strictly resident.
+    cache_a.set_ram_byte_budget(1);
+    let _ = cache_a
+        .ensure_loaded(SpaceId(4), ExecutorSlotId(4))
+        .unwrap();
+    assert!(cache_a.is_resident(ExecutorSlotId(0)));
+    assert!(cache_a.is_resident(ExecutorSlotId(1)));
+    assert!(cache_a.is_resident(ExecutorSlotId(4)));
+    cache_a.set_ram_byte_budget(tight_budget);
+
     // Part B: ResourceBroker arbitrates Focused Domain A vs Unfocused Domain B on Axis 0.
     let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, LlmBridgeConfig::default(), 16);
     cache_b
@@ -927,6 +938,16 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     );
     assert_eq!(domains[1].current_tier(), OffloadTier::Tier2);
     assert_eq!(domains[1].cache().resident_count(), 0);
+    assert_eq!(
+        domains[1].cache().shared_model_count(),
+        0,
+        "Tier2 sleep must purge unused shared Arc<PrebakeArtifact> entries"
+    );
+    assert_eq!(
+        domains[1].cache().resident_ram_bytes(),
+        0,
+        "Tier2 sleep must release 100% of domain CPU RAM"
+    );
     assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
     assert!(domains[0].cache().is_resident(ExecutorSlotId(1)));
     assert_eq!(

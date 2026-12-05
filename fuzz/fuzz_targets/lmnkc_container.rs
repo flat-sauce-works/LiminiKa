@@ -10,8 +10,8 @@ use liminika_host::{IntegrityPolicy, verify_container_integrity};
 
 fuzz_target!(|data: &[u8]| {
     let _ = ContainerView::parse(data);
-    let _ = verify_container_integrity(data, IntegrityPolicy::AllowUnsigned);
-    let _ = verify_container_integrity(data, IntegrityPolicy::RequireContentHash);
+    let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
+    let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);
     let geom = RopeGeometry {
         layout: RopeLayout::HalfSplit,
         head_dim: 32,

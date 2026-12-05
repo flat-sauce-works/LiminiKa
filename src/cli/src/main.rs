@@ -1,7 +1,7 @@
 // name: src/cli/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Ultra-thin binary entry point for the `liminika` `v0.7.0` command-line interface.
+//! Thin binary entry point for the `liminika` `v0.7.0` command-line interface.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

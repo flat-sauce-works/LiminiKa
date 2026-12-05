@@ -164,7 +164,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     // Simpler exact tree: 1 root (15 children) -> 15 L1 hubs (15 children each = 225) ->
     // 225 L2 hubs (15 children each = 3,375) -> remaining 480 L3 leaves attached to first 32 L2?
     // Even cleaner: give hubs 16 subspace-capable ports (1..=15 -> 15 each; 1 + 15 + 225 + 3375 = 3616,
-    // plus 480 L4 leaves under first 32 L3 hubs = 4,096 exact!).
+    // plus 480 L4 leaves under first 32 L3 hubs = 4,096 exact).
     let l1_start = 1usize;
     let l2_start = spaces.len();
     for p in 0..15usize {
@@ -975,7 +975,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         );
     }
 
-    // 2. With 2-hop budget, unfolding deterministically stops at depth 2 (never reaches L3!).
+    // 2. With 2-hop budget, unfolding deterministically stops at depth 2 (never reaches L3).
     let mut budget_2 = StepBudget::new(2);
     let outcome_2 = pager
         .step_space(
@@ -992,7 +992,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     assert_eq!(outcome_2.unfolded_children[0].hop_depth, 1);
     assert_eq!(outcome_2.unfolded_children[1].hop_depth, 2);
 
-    // Resident organs remain strictly bounded (<= 4 of 4,096 spaces!).
+    // Resident organs remain strictly bounded (<= 4 of 4,096 spaces).
     assert!(pager.resident_count() <= 4);
 
     let _ = fs::remove_dir_all(&root_dir);

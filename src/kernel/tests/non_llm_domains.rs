@@ -52,7 +52,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     topo.recompute_masks();
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
-    // Lane 0: High-priority network egress lane targeting ONLY port 2 (tries to hide secret read!).
+    // Lane 0: High-priority network egress lane targeting only port 2 (attempts to hide secret read).
     // Lane 1: Safe local compute lane targeting port 3.
     topo.lane_count = 2;
     topo.lanes[0] = LaneSpec::new(1 << 2, 1 << 2, 100, LANE_FLAG_EGRESS_PATH);

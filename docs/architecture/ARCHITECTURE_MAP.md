@@ -13,7 +13,7 @@ flowchart TD
   Lv3Dsl["Lv.3 DSL liminika-dsl<br/>(std, 0 unsafe, 0 float, 0 ext deps, 1646 prod LOC)"]
   Lv3Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 5 audited ext deps, 6497 prod LOC)"]
   Lv3Adapter["Lv.3 Adapter liminika-adapter<br/>(std, 0 unsafe, 0 ext deps, 4089 prod LOC)"]
-  Lv3Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1854 prod LOC)"]
+  Lv3Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 1858 prod LOC)"]
   Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 3271 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
@@ -43,6 +43,6 @@ flowchart TD
 | Lv.3 DSL | `liminika-dsl` | `src/dsl` | 1646 | 0 | `std`, `0 unsafe`, `0 float` |
 | Lv.3 Host | `liminika-host` | `src/host` | 6497 | 5 | `std`, `0 unsafe` |
 | Lv.3 Adapter | `liminika-adapter` | `src/adapter` | 4089 | 0 | `std`, `0 unsafe` |
-| Lv.3 CLI | `liminika-cli` | `src/cli` | 1854 | 0 | `std`, `0 unsafe` |
+| Lv.3 CLI | `liminika-cli` | `src/cli` | 1858 | 0 | `std`, `0 unsafe` |
 | Tooling | `xtask` | `xtask` | 3271 | 0 | `std`, `0 unsafe` |
-| **Total** | **8 crates** | — | **25070** | — | Unidirectional DAG verified |
+| **Total** | **8 crates** | — | **25074** | — | Unidirectional DAG verified |

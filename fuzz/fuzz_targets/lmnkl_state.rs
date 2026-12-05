@@ -7,6 +7,11 @@ use libfuzzer_sys::fuzz_target;
 use liminika_host::{IntegrityPolicy, decode_lmnkl};
 
 fuzz_target!(|data: &[u8]| {
-    let _ = decode_lmnkl(data, IntegrityPolicy::AllowUnsigned);
-    let _ = decode_lmnkl(data, IntegrityPolicy::RequireContentHash);
+    let expected_crc = if data.len() >= 4 {
+        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+    } else {
+        0
+    };
+    let _ = decode_lmnkl(data, expected_crc, &IntegrityPolicy::AllowUnsigned);
+    let _ = decode_lmnkl(data, expected_crc, &IntegrityPolicy::RequireContentHash);
 });

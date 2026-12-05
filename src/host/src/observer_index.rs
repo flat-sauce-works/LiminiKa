@@ -253,7 +253,7 @@ impl ObserverIndex {
         } else {
             let claimed = self.claim_warm_slot(space_id);
             let mut fresh_slot = WarmObserverSlot::zeroed();
-            // Losslessly inherit frozen epoch(s) from Tier 1 for every previously recorded channel!
+            // Transfer frozen Tier 1 epoch(s) into Tier 2 for previously recorded channels.
             let mut prior_bits = prev_header.observer_mask;
             while prior_bits != 0 {
                 let ch = prior_bits.trailing_zeros() as usize;
