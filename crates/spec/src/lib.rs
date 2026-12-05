@@ -156,5 +156,13 @@ space root {}
 "#;
         let err3 = parse_and_validate_lmnk(bad_digest).unwrap_err();
         assert_eq!(err3.kind, SpecErrorKind::InvalidDigest);
+
+        for root_with_parent_port in [
+            "space root {\n    parent_port = ghost\n}\n",
+            "space root {\n    parent_port = 0\n}\n",
+        ] {
+            let err4 = parse_and_validate_lmnk(root_with_parent_port).unwrap_err();
+            assert_eq!(err4.kind, SpecErrorKind::InvalidStructure);
+        }
     }
 }

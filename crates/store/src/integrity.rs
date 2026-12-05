@@ -751,6 +751,11 @@ pub fn verify_archive_entries_integrity(
 
     for &(name, payload) in entries {
         if name == ARCHIVE_ENTRY_SHA256 {
+            if embedded_sha256.is_some() {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "duplicate archive integrity entry {name}"
+                )));
+            }
             let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {CONTENT_HASH_BYTES} bytes for {name}, got {}",
@@ -759,6 +764,11 @@ pub fn verify_archive_entries_integrity(
             })?;
             embedded_sha256 = Some(arr);
         } else if name == ARCHIVE_ENTRY_BLAKE3 {
+            if embedded_blake3.is_some() {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "duplicate archive integrity entry {name}"
+                )));
+            }
             let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {CONTENT_HASH_BYTES} bytes for {name}, got {}",
@@ -767,6 +777,11 @@ pub fn verify_archive_entries_integrity(
             })?;
             embedded_blake3 = Some(arr);
         } else if name == ARCHIVE_ENTRY_SIGNATURE {
+            if embedded_signature.is_some() {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "duplicate archive integrity entry {name}"
+                )));
+            }
             let arr: [u8; SIGNATURE_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {SIGNATURE_BYTES} bytes for {name}, got {}",
@@ -1044,5 +1059,41 @@ mod tests {
             VerifyingPublicKey::from_slice(&[0u8; 16]),
             Err(IntegrityError::InvalidKey(_))
         ));
+
+        // Duplicate archive integrity entries fail closed instead of silently overwriting.
+        let fake_hash = [0xAAu8; CONTENT_HASH_BYTES];
+        let fake_sig = [0xBBu8; SIGNATURE_BYTES];
+        for dup_entries in [
+            vec![
+                ("manifest.json", b"{}" as &[u8]),
+                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
+                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
+            ],
+            vec![
+                ("manifest.json", b"{}" as &[u8]),
+                (ARCHIVE_ENTRY_SHA256, &fake_hash[..]),
+                (ARCHIVE_ENTRY_SHA256, &fake_hash[..]),
+            ],
+            vec![
+                ("manifest.json", b"{}" as &[u8]),
+                (ARCHIVE_ENTRY_BLAKE3, &fake_hash[..]),
+                (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
+                (ARCHIVE_ENTRY_SIGNATURE, &fake_sig[..]),
+            ],
+        ] {
+            let err = verify_archive_entries_integrity(
+                &dup_entries,
+                &IntegrityPolicy::RequireContentHash,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    IntegrityError::MalformedPayload(ref m)
+                        if m.contains("duplicate archive integrity entry")
+                ),
+                "expected duplicate entry error, got {err:?}"
+            );
+        }
     }
 }

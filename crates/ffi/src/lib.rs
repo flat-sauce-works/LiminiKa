@@ -75,6 +75,37 @@ pub(crate) mod ptr_util {
         LMNK_ERR_ALIGNMENT, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LmnkStatus,
     };
 
+    /// Checks that `ptr` is non-null and properly aligned for `T` without forming a reference.
+    #[inline]
+    pub(crate) fn check_ptr_align<T>(ptr: *const T) -> Result<(), LmnkStatus> {
+        if ptr.is_null() {
+            return Err(LMNK_ERR_NULL_POINTER);
+        }
+        if !ptr.is_aligned() {
+            return Err(LMNK_ERR_ALIGNMENT);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when byte ranges `[a_addr, a_addr + a_bytes)` and
+    /// `[b_addr, b_addr + b_bytes)` overlap or overflow `usize`.
+    #[inline]
+    pub(crate) fn ranges_overlap(
+        a_addr: usize,
+        a_bytes: usize,
+        b_addr: usize,
+        b_bytes: usize,
+    ) -> bool {
+        if a_bytes == 0 || b_bytes == 0 {
+            return false;
+        }
+        let (Some(a_end), Some(b_end)) = (a_addr.checked_add(a_bytes), b_addr.checked_add(b_bytes))
+        else {
+            return true;
+        };
+        a_addr < b_end && b_addr < a_end
+    }
+
     /// Validates non-null and alignment on `ptr` before returning a shared reference.
     ///
     /// # Safety

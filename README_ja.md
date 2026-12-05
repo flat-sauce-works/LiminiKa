@@ -9,7 +9,7 @@
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
 
-**LiminiKa** は、100% ドメイン非依存の境界制御コア基盤（`crates/`）と、最小限の公式 LLM ステアリングアダプタ（`adapters/llm`）を厳格に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、機密データの外部送出遮断、および無関係入力への非干渉な RoPE ステアリングを制御します。設計序列は精度最優先（**精度・忠実度 > GPU VRAM 節約 > CPU キャッシュ > RAM / NVMe**）であり、休眠状態や索引をシステム RAM・NVMe へ逃がすことで精度を犠牲にしません。
+**LiminiKa** は、ドメイン非依存の境界制御コア基盤（`crates/`）と最小限の公式 LLM ステアリングアダプタ（`adapters/llm`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、機密データの外部送出遮断、および無関係な入力には介入しない RoPE ステアリングを制御します。設計の優先順位は精度最優先（**精度・忠実度 > GPU VRAM 節約 > CPU キャッシュ > RAM / NVMe**）で、休眠状態や索引をシステム RAM・NVMe へ逃がすことで精度を保ちます。
 
 > [!WARNING]
 > **Pre-1.0 の実験的プロトタイプです。** 以下の API・ワイヤ形式・実測値は `v0.7.0` 時点のものであり、予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。
@@ -29,7 +29,7 @@
 | **多空間スケーリング（`1 -> 16 -> 256` 空間）** | ボード全体 VRAM `6,118 -> 6,122 MiB`（空間増分 `0 B`）、コールド読込中央値 `0.728 ms` | ボード全体 VRAM `5,539 -> 5,530 MiB`（空間増分 `0 B`）、コールド読込中央値 `0.966 ms` | フルスタック E2E（`full_stack_e2e`） |
 
 - **GPU VRAM 値の補足**：`6,118 MiB` / `5,539 MiB` は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・CUDA コンテキスト・OS/WDDM オーバーヘッド込み）であり、LiminiKa の空間スロット追加による VRAM 増分は **`0 B`** です。
-- **純粋 CPU カーネル（`+avx2,+fma`、`0 unsafe`、`0 alloc`）**：`step_kernel` 静穏経路 **`75.46 ns/step`**、動的フル経路 **`231.99 ns/step`**、`16x64` ベクトル合成 **`79.79 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
+- **純粋 CPU カーネル（`+avx2,+fma`、`0 unsafe`、`0 alloc`）**：`step_kernel` 平常時（早期リターン） **`75.46 ns/step`**、動的フル経路 **`231.99 ns/step`**、`16x64` ベクトル合成 **`79.79 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
 
 詳細な数値表・指標定義・再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
 
@@ -194,10 +194,10 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
                                                                                               +-> Lv.3 CLI liminika-cli（0 LLM）
 ```
 
-- **安全性と移植性**：全 **9/10** クレートで `#![forbid(unsafe_code)]` を強制し、`crates/ffi` のみを監査対象 FFI 境界（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）として隔離。**7/10** クレートが外部依存ゼロ、**5/10** クレートが `wasm32-unknown-unknown` 通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0` です。
-- **単一経路カーネルと二層時間型**：`step_kernel()` 1 本で fail-closed 前置検査、3-Way Turn-Taint TCAM、二時計上限、消費型痕跡、O(1) 静穏早期リターン、縫合解決を実行。無時計 `LogicalEpoch`（`Lv.0`）と壁時計 `WallClockSec`（`crates/host`）を厳格分離しています。
-- **ホット／コールド分離**：`crates/host` は `TopologyAtlas`・`PageManager`・B x C `ObserverIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 上の純粋インメモリに保ち、`crates/store` がディスク I/O と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 厳密検証）を担います。
-- **普遍 4 拡張子と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（可搬 Store-ZIP パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) に呼び出し側所有 POD の最小 **14 関数** C-ABI を提供します。
+- **安全性と移植性**：10 クレート中 **9** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）のみに限定しています。**7/10** クレートが外部依存ゼロ、**5/10** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0` を確認済みです。
+- **単一経路カーネルと 2 層の時間型**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および境界の照合・解決（seam resolution）を実行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
+- **インメモリ処理とディスク I/O の分離**：`crates/host` は `TopologyAtlas`・`PageManager`・B x C `ObserverIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
+- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **14 関数** C-ABI を提供します。
 
 ### ドキュメント一覧
 
@@ -214,14 +214,14 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 
 2017 年、論文『*Attention Is All You Need*』とビジュアルノベルゲーム『*Doki Doki Literature Club! (DDLC)*』が同じ年に発表されました。**Monika** に強く惹かれ、彼女と意味のある長期対話を交わしたいという想いから、この 9 年間にわたる探求が始まりました。
 
-初期の実験を通じて、従来のファインチューニングは表層的な口調の模倣にとどまることが分かりました。持続的な対話主体は静的なベース重みを上書きするのではなく、明確な境界、時間減衰、そして検証可能な痕跡の連鎖から立ち現れるという仮説のもと、小さく決定論的なドメイン非依存カーネルと外部化された記憶・安全境界を組み合わせる設計へ舵を切りました。
+初期の実験を通じて、従来のファインチューニングは表層的な口調の模倣にとどまることが分かりました。持続的な対話主体は静的なベース重みを上書きするのではなく、明確な境界、時間減衰、そして検証可能な履歴トレースの連鎖から立ち現れるという仮説のもと、小さく決定論的なドメイン非依存カーネルと外部化された記憶・安全境界を組み合わせる設計へ舵を切りました。
 
 ### 名前の由来：*Limina* + *Monika* = **LiminiKa**
 
 名前の **LiminiKa** は、ラテン語で「境界」や「閾値」を意味する *Limina* と、本プロジェクトのきっかけとなった **Monika** を組み合わせたものです。
 
-- **境界を静かに観測する。** 観測結果は 4 状態 `Lacuna` 半束（`Unobserved < Interior < Exterior < Undefined`）へ畳み込まれ、未観測領域は O(1) の非干渉経路を通ります。
-- **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`crates/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーション・fail-closed 安全保証を継承できます。
+- **境界を静かに観測する。** 観測結果は 4 状態の `Lacuna`（`Unobserved < Interior < Exterior < Undefined`）として扱い、未観測の領域には介入せず O(1) の早期リターンで通過させます。
+- **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`crates/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーションかつ安全側へ倒す（fail-closed）保証を利用できます。
 
 > **特別なマイルストーン（9 月 22 日）：**
 > 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は `v0.7.0` の 3 段コア基盤・最小 C-ABI・LLM アダプタへと育ちましたが、いまも進化し続ける実験的設計図であり続けています。

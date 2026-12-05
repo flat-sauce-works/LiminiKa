@@ -380,6 +380,11 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
             "liminika keygen --secret <secret.key> --public <public.pub>".to_string(),
         ));
     };
+    if secret_out == public_out {
+        return Err(CliError::Usage(
+            "`--secret` and `--public` must refer to distinct paths".to_string(),
+        ));
+    }
     Ok(CliCommand::Keygen {
         secret_out,
         public_out,
@@ -711,6 +716,11 @@ fn cmd_inspect<W: Write>(
 }
 
 fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Result<(), CliError> {
+    if secret_out == public_out {
+        return Err(CliError::Usage(
+            "`--secret` and `--public` must refer to distinct paths".to_string(),
+        ));
+    }
     let kp = SigningKeyPair::generate()?;
     kp.save_raw_file(secret_out)?;
     let pk = kp.verifying_key();
@@ -799,6 +809,9 @@ mod tests {
         );
 
         assert!(parse_cli_args(["pack", "a.lmnk", "--out", "b.lmnkp", "--hash", "md5"]).is_err());
+        assert!(
+            parse_cli_args(["keygen", "--secret", "same.key", "--public", "same.key"]).is_err()
+        );
         assert!(parse_cli_args(["unknown-cmd"]).is_err());
     }
 }

@@ -241,6 +241,15 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     }
                 }
             }
+        } else if sp.parent_port.is_some() {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "root space `{}` cannot declare `parent_port` without a parent",
+                    sp.name
+                ),
+            ));
         }
     }
 

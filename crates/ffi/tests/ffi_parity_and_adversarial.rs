@@ -804,10 +804,24 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         LMNK_ERR_VERSION_MISMATCH
     );
 
-    // LOCAL | PORTABLE_PACKAGE -> LMNK_ERR_LOCAL_CONTAMINATION.
+    // LOCAL | PORTABLE_PACKAGE -> LMNK_ERR_LOCAL_CONTAMINATION (even with small output buffer).
     wp.container_flags = CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_PORTABLE_PACKAGE;
     assert_eq!(
-        // SAFETY: Testing local/portable double hard-reject.
+        // SAFETY: Testing local/portable double hard-reject before buffer-size check.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                1,
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut written,
+            )
+        },
+        LMNK_ERR_LOCAL_CONTAMINATION
+    );
+    assert_eq!(
+        // SAFETY: Testing local/portable double hard-reject with ample output buffer.
         unsafe {
             lmnk_container_write(
                 &wp,
@@ -819,6 +833,121 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
             )
         },
         LMNK_ERR_LOCAL_CONTAMINATION
+    );
+
+    // Unknown container_flags bit -> LMNK_ERR_INVALID_ARGUMENT (even with small output buffer).
+    wp.container_flags = 1u32 << 31;
+    assert_eq!(
+        // SAFETY: Testing unknown container flag rejection before buffer-size check.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                inputs.as_ptr(),
+                1,
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut written,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Overlapping `out_buf` and section payload -> LMNK_ERR_INVALID_ARGUMENT without aliasing UB.
+    wp.container_flags = CONTAINER_FLAG_SNAPSHOT;
+    let mut alias_buf = [0xABu8; 256];
+    let alias_base = alias_buf.as_mut_ptr();
+    let alias_input = LmnkSectionInput {
+        payload: alias_base.wrapping_add(16).cast_const(),
+        payload_len: 32,
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        reserved: 0,
+    };
+    assert_eq!(
+        // SAFETY: `alias_input.payload` intentionally aliases `alias_buf`; FFI rejects before
+        // forming `&mut` references.
+        unsafe {
+            lmnk_container_write(
+                &wp,
+                &alias_input,
+                1,
+                alias_base,
+                alias_buf.len(),
+                &mut written,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Overlapping `bytes` and `report_out`/`view_out` -> LMNK_ERR_INVALID_ARGUMENT without UB.
+    let mut rep_alias = LmnkContainerVerifyReport {
+        struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
+        ..Default::default()
+    };
+    let rep_mut = ptr::from_mut(&mut rep_alias);
+    let rep_bytes_ptr = rep_mut.cast::<u8>().cast_const();
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection before forming `&mut`.
+        unsafe {
+            lmnk_container_verify(
+                rep_bytes_ptr,
+                size_of::<LmnkContainerVerifyReport>(),
+                rep_mut,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    let mut view_alias = LmnkContainerSectionView {
+        struct_size: size_of::<LmnkContainerSectionView>() as u32,
+        kind: 0,
+        flags: 0,
+        offset: 0,
+        length: 0,
+        payload_crc32: 0,
+        reserved: 0,
+        payload_ptr: ptr::null(),
+        payload_len: 0,
+    };
+    let view_mut = ptr::from_mut(&mut view_alias);
+    let view_bytes_ptr = view_mut.cast::<u8>().cast_const();
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection before forming `&mut`.
+        unsafe {
+            lmnk_container_find_section(
+                view_bytes_ptr,
+                size_of::<LmnkContainerSectionView>(),
+                SECTION_KIND_KERNEL_STATE,
+                view_mut,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Overlapping `slots_16x64` and `out` in composer -> LMNK_ERR_INVALID_ARGUMENT without UB.
+    let mut comp_alias = ComposedVector64::zeroed();
+    let comp_mut = ptr::from_mut(&mut comp_alias);
+    let comp_slots_ptr = comp_mut.cast::<i8>().cast_const();
+    let comp_params = LmnkComposeSlotsParams {
+        struct_size: size_of::<LmnkComposeSlotsParams>() as u32,
+        weights_q7: [1; SLOT_COUNT],
+        source_mask: 1,
+        pull_mask: 1,
+        reject_mask: 0,
+        slot_count: 1,
+        global_scale_q7: 64,
+        reserved: [0; 4],
+    };
+    assert_eq!(
+        // SAFETY: Testing fail-closed overlap rejection before forming `&mut`.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(
+                comp_slots_ptr,
+                size_of::<ComposedVector64>(),
+                &comp_params,
+                comp_mut,
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
     );
 
     // Verify alignment constants are powers of two.

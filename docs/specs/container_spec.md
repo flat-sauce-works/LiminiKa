@@ -89,7 +89,7 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
 - **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
-- **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.lmnk_asset` (64 B-aligned `PORTABLE_PACKAGE | IMMUTABLE` containers), `integrity.blake3` (default) or `integrity.sha256`, and optional `signature.ed25519`.
+- **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.bin` (64 B-aligned `PORTABLE_PACKAGE | IMMUTABLE` containers), `integrity.blake3` (default) or `integrity.sha256`, and optional `signature.ed25519`.
 - **Triple Hard-Reject Border Wall** (enforced on both packing and loading):
   1. **Extension wall**: Rejects any `.lmnkl` entry name (case-insensitive).
   2. **Binary content wall**: Inspects every entry beginning with `"LMNK"` magic regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.

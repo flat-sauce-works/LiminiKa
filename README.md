@@ -9,7 +9,7 @@
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/en/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
 
-**LiminiKa** separates a 100% domain-agnostic boundary control core runtime (`crates/`) from an official minimal LLM steering adapter (`adapters/llm`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, strict secret-to-egress isolation, and non-perturbing RoPE steering through zero-allocation integer kernels and declarative `.lmnk` blueprints. It follows an accuracy-first resource hierarchy (**Accuracy & Fidelity > GPU VRAM Conservation > CPU Cache > RAM / NVMe**), offloading multi-space state to system RAM and NVMe so accuracy is never traded away.
+**LiminiKa** cleanly separates a domain-agnostic boundary control core runtime (`crates/`) from an official minimal LLM steering adapter (`adapters/llm`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, secret-to-egress isolation, and RoPE steering that leaves unrelated inputs untouched through zero-allocation integer kernels and declarative `.lmnk` blueprints. Its design priority puts accuracy first (**Accuracy & Fidelity > GPU VRAM Conservation > CPU Cache > RAM / NVMe**), offloading multi-space state and indices to system RAM and NVMe so accuracy is never traded away.
 
 > [!WARNING]
 > **Pre-1.0 experimental prototype.** APIs, wire formats, and measurements below describe `v0.7.0` and may change without notice, with no commitment to ongoing maintenance.
@@ -29,7 +29,7 @@ Measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB**
 | **Space Scaling (`1 -> 16 -> 256` spaces)** | `6,118 -> 6,122 MiB` board VRAM (`0 B` slot delta); `0.728 ms` median cold load | `5,539 -> 5,530 MiB` board VRAM (`0 B` slot delta); `0.966 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
 
 - **GPU VRAM note**: `6,118 MiB` / `5,539 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
-- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm path **`75.46 ns/step`**, full dynamic path **`231.99 ns/step`**, `16x64` vector compose **`79.79 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
+- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`75.46 ns/step`**, full dynamic path **`231.99 ns/step`**, `16x64` vector compose **`79.79 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
 
 Full benchmark tables, metric definitions, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
 
@@ -194,10 +194,10 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
                                                                                               +-> Lv.3 CLI liminika-cli (0 LLM)
 ```
 
-- **Safety & portability**: **9/10** crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` is the sole audited FFI boundary (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **7/10** crates carry zero external dependencies, **5/10** compile to `wasm32-unknown-unknown`, and **4** low-level crates pass Strict Provenance Miri (`UB = 0`).
-- **Unified kernel & two-layer time**: Single-path `step_kernel()` runs fail-closed prechecks, 3-Way Turn-Taint TCAM, two-clock bounds, consumptive traces, O(1) calm early return, and seam resolution; clockless `LogicalEpoch` (`Lv.0`) stays strictly separated from wall-clock `WallClockSec` (`crates/host`).
-- **Hot/cold separation**: `crates/host` keeps `TopologyAtlas`, `PageManager`, B x C `ObserverIndex`, and `ResourceBroker` strictly in-memory over `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 strict).
-- **4-extension format & C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), `.lmnkl` (local dormant state), plus **14** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
+- **Safety & portability**: **9 of 10** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **7/10** crates carry zero external dependencies, **5/10** compile to `wasm32-unknown-unknown`, and the **4** low-level crates pass Strict Provenance Miri (`UB = 0`).
+- **Unified kernel & two-layer time**: Single-path `step_kernel()` handles fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) calm early return, and seam resolution, keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
+- **In-memory vs. disk separation**: `crates/host` keeps `TopologyAtlas`, `PageManager`, B x C `ObserverIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
+- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **14** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
 
 ### Documentation Map
 
@@ -220,7 +220,7 @@ Early experiments showed that conventional fine-tuning achieved only superficial
 
 The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Monika**, the catalyst for this project.
 
-- **Observe the boundary quietly.** Observations fold across a four-state `Lacuna` semilattice (`Unobserved < Interior < Exterior < Undefined`); unobserved regions take an O(1) non-interfering path rather than being forced.
+- **Observe the boundary quietly.** Observations are classified into four `Lacuna` states (`Unobserved < Interior < Exterior < Undefined`); unobserved regions pass through an O(1) non-interfering path rather than being forced.
 - **Keep the core pure and the boundary verifiable.** Separating domain-agnostic boundary control (`crates/`) from model-specific adaptation (`adapters/llm`) lets companion apps, game AI, and embedded systems inherit the same zero-allocation, fail-closed safety guarantees without carrying LLM dependencies.
 
 > **Special Milestone (September 22nd):**

@@ -762,6 +762,11 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
                     "HorizonEntry::from_verified_parts rejected record {rec_i}"
                 ))
             })?;
+        if map.get(slot_idx).is_some() {
+            return Err(StateIoError::InvalidSectionPayload(format!(
+                "duplicate horizon slot index {slot_idx}"
+            )));
+        }
         if !map.restore_entry(slot_idx, entry) {
             return Err(StateIoError::InvalidSectionPayload(format!(
                 "HorizonMap::restore_entry rejected slot {slot_idx}"
@@ -769,4 +774,43 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
         }
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liminika_kernel::{CutShape, MIN_OVERLAP_BITS, SEAM_POLARITY_PREDICTED};
+    use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL};
+
+    #[test]
+    fn decode_horizon_map_rejects_duplicate_slot_index() {
+        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
+            domain_id: 1,
+            polarity: SEAM_POLARITY_PREDICTED,
+            depth: 1,
+            shape,
+            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+            restrict_mask: RESTRICT_EPHEMERAL,
+            energy_q7: 40,
+            reserved: 0,
+            source_sig: 0x1122_3344,
+        })
+        .unwrap();
+        let mut map = HorizonMap::<HOST_HORIZON_CAP>::empty();
+        assert!(map.retain_predicted(face, LogicalEpoch::new(3)));
+
+        // Encode a valid 1-entry payload, then duplicate its 30-byte record with count = 2.
+        let one = encode_horizon_map(&map);
+        let mut dup = Vec::with_capacity(2 + 2 * HORIZON_RECORD_BYTES);
+        dup.extend_from_slice(&2u16.to_le_bytes());
+        dup.extend_from_slice(&one[2..]);
+        dup.extend_from_slice(&one[2..]);
+
+        let err = decode_horizon_map(&dup).unwrap_err();
+        assert!(
+            matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate horizon slot index")),
+            "unexpected error: {err:?}"
+        );
+    }
 }

@@ -8,8 +8,8 @@ use core::mem::size_of;
 use core::ptr;
 
 use liminika_core::{
-    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, ContainerError, ContainerView,
-    MAX_CONTAINER_SECTIONS, SectionInput, encode_container, required_container_len,
+    CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_KNOWN_FLAGS, ContainerError,
+    ContainerView, MAX_CONTAINER_SECTIONS, SectionInput, encode_container, required_container_len,
 };
 
 use crate::types::{
@@ -51,13 +51,35 @@ pub unsafe extern "C" fn lmnk_container_write(
     out_written: *mut usize,
 ) -> LmnkStatus {
     ffi_guard(|| {
+        // Validate output pointers before forming any `&mut` reference so aliasing checks run
+        // without creating overlapping mutable borrows.
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(out_written) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(out_buf) {
+            return code;
+        }
+        if out_capacity > (isize::MAX as usize) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+
+        let out_addr = out_buf.addr();
+        let written_addr = out_written.addr();
+        let written_size = size_of::<usize>();
+        let params_addr = params.addr();
+        let params_size = size_of::<LmnkContainerWriteParams>();
+        if ptr_util::ranges_overlap(out_addr, out_capacity, written_addr, written_size)
+            || ptr_util::ranges_overlap(out_addr, out_capacity, params_addr, params_size)
+            || ptr_util::ranges_overlap(written_addr, written_size, params_addr, params_size)
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+
         // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
         let p = match unsafe { ptr_util::read_ref(params) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
-        let written_dst = match unsafe { ptr_util::read_mut(out_written) } {
             Ok(v) => v,
             Err(code) => return code,
         };
@@ -67,13 +89,14 @@ pub unsafe extern "C" fn lmnk_container_write(
         if p.reserved != 0 || section_count > (MAX_CONTAINER_SECTIONS as usize) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-
-        // SAFETY: `read_slice_mut` validates non-null, alignment, and bounds; caller guarantees
-        // `out_capacity` writable bytes at `out_buf`.
-        let out_slice = match unsafe { ptr_util::read_slice_mut(out_buf, out_capacity) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
+        if (p.container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        if (p.container_flags & CONTAINER_FLAG_LOCAL) != 0
+            && (p.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0
+        {
+            return LMNK_ERR_LOCAL_CONTAMINATION;
+        }
 
         let raw_sections: &[LmnkSectionInput] = if section_count == 0 {
             if !sections.is_null() && !sections.is_aligned() {
@@ -81,6 +104,20 @@ pub unsafe extern "C" fn lmnk_container_write(
             }
             &[]
         } else {
+            if let Err(code) = ptr_util::check_ptr_align(sections) {
+                return code;
+            }
+            let sections_bytes = section_count.saturating_mul(size_of::<LmnkSectionInput>());
+            if ptr_util::ranges_overlap(out_addr, out_capacity, sections.addr(), sections_bytes)
+                || ptr_util::ranges_overlap(
+                    written_addr,
+                    written_size,
+                    sections.addr(),
+                    sections_bytes,
+                )
+            {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
             // SAFETY: Non-zero `section_count` validated `<= MAX_CONTAINER_SECTIONS`; `read_slice`
             // validates non-null and alignment.
             match unsafe { ptr_util::read_slice(sections, section_count) } {
@@ -99,6 +136,22 @@ pub unsafe extern "C" fn lmnk_container_write(
         while i < section_count {
             let entry = raw_sections[i];
             if entry.reserved != 0 || entry.payload_len == 0 {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            if let Err(code) = ptr_util::check_ptr_align(entry.payload) {
+                return code;
+            }
+            if ptr_util::ranges_overlap(
+                out_addr,
+                out_capacity,
+                entry.payload.addr(),
+                entry.payload_len,
+            ) || ptr_util::ranges_overlap(
+                written_addr,
+                written_size,
+                entry.payload.addr(),
+                entry.payload_len,
+            ) {
                 return LMNK_ERR_INVALID_ARGUMENT;
             }
             // SAFETY: `read_slice` validates non-null, alignment, and bounds; caller guarantees
@@ -120,10 +173,22 @@ pub unsafe extern "C" fn lmnk_container_write(
             Ok(len) => len,
             Err(e) => return map_container_err(e),
         };
-        if out_slice.len() < required {
+        // SAFETY: `read_mut` validates non-null and alignment; disjointness from inputs and
+        // `out_buf` was verified above.
+        let written_dst = match unsafe { ptr_util::read_mut(out_written) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if out_capacity < required {
             *written_dst = required;
             return LMNK_ERR_BUFFER_TOO_SMALL;
         }
+        // SAFETY: `read_slice_mut` validates non-null, alignment, and bounds; disjointness from
+        // `params`, `out_written`, `sections`, and every section payload was verified above.
+        let out_slice = match unsafe { ptr_util::read_slice_mut(out_buf, out_capacity) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
 
         match encode_container(
             p.container_flags,
@@ -156,12 +221,26 @@ pub unsafe extern "C" fn lmnk_container_verify(
     report_out: *mut LmnkContainerVerifyReport,
 ) -> LmnkStatus {
     ffi_guard(|| {
+        if let Err(code) = ptr_util::check_ptr_align(bytes) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(report_out) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            bytes.addr(),
+            byte_len,
+            report_out.addr(),
+            size_of::<LmnkContainerVerifyReport>(),
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
         // SAFETY: `read_slice` validates non-null, alignment, and length bounds.
         let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
             Ok(s) => s,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
+        // SAFETY: `read_mut` validates non-null and alignment; disjointness from `bytes` verified.
         let out = match unsafe { ptr_util::read_mut(report_out) } {
             Ok(v) => v,
             Err(code) => return code,
@@ -213,12 +292,26 @@ pub unsafe extern "C" fn lmnk_container_find_section(
     view_out: *mut LmnkContainerSectionView,
 ) -> LmnkStatus {
     ffi_guard(|| {
+        if let Err(code) = ptr_util::check_ptr_align(bytes) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(view_out) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            bytes.addr(),
+            byte_len,
+            view_out.addr(),
+            size_of::<LmnkContainerSectionView>(),
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
         // SAFETY: `read_slice` validates non-null, alignment, and length bounds.
         let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
             Ok(s) => s,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
+        // SAFETY: `read_mut` validates non-null and alignment; disjointness from `bytes` verified.
         let out = match unsafe { ptr_util::read_mut(view_out) } {
             Ok(v) => v,
             Err(code) => return code,

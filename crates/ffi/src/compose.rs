@@ -3,6 +3,8 @@
 
 //! Category 3: Non-saturating 16-slot x 64-element signed vector composer FFI export.
 
+use core::mem::size_of;
+
 use liminika_core::{
     ComposeRequest, ComposedVector64, SLOT_COUNT, VECTOR_LEN, compose_signed_slots_16x64,
 };
@@ -32,12 +34,34 @@ pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
     out: *mut ComposedVector64,
 ) -> LmnkStatus {
     ffi_guard(|| {
+        if let Err(code) = ptr_util::check_ptr_align(params) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(out) {
+            return code;
+        }
+        if let Err(code) = ptr_util::check_ptr_align(slots_16x64) {
+            return code;
+        }
+        if ptr_util::ranges_overlap(
+            out.addr(),
+            size_of::<ComposedVector64>(),
+            params.addr(),
+            size_of::<LmnkComposeSlotsParams>(),
+        ) || ptr_util::ranges_overlap(
+            out.addr(),
+            size_of::<ComposedVector64>(),
+            slots_16x64.addr(),
+            slots_len,
+        ) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
         // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: `read_mut` validates non-null and alignment; caller guarantees exclusive storage.
+        // SAFETY: `read_mut` validates non-null and alignment; disjointness from inputs verified.
         let dst = match unsafe { ptr_util::read_mut(out) } {
             Ok(v) => v,
             Err(code) => return code,
