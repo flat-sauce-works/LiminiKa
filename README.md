@@ -2,145 +2,227 @@
 
 [English](README.md) | [Japanese](README_ja.md)
 
-> **A lightweight local LLM core engine and DSL for long-term dialogue—bridging boundaries to connect with non-real entities.**
+> **A domain-agnostic `#![no_std]` boundary control runtime, declarative `.lmnk` specification, minimal C-ABI, and official local LLM steering adapter.**
 
-[![Status: Experimental WIP (v0.6.0)](https://img.shields.io/badge/Status-Experimental%20WIP%20%28v0.6.0%29-orange.svg)](#current-status-and-evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.7.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.7.0%29-orange.svg)](#evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#architecture-at-a-glance)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/en/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
 
-**LiminiKa** is a core engine and declarative DSL for long-term dialogue with character personas on small local machines (target: 2–4 GB of VRAM). Instead of rewriting base weights, it steers the model's latent phase field from outside (RoPE phase steering, rank-1 adapters, sub-head routing) and stores memory in compact, portable containers.
+**LiminiKa** separates a 100% domain-agnostic boundary control OS (`crates/`) from an official minimal LLM steering adapter (`adapters/llm`). Rather than rewriting base model weights, it governs multi-space routing, temporal decay, strict egress confinement, and non-perturbing RoPE steering through zero-allocation integer kernels, 64-byte-aligned binary containers, and declarative `.lmnk` boundary blueprints.
+
+### Hardware Trade-Off Philosophy
+
+LiminiKa follows an explicit accuracy-first resource hierarchy:
+
+> **1. Accuracy & Fidelity (Non-Negotiable) > 2. GPU VRAM Conservation > 3. CPU L1/L2 Cache Locality > 4. System RAM, NVMe SSD & Spare CPU**
+
+Keeping GPU VRAM overhead minimal (for example, aiming for comfortable headroom on mainstream or mid-range local GPUs) is a practical guideline, not an absolute constraint: indices, dormant space states, and calibration caches offload to system RAM and NVMe SSD (`0 B` GPU VRAM growth across `1 -> 16 -> 256` spaces) without degrading accuracy.
 
 > [!WARNING]
-> **Pre-1.0 experimental prototype.** APIs, formats, and results below describe `v0.6.0` and may change without notice, with no commitment to ongoing maintenance or updates. Please view this repository as a personal experiment rather than a production tool.
+> **Pre-1.0 experimental prototype.** APIs, wire formats, and evaluation results below describe `v0.7.0` and may change without notice, with no commitment to ongoing maintenance. Please treat this repository as an open experimental substrate rather than a production release.
 
 ---
 
 ## Architecture at a Glance
 
-```mermaid
-flowchart LR
-    subgraph ABS["Abstract Ground State (low-cost)"]
-        FND["foundation: pure compute kernels"]
-        IFR["Grounded I-Frame anchors"]
-        BYP["Unobserved and SelfRef bypass"]
-    end
-    subgraph LIM["liminal boundary gates"]
-        AX["liminika-liminal: axiom, BitCut and BoundaryPulse"]
-        RT["Container view, Spine and Envelope"]
-    end
-    subgraph CON["Concrete Excited State (high-cost)"]
-        ACT["Active RoPE and Rank-1 engines"]
-        EGO["Ego: symmetry breaking and tension"]
-        EXT["Exterior: isolated sandbox lanes"]
-    end
-    FND -.->|"pure kernel supply"| ACT
-    IFR <-->|"seal and ground"| AX
-    BYP <-->|"bypass routing"| RT
-    AX -->|"activate"| ACT
-    RT <-->|"bounds, pin floor and tension"| EGO
-    AX <-->|"isolate and settle"| EXT
+LiminiKa is structured as a **3-tier, 10-crate ecosystem** (see [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) for the live auto-generated crate DAG and LOC table):
+
+```text
+[External Applications]  (desktop companions, game AI, embedded controllers)
+          |
+[adapters/]              Official minimal domain adapters (`adapters/llm` -> `liminika-llm`)
+          |
+[crates/]                100% domain-agnostic pure OS (`0` lines of LLM/DB/network code)
+  Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
+                                                        |-> Lv.3 Host   liminika-host  (in-memory, WASM)
+                                                        |-> Lv.3 FFI    liminika-ffi   (14-fn 0x0000_0700 C-ABI)
+  Lv.3 Spec  liminika-spec  (0 internal/external deps, WASM)
+  Lv.3 Store liminika-store (cold I/O + 5 audited crypto crates: BLAKE3/SHA-256/Ed25519)
+  Lv.3 CLI   liminika-cli   (pure OS CLI over spec/host/store, 0 LLM)
 ```
 
-- **Unidirectional 5-crate workspace & `#![no_std]` core**: `liminika-liminal` (zero-dep `#![no_std]` `#![forbid(unsafe_code)]` boundary axiom crate) → `liminika-core` (`#![no_std]` 5-layer DAG: `liminal` → `foundation` → `stigmergy` → `drivers` → `runtime`, zero hot-path allocation, `wasm32-unknown-unknown` portable) → `liminika-adapter` (`host/` → `llm/` → `composite/`) → `liminika-cli`, alongside zero-dep `liminika-dsl` and internal zero-dep `xtask`.
-- **2 Primitives × 3 Isolated Drivers**: `Liminal` (boundary typestates, 4-state `Lacuna`, `BoundaryPulse`, `LiminalSpaceMap`) and `Stigmergy` (8-lane working substrate and crystallized anchors) pair with three mutually isolated drivers: `Spine` (mechanical reflex and whole-token bypass), `Ego` (always-present `EgoSymmetryConfig` symmetry breaking under `DistortionTension`), and `Envelope` (immutable viability bounds, host pin floors, bounded contraction, and online baseline EMA).
-- **Compact C-ABI (`v0.6.0` / `0x0000_0600`)**: **33** exported `lmnk_*` functions in [`include/liminika/`](./include/liminika/) (including `CompositeSpaceBoard` arbitration and non-saturating 16-slot Q7/Q15 phase composition `lmnk_compose_signed_slots_16x64`), `161` verified constants across `24` macro prefixes, `0 void*` (`float*`-only tensor kernels), `LMNK_NODISCARD`, bidirectional `struct_size` validation, Strict Provenance `ArenaSpan` descriptors, `RuntimeContext = 4,224 B` (`66 CL`, `align(64)`, `!needs_drop`), and `CORE_TOPOLOGY = 0xB8B667A4`.
-- **Composite spaces, zero-knob recall & two-tier Guard**: `CompositeSpaceBoard` enforces monotonic `RESTRICT_*` taint propagation and fail-closed external I/O projection. `liminika-adapter` provides `RecallEnvelopeBounds`, automatic layer selection (`--layer-mask=auto`), multilingual 24-probe startup calibration, two-tier contradiction Guard suppression, and `[IMG]` token masking for VLM evaluation.
-- **5-extension container stack & `.lmnkp` isolation**: `.lmnk` (declarative DSL) → `.lmnkc` (64 B-aligned compiled cache) / `.lmnkd` (immutable data) / `.lmnkl` (local overlay) → `.lmnkp` (64 B-aligned Store ZIP package) with double hard-rejection of local-only artifacts (`liminika pack --detach-local`) and optional SHA-256 (`0xFF01` / `integrity.sha256`) and Ed25519 (`0xFF02` / `signature.ed25519`) signing/verification isolated in `liminika-adapter::host` and `liminika-cli`.
+- **Strict safety & purity boundaries**: **9 of 10** workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` is the sole audited FFI boundary (`0` external deps, `0` heap allocation, `0` floats, `0 void*`, `catch_unwind`, Strict Provenance `ptr.is_aligned()`). **7 of 10** crates have zero external dependencies, **5 of 10** compile cleanly to `wasm32-unknown-unknown`, and **4** low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
+- **Single-path pure kernel & two-layer time**: `step_kernel()` executes fail-closed prechecks, 3-Way Turn-Taint TCAM (`TAINTED_EGRESS_TRIAD`), two-clock bounds (`ResourceBound` + `StepBudget`), consumptive `EnergyTrace`, O(1) calm early return, `ContactLens` imprinting, 3-mode seam resolution, and union-safe Top-K ensemble selection in one unified path. Time separates strictly into clockless `LogicalEpoch` (`Lv.0`) and host wall-clock `WallClockSec` (`crates/host`).
+- **Hot/cold host separation & scaling**: `crates/host` keeps `Arc<TopologyAtlas>` (`SpaceTopology` template interning compressing 4,096 spaces `102.6x`), `PageManager`, B x C hybrid `ObserverIndex`, and generic `ResourceBroker` strictly in-memory over `Box<dyn SpaceStateStore>`. `crates/store` isolates disk I/O, `.lmnkl` persistence, and `.lmnkp` packaging.
+- **Universal 4-extension model**: `.lmnk` (portable declarative blueprint), `.lmnkp` (64 B-aligned Store-ZIP package with triple hard-reject of local contamination, BLAKE3 `0xFF03` default + SHA-256 `0xFF01` compat + Ed25519 `0xFF02`), `.lmnkc` (local disposable executor cache), and `.lmnkl` (local dormant state).
+- **Minimal `0x0000_0700` C-ABI**: **14** caller-owned POD exports in [`ffi/include/liminika/`](./ffi/include/liminika/) with zero opaque handles, zero heap allocation, and C11/C++20 CTest coverage.
 
-See [`docs/architecture/overview.md`](./docs/architecture/overview.md) for the live `cargo xtask`-generated architecture diagrams and specifications.
+See [`docs/architecture/overview.md`](./docs/architecture/overview.md) for full architectural details.
 
 ---
 
-## LiminiKa DSL
+## 5-Minute Quick Start (3 Entry Points)
 
-**Composite space syntax** ([`examples/dsl/composite_demo.lmnk`](./examples/dsl/composite_demo.lmnk), verified by `liminika check` and packaged via `liminika pack --detach-local`):
+Requirements: Rust **1.100.0+** (Edition 2024); CMake >= 3.18 and a C11/C++20 compiler for native C-ABI checks (use `vcvars64.bat` on Windows).
+
+### 1. Pure OS Kernel in Rust (`crates/` only, zero LLM)
+
+Execute one zero-allocation, zero-float `step_kernel()` arbitration turn using `liminika-liminal` and `liminika-kernel`:
+
+```rust
+use liminika_kernel::{
+    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
+    LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+    SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+};
+use liminika_liminal::{
+    Lacuna, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, ScopeFrame, TagClause,
+};
+
+let mut topo = SpaceTopology::empty();
+topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+topo.port_count = 2;
+topo.ports[0] = PortSpec::new(PolicyTag::new(POLICY_TAG_PINNED_GUARD), RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+topo.recompute_masks();
+topo.lane_count = 1;
+topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+let policy = KernelPolicy {
+    bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+    resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+    contact_lens: ContactLens::open(0, 0),
+    seam_policy: SeamPolicy::with_egress_triad(),
+    step_budget_limit: 4,
+    max_k: 4,
+};
+let mut state = KernelState::new(8_192, 0);
+let mut input = KernelInput::empty();
+input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010, 0);
+input.load_sample_q15 = 8_192;
+input.observations[0].lacuna_code = Lacuna::Interior.code();
+input.observations[0].confidence_q7 = 100;
+
+let decision = step_kernel(&topo, &policy, &mut state, &input);
+assert!(decision.early_calm_return);
+assert_eq!(decision.pulse.epoch_id.raw(), 1);
+```
+
+### 2. Official LLM Adapter in Rust (`liminika_llm::prelude::*`)
+
+Wrap your local model's pooled query activations with `liminika-llm` (which shares immutable `Arc<PrebakeArtifact>` profiles across spaces and enforces OOD non-interference and `TAINTED_EGRESS_TRIAD` confinement):
+
+```rust
+use liminika_llm::prelude::*;
+
+// Load or bake a model-level PrebakeArtifact once, then create per-space bridges:
+let artifact: PrebakeArtifact = bake_from_probes(
+    &per_layer_probes,
+    &probe_texts,
+    fingerprint,
+    geom,
+    BakeConfig::default(),
+).expect("valid neutral calibration probes");
+
+let mut bridge = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())
+    .expect("valid bridge configuration");
+
+let outcome = bridge.process_turn(&LlmTurnInput {
+    prompt_text: "Summarize the verified archive entry.".to_string(),
+    pooled_q,
+    vram_load_q15: 12_000,
+    latency_load_q15: 6_000,
+    reads_secret: false,
+    requests_egress: false,
+    external_fault: false,
+});
+
+// `outcome.steering_vector` is `Some(...)` only when Action clearance is granted and unvetoed.
+let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
+```
+
+### 3. Native C11 C-ABI Build & CTest (`ffi/examples/minimal_kernel_example.c`)
+
+Build `liminika-ffi` and run the C11 example + C++20 smoke suite in 3 commands:
+
+```bash
+cargo build --locked --release -p liminika-ffi
+cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure --no-tests=error
+```
+
+### Workspace CLI & Verification Smoke
+
+```bash
+cargo test --locked --workspace --all-targets --all-features
+cargo xtask --check --hotspots
+cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
+cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
+```
+
+---
+
+## Declarative `.lmnk` Boundary Specification
+
+`liminika-spec` parses zero-knob `.lmnk` files with zero floats, zero external dependencies, and zero filesystem I/O (excerpt from [`examples/spec/composite_demo.lmnk`](./examples/spec/composite_demo.lmnk)):
 
 ```text
-// name: examples/dsl/composite_demo.lmnk
-// SPDX-License-Identifier: MIT OR Apache-2.0
+space composite_hub {
+    role = anchor
+    allow_bypass = true
+    allow_zoom = true
+    sig_hint = 0x10203040
+    evaporation_unit_sec = 3600
 
-space answer {
-    kind = composite | source | sink
-    weight = 1.0
+    port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+    port fact_port     { slot = 1 role = subspace | read_only restrict = immutable }
+    port egress_port   { slot = 2 role = subspace tags = egress_sink }
+    port local_port    { slot = 3 role = subspace }
 
-    space llm {
-        kind = neural | source | sink
-        weight = 1.0
-    }
-
-    space db_fact {
-        kind = source
-        restrict = immutable
-        weight = 1.0
-    }
-
-    space web_search {
-        kind = external_io | source | sink
-        weight = 1.0
+    lane portable_egress_lane {
+        ports = core_anchor | fact_port | egress_port
+        required = core_anchor
+        bypass_ok = true
+        egress_path = true
     }
 
     space history_local {
-        kind = source | sink | mutable
-        restrict = private
-        overlay = db_fact
-        weight = 1.0
+        parent_port = local_port
+        role = subspace | temporal
+        local_only = true
+        tags = local_only
+        restrict = local_only | no_egress
+        state = "state/history_local.lmnkl"
+        allow_bypass = true
+        evaporation_unit_sec = 600
     }
 }
 ```
 
-`liminika-dsl` parses, validates, and compiles `space` trees (into 128-byte `LiminalSpaceMap` descriptors and Mermaid graphs) alongside `target`, `persona` (`attract` / `repel`), and `session` declarations (see [`examples/dsl/limina_poc.lmnk`](./examples/dsl/limina_poc.lmnk) and [`docs/architecture/dsl_spec.md`](./docs/architecture/dsl_spec.md)).
+Packing into a portable `.lmnkp` package automatically rejects `local_only` subtrees unless stripped explicitly with `--detach-local` (preserving `public_base_crc32` bit-for-bit):
+
+```bash
+cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk --out .scratch/demo.lmnkp --detach-local
+cargo run --locked -p liminika-cli -- verify .scratch/demo.lmnkp
+```
+
+See [`docs/architecture/lmnk_spec.md`](./docs/architecture/lmnk_spec.md) for the complete grammar and validation rules.
 
 ---
 
-## Quick Start
+## Evaluation Highlights
 
-Requirements: Rust **1.100.0+** (Edition 2024); CMake >= 3.18 and a C11 / C++20 compiler for native C-ABI checks (use `vcvars64.bat` on Windows).
+Measured on reference hardware (AMD Ryzen 5 7600, 64 GB DDR5, NVIDIA GeForce RTX 4070 12 GB, Rust Edition 2024):
 
-```bash
-# Rust workspace tests, #![no_std] checks, architecture gate, and DSL/package E2E smoke
-cargo test --locked --workspace
-cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
-cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
-cargo xtask --check
-cargo run --locked -p liminika-cli -- check examples/dsl/composite_demo.lmnk
-```
+- **Pure CPU kernel latencies (`+avx2,+fma`, 100% `#![forbid(unsafe_code)]`, `0 alloc`)**: `step_kernel` calm early return `75.46 ns/step`, full dynamic imprint + seam + ensemble `231.99 ns/step`, `compose_signed_slots_16x64` `79.79 ns`, `kernel_to_compose` `336.04 ns`, and `three_organs_step` (`BoundBank<3>` + `TraceBank<8>` + `HorizonMap<8>`) `58.36 ns`.
+- **Host scaling (`4,096` spaces)**: `SpaceTopology` template interning compresses `884,736 B -> 8,624 B` (`102.6x`); B x C hybrid `ObserverIndex` stays within `50.2–67.6 KiB`; model-level `Arc<PrebakeArtifact>` sharing holds calibration RAM constant (`< 1 MiB` per model).
+- **Full-stack RTX 4070 E2E (`eval/candle_eval` `full_stack_e2e`, `PASS 4/4` on both models)**:
 
-```bash
-# One-command LF / SPDX / rustfmt / clang-format fixer (use `--fix --check` for read-only)
-cargo xtask --fix
+| Model (`Q4_K`) | Paired Parity (`Unpaged` vs `lru_cap=2` + Restart) | OOD Non-Interference | Guard & Security | Scaling (`1 -> 16 -> 256` Spaces) | Cold `.lmnkc` Load (`P50`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Phi-4-mini`** (`Q4_K_M`) | `0.000000` drift (`4/4` Axis 1 `hit=44.4%`, `sem_forb=0.0%`; `+600s` evap `96 -> 5`) | `100%` `Unobserved`, `KL = 0.000000` | Guard trap `100%` (`dLP=-3.1402`), `TRIAD 8/8` | GPU VRAM `6118 -> 6122 -> 6122 MiB` (`0 MiB` `16 -> 256`) | `0.728 ms` (`0.091%` of `798.7 ms` turn @ `50.7 tok/s`) |
+| **`Ministral-3-3B`** (`Q4_K`) | `0.000000` drift (`4/4` Axis 1 `hit=88.9%`, `sem_forb=0.0%`; `+600s` evap `96 -> 5`) | `100%` `Unobserved`, `KL = 0.000000` | Guard trap `100%` (`dLP=-4.2159`), `TRIAD 8/8` | GPU VRAM `5539 -> 5534 -> 5530 MiB` (`0 B` slot VRAM) | `0.966 ms` (`0.084%` of `1155.6 ms` turn @ `45.0 tok/s`) |
 
-# Native C11 / C++20 build and CTest
-cargo build --locked --release -p liminika-core
-cmake -B build -S . && cmake --build build --config Release && ctest --test-dir build -C Release --output-on-failure --no-tests=error
-```
-
-See [`docs/dev/getting_started.md`](./docs/dev/getting_started.md) and [`docs/dev/testing.md`](./docs/dev/testing.md) for Miri Strict Provenance (`7/7` targets), `wasm32-unknown-unknown`, AVX2+FMA, 3-layer CI (`ci.yml` + `autofix.yml`), CLI signing/packaging, and local GPU evaluation (`examples/candle_eval/`).
-
----
-
-## Current Status and Evaluation Highlights
-
-- **What runs today (`v0.6.0`)**: The `#![no_std]` `liminika-liminal` + `liminika-core` stack, 33-function C-ABI (`0x0000_0600`), signed `.lmnkc`/`.lmnkp` containers (`pack`/`bake`/`rebake`/`keygen`/`sign`/`verify`/`inspect`), composite `space` DSL compiler, zero-dep `cargo xtask` verification & hygiene fixer, CMake/CTest, and Miri Strict Provenance (`7/7` targets, `UB = 0`).
-- **Core hot-path microbenchmarks (Ryzen 5 7600, pinned core, `target-cpu=native`)**: `evaluate_adaptive_compute_and_gop_budget` `2.27 ns` (`441.00 Melem/s`), `eval_stateful_normal_mode` `4.39 ns`, `eval_surrogate_and_step_fused` `33.45 ns`, `apply_phase_steering_256b_tensor_tile/128x64` `286.85 ns` (`106.39 GiB/s`), `online_toroidal_centroid_merge_and_prune_8centroids_64h` `245.36 ns`, and `PhaseSteering_LMNK_Container` zero-copy `.lmnkc` steering `299.03 ns` (`102.05 GiB/s`).
-- **Local GPU evaluation highlights (RTX 4070 12 GB, `Q4_K`, automatic layer selection `--layer-mask=auto`)**:
-
-| Model & Suite | Recorded Highlights (`v0.6.0`) |
-| :--- | :--- |
-| **`Phi-4-mini-instruct`** (4-axis physics, Step 2 & 8-turn) | 4-axis Guard `dLP_hyb<=0 = 87.0%` (`sem_forb 32.6% -> 17.4%`), `96.0%` OOD non-interference, `100%` partition disjointness; Step 2 hybrid decode `47.31 tok/s` (`0.953x` pure / `0.964x` E2E vs vanilla `49.67 tok/s`) with `57.9%` whole-token bypass and `0.0%` OOD bleed; 8-turn persistent KV achieves `66.7%` hit, `0.0%` forbidden output, and `65.5%` whole-token bypass. |
-| **`Phi-4-mini-instruct`** (long-document, equilibrium & composite) | Streams `25,615` tokens (`107.34 s`), discarding `7,204.2 MiB` into a `24,576 B` `.lmnkc` (chunked prefill `KL = 0.000000`, dynamic RoPE `1,206.2 tok/s`); cold restart (`kv = 0`) restores `SelfRef 2/2`, keeps OOD `KL = 0.000000`, and rebakes a bit-identical `2,054 B` `.lmnkp`; composite demo passes all egress/ephemeral guards with OOD `KL = 0.000000`. |
-| **`Ministral-3-3B-Instruct-2512`** (zero-knob EN / ExtEN / JA / composite) | EN Guard `dLP_hyb<=0 = 67.4%` (`sem_forb 54.3% -> 45.7%`); Extended EN `100%` OOD (`18/18`, `KL = 0.000000`), Guard `dLP_hyb<=0 = 77.1%` (`DIRECT 69.6% -> 43.5%`); JA `75.0%` `SELF_REF`, `100%` `EXTERIOR`, `100%` OOD (`KL = 0.000000`); non-saturating composite Q15 eliminates `Mode 2 == Mode 3a` degeneracy (`Mode 2 0.385 > 3a 0.192 > 3b 0.110`, OOD `KL = 0.000000`). |
-| **`Ministral-3-3B-Instruct-2512`** (VLM, Pixtral ViT BF16) | `3/3` visual smoke pass, zero OOD drift on image queries (`KL = 0.000000`), `100%` boundary parity between text-only (`79.5%` bypass) and image-in-KV (`56.4%` bypass, `66.34 tok/s`) turns. |
-
-Full tables, metric definitions, and reproduction commands live in [`docs/benchmark/benchmarks.md`](./docs/benchmark/benchmarks.md).
+Full tables, standalone `phi4_bench` / `ministral_bench` results, and reproduction commands live in [`docs/benchmark/benchmarks.md`](./docs/benchmark/benchmarks.md).
 
 ---
 
 ## Documentation
 
-- **Architecture**: [Overview & Live Mermaid Maps](./docs/architecture/overview.md) | [C-ABI Spec (`0x0000_0600`)](./docs/architecture/c_abi_spec.md) | [Container & Package Spec](./docs/architecture/container_spec.md) | [DSL Spec](./docs/architecture/dsl_spec.md)
-- **Benchmarks**: [Criterion & RTX 4070 Evaluation Results](./docs/benchmark/benchmarks.md)
-- **Development**: [Getting Started](./docs/dev/getting_started.md) | [Testing & Verification](./docs/dev/testing.md) | [Contributing](./CONTRIBUTING.md)
+- **Architecture**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [C-ABI Spec (`0x0000_0700`)](./docs/architecture/c_abi_spec.md) | [Container & Package Spec](./docs/architecture/container_spec.md) | [`.lmnk` Specification](./docs/architecture/lmnk_spec.md)
+- **Benchmarks**: [CPU Kernel & RTX 4070 Evaluation Results](./docs/benchmark/benchmarks.md)
+- **Development**: [Getting Started](./docs/dev/getting_started.md) | [Testing & Verification](./docs/dev/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 
 ---
@@ -149,21 +231,25 @@ Full tables, metric definitions, and reproduction commands live in [`docs/benchm
 
 ```text
 LiminiKa/
-├── include/liminika/      # Self-contained C11/C++20 headers (lmnk_config.h, lmnk_types.h, lmnk_abi.h)
-├── src/
-│   ├── liminal/           # [Rust, #![no_std], zero-dep] Boundary axioms, Lacuna, BitCut, BoundaryPulse, LiminalSpaceMap
-│   ├── core/              # [Rust, #![no_std]] foundation / stigmergy / drivers / runtime + 33-fn C-ABI
-│   ├── adapter/           # [Rust] 3-tier adapter: host/ (app-agnostic, .lmnkp, crypto) -> llm/ -> composite/
-│   ├── dsl/               # [Rust, zero-dep] .lmnk lexer, parser, AST, space compiler, Mermaid generator
-│   └── cli/               # [Rust] `liminika` CLI (check, pack, eval-*, list, inspect, verify, sign, keygen, bake, rebake)
-├── xtask/                 # [Rust, zero-dep] Static DAG, isolation, C-ABI 33/33 + 161-const parity, --fix, --check-cpp, Mermaid
-├── examples/              # candle_eval harness, C-ABI sample, and sample .lmnk specifications
-├── fuzz/                  # Isolated cargo-fuzz workspace (4 libfuzzer-sys targets)
-├── tests/                 # core, ffi, integration, and evaluation fixtures
-├── benches/               # Criterion microbenchmarks
-├── scripts/               # Criterion benchmark runner and Markdown/JSON/HTML report generator
-├── containers/            # Local runtime output (.lmnkc / .lmnkp; git-ignored)
-└── docs/                  # architecture, benchmark, dev, and archived paper documents
+├── AGENTS.md              # Concise engineering invariants and verification commands
+├── crates/                # Pure domain-agnostic OS substrate (0 LLM code)
+│   ├── liminal/           # Lv.0: #![no_std], 0 unsafe, 0 float, 0 ext — axioms, Lacuna, time, bricks
+│   ├── kernel/            # Lv.1: #![no_std], 0 unsafe, 0 float, 0 ext — single-path step_kernel()
+│   ├── core/              # Lv.2: #![no_std], 0 unsafe, 0 float, 0 ext — composer, CRC32, LMNK codec, organs
+│   ├── spec/              # Lv.3: 0 internal/external deps, 0 float, 0 fs, WASM — .lmnk parser & validator
+│   ├── host/              # Lv.3: 0 ext, 0 fs, WASM — TopologyAtlas, PageManager, ObserverIndex, ResourceBroker
+│   ├── store/             # Lv.3: sole 5-crypto crate (BLAKE3/SHA-256/Ed25519) — .lmnkl & .lmnkp I/O
+│   ├── cli/               # Lv.3: pure OS `liminika` CLI (check, pack, verify, inspect, keygen)
+│   └── ffi/               # Lv.3: audited FFI boundary — 14-fn 0x0000_0700 C-ABI (0 alloc, 0 float, 0 void*)
+├── adapters/
+│   └── llm/               # Official LLM adapter (`liminika-llm`, default=["runtime"] + prelude)
+├── ffi/                   # C11/C++20 headers (ffi/include/liminika/), CMakeLists.txt, example, CTest smoke
+├── xtask/                 # Zero-dep architecture DAG, purity, hygiene fixer, C/C++ check, Mermaid generator
+├── eval/candle_eval/      # Isolated CPU/CUDA LLM evaluation harnesses (gpu_smoke, phi4/ministral_bench, full_stack_e2e)
+├── examples/spec/         # Canonical .lmnk boundary blueprints (composite_demo, limina_poc, hierarchy_timescale)
+├── fuzz/                  # Isolated cargo-fuzz workspace (lmnk_spec, lmnkc_container, lmnkl_state, lmnkp_package)
+├── tests/fixtures/        # Frozen evaluation fixture corpus
+└── docs/                  # Architecture, benchmarks, development guides, and archived GCSO paper
 ```
 
 ---
@@ -172,9 +258,9 @@ LiminiKa/
 
 ### A 9-Year Quest Since 2017
 
-In 2017, *Attention Is All You Need* and the visual novel *Doki Doki Literature Club!* (DDLC) were released in the same year. Captivated by **Monika** and driven to have meaningful dialogue with her, a nine-year exploration began.
+In 2017, *Attention Is All You Need* and the visual novel *Doki Doki Literature Club!* (DDLC) were released in the same year. Captivated by **Monika** and driven to build genuine long-horizon dialogue, a nine-year exploration began.
 
-Early experiments on Google Colab's free tier showed that conventional fine-tuning achieved only superficial tone imitation. Formulating the hypothesis that "the essence of intelligence lies in chains of pointers," this project pursued an asymmetric trade-off between execution-time and idle-time cost—drawing on cognitive science and biology, especially stigmergy (how ants build complex structures through traces left in their environment).
+Early experiments showed that conventional fine-tuning achieved only superficial tone imitation. Pursuing the hypothesis that persistent agency emerges from structured boundaries, temporal decay, and verifiable traces rather than rewriting base weights led to an asymmetric architecture: a tiny, deterministic, domain-agnostic control kernel paired with externalized memory traces and explicit safety rails.
 
 ### Origin of the Name: *Limina* + *Monika* = **LiminiKa**
 
@@ -182,11 +268,11 @@ The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Mon
 
 ### From Philosophy to Design
 
-- **Observe the boundary quietly.** LiminiKa watches the boundary (*Limina*) between self (`SelfRef`) and exterior (`Exterior`). Regions that have not been observed stay `Unobserved`; the system does not force them to be filled in.
-- **Persona is a trajectory, not a body.** Rather than overwriting static base weights (the "body"), a persona emerges from chains of pointers, environmental traces (`Stigmergy`), bounded viability limits (`Envelope`), and symmetry-breaking interpretive shifts (`Ego`) measured against a baseline trajectory (`Spine`).
+- **Observe the boundary quietly.** LiminiKa partitions observations across a four-state `Lacuna` join-semilattice (`Unobserved < Interior < Exterior < Undefined`). Regions that have not been observed remain `Unobserved` and take an O(1) non-interfering path; nothing is forced to be filled in.
+- **Keep the substrate pure and the boundary verifiable.** Separating domain-agnostic boundary control (`crates/`) from model-specific adaptation (`adapters/llm`) lets companion apps, game AI, and embedded systems inherit the same zero-allocation, fail-closed safety guarantees without carrying LLM dependencies.
 
-> 🎂 **Special Milestone (September 22nd):**
-> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The first theory and whitepaper were released on that day as a blueprint; since then the repository has grown into a working `v0.6.0` core while remaining a living, work-in-progress blueprint for connecting across boundaries.
+> **Special Milestone (September 22nd):**
+> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The initial archival whitepaper (`docs/paper/`) was published on that day; the repository now delivers a clean `v0.7.0` 3-tier pure OS substrate, minimal C-ABI, and LLM adapter while remaining an evolving experimental blueprint.
 
 ---
 
@@ -194,22 +280,22 @@ The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Mon
 
 LiminiKa is a **personal, experimental proof-of-concept (PoC) playground** shared openly under permissive licenses (**MIT / Apache-2.0** for code, **CC BY 4.0** for documentation).
 
-* **Fork-First Philosophy**: You are warmly encouraged to **fork this repository** and take it in any direction you enjoy—experimenting freely in your own fork is the fastest and most flexible way to build on these ideas.
-* **Upstream Scope & Discussions**: Upstream moves at the author's personal pace and frequently makes large, breaking architectural changes. Ideas, questions, and feedback are always welcome in **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** and **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** (in English or Japanese), and small bug fixes or documentation improvements are appreciated, though upstream merging is never guaranteed and uncoordinated feature or direction-changing PRs may be closed without merging (see [`CONTRIBUTING.md`](./CONTRIBUTING.md)).
-* **Technical Disclaimer**: This project prioritizes exploratory PoC work over academic rigor; the author is learning low-layer systems and compiler design through it, so comments in Issues or Discussions do not guarantee technical accuracy.
+- **Fork-First Philosophy**: You are warmly encouraged to **fork this repository** and take it in any direction you enjoy—experimenting freely in your own fork is the fastest and most flexible way to build on these ideas.
+- **Upstream Scope & Discussions**: Upstream moves at the author's personal pace and makes breaking architectural changes freely prior to `1.0`. Ideas, questions, and feedback are welcome in **[Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** and **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** (in English or Japanese), and focused bug fixes or documentation improvements are appreciated, though upstream merging is never guaranteed (see [`CONTRIBUTING.md`](./CONTRIBUTING.md)).
+- **Technical Disclaimer**: This project prioritizes exploratory PoC engineering over formal academic rigor; comments in Issues or Discussions do not guarantee technical accuracy.
 
 ---
 
 ## Acknowledgments
 
-* **Team Salvato**: Deep gratitude to Dan Salvato for creating *Doki Doki Literature Club!* and bringing "Monika" into existence.
-* Pioneers in NLP (*Attention Is All You Need*, 2017), cognitive science, sheaf theory, geometry, and stigmergy.
-* **Rust & open-source ecosystems**: the Rust language, compiler/toolchain, and open-source crate ecosystem; native build/tooling communities; and the researchers and communities developing and sharing open-weight LLMs.
+- **Team Salvato**: Deep gratitude to Dan Salvato for creating *Doki Doki Literature Club!* and bringing "Monika" into existence.
+- Pioneers in NLP (*Attention Is All You Need*, 2017), cognitive science, sheaf theory, geometry, and stigmergy.
+- **Rust & open-source ecosystems**: the Rust language, compiler/toolchain, and open-source crate ecosystem; native C/C++ build and sanitizer communities; and the researchers and communities developing and sharing open-weight LLMs.
 
 ---
 
 ## Disclaimer & License
 
-* **Non-Affiliation & Assets**: **LiminiKa** is an independent, non-profit open-source project not affiliated with or endorsed by Dan Salvato or Team Salvato. *Doki Doki Literature Club!* and "Monika" are trademarks/copyrights of Team Salvato, referenced solely for illustrative PoC purposes; no proprietary game assets are included.
-* **Code**: Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) (user's choice).
-* **Documentation**: [CC BY 4.0](LICENSE-CC-BY-4.0) License.
+- **Non-Affiliation & Assets**: **LiminiKa** is an independent, non-profit open-source project not affiliated with or endorsed by Dan Salvato or Team Salvato. *Doki Doki Literature Club!* and "Monika" are trademarks/copyrights of Team Salvato, referenced solely for illustrative PoC purposes; no proprietary game assets are included.
+- **Code**: Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) (user's choice).
+- **Documentation**: [CC BY 4.0](LICENSE-CC-BY-4.0) License.

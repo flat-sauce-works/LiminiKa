@@ -92,7 +92,7 @@ pub enum CliError {
     Usage(String),
     /// Path guard rejection on an input or output filesystem path.
     PathGuard(PathGuardError),
-    /// DSL parsing, compilation, or `TopologyAtlas` static audit failure.
+    /// `.lmnk` specification parsing, compilation, or `TopologyAtlas` static audit failure.
     Compile(DslCompileError),
     /// `.lmnkp` packing or verification failure.
     Package(LmnkPackageError),
@@ -414,7 +414,7 @@ where
 /// Executes a parsed [`CliCommand`], writing deterministic output to `out`.
 ///
 /// # Errors
-/// Returns [`CliError`] on path guard violations, DSL/Atlas validation failures, package border
+/// Returns [`CliError`] on path guard violations, `.lmnk` spec or Atlas validation failures, package border
 /// rejections, cryptographic verification errors, or I/O failures.
 pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), CliError> {
     match cmd {

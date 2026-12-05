@@ -1,137 +1,121 @@
 # Getting Started
 
-This guide walks through building LiminiKa (`v0.6.0`) locally, exercising `liminika-cli`, `cargo xtask`, and native C-ABI checks, and optionally running local GPU evaluation. Command examples use POSIX shell syntax; on Windows PowerShell, pass `-j 1` to Cargo commands and run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`).
+This guide covers building LiminiKa (`v0.7.0`) locally, running `liminika-cli`, `cargo xtask`, and native C11/C++20 C-ABI tests, and optionally running local GPU evaluation under `eval/candle_eval/`. Command examples use POSIX shell syntax; on Windows PowerShell, run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`) and check `$LASTEXITCODE` explicitly.
 
 ## 1. Prerequisites
 
-- **Rust toolchain**: Edition **2024**, MSRV **`1.100.0`** (`resolver = "3"`), with `rustfmt` and `clippy`.
-- **Native C-ABI builds (optional)**: CMake >= 3.18 and a C11 / C++20 compiler:
-  - Windows: Visual Studio / Build Tools with `vcvars64.bat` (MSVC `cl.exe`), plus optional Clang (`clang` / `clang-format`) and WSL GCC (`--check-cpp=wsl`).
-  - Linux / macOS: Clang or GCC (plus Ninja recommended).
+- **Rust toolchain**: Edition **2024**, MSRV **`1.100.0`**, `resolver = "3"`, with `rustfmt` and `clippy`.
+- **Native C-ABI builds (optional)**: CMake >= 3.18 and a C11/C++20 compiler:
+  - Windows: Visual Studio / Build Tools (`vcvars64.bat` / `cl.exe`), plus optional Clang (`clang` / `clang-format`) and WSL GCC (`--check-cpp=wsl`).
+  - Linux / macOS: Clang or GCC (Ninja recommended).
 - **WebAssembly check (optional)**: `rustup target add wasm32-unknown-unknown`.
-- **Local GPU evaluation (optional)**: NVIDIA CUDA toolkit and local model weights (not bundled) for `examples/candle_eval`.
+- **Miri check (optional)**: `rustup toolchain install nightly-2026-11-20 --component miri,rust-src`.
+- **Local GPU evaluation (optional)**: NVIDIA CUDA toolkit and local open-weight model files (not bundled) for `eval/candle_eval/`.
 
 ---
 
-## 2. Workspace Layout & Build Verification
+## 2. Workspace Layout & First Build
 
-The root workspace comprises five public crates plus the internal zero-dependency `xtask` tool:
+The root workspace contains **10 crates** organized into three tiers (see [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md)):
 
-- `src/liminal/` (`liminika-liminal`): `#![no_std]`, zero-dep, `#![forbid(unsafe_code)]` boundary axiom, `Lacuna`, `BitCut`, `BoundaryPulse`, and `LiminalSpaceMap`.
-- `src/core/` (`liminika-core`): `#![no_std]` compute kernels, `StigmergicSubstrate`, three isolated drivers, `RuntimeContext`, and 33-function C-ABI (`0x0000_0600`).
-- `src/dsl/` (`liminika-dsl`): Zero-dep `.lmnk` parser, validator, composite `space` compiler, and Mermaid generator.
-- `src/adapter/` (`liminika-adapter`): Three-tier integration layer (`host/` → `llm/` → `composite/`).
-- `src/cli/` (`liminika-cli`): Command-line interface (`liminika`).
-- `xtask/` (`xtask`): Zero-dep architecture gate, C-ABI parity checker, hygiene fixer (`--fix`), and Mermaid generator.
+- **Pure OS (`crates/`, 100% domain-agnostic, zero LLM code)**:
+  - `crates/liminal` (`liminika-liminal`), `crates/kernel` (`liminika-kernel`), `crates/core` (`liminika-core`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
+  - `crates/spec` (`liminika-spec`): `0` internal/external deps, `0 float`, `0 std::fs`, WASM.
+  - `crates/host` (`liminika-host`): `0 ext`, `0 std::fs`, WASM in-memory host substrate.
+  - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
+  - `crates/cli` (`liminika-cli`): pure OS `liminika` binary (`0` LLM).
+  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0700` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
+- **Official Adapter (`adapters/`)**:
+  - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).
+- **Tooling**: `xtask/` (zero-dep architecture gate, hygiene fixer, C/C++ check, Mermaid map generator).
 
 ```bash
 # Run all workspace unit, integration, and doc tests
-cargo test --locked --workspace --all-targets
+cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
+cargo test --locked -p liminika-llm --no-default-features
 
-# Verify strict #![no_std] builds of liminika-liminal and liminika-core
+# Verify strict #![no_std] builds of Lv.0..=Lv.2
 cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
+cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 5-layer DAG, 3-driver isolation, C-ABI 33/33 + 161-constant parity, and file hygiene
-cargo xtask --check
+# Verify 10-crate DAG, purity gates, invariants ledger, and file hygiene
+cargo xtask --check --hotspots
 
-# One-command LF / SPDX / rustfmt / clang-format normalizer (read-only mode: `--fix --check`)
+# One-command LF / SPDX / rustfmt / clang-format normalizer (read-only: `--fix --check`)
 cargo xtask --fix
 ```
-
-On Windows, passing `-j 1` to Cargo commands avoids transient file-locking overhead when running multiple build gates sequentially.
 
 ---
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`src/cli/`) provides DSL validation, composite-space packaging (`pack --detach-local`), container baking/rebaking, inspection, and cryptographic signing/verification:
+The `liminika` binary (`crates/cli`) validates `.lmnk` blueprints, renders SSOT Mermaid graphs, packs `.lmnkp` archives (BLAKE3 default or `--hash sha256`), generates Ed25519 keys, and verifies packages fail-closed:
 
 ```bash
-# Default C-ABI round-trip smoke check (no subcommand)
-cargo run --locked -p liminika-cli
+# Validate a .lmnk blueprint and render its SSOT Mermaid diagram
+cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
+cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
-# Validate a .lmnk declarative DSL file (add `--mermaid` for space topology diagrams)
-cargo run --locked -p liminika-cli -- check examples/dsl/composite_demo.lmnk
-cargo run --locked -p liminika-cli -- check examples/dsl/limina_poc.lmnk
+# Generate an Ed25519 keypair under .scratch/ (gitignored)
+mkdir -p .scratch
+cargo run --locked -p liminika-cli -- keygen --secret .scratch/dev.key --public .scratch/dev.pub
 
-# Package a composite-space DSL into a portable .lmnkp (detaching local_only overlays)
-cargo run --locked -p liminika-cli -- pack examples/dsl/composite_demo.lmnk containers/composite_demo.lmnkp --detach-local --hash-only
-cargo run --locked -p liminika-cli -- verify containers/composite_demo.lmnkp --require-hash
+# Pack composite_demo.lmnk into a signed BLAKE3 .lmnkp (detaching local_only subtrees) and verify
+cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
+  --out .scratch/composite_demo.lmnkp --detach-local --sign-key .scratch/dev.key
+cargo run --locked -p liminika-cli -- verify .scratch/composite_demo.lmnkp --pubkey .scratch/dev.pub
 
-# Bake a .lmnkc container from a .lmnkp package or fixture and inspect it
-cargo run --locked -p liminika-cli -- bake containers/composite_demo.lmnkp containers/composite_demo.lmnkc --hash-only
-cargo run --locked -p liminika-cli -- inspect containers/composite_demo.lmnkc
-
-# Generate an Ed25519 keypair, sign, and verify an artifact
-cargo run --locked -p liminika-cli -- keygen containers/dev.key containers/dev.pub
-cargo run --locked -p liminika-cli -- sign containers/composite_demo.lmnkp containers/composite_signed.lmnkp --key containers/dev.key
-cargo run --locked -p liminika-cli -- verify containers/composite_signed.lmnkp --pubkey containers/dev.pub
+# Pack a 100% portable blueprint using explicit SHA-256 compatibility mode
+cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \
+  --out .scratch/hierarchy.lmnkp --hash sha256
+cargo run --locked -p liminika-cli -- verify .scratch/hierarchy.lmnkp
 ```
 
-Run `cargo run --locked -p liminika-cli -- --help` for the full subcommand list (`check`, `pack`, `eval-check`, `eval-dry-run`, `list`, `inspect`, `verify`, `sign`, `keygen`, `bake`, `rebake`).
+Run `cargo run --locked -p liminika-cli -- --help` for full option details (`check`, `pack`, `verify`, `inspect`, `keygen`).
 
 ---
 
-## 4. Native C11 / C++20 C-ABI Build & CTest
+## 4. Native C11 / C++20 C-ABI Build & CTest (`ffi/`)
 
-Build the Rust `liminika-core` release static library first so CMake can link all 33 exported symbols:
+Build `liminika-ffi` in release mode first so CMake can link the 14 exported C-ABI symbols:
 
 ```bash
-cargo build --locked --release -p liminika-core
-cmake -B build -S .
+cargo build --locked --release -p liminika-ffi
+cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
-Optional read-only C11/C++20 strict `-Wconversion -Wpedantic -Werror` and `clang-format` check via `xtask`:
+Run read-only strict C11/C++20 header self-containment and `clang-format` verification via `xtask`:
 
 ```bash
 cargo xtask --check-cpp        # Native Clang/GCC
-cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++ check
+cargo xtask --check-cpp=wsl    # Windows opt-in WSL Linux GCC/G++
 ```
 
-On Windows, run CMake and CTest inside a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`). The C-ABI headers live under [`include/liminika/`](../../include/liminika/) (`lmnk_config.h`, `lmnk_types.h`, `lmnk_abi.h`). See the [C-ABI Specification](../architecture/c_abi_spec.md) for API usage.
+See the [C-ABI Specification](../architecture/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c) for API usage.
 
 ---
 
-## 5. Local LLM Evaluation (`examples/candle_eval`)
+## 5. Local LLM Evaluation (`eval/candle_eval`)
 
-`examples/candle_eval/` is an isolated Cargo workspace for evaluating RoPE phase steering, Rank-1 residual injection, entropy control, composite spaces, and boundary classification against local models (`Phi-4-mini-instruct`, `Ministral-3-3B-Instruct-2512`).
-
-```bash
-# Compile and run CPU unit tests (no model weights required)
-cargo test --locked --manifest-path examples/candle_eval/Cargo.toml
-
-# Build with CUDA acceleration
-cargo build --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda
-```
-
-Example live evaluation invocations (supply paths to your local weights):
+`eval/candle_eval/` is an isolated Cargo workspace (`v0.7.0`, `candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
 
 ```bash
-# 4-axis steering physics evaluation (automatic layer selection default)
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MODEL> --quant=q4k --layer-mask=auto --physics-eval
+# Check CPU compilation & lints without requiring model weights or CUDA
+cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
 
-# Step 2 + 8-turn multi-turn benchmark (3 median trials)
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MODEL> --quant=q4k --layer-mask=auto --fair-bench --bench-trials=3 --multi-turn
+# Build CUDA release binaries (requires local NVIDIA CUDA toolkit)
+cargo build --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda
 
-# Composite space 3-mode demo & cross-restart equilibrium benchmark
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MODEL> --quant=q4k --layer-mask=auto --composite-demo
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MODEL> --quant=q4k --layer-mask=auto --equilibrium-bench
-
-# Extended English, Japanese multilingual, VLM, and long-document benchmarks
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MINISTRAL3> --quant=q4k --layer-mask=auto --extended-eval --ja-eval
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MINISTRAL3> --quant=q4k --layer-mask=auto --vlm-eval
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PATH_TO_MODEL> --quant=q4k --long-doc-bench=docs/paper/en/GCSO.md
+# Run live GPU evaluation harnesses (supply local weights under models/)
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin gpu_smoke
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin phi4_bench
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin ministral_bench
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin full_stack_e2e -- --model phi4
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin full_stack_e2e -- --model ministral
 ```
 
-See [Benchmarks & Evaluation Results](../benchmark/benchmarks.md) for recorded `v0.6.0` reference metrics and [Testing & Verification](./testing.md) for the full quality gate suite.
+See [Benchmarks & Evaluation Results](../benchmark/benchmarks.md) for measured metrics and [Testing & Verification](./testing.md) for the complete verification gate suite.

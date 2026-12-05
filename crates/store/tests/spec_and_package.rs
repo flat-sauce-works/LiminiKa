@@ -57,7 +57,7 @@ fn test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resou
     let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, blake_payload));
 
     // Deliberately place the `local_only` sibling BEFORE the portable sibling so index shifting
-    // would break `public_base_crc32` if public digests depended on raw mixed SpaceId numbers!
+    // would break `public_base_crc32` if public digests depended on raw mixed SpaceId numbers.
     let src = format!(
         r#"
 resource anchor_tbl {{
@@ -111,13 +111,13 @@ space hub_root {{
     let kp = SigningKeyPair::generate().expect("keygen");
     let wrong_kp = SigningKeyPair::generate().expect("wrong keygen");
 
-    // 1. Packing with `detach_local = false` MUST hard-reject local contamination!
+    // 1. Packing with `detach_local = false` must hard-reject local contamination.
     assert!(matches!(
         pack_lmnk_to_lmnkp(&src, Some(&dir), false, HashAlgorithm::Sha256, Some(&kp)),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // 2. Packing with `detach_local = true` succeeds for BOTH SHA-256 and BLAKE3 + Ed25519!
+    // 2. Packing with `detach_local = true` succeeds for both SHA-256 and BLAKE3 + Ed25519.
     for algo in [HashAlgorithm::Sha256, HashAlgorithm::Blake3] {
         let pkg_bytes = pack_lmnk_to_lmnkp(&src, Some(&dir), true, algo, Some(&kp))
             .expect("pack detached .lmnkp");
@@ -139,7 +139,7 @@ space hub_root {{
             ))
         ));
 
-        // Rebuilt portable Atlas MUST match original full Atlas `public_base_crc32()` bit-for-bit!
+        // Rebuilt portable Atlas must match original full Atlas `public_base_crc32()` bit-for-bit.
         let (_bp_portable, atlas_portable) = verified
             .rebuild_atlas(default_host_bounds(), default_host_resonance())
             .expect("rebuild portable atlas");
@@ -180,7 +180,7 @@ space hub_root {{
         ));
     }
 
-    // 3. Mismatched immutable resource digest fails closed during pack!
+    // 3. Mismatched immutable resource digest fails closed during pack.
     fs::write(assets_dir.join("anchor_sha.bin"), b"corrupted-asset-bytes").expect("corrupt asset");
     assert!(matches!(
         pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Sha256, Some(&kp)),
@@ -192,7 +192,7 @@ space hub_root {{
 
 #[test]
 fn test_portable_under_local_parent_rejected_at_dsl_and_atlas_layers() {
-    // 1. DSL layer rejects portable child declared under a local_only parent.
+    // 1. Spec layer rejects portable child declared under a local_only parent.
     let bad_dsl = r#"
 space local_parent {
     local_only = true
@@ -278,7 +278,7 @@ fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected!
+    // Wall 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
     let sec = SectionInput {
         kind: SECTION_KIND_TRACE_BANK,
         flags: 0,

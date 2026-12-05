@@ -10,7 +10,7 @@
 //! - Checked integer arithmetic and bounds validation on every span
 //! - Duplicate section `kind` hard-reject
 //! - Strict namespace enforcement (`0x0000..=0x00FF` known core IDs, `0x0100..=0xFEFF` custom
-//!   host extensions, `0xFF00..=0xFFFF` reserved security `{0xFF01, 0xFF02}` only)
+//!   host extensions, `0xFF00..=0xFFFF` reserved security `{0xFF01, 0xFF02, 0xFF03}` only)
 //! - Double hard-reject of `CONTAINER_FLAG_LOCAL` inside `CONTAINER_FLAG_PORTABLE_PACKAGE`
 //! - Full IEEE 802.3 CRC32 verification on header and every section payload.
 

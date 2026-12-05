@@ -463,7 +463,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(b_t3_t1),
     );
 
-    // Verify CPU vs GPU RoPE numerical parity on the exact live steering vector!
+    // Verify CPU vs GPU RoPE numerical parity on the exact live steering vector.
     let gpu_steer_t3 = if let Some(ref composed) = out_t3.steering_vector {
         let parity = verify_cpu_gpu_rope_parity(&model, composed, artifact.steer_max_rad)?;
         println!(

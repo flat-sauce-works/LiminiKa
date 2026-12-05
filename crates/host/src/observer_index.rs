@@ -446,13 +446,13 @@ mod tests {
         let s = SpaceId(5);
         assert!(idx.record_observation(s, ch0, LogicalEpoch::new(10)));
         assert!(idx.record_observation(s, ch0, LogicalEpoch::new(25)));
-        // Single observer must NOT consume any Tier 2 slot!
+        // Single observer must not consume any Tier 2 slot.
         assert_eq!(idx.warm_occupied_count(), 0);
         assert_eq!(idx.header(s).unwrap().warm_slot, WARM_SLOT_NONE);
         assert_eq!(idx.channel_epoch(s, ch0), Some(LogicalEpoch::new(25)));
         assert_eq!(idx.channel_epoch(s, ch3), None);
 
-        // Second observer arrives at epoch 40 -> promotes to Tier 2 preserving ch0 = 25!
+        // Second observer arrives at epoch 40 -> promotes to Tier 2 preserving ch0 = 25.
         assert!(idx.record_observation(s, ch3, LogicalEpoch::new(40)));
         assert_eq!(idx.warm_occupied_count(), 1);
         assert_eq!(idx.channel_epoch(s, ch0), Some(LogicalEpoch::new(25)));
@@ -494,13 +494,13 @@ mod tests {
         idx.record_observation(s1, ch0, LogicalEpoch::new(30));
         idx.record_observation(s1, ch1, LogicalEpoch::new(40)); // s1 claims warm slot 1, main=40
 
-        // s2 evicts s0 (oldest main_epoch = 20) and overwrites warm slot 0 with epochs 900/950!
+        // s2 evicts s0 (oldest main_epoch = 20) and overwrites warm slot 0 with epochs 900/950.
         idx.record_observation(s2, ch0, LogicalEpoch::new(900));
         idx.record_observation(s2, ch1, LogicalEpoch::new(950));
         assert_eq!(idx.warm_evictions(), 1);
 
         // s0 still holds stale warm_slot = 0 in Tier 1, yet read-time owner check catches reuse
-        // and fails closed to s0's own Tier 1 last_main_epoch (20), NEVER aliasing s2's 900/950!
+        // and fails closed to s0's own Tier 1 last_main_epoch (20), never aliasing s2's 900/950.
         assert_eq!(idx.channel_epoch(s0, ch0), Some(LogicalEpoch::new(20)));
         assert_eq!(idx.channel_epoch(s0, ch1), Some(LogicalEpoch::new(20)));
         assert_eq!(idx.channel_epoch(s2, ch0), Some(LogicalEpoch::new(900)));

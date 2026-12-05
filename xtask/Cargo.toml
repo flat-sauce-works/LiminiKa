@@ -8,6 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+description = "Zero-dependency architecture gate, hygiene fixer, C-ABI verifier, and Mermaid map generator for LiminiKa"
 
 [lints]
 workspace = true

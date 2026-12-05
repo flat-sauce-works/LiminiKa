@@ -148,7 +148,6 @@ datasets/*
 *.lmnkl.corrupt
 *.lmnkc
 *.lmnkp
-*.sta
 
 deployments/*
 !deployments/.gitkeep

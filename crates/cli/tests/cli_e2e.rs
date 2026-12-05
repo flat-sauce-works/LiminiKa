@@ -240,7 +240,7 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
     let b3_hex = digest_to_hex(&compute_blake3_bytes(payload));
 
     let lmnk_path = tmp.join("with_resource.lmnk");
-    let dsl = format!(
+    let spec_src = format!(
         "// name: with_resource.lmnk\n\
          // SPDX-License-Identifier: MIT OR Apache-2.0\n\n\
          resource ref_blob {{\n\
@@ -253,7 +253,7 @@ fn cli_packs_and_verifies_immutable_blake3_resource_and_rejects_mismatch() {
              uses = ref_blob\n\
          }}\n"
     );
-    fs::write(&lmnk_path, dsl).unwrap();
+    fs::write(&lmnk_path, spec_src).unwrap();
 
     let out_pkg = tmp.join("with_resource.lmnkp");
     let sk = tmp.join("res.key");

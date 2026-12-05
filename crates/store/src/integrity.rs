@@ -1011,7 +1011,7 @@ mod tests {
                 .expect("verify default blake3");
         assert_eq!(default_rep.algorithm, HashAlgorithm::Blake3);
 
-        // Putting a valid SHA-256 digest into a 0xFF03 BLAKE3 section must NOT silently fall back!
+        // Putting a valid SHA-256 digest into a 0xFF03 BLAKE3 section must not silently fall back.
         let (_, sha_hash) = sha_view.find_section(SECTION_KIND_CONTENT_HASH).unwrap();
         let downgrade_secs = [
             sec_a,

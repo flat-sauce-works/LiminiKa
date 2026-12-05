@@ -60,7 +60,7 @@ pub const LMNKP_ALIGN_EXTRA_HEADER_ID: u16 = 0x4C4D;
 /// Canonical `.lmnkp` JSON metadata manifest entry name.
 pub const LMNKP_ENTRY_MANIFEST: &str = "manifest.json";
 
-/// Canonical `.lmnkp` portable zero-knob DSL source entry name.
+/// Canonical `.lmnkp` portable zero-knob `.lmnk` specification source entry name.
 pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 
 /// Extensible `Lv.2` section kind (`0x0110`) wrapping an immutable resource payload inside an
@@ -108,7 +108,7 @@ pub enum LmnkPackageError {
     },
     /// Required 64-byte payload alignment was violated.
     AlignmentViolation(String),
-    /// Local-only artifact (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or DSL `local_only`) was rejected.
+    /// Local-only artifact (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or `.lmnk` `local_only`) was rejected.
     LocalContamination(String),
     /// Ephemeral artifact (`RESTRICT_EPHEMERAL`) cannot be persisted into `.lmnkp`.
     EphemeralPersistenceDenied(String),
@@ -123,7 +123,7 @@ pub enum LmnkPackageError {
     },
     /// Cryptographic integrity (SHA-256 / BLAKE3 / Ed25519) check failed.
     Integrity(IntegrityError),
-    /// DSL compilation or `TopologyAtlas` verification failed.
+    /// `.lmnk` specification compilation or `TopologyAtlas` verification failed.
     Compile(DslCompileError),
     /// Filesystem or confinement path guard error.
     Io(String),
@@ -207,7 +207,7 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
 /// 1. Extension wall: rejects any `.lmnkl` entry name (case-insensitive).
 /// 2. Binary content wall: inspects every entry bearing `"LMNK"` magic regardless of filename,
 ///    rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
-/// 3. Source DSL wall: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
+/// 3. Source spec wall: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
 fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
     let lower = name.to_ascii_lowercase();
@@ -251,7 +251,9 @@ fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), Lmn
             LmnkPackageError::MalformedArchive(format!("entry '{name}' is not valid UTF-8"))
         })?;
         let doc = parse_and_validate_lmnk(src).map_err(|e| {
-            LmnkPackageError::MalformedArchive(format!("entry '{name}' failed DSL validation: {e}"))
+            LmnkPackageError::MalformedArchive(format!(
+                "entry '{name}' failed .lmnk spec validation: {e}"
+            ))
         })?;
         if doc.has_ephemeral_elements() {
             return Err(LmnkPackageError::EphemeralPersistenceDenied(format!(
@@ -834,7 +836,7 @@ impl VerifiedPackage {
 ///   (`CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE`).
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on DSL/Atlas error, local/ephemeral contamination, missing or
+/// Returns [`LmnkPackageError`] on `.lmnk` spec or Atlas error, local/ephemeral contamination, missing or
 /// mismatched resource digest, or I/O/alignment error.
 pub fn pack_lmnk_to_lmnkp(
     dsl_src: &str,
@@ -953,10 +955,10 @@ pub fn pack_lmnk_to_lmnkp(
 /// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and triple hard-reject wall.
 /// 2. Verifies archive-wide SHA-256 or BLAKE3 digest + Ed25519 signature under `policy`.
 /// 3. Parses `source.lmnk`, confirms every declared `resource` has a 64B-aligned verified
-///    `CONTAINER_FLAG_IMMUTABLE` container whose inner payload matches its declared digest!
+///    `CONTAINER_FLAG_IMMUTABLE` container whose inner payload matches its declared digest.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on any framing, border-wall, integrity, resource, or DSL failure.
+/// Returns [`LmnkPackageError`] on any framing, border-wall, integrity, resource, or `.lmnk` spec failure.
 pub fn verify_lmnkp(
     bytes: Vec<u8>,
     policy: &IntegrityPolicy,

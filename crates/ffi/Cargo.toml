@@ -9,7 +9,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+keywords = ["liminika", "ffi", "c-abi", "zero-alloc", "boundary"]
+categories = ["api-bindings", "external-ffi-bindings"]
 description = "Minimal zero-alloc, zero-external-dep C-ABI boundary over LiminiKa pure kernel crates (Lv.0-Lv.2)"
+readme.workspace = true
 
 [lib]
 name = "liminika_ffi"

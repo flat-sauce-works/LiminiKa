@@ -409,7 +409,7 @@ mod tests {
         };
 
         let sel = select_safe_ensemble(&topo, &ctx, clauses);
-        // Lane 0 is legal solo; adding Lane 1 creates tainted egress triad -> union vetoed!
+        // Lane 0 is legal solo; adding Lane 1 creates tainted egress triad -> union vetoed.
         assert_eq!(sel.ensemble_k, 1);
         assert_eq!(sel.primary_lane, 0);
         assert!(sel.union_vetoed);

@@ -432,7 +432,7 @@ impl ResourceBroker {
                     }
                 }
             }
-            // Only focused domain(s) remain awake at accuracy floor -> protect 100% floor!
+            // Only focused domain(s) remain awake at accuracy floor -> protect 100% floor.
             if let Some(&(_, _, _, focused_id)) = candidates.iter().find(|c| c.1) {
                 return Some(BrokerAction::FocusedFloorProtected {
                     axis,
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(broker.axis_state(axis0).pressure_hold, HoldTicks::ZERO);
 
         // Scenario 2: Sustained Axis0 pressure evicts DomainB's elastic slot first (oldest on
-        // Axis0), leaves DomainC (Axis1 | Axis2) 100% untouched, and stops after 1 slot!
+        // Axis0), leaves DomainC (Axis1 | Axis2) 100% untouched, and stops after 1 slot.
         let _ = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 30, false)],
             &mut domains,
@@ -685,7 +685,7 @@ mod tests {
 
         // Scenario 4: Exogenous load on Axis0 pushes through elastic slots to accuracy floor:
         // hold=3 frees DomainA's elastic slot; hold=4 puts unfocused DomainB to sleep (Tier2),
-        // preserving focused DomainA's 100% accuracy floor!
+        // preserving focused DomainA's 100% accuracy floor.
         let d_h3 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 10, true)],
             &mut domains,

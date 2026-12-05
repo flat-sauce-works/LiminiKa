@@ -1,6 +1,8 @@
 # Contributing to LiminiKa
 
-LiminiKa is a personal, experimental playground exploring boundary-centric runtime architectures and local LLM steering. Code is dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** and documentation under **[CC BY 4.0](LICENSE-CC-BY-4.0)** so that anyone can freely explore, reuse, or take the ideas in their own direction.
+LiminiKa is a personal, experimental playground exploring domain-agnostic boundary control runtimes and local LLM steering. Code is dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** and documentation under **[CC BY 4.0](LICENSE-CC-BY-4.0)** so that anyone can freely explore, reuse, or take the ideas in their own direction.
+
+For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md) and [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md).
 
 ## Fork-First Approach
 
@@ -9,7 +11,7 @@ Because this repository evolves at the author's personal pace—including freque
 Upstream contributions are kept intentionally light and low-pressure:
 
 - **What fits upstream well**: Bug reports, focused bug fixes, typos, documentation improvements, and ideas or questions shared in **[Issues](https://github.com/flat-sauce-works/LiminiKa/issues)** or **[GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions)** (English or Japanese are both welcome).
-- **No merge guarantee**: To keep upstream nimble and faithful to ongoing personal experiments, uncoordinated feature PRs or PRs that pull the design in a different direction may be left unmerged or closed—even when the code is solid. Nothing personal; you are always welcome to keep and grow the change in your own fork.
+- **No merge guarantee**: To keep upstream nimble and faithful to ongoing personal experiments, uncoordinated feature PRs or PRs that pull the design in a different direction may be left unmerged or closed—even when the code is solid. You are always welcome to keep and grow the change in your own fork.
 - **No obligation**: Aside from keeping licensing and intellectual property clean, there are no deadlines, review SLAs, or maintenance obligations for either contributors or the author.
 
 ---
@@ -24,25 +26,30 @@ Keeping the repository permanently open and legally clear is the one non-negotia
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
   - **Ambiguous origins** (code with unclear or missing license terms)
 - **Original or permissive only**: All submitted code must be original or sourced strictly from permissively licensed projects (MIT, Apache-2.0, BSD, ISC, Zlib).
-- **Dependencies**: Any new dependencies in `Cargo.toml` or `CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` and a copyleft keyword scan) in CI.
+- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` and a copyleft keyword scan) in CI.
 
 ---
 
-## Asynchronous Workflow & Code Hygiene
+## Architectural Guardrails & Code Hygiene
 
-- **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release-ready snapshots).
-- **Minimal PR descriptions**: A single sentence explaining what you fixed or improved is plenty.
-- **Small, scoped PRs**: Focused bug fixes and documentation updates are easiest to review and merge. For broader experiments or alternate designs, a fork or a thread in [GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions) is usually a better home than an upstream PR.
-- **Low-pressure & red CI is fine**: If you do open an upstream PR, there is zero obligation to polish or maintain it long-term. Outside `license-ip-gate`, failing hygiene, formatting, or build checks are not treated as rejections—leave them as-is if you do not want to chase them.
-- **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`** (`resolver = "3"`).
-- **Formatting & hygiene**: Pure LF (`\n`) line endings, `<= 120` characters per line, two-line file + SPDX headers on source/config files, and zero raw CJK characters in source files (keep source comments and identifiers in English; Issues, PRs, and [Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions) are welcome in **English or Japanese**).
-- **Zero manual formatting pressure**: You do not need to align LF line endings, two-line SPDX headers, `cargo fmt`, or `clang-format` by hand before opening a PR. Regular CI stays fast and read-only (`contents: read`), while routine formatting and header fixes can be applied on demand via `cargo xtask --fix` or the standalone `autofix` workflow (which commits directly for same-repo branches or attaches an `autofix.patch` artifact for fork PRs).
+- **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
+- **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
+- **3-tier, 10-crate boundary**:
+  - `crates/` (`liminal`, `kernel`, `core`, `spec`, `host`, `store`, `cli`, `ffi`) stays 100% domain-agnostic with zero LLM code and must never depend on `adapters/`.
+  - `crates/spec` and `crates/host` remain zero external dependencies and zero `std::fs` (WASM-compatible).
+  - `crates/store` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto.
+  - `crates/ffi` depends strictly on `crates/{liminal,kernel,core}` (`0` external deps, `0` alloc, `0` float, `0 void*`).
+- **Unsafe code policy**: All 9 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `crates/ffi` with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and `catch_unwind`.
+- **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in each crate's `invariants.rs`.
+- **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, or `tests/fixtures/`.
+- **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
+- **Low-pressure & automated hygiene**: Outside `license-ip-gate`, failing formatting or build checks are never treated as rejections. Routine formatting and header normalization can be applied locally via `cargo xtask --fix` or on demand via the standalone `autofix` workflow.
 
 ---
 
 ## Optional Local Checks
 
-Running checks locally is completely optional—CI handles validation automatically on PRs. If you prefer to test locally in your fork or before opening a PR (see [Testing & Verification](./docs/dev/testing.md) for the full verification matrix):
+Running checks locally is optional—CI validates PRs automatically. See [`docs/dev/testing.md`](./docs/dev/testing.md) for the complete matrix.
 
 ### One-Command Hygiene & Formatting Fixer
 
@@ -50,26 +57,28 @@ Running checks locally is completely optional—CI handles validation automatica
 cargo xtask --fix
 ```
 
-Normalizes text files to LF, inserts or repairs two-line file + SPDX headers (never overwriting non-standard SPDX headers), and runs `cargo fmt`, `rustfmt`, and `clang-format` (if installed). Pass `cargo xtask --fix --check` for a read-only verification pass.
+Normalizes text files to LF, repairs two-line file + SPDX headers on non-frozen files, and runs `cargo fmt`, `rustfmt`, and `clang-format` (if installed). Pass `cargo xtask --fix --check` for read-only verification.
 
-### Rust Workspace, Static Architecture & Optional C/C++ Checks
+### Rust Workspace, Static Architecture, WASM & Optional Miri Checks
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo deny check licenses bans sources
-cargo xtask --check --audit
+cargo deny check advisories bans licenses sources
+cargo xtask --check --hotspots
 cargo xtask --check-cpp
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets --all-features
+cargo test --locked --workspace --doc --all-features
 ```
 
-### Native C11 / C++20 C-ABI Checks
+### Native C11 / C++20 C-ABI Checks (`ffi/`)
 
-Build `liminika-core` in release mode first so CMake can link the static library (on Windows, run from a Developer Command Prompt / `vcvars64.bat`):
+Build `liminika-ffi` in release mode first so CMake can link all 14 exported symbols (on Windows, run inside a Visual Studio x64 Developer Command Prompt / `vcvars64.bat`):
 
 ```bash
-cargo build --locked --release -p liminika-core
-cmake -B build -S .
+cargo build --locked --release -p liminika-ffi
+cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
@@ -78,4 +87,4 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 ## Larger Proposals
 
-For major architectural changes, new subsystems, or alternative directions, please start a thread in [GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions) or an [Issue](https://github.com/flat-sauce-works/LiminiKa/issues) before investing time in an upstream PR—or, even better, build it freely in your own fork and share a link in Discussions if you would like to show it off. Uncoordinated PRs that change the project's scope or direction may be closed without merging.
+For major architectural changes, new subsystems, or alternative directions, please start a thread in [GitHub Discussions](https://github.com/flat-sauce-works/LiminiKa/discussions) or an [Issue](https://github.com/flat-sauce-works/LiminiKa/issues) before investing time in an upstream PR—or build freely in your own fork and share a link in Discussions. Uncoordinated PRs that alter the project's scope or direction may be closed without merging.

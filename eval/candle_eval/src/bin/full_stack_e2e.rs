@@ -847,7 +847,7 @@ fn run_proof1_paired_accuracy(
         )?);
     }
 
-    // Exercise `.lmnkl` persistence + cold process restart + absence evaporation mid-stream!
+    // Exercise `.lmnkl` persistence + cold process restart + absence evaporation mid-stream.
     let turn_probe_q = backend.extract_pooled(AXIS1_TURNS[0].1, base_prebake.layer_mask)?;
     let bridge_input = LlmTurnInput {
         prompt_text: AXIS1_TURNS[0].1.to_string(),

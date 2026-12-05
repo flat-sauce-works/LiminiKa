@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 publish = false
+description = "Isolated libfuzzer-sys fuzzing targets for LiminiKa .lmnk, .lmnkc, .lmnkl, and .lmnkp codecs"
 
 [package.metadata]
 cargo-fuzz = true

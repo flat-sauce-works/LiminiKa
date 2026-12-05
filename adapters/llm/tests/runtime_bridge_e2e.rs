@@ -702,7 +702,7 @@ fn shared_arc_prebake_deduplicates_model_profile_across_512_spaces() {
     assert!(model_ram < 1024 * 1024, "model profile must stay < 1 MiB");
     assert!(
         total_ram_64 < unshared_equivalent / 4,
-        "Arc sharing must dramatically beat 64x duplication: total={total_ram_64} vs unshared={unshared_equivalent}"
+        "Arc sharing must stay well below 64x duplication: total={total_ram_64} vs unshared={unshared_equivalent}"
     );
 
     // Sweep all 512 spaces: shared model count remains strictly 1 and RAM stays constant.

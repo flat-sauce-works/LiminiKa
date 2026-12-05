@@ -309,7 +309,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     let energy_after_decay = horizon.get(0).unwrap().trace.level_q7;
     assert!(energy_after_decay < synth.raw().energy_q7 && energy_after_decay > 0);
 
-    // Turn t = 5: A calibrated Actual anchor arrives on matching cut channels -> cross-turn match!
+    // Turn t = 5: A calibrated Actual anchor arrives on matching cut channels -> cross-turn match.
     let anchor = CutFace::actual(
         4,
         CutShape::new(synth.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),

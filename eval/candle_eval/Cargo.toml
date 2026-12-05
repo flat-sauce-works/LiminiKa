@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 publish = false
+description = "Isolated GPU/CPU Candle evaluation harnesses for LiminiKa LLM steering and end-to-end scaling benchmarks"
 
 [workspace]
 resolver = "3"

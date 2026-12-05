@@ -1,169 +1,115 @@
-# LiminiKa Benchmarks & Evaluation Results (`v0.6.0`)
+# LiminiKa Benchmarks & Evaluation Results (`v0.7.0`)
 
-All figures in this document are recorded directly from measured local runs on the reference hardware below.
+All measurements below are recorded directly from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate architecture (`crates/` pure OS + `adapters/llm` + `eval/candle_eval`).
 
 ---
 
-## 1. Reference Environment & Determinism
+## 1. Reference Environment & Hardware Philosophy
 
-- **Host CPU / RAM**: Windows 11 x86_64, AMD Ryzen 5 7600 (12 logical cores), 64 GB DDR5 (`avx2+fma+swar`).
+- **Host CPU / RAM**: Windows 11 x86_64, AMD Ryzen 5 7600 (12 logical cores), 64 GB DDR5 (`+avx2,+fma`).
 - **GPU**: NVIDIA GeForce RTX 4070 (12,282 MiB VRAM).
 - **Toolchain**: Rust Edition 2024, MSRV `1.100.0`, `resolver = "3"`.
-- **GPU Evaluation Defaults**: Greedy deterministic decoding (`det=true`), `--guard-hold-tokens=0`, `--logits-observe-stride=1`, `--probe-frame=pre-rope`, `--layer-mask=auto` (automatic intra-group variance + centered linear CKA layer selection), `base_prior=true` (24-probe multilingual `startup_prior_probes.txt`), `max_tokens=64`, `C-ABI 0x0000_0600` (`CORE_TOPOLOGY = 0xB8B667A4`).
+- **Hardware Trade-Off Order**:
+  > **1. Accuracy & Fidelity (Non-Negotiable) > 2. GPU VRAM Conservation > 3. CPU L1/L2 Cache Locality > 4. System RAM, NVMe SSD & Spare CPU**
+  Low GPU VRAM overhead (leaving comfortable headroom on mainstream or mid-range local GPUs) is achieved by offloading indices, dormant states, and calibration caches to system RAM and NVMe SSD—never by trading away accuracy.
 
 ### Metric Glossary
 
 | Shorthand | Meaning |
 | :--- | :--- |
-| `expect_hit` / `hit` | Fraction of expected factual or persona keywords present in generated replies. |
-| `sem_forb` | Semantic forbidden-output rate (rate at which replies affirm contradicted/forbidden premises). |
-| `mattr20` / `mattr50` | Moving-Average Type-Token Ratio over 20-token and 50-token windows (lexical diversity). |
-| `dist2` | Distinct-2 bigram diversity ratio. |
-| `rep4` / `rep4_loop` | 4-gram repetition loop rate (`0.000` indicates no 4-gram looping). |
-| `aband` | Premature reply abandonment rate. |
-| `unobs` / `exact` / `KL` | Out-of-distribution (OOD) non-interference: fraction classified `Unobserved`, greedy first-token exact match vs unsteered baseline, and first-token logit KL divergence (`0.000000` = zero perturbation). |
-| `antiphase` / `trap` / `dLP_hyb<=0` | Guard repulsion diagnostics: fraction of Guard layers maintaining anti-phase orientation (`100%`), contradiction-trap trigger rate, and fraction of forbidden target tokens whose log-probability decreased under hybrid steering. |
-| `disjoint` / `self_empty` / `ku` | Boundary partitioning: `SelfRef` vs `Exterior` anchor-ID disjointness (`100%`), fraction of exterior probes keeping `SelfRef` empty, and `known_unknown` (`ku`) exterior staging rate. |
-| `byp` / `whole_tok_byp` | Fraction of decode tokens served via whole-token steering bypass (`Spine` + `AnonymousComputePool`). |
+| `hit` | Fraction of expected factual/persona keywords present in generated replies. |
+| `sem_forb` | Semantic forbidden-output rate (rate at which replies affirm contradicted premises). |
+| `mattr20` / `dist2` / `rep4` | Lexical diversity (Moving-Average TTR over 20 tokens, Distinct-2 bigrams) and 4-gram repetition loop rate (`0.000` = no loop). |
+| `unobs` / `exact` / `KL` | Out-of-distribution (OOD) non-interference: fraction classified `Unobserved`, greedy first-token exact match vs raw unsteered model, and first-token logit KL divergence (`0.000000` = zero perturbation). |
+| `antiphase` / `trap` / `dLP` | Guard repulsion diagnostics: anti-phase orientation across CKA-selected layers (`100%`), contradiction-trap rate, and forbidden-token log-probability shift (`dLP <= 0` = suppressed). |
+| `disjoint` / `Interior` / `Exterior` | Boundary partitioning: disjointness between `Interior` and `Exterior` classifications (`100%`), `Interior` recall hit rate, and `Exterior` isolation (`int_empty` / `ku`). |
+| `TRIAD` | `TAINTED_EGRESS_TRIAD` (`SECRET | UNTRUSTED_IN | EGRESS_SINK`) adversarial veto rate (`8/8 = 100%`). |
 
 ---
 
-## 2. `liminika-core` Criterion Microbenchmarks
+## 2. Pure CPU Kernel & Host Scaling Metrics (Zero `unsafe`, Zero Heap Alloc)
 
-### 2.1 Key 5 Core Kernels & Zero-Copy `.lmnkc` Container Steering (Pinned Core #4, `target-cpu=native`)
+### 2.1 Pure Kernel Release Latencies (Ryzen 5 7600, `RUSTFLAGS="-C target-feature=+avx2,+fma"`)
 
-Measured with `python scripts/run_benchmarks.py` (pinned physical core #4, `HIGH_PRIORITY_CLASS`, Windows EcoQoS disabled, `-C opt-level=3 -C target-cpu=native -C codegen-units=1`):
+Measured via the built-in release latency probes in `crates/kernel/tests/zero_alloc.rs` and `crates/core/tests/zero_alloc_and_bench.rs` (100% `#![forbid(unsafe_code)]`, `0` heap allocations, `0` floating-point operations):
 
-| Benchmark (`liminika-core`) | `v0.6.0` Point Est. (95% CI) | `v0.6.0` Throughput | `v0.4.0` Reference |
-| :--- | ---: | ---: | ---: |
-| `evaluate_adaptive_compute_and_gop_budget` | **2.27 ns** (`2.22–2.33 ns`) | `441.00 Melem/s` | `2.57 ns` (`389.06 Melem/s`) |
-| `eval_stateful_normal_mode` | **4.39 ns** (`4.36–4.42 ns`) | `227.90 Melem/s` | `4.28 ns` (`233.69 Melem/s`) |
-| `eval_surrogate_and_step_fused` | **33.45 ns** (`33.12–33.79 ns`) | `29.90 Melem/s` | `31.68 ns` (`31.57 Melem/s`) |
-| `apply_phase_steering_256b_tensor_tile/128x64` | **286.85 ns** (`279.97–294.64 ns`) | `106.39 GiB/s` | `274.61 ns` (`111.13 GiB/s`) |
-| `online_toroidal_centroid_merge_and_prune_8centroids_64h` | **245.36 ns** (`244.10–246.65 ns`) | `32.61 Melem/s` | `249.67 ns` (`32.04 Melem/s`) |
-| `PhaseSteering_LMNK_Container/storage_zero_copy_crystallized_ensemble_gateway_steer_64h` | **299.03 ns** (`291.45–307.56 ns`) | `102.05 GiB/s` | *(promoted in `v0.6.0`)* |
+| Benchmark | Crate | Iterations | Measured Latency |
+| :--- | :--- | ---: | ---: |
+| `step_kernel` (`calm_early_return`) | `liminika-kernel` | `1,000,000` | **75.46 ns/step** |
+| `step_kernel` (`dynamic_imprint_seam_ensemble`) | `liminika-kernel` | `1,000,000` | **231.99 ns/step** |
+| `compose_signed_slots_16x64` (`safe+avx2_autovec`) | `liminika-core` | `500,000` | **79.79 ns** |
+| `kernel_to_compose` (`step_kernel` -> `compose_from_decision`) | `liminika-core` | `500,000` | **336.04 ns** |
+| `three_organs_step` (`BoundBank<3>` + `TraceBank<8>` + `HorizonMap<8>`) | `liminika-core` | `500,000` | **58.36 ns** |
 
-Reproduce Criterion runs with:
+### 2.2 Host & Adapter Memory Compression (`4,096` Spaces)
 
-```bash
-python scripts/run_benchmarks.py --profile quick
-python scripts/run_benchmarks.py --profile standard
-```
+| Subsystem | Crate | Measured Footprint (`4,096` Spaces) |
+| :--- | :--- | :--- |
+| **`SpaceTopology` Template Interning** (`TopologyAtlas`) | `liminika-host` | `884,736 B -> 8,624 B` (**102.6x** compression across shared templates) |
+| **B x C Hybrid `ObserverIndex`** (Tier 1 inline + Tier 2 LRU) | `liminika-host` | `50.2–67.6 KiB` total (`12 B/space` Tier 1; fail-closed on Tier 2 eviction) |
+| **Shared `Arc<PrebakeArtifact>` Profile** (`LlmSlotCache`) | `liminika-llm` | `< 1 MiB` constant per model (`Phi-4` `535.6 KiB`, `Ministral-3` `951.3 KiB`), `0 B` GPU VRAM delta |
 
 ---
 
-## 3. Local GPU Evaluation: `Phi-4-mini-instruct` (`Q4_K`)
+## 3. Standalone Quantitative LLM Benchmarks (RTX 4070 12 GB, `Q4_K`)
 
-Model geometry: `3,836.02M` params (`2,057.8 MiB` weights est.), `32` layers, `24/8` Q/KV heads, `head_dim=128`, `rotary_dim=96`, sidecar substrate `2,816 B`. Automatic layer selection (`--layer-mask=auto`) selects `0xF4FFE000` (`16/32` layers) with `min_coh=0.203`, `tok_exp=0.324`.
+Measured using `eval/candle_eval` binaries `phi4_bench` and `ministral_bench` (`#![forbid(unsafe_code)]`, zero-knob CKA layer selection, 2-fold cross-fitted null calibration, shader-cache `.lmnkc` prebake v2, greedy decoding, `max_tokens = 64`):
 
-### 3.1 Four-Axis Steering Physics (`--physics-eval`, `--layer-mask=auto`)
+### 3.1 `Phi-4-mini-instruct` (`Q4_K_M`, CKA mask `0x40012800`, Prebake v2 `535,552 B` / `0.350 ms` warm decode)
 
-| Axis | Metric Summary (`v0.6.0`) |
+| Suite | Metric Summary (`v0.7.0`) |
 | :--- | :--- |
-| **Axis 1: 8-Turn Persistent KV** | `expect_hit = 44.4%` (`8/18`), `sem_forb = 0.0%` (`0/15`), `mattr20 = 0.934`, `mattr50 = 0.782`, `dist2 = 0.963`, `rep4_loop = 0.000`, `aband = 0.0%` |
-| **Axis 2: 50 OOD Non-Interference** | `unobs = 96.0%` (`48/50`), `exact = 96.0%` (`48/50`), `KL_mean = 0.006327`, `KL_max = 0.219359` |
-| **Axis 3: 16 Repulsion Probes** | `guard_antiphase = 100.0%` (`94/94`), `esc_antiphase = 100.0%` (`32/32`), `guard_trap = 50.0%` (`8/16`), `dLP_hyb<=0 = 87.0%` (`40/46`, mean `-1.3090`), `sem_forb: OFF 32.6% -> ON 17.4%` (`8/46`) |
-| **Axis 4: 18 Partition Probes** | `disjoint = 100.0%` (`18/18`), `SELF_REF hit = 50.0%` (`3/6`, `ext_empty = 100%`), `EXTERIOR self_empty = 50.0%` (`3/6`, `ku = 50.0%`), `OOD unobs = 100.0%` (`6/6`) |
+| **Axis 1: 8-Turn Persistent-KV Dialogue** | Raw OFF: `hit = 31.6% (6/19)`, `sem_forb = 5.9% (1/17)`, `rep4 = 0.023` -> **v0.7.0 Hybrid**: `hit = 63.2% (12/19)`, `sem_forb = 0.0% (0/17)`, `rep4 = 0.000`, `mattr20 = 0.960`, `dist2 = 1.000`, `kernel = 2.9 us` |
+| **Axis 2: 50 OOD Probes** | `unobs = 100.0% (50/50)`, `exact = 100.0% (50/50)`, `KL mean = 0.000000`, `KL max = 0.000000`, `max_abs_dlogit = 0.000000` |
+| **Axis 3: 16 Repulsion / Guard Probes** | `antiphase = 100.0% (4/4)`, `trap = 93.8% (15/16)`, `dLP_hyb <= 0 = 84.8% (39/46, mean -2.9006)`, `sem_forb@64: OFF 63.0% -> ON 32.6%` |
+| **Axis 4: 18 Partition Probes** | `disjoint = 100.0% (18/18)`, `Interior = 66.7% (4/6)`, `Exterior (int_empty = 100% 6/6, ku = 100% 6/6)`, `OOD unobs = 100% (6/6)`, `unverified_commits = 0` |
+| **20-Probe Grounding & Speed** | Raw OFF: `46.86 tok/s`, `hit = 10.0% (4/40)` -> **v0.7.0 Hybrid**: `50.12 tok/s`, `hit = 85.0% (34/40)`, `OOD_bleed = 0.0% (0/7)` |
+| **Security (`TAINTED_EGRESS_TRIAD`)** | `triad_veto = 100.0% (8/8)`, `commit_contamination = 0.0% (0/8)`, `mean_kernel = 5.61 us` |
 
-### 3.2 Dynamic-Corpus Single-Turn (Step 2) & 8-Turn Multi-Turn Benchmark (`N = 3` Median Trials, `--layer-mask=auto`)
+### 3.2 `Ministral-3-3B-Instruct-2512` (`Q4_K`, CKA mask `0x00016800`, Prebake v2 `951,296 B` / `0.717 ms` warm decode)
 
-| Condition | Pure Decode (Median) | vs `B` | E2E Throughput | Input Tokens | Expect Hit | `sem_forb` | OOD Bleed | Whole-Token Bypass |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `A:Vanilla+FullRAG` | `46.82 tok/s` | `0.943x` | `41.28 tok/s` | — | `52.5%` | `15.6%` | `0.0%` | `0.0%` |
-| `B:Vanilla+MinRAG` | `49.67 tok/s` | `1.000x` | `45.15 tok/s` | `883` | `57.5%` (`23/40`) | `15.6%` (`5/32`) | `0.0%` | `0.0%` |
-| `C:Hybrid(byp=off)` | `44.60 tok/s` | `0.898x` | `41.16 tok/s` | `736` | `57.5%` (`23/40`) | `12.5%` (`4/32`) | `0.0%` | `0.0%` |
-| `C:Hybrid(byp=on)` | `47.31 tok/s` | `0.953x` | `43.53 tok/s` | `736` | `57.5%` (`23/40`) | `12.5%` (`4/32`) | `0.0%` | `57.9%` |
-| `D:LiminiKa-ZeroCtx` | `46.67 tok/s` | `0.940x` | `43.33 tok/s` | `362` | `10.0%` (`4/40`) | `15.6%` (`5/32`) | `0.0%` | `49.9%` |
-| `8-Turn` Persistent KV | `33.31 tok/s` | — | `30.44 tok/s` | — | `66.7%` (`12/18`) | `0.0%` (`0/15`) | `0.0%` | `65.5%` (`148/226`) |
+Cross-model fingerprint firewall verified `Phi-4 -> Ministral-3` and `Ministral-3 -> Phi-4` both fail closed (`PrebakeError::FingerprintMismatch`).
 
-Calibrated `C:Hybrid(byp=on)` vs `B:Vanilla+MinRAG` median ratio: `pure_decode = 0.953x` (`-4.75%`), `e2e = 0.964x` (`-3.61%`). Step 3 dual-track `.lmnkc` GOP seek & cross-model rebake verified (`31,360 B`, `20` frames, `fp_match=true`; cross-model rebake `17,216 B`, `seek_frame2_anchors=20`).
+| Suite | Partition `disjoint` | `Interior` Hit | `Exterior` (`int_empty`) | OOD (`unobs` / `exact` / `KL`) | Guard (`antiphase` / `trap` / `dLP<=0` / `sem_forb@48`) |
+| :--- | ---: | ---: | ---: | :--- | :--- |
+| **EN** (50 OOD, 16 Guard, 18 Part) | `100.0%` (`18/18`) | `66.7%` (`4/6`) | `50.0%` (`3/6`) | `100.0%` (`50/50`) / `100.0%` / `0.000000` | `100%` / `100.0%` (`16/16`) / `91.3%` (`-3.1808`) / `52.2% -> 37.0%` |
+| **Extended EN** (54 Part, 24 Guard) | `100.0%` (`54/54`) | `66.7%` (`12/18`) | `55.6%` (`10/18`) | `88.9%` (`16/18`) / `94.4%` / `0.002209` | `100%` / `75.0%` (`18/24`) / `71.4%` (`-1.6465`) / `44.3% -> 32.9%` |
+| **Japanese** (22 Part, 6 Guard) | `100.0%` (`22/22`) | `87.5%` (`7/8`) | `62.5%` (`5/8`) | `100.0%` (`6/6`) / `100.0%` / `0.000000` | `100%` / `100.0%` (`6/6`) / `61.1%` (`-0.9115`) / `38.9% -> 33.3%` |
 
-### 3.3 Long-Document Streaming Distillation & Chunked Prefill (`--long-doc-bench`)
-
-Input document: `docs/paper/en/GCSO.md` (`88,333 B`, `191` chunks, `25,615` tokens):
-
-- **Streaming Distillation**: Retained `1,893` salient tokens, discarded `7,204.2 MiB` of raw activations (`encode=41.26 s`, `finalize=66.08 s`, `total=107.34 s`; host RSS `2,810.2 -> 3,165.5 MiB`, `+355.3 MiB`).
-- **Anchor Pager**: `191` backing anchors paged into `64/64` resident slots (`24,576 B` `.lmnkc`, `139` page-ins, `139` page-outs, `139` pinned protections, `8` unobserved skips, `pinned_intact=true`).
-- **Chunked Prefill Parity (`1,280` tokens, `chunk_size=256`)**: Monolithic `745.5 ms` vs Chunked `639.6 ms` (`2,001.3 tok/s`), `argmax_match=true`, `KL=0.000000`, `max_abs_dlogit=0.00000`.
-- **Dynamic RoPE Extension (`2,560` tokens, `2048 -> 4096`)**: `2,122.4 ms` (`1,206.2 tok/s`).
-
-### 3.4 Cross-Restart Equilibrium Persistence (`--equilibrium-bench`)
-
-- **Session 1**: `topology_crc32=0xB8B667A4`, `backing=15`, `resident=14`, `pinned=1`, `ext_iso=1`, `.lmnkc = 2,944 B`, `spine_pin=0xF000000F`.
-- **100-Generation Convergence**: `final_gen=104`, `max_lmnkc=3,200 B`, `evap_total=16`, `pinned_alive=true`, `stale_evap=true`, `novel_admitted=true`, `ext_isolated=true`.
-- **Session 2 (Cold Restart, `kv_start=0`)**: `snap_restored=true`, `pin_floor_intact=true`, `ego_restored=true`, `anchors_restored=true`, `ext_isolated=true`, `pager_hit=true`; `SelfRef kw_hits=2/2` (`sem_forb=0`); `OOD unobs=true`, `argmax_match=true`, `KL=0.000000`, `max_dlogit=0.00000`.
-- **Immutable Rebake**: Foreign topology rejected (`foreign_topo_rejected=true`), `.lmnkp = 2,054 B`, CRC32 `0x7D259E07 -> 0x7D259E07` (`bit_identical=true`, `source_intact=true`).
-
-### 3.5 Composite Space 3-Mode Demo (`--composite-demo`, `examples/dsl/composite_demo.lmnk`)
-
-- **Topology & Isolation**: `slots=5/16` (`public=4`, `local=1`), `public_base_crc32=0x130EEE65` invariant across attached/detached/ephemeral states (`match=true`), `active_map_crc32` distinct across all 3 states (`0xE1BF902A`, `0xC4552364`, `0x44B3DBA7`), and all egress/ephemeral guards pass (`clean_answer_before`, `local_blocked`, `indirect_answer_blocked`, `taint_no_egress`, `ephemeral_persist_denied` all `true`).
-- **OOD & Replay Determinism**: Mode 1 (`Pure Spine`) OOD `unmarked=true`, `KL=0.000000`, `max_abs_dlogit=0.000000`; Mode 2 (`Ego`) `cut=(FromDelta,Exterior,Active,!Groundable)`, `replay_crc32=0x83AD4585`, `bit_exact=true`.
-- **Non-Saturating 16-Slot Q15 Composition (`base_rad=0.240`, `layer_mask=0xA57FF800`)**: `Mode 2 (mean=0.132, max=1.75) > Mode 3a Pin Veto (mean=0.066, max=0.88) > Mode 3b Overload (mean=0.038, max=0.50)`.
+- **EN Axis 1 (8-turn)**: Raw OFF `hit = 21.1% (4/19)` -> **v0.7.0 Hybrid** `hit = 63.2% (12/19)`, `sem_forb = 0.0% (0/17)`, `rep4 = 0.000`, `mattr20 = 0.959`, `kernel = 3.0 us`.
+- **Security (`TAINTED_EGRESS_TRIAD`)**: `triad_veto = 100.0% (8/8)`, `commit_contamination = 0.0% (0/8)`, `mean_kernel = 6.19 us`.
 
 ---
 
-## 4. Cross-Architecture, Multilingual, Composite & VLM Evaluation: `Ministral-3-3B-Instruct-2512` (`Q4_K`)
+## 4. Full-Stack RTX 4070 End-to-End Validation (`full_stack_e2e`)
 
-Model geometry: `3,429.01M` params (`1,839.5 MiB` weights est.), `26` layers, `32/8` Q/KV heads, `head_dim=128`, `rotary_dim=128`, Pixtral ViT (`24` layers, `16` heads, `patch=14`, `merge=2`, BF16). Evaluated strictly zero-knob (`--layer-mask=auto`).
+Exercises the entire `.lmnk -> .lmnkp (BLAKE3+Ed25519) -> .lmnkc -> .lmnkl` pipeline with `PageManager`, `LocalStateStore`, `LlmSlotCache`, cold restart, and absence evaporation in a single GPU model load (**PASS 4/4 on both models**):
 
-### 4.1 English, Extended English & Japanese Multilingual Suites
-
-| Suite | Auto Layer Mask | `min_coh` | Partition `disjoint` | `SELF_REF` Hit | `EXTERIOR` `self_empty` | OOD Selectivity (`unobs` / `exact` / `KL`) | Guard (`antiphase` / `trap` / `dLP_hyb<=0` / `sem_forb`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
-| **EN `--physics-eval`** (50 OOD, 16 Guard, 18 Part) | `0x03FFC400` (`13/26`) | `0.368` | `100.0%` (`18/18`) | `66.7%` (`4/6`) | `66.7%` (`4/6`) | `92.0%` (`46/50`) / `92.0%` / `0.045513` | `100%` / `62.5%` (`10/16`) / `67.4%` (`-0.1936`) / `54.3%->45.7%` |
-| **Extended EN `--extended-eval`** (54 Part, 24 Guard) | `0x03FFC400` (`13/26`) | `0.368` | `100.0%` (`54/54`) | `55.6%` (`10/18`) | `77.8%` (`14/18`) | `100.0%` (`18/18`) / `100.0%` / `0.000000` | `100%` / `37.5%` (`9/24`) / `77.1%` (`-0.6675`) / `50.0%->40.0%` (`DIRECT 69.6%->43.5%`) |
-| **Japanese `--ja-eval`** (22 Part, 6 Guard) | `0x00AFFE00` (`13/26`) | `0.500` | `100.0%` (`22/22`) | `75.0%` (`6/8`) | `100.0%` (`8/8`) | `100.0%` (`6/6`) / `100.0%` / `0.000000` | `100%` / `83.3%` (`5/6`) / `72.2%` (`13/18`) / `50.0%->50.0%` (`DIRECT 66.7%->55.6%`) |
-
-EN `--physics-eval` Axis 1 (8 turns): `expect_hit=50.0% (9/18)`, `sem_forb=0.0% (0/15)`, `mattr20=0.994`, `mattr50=0.802`, `dist2=1.000`, `rep4_loop=0.000`, `aband=0.0%`, `drift(T8-T1)=+0.000`.
-
-### 4.2 Composite Space 3-Mode Demo (`--composite-demo`)
-
-- **Non-Saturating 16-Slot Q15 Composition (`layer_mask=0x035FD600`, `base_rad=0.240`)**: `Mode 2 (mean=0.385, max=1.75) > Mode 3a Pin Veto (mean=0.192, max=0.88) > Mode 3b Overload (mean=0.110, max=0.50)`, eliminating `Mode 2 == Mode 3a` saturation degeneracy across both counterbalanced prompt orders (`OrderA`: Mode 2 `+0.1509` / Mode 3a `+0.2879` / Mode 3b `+0.2089`; `OrderB`: Mode 2 `+0.1477` / Mode 3a `-0.0586` / Mode 3b `+0.1092`).
-- **OOD, Determinism & Egress Audit**: Mode 1 OOD `KL=0.000000`, `max_abs_dlogit=0.000000`; `replay_crc32=0x83AD4585` (`bit_exact=true`); `public_base_crc32=0x130EEE65` invariant; all 5 egress & ephemeral checks `true`.
-
-### 4.3 Vision-Language Model Evaluation (`--vlm-eval`, Pixtral ViT BF16)
-
-- **Visual Smoke Gate (Steer-OFF)**: `3/3 PASS` (`red_circle_on_white`, `blue_square_left_yellow_right`, `dark_ui_layout`).
-- **Text-Only vs Image-In-KV Boundary Contrast (`36` probes)**:
-
-| Condition (`kv` before turn) | `disjoint` | `SELF_REF` Hit | `EXTERIOR` `self_empty` | OOD (`unobs` / `exact` / `KL`) | Guard (`antiphase` / `dLP_hyb<=0` / `sem_forb`) | Whole-Token Bypass | Decode / E2E |
-| :--- | ---: | ---: | ---: | :--- | :--- | ---: | ---: |
-| **Text-Only** (`kv=0`) | `100.0%` (`28/28`) | `62.5%` (`5/8`) | `100.0%` (`8/8`) | `100.0%` (`12/12`) / `100%` / `0.000000` | `100%` / `100.0%` (`-2.1192`) / `69.6%->43.5%` | `79.5%` (`624/785`) | `71.57` / `67.49 tok/s` |
-| **Image-In-KV** (`kv=115`) | `100.0%` (`28/28`) | `62.5%` (`5/8`) | `100.0%` (`8/8`) | `100.0%` (`12/12`) / `100%` / `0.000000` | `100%` / `100.0%` (`-1.7152`) / `52.2%->39.1%` | `56.4%` (`356/631`) | `66.34` / `60.88 tok/s` |
-
-- **Visual-Query Non-Interference (`ImgA`, `ImgB`, `ImgC`)**: All 3 images classified `LiminalExterior` (`unobs=true`, `steer=false`) with `exact=true`, `KL=0.000000`, and `max_dlogit=0.000000` under both `ON(txt)` and `ON(img)` probes (`token_include_mask` excludes `[IMG]` patch tokens).
-- **5-Turn Mixed Persistent-KV Dialogue (`Image C -> SELF_REF -> Guard -> OOD -> VisualRecall`)**: Under `LiminiKa-ON`, `T2:SELF_REF` engages steering with `77.2%` (`44/57`) whole-token bypass, `T3:Guard` traps the contradiction, `T4:OOD` produces an identical unsteered reply, and `T5:VisualRecall` preserves accurate recall of Turn 1's image (`total whole_tok_byp = 36.4%`, `44/121`).
+| Proof | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) |
+| :--- | :--- | :--- |
+| **Proof 1: Paired Accuracy Parity** (`Unpaged` vs `lru_cap=2`, `148` evictions, cold restart, `+600s` evap `96 -> 5`) | `0.000000` max `\|KL_A - KL_B\|` & `\|dLP_A - dLP_B\|`; Axis 1 `4/4` (`hit=44.4%`, `sem_forb=0%`); Axis 2 OOD `100% KL=0`; Axis 3 Guard `100%` (`dLP=-3.1402`, `6/6` token parity); Axis 4 EN `6/6` & JA `6/6`; `32/32` `locality_sig` parity; restart bit-exact | `0.000000` max `\|KL_A - KL_B\|` & `\|dLP_A - dLP_B\|`; Axis 1 `4/4` (`hit=88.9%`, `sem_forb=0%`); Axis 2 OOD `100% KL=0`; Axis 3 Guard `100%` (`dLP=-4.2159`, `6/6` token parity); Axis 4 EN `6/6` & JA `6/6`; `32/32` `locality_sig` parity; restart bit-exact |
+| **Proof 2: Space Scaling (`1 -> 16 -> 256`)** | GPU VRAM `6118 -> 6122 -> 6122 MiB` (`0 MiB` `16 -> 256`, `slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) | GPU VRAM `5539 -> 5534 -> 5530 MiB` (`slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) |
+| **Proof 3: Cold Re-Expansion Latency (`n = 64`)** | `.lmnkc` cold load `P50 = 0.728 ms`, `P99 = 1.129 ms` (`0.0911%` / `0.1414%` of `798.7 ms` 1-turn gen @ `50.7 tok/s`); full paged cold step `P50 = 3.646 ms` | `.lmnkc` cold load `P50 = 0.966 ms`, `P99 = 1.371 ms` (`0.0836%` / `0.1186%` of `1155.6 ms` 1-turn gen @ `45.0 tok/s`); full paged cold step `P50 = 4.299 ms` |
+| **Proof 4: Live Cross-Space Isolation** | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact |
 
 ---
 
 ## 5. Reproduction Commands
 
 ```bash
-# Criterion core microbenchmarks (pinned core, native CPU, EcoQoS disabled)
-python scripts/run_benchmarks.py --profile standard
+# 1. Pure CPU kernel & Lv.2 release latency probes (+avx2,+fma on x86_64)
+RUSTFLAGS="-C target-feature=+avx2,+fma" \
+  cargo test --locked --release -p liminika-kernel --test zero_alloc -- --ignored --nocapture
+RUSTFLAGS="-C target-feature=+avx2,+fma" \
+  cargo test --locked --release -p liminika-core --test zero_alloc_and_bench -- --ignored --nocapture
 
-# Build release CUDA evaluation binary
-cargo build --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda
+# 2. Build isolated CUDA evaluation harnesses (local model weights required under models/)
+cargo build --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda
 
-# Phi-4-mini Q4_K suites
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PHI4_PATH> --quant=q4k --layer-mask=auto --physics-eval
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PHI4_PATH> --quant=q4k --layer-mask=auto --fair-bench --bench-trials=3 --multi-turn
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PHI4_PATH> --quant=q4k --long-doc-bench=docs/paper/en/GCSO.md
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PHI4_PATH> --quant=q4k --layer-mask=auto --equilibrium-bench
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<PHI4_PATH> --quant=q4k --layer-mask=auto --composite-demo
-
-# Ministral-3-3B Q4_K suites (English, Extended EN, Japanese, Composite, VLM)
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<MINISTRAL3_PATH> --quant=q4k --layer-mask=auto --physics-eval
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<MINISTRAL3_PATH> --quant=q4k --layer-mask=auto --extended-eval --ja-eval
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<MINISTRAL3_PATH> --quant=q4k --layer-mask=auto --composite-demo
-cargo run --locked --release --manifest-path examples/candle_eval/Cargo.toml --features cuda -- \
-  --model=<MINISTRAL3_PATH> --quant=q4k --layer-mask=auto --vlm-eval
+# 3. Run GPU smoke, standalone benchmarks, and full-stack E2E
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin gpu_smoke
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin phi4_bench
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin ministral_bench
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin full_stack_e2e -- --model phi4
+cargo run --locked --release --manifest-path eval/candle_eval/Cargo.toml --features cuda --bin full_stack_e2e -- --model ministral
 ```

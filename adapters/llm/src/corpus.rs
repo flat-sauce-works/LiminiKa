@@ -743,7 +743,7 @@ impl GroundedCorpus {
         }
 
         // In `Interior`, force non-calm path via `conflict_q7 = 0` + lane score > `LANE_CALM_PASS`,
-        // while `Unobserved` takes the exact O(1) `early_calm_return = true` path!
+        // while `Unobserved` takes the exact O(1) `early_calm_return = true` path.
         self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
         let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &k_in);
@@ -930,7 +930,7 @@ mod tests {
         assert!(r_int.exterior_ids.is_empty());
 
         // Mixed query: macro mean still lies inside Fact A's basin, yet 3 of 4 micro tokens are
-        // novel unknown concepts -> lossless micro-to-macro abstraction lifts to Exterior!
+        // novel unknown concepts -> lossless micro-to-macro abstraction lifts to Exterior.
         let unk1 = synth(dim, 31_001);
         let unk2 = synth(dim, 31_002);
         let unk3 = synth(dim, 31_003);
