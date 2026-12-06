@@ -20,8 +20,8 @@ use liminika_core::BoundBank;
 use liminika_liminal::{LogicalEpoch, Q7_UNIT};
 
 use crate::atlas::SpaceId;
+use crate::clock::HoldTicks;
 use crate::observer_index::ObserverIndex;
-use crate::time::HoldTicks;
 
 /// Maximum anonymous telemetry axes arbitrated by [`ResourceBroker`] (`8`, bit width of `u8`).
 pub const MAX_BROKER_AXES: usize = 8;

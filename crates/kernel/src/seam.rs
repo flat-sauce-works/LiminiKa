@@ -133,7 +133,7 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 
 use liminika_liminal::{
-    Action, Actual, Clearance, Commit, Indivisible, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK,
+    Action, Actual, Clearance, Commit, MAX_TAG_CLAUSES, Observed, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity, PolicyEvalReport, PolicyTag,
     Predicted, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     RESTRICT_UPWARD_TAINT_MASK, TagClause, eval_tag_clauses, propagate_upward,
@@ -409,15 +409,15 @@ impl CutFace<Actual> {
 }
 
 impl CutFace<Predicted> {
-    /// Projects a pre-contact [`Indivisible<u16>`] channel mask into a confined [`Predicted`] cut
-    /// face, consuming `1` unit from `budget`.
+    /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
+    /// [`Predicted`] cut face, consuming `1` unit from `budget`.
     ///
     /// Explicitly refuses `POLICY_TAG_EGRESS_SINK` so an active egress actuator can never be
-    /// laundered into a `Predicted` cut face.
+    /// converted into a `Predicted` cut face.
     #[inline]
     #[must_use]
-    pub fn from_unmarked(
-        unmarked_channels: Indivisible<u16>,
+    pub fn from_observed_channels(
+        observed_channels: Clearance<Observed, u16>,
         domain_id: u16,
         policy_tag: PolicyTag,
         restrict_mask: u8,
@@ -429,7 +429,7 @@ impl CutFace<Predicted> {
         if policy_tag.has_any(POLICY_TAG_EGRESS_SINK) || clamped_energy == 0 {
             return None;
         }
-        let shape = CutShape::new(unmarked_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
+        let shape = CutShape::new(observed_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
         if !budget.try_consume() {
             return None;
         }
@@ -1039,7 +1039,7 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_liminal::POLICY_TAG_SECRET;
+    use liminika_liminal::{Indivisible, Lacuna, POLICY_TAG_SECRET};
 
     #[test]
     fn egress_sink_cannot_be_projected_or_stamped_as_predicted() {
@@ -1049,10 +1049,12 @@ mod tests {
             CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
         assert!(egress.abstract_upward(&mut budget, 1).is_none());
 
-        let unmarked = Indivisible::new(0b0111u16);
+        let observed = Indivisible::new(0b0111u16)
+            .imprint(Lacuna::Exterior)
+            .unwrap();
         assert!(
-            CutFace::<Predicted>::from_unmarked(
-                unmarked,
+            CutFace::<Predicted>::from_observed_channels(
+                observed,
                 2,
                 PolicyTag::new(POLICY_TAG_EGRESS_SINK),
                 0,

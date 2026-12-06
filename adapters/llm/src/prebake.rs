@@ -13,8 +13,9 @@
 //! caller can safely fall back to a fresh bake.
 
 use liminika_core::{
-    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, ContainerError, ContainerView,
-    SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container, required_container_len,
+    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
+    CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView, SectionInput, VECTOR_LEN,
+    compute_crc32_ieee, encode_container, required_container_len,
 };
 use liminika_kernel::MAX_LANES;
 
@@ -454,6 +455,13 @@ impl PrebakeArtifact {
     pub fn decode(bytes: &[u8], expected: &PrebakeFingerprint) -> Result<Self, PrebakeError> {
         let view = ContainerView::parse(bytes)?;
         let hdr = view.header();
+        let required_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
+        let forbidden_flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_PORTABLE_PACKAGE;
+        if (hdr.container_flags & required_flags) != required_flags
+            || (hdr.container_flags & forbidden_flags) != 0
+        {
+            return Err(PrebakeError::Malformed);
+        }
         if hdr.topology_crc32 != expected.crc32() {
             return Err(PrebakeError::FingerprintMismatch);
         }
@@ -1026,5 +1034,49 @@ mod tests {
             PrebakeArtifact::decode(&out[..n], &fp),
             Err(PrebakeError::NonFinite)
         );
+    }
+
+    #[test]
+    fn prebake_decode_rejects_missing_required_or_incompatible_container_flags() {
+        let (good, fp) = sample_artifact();
+        let bytes = good.encode().unwrap();
+        let view = ContainerView::parse(&bytes).unwrap();
+        let payloads: Vec<(u16, Vec<u8>)> = [
+            SECTION_PREBAKE_META,
+            SECTION_PREBAKE_PRIOR,
+            SECTION_PREBAKE_ENVELOPE,
+            SECTION_PREBAKE_REFS,
+            SECTION_PREBAKE_STEER,
+            SECTION_PREBAKE_SIMHASH,
+        ]
+        .iter()
+        .map(|&k| (k, view.find_section(k).unwrap().1.to_vec()))
+        .collect();
+        let inputs: Vec<SectionInput<'_>> = payloads
+            .iter()
+            .map(|(k, p)| SectionInput {
+                kind: *k,
+                flags: 0,
+                payload: p,
+            })
+            .collect();
+
+        for bad_flags in [
+            0u32,
+            CONTAINER_FLAG_COMPILED_CACHE,
+            CONTAINER_FLAG_LOCAL,
+            CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
+            CONTAINER_FLAG_PORTABLE_PACKAGE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_PORTABLE_PACKAGE,
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        ] {
+            let mut out = vec![0u8; required_container_len(&inputs).unwrap()];
+            let n = encode_container(bad_flags, fp.crc32(), 0, &inputs, &mut out).unwrap();
+            assert_eq!(
+                PrebakeArtifact::decode(&out[..n], &fp),
+                Err(PrebakeError::Malformed),
+                "expected container flags 0x{bad_flags:x} to be rejected"
+            );
+        }
     }
 }

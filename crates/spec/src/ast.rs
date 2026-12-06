@@ -15,6 +15,7 @@
 //! Zero floating-point weights, zero empirical tuning knobs, and zero domain-specific jargon
 //! appear anywhere in this AST.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Source location (`1`-based line and column) attached to every declaration and error.
@@ -331,10 +332,14 @@ impl SpecDocument {
                 s
             })
             .collect();
+        let used_resources: BTreeSet<&str> = kept_spaces
+            .iter()
+            .flat_map(|s| s.uses.iter().map(String::as_str))
+            .collect();
         let kept_resources: Vec<ResourceDecl> = self
             .resources
             .iter()
-            .filter(|r| kept_spaces.iter().any(|s| s.uses.contains(&r.name)))
+            .filter(|r| used_resources.contains(r.name.as_str()))
             .cloned()
             .collect();
         Self {

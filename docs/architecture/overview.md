@@ -53,11 +53,11 @@ LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (pagin
 
 Time is split cleanly into two zero-overhead `#[repr(transparent)]` layers so `Lv.0..=Lv.2` remain clockless and deterministic:
 
-- **Layer 1 (`crates/liminal/src/time.rs`, clockless)**:
+- **Layer 1 (`crates/liminal/src/epoch.rs`, clockless)**:
   - `LogicalEpoch(u32)` (`4 B`, saturating `.next()`): monotonic turn counter.
   - `EpochLow16(u16)` (`2 B`): compact epoch tag inside `PortObservation`.
   - `AgeEpochs(u8)` (`1 B`): saturating logical age.
-- **Layer 2 (`crates/host/src/time.rs`, host wall-clock & broker duration)**:
+- **Layer 2 (`crates/host/src/clock.rs`, host wall-clock & broker duration)**:
   - `WallClockSec(u64)` (`8 B`): UNIX wall-clock seconds with `.high_water()` protection against NTP backward jumps and `.evaporation_ticks_since()` for absence evaporation.
   - `EvaporationUnitSec(u32)` (`4 B`, `DISABLED = 0`): per-space discrete evaporation granularity.
   - `HoldTicks(u32)` (`4 B`): contention broker hysteresis window.

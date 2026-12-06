@@ -85,9 +85,13 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink/reparse point or
-/// cannot be inspected for any reason other than `ErrorKind::NotFound`.
-pub(crate) fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
+/// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS
+/// reparse point, or cannot be inspected for any reason other than `ErrorKind::NotFound`.
+///
+/// # Errors
+/// Returns [`PathGuardError::SymlinkComponent`] if `path` is a symbolic link or NTFS reparse
+/// point, or [`PathGuardError::DisallowedPathSyntax`] on any other metadata inspection error.
+pub fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {

@@ -1549,3 +1549,159 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
     assert!(inner.contains("&#35;10&#59;"));
     assert!(inner.contains("&amp;"));
 }
+
+#[test]
+fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_error() {
+    struct EvictTracker {
+        evicted: Vec<(SpaceId, ExecutorSlotId)>,
+    }
+
+    impl ExecutorSlotHook for EvictTracker {
+        fn on_slot_activated(
+            &mut self,
+            _space_id: SpaceId,
+            _slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            Ok(())
+        }
+
+        fn on_slot_evicted(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
+            self.evicted.push((space_id, slot));
+        }
+    }
+
+    let root_topo = make_hub_topology(16);
+    let leaf_topo = make_leaf_topology(false);
+    let bounds = default_bounds();
+    let resonance = default_resonance();
+
+    let bp1 = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: false,
+                locality_sig_hint: 0xAA00_0001,
+                topology: root_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(10)),
+                evaporation_unit_sec: None,
+            },
+            SpaceBlueprint {
+                name: "child".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: 0xAA00_0002,
+                topology: leaf_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "child.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(20)),
+                evaporation_unit_sec: None,
+            },
+        ],
+    };
+
+    let mut pager = PageManager::from_blueprint(
+        &bp1,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+    )
+    .expect("pager");
+
+    let tel = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut budget = StepBudget::new(4);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 96;
+    input.observations[0].locality_sig = 0xAA00_0001;
+    let mut tracker = EvictTracker {
+        evicted: Vec::new(),
+    };
+    let _ = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA00_0002,
+                telemetry: &tel,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(100),
+            },
+            Some(&mut tracker),
+        )
+        .expect("step root");
+    let before_slots = pager.resident_executor_slots();
+    assert!(!before_slots.is_empty());
+
+    let policy = SeamPolicy::with_egress_triad();
+    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let trusted_a =
+        CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+    let trusted_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+    let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
+
+    // Failed blueprint audit must not notify on_slot_evicted and must leave residents intact.
+    let bad_bp = AtlasBlueprint { spaces: Vec::new() };
+    let bad_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
+    assert!(
+        pager
+            .commit_atlas_mutation_with_hook(
+                bad_clearance,
+                &bad_bp,
+                EvaporationUnitSec::DISABLED,
+                &mut tracker,
+            )
+            .is_err()
+    );
+    assert!(tracker.evicted.is_empty());
+    assert_eq!(pager.resident_executor_slots(), before_slots);
+
+    // Valid swap notifies on_slot_evicted for every bound resident slot before clearing.
+    let bp2 = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "root_v2".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            is_local_only: false,
+            locality_sig_hint: 0xBB00_0001,
+            topology: root_topo,
+            bound_specs: bounds,
+            resonance,
+            page_locator: PageLocator {
+                blueprint_rel: "root_v2.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(30)),
+            evaporation_unit_sec: None,
+        }],
+    };
+    let ok_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
+    pager
+        .commit_atlas_mutation_with_hook(
+            ok_clearance,
+            &bp2,
+            EvaporationUnitSec::DISABLED,
+            &mut tracker,
+        )
+        .expect("commit with hook");
+    assert_eq!(pager.atlas().len(), 1);
+    assert!(pager.resident_executor_slots().is_empty());
+    let evicted_slots: Vec<ExecutorSlotId> = tracker.evicted.iter().map(|(_, s)| *s).collect();
+    assert_eq!(evicted_slots, before_slots);
+}

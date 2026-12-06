@@ -12,6 +12,8 @@
 //! - [`policy`]: 8-bit [`PolicyTag`], clause tables, and the upward-restriction contract.
 //! - [`scope`]: Directed [`ScopeFrame`] (8 B) and 16-byte [`PortObservation`] (`locality_sig`).
 //! - [`pulse`]: Unified 64-byte [`BoundaryPulse`] frame.
+//! - [`epoch`]: Clockless logical epoch ([`LogicalEpoch`], [`EpochLow16`]) and saturating age
+//!   ([`AgeEpochs`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -19,6 +21,8 @@
 
 /// Cut polarity, four-state `Lacuna`, pre-contact `Indivisible`, and graded `Clearance`.
 pub mod axiom;
+/// Clockless zero-overhead logical epoch and saturating age primitives.
+pub mod epoch;
 /// Single ledger of irreducible mathematical, structural, and safety invariants.
 pub mod invariants;
 /// Policy tags, clause tables, and the monotonic upward-restriction contract.
@@ -27,12 +31,10 @@ pub mod policy;
 pub mod pulse;
 /// Directed scope coordinates and compact 16-byte port observations.
 pub mod scope;
-/// Clockless zero-overhead logical epoch and saturating age primitives.
-pub mod time;
 
 pub use self::axiom::*;
+pub use self::epoch::*;
 pub use self::invariants::*;
 pub use self::policy::*;
 pub use self::pulse::*;
 pub use self::scope::*;
-pub use self::time::*;

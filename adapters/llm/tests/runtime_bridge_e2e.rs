@@ -1211,3 +1211,95 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks() {
+    let tmp = fresh_temp_dir("atomic_cache_errors");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "atomic probe 0",
+        "atomic probe 1",
+        "atomic probe 2",
+        "atomic probe 3",
+        "atomic probe 4",
+        "atomic probe 5",
+        "atomic probe 6",
+        "atomic probe 7",
+    ];
+    let model_hash: u64 = 0x5555_6666_7777_8888;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
+
+    let cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 2);
+
+    // Unregistered slot in write_slot_cache must report space: None (never dummy SpaceId(0)).
+    let err = cache
+        .write_slot_cache(ExecutorSlotId(77), &art)
+        .expect_err("unregistered slot must fail");
+    assert!(
+        matches!(
+            err,
+            RuntimeBridgeError::UnregisteredSlot {
+                space: None,
+                slot: Some(ExecutorSlotId(77))
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Invalid artifact in write_shared_cache must report SharedPrebake (never dummy ExecutorSlotId(0)).
+    let mut bad_art = art.clone();
+    bad_art.base_prior.mean[0] = f32::NAN;
+    let shared_err = cache
+        .write_shared_cache("models/bad.lmnkc", &bad_art)
+        .expect_err("NaN artifact must fail encode");
+    assert!(
+        matches!(
+            shared_err,
+            RuntimeBridgeError::SharedPrebake {
+                ref cache_rel_path,
+                error: PrebakeError::NonFinite,
+            } if cache_rel_path == "models/bad.lmnkc"
+        ),
+        "unexpected shared encode error: {shared_err:?}"
+    );
+
+    // Repeated atomic writes overwrite cleanly and leave zero temp files behind.
+    let shared_path = cache
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .expect("initial shared write");
+    let shared_path_2 = cache
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .expect("atomic overwrite shared write");
+    assert_eq!(shared_path, shared_path_2);
+    let models_dir = cache_dir.join("models");
+    let has_tmp = fs::read_dir(&models_dir)
+        .expect("read models dir")
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+    assert!(!has_tmp, "no temp .lmnkc files should remain");
+
+    #[cfg(unix)]
+    {
+        let victim = tmp.join("cache_victim.txt");
+        fs::write(&victim, b"untouched").expect("write victim");
+        let link_path = models_dir.join("symlink.lmnkc");
+        std::os::unix::fs::symlink(&victim, &link_path).expect("symlink");
+        let sym_err = cache
+            .write_shared_cache("models/symlink.lmnkc", &art)
+            .expect_err("symlink .lmnkc target must be rejected");
+        assert!(matches!(sym_err, RuntimeBridgeError::PathGuard(_)));
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

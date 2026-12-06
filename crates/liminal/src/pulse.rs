@@ -7,13 +7,13 @@
 use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
+use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
     PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_KNOWN_FLAGS, PULSE_RESERVED_LEN,
     PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
 };
-use crate::time::LogicalEpoch;
 
 /// Packs a 2-bit `Lacuna` code and a 2-bit `CLEARANCE_CODE_*` into a 4-bit pulse state code.
 #[inline(always)]

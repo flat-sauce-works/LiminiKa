@@ -362,10 +362,11 @@ impl LocalStateStore {
         expected_topology_crc32: u32,
     ) -> Result<Option<DormantSpaceState>, StateIoError> {
         let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        if !target.exists() {
-            return Ok(None);
-        }
-        let file = File::open(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        let file = match File::open(&target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StateIoError::Io(e.to_string())),
+        };
         let mut bytes = Vec::new();
         file.take((MAX_CONTAINER_BYTES as u64) + 1)
             .read_to_end(&mut bytes)

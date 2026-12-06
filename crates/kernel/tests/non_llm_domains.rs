@@ -93,7 +93,8 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     // 2. Live EGRESS_SINK downgrade attack: attempting to imprint port 2 under
     //    `LENS_FLAG_EXTERIOR_AS_PREDICTED` must keep it strictly `Actual` (never `Predicted`),
-    //    and direct `CutFace<Predicted>::from_unmarked` / `abstract_upward` must reject it.
+    //    and direct `CutFace<Predicted>::from_observed_channels` / `abstract_upward` must reject
+    //    it.
     let mut budget = StepBudget::new(4);
     let egress_res = unmarked_resident(2, topo.ports[2], attack_in.observations[2]);
     let imprinted = imprint_resident(&policy.contact_lens, &egress_res, &mut budget).unwrap();
@@ -103,9 +104,12 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
         }
         ImprintedCut::Predicted(_) => panic!("live EGRESS_SINK must never imprint as Predicted"),
     }
+    let observed_channels = Indivisible::new(0b1111u16)
+        .imprint(Lacuna::Exterior)
+        .unwrap();
     assert!(
-        CutFace::<liminika_liminal::Predicted>::from_unmarked(
-            Indivisible::new(0b1111u16),
+        CutFace::<liminika_liminal::Predicted>::from_observed_channels(
+            observed_channels,
             2,
             PolicyTag::new(POLICY_TAG_EGRESS_SINK),
             0,

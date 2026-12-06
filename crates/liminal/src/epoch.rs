@@ -1,4 +1,4 @@
-// name: crates/liminal/src/time.rs
+// name: crates/liminal/src/epoch.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Clockless, zero-overhead (`#[repr(transparent)]`) logical time primitives shared by `Lv.0`–`Lv.2`.

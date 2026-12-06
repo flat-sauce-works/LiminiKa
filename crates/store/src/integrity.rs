@@ -54,6 +54,12 @@ const CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V07-SIGNATURE-V2\0";
 const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNKP-V07-CONTENT-HASH-V1\0";
 const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNKP-V07-SIGNATURE-V2\0";
 const MAX_KEY_FILE_BYTES: u64 = 1024;
+const MAX_BOUND_SIG_MESSAGE_BYTES: usize = 64;
+
+const _: () = {
+    assert!(CONTAINER_SIG_DOMAIN.len() + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    assert!(ARCHIVE_SIG_DOMAIN.len() + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+};
 
 /// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -258,19 +264,25 @@ impl VerifyingPublicKey {
         Self::from_slice(&buf)
     }
 
-    /// Writes this 32-byte verifying public key to `path` after validating `path` through
-    /// `path_guard`.
+    /// Atomically writes this 32-byte verifying public key to `path` after validating `path`
+    /// through `path_guard` and rejecting any existing symbolic link or Windows NTFS reparse point
+    /// at `path`.
     ///
     /// # Errors
-    /// Returns [`IntegrityError`] on path guard rejection or filesystem I/O failure.
+    /// Returns [`IntegrityError`] on path guard or symlink/reparse rejection, entropy error, or
+    /// filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
         validate_local_output_path(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("verifying_key");
+        reject_symlink_or_reparse_at(path, label)?;
+        let parent_dir = parent_dir_for_save(path);
+        if parent_dir != Path::new(".") {
+            std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
         }
-        std::fs::write(path, self.0).map_err(|e| IntegrityError::Io(e.to_string()))
+        write_public_key_atomic(parent_dir, path, label, &self.0)
     }
 
     /// Returns the raw 32-byte public key.
@@ -397,7 +409,7 @@ impl SigningKeyPair {
     ) -> [u8; SIGNATURE_BYTES] {
         let signing = SigningKey::from_bytes(&self.seed);
         let msg = build_bound_sig_message(CONTAINER_SIG_DOMAIN, algo, content_hash);
-        let sig: Signature = signing.sign(&msg);
+        let sig: Signature = signing.sign(msg.as_bytes());
         sig.to_bytes()
     }
 
@@ -410,8 +422,20 @@ impl SigningKeyPair {
     ) -> [u8; SIGNATURE_BYTES] {
         let signing = SigningKey::from_bytes(&self.seed);
         let msg = build_bound_sig_message(ARCHIVE_SIG_DOMAIN, algo, content_hash);
-        let sig: Signature = signing.sign(&msg);
+        let sig: Signature = signing.sign(msg.as_bytes());
         sig.to_bytes()
+    }
+}
+
+struct BoundSigMessage {
+    buf: [u8; MAX_BOUND_SIG_MESSAGE_BYTES],
+    len: usize,
+}
+
+impl BoundSigMessage {
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
@@ -419,12 +443,16 @@ fn build_bound_sig_message(
     domain: &[u8],
     algo: HashAlgorithm,
     digest: &[u8; CONTENT_HASH_BYTES],
-) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(domain.len() + 2 + CONTENT_HASH_BYTES);
-    msg.extend_from_slice(domain);
-    msg.extend_from_slice(&algo.section_kind().to_le_bytes());
-    msg.extend_from_slice(digest);
-    msg
+) -> BoundSigMessage {
+    let total = domain.len() + 2 + CONTENT_HASH_BYTES;
+    debug_assert!(total <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    let mut buf = [0u8; MAX_BOUND_SIG_MESSAGE_BYTES];
+    buf[..domain.len()].copy_from_slice(domain);
+    let algo_start = domain.len();
+    buf[algo_start..algo_start + 2].copy_from_slice(&algo.section_kind().to_le_bytes());
+    let digest_start = algo_start + 2;
+    buf[digest_start..total].copy_from_slice(digest);
+    BoundSigMessage { buf, len: total }
 }
 
 struct TempFileGuard {
@@ -471,6 +499,30 @@ fn next_temp_key_path(parent_dir: &Path, target: &Path) -> Result<PathBuf, Integ
         u64::from_le_bytes(nonce),
     );
     Ok(parent_dir.join(file_name))
+}
+
+fn write_public_key_atomic(
+    parent_dir: &Path,
+    path: &Path,
+    label: &str,
+    public_bytes: &[u8],
+) -> Result<(), IntegrityError> {
+    let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    file.write_all(public_bytes)
+        .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    file.sync_all()
+        .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    drop(file);
+    reject_symlink_or_reparse_at(path, label)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1176,7 +1228,7 @@ fn verify_sig_strict(
     let vk = trusted_pk.to_dalek()?;
     let sig = Signature::from_bytes(sig_bytes);
     let msg = build_bound_sig_message(domain, algo, content_hash);
-    vk.verify_strict(&msg, &sig)
+    vk.verify_strict(msg.as_bytes(), &sig)
         .map_err(|_| IntegrityError::SignatureVerificationFailed)
 }
 
@@ -1619,5 +1671,72 @@ mod tests {
                 "expected malformed whoami output to be rejected: {malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn bound_sig_message_stack_buffer_matches_wire_format_and_public_key_save_rejects_symlinks() {
+        let digest = [0x42u8; CONTENT_HASH_BYTES];
+        let c_msg = build_bound_sig_message(CONTAINER_SIG_DOMAIN, HashAlgorithm::Blake3, &digest);
+        assert_eq!(c_msg.as_bytes().len(), CONTAINER_SIG_DOMAIN.len() + 2 + 32);
+        assert!(c_msg.as_bytes().starts_with(CONTAINER_SIG_DOMAIN));
+        assert_eq!(
+            &c_msg.as_bytes()[CONTAINER_SIG_DOMAIN.len()..CONTAINER_SIG_DOMAIN.len() + 2],
+            &SECTION_KIND_BLAKE3_DIGEST.to_le_bytes()
+        );
+        assert_eq!(
+            &c_msg.as_bytes()[CONTAINER_SIG_DOMAIN.len() + 2..],
+            &digest[..]
+        );
+
+        let a_msg = build_bound_sig_message(ARCHIVE_SIG_DOMAIN, HashAlgorithm::Sha256, &digest);
+        assert_eq!(a_msg.as_bytes().len(), ARCHIVE_SIG_DOMAIN.len() + 2 + 32);
+        assert!(a_msg.as_bytes().starts_with(ARCHIVE_SIG_DOMAIN));
+
+        let dir = std::env::temp_dir().join(format!("liminika_pub_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let kp1 = SigningKeyPair::from_seed([0x33u8; SECRET_KEY_SEED_BYTES]);
+        let kp2 = SigningKeyPair::from_seed([0x44u8; SECRET_KEY_SEED_BYTES]);
+        let pub_path = dir.join("verify.pub");
+        kp1.verifying_key()
+            .save_raw_file(&pub_path)
+            .expect("save public key");
+        assert_eq!(
+            VerifyingPublicKey::load_raw_file(&pub_path).expect("load public key"),
+            kp1.verifying_key()
+        );
+        kp2.verifying_key()
+            .save_raw_file(&pub_path)
+            .expect("atomic overwrite public key");
+        assert_eq!(
+            VerifyingPublicKey::load_raw_file(&pub_path).expect("reload public key"),
+            kp2.verifying_key()
+        );
+
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "no temp key files should remain");
+
+        #[cfg(unix)]
+        {
+            let victim = dir.join("pub_victim.txt");
+            std::fs::write(&victim, b"untouched").expect("write victim");
+            let link_path = dir.join("symlink.pub");
+            std::os::unix::fs::symlink(&victim, &link_path).expect("symlink");
+            let err = kp1
+                .verifying_key()
+                .save_raw_file(&link_path)
+                .expect_err("symlink target must be rejected");
+            assert!(matches!(
+                err,
+                IntegrityError::PathGuard(PathGuardError::SymlinkComponent(_))
+            ));
+            assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

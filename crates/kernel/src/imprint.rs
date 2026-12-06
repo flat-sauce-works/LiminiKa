@@ -230,11 +230,11 @@ pub fn imprint_resident(
     resident: &UnmarkedResident,
     budget: &mut StepBudget,
 ) -> Option<ImprintedCut> {
-    // Contact: only an observed Lacuna reading lifts the resident out of Indivisible.
-    let Ok(observed) = (*resident).imprint(resident.as_ref().obs.lacuna()) else {
+    // Only an observed Lacuna reading lifts the resident out of Indivisible.
+    let Ok(observed) = (*resident).imprint_with(|w| w.obs.lacuna()) else {
         return None;
     };
-    let w = observed.as_ref();
+    let w = *observed.as_ref();
     let lac = w.obs.lacuna();
     if w.obs.is_fault() {
         return None;
@@ -261,8 +261,9 @@ pub fn imprint_resident(
                 && (lens.lens_flags & LENS_FLAG_EXTERIOR_AS_PREDICTED) != 0));
 
     if as_predicted {
-        let pred = CutFace::<Predicted>::from_unmarked(
-            Indivisible::new(stamped),
+        let observed_channels = observed.map_observed(|_| stamped);
+        let pred = CutFace::<Predicted>::from_observed_channels(
+            observed_channels,
             w.domain_id,
             eff_tags,
             eff_restrict,

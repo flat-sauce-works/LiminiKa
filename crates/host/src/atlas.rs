@@ -26,9 +26,9 @@ use liminika_liminal::{
     propagate_upward, restrict_blocks_egress,
 };
 
+use crate::clock::EvaporationUnitSec;
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
-use crate::time::EvaporationUnitSec;
 
 /// Unique dense index identifying one space inside a [`TopologyAtlas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

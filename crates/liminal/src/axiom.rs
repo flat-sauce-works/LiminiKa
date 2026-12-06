@@ -24,6 +24,12 @@
 //! };
 //! assert_eq!(*observed.as_ref(), 7);
 //!
+//! assert!(Indivisible::new(7u32).imprint_with(|_| Lacuna::Unobserved).is_err());
+//! let classified: Clearance<Observed, u32> = Indivisible::new(7u32)
+//!     .imprint_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
+//!     .unwrap();
+//! assert_eq!(*classified.as_ref(), 7);
+//!
 //! let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
 //! clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 //! let report = eval_tag_clauses(PolicyTag::NONE, &clauses);
@@ -122,6 +128,22 @@
 //! clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 //! let mut report = eval_tag_clauses(PolicyTag::new(POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK), &clauses);
 //! report.status = 1;
+//! ```
+//!
+//! 9. An [`Indivisible`] value cannot be borrowed directly via `as_ref()` (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_liminal::Indivisible;
+//! let raw = Indivisible::new(42u32);
+//! let _ = raw.as_ref();
+//! ```
+//!
+//! 10. An [`Indivisible`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_liminal::Indivisible;
+//! let raw = Indivisible::new(42u32);
+//! let _ = raw.into_inner();
 //! ```
 
 use core::marker::PhantomData;
@@ -252,9 +274,10 @@ impl Lacuna {
 // 3. Pre-Contact Carrier (`Indivisible`)
 // ===================================================================
 
-/// Zero-overhead carrier for a value that has not made contact yet (before any cut).
+/// Zero-overhead carrier for an unvalidated value prior to [`Lacuna`] observation.
 ///
-/// Its only way out is [`Indivisible::imprint`] with an observed [`Lacuna`] reading.
+/// The wrapped value cannot be borrowed or unwrapped directly; it can only leave this carrier via
+/// [`Indivisible::imprint`] or [`Indivisible::imprint_with`] with an observed [`Lacuna`] reading.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Indivisible<T> {
@@ -262,29 +285,29 @@ pub struct Indivisible<T> {
 }
 
 impl<T> Indivisible<T> {
-    /// Wraps a value that has not made contact yet.
+    /// Wraps a value prior to [`Lacuna`] observation.
     #[inline(always)]
     #[must_use]
     pub const fn new(value: T) -> Self {
         Self { value }
     }
 
-    /// Borrows the carried value.
+    /// Evaluates `classify(&self.value)` and lifts the value into [`Observed`] clearance only when
+    /// the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
+    ///
+    /// # Errors
+    /// Returns `Err(self)` when `classify` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    #[must_use]
-    pub const fn as_ref(&self) -> &T {
-        &self.value
+    pub fn imprint_with(
+        self,
+        classify: impl FnOnce(&T) -> Lacuna,
+    ) -> Result<Clearance<Observed, T>, Self> {
+        let lacuna = classify(&self.value);
+        self.imprint(lacuna)
     }
 
-    /// Consumes the carrier and returns the value.
-    #[inline(always)]
-    #[must_use]
-    pub fn into_inner(self) -> T {
-        self.value
-    }
-
-    /// Makes contact: an observed `lacuna` yields [`Observed`] clearance, otherwise the carrier is
-    /// returned unchanged.
+    /// Consumes the carrier and yields [`Observed`] clearance when `lacuna` is observed; otherwise
+    /// returns the carrier unchanged.
     ///
     /// # Errors
     /// Returns `Err(self)` when `lacuna` is [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
@@ -395,6 +418,16 @@ impl<L: Level, T> Clearance<L, T> {
     }
 }
 
+impl<T> Clearance<Observed, T> {
+    /// Transforms an already-observed value into a derived value while remaining strictly at the
+    /// [`Observed`] clearance level (never escalates to [`Action`] or [`Commit`]).
+    #[inline(always)]
+    #[must_use]
+    pub fn map_observed<U>(self, f: impl FnOnce(T) -> U) -> Clearance<Observed, U> {
+        Clearance::raw(f(self.value))
+    }
+}
+
 impl<T> Clearance<Action, T> {
     /// Grants [`Action`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
@@ -495,6 +528,24 @@ mod tests {
         assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
         let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
         assert_eq!(*obs.as_ref(), 9);
+        assert_eq!(obs.map_observed(|v| u16::from(v) + 1).into_inner(), 10);
+
+        let rejected_unobs = Indivisible::new(11u8)
+            .imprint_with(|_| Lacuna::Unobserved)
+            .unwrap_err();
+        let rejected_undef = rejected_unobs
+            .imprint_with(|_| Lacuna::Undefined)
+            .unwrap_err();
+        let accepted = rejected_undef
+            .imprint_with(|&v| {
+                if v > 10 {
+                    Lacuna::Exterior
+                } else {
+                    Lacuna::Interior
+                }
+            })
+            .unwrap();
+        assert_eq!(accepted.into_inner(), 11);
 
         let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
         clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;

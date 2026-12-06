@@ -16,9 +16,9 @@ use liminika_core::{BoundBank, HorizonMap, TraceBank};
 use liminika_kernel::KernelState;
 use liminika_liminal::{BoundaryPulse, LogicalEpoch};
 
+use crate::clock::{EvaporationUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
-use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
 pub const SECTION_HOST_META: u16 = 0x0100;

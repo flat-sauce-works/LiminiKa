@@ -27,12 +27,12 @@ use liminika_liminal::{
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
+use crate::clock::{EvaporationUnitSec, WallClockSec};
 use crate::state_store::{
     DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
     PersistenceMode, SpaceStateStore, StateStoreError,
 };
 use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
-use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
 pub const DEFAULT_LRU_CAPACITY: usize = 8;
@@ -402,6 +402,10 @@ impl PageManager {
     /// Atomically swaps the immutable [`TopologyAtlas`] only upon consuming a valid `Lv.1`
     /// [`Clearance<Commit, SeamMatchInfo>`], flushing and clearing the resident LRU working set.
     ///
+    /// Callers synchronizing external executor slot caches should use
+    /// [`Self::commit_atlas_mutation_with_hook`] so resident slots receive
+    /// [`ExecutorSlotHook::on_slot_evicted`] notifications before the working set is cleared.
+    ///
     /// # Errors
     /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
     pub fn commit_atlas_mutation(
@@ -410,9 +414,44 @@ impl PageManager {
         next_blueprint: &AtlasBlueprint,
         evaporation_unit_sec: EvaporationUnitSec,
     ) -> Result<(), PagerError> {
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, None)
+    }
+
+    /// Atomically swaps the immutable [`TopologyAtlas`] upon consuming a valid `Lv.1`
+    /// [`Clearance<Commit, SeamMatchInfo>`], notifying `hook` via
+    /// [`ExecutorSlotHook::on_slot_evicted`] for every resident space bound to an
+    /// [`ExecutorSlotId`] before clearing the LRU working set.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
+    /// On error, `hook` is not notified and the current resident working set remains intact.
+    pub fn commit_atlas_mutation_with_hook(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        evaporation_unit_sec: EvaporationUnitSec,
+        hook: &mut impl ExecutorSlotHook,
+    ) -> Result<(), PagerError> {
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, Some(hook))
+    }
+
+    fn commit_atlas_mutation_impl(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        evaporation_unit_sec: EvaporationUnitSec,
+        hook: Option<&mut dyn ExecutorSlotHook>,
+    ) -> Result<(), PagerError> {
         let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
         if self.store.mode() == PersistenceMode::Persistent {
             self.flush_all()?;
+        }
+        if let Some(h) = hook {
+            for res in &self.resident {
+                if let Some(slot) = self.atlas.node(res.id).and_then(|n| n.executor_slot) {
+                    h.on_slot_evicted(res.id, slot);
+                }
+            }
         }
         self.resident.clear();
         self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);

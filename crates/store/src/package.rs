@@ -443,12 +443,19 @@ impl LmnkPackageBuilder {
         self.add_entry(entry_name, container_bytes, true)
     }
 
+    /// Returns the remaining raw byte budget available before hitting `LMNKP_MAX_PACKAGE_BYTES`.
+    fn remaining_payload_budget(&self) -> usize {
+        LMNKP_MAX_PACKAGE_BYTES
+            .saturating_sub(self.accumulated_bytes)
+            .saturating_sub(PKZIP_EOCD_FIXED_BYTES)
+    }
+
     /// Builds an unsigned Store-only `.lmnkp` byte buffer without integrity entries.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError`] on size/alignment overflow.
     pub fn build(&self) -> Result<Vec<u8>, LmnkPackageError> {
-        self.build_from_slice(&self.entries)
+        self.build_from_slices(&self.entries, &[])
     }
 
     /// Builds a cryptographically sealed `.lmnkp` byte buffer with either `integrity.sha256` or
@@ -486,26 +493,30 @@ impl LmnkPackageBuilder {
             .collect();
         let digest = compute_archive_entries_digest(hash_algo, &refs);
 
-        let mut all = self.entries.clone();
-        all.push(PendingEntry {
+        let mut extra = Vec::with_capacity(extra_entries);
+        extra.push(PendingEntry {
             name: hash_algo.archive_entry_name().to_string(),
             payload: digest.to_vec(),
             align_64: false,
         });
         if let Some(kp) = signing_key {
             let sig = kp.sign_archive_digest(hash_algo, &digest);
-            all.push(PendingEntry {
+            extra.push(PendingEntry {
                 name: ARCHIVE_ENTRY_SIGNATURE.to_string(),
                 payload: sig.to_vec(),
                 align_64: false,
             });
         }
-        self.build_from_slice(&all)
+        self.build_from_slices(&self.entries, &extra)
     }
 
-    fn build_from_slice(&self, entries: &[PendingEntry]) -> Result<Vec<u8>, LmnkPackageError> {
-        struct BuiltRecord {
-            name: String,
+    fn build_from_slices(
+        &self,
+        primary: &[PendingEntry],
+        extra: &[PendingEntry],
+    ) -> Result<Vec<u8>, LmnkPackageError> {
+        struct BuiltRecord<'a> {
+            name: &'a str,
             flags: u16,
             crc32: u32,
             size_u32: u32,
@@ -513,9 +524,9 @@ impl LmnkPackageBuilder {
         }
 
         let mut out = Vec::new();
-        let mut records = Vec::with_capacity(entries.len());
+        let mut records = Vec::with_capacity(primary.len() + extra.len());
 
-        for entry in entries {
+        for entry in primary.iter().chain(extra.iter()) {
             let lfh_offset = out.len();
             let lfh_offset_u32 = u32::try_from(lfh_offset).map_err(|_| {
                 LmnkPackageError::LimitExceeded("LFH offset exceeds u32".to_string())
@@ -601,7 +612,7 @@ impl LmnkPackageBuilder {
             out.extend_from_slice(&entry.payload);
 
             records.push(BuiltRecord {
-                name: entry.name.clone(),
+                name: entry.name.as_str(),
                 flags,
                 crc32,
                 size_u32,
@@ -929,13 +940,15 @@ pub fn pack_lmnk_to_lmnkp(
                 res.name, res.path
             ))
         })?;
+        let remaining_budget = builder.remaining_payload_budget();
+        let read_cap = (remaining_budget as u64).saturating_add(1);
         let mut raw_bytes = Vec::new();
-        file.take((LMNKP_MAX_PACKAGE_BYTES as u64) + 1)
+        file.take(read_cap)
             .read_to_end(&mut raw_bytes)
             .map_err(|e| LmnkPackageError::Io(e.to_string()))?;
-        if raw_bytes.len() > LMNKP_MAX_PACKAGE_BYTES {
+        if raw_bytes.len() > remaining_budget {
             return Err(LmnkPackageError::LimitExceeded(format!(
-                "resource '{}' exceeds package byte cap",
+                "resource '{}' exceeds remaining package byte cap ({remaining_budget} B)",
                 res.name
             )));
         }
@@ -1329,4 +1342,55 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
     }
 
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrity::digest_to_hex;
+
+    #[test]
+    fn pack_lmnk_enforces_remaining_package_budget_across_multiple_resources() {
+        let dir = std::env::temp_dir().join(format!("liminika_pkg_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+
+        // 33 MiB asset: fits once under the 64 MiB ceiling, but a second reference exceeds
+        // the remaining package budget and must be rejected fail-closed with LimitExceeded.
+        let chunk = vec![0xA5u8; 33 * 1024 * 1024];
+        let asset_path = assets.join("half_plus.bin");
+        std::fs::write(&asset_path, &chunk).expect("write asset");
+        let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, &chunk));
+        drop(chunk);
+
+        let src = format!(
+            r#"
+resource r1 {{
+    path = "assets/half_plus.bin"
+    blake3 = "{blake_hex}"
+}}
+
+resource r2 {{
+    path = "assets/half_plus.bin"
+    blake3 = "{blake_hex}"
+}}
+
+space root {{
+    role = anchor
+    uses = r1
+    uses = r2
+}}
+"#
+        );
+
+        let err = pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Blake3, None)
+            .expect_err("combined resources exceeding 64 MiB must fail closed");
+        assert!(
+            matches!(err, LmnkPackageError::LimitExceeded(_)),
+            "expected LimitExceeded, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
