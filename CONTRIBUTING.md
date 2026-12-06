@@ -30,7 +30,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 ---
 
-## Architectural Guardrails & Code Hygiene
+## Architectural Invariants & Code Hygiene
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.

@@ -1,7 +1,7 @@
 // name: crates/store/tests/spec_and_package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration proofs for zero-knob `.lmnk` spec (`liminika-spec`), `spec_bridge`,
+//! Integration proofs for structure-only `.lmnk` spec (`liminika-spec`), `spec_bridge`,
 //! `.lmnkp` triple hard-reject packer/verifier, SHA-256 / BLAKE3 + Ed25519 integrity, and
 //! validation of all `examples/spec/*.lmnk` blueprints.
 
@@ -447,5 +447,91 @@ fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
     assert!(
         matches!(err, LmnkPackageError::MalformedArchive(_)),
         "expected Wall 2 to reject smuggled trailing bytes, got {err:?}"
+    );
+}
+
+#[test]
+fn lmnkp_builder_enforces_cumulative_byte_limit_without_polluting_builder_state() {
+    let mut builder = LmnkPackageBuilder::new();
+    builder
+        .add_entry("a.bin", vec![0x11u8; 40 * 1024 * 1024], false)
+        .expect("40 MiB entry fits under 64 MiB limit");
+
+    // Adding a second 30 MiB entry exceeds 64 MiB cumulatively and must fail closed without
+    // polluting `seen_names` or `entries`.
+    let err = builder
+        .add_entry("b.bin", vec![0x22u8; 30 * 1024 * 1024], false)
+        .unwrap_err();
+    assert!(
+        matches!(err, LmnkPackageError::LimitExceeded(_)),
+        "expected cumulative LimitExceeded, got {err:?}"
+    );
+
+    // Reusing the same name `b.bin` with a small payload succeeds, proving builder state stayed
+    // unpolluted after the rejected call.
+    builder
+        .add_entry("b.bin", vec![0x33u8; 128], false)
+        .expect("builder state must remain unpolluted after LimitExceeded");
+    let raw = builder.build().expect("build within 64 MiB");
+    let pkg = liminika_store::LmnkPackageOwned::from_bytes(raw).expect("parse built package");
+    assert_eq!(pkg.entries().len(), 2);
+    assert_eq!(pkg.entry_bytes("b.bin").expect("b.bin").len(), 128);
+}
+
+#[test]
+fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
+    let mut builder = LmnkPackageBuilder::new();
+    builder
+        .add_entry("notes.txt", b"hello".to_vec(), false)
+        .expect("add entry");
+    let baseline = builder.build().expect("build baseline");
+    assert!(liminika_store::LmnkPackageOwned::from_bytes(baseline.clone()).is_ok());
+
+    let cd_sig = 0x0201_4B50u32.to_le_bytes();
+    let cd_pos = baseline
+        .windows(4)
+        .position(|w| w == cd_sig)
+        .expect("locate CD header");
+
+    // Every disallowed general-purpose bit flag must be rejected fail-closed.
+    for bad_bit in [
+        0x0001u16, 0x0002, 0x0008, 0x0020, 0x0040, 0x2000, 0x4000, 0x8000,
+    ] {
+        let mut mutated = baseline.clone();
+        let flags = 0x0800u16 | bad_bit;
+        mutated[6..8].copy_from_slice(&flags.to_le_bytes());
+        mutated[cd_pos + 8..cd_pos + 10].copy_from_slice(&flags.to_le_bytes());
+        let err = liminika_store::LmnkPackageOwned::from_bytes(mutated).unwrap_err();
+        assert!(
+            matches!(err, LmnkPackageError::UnsupportedFeature(_)),
+            "expected UnsupportedFeature for flag bit 0x{bad_bit:04x}, got {err:?}"
+        );
+    }
+
+    // LFH/CD mismatch between valid UTF-8 flag (0x0800) and cleared flag (0x0000) is rejected.
+    let mut mismatch = baseline;
+    mismatch[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
+    let err = liminika_store::LmnkPackageOwned::from_bytes(mismatch).unwrap_err();
+    assert!(
+        matches!(err, LmnkPackageError::HeaderMismatch(_)),
+        "expected HeaderMismatch on LFH/CD flag disagreement, got {err:?}"
+    );
+
+    // Non-ASCII UTF-8 entry name with UTF-8 flag cleared (0x0000) in both CD and LFH is rejected.
+    let mut non_ascii_builder = LmnkPackageBuilder::new();
+    non_ascii_builder
+        .add_entry("cafe\u{0301}.txt", b"ok".to_vec(), false)
+        .expect("add non-ASCII UTF-8 entry");
+    let mut non_ascii_raw = non_ascii_builder.build().expect("build non-ASCII archive");
+    let na_cd_pos = non_ascii_raw
+        .windows(4)
+        .position(|w| w == cd_sig)
+        .expect("locate non-ASCII CD header");
+    non_ascii_raw[6..8].copy_from_slice(&0x0000u16.to_le_bytes());
+    non_ascii_raw[na_cd_pos + 8..na_cd_pos + 10].copy_from_slice(&0x0000u16.to_le_bytes());
+    let err = liminika_store::LmnkPackageOwned::from_bytes(non_ascii_raw).unwrap_err();
+    assert!(
+        matches!(err, LmnkPackageError::UnsupportedFeature(_)),
+        "expected UnsupportedFeature when non-ASCII name lacks UTF-8 flag, got {err:?}"
     );
 }

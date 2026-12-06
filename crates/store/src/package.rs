@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-`std`, zero-dependency **PKZIP Store-only (Method 0)** `.lmnkp` distribution package layer
-//! with exact 64-byte payload alignment, **triple hard-reject** of local/ephemeral contamination,
-//! content-addressed immutable resource sealing (`CONTAINER_FLAG_IMMUTABLE`), and audited
-//! SHA-256 (`integrity.sha256`) / BLAKE3 (`integrity.blake3`) + Ed25519 (`signature.ed25519`)
-//! integrity verification.
+//! with exact 64-byte payload alignment, **three-stage validation** against local/ephemeral
+//! contamination, content-addressed immutable resource sealing (`CONTAINER_FLAG_IMMUTABLE`), and
+//! audited SHA-256 (`integrity.sha256`) / BLAKE3 (`integrity.blake3`) + Ed25519
+//! (`signature.ed25519`) integrity verification.
 //!
 //! # Trust Boundary (TOCTOU / `SIGBUS` Isolation)
 //! - External `.lmnkp` archives are always treated as untrusted inputs and read into a bounded
@@ -60,7 +60,7 @@ pub const LMNKP_ALIGN_EXTRA_HEADER_ID: u16 = 0x4C4D;
 /// Canonical `.lmnkp` JSON metadata manifest entry name.
 pub const LMNKP_ENTRY_MANIFEST: &str = "manifest.json";
 
-/// Canonical `.lmnkp` portable zero-knob `.lmnk` specification source entry name.
+/// Canonical `.lmnkp` portable structure-only `.lmnk` specification source entry name.
 pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 
 /// Extensible `Lv.2` section kind (`0x0110`) wrapping an immutable resource payload inside an
@@ -203,11 +203,11 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
     })
 }
 
-/// Enforces the **triple hard-reject** border wall on every `.lmnkp` entry (both on pack and load):
-/// 1. Extension wall: rejects any `.lmnkl` entry name (case-insensitive).
-/// 2. Binary content wall: inspects every entry bearing `"LMNK"` magic regardless of filename,
+/// Enforces the **three-stage validation check** on every `.lmnkp` entry (both on pack and load):
+/// 1. Extension check: rejects any `.lmnkl` entry name (case-insensitive).
+/// 2. Binary flag check: inspects every entry bearing `"LMNK"` magic regardless of filename,
 ///    rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
-/// 3. Source spec wall: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
+/// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
 fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
     let lower = name.to_ascii_lowercase();
@@ -333,6 +333,7 @@ struct PendingEntry {
 pub struct LmnkPackageBuilder {
     entries: Vec<PendingEntry>,
     seen_names: HashSet<String>,
+    accumulated_bytes: usize,
 }
 
 impl LmnkPackageBuilder {
@@ -346,7 +347,7 @@ impl LmnkPackageBuilder {
     /// starts at an exact multiple of `64` bytes from byte `0` of the `.lmnkp` archive.
     ///
     /// # Errors
-    /// Returns [`LmnkPackageError`] on invalid/duplicate names, capacity overflow, or border-wall
+    /// Returns [`LmnkPackageError`] on invalid/duplicate names, capacity overflow, or validation-gate
     /// rejection (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or `.lmnk` `local_only`/`ephemeral`).
     pub fn add_entry(
         &mut self,
@@ -368,12 +369,33 @@ impl LmnkPackageBuilder {
                 payload.len()
             )));
         }
+        let entry_wire_bytes = PKZIP_LFH_FIXED_BYTES
+            .checked_add(PKZIP_CD_FIXED_BYTES)
+            .and_then(|v| v.checked_add(name.len()))
+            .and_then(|v| v.checked_add(name.len()))
+            .and_then(|v| v.checked_add(payload.len()))
+            .ok_or_else(|| {
+                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
+            })?;
+        let projected_total = self
+            .accumulated_bytes
+            .checked_add(entry_wire_bytes)
+            .and_then(|v| v.checked_add(PKZIP_EOCD_FIXED_BYTES))
+            .ok_or_else(|| {
+                LmnkPackageError::LimitExceeded("archive wire size overflow".to_string())
+            })?;
+        if projected_total > LMNKP_MAX_PACKAGE_BYTES {
+            return Err(LmnkPackageError::LimitExceeded(format!(
+                "cumulative package size ({projected_total} B) exceeds maximum {LMNKP_MAX_PACKAGE_BYTES}"
+            )));
+        }
         let canonical = name.to_ascii_lowercase();
         if !self.seen_names.insert(canonical) {
             return Err(LmnkPackageError::InvalidEntryName(format!(
                 "duplicate entry '{name}' (case-insensitive collision)"
             )));
         }
+        self.accumulated_bytes += entry_wire_bytes;
         self.entries.push(PendingEntry {
             name,
             payload,
@@ -421,12 +443,19 @@ impl LmnkPackageBuilder {
         self.add_entry(entry_name, container_bytes, true)
     }
 
+    /// Returns the remaining raw byte budget available before hitting `LMNKP_MAX_PACKAGE_BYTES`.
+    fn remaining_payload_budget(&self) -> usize {
+        LMNKP_MAX_PACKAGE_BYTES
+            .saturating_sub(self.accumulated_bytes)
+            .saturating_sub(PKZIP_EOCD_FIXED_BYTES)
+    }
+
     /// Builds an unsigned Store-only `.lmnkp` byte buffer without integrity entries.
     ///
     /// # Errors
     /// Returns [`LmnkPackageError`] on size/alignment overflow.
     pub fn build(&self) -> Result<Vec<u8>, LmnkPackageError> {
-        self.build_from_slice(&self.entries)
+        self.build_from_slices(&self.entries, &[])
     }
 
     /// Builds a cryptographically sealed `.lmnkp` byte buffer with either `integrity.sha256` or
@@ -464,26 +493,30 @@ impl LmnkPackageBuilder {
             .collect();
         let digest = compute_archive_entries_digest(hash_algo, &refs);
 
-        let mut all = self.entries.clone();
-        all.push(PendingEntry {
+        let mut extra = Vec::with_capacity(extra_entries);
+        extra.push(PendingEntry {
             name: hash_algo.archive_entry_name().to_string(),
             payload: digest.to_vec(),
             align_64: false,
         });
         if let Some(kp) = signing_key {
             let sig = kp.sign_archive_digest(hash_algo, &digest);
-            all.push(PendingEntry {
+            extra.push(PendingEntry {
                 name: ARCHIVE_ENTRY_SIGNATURE.to_string(),
                 payload: sig.to_vec(),
                 align_64: false,
             });
         }
-        self.build_from_slice(&all)
+        self.build_from_slices(&self.entries, &extra)
     }
 
-    fn build_from_slice(&self, entries: &[PendingEntry]) -> Result<Vec<u8>, LmnkPackageError> {
-        struct BuiltRecord {
-            name: String,
+    fn build_from_slices(
+        &self,
+        primary: &[PendingEntry],
+        extra: &[PendingEntry],
+    ) -> Result<Vec<u8>, LmnkPackageError> {
+        struct BuiltRecord<'a> {
+            name: &'a str,
             flags: u16,
             crc32: u32,
             size_u32: u32,
@@ -491,9 +524,9 @@ impl LmnkPackageBuilder {
         }
 
         let mut out = Vec::new();
-        let mut records = Vec::with_capacity(entries.len());
+        let mut records = Vec::with_capacity(primary.len() + extra.len());
 
-        for entry in entries {
+        for entry in primary.iter().chain(extra.iter()) {
             let lfh_offset = out.len();
             let lfh_offset_u32 = u32::try_from(lfh_offset).map_err(|_| {
                 LmnkPackageError::LimitExceeded("LFH offset exceeds u32".to_string())
@@ -579,7 +612,7 @@ impl LmnkPackageBuilder {
             out.extend_from_slice(&entry.payload);
 
             records.push(BuiltRecord {
-                name: entry.name.clone(),
+                name: entry.name.as_str(),
                 flags,
                 crc32,
                 size_u32,
@@ -740,7 +773,7 @@ pub struct VerifiedPackage {
     pub archive: LmnkPackageOwned,
     /// Cryptographic digest and Ed25519 verification report.
     pub integrity: IntegrityReport,
-    /// Parsed and validated portable zero-knob `.lmnk` document from `source.lmnk`.
+    /// Parsed and validated portable structure-only `.lmnk` document from `source.lmnk`.
     pub document: SpecDocument,
 }
 
@@ -907,13 +940,15 @@ pub fn pack_lmnk_to_lmnkp(
                 res.name, res.path
             ))
         })?;
+        let remaining_budget = builder.remaining_payload_budget();
+        let read_cap = (remaining_budget as u64).saturating_add(1);
         let mut raw_bytes = Vec::new();
-        file.take((LMNKP_MAX_PACKAGE_BYTES as u64) + 1)
+        file.take(read_cap)
             .read_to_end(&mut raw_bytes)
             .map_err(|e| LmnkPackageError::Io(e.to_string()))?;
-        if raw_bytes.len() > LMNKP_MAX_PACKAGE_BYTES {
+        if raw_bytes.len() > remaining_budget {
             return Err(LmnkPackageError::LimitExceeded(format!(
-                "resource '{}' exceeds package byte cap",
+                "resource '{}' exceeds remaining package byte cap ({remaining_budget} B)",
                 res.name
             )));
         }
@@ -952,13 +987,14 @@ pub fn pack_lmnk_to_lmnkp(
 }
 
 /// Verifies an untrusted `.lmnkp` byte buffer fail-closed:
-/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and triple hard-reject wall.
+/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and three-stage validation.
 /// 2. Verifies archive-wide SHA-256 or BLAKE3 digest + Ed25519 signature under `policy`.
 /// 3. Parses `source.lmnk`, confirms every declared `resource` has a 64B-aligned verified
 ///    `CONTAINER_FLAG_IMMUTABLE` container whose inner payload matches its declared digest.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on any framing, border-wall, integrity, resource, or `.lmnk` spec failure.
+/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk`
+/// spec failure.
 pub fn verify_lmnkp(
     bytes: Vec<u8>,
     policy: &IntegrityPolicy,
@@ -1148,10 +1184,10 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "compression method {cd_method} rejected (Store-only 0 required)"
             )));
         }
-        if (cd_flags & 0x0001) != 0 || (cd_flags & 0x0008) != 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "encrypted entries and data descriptors are rejected".to_string(),
-            ));
+        if (cd_flags & !PKZIP_FLAG_UTF8) != 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "unsupported ZIP flags 0x{cd_flags:04x} (only UTF-8 0x{PKZIP_FLAG_UTF8:04x} allowed)"
+            )));
         }
         if cd_comp_size != cd_uncomp_size {
             return Err(LmnkPackageError::HeaderMismatch(
@@ -1183,6 +1219,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let name = std::str::from_utf8(cd_name_bytes)
             .map_err(|_| LmnkPackageError::InvalidEntryName("non-UTF-8 entry name".to_string()))?
             .to_string();
+        if !name.is_ascii() && (cd_flags & PKZIP_FLAG_UTF8) == 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "non-ASCII entry '{name}' requires UTF-8 flag 0x{PKZIP_FLAG_UTF8:04x}"
+            )));
+        }
         validate_package_entry_name(&name)?;
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(LmnkPackageError::InvalidEntryName(format!(
@@ -1212,6 +1253,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let lfh_name_len = usize::from(read_u16_le(bytes, lfh_offset + 26)?);
         let lfh_extra_len = usize::from(read_u16_le(bytes, lfh_offset + 28)?);
 
+        if (lfh_flags & !PKZIP_FLAG_UTF8) != 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(format!(
+                "unsupported LFH general purpose flags 0x{lfh_flags:04x} for '{name}'"
+            )));
+        }
         if lfh_flags != cd_flags
             || lfh_method != cd_method
             || lfh_crc32 != cd_crc32
@@ -1260,7 +1306,7 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
             });
         }
 
-        // Triple hard-reject border wall on every entry during load.
+        // Three-stage validation check on every entry during load.
         validate_portable_package_entry(&name, payload)?;
 
         spans.push((lfh_offset, data_end));
@@ -1297,4 +1343,55 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
     }
 
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integrity::digest_to_hex;
+
+    #[test]
+    fn pack_lmnk_enforces_remaining_package_budget_across_multiple_resources() {
+        let dir = std::env::temp_dir().join(format!("liminika_pkg_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+
+        // 33 MiB asset: fits once under the 64 MiB ceiling, but a second reference exceeds
+        // the remaining package budget and must be rejected fail-closed with LimitExceeded.
+        let chunk = vec![0xA5u8; 33 * 1024 * 1024];
+        let asset_path = assets.join("half_plus.bin");
+        std::fs::write(&asset_path, &chunk).expect("write asset");
+        let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, &chunk));
+        drop(chunk);
+
+        let src = format!(
+            r#"
+resource r1 {{
+    path = "assets/half_plus.bin"
+    blake3 = "{blake_hex}"
+}}
+
+resource r2 {{
+    path = "assets/half_plus.bin"
+    blake3 = "{blake_hex}"
+}}
+
+space root {{
+    role = anchor
+    uses = r1
+    uses = r2
+}}
+"#
+        );
+
+        let err = pack_lmnk_to_lmnkp(&src, Some(&dir), true, HashAlgorithm::Blake3, None)
+            .expect_err("combined resources exceeding 64 MiB must fail closed");
+        assert!(
+            matches!(err, LmnkPackageError::LimitExceeded(_)),
+            "expected LimitExceeded, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

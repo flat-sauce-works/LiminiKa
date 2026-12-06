@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Virtual-memory on-demand [`PageManager`] scaling from `16 -> 256 -> 4,096` spaces within a
-//! fixed LRU working set (`0` CPU and `0` organ residency for dormant spaces).
+//! fixed LRU working set (`0` CPU and `0` state-bank residency for dormant spaces).
 //!
 //! Only resonant subspace ports unfold within a bounded [`liminika_kernel::StepBudget`] (`2..=3`
 //! hops max), run `Lv.1 step_kernel`, update the separated [`DynamicSpaceTable`]
@@ -27,12 +27,12 @@ use liminika_liminal::{
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
+use crate::clock::{EvaporationUnitSec, WallClockSec};
 use crate::state_store::{
     DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
     PersistenceMode, SpaceStateStore, StateStoreError,
 };
 use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
-use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
 pub const DEFAULT_LRU_CAPACITY: usize = 8;
@@ -79,6 +79,110 @@ pub struct UnfoldedChildOutcome {
     pub child_pulse: BoundaryPulse,
 }
 
+/// Domain-agnostic category of a slot activation failure reported by [`ExecutorSlotHook`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotHookErrorKind {
+    /// Target slot or backing artifact is missing or temporarily unavailable.
+    Unavailable,
+    /// Target slot artifact is incompatible with the active executor configuration or fingerprint.
+    Incompatible,
+    /// Target slot payload failed integrity, framing, or structural validation.
+    Corrupted,
+    /// Backing storage or transport I/O failed while preparing the slot.
+    Io,
+    /// Executor memory, handle, or capacity limits prevented slot activation.
+    ResourceExhausted,
+    /// Any other domain-specific activation failure.
+    Other,
+}
+
+impl fmt::Display for SlotHookErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Unavailable => "unavailable",
+            Self::Incompatible => "incompatible",
+            Self::Corrupted => "corrupted",
+            Self::Io => "io",
+            Self::ResourceExhausted => "resource_exhausted",
+            Self::Other => "other",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Structured error returned by [`ExecutorSlotHook::on_slot_activated`] when an executor fails
+/// to prepare the slot for a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotHookError {
+    /// Domain-agnostic failure classification for programmatic branching.
+    pub kind: SlotHookErrorKind,
+    /// Space identifier whose activation failed.
+    pub space_id: SpaceId,
+    /// Executor slot handle bound to `space_id`.
+    pub slot: ExecutorSlotId,
+    /// Human-readable diagnostic message from the executor hook.
+    pub detail: String,
+}
+
+impl SlotHookError {
+    /// Creates a new [`SlotHookError`] describing a failed slot activation.
+    #[must_use]
+    pub fn new(
+        kind: SlotHookErrorKind,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            space_id,
+            slot,
+            detail: detail.into(),
+        }
+    }
+
+    /// Returns the domain-agnostic error classification.
+    #[inline(always)]
+    #[must_use]
+    pub const fn kind(&self) -> SlotHookErrorKind {
+        self.kind
+    }
+
+    /// Returns the space identifier whose activation failed.
+    #[inline(always)]
+    #[must_use]
+    pub const fn space_id(&self) -> SpaceId {
+        self.space_id
+    }
+
+    /// Returns the opaque executor slot handle bound to the failing space.
+    #[inline(always)]
+    #[must_use]
+    pub const fn slot(&self) -> ExecutorSlotId {
+        self.slot
+    }
+
+    /// Returns the human-readable diagnostic detail.
+    #[inline(always)]
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for SlotHookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "slot hook {} for space {} (slot {}): {}",
+            self.kind, self.space_id.0, self.slot.0, self.detail
+        )
+    }
+}
+
+impl std::error::Error for SlotHookError {}
+
 /// Domain-agnostic lifecycle observer notified synchronously when [`PageManager`] activates or
 /// evicts a space carrying an opaque [`ExecutorSlotId`].
 ///
@@ -86,9 +190,27 @@ pub struct UnfoldedChildOutcome {
 /// domain runtimes can reclaim RAM caches before loading replacement working-set artifacts.
 pub trait ExecutorSlotHook {
     /// Invoked when `space_id` bound to `slot` becomes resident or is refreshed in the LRU cache.
-    fn on_slot_activated(&mut self, space_id: SpaceId, slot: ExecutorSlotId);
+    ///
+    /// Returning `Err(SlotHookError)` aborts activation before [`PageManager`] commits resident
+    /// or LRU updates for the space:
+    /// - On a cold miss, the space is not inserted into the resident working set and its dormant
+    ///   pulse entry is left unchanged.
+    /// - On a cache hit, the existing resident entry (including any unflushed dirty state) is
+    ///   preserved intact while its LRU timestamp is not advanced.
+    ///
+    /// # Errors
+    /// Returns [`SlotHookError`] when the executor cannot load, verify, or prepare `slot`.
+    fn on_slot_activated(
+        &mut self,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError>;
 
     /// Invoked immediately when `space_id` bound to `slot` is evicted from the LRU working set.
+    ///
+    /// Implementations must perform infallible in-memory or handle reclamation only; fallible
+    /// state persistence is handled separately by [`SpaceStateStore::save_state`] prior to
+    /// eviction.
     fn on_slot_evicted(&mut self, space_id: SpaceId, slot: ExecutorSlotId);
 }
 
@@ -141,6 +263,8 @@ pub enum PagerError {
     UnknownSpace(SpaceId),
     /// Internal blueprint lacked a valid `BoundBank` configuration.
     InvalidBoundSpec(SpaceId),
+    /// Executor slot activation hook rejected or failed to prepare the bound slot.
+    SlotHook(SlotHookError),
 }
 
 impl fmt::Display for PagerError {
@@ -152,6 +276,7 @@ impl fmt::Display for PagerError {
             Self::InvalidBoundSpec(id) => {
                 write!(f, "space {} has invalid bound specs", id.0)
             }
+            Self::SlotHook(e) => write!(f, "executor slot hook error: {e}"),
         }
     }
 }
@@ -170,6 +295,12 @@ impl From<StateStoreError> for PagerError {
     }
 }
 
+impl From<SlotHookError> for PagerError {
+    fn from(e: SlotHookError) -> Self {
+        Self::SlotHook(e)
+    }
+}
+
 /// Virtual-memory on-demand hierarchical space pager over immutable [`TopologyAtlas`] and
 /// separated mutable [`DynamicSpaceTable`].
 pub struct PageManager {
@@ -185,7 +316,7 @@ pub struct PageManager {
 
 impl PageManager {
     /// Builds a [`PageManager`] from an [`AtlasBlueprint`] with all spaces initially dormant
-    /// (`0` resident organs until unfolded).
+    /// (`0` resident state banks until unfolded).
     ///
     /// # Errors
     /// Returns [`PagerError`] if blueprint validation or static taint auditing fails.
@@ -271,6 +402,10 @@ impl PageManager {
     /// Atomically swaps the immutable [`TopologyAtlas`] only upon consuming a valid `Lv.1`
     /// [`Clearance<Commit, SeamMatchInfo>`], flushing and clearing the resident LRU working set.
     ///
+    /// Callers synchronizing external executor slot caches should use
+    /// [`Self::commit_atlas_mutation_with_hook`] so resident slots receive
+    /// [`ExecutorSlotHook::on_slot_evicted`] notifications before the working set is cleared.
+    ///
     /// # Errors
     /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
     pub fn commit_atlas_mutation(
@@ -279,9 +414,44 @@ impl PageManager {
         next_blueprint: &AtlasBlueprint,
         evaporation_unit_sec: EvaporationUnitSec,
     ) -> Result<(), PagerError> {
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, None)
+    }
+
+    /// Atomically swaps the immutable [`TopologyAtlas`] upon consuming a valid `Lv.1`
+    /// [`Clearance<Commit, SeamMatchInfo>`], notifying `hook` via
+    /// [`ExecutorSlotHook::on_slot_evicted`] for every resident space bound to an
+    /// [`ExecutorSlotId`] before clearing the LRU working set.
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
+    /// On error, `hook` is not notified and the current resident working set remains intact.
+    pub fn commit_atlas_mutation_with_hook(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        evaporation_unit_sec: EvaporationUnitSec,
+        hook: &mut impl ExecutorSlotHook,
+    ) -> Result<(), PagerError> {
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, Some(hook))
+    }
+
+    fn commit_atlas_mutation_impl(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        evaporation_unit_sec: EvaporationUnitSec,
+        hook: Option<&mut dyn ExecutorSlotHook>,
+    ) -> Result<(), PagerError> {
         let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
         if self.store.mode() == PersistenceMode::Persistent {
             self.flush_all()?;
+        }
+        if let Some(h) = hook {
+            for res in &self.resident {
+                if let Some(slot) = self.atlas.node(res.id).and_then(|n| n.executor_slot) {
+                    h.on_slot_evicted(res.id, slot);
+                }
+            }
         }
         self.resident.clear();
         self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);
@@ -349,7 +519,8 @@ impl PageManager {
     /// optional domain-agnostic [`ExecutorSlotHook`] on every LRU eviction and slot activation.
     ///
     /// # Errors
-    /// Returns [`PagerError`] if `req.root_id` is unknown or `.lmnkl` state reload fails closed.
+    /// Returns [`PagerError`] if `req.root_id` is unknown, `.lmnkl` state reload fails closed, or
+    /// [`ExecutorSlotHook::on_slot_activated`] returns [`SlotHookError`].
     pub fn step_space_with_hook(
         &mut self,
         req: PagedStepRequest<'_>,
@@ -523,17 +694,71 @@ impl PageManager {
         id: SpaceId,
         ctx: &mut RecursiveStepCtx<'_, '_>,
     ) -> Result<usize, PagerError> {
-        self.lru_clock = self.lru_clock.saturating_add(1);
         if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
+            let exec_slot = self.atlas.node(id).and_then(|n| n.executor_slot);
+            if let Some(exec_slot) = exec_slot
+                && let Some(hook) = ctx.hook.as_deref_mut()
+            {
+                hook.on_slot_activated(id, exec_slot)?;
+            }
+            self.lru_clock = self.lru_clock.saturating_add(1);
             self.resident[pos].lru_tick = self.lru_clock;
-            if let Some(exec_slot) = self.atlas.node(id).and_then(|n| n.executor_slot) {
+            if let Some(exec_slot) = exec_slot {
                 ctx.activated_slots.push(exec_slot);
-                if let Some(hook) = ctx.hook.as_deref_mut() {
-                    hook.on_slot_activated(id, exec_slot);
-                }
             }
             return Ok(pos);
         }
+
+        let cold = self
+            .cold_specs
+            .get(id.index())
+            .ok_or(PagerError::UnknownSpace(id))?;
+        let node = self.atlas.node(id).ok_or(PagerError::UnknownSpace(id))?;
+        let expected_crc = node.topology_crc32;
+        let exec_slot = node.executor_slot;
+
+        let loaded_opt = if let Some(loc) = self.atlas.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            self.store.load_state(state_rel, expected_crc)?
+        } else {
+            None
+        };
+
+        let (mut state, dormant_seed_pulse) = match loaded_opt {
+            Some(mut persisted) => {
+                let _ = persisted.apply_absence_evaporation(
+                    ctx.now_unix_sec,
+                    cold.resonance.decay_shift,
+                    cold.resonance.floor_q7,
+                );
+                let pulse = persisted.meta.last_pulse;
+                (persisted, Some(pulse))
+            }
+            None => {
+                let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
+                    .ok_or(PagerError::InvalidBoundSpec(id))?;
+                (
+                    DormantSpaceState {
+                        meta: HostMeta {
+                            schema_version: LMNKL_SCHEMA_VERSION,
+                            logical_epoch_id: LogicalEpoch::ZERO,
+                            last_active_unix_sec: ctx.now_unix_sec,
+                            evaporation_unit_sec: cold.evaporation_unit_sec,
+                            topology_crc32: expected_crc,
+                            last_pulse: BoundaryPulse::zeroed(),
+                        },
+                        kernel_state: KernelState::new(0, cold.resonance.floor_q7),
+                        trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
+                        bound_bank,
+                        horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
+                    },
+                    None,
+                )
+            }
+        };
+        state.meta.last_active_unix_sec =
+            state.meta.last_active_unix_sec.high_water(ctx.now_unix_sec);
 
         if self.resident.len() >= self.lru_capacity {
             let victim_pos = self
@@ -564,67 +789,23 @@ impl PageManager {
             }
         }
 
-        let cold = self
-            .cold_specs
-            .get(id.index())
-            .ok_or(PagerError::UnknownSpace(id))?;
-        let expected_crc = self
-            .atlas
-            .node(id)
-            .ok_or(PagerError::UnknownSpace(id))?
-            .topology_crc32;
-
-        let loaded_opt = if let Some(loc) = self.atlas.locator(id)
-            && let Some(ref state_rel) = loc.state_rel
+        if let Some(exec_slot) = exec_slot
+            && let Some(hook) = ctx.hook.as_deref_mut()
         {
-            self.store.load_state(state_rel, expected_crc)?
-        } else {
-            None
-        };
+            hook.on_slot_activated(id, exec_slot)?;
+        }
 
-        let mut state = match loaded_opt {
-            Some(mut persisted) => {
-                let _ = persisted.apply_absence_evaporation(
-                    ctx.now_unix_sec,
-                    cold.resonance.decay_shift,
-                    cold.resonance.floor_q7,
-                );
-                self.dynamic
-                    .seed_dormant_pulse(id, persisted.meta.last_pulse);
-                persisted
-            }
-            None => {
-                let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
-                    .ok_or(PagerError::InvalidBoundSpec(id))?;
-                DormantSpaceState {
-                    meta: HostMeta {
-                        schema_version: LMNKL_SCHEMA_VERSION,
-                        logical_epoch_id: LogicalEpoch::ZERO,
-                        last_active_unix_sec: ctx.now_unix_sec,
-                        evaporation_unit_sec: cold.evaporation_unit_sec,
-                        topology_crc32: expected_crc,
-                        last_pulse: BoundaryPulse::zeroed(),
-                    },
-                    kernel_state: KernelState::new(0, cold.resonance.floor_q7),
-                    trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
-                    bound_bank,
-                    horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
-                }
-            }
-        };
-        state.meta.last_active_unix_sec =
-            state.meta.last_active_unix_sec.high_water(ctx.now_unix_sec);
-
+        if let Some(pulse) = dormant_seed_pulse {
+            self.dynamic.seed_dormant_pulse(id, pulse);
+        }
+        self.lru_clock = self.lru_clock.saturating_add(1);
         self.resident.push(ResidentSpace {
             id,
             lru_tick: self.lru_clock,
             state,
         });
-        if let Some(exec_slot) = self.atlas.node(id).and_then(|n| n.executor_slot) {
+        if let Some(exec_slot) = exec_slot {
             ctx.activated_slots.push(exec_slot);
-            if let Some(hook) = ctx.hook.as_deref_mut() {
-                hook.on_slot_activated(id, exec_slot);
-            }
         }
         Ok(self.resident.len() - 1)
     }

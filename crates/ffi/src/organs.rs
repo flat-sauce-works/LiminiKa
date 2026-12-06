@@ -1,7 +1,7 @@
 // name: crates/ffi/src/organs.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 4: In-place fixed-capacity macro organ C-ABI exports (`lmnk_trace_bank_step`,
+//! Category 4: In-place fixed-capacity state-bank C-ABI exports (`lmnk_trace_bank_step`,
 //! `lmnk_bound_bank_observe`, `lmnk_horizon_map_step`).
 
 use core::mem::size_of;

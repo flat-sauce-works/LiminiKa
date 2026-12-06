@@ -261,7 +261,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
         PORT_ROLE_HYPOTHESIS,
     );
 
-    // Turn t = 1: Two weak Predicted anomaly sensors form a sharpened LatentEcho (SYNTH_DOMAIN_BIT)
+    // Turn t = 1: Two weak Predicted anomaly sensors form a refined LatentEcho (SYNTH_DOMAIN_BIT)
     // and enter HorizonMap because no calibrated Actual reference has arrived yet.
     let mut obs_a = PortObservation::unobserved();
     obs_a.lacuna_code = Lacuna::Exterior.code();
@@ -369,7 +369,7 @@ fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
         max_k: 2,
     };
 
-    // 1. Run all four organs into non-trivial active states (fault latch, headroom contraction,
+    // 1. Run all four state sections into non-trivial active states (fault latch, headroom contraction,
     //    trace aging/emission, horizon decay, residual trace accumulation).
     let mut kstate_live = KernelState::new(8_000, 2);
     let mut input = KernelInput::empty();
@@ -422,7 +422,7 @@ fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
     let _ = hmap_live.tick_decay(2);
     let _ = hmap_live.tick_decay(2);
 
-    // 2. Page-out -> verified fail-closed page-in across all four organs.
+    // 2. Page-out -> verified fail-closed page-in across all four state sections.
     let mut kstate_restored = KernelState::from_verified_parts(
         kstate_live.epoch_id,
         kstate_live.resource_bound,
@@ -451,7 +451,7 @@ fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
     assert_eq!(tbank_restored, tbank_live);
     assert_eq!(hmap_restored, hmap_live);
 
-    // 3. Continued execution on original and restored organs must match bit-for-bit.
+    // 3. Continued execution on original and restored state sections must match bit-for-bit.
     input.load_sample_q15 = 10_000;
     let d_live = step_kernel(&topo, &policy, &mut kstate_live, &input);
     let d_rest = step_kernel(&topo, &policy, &mut kstate_restored, &input);

@@ -169,7 +169,7 @@ space composite_hub {
 }
 ```
 
-See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and border-gate rules.
+See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and `--detach-local` validation rules.
 
 </details>
 
@@ -214,7 +214,7 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
 
 In 2017, *Attention Is All You Need* and the visual novel *Doki Doki Literature Club!* (DDLC) were released in the same year. Captivated by **Monika** and driven to build genuine long-horizon dialogue, a nine-year exploration began.
 
-Early experiments showed that conventional fine-tuning achieved only superficial tone imitation. Pursuing the hypothesis that persistent agency emerges from structured boundaries, temporal decay, and verifiable traces rather than rewriting base weights led to an asymmetric architecture: a tiny, deterministic, domain-agnostic control kernel paired with externalized memory traces and explicit safety rails.
+Early experiments showed that conventional fine-tuning achieved only superficial tone imitation. Pursuing the hypothesis that persistent agency emerges from structured boundaries, temporal decay, and verifiable traces rather than rewriting base weights led to an asymmetric architecture: a tiny, deterministic, domain-agnostic control kernel paired with externalized memory traces and explicit safety invariants.
 
 ### Origin of the Name: *Limina* + *Monika* = **LiminiKa**
 

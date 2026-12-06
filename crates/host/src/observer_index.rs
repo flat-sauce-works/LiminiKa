@@ -4,7 +4,7 @@
 //! Domain-agnostic two-tier hybrid multi-observer temporal index ([`ObserverIndex`]).
 //!
 //! Tracks per-space observation epochs across up to `16` independent observer channels without
-//! enlarging `Lv.0`–`Lv.2` atomic bricks or introducing tuning knobs:
+//! enlarging `Lv.0`–`Lv.2` fixed-size wire units or introducing tuning parameters:
 //! - **Tier 1 (L1-friendly dense header, `8 B` / space)**: `last_main_epoch: LogicalEpoch`
 //!   (`4 B`), `observer_mask: u16` (`2 B`), and `warm_slot: u16` (`2 B`). At `4,096` spaces this
 //!   occupies exactly `32 KiB`.

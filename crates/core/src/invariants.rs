@@ -257,7 +257,7 @@ pub const CONTAINER_ERR_INVALID_ARGUMENT: u8 = 4;
 pub const CONTAINER_ERR_LOCAL_CONTAMINATION: u8 = 5;
 
 // ===================================================================
-// 4. Macro Organ Flags & Compile-Time POD Byte Sizes
+// 4. Fixed-Capacity Bank Flags & Compile-Time POD Byte Sizes
 // ===================================================================
 
 /// Trace slot flag bit `0`: slot is occupied by a live or pinned entry (`0x01`).

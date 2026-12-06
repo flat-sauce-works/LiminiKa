@@ -4,7 +4,7 @@
 //! Generic telemetry-driven pressure gradient and single-broker contention arbiter
 //! ([`ResourceBroker`], [`BrokerDomain`], [`BrokerPolicy`], [`OffloadTier`]).
 //!
-//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, zero weight knobs):
+//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, no weight parameters):
 //! - Observes anonymous `BoundBank`-compatible resource axes (`0..8`, `headroom_q7` in `0..=128`).
 //! - Arbitrates multiple competing domains through a **single broker** to prevent synchronized
 //!   oscillation or collateral eviction across disjoint resource axes (`axis_mask: u8`).
@@ -20,8 +20,8 @@ use liminika_core::BoundBank;
 use liminika_liminal::{LogicalEpoch, Q7_UNIT};
 
 use crate::atlas::SpaceId;
+use crate::clock::HoldTicks;
 use crate::observer_index::ObserverIndex;
-use crate::time::HoldTicks;
 
 /// Maximum anonymous telemetry axes arbitrated by [`ResourceBroker`] (`8`, bit width of `u8`).
 pub const MAX_BROKER_AXES: usize = 8;
@@ -103,12 +103,12 @@ pub struct AxisReading {
     pub axis: AxisId,
     /// Remaining capacity headroom in Q0.7 (`0..=128`; `128` = full headroom, `0` = exhausted).
     pub headroom_q7: u8,
-    /// `true` when the axis has breached its upper wall or latched a fault.
+    /// `true` when the axis has breached its upper ceiling or latched a fault.
     pub wall_or_fault: bool,
 }
 
 impl AxisReading {
-    /// Constructs a reading from raw Q0.7 headroom and wall/fault state.
+    /// Constructs a reading from raw Q0.7 headroom and ceiling-breach/fault state.
     #[inline(always)]
     #[must_use]
     pub const fn new(axis: AxisId, headroom_q7: u8, wall_or_fault: bool) -> Self {
@@ -188,7 +188,7 @@ pub trait BrokerDomain {
 pub struct BrokerPolicy {
     /// Axis enters pressure when `headroom_q7 <= pressure_enter_headroom_q7` or `wall_or_fault`.
     pub pressure_enter_headroom_q7: u8,
-    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no wall/fault.
+    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no breach/fault.
     pub pressure_exit_headroom_q7: u8,
     /// Consecutive pressure ticks required before fast elastic single-slot eviction fires.
     pub evict_hold: HoldTicks,
@@ -265,7 +265,7 @@ pub struct BrokerDecision {
 }
 
 /// Single central contention arbiter coordinating arbitrary domain participants across up to `8`
-/// anonymous resource axes with zero weight knobs.
+/// anonymous resource axes with no numeric weight parameters.
 #[derive(Debug, Clone)]
 pub struct ResourceBroker {
     policy: BrokerPolicy,
@@ -308,6 +308,10 @@ impl ResourceBroker {
     /// `now` for deterministic `max Delta t` ordering across `domains`.
     ///
     /// Guarantees:
+    /// - Duplicate readings for the same [`AxisId`] within one tick are conservatively folded
+    ///   (`min(headroom_q7)` clamped to `Q7_UNIT`, logical OR of `wall_or_fault`) and processed in
+    ///   canonical ascending axis order, keeping hysteresis counts and decisions invariant to
+    ///   input ordering or repeated sensor reports.
     /// - Only domains whose `axis_mask` includes the contended axis are ever touched.
     /// - At most one elastic reclamation or sleep action executes per contended axis per tick.
     /// - Momentary spikes shorter than `evict_hold` produce zero evictions.
@@ -321,7 +325,28 @@ impl ResourceBroker {
     ) -> BrokerDecision {
         let mut decision = BrokerDecision::default();
 
+        // Fold duplicate readings per axis conservatively into a fixed-size stack array so a
+        // single tick can never advance hysteresis more than once per axis and output is
+        // invariant to input ordering.
+        let mut folded: [Option<AxisReading>; MAX_BROKER_AXES] = [None; MAX_BROKER_AXES];
         for &reading in readings {
+            let idx = reading.axis.index();
+            if idx >= MAX_BROKER_AXES {
+                continue;
+            }
+            let clamped =
+                AxisReading::new(reading.axis, reading.headroom_q7, reading.wall_or_fault);
+            folded[idx] = Some(match folded[idx] {
+                None => clamped,
+                Some(existing) => AxisReading {
+                    axis: existing.axis,
+                    headroom_q7: existing.headroom_q7.min(clamped.headroom_q7),
+                    wall_or_fault: existing.wall_or_fault || clamped.wall_or_fault,
+                },
+            });
+        }
+
+        for reading in folded.into_iter().flatten() {
             let axis = reading.axis;
             let st = &mut self.axis_states[axis.index()];
 
@@ -885,5 +910,75 @@ mod tests {
                 domain_id: DomainId(1),
             }]
         );
+    }
+
+    #[test]
+    fn duplicate_axis_readings_in_single_tick_fold_conservatively_and_order_invariantly() {
+        let policy = BrokerPolicy {
+            pressure_enter_headroom_q7: 40,
+            pressure_exit_headroom_q7: 80,
+            evict_hold: HoldTicks::new(2),
+            sleep_hold: HoldTicks::new(3),
+            restore_hold: HoldTicks::new(2),
+        };
+        let axis0 = AxisId::new(0).unwrap();
+        let axis1 = AxisId::new(1).unwrap();
+        let mut obs = ObserverIndex::new(8, 8);
+        let ch0 = ObserverChannel::new(0).unwrap();
+        obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
+        obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(2));
+        let now = LogicalEpoch::new(10);
+
+        // 5 duplicate spike readings on Axis0 within one tick must advance pressure_hold by
+        // strictly 1 tick and must NOT bypass evict_hold = 2.
+        let mut broker = ResourceBroker::new(policy).expect("valid policy");
+        let mut domains = vec![
+            MockDomain::new(1, 0, axis0.bit(), true, 1),
+            MockDomain::new(2, 1, axis0.bit(), false, 1),
+        ];
+        let dup_spikes = [
+            AxisReading::new(axis0, 120, false),
+            AxisReading::new(axis0, 25, false),
+            AxisReading::new(axis0, 10, true),
+            AxisReading::new(axis0, 90, false),
+            AxisReading::new(axis0, 5, false),
+        ];
+        let dec1 = broker.arbitrate_tick(&dup_spikes, &mut domains, &obs, now);
+        assert!(dec1.actions.is_empty());
+        assert_eq!(broker.axis_state(axis0).pressure_hold, HoldTicks::new(1));
+        assert!(broker.axis_state(axis0).under_pressure);
+        assert_eq!(domains[1].elastic_slots, 1);
+
+        // Permuting reading order across axes and duplicate entries yields identical decisions.
+        let mut b_fwd = ResourceBroker::new(policy).expect("valid policy");
+        let mut b_rev = ResourceBroker::new(policy).expect("valid policy");
+        let mut d_fwd = vec![
+            MockDomain::new(1, 0, axis0.bit(), false, 1),
+            MockDomain::new(2, 1, axis1.bit(), false, 1),
+        ];
+        let mut d_rev = d_fwd.clone();
+
+        let fwd_readings = [
+            AxisReading::new(axis0, 110, false),
+            AxisReading::new(axis0, 20, false),
+            AxisReading::new(axis1, 100, false),
+            AxisReading::new(axis1, 10, true),
+        ];
+        let rev_readings = [
+            AxisReading::new(axis1, 10, true),
+            AxisReading::new(axis0, 20, false),
+            AxisReading::new(axis1, 100, false),
+            AxisReading::new(axis0, 110, false),
+        ];
+
+        for _ in 0..2 {
+            let out_fwd = b_fwd.arbitrate_tick(&fwd_readings, &mut d_fwd, &obs, now);
+            let out_rev = b_rev.arbitrate_tick(&rev_readings, &mut d_rev, &obs, now);
+            assert_eq!(out_fwd, out_rev);
+            assert_eq!(b_fwd.axis_state(axis0), b_rev.axis_state(axis0));
+            assert_eq!(b_fwd.axis_state(axis1), b_rev.axis_state(axis1));
+        }
+        assert_eq!(d_fwd[0].elastic_slots, 0);
+        assert_eq!(d_fwd[1].elastic_slots, 0);
     }
 }

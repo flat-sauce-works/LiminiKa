@@ -7,6 +7,7 @@
 use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
+use crate::epoch::{AgeEpochs, EpochLow16};
 use crate::invariants::{
     ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
@@ -17,7 +18,6 @@ use crate::invariants::{
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
-use crate::time::{AgeEpochs, EpochLow16};
 
 /// Portable 8-byte (`#[repr(C)]`, zero implicit padding) runtime scope coordinate specifying
 /// focal port(s) and directed read/write masks across a 16-port space.
@@ -117,7 +117,7 @@ impl ScopeFrame {
 pub struct PortObservation {
     /// 4x8-bit locality-preserving neighborhood signature for contact band matching.
     pub locality_sig: u32,
-    /// Externally tare-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
+    /// Externally baseline-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
     pub pressure_q15: u16,
     /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`).
     pub lacuna_code: u8,
@@ -125,9 +125,9 @@ pub struct PortObservation {
     pub policy_tag: u8,
     /// Upward-taintable restriction bits (`RESTRICT_UPWARD_TAINT_MASK`).
     pub restrict_mask: u8,
-    /// Externally tare-subtracted conflict excess in Q0.7 (`0..=127`).
+    /// Externally baseline-subtracted conflict excess in Q0.7 (`0..=127`).
     pub conflict_q7: u8,
-    /// Externally tare-subtracted scarcity excess in Q0.7 (`0..=128`).
+    /// Externally baseline-subtracted scarcity excess in Q0.7 (`0..=128`).
     pub deficit_q7: u8,
     /// Effective signal strength in Q0.7 (`0..=128`).
     pub confidence_q7: u8,
@@ -140,7 +140,7 @@ pub struct PortObservation {
 }
 
 impl PortObservation {
-    /// Returns an inert zero-aperture [`Lacuna::Unobserved`] observation.
+    /// Returns an inert non-interfering [`Lacuna::Unobserved`] observation.
     #[inline(always)]
     #[must_use]
     pub const fn unobserved() -> Self {
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn cross_space_folding_preserves_locality_sig_and_strips_privileges() {
         let mut pulse = BoundaryPulse::zeroed();
-        pulse.epoch_id = crate::time::LogicalEpoch::new(0x0001_002A);
+        pulse.epoch_id = crate::epoch::LogicalEpoch::new(0x0001_002A);
         pulse.locality_sig = 0xA1B2_C3D4;
         pulse.confidence_q7 = 112;
         pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;

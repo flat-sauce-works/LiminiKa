@@ -1,4 +1,4 @@
-// name: crates/host/src/time.rs
+// name: crates/host/src/clock.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Host-layer zero-overhead (`#[repr(transparent)]`) wall-clock and broker duration primitives.

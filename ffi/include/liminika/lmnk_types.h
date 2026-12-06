@@ -8,15 +8,15 @@
  *
  * Portable Wire & Caller-Owned Storage Contract:
  * - Canonical byte order across the C-ABI and `LMNK` container surface is Little-Endian.
- * - All state, observation, pulse, topology, organ, and composer structures are caller-owned,
+ * - All state, observation, pulse, topology, bank, and composer structures are caller-owned,
  *   fixed-capacity PODs with zero implicit padding, zero floating-point members, and zero `void*`.
  * - Versioned parameter and report structs carry a leading `uint32_t struct_size` member validated
  *   fail-closed across the C-ABI boundary.
  *
  * Canonical 4-State Lacuna Classification:
- * - `0` (`Unobserved`): well-defined zero-aperture non-observation
- * - `1` (`Interior`): observed inside the self deadband
- * - `2` (`Exterior`): observed beyond the self deadband
+ * - `0` (`Unobserved`): non-interfering absence of observation
+ * - `1` (`Interior`): observed inside the interior deadband
+ * - `2` (`Exterior`): observed beyond the interior deadband
  * - `3` (`Undefined`): terminal fault state requiring immediate fail-closed isolation
  */
 
@@ -76,7 +76,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_FAILED(status) ((status) != LMNK_OK)
 
 /* -------------------------------------------------------------------------- */
-/* Structural capacities, fixed-point scales & atomic brick constants         */
+/* Structural capacities, fixed-point scales & wire-layout constants          */
 /* -------------------------------------------------------------------------- */
 #define LMNK_MAX_PORTS 16U
 #define LMNK_MAX_LANES 8U
@@ -183,7 +183,7 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_TRACE_SLOT_FLAG_OCCUPIED (1U << 0)
 
-/* Organ operation tags */
+/* State-bank operation tags */
 #define LMNK_TRACE_OP_INIT 0U
 #define LMNK_TRACE_OP_DEPOSIT 1U
 #define LMNK_TRACE_OP_RECALL 2U
@@ -244,7 +244,7 @@ typedef struct lmnk_scope_frame {
 } lmnk_scope_frame_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_port_observation {
-    uint32_t locality_sig;
+    LMNK_ALIGN_MEMBER(4) uint32_t locality_sig;
     uint16_t pressure_q15;
     uint8_t lacuna_code;
     uint8_t policy_tag;
@@ -259,7 +259,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_port_observation {
 typedef struct lmnk_port_observation lmnk_port_observation_t;
 
 struct LMNK_ALIGN_PREFIX(64) lmnk_boundary_pulse {
-    uint32_t epoch_id;
+    LMNK_ALIGN_MEMBER(64) uint32_t epoch_id;
     uint32_t locality_sig;
     uint16_t source_port_mask;
     uint16_t selected_port_mask;
@@ -361,7 +361,7 @@ typedef struct lmnk_resonance_policy {
 } lmnk_resonance_policy_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_contact_lens {
-    uint32_t reference_sig;
+    LMNK_ALIGN_MEMBER(4) uint32_t reference_sig;
     uint32_t sig_band_mask;
     uint16_t channel_mask;
     uint8_t accept_roles;
@@ -410,7 +410,7 @@ typedef struct lmnk_seam_match_info {
 } lmnk_seam_match_info_t;
 
 struct LMNK_ALIGN_PREFIX(64) lmnk_composed_vector64 {
-    lmnk_q7_t q7[LMNK_VECTOR_LEN];
+    LMNK_ALIGN_MEMBER(64) lmnk_q7_t q7[LMNK_VECTOR_LEN];
     int16_t q15[LMNK_VECTOR_LEN];
 } LMNK_ALIGN_SUFFIX(64);
 typedef struct lmnk_composed_vector64 lmnk_composed_vector64_t;
@@ -435,7 +435,7 @@ typedef struct lmnk_bound_summary {
 } lmnk_bound_summary_t;
 
 struct LMNK_ALIGN_PREFIX(64) lmnk_container_header {
-    uint32_t magic;
+    LMNK_ALIGN_MEMBER(64) uint32_t magic;
     uint32_t version;
     uint32_t topology_crc32;
     uint32_t container_flags;
@@ -450,7 +450,7 @@ struct LMNK_ALIGN_PREFIX(64) lmnk_container_header {
 typedef struct lmnk_container_header lmnk_container_header_t;
 
 struct LMNK_ALIGN_PREFIX(16) lmnk_section_entry {
-    uint16_t kind;
+    LMNK_ALIGN_MEMBER(16) uint16_t kind;
     uint16_t flags;
     uint32_t offset;
     uint32_t length;
@@ -459,11 +459,11 @@ struct LMNK_ALIGN_PREFIX(16) lmnk_section_entry {
 typedef struct lmnk_section_entry lmnk_section_entry_t;
 
 /* -------------------------------------------------------------------------- */
-/* Versioned FFI Parameter, Organ State & Report Structures                   */
+/* Versioned FFI Parameter, State-Bank & Report Structures                    */
 /* -------------------------------------------------------------------------- */
 
 struct LMNK_ALIGN_PREFIX(8) lmnk_abi_info {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(8) uint32_t struct_size;
     uint32_t abi_version_hex;
     lmnk_capability_flags_t capability_flags;
     uint32_t container_magic;
@@ -481,7 +481,7 @@ struct LMNK_ALIGN_PREFIX(8) lmnk_abi_info {
 typedef struct lmnk_abi_info lmnk_abi_info_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_policy {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     lmnk_physical_bound_spec_t bound_spec;
     lmnk_resonance_policy_t resonance;
     lmnk_contact_lens_t contact_lens;
@@ -493,7 +493,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_policy {
 typedef struct lmnk_kernel_policy lmnk_kernel_policy_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     lmnk_scope_frame_t scope;
     lmnk_port_observation_t observations[LMNK_MAX_PORTS];
     uint16_t load_sample_q15;
@@ -504,7 +504,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_params {
 typedef struct lmnk_kernel_step_params lmnk_kernel_step_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_decision {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint8_t primary_lane;
     uint8_t active_lane_mask;
     uint8_t ensemble_k;
@@ -526,7 +526,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_decision {
 typedef struct lmnk_kernel_step_decision lmnk_kernel_step_decision_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_compose_slots_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint8_t weights_q7[LMNK_MAX_PORTS];
     uint16_t source_mask;
     uint16_t pull_mask;
@@ -538,12 +538,12 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_compose_slots_params {
 typedef struct lmnk_compose_slots_params lmnk_compose_slots_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_trace_bank {
-    lmnk_trace_slot_t slots[LMNK_TRACE_BANK_CAPACITY];
+    LMNK_ALIGN_MEMBER(4) lmnk_trace_slot_t slots[LMNK_TRACE_BANK_CAPACITY];
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_trace_bank lmnk_trace_bank_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_trace_bank_step_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint32_t op;
     uint32_t id;
     uint32_t locality_sig;
@@ -560,7 +560,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_trace_bank_step_params {
 typedef struct lmnk_trace_bank_step_params lmnk_trace_bank_step_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_trace_bank_step_result {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint32_t id;
     uint16_t slot_index;
     uint16_t active_count;
@@ -576,7 +576,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_trace_bank_step_result {
 typedef struct lmnk_trace_bank_step_result lmnk_trace_bank_step_result_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_bound_bank {
-    uint8_t axis_count;
+    LMNK_ALIGN_MEMBER(4) uint8_t axis_count;
     uint8_t reserved[3];
     lmnk_physical_bound_spec_t specs[LMNK_BOUND_BANK_MAX_AXES];
     lmnk_resource_bound_t bounds[LMNK_BOUND_BANK_MAX_AXES];
@@ -584,7 +584,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_bound_bank {
 typedef struct lmnk_bound_bank lmnk_bound_bank_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_bound_bank_observe_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint32_t op;
     uint8_t axis_count;
     uint8_t reserved[3];
@@ -596,7 +596,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_bound_bank_observe_params {
 typedef struct lmnk_bound_bank_observe_params lmnk_bound_bank_observe_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_slot {
-    lmnk_cut_face_raw_t face;
+    LMNK_ALIGN_MEMBER(4) lmnk_cut_face_raw_t face;
     lmnk_energy_trace_t trace;
     uint32_t born_epoch;
     uint8_t occupied;
@@ -605,12 +605,12 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_slot {
 typedef struct lmnk_horizon_slot lmnk_horizon_slot_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_map {
-    lmnk_horizon_slot_t slots[LMNK_HORIZON_MAP_CAPACITY];
+    LMNK_ALIGN_MEMBER(4) lmnk_horizon_slot_t slots[LMNK_HORIZON_MAP_CAPACITY];
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_horizon_map lmnk_horizon_map_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_map_step_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     uint32_t op;
     uint32_t epoch_id;
     lmnk_cut_face_raw_t face;
@@ -621,7 +621,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_map_step_params {
 typedef struct lmnk_horizon_map_step_params lmnk_horizon_map_step_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_horizon_map_step_result {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
     lmnk_seam_match_info_t match_info;
     uint32_t born_epoch;
     uint16_t active_count;
@@ -642,7 +642,7 @@ typedef struct lmnk_section_input {
 } lmnk_section_input_t;
 
 struct LMNK_ALIGN_PREFIX(8) lmnk_container_write_params {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(8) uint32_t struct_size;
     uint32_t container_flags;
     uint32_t topology_crc32;
     uint32_t reserved;
@@ -651,7 +651,7 @@ struct LMNK_ALIGN_PREFIX(8) lmnk_container_write_params {
 typedef struct lmnk_container_write_params lmnk_container_write_params_t;
 
 struct LMNK_ALIGN_PREFIX(8) lmnk_container_verify_report {
-    uint32_t struct_size;
+    LMNK_ALIGN_MEMBER(8) uint32_t struct_size;
     uint32_t magic;
     uint32_t version;
     uint32_t topology_crc32;

@@ -1,7 +1,7 @@
 // name: crates/spec/src/ast.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-knob declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
+//! Structure-only declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
 //! `#![forbid(unsafe_code)]`).
 //!
 //! Declares strictly structural elements:
@@ -12,9 +12,10 @@
 //!   `evaporation_unit_sec`).
 //! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
-//! Zero floating-point weights, zero empirical tuning knobs, and zero domain-specific jargon
+//! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
 //! appear anywhere in this AST.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Source location (`1`-based line and column) attached to every declaration and error.
@@ -249,7 +250,7 @@ pub enum ParentPortRef {
     Slot(u8),
 }
 
-/// Declarative zero-knob space node inside a `.lmnk` document.
+/// Declarative structure-only space node inside a `.lmnk` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
@@ -286,7 +287,7 @@ pub struct SpaceDecl {
     pub span: Span,
 }
 
-/// Validated zero-knob `.lmnk` blueprint document (flattened pre-order space list + resources).
+/// Validated structure-only `.lmnk` blueprint document (flattened pre-order space list + resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecDocument {
     /// Top-level immutable resource references.
@@ -331,10 +332,14 @@ impl SpecDocument {
                 s
             })
             .collect();
+        let used_resources: BTreeSet<&str> = kept_spaces
+            .iter()
+            .flat_map(|s| s.uses.iter().map(String::as_str))
+            .collect();
         let kept_resources: Vec<ResourceDecl> = self
             .resources
             .iter()
-            .filter(|r| kept_spaces.iter().any(|s| s.uses.contains(&r.name)))
+            .filter(|r| used_resources.contains(r.name.as_str()))
             .cloned()
             .collect();
         Self {

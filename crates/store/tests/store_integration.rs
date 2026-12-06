@@ -5,7 +5,7 @@
 //! 1. 100-generation evaporation + Ed25519-signed `.lmnkl` restart roundtrip via `LocalStateStore`
 //!    + wall-clock absence evaporation + clock-rollback safety + `.corrupt` quarantine.
 //! 2. `LocalStateStore` ephemeral persistence hard-denial.
-//! 3. 4-organ epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
+//! 3. 4-section epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
 //! 4. End-to-end `PageManager` wired to `Box::new(LocalStateStore)` restart roundtrip.
 
 use std::fs;
@@ -230,7 +230,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         StateIoError::EphemeralPersistDenied
     );
 
-    // 2. 4-organ epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
+    // 2. 4-section epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
     let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
     assert!(matches!(

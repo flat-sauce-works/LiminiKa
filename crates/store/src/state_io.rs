@@ -181,12 +181,12 @@ pub fn encode_lmnkl(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four organs via
-/// `Lv.1`/`Lv.2` SSOT verified restore APIs.
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four state sections
+/// via `Lv.1`/`Lv.2` SSOT verified restore APIs.
 ///
 /// # Errors
 /// Returns [`StateIoError`] on CRC32/integrity failure, missing `LOCAL | SNAPSHOT` flags,
-/// `topology_crc32` mismatch, or invalid organ invariants.
+/// `topology_crc32` mismatch, or invalid state-bank invariants.
 pub fn decode_lmnkl(
     bytes: &[u8],
     expected_topology_crc32: u32,
@@ -362,10 +362,11 @@ impl LocalStateStore {
         expected_topology_crc32: u32,
     ) -> Result<Option<DormantSpaceState>, StateIoError> {
         let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        if !target.exists() {
-            return Ok(None);
-        }
-        let file = File::open(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        let file = match File::open(&target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StateIoError::Io(e.to_string())),
+        };
         let mut bytes = Vec::new();
         file.take((MAX_CONTAINER_BYTES as u64) + 1)
             .read_to_end(&mut bytes)

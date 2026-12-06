@@ -16,9 +16,9 @@ use liminika_core::{BoundBank, HorizonMap, TraceBank};
 use liminika_kernel::KernelState;
 use liminika_liminal::{BoundaryPulse, LogicalEpoch};
 
+use crate::clock::{EvaporationUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
-use crate::time::{EvaporationUnitSec, WallClockSec};
 
 /// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
 pub const SECTION_HOST_META: u16 = 0x0100;
@@ -52,7 +52,7 @@ pub struct HostMeta {
     pub last_pulse: BoundaryPulse,
 }
 
-/// Complete persisted four-organ dormant state for one space.
+/// Complete persisted four-section dormant state for one space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DormantSpaceState {
     /// Host metadata and dormant `BoundaryPulse`.
@@ -117,7 +117,7 @@ pub enum StateStoreError {
     EphemeralPersistDenied,
     /// Relative path failed `path_policy` or confined path guard validation.
     PathGuard(PathGuardError),
-    /// Persisted state failed integrity, topology CRC32, schema, or organ invariant checks.
+    /// Persisted state failed integrity, topology CRC32, schema, or state-bank invariant checks.
     VerificationFailed(String),
     /// Backing storage I/O error.
     Io(String),

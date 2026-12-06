@@ -543,7 +543,7 @@ impl GroundedCorpus {
             }
         }
 
-        // Zero-Knob regime classification (disjoint by construction).
+        // Parameter-free regime classification (disjoint by construction).
         let fact_in_basin = top_fact_cos > min_coh
             && fact_scores.first().is_some_and(|&(idx, _)| {
                 self.sig_policy

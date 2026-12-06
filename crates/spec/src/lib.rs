@@ -1,7 +1,7 @@
 // name: crates/spec/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency, zero-knob declarative `.lmnk` boundary specification parser and structural
+//! Zero-dependency, structure-only declarative `.lmnk` boundary specification parser and structural
 //! validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
 //! WASM-compatible).
 //!
@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Zero-knob `.lmnk` declarative AST types and canonical renderer.
+/// Structure-only `.lmnk` declarative AST types and canonical renderer.
 pub mod ast;
 /// Deterministic DoS-bounded recursive-descent lexer and parser.
 pub mod parser;
@@ -189,5 +189,70 @@ space root {
         let doc =
             parse_and_validate_lmnk(src).expect("mixed explicit/implicit slots must validate");
         assert_eq!(doc.spaces[0].ports.len(), 3);
+    }
+
+    #[test]
+    fn lane_required_bitmask_handles_16th_port_rejects_foreign_and_stays_linear() {
+        // 1. All 16 ports (including bit 15) validate cleanly when `required` references port 15.
+        let mut src = String::from("space s16 {\n");
+        for i in 0..16 {
+            src.push_str(&format!(
+                "    port p{i} {{\n        role = anchor\n    }}\n"
+            ));
+        }
+        src.push_str("    lane all {\n        ports = p0 | p15\n        required = p15\n    }\n");
+        src.push_str("}\n");
+        let doc = parse_and_validate_lmnk(&src).expect("16-port bit 15 required must validate");
+        assert_eq!(doc.spaces[0].ports.len(), 16);
+
+        // 2. Reject undeclared port and declared port belonging only to another lane.
+        let bad_other_lane = r#"
+space s {
+    port p0 { role = anchor }
+    port p1 { role = subspace }
+    lane l0 {
+        ports = p0
+        required = p1
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(bad_other_lane).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        let bad_undeclared = r#"
+space s {
+    port p0 { role = anchor }
+    lane l0 {
+        ports = p0
+        required = ghost
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(bad_undeclared).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 3. Large repeated `ports` and `required` lists (4,000 items each) must validate in
+        //    linear O(L log 16) time rather than quadratic O(L^2).
+        let mut big = String::from("space dense {\n    port p0 { role = anchor }\n    lane l {\n");
+        big.push_str("        ports = p0");
+        for _ in 0..3_999 {
+            big.push_str(" | p0");
+        }
+        big.push_str("\n        required = p0");
+        for _ in 0..3_999 {
+            big.push_str(" | p0");
+        }
+        big.push_str("\n    }\n}\n");
+        let t0 = std::time::Instant::now();
+        parse_and_validate_lmnk(&big).expect("repeated lane refs must validate");
+        assert!(
+            t0.elapsed().as_secs() < 2,
+            "lane bitmask validation should complete in milliseconds, took {:?}",
+            t0.elapsed()
+        );
     }
 }

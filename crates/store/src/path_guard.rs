@@ -43,7 +43,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
             Component::Prefix(prefix_comp) => {
                 if matches!(
                     prefix_comp.kind(),
-                    Prefix::DeviceNS(_) | Prefix::Verbatim(_)
+                    Prefix::DeviceNS(_) | Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _)
                 ) {
                     return Err(PathGuardError::DisallowedPathSyntax(
                         "Win32 device or non-disk verbatim namespace prefix is rejected"
@@ -85,9 +85,13 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink/reparse point or
-/// cannot be inspected for any reason other than `ErrorKind::NotFound`.
-pub(crate) fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
+/// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS
+/// reparse point, or cannot be inspected for any reason other than `ErrorKind::NotFound`.
+///
+/// # Errors
+/// Returns [`PathGuardError::SymlinkComponent`] if `path` is a symbolic link or NTFS reparse
+/// point, or [`PathGuardError::DisallowedPathSyntax`] on any other metadata inspection error.
+pub fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
@@ -206,6 +210,7 @@ mod tests {
             r"C:\out\trailing ",
             r"\\.\CON",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\escape.lmnkl",
+            r"\\?\UNC\server\share\escape.lmnkl",
             r"C:\",
             r"C:\out\",
         ] {

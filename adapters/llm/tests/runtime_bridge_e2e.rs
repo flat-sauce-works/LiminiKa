@@ -498,6 +498,13 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     }
     assert_eq!(runtime.llm_cache().stats().fingerprint_rejections, 1);
     assert!(!runtime.llm_cache().is_resident(foreign_slot));
+    assert!(
+        !runtime
+            .pager()
+            .resident_executor_slots()
+            .contains(&foreign_slot),
+        "PageManager must not keep foreign space resident after slot hook FingerprintMismatch"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1020,6 +1027,348 @@ fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
     assert!(domain.restore_one(axis0));
     assert_eq!(domain.queued_restore_count(), 0);
     assert_eq!(domain.current_tier(), OffloadTier::Tier0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_over_eviction() {
+    let tmp = fresh_temp_dir("shared_model_purge_budget");
+    let cache_dir = tmp.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "purge probe 0",
+        "purge probe 1",
+        "purge probe 2",
+        "purge probe 3",
+        "purge probe 4",
+        "purge probe 5",
+        "purge probe 6",
+        "purge probe 7",
+    ];
+    let model_hash: u64 = 0x5055_5247_4500_0001;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+
+    // Part A: Sweeping 32 distinct per-slot artifacts with lru_cap = 4 must keep
+    // `shared_model_count <= 4` instead of leaking 28 orphaned entries.
+    let lru_cap = 4usize;
+    let mut sweep_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
+    for idx in 0..32u32 {
+        let slot = ExecutorSlotId(idx);
+        sweep_cache
+            .register_slot(slot, format!("distinct/slot_{idx:02}.lmnkc"))
+            .unwrap();
+        let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x9000 + u64::from(idx));
+        sweep_cache.write_slot_cache(slot, &art).unwrap();
+    }
+    for idx in 0..32u32 {
+        let _ = sweep_cache
+            .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
+            .unwrap();
+        assert!(
+            sweep_cache.shared_model_count() <= lru_cap,
+            "shared_model_count {} exceeded lru_cap {lru_cap} at idx {idx}",
+            sweep_cache.shared_model_count()
+        );
+    }
+    assert_eq!(sweep_cache.resident_count(), lru_cap);
+    assert_eq!(sweep_cache.shared_model_count(), lru_cap);
+
+    // Direct single-slot eviction must also drop its orphaned shared model immediately.
+    assert!(sweep_cache.evict_slot(ExecutorSlotId(31)));
+    assert_eq!(sweep_cache.shared_model_count(), lru_cap - 1);
+
+    // Part B: Byte-budget loop with distinct models stops after evicting strictly 1 slot once
+    // purging that slot's shared model brings RAM back within budget.
+    let mut budget_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 8);
+    for idx in 0..4u32 {
+        budget_cache
+            .register_slot(ExecutorSlotId(idx), format!("distinct/slot_{idx:02}.lmnkc"))
+            .unwrap();
+    }
+    let _ = budget_cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
+        .unwrap();
+    let _ = budget_cache
+        .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+        .unwrap();
+    let _ = budget_cache
+        .ensure_loaded(SpaceId(2), ExecutorSlotId(2))
+        .unwrap();
+    let three_model_budget = budget_cache.resident_ram_bytes();
+    budget_cache.set_ram_byte_budget(three_model_budget);
+
+    // Loading slot 3 (4th distinct model) needs only slot 0 evicted + its shared model purged;
+    // slots 1 and 2 must remain resident (no over-eviction).
+    let _ = budget_cache
+        .ensure_loaded(SpaceId(3), ExecutorSlotId(3))
+        .unwrap();
+    assert_eq!(budget_cache.stats().byte_budget_evictions, 1);
+    assert_eq!(budget_cache.resident_count(), 3);
+    assert_eq!(budget_cache.shared_model_count(), 3);
+    assert!(!budget_cache.is_resident(ExecutorSlotId(0)));
+    assert!(budget_cache.is_resident(ExecutorSlotId(1)));
+    assert!(budget_cache.is_resident(ExecutorSlotId(2)));
+    assert!(budget_cache.is_resident(ExecutorSlotId(3)));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries() {
+    let tmp = fresh_temp_dir("broker_queue_dedup");
+    let cache_dir = tmp.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let probe_texts = [
+        "dedup probe 0",
+        "dedup probe 1",
+        "dedup probe 2",
+        "dedup probe 3",
+        "dedup probe 4",
+        "dedup probe 5",
+        "dedup probe 6",
+        "dedup probe 7",
+    ];
+    let model_hash: u64 = 0x4445_4455_5000_0001;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    cache
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .unwrap();
+    for idx in 0..3u32 {
+        cache
+            .register_slot(ExecutorSlotId(idx), "models/shared.lmnkc")
+            .unwrap();
+    }
+    cache.set_focus_floor(Some(ExecutorSlotId(0)), None);
+    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+
+    // Repeated reclaim -> external ensure_loaded -> reclaim on the same slot must keep queue
+    // deduplicated (len == 1, never growing unbounded).
+    for _ in 0..5 {
+        assert_eq!(
+            domain.reclaim_one(axis0),
+            liminika_host::ReclaimResult::Freed
+        );
+        assert_eq!(domain.queued_restore_count(), 1);
+        let _ = domain
+            .cache_mut()
+            .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+            .unwrap();
+    }
+
+    // Add slot 2 and reclaim both; then externally reload slot 2 so it is already resident.
+    let _ = domain
+        .cache_mut()
+        .ensure_loaded(SpaceId(2), ExecutorSlotId(2))
+        .unwrap();
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(domain.queued_restore_count(), 2);
+
+    // Externally reload whichever slot sits at the back of the queue; restore_one must skip the
+    // already-resident entry and restore the remaining dormant slot cleanly in one call.
+    let _ = domain
+        .cache_mut()
+        .ensure_loaded(SpaceId(2), ExecutorSlotId(2))
+        .unwrap();
+    assert!(domain.restore_one(axis0));
+    assert!(domain.cache().is_resident(ExecutorSlotId(1)));
+    assert!(domain.cache().is_resident(ExecutorSlotId(2)));
+    assert_eq!(domain.queued_restore_count(), 0);
+    assert_eq!(domain.current_tier(), OffloadTier::Tier0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks() {
+    let tmp = fresh_temp_dir("atomic_cache_errors");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "atomic probe 0",
+        "atomic probe 1",
+        "atomic probe 2",
+        "atomic probe 3",
+        "atomic probe 4",
+        "atomic probe 5",
+        "atomic probe 6",
+        "atomic probe 7",
+    ];
+    let model_hash: u64 = 0x5555_6666_7777_8888;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
+
+    let cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 2);
+
+    // Unregistered slot in write_slot_cache must report space: None (never dummy SpaceId(0)).
+    let err = cache
+        .write_slot_cache(ExecutorSlotId(77), &art)
+        .expect_err("unregistered slot must fail");
+    assert!(
+        matches!(
+            err,
+            RuntimeBridgeError::UnregisteredSlot {
+                space: None,
+                slot: Some(ExecutorSlotId(77))
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Invalid artifact in write_shared_cache must report SharedPrebake (never dummy ExecutorSlotId(0)).
+    let mut bad_art = art.clone();
+    bad_art.base_prior.mean[0] = f32::NAN;
+    let shared_err = cache
+        .write_shared_cache("models/bad.lmnkc", &bad_art)
+        .expect_err("NaN artifact must fail encode");
+    assert!(
+        matches!(
+            shared_err,
+            RuntimeBridgeError::SharedPrebake {
+                ref cache_rel_path,
+                error: PrebakeError::NonFinite,
+            } if cache_rel_path == "models/bad.lmnkc"
+        ),
+        "unexpected shared encode error: {shared_err:?}"
+    );
+
+    // Repeated atomic writes overwrite cleanly and leave zero temp files behind.
+    let shared_path = cache
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .expect("initial shared write");
+    let shared_path_2 = cache
+        .write_shared_cache("models/shared.lmnkc", &art)
+        .expect("atomic overwrite shared write");
+    assert_eq!(shared_path, shared_path_2);
+    let models_dir = cache_dir.join("models");
+    let has_tmp = fs::read_dir(&models_dir)
+        .expect("read models dir")
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+    assert!(!has_tmp, "no temp .lmnkc files should remain");
+
+    #[cfg(unix)]
+    {
+        let victim = tmp.join("cache_victim.txt");
+        fs::write(&victim, b"untouched").expect("write victim");
+        let link_path = models_dir.join("symlink.lmnkc");
+        std::os::unix::fs::symlink(&victim, &link_path).expect("symlink");
+        let sym_err = cache
+            .write_shared_cache("models/symlink.lmnkc", &art)
+            .expect_err("symlink .lmnkc target must be rejected");
+        assert!(matches!(sym_err, RuntimeBridgeError::PathGuard(_)));
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
+    let tmp = fresh_temp_dir("broker_restore_rotate");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "rotate probe 0",
+        "rotate probe 1",
+        "rotate probe 2",
+        "rotate probe 3",
+        "rotate probe 4",
+        "rotate probe 5",
+        "rotate probe 6",
+        "rotate probe 7",
+    ];
+    let model_hash: u64 = 0x6666_7777_8888_9999;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
+    cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
+    cache.register_slot(ExecutorSlotId(2), "s2.lmnkc").unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+    cache.write_slot_cache(ExecutorSlotId(1), &art).unwrap();
+    let bad_path = cache.write_slot_cache(ExecutorSlotId(2), &art).unwrap();
+
+    cache.set_focus_floor(Some(ExecutorSlotId(0)), None);
+    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(2), ExecutorSlotId(2)).unwrap();
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+    // Reclaim slot 1 first (oldest unfocused), then slot 2 (now at top of LIFO restore queue).
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(domain.queued_restore_count(), 2);
+
+    // Corrupt/remove the cache file for slot 2 (the LIFO top entry).
+    fs::remove_file(&bad_path).expect("remove slot 2 cache");
+
+    // First restore_one attempts slot 2, fails, and rotates slot 2 behind healthy slot 1.
+    assert!(!domain.restore_one(axis0));
+    assert!(!domain.cache().is_resident(ExecutorSlotId(2)));
+    assert_eq!(domain.queued_restore_count(), 2);
+
+    // Second restore_one must NOT livelock on slot 2; it must restore healthy slot 1.
+    assert!(domain.restore_one(axis0));
+    assert!(domain.cache().is_resident(ExecutorSlotId(1)));
+    assert_eq!(domain.queued_restore_count(), 1);
 
     let _ = fs::remove_dir_all(&tmp);
 }

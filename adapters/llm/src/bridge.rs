@@ -224,7 +224,7 @@ pub struct LlmTurnOutcome {
     pub epoch_id: liminika_liminal::LogicalEpoch,
     /// Raw `Lv.1` [`KernelDecision`] emitted by `step_kernel`.
     pub decision: KernelDecision,
-    /// Tare-subtracted input [`Lacuna`] (`Interior` vs `Exterior`).
+    /// Baseline-subtracted input [`Lacuna`] (`Interior` vs `Exterior`).
     pub input_lacuna: Lacuna,
     /// Quantized coherence excess above calibrated OOD null envelope (`0..=127`).
     pub coherence_excess_q7: u8,
@@ -507,11 +507,11 @@ impl LlmKernelBridge {
         &self.text_memory
     }
 
-    /// Executes one full turn through tare subtraction, 4x8-bit SimHash, `BoundBank`, `TraceBank`,
-    /// `HorizonMap`, single-path `step_kernel`, and `compose_from_decision`.
+    /// Executes one full turn through baseline subtraction, 4x8-bit SimHash, `BoundBank`,
+    /// `TraceBank`, `HorizonMap`, single-path `step_kernel`, and `compose_from_decision`.
     #[must_use]
     pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
-        // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive all tare statistics.
+        // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive baseline statistics.
         let t_retrieval = Instant::now();
         let (residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
         let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
@@ -549,7 +549,7 @@ impl LlmKernelBridge {
         let memory_cosine = best.map_or(0.0, |(_, _, c)| c);
         let retrieval_ns = t_retrieval.elapsed().as_nanos() as u64;
 
-        // 2. Zero-Knob tare subtraction via calibrated OOD null envelope.
+        // 2. Parameter-free baseline subtraction via calibrated OOD null envelope.
         let coh_z = self.artifact.envelope.coherence_excess_z(memory_cosine);
         let nov_z = self.artifact.envelope.novelty_excess_z(residual_ratio);
         let grd_z = self.artifact.envelope.guard_excess_z(-neutral_coherence);
@@ -576,7 +576,7 @@ impl LlmKernelBridge {
             .max(input.latency_load_q15)
             .min(Q15_UNIT);
 
-        // Guaranteed `-1 LSB` minimum decay across cross-turn memory organs.
+        // Guaranteed `-1 LSB` minimum decay across cross-turn state banks.
         let _ = self
             .trace_bank
             .evaporate_all(self.policy.resonance.decay_shift);
@@ -594,7 +594,7 @@ impl LlmKernelBridge {
             )
         });
 
-        // Build `Actual` cut face representing the live turn for `HorizonMap` probing.
+        // Build `Actual` `CutFace` representing the live turn for `HorizonMap` probing.
         let mut incoming_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
         let mut incoming_restrict = 0u8;
         if input.reads_secret {

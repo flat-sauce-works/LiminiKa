@@ -35,7 +35,7 @@ pub const ACTIVE_CRATES: &[&str] = &[
 /// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
 pub const PURE_NO_STD_CRATES: &[&str] = &["crates/liminal", "crates/kernel", "crates/core"];
 
-/// Zero-knob declarative `.lmnk` specification parser crates (`std`, zero `unsafe`, zero float,
+/// Structure-only declarative `.lmnk` specification parser crates (`std`, zero `unsafe`, zero float,
 /// zero external deps, zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
 pub const SPEC_CRATES: &[&str] = &["crates/spec"];
 

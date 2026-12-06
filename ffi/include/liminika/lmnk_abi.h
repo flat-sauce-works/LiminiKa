@@ -11,7 +11,7 @@
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration (3 functions)
  * 3. Non-saturating 16x64 signed Q0.7/Q0.15 vector composition (1 function)
- * 4. In-place fixed-capacity macro organs: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
+ * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
  * 5. Generic 64B-aligned `LMNK` `0x00000700` binary container I/O & verification (3 functions)
  */
 
@@ -89,7 +89,7 @@ lmnk_compose_signed_slots_16x64(const int8_t* LMNK_RESTRICT slots_16x64, size_t 
                                 lmnk_composed_vector64_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 4. In-Place Fixed-Capacity Macro Organs (3 functions)                      */
+/* 4. In-Place Fixed-Capacity State Banks (3 functions)                       */
 /* -------------------------------------------------------------------------- */
 
 /**

@@ -13,7 +13,7 @@
 //! - Model-level immutable calibration data ([`crate::prebake::PrebakeArtifact`] and
 //!   [`crate::simhash::SimHashEncoder`]) are shared behind [`std::sync::Arc`] across all
 //!   spaces running on the same model (`< 1 MiB` constant footprint even at `4,096` spaces), while
-//!   per-space state (`LlmKernelBridge` organs and `ShortTextMemory`) stays strictly isolated.
+//!   per-space state (`LlmKernelBridge` state banks and `ShortTextMemory`) stays strictly isolated.
 //! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
 //! - Focused accuracy floor (active space + immediate parent hub) is never evicted to satisfy a
@@ -23,19 +23,21 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::compute_crc32_ieee;
 use liminika_host::{
     AxisId, BrokerDomain, DomainId, EXT_CACHE, ExecutorSlotHook, ExecutorSlotId, ObserverIndex,
     OffloadTier, PageManager, PagedStepReport, PagedStepRequest, PagerError, PathGuardError,
-    ReclaimResult, SpaceId, validate_archive_relative_path,
+    ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceId, validate_archive_relative_path,
 };
 use liminika_liminal::LogicalEpoch;
-use liminika_store::validate_confined_relative_path;
+use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_path};
 
 use crate::bridge::{LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome};
 use crate::prebake::{PrebakeArtifact, PrebakeError, PrebakeFingerprint};
@@ -58,18 +60,25 @@ pub enum RuntimeBridgeError {
     Pager(PagerError),
     /// Confined SSD path guard rejection.
     PathGuard(PathGuardError),
-    /// `.lmnkc` prebake codec or model fingerprint mismatch failure (fail-closed).
+    /// `.lmnkc` prebake codec or model fingerprint mismatch failure for a bound slot (fail-closed).
     Prebake {
         /// Offending executor slot handle.
         slot: ExecutorSlotId,
         /// Underlying codec error (e.g., [`PrebakeError::FingerprintMismatch`]).
         error: PrebakeError,
     },
-    /// Space referenced an unregistered [`ExecutorSlotId`] or had no slot binding.
+    /// Shared `.lmnkc` prebake codec failure not tied to a single executor slot.
+    SharedPrebake {
+        /// Relative shared cache path that failed encoding or validation.
+        cache_rel_path: String,
+        /// Underlying codec error.
+        error: PrebakeError,
+    },
+    /// Space or direct slot lookup referenced an unregistered [`ExecutorSlotId`] or had no binding.
     UnregisteredSlot {
-        /// Space identifier.
-        space: SpaceId,
-        /// Missing slot identifier, if bound.
+        /// Space identifier, when triggered in the context of a specific space.
+        space: Option<SpaceId>,
+        /// Missing slot identifier, if bound or explicitly requested.
         slot: Option<ExecutorSlotId>,
     },
     /// `.lmnkc` path did not use the universal `.lmnkc` extension.
@@ -88,13 +97,24 @@ impl fmt::Display for RuntimeBridgeError {
             Self::Prebake { slot, error } => {
                 write!(f, "prebake cache fault for slot {}: {error}", slot.0)
             }
-            Self::UnregisteredSlot { space, slot } => match slot {
-                Some(s) => write!(
+            Self::SharedPrebake {
+                cache_rel_path,
+                error,
+            } => {
+                write!(
+                    f,
+                    "shared prebake cache fault for '{cache_rel_path}': {error}"
+                )
+            }
+            Self::UnregisteredSlot { space, slot } => match (space, slot) {
+                (Some(sp), Some(s)) => write!(
                     f,
                     "space {} references unregistered executor slot {}",
-                    space.0, s.0
+                    sp.0, s.0
                 ),
-                None => write!(f, "space {} has no bound executor slot", space.0),
+                (Some(sp), None) => write!(f, "space {} has no bound executor slot", sp.0),
+                (None, Some(s)) => write!(f, "unregistered executor slot {}", s.0),
+                (None, None) => write!(f, "unregistered executor slot"),
             },
             Self::InvalidCacheExtension(p) => {
                 write!(f, "cache path '{p}' must use the .{EXT_CACHE} extension")
@@ -479,12 +499,11 @@ impl LlmSlotCache {
         }
         let encoded = artifact
             .encode()
-            .map_err(|error| RuntimeBridgeError::Prebake {
-                slot: ExecutorSlotId(0),
+            .map_err(|error| RuntimeBridgeError::SharedPrebake {
+                cache_rel_path: cache_rel_path.to_string(),
                 error,
             })?;
-        fs::write(&target, encoded)
-            .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", target.display())))?;
+        write_cache_file_atomic(&target, &encoded)?;
         Ok(target)
     }
 
@@ -501,7 +520,7 @@ impl LlmSlotCache {
             .slot_paths
             .get(&slot)
             .ok_or(RuntimeBridgeError::UnregisteredSlot {
-                space: SpaceId(0),
+                space: None,
                 slot: Some(slot),
             })?;
         fs::create_dir_all(&self.cache_root)
@@ -516,8 +535,7 @@ impl LlmSlotCache {
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::Prebake { slot, error })?;
-        fs::write(&target, encoded)
-            .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", target.display())))?;
+        write_cache_file_atomic(&target, &encoded)?;
         Ok(target)
     }
 
@@ -592,7 +610,7 @@ impl LlmSlotCache {
                 .get(&slot)
                 .cloned()
                 .ok_or(RuntimeBridgeError::UnregisteredSlot {
-                    space: space_id,
+                    space: Some(space_id),
                     slot: Some(slot),
                 })?;
 
@@ -653,6 +671,7 @@ impl LlmSlotCache {
                 break;
             };
             self.resident.remove(&victim_id);
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
         }
 
@@ -663,6 +682,7 @@ impl LlmSlotCache {
                 break;
             };
             self.resident.remove(&victim_id);
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             self.stats.byte_budget_evictions += 1;
         }
@@ -720,6 +740,7 @@ impl LlmSlotCache {
     ) -> Option<(SpaceId, ExecutorSlotId)> {
         let (space_id, victim_id) = self.select_oldest_slot(true, observer_index, now_epoch)?;
         if self.resident.remove(&victim_id).is_some() {
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             Some((space_id, victim_id))
         } else {
@@ -730,6 +751,7 @@ impl LlmSlotCache {
     /// Immediately evicts `slot` from CPU RAM, releasing its per-space bridge state.
     pub fn evict_slot(&mut self, slot: ExecutorSlotId) -> bool {
         if self.resident.remove(&slot).is_some() {
+            let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             true
         } else {
@@ -841,6 +863,22 @@ impl<'a> LlmBrokerDomain<'a> {
     pub fn queued_restore_count(&self) -> usize {
         self.dormant_restore_queue.len()
     }
+
+    /// Pushes `(space_id, slot_id)` to the back of the LIFO restore queue while deduplicating any
+    /// prior entry for `slot_id`.
+    fn enqueue_dormant_restore(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        self.dormant_restore_queue
+            .retain(|&(_, existing_slot)| existing_slot != slot_id);
+        self.dormant_restore_queue.push((space_id, slot_id));
+    }
+
+    /// Re-queues a failed restore entry at the oldest position (`index 0`) of the LIFO restore
+    /// queue so subsequent `restore_one` calls try other healthy slots instead of livelocking.
+    fn requeue_dormant_restore_tail(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        self.dormant_restore_queue
+            .retain(|&(_, existing_slot)| existing_slot != slot_id);
+        self.dormant_restore_queue.insert(0, (space_id, slot_id));
+    }
 }
 
 impl BrokerDomain for LlmBrokerDomain<'_> {
@@ -876,7 +914,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             .cache
             .evict_oldest_unfocused(self.observer_index, self.now_epoch)
         {
-            self.dormant_restore_queue.push((sid, slot_id));
+            self.enqueue_dormant_restore(sid, slot_id);
             if self.tier == OffloadTier::Tier0 {
                 self.tier = OffloadTier::Tier1;
             }
@@ -891,7 +929,9 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             return false;
         }
         let evicted = self.cache.evict_all_resident();
-        self.dormant_restore_queue.extend(evicted);
+        for (sid, slot_id) in evicted {
+            self.enqueue_dormant_restore(sid, slot_id);
+        }
         self.tier = OffloadTier::Tier2;
         self.sleeping = true;
         true
@@ -904,21 +944,28 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         if self.sleeping {
             self.sleeping = false;
             self.tier = OffloadTier::Tier1;
-            if let Some((sid, slot_id)) = self.dormant_restore_queue.pop()
-                && self.cache.ensure_loaded(sid, slot_id).is_err()
-            {
-                self.dormant_restore_queue.push((sid, slot_id));
+            while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+                if self.cache.is_resident(slot_id) {
+                    continue;
+                }
+                if self.cache.ensure_loaded(sid, slot_id).is_err() {
+                    self.requeue_dormant_restore_tail(sid, slot_id);
+                }
+                break;
             }
             return true;
         }
-        if let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+        while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
+            if self.cache.is_resident(slot_id) {
+                continue;
+            }
             if self.cache.ensure_loaded(sid, slot_id).is_ok() {
                 if self.dormant_restore_queue.is_empty() {
                     self.tier = OffloadTier::Tier0;
                 }
                 return true;
             }
-            self.dormant_restore_queue.push((sid, slot_id));
+            self.requeue_dormant_restore_tail(sid, slot_id);
             return false;
         }
         if self.tier != OffloadTier::Tier0 {
@@ -1018,10 +1065,11 @@ impl PagedLlmRuntime {
             cache: &mut self.llm_cache,
             first_error: None,
         };
-        let pager_report = self.pager.step_space_with_hook(req, Some(&mut sync))?;
+        let step_result = self.pager.step_space_with_hook(req, Some(&mut sync));
         if let Some(err) = sync.first_error {
             return Err(err);
         }
+        let pager_report = step_result?;
 
         Ok(PagedLlmStepOutcome {
             pager_report,
@@ -1049,7 +1097,7 @@ impl PagedLlmRuntime {
             .node(space_id)
             .and_then(|n| n.executor_slot)
             .ok_or(RuntimeBridgeError::UnregisteredSlot {
-                space: space_id,
+                space: Some(space_id),
                 slot: None,
             })?;
         let resident = self.llm_cache.ensure_loaded(space_id, slot)?;
@@ -1062,14 +1110,140 @@ struct SlotSyncHook<'a> {
     first_error: Option<RuntimeBridgeError>,
 }
 
+struct TempCacheFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempCacheFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempCacheFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn next_temp_cache_path(parent_dir: &Path, target: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.lmnkc");
+    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id(),);
+    parent_dir.join(file_name)
+}
+
+fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBridgeError> {
+    const MAX_CREATE_ATTEMPTS: usize = 16;
+
+    let label = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.lmnkc");
+    reject_symlink_or_reparse_at(target, label)?;
+
+    let parent_dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if parent_dir != Path::new(".") {
+        fs::create_dir_all(parent_dir)
+            .map_err(|e| RuntimeBridgeError::Io(format!("create cache dir failed: {e}")))?;
+    }
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for _ in 0..MAX_CREATE_ATTEMPTS {
+        let candidate = next_temp_cache_path(parent_dir, target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(RuntimeBridgeError::Io(format!(
+                    "create temp cache '{}': {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    let (tmp_path, file) = created.ok_or_else(|| {
+        RuntimeBridgeError::Io(format!(
+            "failed to allocate unique temp cache next to '{}'",
+            target.display()
+        ))
+    })?;
+    let mut guard = TempCacheFileGuard::new(tmp_path.clone());
+    {
+        let mut file = file;
+        file.write_all(bytes)
+            .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", tmp_path.display())))?;
+        file.sync_all()
+            .map_err(|e| RuntimeBridgeError::Io(format!("sync '{}': {e}", tmp_path.display())))?;
+    }
+
+    reject_symlink_or_reparse_at(target, label)?;
+    fs::rename(&tmp_path, target)
+        .map_err(|e| RuntimeBridgeError::Io(format!("rename '{}': {e}", target.display())))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
+    match err {
+        RuntimeBridgeError::UnregisteredSlot { .. } => SlotHookErrorKind::Unavailable,
+        RuntimeBridgeError::Prebake {
+            error: PrebakeError::FingerprintMismatch,
+            ..
+        }
+        | RuntimeBridgeError::SharedPrebake {
+            error: PrebakeError::FingerprintMismatch,
+            ..
+        }
+        | RuntimeBridgeError::PathGuard(_)
+        | RuntimeBridgeError::InvalidCacheExtension(_) => SlotHookErrorKind::Incompatible,
+        RuntimeBridgeError::Prebake { .. }
+        | RuntimeBridgeError::SharedPrebake { .. }
+        | RuntimeBridgeError::BridgeConstructionFailed(_) => SlotHookErrorKind::Corrupted,
+        RuntimeBridgeError::Io(_) => SlotHookErrorKind::Io,
+        RuntimeBridgeError::Pager(_) => SlotHookErrorKind::Other,
+    }
+}
+
 impl ExecutorSlotHook for SlotSyncHook<'_> {
-    fn on_slot_activated(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
-        if self.first_error.is_some() {
-            return;
-        }
+    fn on_slot_activated(
+        &mut self,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError> {
         if let Err(err) = self.cache.ensure_loaded(space_id, slot) {
-            self.first_error = Some(err);
+            let hook_err =
+                SlotHookError::new(classify_bridge_error(&err), space_id, slot, err.to_string());
+            if self.first_error.is_none() {
+                self.first_error = Some(err);
+            }
+            return Err(hook_err);
         }
+        Ok(())
     }
 
     fn on_slot_evicted(&mut self, _space_id: SpaceId, slot: ExecutorSlotId) {

@@ -1,15 +1,15 @@
 // name: crates/core/src/horizon_map.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Generic cross-turn unresolved seam organ ([`HorizonMap`], [`HorizonEntry`], [`HorizonMatch`])
+//! Generic cross-turn unresolved seam bank ([`HorizonMap`], [`HorizonEntry`], [`HorizonMatch`])
 //! built directly from `Lv.1` [`liminika_kernel::CutFace`], [`liminika_kernel::EnergyTrace`], and
 //! [`liminika_kernel::SeamLink`] (`#![no_std]`, `0 alloc`, `0 float`, `0 unsafe`).
 //!
-//! Retains unresolved `Predicted` cut faces (including sharpened `LatentEcho` syntheses carrying
-//! `SYNTH_DOMAIN_BIT`) across turns with guaranteed `-1 LSB` energy decay. When a future turn
-//! delivers a matching `Actual` observation, [`HorizonMap::probe_actual`] emits strictly a
-//! [`liminika_kernel::SeamLink<liminika_kernel::BridgedLink>`] that cannot authorize external
-//! actions or persistent commits until explicitly verified:
+//! Retains unresolved `Predicted` [`liminika_kernel::CutFace`] descriptors (including refined
+//! `LatentEcho` syntheses carrying `SYNTH_DOMAIN_BIT`) across turns with guaranteed `-1 LSB` energy
+//! decay. When a future turn delivers a matching `Actual` observation, [`HorizonMap::probe_actual`]
+//! emits strictly a [`liminika_kernel::SeamLink<liminika_kernel::BridgedLink>`] that cannot
+//! authorize external actions or persistent commits until explicitly verified:
 //!
 //! ```compile_fail,E0277
 //! use liminika_core::HorizonMatch;
@@ -36,7 +36,7 @@ use crate::invariants::POD_SIZE_HORIZON_ENTRY;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HorizonEntry {
-    /// Retained virtual `Predicted` cut face (`20` bytes, `align(4)`).
+    /// Retained virtual `Predicted` [`CutFace`] descriptor (`20` bytes, `align(4)`).
     pub face: CutFace<Predicted>,
     /// Turn-cadence consumptive energy decay tracker (`4` bytes).
     pub trace: EnergyTrace,
@@ -85,7 +85,8 @@ pub struct HorizonMatch {
     pub born_epoch: LogicalEpoch,
 }
 
-/// Fixed-capacity `#![no_std]` / `0 alloc` cross-turn map of unresolved `Predicted` cut faces.
+/// Fixed-capacity `#![no_std]` / `0 alloc` cross-turn map of unresolved `Predicted` [`CutFace`]
+/// descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HorizonMap<const N: usize> {
     entries: [Option<HorizonEntry>; N],
@@ -244,8 +245,8 @@ impl<const N: usize> HorizonMap<N> {
         reaped
     }
 
-    /// Probes all live retained `Predicted` hypotheses against a newly arrived `Actual` cut face
-    /// under `policy`.
+    /// Probes all live retained `Predicted` hypotheses against a newly arrived `Actual`
+    /// [`CutFace`] under `policy`.
     ///
     /// Selects the highest-overlap (tie-breaking on highest remaining energy) legal cross-turn
     /// match, consumes that hypothesis from the horizon, and returns [`HorizonMatch`] carrying

@@ -93,7 +93,8 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     // 2. Live EGRESS_SINK downgrade attack: attempting to imprint port 2 under
     //    `LENS_FLAG_EXTERIOR_AS_PREDICTED` must keep it strictly `Actual` (never `Predicted`),
-    //    and direct `CutFace<Predicted>::from_unmarked` / `abstract_upward` must reject it.
+    //    and direct `CutFace<Predicted>::from_observed_channels` / `abstract_upward` must reject
+    //    it.
     let mut budget = StepBudget::new(4);
     let egress_res = unmarked_resident(2, topo.ports[2], attack_in.observations[2]);
     let imprinted = imprint_resident(&policy.contact_lens, &egress_res, &mut budget).unwrap();
@@ -103,9 +104,12 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
         }
         ImprintedCut::Predicted(_) => panic!("live EGRESS_SINK must never imprint as Predicted"),
     }
+    let observed_channels = Indivisible::new(0b1111u16)
+        .imprint(Lacuna::Exterior)
+        .unwrap();
     assert!(
-        CutFace::<liminika_liminal::Predicted>::from_unmarked(
-            Indivisible::new(0b1111u16),
+        CutFace::<liminika_liminal::Predicted>::from_observed_channels(
+            observed_channels,
             2,
             PolicyTag::new(POLICY_TAG_EGRESS_SINK),
             0,
@@ -225,10 +229,10 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 
 /// Scenario C: Multi-sensor weak signal corroboration domain.
 ///
-/// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) sharpen into a common cut
-/// face via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated reference
-/// anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while `Commit`
-/// remains refused due to `UNTRUSTED_IN`.
+/// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) refine into a common
+/// [`CutFace`] via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated
+/// reference anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while
+/// `Commit` remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let policy = SeamPolicy::with_egress_triad();
@@ -267,13 +271,13 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
         panic!("expected Predicted vibration sensor cut");
     };
 
-    // Step 1: Predicted x Predicted -> LatentEcho -> sharpened Predicted synthesis.
+    // Step 1: Predicted x Predicted -> LatentEcho -> refined Predicted synthesis.
     let echo = match_latent_echo(&pred_t, &pred_v, &policy).unwrap();
     assert!(echo.info().overlap_bits >= MIN_OVERLAP_BITS);
     let sharpened = echo.synthesize_predicted(&mut budget, 2).unwrap();
     assert!(sharpened.raw().shape.channel_mask == echo.info().overlap_mask);
 
-    // Step 2: Calibrated Actual reference anchor (port 2) bridges against the sharpened Predicted cut.
+    // Step 2: Calibrated Actual reference anchor (port 2) bridges against the refined Predicted descriptor.
     let anchor = CutFace::actual(
         2,
         CutShape::new(sharpened.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),

@@ -65,8 +65,8 @@ Non-LLM applications—such as game AI agents, real-time control loops, browser/
 Custom adapters integrate cleanly by implementing four domain-agnostic traits in `liminika-host`:
 
 - **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `liminika_store::LocalStateStore` for atomic filesystem persistence).
-- **`ExecutorSlotHook`**: Receives `on_slot_activated` / `on_slot_evicted` notifications from `PageManager` to load or evict domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
-- **`HostTelemetrySource`**: Reports generic `AxisReading` samples across `AxisId(0..8)` (e.g., frame budget, RAM pressure, thermal headroom) to `ResourceBroker`.
+- **`ExecutorSlotHook`**: Receives `on_slot_activated(&mut self, space_id, slot) -> Result<(), SlotHookError>` (aborting activation without inserting cold entries or dropping existing dirty residents on `Err`) and infallible `on_slot_evicted` (for RAM/handle reclamation only) from `PageManager` to manage domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
+- **`HostTelemetrySource`**: Supplies normalized Q0.15 (`0..=32768`) host load samples (`sample_q15`) and per-axis external fault latches (`faults`) across `HOST_BOUND_AXES` (`2`) axes feeding `Lv.2` `BoundBank` and `PageManager` loops (distinct from `ResourceBroker`, which consumes `AxisReading` headroom snapshots across `AxisId(0..8)`, optionally derived from `BoundBank` via `AxisReading::from_bound_bank`).
 - **`BrokerDomain`**: Receives `reclaim_one`, `sleep_domain`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration.
 
 ### Heavy Third-Party Dependencies
@@ -79,9 +79,9 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
-- **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity organs `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and strict ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
-- All memory ownership remains strictly with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
+- **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
+- All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---
 

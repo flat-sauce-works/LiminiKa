@@ -75,7 +75,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
 
     // 2. Index space names and validate per-space ports, lanes, and resource references.
     let mut space_index: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut port_names_by_space: Vec<BTreeSet<&str>> = Vec::with_capacity(doc.spaces.len());
+    let mut port_names_by_space: Vec<BTreeMap<&str, u8>> = Vec::with_capacity(doc.spaces.len());
 
     for (idx, sp) in doc.spaces.iter().enumerate() {
         if space_index.insert(sp.name.as_str(), idx).is_some() {
@@ -116,10 +116,10 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             }
         }
 
-        let mut p_names = BTreeSet::new();
+        let mut p_names: BTreeMap<&str, u8> = BTreeMap::new();
         let mut used_slots = BTreeSet::new();
-        for p in &sp.ports {
-            if !p_names.insert(p.name.as_str()) {
+        for (port_idx, p) in sp.ports.iter().enumerate() {
+            if p_names.insert(p.name.as_str(), port_idx as u8).is_some() {
                 return Err(SpecError::new(
                     SpecErrorKind::DuplicateName,
                     p.span,
@@ -186,8 +186,9 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     format!("lane `{}` must include at least one port", lane.name),
                 ));
             }
+            let mut lane_port_mask: u16 = 0;
             for lp in &lane.ports {
-                if !p_names.contains(lp.as_str()) {
+                let Some(&bit_idx) = p_names.get(lp.as_str()) else {
                     return Err(SpecError::new(
                         SpecErrorKind::UnknownReference,
                         lane.span,
@@ -196,10 +197,14 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                             lane.name, sp.name
                         ),
                     ));
-                }
+                };
+                lane_port_mask |= 1u16 << bit_idx;
             }
             for rp in &lane.required {
-                if !lane.ports.contains(rp) {
+                let in_lane = p_names
+                    .get(rp.as_str())
+                    .is_some_and(|&bit_idx| (lane_port_mask & (1u16 << bit_idx)) != 0);
+                if !in_lane {
                     return Err(SpecError::new(
                         SpecErrorKind::InvalidStructure,
                         lane.span,
@@ -242,7 +247,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             if let Some(ref pp) = sp.parent_port {
                 match pp {
                     ParentPortRef::Named(pname) => {
-                        if !port_names_by_space[p_idx].contains(pname.as_str()) {
+                        if !port_names_by_space[p_idx].contains_key(pname.as_str()) {
                             return Err(SpecError::new(
                                 SpecErrorKind::UnknownReference,
                                 sp.span,

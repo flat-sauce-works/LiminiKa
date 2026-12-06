@@ -54,7 +54,7 @@ pub const LMNK_CAP_SIMD_WASM128: u64 = 1 << 3;
 /// Capability bit `4`: strictly zero heap allocations across all C-ABI entry points.
 pub const LMNK_CAP_ZERO_ALLOC_CORE: u64 = 1 << 4;
 
-/// Capability bit `5`: strictly zero floating-point arithmetic across all kernel & organ paths.
+/// Capability bit `5`: strictly zero floating-point arithmetic across all kernel & bank paths.
 pub const LMNK_CAP_ZERO_FLOAT_KERNEL: u64 = 1 << 5;
 
 /// Capability bit `6`: container codec supports `LMNK` `0x0000_0700` including BLAKE3 `0xFF03`.
@@ -91,7 +91,7 @@ pub const LMNK_ERR_VERSION_MISMATCH: LmnkStatus = -7;
 /// Pointer argument did not satisfy the target type's required byte alignment.
 pub const LMNK_ERR_ALIGNMENT: LmnkStatus = -8;
 
-/// Fixed-capacity organ could not accept a new entry (for example, all slots are pinned).
+/// Fixed-capacity state bank could not accept a new entry (for example, all slots are pinned).
 pub const LMNK_ERR_CAPACITY_EXHAUSTED: LmnkStatus = -10;
 
 /// Requested section or entry was not present.
@@ -103,7 +103,7 @@ pub const LMNK_ERR_CONTAINER_CORRUPTED: LmnkStatus = -50;
 /// `SpaceTopology` failed fail-closed structural, mask, flag, or TCAM clause validation.
 pub const LMNK_ERR_TOPOLOGY_INVALID: LmnkStatus = -52;
 
-/// Operation was blocked by egress confinement rails.
+/// Operation was blocked by egress confinement rules.
 pub const LMNK_ERR_EGRESS_BLOCKED: LmnkStatus = -101;
 
 /// `CONTAINER_FLAG_LOCAL` contaminated a `CONTAINER_FLAG_PORTABLE_PACKAGE` container.
@@ -113,7 +113,7 @@ pub const LMNK_ERR_LOCAL_CONTAMINATION: LmnkStatus = -102;
 pub const LMNK_ERR_STRUCT_SIZE: LmnkStatus = -110;
 
 // ===================================================================
-// 3. Organ Capacities & Operation Discriminants
+// 3. State-Bank Capacities & Operation Discriminants
 // ===================================================================
 
 /// Fixed slot capacity of [`LmnkTraceBank`] (`16` slots = `256` bytes).
@@ -146,17 +146,17 @@ pub const LMNK_BOUND_OP_OBSERVE: u32 = 1;
 /// `lmnk_horizon_map_step` operation `0`: zero-initialize all 16 horizon slots.
 pub const LMNK_HORIZON_OP_INIT: u32 = 0;
 
-/// `lmnk_horizon_map_step` operation `1`: retain a validated `Predicted` cut face.
+/// `lmnk_horizon_map_step` operation `1`: retain a validated `Predicted` descriptor.
 pub const LMNK_HORIZON_OP_RETAIN: u32 = 1;
 
-/// `lmnk_horizon_map_step` operation `2`: probe retained hypotheses with an `Actual` cut face.
+/// `lmnk_horizon_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
 pub const LMNK_HORIZON_OP_PROBE: u32 = 2;
 
 /// `lmnk_horizon_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
 pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
 
 // ===================================================================
-// 4. Versioned Handshake, Kernel, Composer, Organ & Container PODs
+// 4. Versioned Handshake, Kernel, Composer, State-Bank & Container PODs
 // ===================================================================
 
 /// Versioned 64-byte (`align(8)`) ABI handshake and layout summary populated by `lmnk_abi_info`.
@@ -218,7 +218,7 @@ pub struct LmnkKernelPolicy {
     pub bound_spec: PhysicalBoundSpec,
     /// Residual energy trace mode and decay parameters (`4` bytes).
     pub resonance: LmnkResonancePolicy,
-    /// Zero-knob visitor contact lens (`16` bytes).
+    /// Parameter-free channel contact lens (`16` bytes).
     pub contact_lens: ContactLens,
     /// Pairwise seam TCAM policy (`16` bytes).
     pub seam_policy: SeamPolicy,
@@ -433,7 +433,7 @@ pub struct LmnkBoundBankObserveParams {
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkHorizonSlot {
-    /// Retained `Predicted` cut face (`20` bytes, `align(4)`).
+    /// Retained `Predicted` [`CutFaceRaw`] descriptor (`20` bytes, `align(4)`).
     pub face: CutFaceRaw,
     /// Turn-cadence consumptive energy decay tracker (`4` bytes).
     pub trace: EnergyTrace,
@@ -471,7 +471,7 @@ pub struct LmnkHorizonMapStepParams {
     pub op: u32,
     /// Logical epoch identifier (consumed on `RETAIN`).
     pub epoch_id: u32,
-    /// Input cut face (`Predicted` on `RETAIN`, `Actual` on `PROBE`).
+    /// Input [`CutFaceRaw`] descriptor (`Predicted` on `RETAIN`, `Actual` on `PROBE`).
     pub face: CutFaceRaw,
     /// Pairwise seam TCAM policy (consumed on `PROBE`).
     pub seam_policy: SeamPolicy,

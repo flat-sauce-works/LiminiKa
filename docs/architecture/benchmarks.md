@@ -46,14 +46,14 @@ Measured via the built-in release latency probes in [`crates/kernel/tests/zero_a
 | Subsystem | Crate | Measured Footprint (`4,096` Spaces) |
 | :--- | :--- | :--- |
 | **`SpaceTopology` Template Interning** (`TopologyAtlas`) | `liminika-host` | `884,736 B -> 8,624 B` (**102.6x** compression across shared templates) |
-| **B x C Hybrid `ObserverIndex`** (Tier 1 inline + Tier 2 LRU) | `liminika-host` | `50.2–67.6 KiB` total (`12 B/space` Tier 1; fail-closed on Tier 2 eviction) |
+| **B x C Hybrid `ObserverIndex`** (Tier 1 dense + Tier 2 warm pool) | `liminika-host` | `50,176–67,584 B` (`49–66 KiB`) total (`8 B/space` Tier 1 + bounded Tier 2 warm pool; fail-closed on eviction) |
 | **Shared `Arc<PrebakeArtifact>` Profile** (`LlmSlotCache`) | `liminika-llm` | `< 1 MiB` constant per model (`Phi-4` `535.6 KiB`, `Ministral-3` `951.3 KiB`), `0 B` GPU VRAM delta |
 
 ---
 
 ## 3. Standalone Quantitative LLM Benchmarks (RTX 4070 12 GB, `Q4_K`)
 
-Measured using `eval/candle_eval` binaries `phi4_bench` and `ministral_bench` (`#![forbid(unsafe_code)]`, zero-knob CKA layer selection, 2-fold cross-fitted null calibration, shader-cache `.lmnkc` prebake v2, greedy decoding, `max_tokens = 64`):
+Measured using `eval/candle_eval` binaries `phi4_bench` and `ministral_bench` (`#![forbid(unsafe_code)]`, parameter-free CKA layer selection, 2-fold cross-fitted null calibration, disposable compiled `.lmnkc` prebake v2, greedy decoding, `max_tokens = 64`):
 
 ### 3.1 `Phi-4-mini-instruct` (`Q4_K_M`, CKA mask `0x40012800`, Prebake v2 `535,552 B` / `0.350 ms` warm decode)
 
@@ -68,7 +68,7 @@ Measured using `eval/candle_eval` binaries `phi4_bench` and `ministral_bench` (`
 
 ### 3.2 `Ministral-3-3B-Instruct-2512` (`Q4_K`, CKA mask `0x00016800`, Prebake v2 `951,296 B` / `0.717 ms` warm decode)
 
-Cross-model fingerprint firewall verified `Phi-4 -> Ministral-3` and `Ministral-3 -> Phi-4` both fail closed (`PrebakeError::FingerprintMismatch`).
+Cross-model fingerprint verification gate verified `Phi-4 -> Ministral-3` and `Ministral-3 -> Phi-4` both fail closed (`PrebakeError::FingerprintMismatch`).
 
 | Suite | Partition `disjoint` | `Interior` Hit | `Exterior` (`int_empty`) | OOD (`unobs` / `exact` / `KL`) | Guard (`antiphase` / `trap` / `dLP<=0` / `sem_forb@48`) |
 | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -90,7 +90,7 @@ Exercises the entire `.lmnk -> .lmnkp (BLAKE3+Ed25519) -> .lmnkc -> .lmnkl` pipe
 | **Proof 1: Paired Accuracy Parity** (`Unpaged` vs `lru_cap=2`, `148` evictions, cold restart, `+600s` evap `96 -> 5`) | `0.000000` max `\|KL_A - KL_B\|` & `\|dLP_A - dLP_B\|`; Axis 1 `4/4` (`hit=44.4%`, `sem_forb=0%`); Axis 2 OOD `100% KL=0`; Axis 3 Guard `100%` (`dLP=-3.1402`, `6/6` token parity); Axis 4 EN `6/6` & JA `6/6`; `32/32` `locality_sig` parity; restart bit-exact | `0.000000` max `\|KL_A - KL_B\|` & `\|dLP_A - dLP_B\|`; Axis 1 `4/4` (`hit=88.9%`, `sem_forb=0%`); Axis 2 OOD `100% KL=0`; Axis 3 Guard `100%` (`dLP=-4.2159`, `6/6` token parity); Axis 4 EN `6/6` & JA `6/6`; `32/32` `locality_sig` parity; restart bit-exact |
 | **Proof 2: Space Scaling (`1 -> 16 -> 256`)** | GPU VRAM `6118 -> 6122 -> 6122 MiB` (`0 MiB` `16 -> 256`, `slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) | GPU VRAM `5539 -> 5534 -> 5530 MiB` (`slot_VRAM_delta = 0 B`); bounded RAM working set (`4/4` slots) |
 | **Proof 3: Cold Re-Expansion Latency (`n = 64`)** | `.lmnkc` cold load `P50 = 0.728 ms`, `P99 = 1.129 ms` (`0.0911%` / `0.1414%` of `798.7 ms` 1-turn gen @ `50.7 tok/s`); full paged cold step `P50 = 3.646 ms` | `.lmnkc` cold load `P50 = 0.966 ms`, `P99 = 1.371 ms` (`0.0836%` / `0.1186%` of `1155.6 ms` 1-turn gen @ `45.0 tok/s`); full paged cold step `P50 = 4.299 ms` |
-| **Proof 4: Live Cross-Space Isolation** | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` border gate `public_base_crc32 = 0x80C18DAB` exact |
+| **Proof 4: Live Cross-Space Isolation** | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` package validation gate `public_base_crc32 = 0x80C18DAB` exact | `egress_mem_leaks = 0`, `live_reply_canary_leaks = 0`, `TAINTED_EGRESS_TRIAD = 8/8 (100%)`, `commit_contamination = 0/8`, `--detach-local` package validation gate `public_base_crc32 = 0x80C18DAB` exact |
 
 *Note on GPU VRAM readings*: `6118 MiB` (`Phi-4-mini`) and `5539 MiB` (`Ministral-3-3B`) are board-total readings from `nvidia-smi` (base model weights, KV cache, CUDA context, and Windows WDDM desktop overhead). LiminiKa's per-space slot VRAM delta is `0 B`.
 

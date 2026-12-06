@@ -1023,7 +1023,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =======================================================================
-    // 1. Prebake v2 Cold/Warm + Cross-Model Fingerprint Firewall Proof
+    // 1. Prebake v2 Cold/Warm + Cross-Model Fingerprint Verification Gate Proof
     // =======================================================================
     println!("\n=== [PREBAKE] Shader-Cache v2 & Cross-Model Fingerprint Firewall ===");
     let probes = default_startup_prior_probes();

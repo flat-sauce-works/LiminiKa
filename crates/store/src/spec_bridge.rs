@@ -1,8 +1,8 @@
 // name: crates/store/src/spec_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-duplication bridge compiling a validated zero-knob [`liminika_spec::SpecDocument`] into an
-//! [`liminika_host::AtlasBlueprint`] and immutable [`liminika_host::TopologyAtlas`].
+//! Zero-duplication bridge compiling a validated structure-only [`liminika_spec::SpecDocument`]
+//! into an [`liminika_host::AtlasBlueprint`] and immutable [`liminika_host::TopologyAtlas`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
 //! indirect egress hazard auditing remain owned solely by
@@ -27,7 +27,7 @@ use liminika_liminal::{
 };
 use liminika_spec::{ParentPortRef, SpaceDecl, SpecDocument, SpecError, parse_and_validate_lmnk};
 
-/// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning knobs.
+/// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning parameters.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 
 /// Structured fail-closed error produced when compiling `.lmnk` into an [`AtlasBlueprint`] or
@@ -98,7 +98,7 @@ pub const fn default_host_resonance() -> ResonancePolicy {
     ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
-/// Compiles a validated zero-knob [`SpecDocument`] into an [`AtlasBlueprint`].
+/// Compiles a validated structure-only [`SpecDocument`] into an [`AtlasBlueprint`].
 ///
 /// Each space's compiled [`SpaceTopology`] depends strictly on that space's own declaration
 /// (never on attached child nodes), guaranteeing bit-for-bit [`TopologyAtlas::public_base_crc32`]
@@ -127,7 +127,41 @@ pub fn compile_spec_to_blueprint(
         port_name_maps.push(port_map);
     }
 
-    // Second pass: resolve parent indices and deterministic parent_port slot bindings.
+    // Second pass: pre-mark explicitly bound parent_port slots per parent so auto-assigned
+    // siblings never collide with explicit Slot or Named bindings.
+    let mut used_parent_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
+    for sp in &doc.spaces {
+        if let Some(ref parent_name) = sp.parent {
+            let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
+                SpecCompileError::InvalidParentPortBinding {
+                    space: sp.name.clone(),
+                    detail: format!("unknown parent space '{parent_name}'"),
+                }
+            })?;
+            let explicit_slot = match &sp.parent_port {
+                Some(ParentPortRef::Slot(s)) => Some(*s),
+                Some(ParentPortRef::Named(port_name)) => Some(
+                    port_name_maps[p_idx]
+                        .get(port_name)
+                        .copied()
+                        .ok_or_else(|| SpecCompileError::InvalidParentPortBinding {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "parent space '{parent_name}' has no port named '{port_name}'"
+                            ),
+                        })?,
+                ),
+                None => None,
+            };
+            if let Some(slot) = explicit_slot
+                && (slot as usize) < MAX_PORTS
+            {
+                used_parent_slots[p_idx][slot as usize] = true;
+            }
+        }
+    }
+
+    // Third pass: resolve parent indices and deterministic parent_port slot bindings.
     let mut next_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
     let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
 
@@ -151,7 +185,19 @@ pub fn compile_spec_to_blueprint(
                         ),
                     })?,
                 None => {
-                    let s = next_auto_slot[p_idx];
+                    let mut s = next_auto_slot[p_idx];
+                    while (s as usize) < MAX_PORTS && used_parent_slots[p_idx][s as usize] {
+                        s += 1;
+                    }
+                    if (s as usize) >= MAX_PORTS {
+                        return Err(SpecCompileError::TopologyLimit {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                            ),
+                        });
+                    }
+                    used_parent_slots[p_idx][s as usize] = true;
                     next_auto_slot[p_idx] = s.saturating_add(1);
                     s
                 }
@@ -425,4 +471,73 @@ fn compile_space_topology(
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
     Ok((topo, port_name_map))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_parent_port_skips_explicit_slot_and_named_sibling_bindings() {
+        let src = r#"
+space hub {
+    role = anchor
+    allow_zoom = true
+    port p_anchor {
+        slot = 0
+        role = anchor
+    }
+    port p_first {
+        slot = 1
+        role = subspace
+    }
+    port p_named {
+        slot = 2
+        role = subspace
+    }
+    port p_auto {
+        slot = 3
+        role = subspace
+    }
+    port p_auto2 {
+        slot = 4
+        role = subspace
+    }
+
+    space auto_child_a {
+        role = subspace
+    }
+
+    space explicit_slot_1 {
+        parent_port = 1
+        role = subspace
+    }
+
+    space explicit_named_2 {
+        parent_port = p_named
+        role = subspace
+    }
+
+    space auto_child_b {
+        role = subspace
+    }
+}
+"#;
+        let (_doc, bp, atlas) = compile_lmnk_source_to_atlas(
+            src,
+            "test.lmnk",
+            default_host_bounds(),
+            default_host_resonance(),
+        )
+        .expect("compile must avoid collisions with explicit sibling bindings");
+        assert_eq!(atlas.len(), 5);
+        assert_eq!(bp.spaces[1].name, "auto_child_a");
+        assert_eq!(bp.spaces[1].parent_port, 3);
+        assert_eq!(bp.spaces[2].name, "explicit_slot_1");
+        assert_eq!(bp.spaces[2].parent_port, 1);
+        assert_eq!(bp.spaces[3].name, "explicit_named_2");
+        assert_eq!(bp.spaces[3].parent_port, 2);
+        assert_eq!(bp.spaces[4].name, "auto_child_b");
+        assert_eq!(bp.spaces[4].parent_port, 4);
+    }
 }

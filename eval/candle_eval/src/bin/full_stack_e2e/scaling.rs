@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Scaling (`1 -> 16 -> 256` spaces), cold re-expansion latency, cross-model fingerprint
-//! firewall, and live-inference cross-space isolation proofs for `full_stack_e2e`.
+//! verification gate, and live-inference cross-space isolation proofs for `full_stack_e2e`.
 
 use std::fs;
 use std::path::Path;

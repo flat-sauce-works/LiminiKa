@@ -16,7 +16,7 @@ Live DAG and crate inventory: [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/a
 - `crates/core` (`liminika-core`, Lv.2): `#![no_std]`, `0 unsafe`, `0 float`, WASM, `0 ext`.
   `Aligned64`, CRC32, `compose_signed_slots_16x64`, `LMNK` `0x0000_0700` codec, `TraceBank`, `BoundBank`, `HorizonMap`.
 - `crates/spec` (`liminika-spec`, Lv.3): `std`, `0 unsafe`, `0 float`, `0 fs`, WASM, `0` internal/ext deps.
-  Zero-knob `.lmnk` parser, validator, `detach_local()`, canonical renderer.
+  Structure-only `.lmnk` parser, validator, `detach_local()`, canonical renderer.
 - `crates/host` (`liminika-host`, Lv.3): `std`, `0 unsafe`, `0 fs`, WASM, `0 ext`.
   `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore`, `ObserverIndex`, `ResourceBroker`.
 - `crates/store` (`liminika-store`, Lv.3): `std`, `0 unsafe`, sole crate with 5 audited crypto crates.

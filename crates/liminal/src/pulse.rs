@@ -7,13 +7,13 @@
 use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
+use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
     PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_KNOWN_FLAGS, PULSE_RESERVED_LEN,
     PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
 };
-use crate::time::LogicalEpoch;
 
 /// Packs a 2-bit `Lacuna` code and a 2-bit `CLEARANCE_CODE_*` into a 4-bit pulse state code.
 #[inline(always)]
@@ -29,7 +29,7 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 ///
 /// All-zero memory represents an inert, unobserved, zero-force pulse. The final `21` bytes are
 /// reserved and must stay zero so a future continuation frame can claim them without growing the
-/// 64-byte brick.
+/// 64-byte control frame.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
@@ -41,7 +41,7 @@ pub struct BoundaryPulse {
     pub source_port_mask: u16,
     /// Final resolved safe port wiring mask.
     pub selected_port_mask: u16,
-    /// Ports dropped or vetoed by policy or confinement rails.
+    /// Ports dropped or vetoed by policy or confinement rules.
     pub dropped_port_mask: u16,
     /// Bitmask of fired `PolicyClause` entries.
     pub vetoed_clause_mask: u16,
