@@ -80,8 +80,8 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
 - **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and strict ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
-- All memory ownership remains strictly with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
+- All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---
 

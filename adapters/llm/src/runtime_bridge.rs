@@ -871,6 +871,14 @@ impl<'a> LlmBrokerDomain<'a> {
             .retain(|&(_, existing_slot)| existing_slot != slot_id);
         self.dormant_restore_queue.push((space_id, slot_id));
     }
+
+    /// Re-queues a failed restore entry at the oldest position (`index 0`) of the LIFO restore
+    /// queue so subsequent `restore_one` calls try other healthy slots instead of livelocking.
+    fn requeue_dormant_restore_tail(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        self.dormant_restore_queue
+            .retain(|&(_, existing_slot)| existing_slot != slot_id);
+        self.dormant_restore_queue.insert(0, (space_id, slot_id));
+    }
 }
 
 impl BrokerDomain for LlmBrokerDomain<'_> {
@@ -941,7 +949,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
                     continue;
                 }
                 if self.cache.ensure_loaded(sid, slot_id).is_err() {
-                    self.enqueue_dormant_restore(sid, slot_id);
+                    self.requeue_dormant_restore_tail(sid, slot_id);
                 }
                 break;
             }
@@ -957,7 +965,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
                 }
                 return true;
             }
-            self.enqueue_dormant_restore(sid, slot_id);
+            self.requeue_dormant_restore_tail(sid, slot_id);
             return false;
         }
         if self.tier != OffloadTier::Tier0 {
@@ -1178,19 +1186,20 @@ fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBri
             }
         }
     }
-    let (tmp_path, mut file) = created.ok_or_else(|| {
+    let (tmp_path, file) = created.ok_or_else(|| {
         RuntimeBridgeError::Io(format!(
             "failed to allocate unique temp cache next to '{}'",
             target.display()
         ))
     })?;
     let mut guard = TempCacheFileGuard::new(tmp_path.clone());
-
-    file.write_all(bytes)
-        .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", tmp_path.display())))?;
-    file.sync_all()
-        .map_err(|e| RuntimeBridgeError::Io(format!("sync '{}': {e}", tmp_path.display())))?;
-    drop(file);
+    {
+        let mut file = file;
+        file.write_all(bytes)
+            .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", tmp_path.display())))?;
+        file.sync_all()
+            .map_err(|e| RuntimeBridgeError::Io(format!("sync '{}': {e}", tmp_path.display())))?;
+    }
 
     reject_symlink_or_reparse_at(target, label)?;
     fs::rename(&tmp_path, target)

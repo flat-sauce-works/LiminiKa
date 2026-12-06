@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-`std`, zero-dependency **PKZIP Store-only (Method 0)** `.lmnkp` distribution package layer
-//! with exact 64-byte payload alignment, **triple hard-reject** of local/ephemeral contamination,
-//! content-addressed immutable resource sealing (`CONTAINER_FLAG_IMMUTABLE`), and audited
-//! SHA-256 (`integrity.sha256`) / BLAKE3 (`integrity.blake3`) + Ed25519 (`signature.ed25519`)
-//! integrity verification.
+//! with exact 64-byte payload alignment, **three-stage validation** against local/ephemeral
+//! contamination, content-addressed immutable resource sealing (`CONTAINER_FLAG_IMMUTABLE`), and
+//! audited SHA-256 (`integrity.sha256`) / BLAKE3 (`integrity.blake3`) + Ed25519
+//! (`signature.ed25519`) integrity verification.
 //!
 //! # Trust Boundary (TOCTOU / `SIGBUS` Isolation)
 //! - External `.lmnkp` archives are always treated as untrusted inputs and read into a bounded

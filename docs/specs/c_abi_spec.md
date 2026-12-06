@@ -28,8 +28,8 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 | `LMNK_CAP_SIMD_AVX2` | `1 << 1` | Compiled with x86-64 AVX2 target feature enabled |
 | `LMNK_CAP_SIMD_NEON` | `1 << 2` | Compiled with AArch64 / ARM NEON SIMD enabled |
 | `LMNK_CAP_SIMD_WASM128` | `1 << 3` | Compiled with WebAssembly 128-bit SIMD enabled |
-| `LMNK_CAP_ZERO_ALLOC_CORE` | `1 << 4` | Strictly zero heap allocations across all C-ABI entry points |
-| `LMNK_CAP_ZERO_FLOAT_KERNEL` | `1 << 5` | Strictly zero floating-point arithmetic across kernel and state-bank paths |
+| `LMNK_CAP_ZERO_ALLOC_CORE` | `1 << 4` | Zero heap allocations across all C-ABI entry points |
+| `LMNK_CAP_ZERO_FLOAT_KERNEL` | `1 << 5` | Zero floating-point arithmetic across kernel and state-bank paths |
 | `LMNK_CAP_CONTAINER_V07_BLAKE3` | `1 << 6` | Container codec supports `LMNK` `0x0000_0700` including BLAKE3 `0xFF03` |
 
 ---

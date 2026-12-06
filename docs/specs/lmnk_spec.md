@@ -86,7 +86,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | **`role`** (`SpecPortRole`) | `anchor`, `hypothesis`, `subspace`, `read_only`, `residual`, `temporal` | `PORT_ROLE_*` (`1<<0`..`1<<5`) |
 | **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`1<<0..3`, `1<<6..7`) |
 | **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `immutable`, `pinned` | `RESTRICT_*` (`1<<0`..`1<<4`) |
-| **Resource digest** (`SpecHash`) | `blake3` (64 lowercase hex, default), `sha256` (64 lowercase hex, compat) | `0xFF03` / `0xFF01` |
+| **Resource digest** (`SpecHash`) | `blake3` (64 hex chars, normalized to lowercase; default), `sha256` (64 hex chars, normalized to lowercase; compat) | `0xFF03` / `0xFF01` |
 
 ---
 
@@ -96,7 +96,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 1. **Non-empty & unique identifiers**: At least one `space` must exist; space names, top-level `resource` names, and per-space `port` / `lane` names must be unique (`SpecErrorKind::DuplicateName`).
 2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
-3. **Strict content-addressed digests**: Every `resource` must specify a POSIX relative `path` (free of `..` and control bytes) and exactly one valid 64-character lowercase hexadecimal `blake3` or `sha256` digest (`SpecErrorKind::InvalidDigest`).
+3. **Content-addressed digests & paths**: Every `resource` must specify a non-empty `path` (control bytes are rejected by the lexer; POSIX relative path confinement such as `..` and reserved Win32 names is enforced downstream by `liminika-host::path_policy` and `liminika-store`) and exactly one valid 64-character ASCII hexadecimal `blake3` or `sha256` digest, normalized to lowercase on parse (`SpecErrorKind::InvalidDigest`).
 4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space.
 5. **Idempotent `detach_local()` & `render_canonical()`**: Calling `SpecDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving the portable graph's `TopologyAtlas::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
 

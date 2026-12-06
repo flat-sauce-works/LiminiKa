@@ -43,7 +43,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
             Component::Prefix(prefix_comp) => {
                 if matches!(
                     prefix_comp.kind(),
-                    Prefix::DeviceNS(_) | Prefix::Verbatim(_)
+                    Prefix::DeviceNS(_) | Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _)
                 ) {
                     return Err(PathGuardError::DisallowedPathSyntax(
                         "Win32 device or non-disk verbatim namespace prefix is rejected"
@@ -210,6 +210,7 @@ mod tests {
             r"C:\out\trailing ",
             r"\\.\CON",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\escape.lmnkl",
+            r"\\?\UNC\server\share\escape.lmnkl",
             r"C:\",
             r"C:\out\",
         ] {

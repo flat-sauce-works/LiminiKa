@@ -461,8 +461,15 @@ struct TempFileGuard {
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+    fn disarmed(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
     }
 
     fn disarm(&mut self) {
@@ -508,17 +515,19 @@ fn write_public_key_atomic(
     public_bytes: &[u8],
 ) -> Result<(), IntegrityError> {
     let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    file.write_all(public_bytes)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    drop(file);
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.write_all(public_bytes)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
     reject_symlink_or_reparse_at(path, label)?;
     std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
     guard.disarm();
@@ -535,19 +544,21 @@ fn write_secret_seed_atomic(
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true).mode(0o600);
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.write_all(seed)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    drop(file);
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
     reject_symlink_or_reparse_at(path, label)?;
     std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
     guard.disarm();
@@ -659,22 +670,27 @@ fn write_secret_seed_atomic(
     label: &str,
     seed: &[u8],
 ) -> Result<(), IntegrityError> {
-    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let whoami_exe = resolve_system32_tool("whoami.exe")?;
     let icacls_exe = resolve_system32_tool("icacls.exe")?;
     let owner_sid = current_windows_owner_sid(&whoami_exe)?;
 
     let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
     {
         let mut create_opts = std::fs::OpenOptions::new();
         create_opts.write(true).create_new(true);
         let _empty = create_opts
             .open(&tmp_path)
             .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
     }
-    let mut guard = TempFileGuard::new(tmp_path.clone());
 
+    reject_symlink_or_reparse_at(&tmp_path, label)?;
     let abs_tmp = if tmp_path.is_absolute() {
         tmp_path.clone()
     } else {
@@ -695,17 +711,30 @@ fn write_secret_seed_atomic(
         )));
     }
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .share_mode(0)
-        .open(&tmp_path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.write_all(seed)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    drop(file);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(IntegrityError::PathGuard(PathGuardError::SymlinkComponent(
+                label.to_string(),
+            )));
+        }
+        file.set_len(0)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
 
     reject_symlink_or_reparse_at(path, label)?;
     std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
@@ -721,17 +750,19 @@ fn write_secret_seed_atomic(
     seed: &[u8],
 ) -> Result<(), IntegrityError> {
     let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    file.write_all(seed)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    file.sync_all()
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    drop(file);
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
     reject_symlink_or_reparse_at(path, label)?;
     std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
     guard.disarm();
@@ -1508,6 +1539,20 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let icacls_exe = resolve_system32_tool("icacls.exe").expect("icacls.exe");
+            let out = std::process::Command::new(&icacls_exe)
+                .arg(&secret_path)
+                .output()
+                .expect("query icacls");
+            assert!(out.status.success(), "icacls query failed");
+            let acl_text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                acl_text.contains("(F)"),
+                "expected owner full-control ACE in DACL"
+            );
         }
         let reloaded1 = SigningKeyPair::load_raw_file(&secret_path).expect("load_raw_file 1");
         assert_eq!(reloaded1.verifying_key(), kp1.verifying_key());

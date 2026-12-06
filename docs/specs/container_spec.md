@@ -42,9 +42,9 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 - Every `offset` is 64-byte aligned (`offset % 64 == 0`), monotonic, contiguous (with 64 B zero padding), and bounded within `total_size` using checked arithmetic.
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
-  - `0x0000..=0x00FF` (Core registry): Strictly IDs `1..=6` only; `0` and unassigned IDs fail closed.
+  - `0x0000..=0x00FF` (Core registry): IDs `1..=6` only; `0` and unassigned IDs fail closed.
   - `0x0100..=0xFEFF` (Custom extensions): Open namespace for host/store/adapter payloads (e.g., `0x0100..=0x0105` for LLM Prebake v2, `0x0110` for immutable `.lmnkp` resource assets).
-  - `0xFF00..=0xFFFF` (Reserved security): Strictly `0xFF01`, `0xFF02`, and `0xFF03` only.
+  - `0xFF00..=0xFFFF` (Reserved security): `0xFF01`, `0xFF02`, and `0xFF03` only.
 
 ### 2.3 Canonical Section Kind Registry
 
@@ -83,7 +83,7 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
 
 ---
 
-## 4. Portable `.lmnkp` Store-ZIP Package & Triple Hard-Reject
+## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
 
 Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-party archive dependencies):
 

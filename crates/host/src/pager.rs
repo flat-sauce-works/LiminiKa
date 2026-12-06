@@ -709,35 +709,6 @@ impl PageManager {
             return Ok(pos);
         }
 
-        if self.resident.len() >= self.lru_capacity {
-            let victim_pos = self
-                .resident
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, r)| r.lru_tick)
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let victim_id = self.resident[victim_pos].id;
-            if self.store.mode() == PersistenceMode::Persistent
-                && self.dynamic.is_dirty(victim_id)
-                && let Some(loc) = self.atlas.locator(victim_id)
-                && let Some(ref state_rel) = loc.state_rel
-            {
-                self.store
-                    .save_state(state_rel, &self.resident[victim_pos].state)?;
-                self.dynamic.clear_dirty(victim_id);
-            }
-            let victim = self.resident.remove(victim_pos);
-            ctx.evictions += 1;
-            ctx.evicted_spaces.push(victim.id);
-            if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {
-                ctx.evicted_slots.push(victim_slot);
-                if let Some(hook) = ctx.hook.as_deref_mut() {
-                    hook.on_slot_evicted(victim.id, victim_slot);
-                }
-            }
-        }
-
         let cold = self
             .cold_specs
             .get(id.index())
@@ -788,6 +759,35 @@ impl PageManager {
         };
         state.meta.last_active_unix_sec =
             state.meta.last_active_unix_sec.high_water(ctx.now_unix_sec);
+
+        if self.resident.len() >= self.lru_capacity {
+            let victim_pos = self
+                .resident
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| r.lru_tick)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let victim_id = self.resident[victim_pos].id;
+            if self.store.mode() == PersistenceMode::Persistent
+                && self.dynamic.is_dirty(victim_id)
+                && let Some(loc) = self.atlas.locator(victim_id)
+                && let Some(ref state_rel) = loc.state_rel
+            {
+                self.store
+                    .save_state(state_rel, &self.resident[victim_pos].state)?;
+                self.dynamic.clear_dirty(victim_id);
+            }
+            let victim = self.resident.remove(victim_pos);
+            ctx.evictions += 1;
+            ctx.evicted_spaces.push(victim.id);
+            if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {
+                ctx.evicted_slots.push(victim_slot);
+                if let Some(hook) = ctx.hook.as_deref_mut() {
+                    hook.on_slot_evicted(victim.id, victim_slot);
+                }
+            }
+        }
 
         if let Some(exec_slot) = exec_slot
             && let Some(hook) = ctx.hook.as_deref_mut()

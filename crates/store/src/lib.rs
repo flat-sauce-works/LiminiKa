@@ -15,7 +15,7 @@
 //!   implementing [`liminika_host::SpaceStateStore`] with fail-closed `.corrupt` quarantine.
 //! - [`spec_bridge`]: Zero-duplication `.lmnk` [`liminika_spec::SpecDocument`] ->
 //!   [`liminika_host::TopologyAtlas`] compiler bridge.
-//! - [`package`]: 64B-aligned Store-only `.lmnkp` packer/verifier with triple hard-reject and
+//! - [`package`]: 64B-aligned Store-only `.lmnkp` packer/verifier with three-stage validation and
 //!   content-addressed immutable resource containers (`CONTAINER_FLAG_IMMUTABLE`).
 
 #![forbid(unsafe_code)]
@@ -23,7 +23,7 @@
 
 /// Audited BLAKE3 (`0xFF03`) / SHA-256 (`0xFF01`) and strict Ed25519 (`0xFF02`) integrity layer.
 pub mod integrity;
-/// 64B-aligned Store-only `.lmnkp` packer/verifier with triple hard-reject & immutable resources.
+/// 64B-aligned Store-only `.lmnkp` packer/verifier with three-stage validation & immutable assets.
 pub mod package;
 /// Local filesystem path sanitizer and confined-directory symlink guard (Track B + Track A re-export).
 pub mod path_guard;

@@ -1303,3 +1303,72 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
+    let tmp = fresh_temp_dir("broker_restore_rotate");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "rotate probe 0",
+        "rotate probe 1",
+        "rotate probe 2",
+        "rotate probe 3",
+        "rotate probe 4",
+        "rotate probe 5",
+        "rotate probe 6",
+        "rotate probe 7",
+    ];
+    let model_hash: u64 = 0x6666_7777_8888_9999;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
+    cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
+    cache.register_slot(ExecutorSlotId(2), "s2.lmnkc").unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+    cache.write_slot_cache(ExecutorSlotId(1), &art).unwrap();
+    let bad_path = cache.write_slot_cache(ExecutorSlotId(2), &art).unwrap();
+
+    cache.set_focus_floor(Some(ExecutorSlotId(0)), None);
+    let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
+    let _ = cache.ensure_loaded(SpaceId(2), ExecutorSlotId(2)).unwrap();
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+    // Reclaim slot 1 first (oldest unfocused), then slot 2 (now at top of LIFO restore queue).
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(
+        domain.reclaim_one(axis0),
+        liminika_host::ReclaimResult::Freed
+    );
+    assert_eq!(domain.queued_restore_count(), 2);
+
+    // Corrupt/remove the cache file for slot 2 (the LIFO top entry).
+    fs::remove_file(&bad_path).expect("remove slot 2 cache");
+
+    // First restore_one attempts slot 2, fails, and rotates slot 2 behind healthy slot 1.
+    assert!(!domain.restore_one(axis0));
+    assert!(!domain.cache().is_resident(ExecutorSlotId(2)));
+    assert_eq!(domain.queued_restore_count(), 2);
+
+    // Second restore_one must NOT livelock on slot 2; it must restore healthy slot 1.
+    assert!(domain.restore_one(axis0));
+    assert!(domain.cache().is_resident(ExecutorSlotId(1)));
+    assert_eq!(domain.queued_restore_count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

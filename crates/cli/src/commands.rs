@@ -43,8 +43,8 @@ pub enum CliCommand {
         /// Strip `local_only` subtrees and `.lmnkl` bindings before auditing.
         detach_local: bool,
     },
-    /// Pack a `.lmnk` blueprint into a 64B-aligned Store-only `.lmnkp` package with triple
-    /// hard-reject enforcement and optional Ed25519 signing.
+    /// Pack a `.lmnk` blueprint into a 64B-aligned Store-only `.lmnkp` package with three-stage
+    /// validation and optional Ed25519 signing.
     Pack {
         /// Path to the input `.lmnk` blueprint file.
         input: PathBuf,
@@ -59,7 +59,7 @@ pub enum CliCommand {
         /// Optional directory root for resolving relative `resource` paths (defaults to input dir).
         asset_root: Option<PathBuf>,
     },
-    /// Verify a `.lmnkp` package fail-closed (64B Store-ZIP framing, triple hard-reject,
+    /// Verify a `.lmnkp` package fail-closed (64B Store-ZIP framing, three-stage validation,
     /// SHA-256/BLAKE3 digest, optional strict Ed25519 signature, immutable resources, and Atlas).
     Verify {
         /// Path to the `.lmnkp` package file.

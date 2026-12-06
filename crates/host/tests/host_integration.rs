@@ -1705,3 +1705,156 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let evicted_slots: Vec<ExecutorSlotId> = tracker.evicted.iter().map(|(_, s)| *s).collect();
     assert_eq!(evicted_slots, before_slots);
 }
+
+#[test]
+fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
+    struct FailLoadForPathStore {
+        fail_rel: String,
+    }
+
+    impl SpaceStateStore for FailLoadForPathStore {
+        fn mode(&self) -> PersistenceMode {
+            PersistenceMode::Persistent
+        }
+
+        fn load_state(
+            &self,
+            state_rel: &str,
+            _expected_topology_crc32: u32,
+        ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+            if state_rel == self.fail_rel {
+                return Err(StateStoreError::VerificationFailed(
+                    "simulated corrupt .lmnkl".to_string(),
+                ));
+            }
+            Ok(None)
+        }
+
+        fn save_state(
+            &self,
+            _state_rel: &str,
+            _state: &DormantSpaceState,
+        ) -> Result<(), StateStoreError> {
+            Ok(())
+        }
+    }
+
+    struct EvictRecorder {
+        evicted: Vec<(SpaceId, ExecutorSlotId)>,
+    }
+
+    impl ExecutorSlotHook for EvictRecorder {
+        fn on_slot_evicted(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
+            self.evicted.push((space_id, slot));
+        }
+
+        fn on_slot_activated(
+            &mut self,
+            _space_id: SpaceId,
+            _slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            Ok(())
+        }
+    }
+
+    let bounds = default_bounds();
+    let resonance = default_resonance();
+    let root_topo = make_hub_topology(16);
+    let leaf_topo = make_leaf_topology(false);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                is_local_only: false,
+                locality_sig_hint: 0x1122_3344,
+                topology: root_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: Some("state/root.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                evaporation_unit_sec: None,
+            },
+            SpaceBlueprint {
+                name: "corrupt_child".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                is_local_only: false,
+                locality_sig_hint: 0x5566_7788,
+                topology: leaf_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "child.lmnk".to_string(),
+                    state_rel: Some("state/corrupt_child.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(2)),
+                evaporation_unit_sec: None,
+            },
+        ],
+    };
+
+    let mut pager = PageManager::from_blueprint(
+        &bp,
+        Box::new(FailLoadForPathStore {
+            fail_rel: "state/corrupt_child.lmnkl".to_string(),
+        }),
+        1,
+        EvaporationUnitSec::DISABLED,
+    )
+    .expect("pager");
+
+    let tel = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.observations[0].lacuna_code = Lacuna::Interior.code();
+    input.observations[0].confidence_q7 = 96;
+    input.observations[0].locality_sig = 0x1122_3344;
+
+    // Step root alone so SpaceId(0) is resident and dirty (lru_capacity == 1).
+    let mut recorder = EvictRecorder {
+        evicted: Vec::new(),
+    };
+    let mut budget1 = StepBudget::new(4);
+    pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0x1122_3344,
+                telemetry: &tel,
+                hop_budget: &mut budget1,
+                now_unix_sec: WallClockSec::new(100),
+            },
+            Some(&mut recorder),
+        )
+        .expect("step root");
+    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(1)]);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+
+    // Cold-miss load failure on corrupt_child must NOT evict the healthy dirty root resident.
+    let mut budget2 = StepBudget::new(4);
+    let err = pager
+        .step_space_with_hook(
+            PagedStepRequest {
+                root_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0x5566_7788,
+                telemetry: &tel,
+                hop_budget: &mut budget2,
+                now_unix_sec: WallClockSec::new(110),
+            },
+            Some(&mut recorder),
+        )
+        .expect_err("corrupt child load must fail");
+    assert!(matches!(err, PagerError::StateStore(_)));
+    assert!(recorder.evicted.is_empty());
+    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(1)]);
+    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+}

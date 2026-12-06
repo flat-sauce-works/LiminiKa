@@ -17,7 +17,7 @@
 //!   over an injected `Box<dyn SpaceStateStore>`.
 //! - [`clock`]: Host wall-clock (`WallClockSec`, `EvaporationUnitSec`) and broker duration
 //!   (`HoldTicks`) `#[repr(transparent)]` primitives.
-//! - [`observer_index`]: Two-tier B x C hybrid multi-observer temporal index (`50–66 KiB`).
+//! - [`observer_index`]: Two-tier B x C hybrid multi-observer temporal index (`49–66 KiB`).
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
 
 #![forbid(unsafe_code)]
