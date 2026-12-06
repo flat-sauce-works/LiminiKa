@@ -171,8 +171,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
         parent: None,
         parent_port: 0,
         role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: liminika_liminal::TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: space_sig(0),
+        domain_tag: 0,
         topology: hub_topo,
         bound_specs: bounds,
         resonance,
@@ -181,7 +183,9 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        evaporation_unit_sec: Some(EvaporationUnitSec::new(3600)),
+        absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
+            EvaporationUnitSec::new(3600),
+        )),
     });
 
     // Indices 1..=4: 4 branch hubs attached to root ports 1..=4.
@@ -192,8 +196,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             parent: Some(0),
             parent_port: (branch + 1) as u8,
             role_flags: PORT_ROLE_SUBSPACE,
+            temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: space_sig(idx as u32),
+            domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             resonance,
@@ -202,7 +208,9 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            evaporation_unit_sec: Some(EvaporationUnitSec::new(1800)),
+            absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
+                EvaporationUnitSec::new(1800),
+            )),
         });
     }
 
@@ -217,8 +225,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 parent: Some(parent_idx),
                 parent_port: slot as u8,
                 role_flags: PORT_ROLE_HYPOTHESIS,
+                temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: space_sig(next_idx as u32),
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -227,13 +237,16 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(next_idx as u32)),
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
+                absence_mode: Some(liminika_host::AbsenceClockMode::ParentTurns(4)),
             });
             next_idx += 1;
         }
     }
     assert_eq!(spaces.len(), 32);
-    AtlasBlueprint { spaces }
+    AtlasBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
 }
 
 fn calm_kernel_input(query_sig: u32) -> KernelInput {

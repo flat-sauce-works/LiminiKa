@@ -21,13 +21,13 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, MAX_PORTS, PortObservation,
-    Q15_UNIT,
+    Q15_UNIT, TemporalKind,
 };
 
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
-use crate::clock::{EvaporationUnitSec, WallClockSec};
+use crate::clock::{AbsenceClockMode, EvaporationUnitSec, WallClockSec};
 use crate::state_store::{
     DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
     PersistenceMode, SpaceStateStore, StateStoreError,
@@ -48,10 +48,19 @@ pub const RESONANCE_MIN_BANDS: u8 = 2;
 /// The `216 B` [`liminika_kernel::SpaceTopology`] is interned inside [`TopologyAtlas`] (shared
 /// template table + `u16` index per space) rather than duplicated per space here.
 #[derive(Debug, Clone, Copy)]
-struct ColdSpaceSpec {
-    bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    resonance: ResonancePolicy,
-    evaporation_unit_sec: EvaporationUnitSec,
+pub(crate) struct ColdSpaceSpec {
+    pub(crate) bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
+    pub(crate) resonance: ResonancePolicy,
+    pub(crate) absence_mode: AbsenceClockMode,
+}
+
+/// Mutable eviction/activation trace accumulated during a paged turn.
+#[derive(Debug, Default)]
+pub(crate) struct ResidencyTrace {
+    pub(crate) evictions: usize,
+    pub(crate) evicted_spaces: Vec<SpaceId>,
+    pub(crate) evicted_slots: Vec<ExecutorSlotId>,
+    pub(crate) activated_slots: Vec<ExecutorSlotId>,
 }
 
 /// Active unfolded space resident inside the bounded LRU working set.
@@ -328,15 +337,7 @@ impl PageManager {
     ) -> Result<Self, PagerError> {
         let atlas = TopologyAtlas::from_blueprint(blueprint)?;
         let dynamic = DynamicSpaceTable::for_atlas(&atlas);
-        let cold_specs: Vec<ColdSpaceSpec> = blueprint
-            .spaces
-            .iter()
-            .map(|sp| ColdSpaceSpec {
-                bound_specs: sp.bound_specs,
-                resonance: sp.resonance,
-                evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
-            })
-            .collect();
+        let cold_specs = build_cold_specs(&atlas, blueprint, evaporation_unit_sec);
         let cap = lru_capacity.max(1);
         Ok(Self {
             atlas,
@@ -362,6 +363,33 @@ impl PageManager {
     #[must_use]
     pub fn dynamic(&self) -> &DynamicSpaceTable {
         &self.dynamic
+    }
+
+    #[inline(always)]
+    pub(crate) fn dynamic_mut(&mut self) -> &mut DynamicSpaceTable {
+        &mut self.dynamic
+    }
+
+    #[inline(always)]
+    pub(crate) fn cold_spec(&self, id: SpaceId) -> Option<ColdSpaceSpec> {
+        self.cold_specs.get(id.index()).copied()
+    }
+
+    #[inline(always)]
+    pub(crate) fn max_unfolds_per_parent(&self) -> usize {
+        self.max_unfolds_per_parent
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_state_mut(&mut self, res_idx: usize) -> &mut DormantSpaceState {
+        &mut self.resident[res_idx].state
+    }
+
+    /// Borrows the live [`DormantSpaceState`] of `id` if it is currently resident in the LRU
+    /// working set (`None` when dormant).
+    #[must_use]
+    pub fn resident_state(&self, id: SpaceId) -> Option<&DormantSpaceState> {
+        self.resident.iter().find(|r| r.id == id).map(|r| &r.state)
     }
 
     /// Borrows the underlying [`SpaceStateStore`].
@@ -435,12 +463,12 @@ impl PageManager {
         self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, Some(hook))
     }
 
-    fn commit_atlas_mutation_impl(
+    pub(crate) fn commit_atlas_mutation_impl(
         &mut self,
         clearance: Clearance<Commit, SeamMatchInfo>,
         next_blueprint: &AtlasBlueprint,
         evaporation_unit_sec: EvaporationUnitSec,
-        hook: Option<&mut dyn ExecutorSlotHook>,
+        hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
     ) -> Result<(), PagerError> {
         let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
         if self.store.mode() == PersistenceMode::Persistent {
@@ -455,15 +483,7 @@ impl PageManager {
         }
         self.resident.clear();
         self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);
-        self.cold_specs = next_blueprint
-            .spaces
-            .iter()
-            .map(|sp| ColdSpaceSpec {
-                bound_specs: sp.bound_specs,
-                resonance: sp.resonance,
-                evaporation_unit_sec: sp.evaporation_unit_sec.unwrap_or(evaporation_unit_sec),
-            })
-            .collect();
+        self.cold_specs = build_cold_specs(&next_atlas, next_blueprint, evaporation_unit_sec);
         self.atlas = next_atlas;
         Ok(())
     }
@@ -538,10 +558,7 @@ impl PageManager {
             now_unix_sec: req.now_unix_sec,
             unfolded: Vec::new(),
             dormant_skipped: 0,
-            evictions: 0,
-            evicted_spaces: Vec::new(),
-            evicted_slots: Vec::new(),
-            activated_slots: Vec::new(),
+            trace: ResidencyTrace::default(),
             hook,
         };
         let root_decision = self.step_space_recursive(req.root_id, 0, &mut ctx)?;
@@ -550,11 +567,11 @@ impl PageManager {
             root_decision,
             unfolded_children: ctx.unfolded,
             dormant_skipped: ctx.dormant_skipped,
-            evictions: ctx.evictions,
+            evictions: ctx.trace.evictions,
             budget_remaining: ctx.hop_budget.remaining(),
-            evicted_spaces: ctx.evicted_spaces,
-            evicted_slots: ctx.evicted_slots,
-            activated_slots: ctx.activated_slots,
+            evicted_spaces: ctx.trace.evicted_spaces,
+            evicted_slots: ctx.trace.evicted_slots,
+            activated_slots: ctx.trace.activated_slots,
         })
     }
 
@@ -650,16 +667,29 @@ impl PageManager {
         input: &KernelInput,
         ctx: &mut RecursiveStepCtx<'_, '_>,
     ) -> Result<KernelDecision, PagerError> {
-        let res_idx = self.ensure_resident(id, ctx)?;
+        let (res_idx, _) = self.ensure_resident_raw(
+            id,
+            ctx.now_unix_sec,
+            ctx.hook.as_deref_mut(),
+            &mut ctx.trace,
+        )?;
         let topology = self
             .atlas
             .topology(id)
             .ok_or(PagerError::UnknownSpace(id))?;
-        let cold = &self.cold_specs[id.index()];
+        let cold = self.cold_specs[id.index()];
         let loads = ctx.telemetry.sample_q15();
         let faults = ctx.telemetry.faults();
 
         let slot = &mut self.resident[res_idx];
+        // Unified RAM-hit / disk-reload absence catch-up (fixes LRU cache-hit evaporation skip).
+        let _ = slot.state.apply_absence_for_mode(
+            cold.absence_mode,
+            ctx.now_unix_sec,
+            0,
+            cold.resonance.decay_shift,
+            cold.resonance.floor_q7,
+        );
         let summary = slot.state.bound_bank.observe_all(&loads, &faults);
         let peak_load = loads[0].max(loads[1]).min(Q15_UNIT);
 
@@ -689,27 +719,29 @@ impl PageManager {
         Ok(decision)
     }
 
-    fn ensure_resident(
+    pub(crate) fn ensure_resident_raw(
         &mut self,
         id: SpaceId,
-        ctx: &mut RecursiveStepCtx<'_, '_>,
-    ) -> Result<usize, PagerError> {
+        now_unix_sec: WallClockSec,
+        mut hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
+        trace: &mut ResidencyTrace,
+    ) -> Result<(usize, bool), PagerError> {
         if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
             let exec_slot = self.atlas.node(id).and_then(|n| n.executor_slot);
             if let Some(exec_slot) = exec_slot
-                && let Some(hook) = ctx.hook.as_deref_mut()
+                && let Some(h) = hook.as_deref_mut()
             {
-                hook.on_slot_activated(id, exec_slot)?;
+                h.on_slot_activated(id, exec_slot)?;
             }
             self.lru_clock = self.lru_clock.saturating_add(1);
             self.resident[pos].lru_tick = self.lru_clock;
             if let Some(exec_slot) = exec_slot {
-                ctx.activated_slots.push(exec_slot);
+                trace.activated_slots.push(exec_slot);
             }
-            return Ok(pos);
+            return Ok((pos, false));
         }
 
-        let cold = self
+        let cold = *self
             .cold_specs
             .get(id.index())
             .ok_or(PagerError::UnknownSpace(id))?;
@@ -725,27 +757,28 @@ impl PageManager {
             None
         };
 
-        let (mut state, dormant_seed_pulse) = match loaded_opt {
-            Some(mut persisted) => {
-                let _ = persisted.apply_absence_evaporation(
-                    ctx.now_unix_sec,
-                    cold.resonance.decay_shift,
-                    cold.resonance.floor_q7,
-                );
+        let (state, dormant_seed_pulse, loaded_from_store) = match loaded_opt {
+            Some(persisted) => {
                 let pulse = persisted.meta.last_pulse;
-                (persisted, Some(pulse))
+                (persisted, Some(pulse), true)
             }
             None => {
                 let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
                     .ok_or(PagerError::InvalidBoundSpec(id))?;
+                let evap_unit = match cold.absence_mode {
+                    AbsenceClockMode::HostPhysicalSec(u) => u,
+                    AbsenceClockMode::ParentTurns(_) => EvaporationUnitSec::DISABLED,
+                };
                 (
                     DormantSpaceState {
                         meta: HostMeta {
                             schema_version: LMNKL_SCHEMA_VERSION,
                             logical_epoch_id: LogicalEpoch::ZERO,
-                            last_active_unix_sec: ctx.now_unix_sec,
-                            evaporation_unit_sec: cold.evaporation_unit_sec,
+                            last_active_unix_sec: now_unix_sec,
+                            evaporation_unit_sec: evap_unit,
                             topology_crc32: expected_crc,
+                            last_seen_parent_epoch: LogicalEpoch::ZERO,
+                            phase_window_bits: 0,
                             last_pulse: BoundaryPulse::zeroed(),
                         },
                         kernel_state: KernelState::new(0, cold.resonance.floor_q7),
@@ -754,11 +787,10 @@ impl PageManager {
                         horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
                     },
                     None,
+                    false,
                 )
             }
         };
-        state.meta.last_active_unix_sec =
-            state.meta.last_active_unix_sec.high_water(ctx.now_unix_sec);
 
         if self.resident.len() >= self.lru_capacity {
             let victim_pos = self
@@ -779,20 +811,20 @@ impl PageManager {
                 self.dynamic.clear_dirty(victim_id);
             }
             let victim = self.resident.remove(victim_pos);
-            ctx.evictions += 1;
-            ctx.evicted_spaces.push(victim.id);
+            trace.evictions += 1;
+            trace.evicted_spaces.push(victim.id);
             if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {
-                ctx.evicted_slots.push(victim_slot);
-                if let Some(hook) = ctx.hook.as_deref_mut() {
-                    hook.on_slot_evicted(victim.id, victim_slot);
+                trace.evicted_slots.push(victim_slot);
+                if let Some(h) = hook.as_deref_mut() {
+                    h.on_slot_evicted(victim.id, victim_slot);
                 }
             }
         }
 
         if let Some(exec_slot) = exec_slot
-            && let Some(hook) = ctx.hook.as_deref_mut()
+            && let Some(h) = hook
         {
-            hook.on_slot_activated(id, exec_slot)?;
+            h.on_slot_activated(id, exec_slot)?;
         }
 
         if let Some(pulse) = dormant_seed_pulse {
@@ -805,10 +837,39 @@ impl PageManager {
             state,
         });
         if let Some(exec_slot) = exec_slot {
-            ctx.activated_slots.push(exec_slot);
+            trace.activated_slots.push(exec_slot);
         }
-        Ok(self.resident.len() - 1)
+        Ok((self.resident.len() - 1, loaded_from_store))
     }
+}
+
+fn build_cold_specs(
+    atlas: &TopologyAtlas,
+    blueprint: &AtlasBlueprint,
+    default_evap: EvaporationUnitSec,
+) -> Vec<ColdSpaceSpec> {
+    blueprint
+        .spaces
+        .iter()
+        .enumerate()
+        .map(|(idx, sp)| {
+            let node = atlas.node(SpaceId(idx as u32));
+            let absence_mode = if sp.temporal_kind == TemporalKind::Timeless {
+                AbsenceClockMode::DISABLED
+            } else if let Some(explicit) = sp.absence_mode {
+                explicit
+            } else if node.is_some_and(|n| n.depth <= 1) && !default_evap.is_disabled() {
+                AbsenceClockMode::HostPhysicalSec(default_evap)
+            } else {
+                AbsenceClockMode::DISABLED
+            };
+            ColdSpaceSpec {
+                bound_specs: sp.bound_specs,
+                resonance: sp.resonance,
+                absence_mode,
+            }
+        })
+        .collect()
 }
 
 struct RecursiveStepCtx<'a, 'h> {
@@ -819,15 +880,12 @@ struct RecursiveStepCtx<'a, 'h> {
     now_unix_sec: WallClockSec,
     unfolded: Vec<UnfoldedChildOutcome>,
     dormant_skipped: usize,
-    evictions: usize,
-    evicted_spaces: Vec<SpaceId>,
-    evicted_slots: Vec<ExecutorSlotId>,
-    activated_slots: Vec<ExecutorSlotId>,
+    trace: ResidencyTrace,
     hook: Option<&'h mut dyn ExecutorSlotHook>,
 }
 
 #[inline(always)]
-fn count_matching_bands(a: u32, b: u32) -> u8 {
+pub(crate) fn count_matching_bands(a: u32, b: u32) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }

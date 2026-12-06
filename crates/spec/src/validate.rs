@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{ParentPortRef, Span, SpecDocument};
+use crate::ast::{ParentPortRef, Span, SpecDocument, SpecTemporalKind};
 use crate::parser::{
     LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
     SpecErrorKind,
@@ -221,7 +221,8 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
     }
 
     // 3. Validate parent references, parent_port bindings, and forbid portable under local_only.
-    for sp in &doc.spaces {
+    let mut parent_indices: Vec<Option<usize>> = vec![None; doc.spaces.len()];
+    for (idx, sp) in doc.spaces.iter().enumerate() {
         if let Some(ref parent_name) = sp.parent {
             let Some(&p_idx) = space_index.get(parent_name.as_str()) else {
                 return Err(SpecError::new(
@@ -233,6 +234,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ),
                 ));
             };
+            parent_indices[idx] = Some(p_idx);
             let parent_sp = &doc.spaces[p_idx];
             if parent_sp.is_local_only_effective() && !sp.is_local_only_effective() {
                 return Err(SpecError::new(
@@ -281,5 +283,117 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
     }
 
+    // 4. Validate temporal kind, depth-bounded absence clocks (depth <= 1 for physical seconds,
+    //    depth >= 2 uses parent_evap_epochs only), and non-unfolding `observes` links.
+    let space_count = doc.spaces.len();
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        let mut depth: Option<usize> = Some(0);
+        let mut cur = idx;
+        let mut steps = 0usize;
+        while let Some(p_idx) = parent_indices[cur] {
+            steps += 1;
+            if steps > space_count {
+                depth = None;
+                break;
+            }
+            cur = p_idx;
+            depth = Some(steps);
+        }
+
+        let has_phys_evap = sp.evaporation_unit_sec.is_some_and(|v| v > 0);
+        let has_parent_evap = sp.parent_evap_epochs.is_some_and(|v| v > 0);
+
+        if sp.kind == SpecTemporalKind::Timeless && (has_phys_evap || has_parent_evap) {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "timeless space `{}` cannot declare non-zero absence evaporation",
+                    sp.name
+                ),
+            ));
+        }
+        if has_phys_evap && has_parent_evap {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "space `{}` cannot declare both non-zero `evaporation_unit_sec` and `parent_evap_epochs`",
+                    sp.name
+                ),
+            ));
+        }
+        if depth.is_some_and(|d| d >= 2) && has_phys_evap {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "space `{}` at depth >= 2 cannot declare non-zero `evaporation_unit_sec`; use `parent_evap_epochs`",
+                    sp.name
+                ),
+            ));
+        }
+
+        let mut total_observes = 0usize;
+        for target_name in &sp.observes {
+            validate_observe_target(doc, &space_index, sp, target_name, sp.span)?;
+            total_observes += 1;
+        }
+        for p in &sp.ports {
+            if let Some(ref target_name) = p.observes {
+                validate_observe_target(doc, &space_index, sp, target_name, p.span)?;
+                total_observes += 1;
+            }
+        }
+        if total_observes > LMNK_SPEC_MAX_PORTS_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                sp.span,
+                format!(
+                    "space `{}` declares {total_observes} `observes` links (max {LMNK_SPEC_MAX_PORTS_PER_SPACE})",
+                    sp.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_observe_target(
+    doc: &SpecDocument,
+    space_index: &BTreeMap<&str, usize>,
+    observer: &crate::ast::SpaceDecl,
+    target_name: &str,
+    span: Span,
+) -> Result<(), SpecError> {
+    if target_name == observer.name {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            span,
+            format!("space `{}` cannot observe itself", observer.name),
+        ));
+    }
+    let Some(&t_idx) = space_index.get(target_name) else {
+        return Err(SpecError::new(
+            SpecErrorKind::UnknownReference,
+            span,
+            format!(
+                "space `{}` observes undeclared space `{target_name}`",
+                observer.name
+            ),
+        ));
+    };
+    let target = &doc.spaces[t_idx];
+    if !observer.is_local_only_effective() && target.is_local_only_effective() {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            span,
+            format!(
+                "portable space `{}` cannot observe local_only space `{target_name}`",
+                observer.name
+            ),
+        ));
+    }
     Ok(())
 }

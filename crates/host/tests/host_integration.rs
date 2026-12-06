@@ -19,11 +19,11 @@ use std::time::Instant;
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AtlasBlueprint, AtlasError, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
-    ExecutorSlotId, HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
-    NoopStateStore, PageLocator, PageManager, PagedStepRequest, PagerError, PersistenceMode,
-    SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
-    StaticTelemetrySource, TopologyAtlas, WallClockSec, compute_topology_crc32,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, DormantSpaceState, EvaporationUnitSec,
+    ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta,
+    LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager, PagedStepRequest, PagerError,
+    PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore,
+    StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec, compute_topology_crc32,
     validate_archive_relative_path,
 };
 use liminika_kernel::{
@@ -36,6 +36,7 @@ use liminika_liminal::{
     BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_CROSS_SPACE,
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    TemporalKind,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
@@ -145,8 +146,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         parent: None,
         parent_port: 0,
         role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0x01_02_03_04,
+        domain_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
         resonance,
@@ -155,7 +158,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        evaporation_unit_sec: None,
+        absence_mode: None,
     });
 
     for i in 0..15usize {
@@ -171,8 +174,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             parent: Some(0),
             parent_port: (i + 1) as u8,
             role_flags: PORT_ROLE_SUBSPACE,
+            temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: sig,
+            domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             resonance,
@@ -181,7 +186,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 state_rel: None,
             },
             executor_slot: None,
-            evaporation_unit_sec: None,
+            absence_mode: None,
         });
     }
 
@@ -195,8 +200,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 parent: Some(l1_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x20_00_00_00u32.wrapping_add(idx as u32),
+                domain_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
                 resonance,
@@ -205,7 +212,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             });
         }
     }
@@ -220,8 +227,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 parent: Some(l2_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x30_00_00_00u32.wrapping_add(idx as u32),
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 resonance,
@@ -230,7 +239,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             });
         }
     }
@@ -243,8 +252,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 parent: Some(l3_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x40_00_00_00u32.wrapping_add(idx as u32),
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -253,13 +264,16 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             });
         }
     }
     assert_eq!(spaces.len(), 4_096);
 
-    let blueprint = AtlasBlueprint { spaces };
+    let blueprint = AtlasBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    };
     let mut pager = PageManager::from_blueprint(
         &blueprint,
         Box::new(NoopStateStore::new()),
@@ -375,8 +389,10 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x01_02_03_04,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -385,15 +401,19 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
                     state_rel: Some("local/root.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
             },
             SpaceBlueprint {
                 name: "sub_a".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA_BB_CC_11,
+                domain_tag: 0,
                 topology: child_topo,
                 bound_specs: bounds,
                 resonance,
@@ -402,9 +422,12 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
                     state_rel: Some("local/sub_a.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
             },
         ],
+        cross_links: Vec::new(),
     };
 
     // LRU capacity 1 forces eviction flush to MemoryStateStore between child and root execution.
@@ -471,8 +494,10 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x01_02_03_04,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -481,15 +506,17 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "public_sub".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
+                domain_tag: 0,
                 topology: pub_child_topo,
                 bound_specs: bounds,
                 resonance,
@@ -498,9 +525,10 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
     let atlas_base = TopologyAtlas::from_blueprint(&base_bp).expect("base atlas");
 
@@ -510,8 +538,10 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         parent: Some(0),
         parent_port: 2,
         role_flags: PORT_ROLE_SUBSPACE,
+        temporal_kind: TemporalKind::Temporal,
         is_local_only: true,
         locality_sig_hint: 0x99_88_77_66,
+        domain_tag: 0,
         topology: local_child_topo,
         bound_specs: bounds,
         resonance,
@@ -520,7 +550,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             state_rel: Some("local/vault.lmnkl".to_string()),
         },
         executor_slot: None,
-        evaporation_unit_sec: None,
+        absence_mode: None,
     });
     let atlas_with_local = TopologyAtlas::from_blueprint(&with_local_bp).expect("overlay atlas");
     assert_eq!(
@@ -566,8 +596,10 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: leaky_parent,
                 bound_specs: bounds,
                 resonance,
@@ -576,15 +608,17 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "secret_sub".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: secret_child,
                 bound_specs: bounds,
                 resonance,
@@ -593,9 +627,10 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
     assert!(matches!(
         TopologyAtlas::from_blueprint(&leaky_bp),
@@ -614,6 +649,8 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
             last_active_unix_sec: WallClockSec::new(100),
             evaporation_unit_sec: EvaporationUnitSec::DISABLED,
             topology_crc32: compute_topology_crc32(&pub_child_topo),
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
         kernel_state: KernelState::new(0, 0),
@@ -642,8 +679,10 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             parent: None,
             parent_port: 0,
             role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: 0,
+            domain_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
             resonance,
@@ -652,8 +691,9 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 state_rel: None,
             },
             executor_slot: None,
-            evaporation_unit_sec: None,
+            absence_mode: None,
         }],
+        cross_links: Vec::new(),
     };
     let mut bp2 = bp1.clone();
     bp2.spaces.push(SpaceBlueprint {
@@ -661,8 +701,10 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         parent: Some(0),
         parent_port: 1,
         role_flags: PORT_ROLE_SUBSPACE,
+        temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0xAA_BB_CC_DD,
+        domain_tag: 0,
         topology: child_topo,
         bound_specs: bounds,
         resonance,
@@ -671,7 +713,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             state_rel: None,
         },
         executor_slot: None,
-        evaporation_unit_sec: None,
+        absence_mode: None,
     });
 
     let mut pager = PageManager::from_blueprint(
@@ -709,8 +751,10 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 parent: Some(1),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -719,15 +763,17 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "b".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -736,9 +782,10 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
     let commit_clearance_2 = verified_link.mint_commit_clearance(&policy).unwrap();
     assert_eq!(
@@ -761,8 +808,10 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         parent: None,
         parent_port: 0,
         role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: 0x01_02_03_04,
+        domain_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
         resonance,
@@ -771,7 +820,9 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        evaporation_unit_sec: Some(EvaporationUnitSec::new(86_400)),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+            86_400,
+        ))),
     });
 
     for i in 0..15usize {
@@ -785,8 +836,10 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             parent: Some(0),
             parent_port: (i + 1) as u8,
             role_flags: PORT_ROLE_SUBSPACE,
+            temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: sig,
+            domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             resonance,
@@ -795,7 +848,9 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 state_rel: None,
             },
             executor_slot: None,
-            evaporation_unit_sec: Some(EvaporationUnitSec::new(3_600)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                3_600,
+            ))),
         });
     }
 
@@ -814,8 +869,10 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 parent: Some(l1_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: sig,
+                domain_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
                 resonance,
@@ -824,7 +881,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(16)),
             });
         }
     }
@@ -844,8 +901,10 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 parent: Some(l2_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: sig,
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 resonance,
@@ -854,7 +913,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(4)),
             });
         }
     }
@@ -867,8 +926,10 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 parent: Some(l3_start + p),
                 parent_port: (c + 1) as u8,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x40_00_00_00u32.wrapping_add(idx as u32),
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -877,13 +938,16 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(4)),
             });
         }
     }
     assert_eq!(spaces.len(), 4_096);
 
-    let blueprint = AtlasBlueprint { spaces };
+    let blueprint = AtlasBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    };
     let mut pager = PageManager::from_blueprint(
         &blueprint,
         Box::new(NoopStateStore::new()),
@@ -989,6 +1053,8 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             evaporation_unit_sec: EvaporationUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
         kernel_state: kstate,
@@ -1056,8 +1122,10 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 resonance,
@@ -1066,15 +1134,17 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                     state_rel: Some("s0.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "s1".to_string(),
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x55_66_77_88,
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
                 resonance,
@@ -1083,9 +1153,10 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                     state_rel: Some("s1.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
 
     let mut pager = PageManager::from_blueprint(
@@ -1202,8 +1273,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         parent: None,
         parent_port: 0,
         role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: sig,
+        domain_tag: 0,
         topology: topo,
         bound_specs: bounds,
         resonance,
@@ -1212,7 +1285,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             state_rel: Some(format!("{name}.lmnkl")),
         },
         executor_slot: Some(ExecutorSlotId(slot)),
-        evaporation_unit_sec: None,
+        absence_mode: None,
     };
 
     let blueprint = AtlasBlueprint {
@@ -1221,6 +1294,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             make_space("s1", 0x22_33_44_55, 1),
             make_space("s2", 0x33_44_55_66, 2),
         ],
+        cross_links: Vec::new(),
     };
     let backing = Rc::new(RefCell::new(BTreeMap::new()));
     let mut pager = PageManager::from_blueprint(
@@ -1400,8 +1474,10 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x11_22_33_44,
+                domain_tag: 0,
                 topology: make_hub_topology(4),
                 bound_specs: bounds,
                 resonance,
@@ -1410,15 +1486,17 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "child".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA_BB_CC_DD,
+                domain_tag: 0,
                 topology: make_leaf_topology(false),
                 bound_specs: bounds,
                 resonance,
@@ -1427,9 +1505,10 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
 
     let mut pager = PageManager::from_blueprint(
@@ -1491,8 +1570,10 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: hub,
                 bound_specs: bounds,
                 resonance,
@@ -1501,15 +1582,17 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "evil\"];\nclick S1 \"<script>%%`{a}[b](c)#10;&\"".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: leaf,
                 bound_specs: bounds,
                 resonance,
@@ -1518,9 +1601,10 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
 
     let atlas = TopologyAtlas::from_blueprint(&bp).expect("atlas");
@@ -1582,8 +1666,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA00_0001,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -1592,15 +1678,17 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(10)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "child".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0xAA00_0002,
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -1609,9 +1697,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(20)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
 
     let mut pager = PageManager::from_blueprint(
@@ -1656,7 +1745,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
 
     // Failed blueprint audit must not notify on_slot_evicted and must leave residents intact.
-    let bad_bp = AtlasBlueprint { spaces: Vec::new() };
+    let bad_bp = AtlasBlueprint {
+        spaces: Vec::new(),
+        cross_links: Vec::new(),
+    };
     let bad_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
     assert!(
         pager
@@ -1678,8 +1770,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             parent: None,
             parent_port: 0,
             role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: 0xBB00_0001,
+            domain_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
             resonance,
@@ -1688,8 +1782,9 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(30)),
-            evaporation_unit_sec: None,
+            absence_mode: None,
         }],
+        cross_links: Vec::new(),
     };
     let ok_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
     pager
@@ -1768,8 +1863,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3344,
+                domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
                 resonance,
@@ -1778,15 +1875,17 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                     state_rel: Some("state/root.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "corrupt_child".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0x5566_7788,
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -1795,9 +1894,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                     state_rel: Some("state/corrupt_child.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(2)),
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
 
     let mut pager = PageManager::from_blueprint(

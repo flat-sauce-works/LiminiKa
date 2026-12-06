@@ -21,16 +21,17 @@ space root_space {
             role = hypothesis | temporal
             allow_bypass = true
             sig_hint = 0x2A2B2C2D
-            evaporation_unit_sec = 60
+            parent_evap_epochs = 4
+            observes = stable_baseline
         }
+    }
 
-        space stable_baseline {
-            parent_port = 2
-            role = read_only
-            restrict = immutable
-            allow_bypass = true
-            sig_hint = 0x3A3B3C3D
-            evaporation_unit_sec = 86400
-        }
+    space stable_baseline {
+        parent_port = 2
+        kind = timeless
+        role = read_only | timeless
+        restrict = immutable
+        allow_bypass = true
+        sig_hint = 0x3A3B3C3D
     }
 }

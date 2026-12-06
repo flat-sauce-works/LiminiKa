@@ -463,6 +463,14 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
             None => (None, 0),
         };
         let is_hub = idx == 0 || has_children[idx];
+        let is_depth_le_1 = parent.is_none() || parent == Some(0);
+        let absence_mode = if is_depth_le_1 {
+            Some(liminika_llm::host::AbsenceClockMode::HostPhysicalSec(
+                EvaporationUnitSec::new(600),
+            ))
+        } else {
+            Some(liminika_llm::host::AbsenceClockMode::ParentTurns(4))
+        };
         spaces.push(SpaceBlueprint {
             name: format!("space_{idx:04}"),
             parent,
@@ -474,8 +482,10 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
             } else {
                 PORT_ROLE_HYPOTHESIS
             },
+            temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: space_sig(idx as u32),
+            domain_tag: 0,
             topology: if is_hub { hub_topo } else { leaf_topo },
             bound_specs: bounds,
             resonance,
@@ -484,10 +494,13 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
                 state_rel: Some(format!("state/space_{idx:04}.lmnkl")),
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
+            absence_mode,
         });
     }
-    AtlasBlueprint { spaces }
+    AtlasBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
 }
 
 /// Live host telemetry adapter feeding real sampled GPU VRAM load into `Lv.2 BoundBank`.

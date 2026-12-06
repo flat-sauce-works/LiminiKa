@@ -41,7 +41,7 @@ use crate::path_guard::{
     PathGuardError, reject_symlink_or_reparse_at, validate_confined_relative_path,
 };
 
-const HOST_META_BYTES: usize = 88;
+const HOST_META_BYTES: usize = 96;
 const KERNEL_STATE_BYTES: usize = 20;
 const TRACE_SLOT_BYTES: usize = 16;
 const BOUND_AXIS_BYTES: usize = 16;
@@ -524,7 +524,9 @@ fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
     out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
     out[16..20].copy_from_slice(&m.evaporation_unit_sec.to_le_bytes());
     out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
-    out[24..88].copy_from_slice(&encode_pulse_le(&m.last_pulse));
+    out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
+    out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
+    out[32..96].copy_from_slice(&encode_pulse_le(&m.last_pulse));
     out
 }
 
@@ -543,7 +545,9 @@ fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
         ]),
         evaporation_unit_sec: EvaporationUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
-        last_pulse: decode_pulse_le(&b[24..88])?,
+        last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
+        phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
+        last_pulse: decode_pulse_le(&b[32..96])?,
     })
 }
 
@@ -886,6 +890,8 @@ mod tests {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 evaporation_unit_sec: EvaporationUnitSec::DISABLED,
                 topology_crc32: 0xDEAD_BEEF,
+                last_seen_parent_epoch: LogicalEpoch::new(42),
+                phase_window_bits: 0b1010_0101,
                 last_pulse: pulse,
             },
             kernel_state: kstate,
