@@ -977,7 +977,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
 }
 
 /// Combined outcome emitted by [`PagedLlmRuntime::step_space`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PagedLlmStepOutcome {
     /// Underlying `liminika-host` paged hierarchical turn report.
     pub pager_report: PagedStepReport,

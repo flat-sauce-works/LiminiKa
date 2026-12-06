@@ -96,6 +96,33 @@ pub const LACUNA_CODE_EXTERIOR: u8 = 2;
 /// Two-bit `Lacuna` code `3`: terminal undefined fault (`Undefined`).
 pub const LACUNA_CODE_UNDEFINED: u8 = 3;
 
+/// `TemporalKind` discriminant `0`: time-bearing concrete domain (`Temporal`).
+pub const TEMPORAL_KIND_TEMPORAL: u8 = 0;
+
+/// `TemporalKind` discriminant `1`: clockless abstract domain (`Timeless`).
+pub const TEMPORAL_KIND_TIMELESS: u8 = 1;
+
+/// `TensionKind` discriminant `0`: no active non-veto boundary tension (`None`).
+pub const TENSION_KIND_NONE: u8 = 0;
+
+/// `TensionKind` discriminant `1`: mismatch between `Temporal` and `Timeless` projections.
+pub const TENSION_KIND_TEMPORAL_TIMELESS: u8 = 1;
+
+/// `TensionKind` discriminant `2`: mismatch between two `Timeless` projections on one concrete cut.
+pub const TENSION_KIND_INTER_TIMELESS: u8 = 2;
+
+/// `TensionKind` discriminant `3`: non-veto multi-lane ensemble divergence.
+pub const TENSION_KIND_BRANCH_DIVERGENCE: u8 = 3;
+
+/// `TensionKind` discriminant `4`: observed parent-clock or temporal-age gap.
+pub const TENSION_KIND_CLOCK_DRIFT: u8 = 4;
+
+/// `TensionKind` discriminant `5`: required concrete port unobserved, triggering on-demand projection.
+pub const TENSION_KIND_UNOBSERVED_GAP: u8 = 5;
+
+/// Upper bound of valid `TENSION_KIND_*` discriminants (`5`).
+pub const TENSION_KIND_MAX: u8 = TENSION_KIND_UNOBSERVED_GAP;
+
 /// Two-bit clearance code `0`: nothing was observed, no clearance exists.
 pub const CLEARANCE_CODE_NONE: u8 = 0;
 
@@ -201,6 +228,24 @@ pub const PORT_OBS_FLAG_VETOED: u8 = 1 << 2;
 /// Observation flag bit `3`: emitting pulse carried active seam resolution (`0x08`).
 pub const PORT_OBS_FLAG_RESOLVED: u8 = 1 << 3;
 
+/// Observation flag bit `4`: emitting pulse carried non-veto boundary tension (`0x10`).
+pub const PORT_OBS_FLAG_CROSS_KIND_TENSION: u8 = 1 << 4;
+
+/// Observation flag bit `5`: signal originated from a `Timeless` domain (`0x20`).
+pub const PORT_OBS_FLAG_TIMELESS_SOURCE: u8 = 1 << 5;
+
+/// Observation flag bit `6`: emitting pulse carried multi-lane ensemble split (`0x40`).
+pub const PORT_OBS_FLAG_ENSEMBLE_SPLIT: u8 = 1 << 6;
+
+/// Bitmask of all defined `PORT_OBS_FLAG_*` bits (`0x7F`; bit `7` reserved).
+pub const PORT_OBS_KNOWN_FLAGS: u8 = PORT_OBS_FLAG_CROSS_SPACE
+    | PORT_OBS_FLAG_FAULT
+    | PORT_OBS_FLAG_VETOED
+    | PORT_OBS_FLAG_RESOLVED
+    | PORT_OBS_FLAG_CROSS_KIND_TENSION
+    | PORT_OBS_FLAG_TIMELESS_SOURCE
+    | PORT_OBS_FLAG_ENSEMBLE_SPLIT;
+
 // ===================================================================
 // 6. BoundaryPulse Codes & Flags
 // ===================================================================
@@ -256,7 +301,22 @@ pub const PULSE_FLAG_SEAM_ACTIVE: u16 = 1 << 6;
 /// Pulse flag bit `7`: residual energy trace emitted in echo mode (`0x0080`).
 pub const PULSE_FLAG_RESIDUAL_EMITTED: u16 = 1 << 7;
 
-/// Bitmask of all defined `PULSE_FLAG_*` bits (`0x00FF`).
+/// Pulse flag bit `8`: emitting space is configured as a clockless `Timeless` domain (`0x0100`).
+pub const PULSE_FLAG_TIMELESS_DOMAIN: u16 = 1 << 8;
+
+/// Pulse flag bit `9`: non-veto boundary tension detected during arbitration (`0x0200`).
+pub const PULSE_FLAG_CROSS_KIND_TENSION: u16 = 1 << 9;
+
+/// Pulse flag bit `10`: multi-lane ensemble split (`ensemble_spread_q7 > 0`, `0x0400`).
+pub const PULSE_FLAG_ENSEMBLE_SPLIT: u16 = 1 << 10;
+
+/// Pulse flag bit `11`: temporal clock drift or age gap observed (`0x0800`).
+pub const PULSE_FLAG_CLOCK_DRIFT: u16 = 1 << 11;
+
+/// Pulse flag bit `12`: topology-view telemetry port participated in this step (`0x1000`).
+pub const PULSE_FLAG_TOPOLOGY_VIEW: u16 = 1 << 12;
+
+/// Bitmask of all defined `PULSE_FLAG_*` bits (`0x1FFF`; bits `13..=15` reserved).
 pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_FAULT
     | PULSE_FLAG_EXTERIOR_ALERT
@@ -264,10 +324,18 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_POLICY_VETO
     | PULSE_FLAG_BOUND_WALL
     | PULSE_FLAG_SEAM_ACTIVE
-    | PULSE_FLAG_RESIDUAL_EMITTED;
+    | PULSE_FLAG_RESIDUAL_EMITTED
+    | PULSE_FLAG_TIMELESS_DOMAIN
+    | PULSE_FLAG_CROSS_KIND_TENSION
+    | PULSE_FLAG_ENSEMBLE_SPLIT
+    | PULSE_FLAG_CLOCK_DRIFT
+    | PULSE_FLAG_TOPOLOGY_VIEW;
 
-/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`21` bytes, offset `43`).
-pub const PULSE_RESERVED_LEN: usize = 21;
+/// Bitmask of reserved upper `pulse_flags` bits that must remain zero (`0xE000`).
+pub const PULSE_FLAGS_RESERVED_MASK: u16 = !PULSE_KNOWN_FLAGS;
+
+/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`12` bytes, offset `52`).
+pub const PULSE_RESERVED_LEN: usize = 12;
 
 // ===================================================================
 // 7. Compile-Time POD Byte Sizes
@@ -275,6 +343,12 @@ pub const PULSE_RESERVED_LEN: usize = 21;
 
 /// Exact byte size of `Lacuna` (`1` byte, `#[repr(u8)]`).
 pub const POD_SIZE_LACUNA: usize = 1;
+
+/// Exact byte size of `TemporalKind` (`1` byte, `#[repr(u8)]`).
+pub const POD_SIZE_TEMPORAL_KIND: usize = 1;
+
+/// Exact byte size of `TensionKind` (`1` byte, `#[repr(u8)]`).
+pub const POD_SIZE_TENSION_KIND: usize = 1;
 
 /// Exact byte size of `PolicyClause` (`4` bytes).
 pub const POD_SIZE_POLICY_CLAUSE: usize = 4;

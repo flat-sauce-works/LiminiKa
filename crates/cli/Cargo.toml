@@ -21,9 +21,9 @@ name = "liminika"
 path = "src/main.rs"
 
 [dependencies]
-liminika-host = { version = "0.7.0", path = "../host" }
-liminika-spec = { version = "0.7.0", path = "../spec" }
-liminika-store = { version = "0.7.0", path = "../store" }
+liminika-host = { version = "0.8.0", path = "../host" }
+liminika-spec = { version = "0.8.0", path = "../spec" }
+liminika-store = { version = "0.8.0", path = "../store" }
 
 [lints]
 workspace = true

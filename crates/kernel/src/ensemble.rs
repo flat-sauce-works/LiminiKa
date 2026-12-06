@@ -12,7 +12,9 @@ use liminika_liminal::{
     PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, eval_policy_masked, restrict_blocks_egress,
 };
 
-use crate::invariants::{LANE_FLAG_BYPASS_OK, MAX_ENSEMBLE_K, MAX_LANES, NO_LANE_SELECTED};
+use crate::invariants::{
+    LANE_FLAG_BYPASS_OK, MAX_ENSEMBLE_K, MAX_LANES, MIN_SPLIT_LANES, NO_LANE_SELECTED,
+};
 use crate::topology::SpaceTopology;
 
 /// Pre-scanned bitmasks of enabled (`watch_mask != 0`) policy clauses for sparse evaluation.
@@ -109,6 +111,9 @@ pub struct EnsembleSelection {
     pub bypass_ok: bool,
     /// `true` when an individually legal lane was rejected by union TCAM or cross-lane egress.
     pub union_vetoed: bool,
+    /// Multi-lane ensemble divergence spread in Q0.7 (`0` when `ensemble_k <= 1`, else
+    /// `min(127, 128 - w_primary)`).
+    pub ensemble_spread_q7: u8,
 }
 
 impl EnsembleSelection {
@@ -132,6 +137,7 @@ impl EnsembleSelection {
             policy_report: PolicyEvalReport::unverified(),
             bypass_ok: false,
             union_vetoed: false,
+            ensemble_spread_q7: 0,
         }
     }
 }
@@ -217,6 +223,54 @@ pub const fn normalize_lane_weights_q7(
     weights
 }
 
+#[inline]
+const fn normalize_wide_scores_q7(
+    active_lane_mask: u8,
+    primary_lane: u8,
+    scores_u16: &[u16; MAX_LANES],
+) -> [u8; MAX_LANES] {
+    let mut weights = [0u8; MAX_LANES];
+    if active_lane_mask == 0 {
+        return weights;
+    }
+
+    let mut total_score = 0u32;
+    let mut l = 0usize;
+    while l < MAX_LANES {
+        if ((active_lane_mask >> l) & 1) != 0 {
+            let s = if scores_u16[l] == 0 { 1 } else { scores_u16[l] };
+            total_score += s as u32;
+        }
+        l += 1;
+    }
+
+    let mut assigned = 0u16;
+    let mut l2 = 0usize;
+    while l2 < MAX_LANES {
+        if ((active_lane_mask >> l2) & 1) != 0 {
+            let s = if scores_u16[l2] == 0 {
+                1u32
+            } else {
+                scores_u16[l2] as u32
+            };
+            let w = ((s * (Q7_UNIT as u32)) / total_score) as u8;
+            weights[l2] = w;
+            assigned += w as u16;
+        }
+        l2 += 1;
+    }
+
+    let residual = (Q7_UNIT as u16).saturating_sub(assigned) as u8;
+    let target_idx =
+        if (primary_lane as usize) < MAX_LANES && ((active_lane_mask >> primary_lane) & 1) != 0 {
+            primary_lane as usize
+        } else {
+            active_lane_mask.trailing_zeros() as usize
+        };
+    weights[target_idx] = weights[target_idx].saturating_add(residual);
+    weights
+}
+
 /// Borrowed turn context supplied to [`select_safe_ensemble`].
 #[derive(Debug, Clone, Copy)]
 pub struct EnsembleContext<'a> {
@@ -226,8 +280,10 @@ pub struct EnsembleContext<'a> {
     pub eff_tags: &'a [PolicyTag; MAX_PORTS],
     /// Merged per-port upward-taint restriction masks.
     pub eff_restricts: &'a [u8; MAX_PORTS],
-    /// Dynamic per-lane scores in Q0.7 (`0..=127`).
+    /// Optional external per-lane scores in Q0.7 (`0..=127`).
     pub lane_scores_q7: &'a [u8; MAX_LANES],
+    /// Stage-4 verified seam support per lane in Q0.7 (`0..=127`).
+    pub seam_lane_boost_q7: &'a [u8; MAX_LANES],
     /// Requested target ensemble width (`1..=4`).
     pub target_k: u8,
     /// Collapsed turn-level observed [`PolicyTag`] union (3-Way Turn-Taint TCAM).
@@ -262,16 +318,23 @@ pub const fn select_safe_ensemble(
         return sel;
     }
 
-    // Combine dynamic lane scores with static `base_priority_q7`.
-    let mut combined_scores = [0u8; MAX_LANES];
+    // Combine Stage-4 verified seam boost, external lane scores, and static `base_priority_q7`
+    // in wide `u16` so relative ranking never collapses on Q0.7 saturation.
+    let mut combined_scores = [0u16; MAX_LANES];
     let mut i = 0usize;
     while i < lane_cnt {
-        let sum = (ctx.lane_scores_q7[i] as u16) + (topology.lanes[i].base_priority_q7 as u16);
-        combined_scores[i] = if sum > (Q7_MAX as u16) {
+        let ext = if ctx.lane_scores_q7[i] > Q7_MAX {
             Q7_MAX
         } else {
-            sum as u8
+            ctx.lane_scores_q7[i]
         };
+        let seam = if ctx.seam_lane_boost_q7[i] > Q7_MAX {
+            Q7_MAX
+        } else {
+            ctx.seam_lane_boost_q7[i]
+        };
+        combined_scores[i] =
+            (ext as u16) + (seam as u16) + (topology.lanes[i].base_priority_q7 as u16);
         i += 1;
     }
 
@@ -283,7 +346,7 @@ pub const fn select_safe_ensemble(
     let mut step = 0usize;
     while step < lane_cnt && sel.ensemble_k < cap_k {
         let mut best_idx = MAX_LANES;
-        let mut best_score = 0u8;
+        let mut best_score = 0u16;
         let mut j = 0usize;
         while j < lane_cnt {
             if ((visited_mask >> j) & 1) == 0
@@ -364,9 +427,15 @@ pub const fn select_safe_ensemble(
         sel.drop_res.resolved_mask = union_wiring;
         sel.drop_res.feasible = true;
         sel.lane_weights_q7 =
-            normalize_lane_weights_q7(sel.active_lane_mask, sel.primary_lane, &combined_scores);
-        let prim = topology.lanes[sel.primary_lane as usize];
+            normalize_wide_scores_q7(sel.active_lane_mask, sel.primary_lane, &combined_scores);
+        let prim_idx = sel.primary_lane as usize;
+        let prim = topology.lanes[prim_idx];
         sel.bypass_ok = sel.ensemble_k == 1 && (prim.lane_flags & LANE_FLAG_BYPASS_OK) != 0;
+        if sel.ensemble_k >= MIN_SPLIT_LANES {
+            let primary_weight = sel.lane_weights_q7[prim_idx];
+            let spread = Q7_UNIT.saturating_sub(primary_weight);
+            sel.ensemble_spread_q7 = if spread > Q7_MAX { Q7_MAX } else { spread };
+        }
     }
 
     sel
@@ -397,12 +466,14 @@ mod tests {
         tags[2] = topo.ports[2].policy_tag;
         let restricts = [0u8; MAX_PORTS];
         let scores = [40, 30, 0, 0, 0, 0, 0, 0];
+        let zero_boost = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = EnsembleContext {
             scope: ScopeFrame::new(1, 0b11, 1 << 2, 0),
             eff_tags: &tags,
             eff_restricts: &restricts,
             lane_scores_q7: &scores,
+            seam_lane_boost_q7: &zero_boost,
             target_k: 2,
             turn_taint_tags: PolicyTag::NONE,
             turn_read_taint_blocks_egress: false,

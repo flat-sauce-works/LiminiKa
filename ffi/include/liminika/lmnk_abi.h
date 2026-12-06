@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.7.0 (`0x00000700`) Public Interface (14 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.8.0 (`0x00000800`) Public Interface (14 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*` C11/C++20 surface over
  * `liminika-ffi` (`crates/ffi`, depending strictly on `liminika-liminal`, `liminika-kernel`, and
@@ -26,10 +26,10 @@ LMNK_EXTERN_C_BEGIN
 /* 1. Version Handshake & Diagnostics (4 functions)                           */
 /* -------------------------------------------------------------------------- */
 
-/** Returns the packed hexadecimal ABI version (`0x00000700`). */
+/** Returns the packed hexadecimal ABI version (`0x00000800`). */
 LMNK_NODISCARD LMNK_API uint32_t LMNK_CALL lmnk_abi_version_hex(void) LMNK_NOEXCEPT;
 
-/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.7.0"`). */
+/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.8.0"`). */
 LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_abi_version_string(void) LMNK_NOEXCEPT;
 
 /** Returns a static NUL-terminated symbolic name for `status`. */

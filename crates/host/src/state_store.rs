@@ -23,8 +23,8 @@ use crate::telemetry::HOST_BOUND_AXES;
 /// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
 pub const SECTION_HOST_META: u16 = 0x0100;
 
-/// Current `.lmnkl` host metadata schema version (`1`).
-pub const LMNKL_SCHEMA_VERSION: u32 = 1;
+/// Current `.lmnkl` host metadata schema version (`2`).
+pub const LMNKL_SCHEMA_VERSION: u32 = 2;
 
 /// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`16`).
 pub const HOST_TRACE_CAP: usize = 16;

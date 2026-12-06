@@ -34,7 +34,7 @@ LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (pagin
 | Core Runtime | Lv.3 Host | `liminika-host` | `crates/host` | `std`, `0 unsafe`, `0 fs/WASM`, `0 ext`. Pure in-memory host runtime substrate: `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore` trait, `ObserverIndex`, `ResourceBroker`, `WallClockSec`, and Track A path sanitizer. |
 | Core Runtime | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, bounded `.lmnkl` codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
 | Core Runtime | Lv.3 CLI | `liminika-cli` | `crates/cli` | `std`, `0 unsafe`, `0 direct ext`, `0 LLM`. Thin `liminika` binary (`check`, `pack`, `verify`, `inspect`, `keygen`). |
-| Core Runtime | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0700` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
+| Core Runtime | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0800` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
 | Official Adapter | Adapter LLM | `liminika-llm` | `adapters/llm` | `std`, `0 unsafe`, `0 direct ext`, `default = ["runtime"]` + `prelude`. Floating-point geometry, CKA layer selection, covariance-PCA `BasePriorProfile`, 2-fold `NullCalibrationEnvelope`, 4x8-bit Rademacher SimHash, `.lmnkc` prebake v2, RoPE steering, and optional `runtime_bridge`. `--no-default-features` builds zero-host/store/spec core. |
 | Tooling | Tooling | `xtask` | `xtask` | `std`, `0 unsafe`, `0 ext`. Static DAG, purity, `invariants.rs` ledger, FFI boundary, hygiene `--fix`, `--check-cpp`, and `ARCHITECTURE_MAP.md` generator. |
 
@@ -112,5 +112,5 @@ Public Rust types, C-ABI symbols, and `.lmnk` keywords use compact domain-agnost
 ## 5. Related Specifications & Guides
 
 - **Architecture**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](./ARCHITECTURE_MAP.md) | [Benchmarks & Evaluation Results](./benchmarks.md)
-- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0700`)](../specs/c_abi_spec.md)
+- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0800`)](../specs/c_abi_spec.md)
 - **Guides**: [Getting Started](../guides/getting_started.md) | [Adapters & External Apps](../guides/adapters_and_apps.md) | [Testing & Verification](../guides/testing.md)

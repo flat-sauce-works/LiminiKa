@@ -232,7 +232,7 @@ pub struct PagedStepRequest<'a> {
 }
 
 /// Observable execution report returned by [`PageManager::step_space`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PagedStepReport {
     /// Root space decision emitted by `Lv.1 step_kernel`.
     pub root_decision: KernelDecision,

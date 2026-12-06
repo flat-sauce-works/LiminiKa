@@ -24,7 +24,7 @@ The root workspace contains **10 crates** organized into three tiers (see [`docs
   - `crates/host` (`liminika-host`): `0 ext`, `0 std::fs`, WASM in-memory host substrate.
   - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
   - `crates/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
-  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0700` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
+  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0800` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
 - **Official Adapter (`adapters/`)**:
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).
 - **Tooling**: `xtask/` (zero-dep architecture gate, hygiene fixer, C/C++ check, Mermaid map generator).

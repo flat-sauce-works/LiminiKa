@@ -186,7 +186,7 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
           |
 [crates/]                100% domain-agnostic core runtime (`0` lines of LLM/DB/network code)
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
-                                                        |-> Lv.3 FFI    liminika-ffi   (14-fn 0x0000_0700 C-ABI)
+                                                        |-> Lv.3 FFI    liminika-ffi   (14-fn 0x0000_0800 C-ABI)
                                                         |-> Lv.3 Host   liminika-host  (in-memory, WASM)
                                                                             |
   Lv.3 Spec  liminika-spec (0 internal/external deps, WASM) ---------------+-> Lv.3 Store liminika-store (I/O + 5 crypto)
@@ -202,7 +202,7 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
 ### Documentation Map
 
 - **Architecture & Benchmarks**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [CPU & RTX 4070 Benchmarks](./docs/architecture/benchmarks.md)
-- **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0700`)](./docs/specs/c_abi_spec.md)
+- **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0800`)](./docs/specs/c_abi_spec.md)
 - **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)
 

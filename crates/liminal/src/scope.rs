@@ -11,10 +11,13 @@ use crate::epoch::{AgeEpochs, EpochLow16};
 use crate::invariants::{
     ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT,
-    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_VETOED, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
-    PULSE_FLAG_SEAM_ACTIVE, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SCOPE_FLAG_STRICT_READ_WRITE,
-    SCOPE_KNOWN_FLAGS,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_KIND_TENSION,
+    PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_ENSEMBLE_SPLIT, PORT_OBS_FLAG_FAULT,
+    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
+    PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_SEAM_ACTIVE,
+    PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
@@ -115,28 +118,28 @@ impl ScopeFrame {
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PortObservation {
-    /// 4x8-bit locality-preserving neighborhood signature for contact band matching.
+    /// 4x8-bit locality-preserving neighborhood signature for contact band matching (offset `0`).
     pub locality_sig: u32,
-    /// Externally baseline-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
+    /// Externally baseline-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`, offset `4`).
     pub pressure_q15: u16,
-    /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`).
-    pub lacuna_code: u8,
-    /// Effective 8-bit [`PolicyTag`] bitset.
-    pub policy_tag: u8,
-    /// Upward-taintable restriction bits (`RESTRICT_UPWARD_TAINT_MASK`).
-    pub restrict_mask: u8,
-    /// Externally baseline-subtracted conflict excess in Q0.7 (`0..=127`).
-    pub conflict_q7: u8,
-    /// Externally baseline-subtracted scarcity excess in Q0.7 (`0..=128`).
-    pub deficit_q7: u8,
-    /// Effective signal strength in Q0.7 (`0..=128`).
-    pub confidence_q7: u8,
-    /// Bitwise OR of `PORT_OBS_FLAG_*` provenance and fault indicators.
-    pub obs_flags: u8,
-    /// Saturating logical age in steps since emission (`0..=255`).
-    pub age_epochs: AgeEpochs,
-    /// Low 16 bits of the emitting logical epoch identifier.
+    /// Low 16 bits of the emitting logical epoch identifier (offset `6`).
     pub source_epoch_low16: EpochLow16,
+    /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`, offset `8`).
+    pub lacuna_code: u8,
+    /// Effective 8-bit [`PolicyTag`] bitset (offset `9`).
+    pub policy_tag: u8,
+    /// Upward-taintable restriction bits (`RESTRICT_UPWARD_TAINT_MASK`, offset `10`).
+    pub restrict_mask: u8,
+    /// Externally baseline-subtracted conflict excess in Q0.7 (`0..=127`, offset `11`).
+    pub conflict_q7: u8,
+    /// Externally baseline-subtracted scarcity excess in Q0.7 (`0..=128`, offset `12`).
+    pub deficit_q7: u8,
+    /// Effective signal strength in Q0.7 (`0..=128`, offset `13`).
+    pub confidence_q7: u8,
+    /// Bitwise OR of `PORT_OBS_FLAG_*` provenance and fault indicators (offset `14`).
+    pub obs_flags: u8,
+    /// Saturating logical age in steps since emission (`0..=255`, offset `15`).
+    pub age_epochs: AgeEpochs,
 }
 
 impl PortObservation {
@@ -147,6 +150,7 @@ impl PortObservation {
         Self {
             locality_sig: 0,
             pressure_q15: 0,
+            source_epoch_low16: EpochLow16::ZERO,
             lacuna_code: LACUNA_CODE_UNOBSERVED,
             policy_tag: 0,
             restrict_mask: 0,
@@ -155,7 +159,6 @@ impl PortObservation {
             confidence_q7: 0,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
         }
     }
 
@@ -173,11 +176,21 @@ impl PortObservation {
         PolicyTag::new(self.policy_tag)
     }
 
-    /// Returns `true` when this observation carries a terminal fault or `Lacuna::Undefined`.
+    /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`, or
+    /// unknown reserved `obs_flags` bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_fault(self) -> bool {
-        ((self.obs_flags & PORT_OBS_FLAG_FAULT) != 0) | (self.lacuna_code == LACUNA_CODE_UNDEFINED)
+        ((self.obs_flags & PORT_OBS_FLAG_FAULT) != 0)
+            | ((self.obs_flags & !PORT_OBS_KNOWN_FLAGS) != 0)
+            | matches!(self.lacuna(), Lacuna::Undefined)
+    }
+
+    /// Returns `true` when this observation originated from a clockless `Timeless` domain.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_timeless_source(self) -> bool {
+        (self.obs_flags & PORT_OBS_FLAG_TIMELESS_SOURCE) != 0
     }
 
     /// Conservatively folds a 64-byte [`BoundaryPulse`] and its emitted [`PolicyTag`] from an
@@ -218,9 +231,19 @@ impl PortObservation {
         if (pulse.pulse_flags & PULSE_FLAG_SEAM_ACTIVE) != 0 {
             obs_flags |= PORT_OBS_FLAG_RESOLVED;
         }
+        if (pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION) != 0 {
+            obs_flags |= PORT_OBS_FLAG_CROSS_KIND_TENSION;
+        }
+        if (pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN) != 0 {
+            obs_flags |= PORT_OBS_FLAG_TIMELESS_SOURCE;
+        }
+        if (pulse.pulse_flags & PULSE_FLAG_ENSEMBLE_SPLIT) != 0 {
+            obs_flags |= PORT_OBS_FLAG_ENSEMBLE_SPLIT;
+        }
         Self {
             locality_sig: pulse.locality_sig,
             pressure_q15: pulse.pressure_q15,
+            source_epoch_low16: pulse.epoch_id.low16(),
             lacuna_code,
             policy_tag: propagated_tags,
             restrict_mask: propagate_upward(pulse.taint_restrict_mask, local_taint),
@@ -233,7 +256,6 @@ impl PortObservation {
             },
             obs_flags,
             age_epochs,
-            source_epoch_low16: pulse.epoch_id.low16(),
         }
     }
 }
@@ -257,10 +279,12 @@ mod tests {
     #[test]
     fn scope_and_port_observation_layout_zero_padding() {
         assert_eq!(offset_of!(ScopeFrame, write_mask), 4);
+        assert_eq!(offset_of!(PortObservation, locality_sig), 0);
         assert_eq!(offset_of!(PortObservation, pressure_q15), 4);
-        assert_eq!(offset_of!(PortObservation, lacuna_code), 6);
-        assert_eq!(offset_of!(PortObservation, obs_flags), 12);
-        assert_eq!(offset_of!(PortObservation, source_epoch_low16), 14);
+        assert_eq!(offset_of!(PortObservation, source_epoch_low16), 6);
+        assert_eq!(offset_of!(PortObservation, lacuna_code), 8);
+        assert_eq!(offset_of!(PortObservation, obs_flags), 14);
+        assert_eq!(offset_of!(PortObservation, age_epochs), 15);
     }
 
     #[test]
@@ -284,7 +308,11 @@ mod tests {
         pulse.locality_sig = 0xA1B2_C3D4;
         pulse.confidence_q7 = 112;
         pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
-        pulse.pulse_flags = PULSE_FLAG_OBSERVED | PULSE_FLAG_SEAM_ACTIVE;
+        pulse.pulse_flags = PULSE_FLAG_OBSERVED
+            | PULSE_FLAG_SEAM_ACTIVE
+            | PULSE_FLAG_CROSS_KIND_TENSION
+            | PULSE_FLAG_TIMELESS_DOMAIN
+            | PULSE_FLAG_ENSEMBLE_SPLIT;
         let emitted = PolicyTag::new(
             POLICY_TAG_SECRET
                 | POLICY_TAG_UNTRUSTED_IN
@@ -295,12 +323,24 @@ mod tests {
         let obs = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::new(2));
         assert_eq!(obs.lacuna(), Lacuna::Exterior);
         assert_eq!(obs.locality_sig, 0xA1B2_C3D4);
+        assert!(obs.is_timeless_source());
+        assert_ne!(obs.obs_flags & PORT_OBS_FLAG_CROSS_KIND_TENSION, 0);
+        assert_ne!(obs.obs_flags & PORT_OBS_FLAG_ENSEMBLE_SPLIT, 0);
         assert_eq!(
             obs.policy_tag,
             POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY
         );
         assert_eq!(obs.restrict_mask, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
         assert_eq!(obs.source_epoch_low16, EpochLow16::new(0x002A));
+
+        // Out-of-range lacuna_code (>= 3) or reserved obs_flags bit 7 triggers fail-closed fault.
+        let mut bad_lac = obs;
+        bad_lac.lacuna_code = 4;
+        assert_eq!(bad_lac.lacuna(), Lacuna::Undefined);
+        assert!(bad_lac.is_fault());
+        let mut bad_flag = obs;
+        bad_flag.obs_flags |= 0x80;
+        assert!(bad_flag.is_fault());
 
         pulse.taint_restrict_mask |= RESTRICT_PINNED;
         pulse.pulse_flags |= PULSE_FLAG_FAULT;

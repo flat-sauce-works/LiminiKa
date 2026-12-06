@@ -32,7 +32,7 @@ use core::mem::{align_of, size_of};
 use liminika_liminal::{
     Actual, Indivisible, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
 use crate::bound::StepBudget;
@@ -255,6 +255,12 @@ pub fn imprint_resident(
         return None;
     }
 
+    let temporal_kind = if w.spec.is_timeless() || w.obs.is_timeless_source() {
+        TemporalKind::Timeless
+    } else {
+        TemporalKind::Temporal
+    };
+
     let as_predicted = !eff_tags.has_any(POLICY_TAG_EGRESS_SINK)
         && (w.spec.is_residual()
             || (matches!(lac, Lacuna::Exterior)
@@ -262,24 +268,24 @@ pub fn imprint_resident(
 
     if as_predicted {
         let observed_channels = observed.map_observed(|_| stamped);
-        let pred = CutFace::<Predicted>::from_observed_channels(
+        let pred = CutFace::<Predicted>::from_observed_channels_with_kind(
             observed_channels,
             w.domain_id,
-            eff_tags,
-            eff_restrict,
-            energy,
+            (eff_tags, eff_restrict),
+            (temporal_kind, energy),
             w.obs.locality_sig,
             budget,
         )?;
         Some(ImprintedCut::Predicted(pred))
     } else {
         let shape = CutShape::new(stamped, 0, MIN_OVERLAP_BITS)?;
-        let act = CutFace::<Actual>::actual(
+        let act = CutFace::<Actual>::actual_with_kind(
             w.domain_id,
             shape,
             eff_tags,
             eff_restrict,
             energy,
+            temporal_kind,
             w.obs.locality_sig,
         )?;
         Some(ImprintedCut::Actual(act))

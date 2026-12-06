@@ -12,7 +12,7 @@
 
 use liminika_core::{
     BoundBank, ComposeRequest, HorizonEntry, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit,
-    VECTOR_LEN, compose_from_decision, compose_signed_slots_16x64,
+    VECTOR_LEN, compose_authorized, compose_from_decision, compose_signed_slots_16x64,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, ImprintedCut, KernelInput, KernelMode,
@@ -111,6 +111,31 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     for &v in &full_vec.q7 {
         assert!((1..=40).contains(&v), "unexpected composed q7={v}");
     }
+
+    // 2B. Clean verified seam turn mints Action clearance and authorizes `compose_authorized`.
+    let mut clean_state = KernelState::new(4_096, 0);
+    let mut clean_in = KernelInput::empty();
+    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3, 0);
+    clean_in.load_sample_q15 = 4_096;
+    clean_in.observations[0].lacuna_code = Lacuna::Exterior.code();
+    clean_in.observations[0].confidence_q7 = 90;
+    clean_in.observations[0].locality_sig = 0x11_22_33_44;
+    clean_in.observations[3].lacuna_code = Lacuna::Interior.code();
+    clean_in.observations[3].confidence_q7 = 100;
+    clean_in.observations[3].locality_sig = 0x11_22_33_44;
+    let auth_lens_policy = KernelPolicy {
+        contact_lens: ContactLens::open(0x11_22_33_44, 0),
+        ..policy
+    };
+    let auth_dec = step_kernel(&topo, &auth_lens_policy, &mut clean_state, &clean_in);
+    let action_c = auth_dec
+        .action_clearance()
+        .expect("verified Actual x Actual seam must mint Action clearance");
+    let auth_vec = compose_authorized(action_c, &auth_dec, &lane_vecs).unwrap();
+    assert_eq!(
+        auth_vec,
+        compose_from_decision(&auth_dec, &lane_vecs).unwrap()
+    );
 
     // 3. Monotonic headroom contraction: spike load contracts headroom_q7 and shrinks |q15| output.
     let mut spike_in = attack_in;
@@ -306,7 +331,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
         assert_eq!(horizon.tick_decay(2), 0);
     }
     assert_eq!(horizon.len(), 1);
-    let energy_after_decay = horizon.get(0).unwrap().trace.level_q7;
+    let energy_after_decay = horizon.get(0).unwrap().vessel.trace.level_q7;
     assert!(energy_after_decay < synth.raw().energy_q7 && energy_after_decay > 0);
 
     // Turn t = 5: A calibrated Actual anchor arrives on matching cut channels -> cross-turn match.
@@ -322,6 +347,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     let hit = horizon.probe_actual(&anchor, &policy).unwrap();
     assert_eq!(hit.born_epoch, liminika_liminal::LogicalEpoch::new(1));
     assert_eq!(hit.remaining_energy_q7, energy_after_decay);
+    assert_eq!(hit.link.info().link_energy_q7, energy_after_decay);
     assert!(horizon.is_empty());
 
     // Explicit verification grants Action clearance while Commit stays refused (UNTRUSTED_IN).
@@ -440,8 +466,12 @@ fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
     for i in 0..4 {
         if let Some(entry) = hmap_live.get(i) {
             let face = CutFace::<Predicted>::from_raw_verified(entry.face.into_raw()).unwrap();
-            let rebuilt =
-                HorizonEntry::from_verified_parts(face, entry.trace, entry.born_epoch).unwrap();
+            let rebuilt = HorizonEntry::from_verified_parts(
+                face,
+                entry.vessel.trace,
+                entry.vessel.born_epoch,
+            )
+            .unwrap();
             assert!(hmap_restored.restore_entry(i, rebuilt));
         }
     }

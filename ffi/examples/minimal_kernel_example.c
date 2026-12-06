@@ -3,7 +3,7 @@
 
 /**
  * @file minimal_kernel_example.c
- * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.7.0 (`0x00000700`) C-ABI.
+ * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.8.0 (`0x00000800`) C-ABI.
  *
  * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, topology
  * validation, spatial kernel arbitration, and `LMNK` `0x00000700` binary container I/O.
@@ -98,7 +98,8 @@ int main(void) {
     decision.struct_size = (uint32_t)sizeof(decision);
 
     st = lmnk_kernel_step(&topo, &policy, &state, &params, &pulse, &decision);
-    if (LMNK_FAILED(st) || decision.early_calm_return != 1U || pulse.epoch_id != 1U) {
+    if (LMNK_FAILED(st) || (decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) == 0U ||
+        pulse.epoch_id != 1U) {
         fprintf(stderr, "lmnk_kernel_step failed: %s\n", lmnk_status_to_string(st));
         return 5;
     }
@@ -138,7 +139,8 @@ int main(void) {
     }
 
     printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", calm=%u, container=%zu B).\n",
-           lmnk_abi_version_string(), pulse.epoch_id, (unsigned)decision.early_calm_return,
+           lmnk_abi_version_string(), pulse.epoch_id,
+           (unsigned)((decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) != 0U),
            written);
     return 0;
 }

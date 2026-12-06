@@ -19,9 +19,9 @@ name = "liminika_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-liminika-liminal = { version = "0.7.0", path = "../liminal" }
-liminika-kernel = { version = "0.7.0", path = "../kernel" }
-liminika-core = { version = "0.7.0", path = "../core" }
+liminika-liminal = { version = "0.8.0", path = "../liminal" }
+liminika-kernel = { version = "0.8.0", path = "../kernel" }
+liminika-core = { version = "0.8.0", path = "../core" }
 
 [lints]
 workspace = true

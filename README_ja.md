@@ -186,7 +186,7 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
           |
 [crates/]                100% ドメイン非依存のコア基盤（LLM / DB / ネットワークコード 0 行）
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
-                                                        |-> Lv.3 FFI    liminika-ffi   （14 関数 0x0000_0700 C-ABI）
+                                                        |-> Lv.3 FFI    liminika-ffi   （14 関数 0x0000_0800 C-ABI）
                                                         |-> Lv.3 Host   liminika-host  （インメモリ・WASM）
                                                                             |
   Lv.3 Spec  liminika-spec（内部・外部依存 0・WASM） -----------------------+-> Lv.3 Store liminika-store（I/O ＋ 5 暗号）
@@ -202,7 +202,7 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 ### ドキュメント一覧
 
 - **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペース地図](./docs/architecture/ARCHITECTURE_MAP.md) | [CPU ＆ RTX 4070 実測結果](./docs/architecture/benchmarks.md)
-- **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0700`)](./docs/specs/c_abi_spec.md)
+- **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0800`)](./docs/specs/c_abi_spec.md)
 - **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)
 

@@ -91,7 +91,7 @@ pub struct CorpusAnchor {
 
 /// Complete single-query routing & steering decision produced by [`GroundedCorpus::evaluate_query`]
 /// or [`GroundedCorpus::evaluate_query_with_tokens`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CorpusQueryOutcome {
     /// Disjoint epistemic regime (`Unobserved`, `Interior`, `Exterior`, or `GuardTrap`).
     pub regime: CorpusRegime,

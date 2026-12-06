@@ -545,12 +545,12 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     // with `branch_query`, so stepping `SpaceId(0)` unfolds branch -> leaf recursively across
     // multiple branches while `lru_cap = 3` forces synchronous evictions mid-turn.
     let mut bp = build_32_space_blueprint();
-    let shared_b0_b1 = 0x0000_AA55u32;
-    let shared_b2_b3 = 0x0000_CC33u32;
-    bp.spaces[1].locality_sig_hint = 0x1111_0000 | shared_b0_b1;
-    bp.spaces[5].locality_sig_hint = 0x2222_0000 | shared_b0_b1;
-    bp.spaces[2].locality_sig_hint = 0x3333_0000 | shared_b2_b3;
-    bp.spaces[12].locality_sig_hint = 0x4444_0000 | shared_b2_b3;
+    let shared_b0_b1 = 0x7777_AA55u32;
+    let shared_b2_b3 = 0x8888_CC33u32;
+    bp.spaces[1].locality_sig_hint = 0x1111_0000 | (shared_b0_b1 & 0xFFFF);
+    bp.spaces[5].locality_sig_hint = 0x2222_0000 | (shared_b0_b1 & 0xFFFF);
+    bp.spaces[2].locality_sig_hint = 0x3333_0000 | (shared_b2_b3 & 0xFFFF);
+    bp.spaces[12].locality_sig_hint = 0x4444_0000 | (shared_b2_b3 & 0xFFFF);
 
     let lru_cap = 3usize;
     let pager = PageManager::from_blueprint(

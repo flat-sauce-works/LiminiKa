@@ -6,7 +6,7 @@
  * @brief LiminiKa C11/C++20 ABI portability, compiler attribute, and static assertion macros.
  *
  * Designed for clean cross-platform compilation across MSVC, GCC, Clang, and embedded/WebAssembly
- * toolchains (Rust FFI counterpart: `liminika-ffi` v0.7.0 / `0x00000700`).
+ * toolchains (Rust FFI counterpart: `liminika-ffi` v0.8.0 / `0x00000800`).
  */
 
 #ifndef LIMINIKA_LMNK_CONFIG_H

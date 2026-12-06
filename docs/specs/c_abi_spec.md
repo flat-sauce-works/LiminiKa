@@ -1,4 +1,4 @@
-# LiminiKa C-ABI Specification (`v0.7.0` / `0x0000_0700`)
+# LiminiKa C-ABI Specification (`v0.8.0` / `0x0000_0800`)
 
 ## 1. Overview & Binary Contract
 
@@ -13,8 +13,8 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 ### 1.1 ABI Invariants
 
 - **Version Policy**:
-  - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 7`, `LMNK_ABI_VERSION_PATCH = 0`.
-  - `LMNK_ABI_VERSION_HEX = 0x0000_0700`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_FF00`, `LMNK_ABI_VERSION_STRING = "0.7.0"`.
+  - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 8`, `LMNK_ABI_VERSION_PATCH = 0`.
+  - `LMNK_ABI_VERSION_HEX = 0x0000_0800`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_FF00`, `LMNK_ABI_VERSION_STRING = "0.8.0"`.
 - **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, state banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs. There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `crates/ffi/tests/zero_alloc.rs`.
 - **Zero `void*` & Zero Floating-Point**: Every pointer parameter is strongly typed (`const int8_t*`, `const uint8_t*`, `uint8_t*`, or concrete POD struct pointers), and zero `f32`/`f64` values cross the ABI.
 - **Zero-UB POD Validation & Strict Provenance**: Every C-readable struct uses fixed-width integer primitives only (no Rust enums, `bool`, or `Option<T>` directly in wire structs) with zero implicit padding. All pointer inputs check `is_null()` and Strict Provenance `ptr.is_aligned()`, validate leading `uint32_t struct_size` fail-closed, and execute inside `std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
@@ -42,8 +42,8 @@ Rust exports (`crates/ffi/src/{lib,kernel,compose,organs,container}.rs`) and C d
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
-| `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000700U`. |
-| `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.7.0"`. |
+| `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000800U`. |
+| `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.8.0"`. |
 | `lmnk_status_to_string` | `(lmnk_status_t) -> const char*` | Maps status code to a static ASCII symbolic name. |
 | `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size == 64` and populates ABI version, capabilities, container constants, and key POD sizes (`0 alloc`). |
 

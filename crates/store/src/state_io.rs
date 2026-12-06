@@ -29,7 +29,9 @@ use liminika_host::{
 use liminika_kernel::{
     CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, PhysicalBoundSpec, ResourceBound,
 };
-use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PolicyTag, Predicted};
+use liminika_liminal::{
+    AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag, Predicted,
+};
 
 use crate::integrity::{
     IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
@@ -428,34 +430,38 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     let mut out = [0u8; 64];
     out[0..4].copy_from_slice(&p.epoch_id.to_le_bytes());
     out[4..8].copy_from_slice(&p.locality_sig.to_le_bytes());
-    out[8..10].copy_from_slice(&p.source_port_mask.to_le_bytes());
-    out[10..12].copy_from_slice(&p.selected_port_mask.to_le_bytes());
-    out[12..14].copy_from_slice(&p.dropped_port_mask.to_le_bytes());
-    out[14..16].copy_from_slice(&p.vetoed_clause_mask.to_le_bytes());
-    out[16..18].copy_from_slice(&p.egress_blocked_mask.to_le_bytes());
-    out[18..20].copy_from_slice(&p.pulse_flags.to_le_bytes());
-    out[20..22].copy_from_slice(&p.pressure_q15.to_le_bytes());
-    out[22..24].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
-    out[24] = p.active_lane_mask;
-    out[25] = p.primary_lane;
-    out[26] = p.ensemble_k;
-    out[27] = p.tag_violation_mask;
-    out[28] = p.active_tag_mask;
-    out[29] = p.taint_restrict_mask;
-    out[30] = p.state_code;
-    out[31] = p.trigger_code;
-    out[32] = p.headroom_q7;
-    out[33] = p.deficit_q7;
-    out[34] = p.conflict_q7;
-    out[35] = p.residual_q7;
-    out[36] = p.verified_link_count;
-    out[37] = p.bridged_link_count;
-    out[38] = p.latent_echo_count;
-    out[39] = p.budget_remaining;
-    out[40] = p.confidence_q7;
-    out[41] = p.action_clearance_count;
-    out[42] = p.commit_clearance_count;
-    out[43..64].copy_from_slice(&p.reserved);
+    out[8..12].copy_from_slice(&p.parent_delta_epochs.to_le_bytes());
+    out[12..14].copy_from_slice(&p.source_port_mask.to_le_bytes());
+    out[14..16].copy_from_slice(&p.selected_port_mask.to_le_bytes());
+    out[16..18].copy_from_slice(&p.dropped_port_mask.to_le_bytes());
+    out[18..20].copy_from_slice(&p.vetoed_clause_mask.to_le_bytes());
+    out[20..22].copy_from_slice(&p.egress_blocked_mask.to_le_bytes());
+    out[22..24].copy_from_slice(&p.pressure_q15.to_le_bytes());
+    out[24..26].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
+    out[26..28].copy_from_slice(&p.pulse_flags.to_le_bytes());
+    out[28..30].copy_from_slice(&p.tension_port_mask.to_le_bytes());
+    out[30..32].copy_from_slice(&p.domain_tag.to_le_bytes());
+    out[32] = p.active_lane_mask;
+    out[33] = p.primary_lane;
+    out[34] = p.ensemble_k;
+    out[35] = p.tag_violation_mask;
+    out[36] = p.active_tag_mask;
+    out[37] = p.taint_restrict_mask;
+    out[38] = p.state_code;
+    out[39] = p.trigger_code;
+    out[40] = p.headroom_q7;
+    out[41] = p.deficit_q7;
+    out[42] = p.conflict_q7;
+    out[43] = p.residual_q7;
+    out[44] = p.verified_link_count;
+    out[45] = p.bridged_link_count;
+    out[46] = p.latent_echo_count;
+    out[47] = p.budget_remaining;
+    out[48] = p.confidence_q7;
+    out[49] = p.tension_q7;
+    out[50] = p.tension_kind;
+    out[51] = p.ensemble_spread_q7;
+    out[52..64].copy_from_slice(&p.reserved);
     out
 }
 
@@ -465,38 +471,42 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
             "dormant BoundaryPulse must be 64 bytes".to_string(),
         ));
     }
-    let mut reserved = [0u8; 21];
-    reserved.copy_from_slice(&b[43..64]);
+    let mut reserved = [0u8; PULSE_RESERVED_LEN];
+    reserved.copy_from_slice(&b[52..64]);
     let pulse = BoundaryPulse {
         epoch_id: LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]),
         locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        source_port_mask: u16::from_le_bytes([b[8], b[9]]),
-        selected_port_mask: u16::from_le_bytes([b[10], b[11]]),
-        dropped_port_mask: u16::from_le_bytes([b[12], b[13]]),
-        vetoed_clause_mask: u16::from_le_bytes([b[14], b[15]]),
-        egress_blocked_mask: u16::from_le_bytes([b[16], b[17]]),
-        pulse_flags: u16::from_le_bytes([b[18], b[19]]),
-        pressure_q15: u16::from_le_bytes([b[20], b[21]]),
-        pressure_delta_q15: i16::from_le_bytes([b[22], b[23]]),
-        active_lane_mask: b[24],
-        primary_lane: b[25],
-        ensemble_k: b[26],
-        tag_violation_mask: b[27],
-        active_tag_mask: b[28],
-        taint_restrict_mask: b[29],
-        state_code: b[30],
-        trigger_code: b[31],
-        headroom_q7: b[32],
-        deficit_q7: b[33],
-        conflict_q7: b[34],
-        residual_q7: b[35],
-        verified_link_count: b[36],
-        bridged_link_count: b[37],
-        latent_echo_count: b[38],
-        budget_remaining: b[39],
-        confidence_q7: b[40],
-        action_clearance_count: b[41],
-        commit_clearance_count: b[42],
+        parent_delta_epochs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        source_port_mask: u16::from_le_bytes([b[12], b[13]]),
+        selected_port_mask: u16::from_le_bytes([b[14], b[15]]),
+        dropped_port_mask: u16::from_le_bytes([b[16], b[17]]),
+        vetoed_clause_mask: u16::from_le_bytes([b[18], b[19]]),
+        egress_blocked_mask: u16::from_le_bytes([b[20], b[21]]),
+        pressure_q15: u16::from_le_bytes([b[22], b[23]]),
+        pressure_delta_q15: i16::from_le_bytes([b[24], b[25]]),
+        pulse_flags: u16::from_le_bytes([b[26], b[27]]),
+        tension_port_mask: u16::from_le_bytes([b[28], b[29]]),
+        domain_tag: u16::from_le_bytes([b[30], b[31]]),
+        active_lane_mask: b[32],
+        primary_lane: b[33],
+        ensemble_k: b[34],
+        tag_violation_mask: b[35],
+        active_tag_mask: b[36],
+        taint_restrict_mask: b[37],
+        state_code: b[38],
+        trigger_code: b[39],
+        headroom_q7: b[40],
+        deficit_q7: b[41],
+        conflict_q7: b[42],
+        residual_q7: b[43],
+        verified_link_count: b[44],
+        bridged_link_count: b[45],
+        latent_echo_count: b[46],
+        budget_remaining: b[47],
+        confidence_q7: b[48],
+        tension_q7: b[49],
+        tension_kind: b[50],
+        ensemble_spread_q7: b[51],
         reserved,
     };
     if !pulse.validate_invariants() {
@@ -717,10 +727,10 @@ fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
             out.push(r.policy_tag.raw());
             out.push(r.restrict_mask);
             out.push(r.energy_q7);
-            out.push(r.reserved);
+            out.push(r.temporal_kind);
             out.extend_from_slice(&r.source_sig.to_le_bytes());
-            out.extend_from_slice(&encode_energy_trace(&entry.trace));
-            out.extend_from_slice(&entry.born_epoch.to_le_bytes());
+            out.extend_from_slice(&encode_energy_trace(&entry.vessel.trace));
+            out.extend_from_slice(&entry.vessel.born_epoch.to_le_bytes());
         }
     }
     out
@@ -756,7 +766,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
             policy_tag: PolicyTag::new(sl[14]),
             restrict_mask: sl[15],
             energy_q7: sl[16],
-            reserved: sl[17],
+            temporal_kind: sl[17],
             source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
         };
         let trace = decode_energy_trace(&sl[22..26]);
@@ -804,7 +814,7 @@ mod tests {
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
             restrict_mask: RESTRICT_EPHEMERAL,
             energy_q7: 40,
-            reserved: 0,
+            temporal_kind: 0,
             source_sig: 0x1122_3344,
         })
         .unwrap();
@@ -823,5 +833,82 @@ mod tests {
             matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate horizon slot index")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn lmnkl_v2_roundtrips_new_pulse_and_temporal_kind_and_rejects_v1() {
+        use liminika_core::BoundBank;
+        use liminika_kernel::PhysicalBoundSpec;
+        use liminika_liminal::{
+            PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT, PULSE_FLAG_TIMELESS_DOMAIN,
+            TEMPORAL_KIND_TIMELESS, TENSION_KIND_INTER_TIMELESS,
+        };
+
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = LogicalEpoch::new(7);
+        pulse.locality_sig = 0x1234_5678;
+        pulse.parent_delta_epochs = 13;
+        pulse.tension_port_mask = 0b0110;
+        pulse.domain_tag = 0x0042;
+        pulse.pulse_flags =
+            PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_CROSS_KIND_TENSION | PULSE_FLAG_ENSEMBLE_SPLIT;
+        pulse.tension_q7 = 88;
+        pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
+        pulse.ensemble_spread_q7 = 48;
+        assert!(pulse.validate_invariants());
+
+        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let tl_face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
+            domain_id: 2,
+            polarity: SEAM_POLARITY_PREDICTED,
+            depth: 1,
+            shape,
+            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+            restrict_mask: RESTRICT_EPHEMERAL,
+            energy_q7: 50,
+            temporal_kind: TEMPORAL_KIND_TIMELESS,
+            source_sig: 0xAA_BB_CC_DD,
+        })
+        .unwrap();
+        let mut hmap = HorizonMap::<HOST_HORIZON_CAP>::empty();
+        assert!(hmap.retain_predicted(tl_face, LogicalEpoch::new(7)));
+
+        let mut kstate = KernelState::new(4_000, 0);
+        kstate.epoch_id = LogicalEpoch::new(7);
+        let bounds = [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+            PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+        ];
+        let state = DormantSpaceState {
+            meta: HostMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(7),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                topology_crc32: 0xDEAD_BEEF,
+                last_pulse: pulse,
+            },
+            kernel_state: kstate,
+            trace_bank: TraceBank::empty(),
+            bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
+            horizon_map: hmap,
+        };
+
+        let bytes = encode_lmnkl(&state, None).expect("encode v2 .lmnkl");
+        let decoded =
+            decode_lmnkl(&bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(
+            decoded.horizon_map.get(0).unwrap().face.raw().temporal_kind,
+            TEMPORAL_KIND_TIMELESS
+        );
+
+        // Legacy schema v1 container must fail closed with `UnsupportedSchema(1)`.
+        let mut legacy = state;
+        legacy.meta.schema_version = 1;
+        let v1_bytes = encode_lmnkl(&legacy, None).expect("encode v1 fixture");
+        let err =
+            decode_lmnkl(&v1_bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap_err();
+        assert_eq!(err, StateIoError::UnsupportedSchema(1));
     }
 }

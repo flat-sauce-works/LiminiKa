@@ -8,7 +8,7 @@ LiminiKa separates its domain-agnostic core runtime (`crates/`) from official mi
         +--> adapters/llm (`liminika-llm`)           # Official local LLM steering adapter
         +--> crates/{liminal,kernel,core,spec,host}  # Domain-agnostic core runtime (0 LLM, WASM-ready)
         +--> crates/store (`liminika-store`)         # Optional local .lmnkl/.lmnkp I/O & crypto
-        +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0700 C-ABI
+        +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0800 C-ABI
 ```
 
 ---
@@ -80,7 +80,7 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
 - **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0800`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---

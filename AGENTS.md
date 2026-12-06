@@ -1,6 +1,6 @@
 # LiminiKa Agent & Contributor Guide
 
-Repository map, hard invariants, and verification commands for LiminiKa (`v0.7.0`).
+Repository map, hard invariants, and verification commands for LiminiKa (`v0.8.0`).
 
 ## 1. Repository Map (3-Tier, 10-Crate Workspace)
 
@@ -23,7 +23,7 @@ Live DAG and crate inventory: [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/a
   `blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`, path guard, `.lmnkl` `LocalStateStore`, `.lmnkp`.
 - `crates/cli` (`liminika-cli`, Lv.3): `std`, `0 unsafe`, `0` direct ext, `0 LLM` (`check`/`pack`/`verify`/`inspect`/`keygen`).
 - `crates/ffi` (`liminika-ffi`, Lv.3): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`.
-  Minimal 14-fn `0x0000_0700` C-ABI strictly over `Lv.0..=Lv.2`.
+  Minimal 14-fn `0x0000_0800` C-ABI strictly over `Lv.0..=Lv.2`.
 
 ### Official Adapters, Tooling & Isolated Workspaces
 

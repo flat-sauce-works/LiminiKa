@@ -3,8 +3,8 @@
 
 /**
  * @file test_c_abi_smoke.cpp
- * @brief End-to-end C++20 ABI layout, parity, and adversarial verification for LiminiKa v0.7.0
- *        (`0x00000700`, 14 `extern "C"` exports).
+ * @brief End-to-end C++20 ABI layout, parity, and adversarial verification for LiminiKa v0.8.0
+ *        (`0x00000800`, 14 `extern "C"` exports).
  */
 
 #include <liminika/lmnk_abi.h>
@@ -18,7 +18,7 @@
 // ---------------------------------------------------------------------------
 // Compile-time layout, alignment & offsetof parity assertions (vs Rust types)
 // ---------------------------------------------------------------------------
-static_assert(LMNK_ABI_VERSION_HEX == 0x00000700U);
+static_assert(LMNK_ABI_VERSION_HEX == 0x00000800U);
 static_assert(LMNK_CPLUSPLUS >= 202002L);
 static_assert(noexcept(lmnk_abi_version_hex()));
 static_assert(sizeof(lmnk_abi_info_t) == 64U && alignof(lmnk_abi_info_t) == 8U);
@@ -28,13 +28,25 @@ static_assert(offsetof(lmnk_abi_info_t, size_horizon_map) == 52U);
 
 static_assert(sizeof(lmnk_port_observation_t) == 16U && alignof(lmnk_port_observation_t) == 4U);
 static_assert(offsetof(lmnk_port_observation_t, pressure_q15) == 4U);
-static_assert(offsetof(lmnk_port_observation_t, lacuna_code) == 6U);
-static_assert(offsetof(lmnk_port_observation_t, source_epoch_low16) == 14U);
+static_assert(offsetof(lmnk_port_observation_t, source_epoch_low16) == 6U);
+static_assert(offsetof(lmnk_port_observation_t, lacuna_code) == 8U);
+static_assert(offsetof(lmnk_port_observation_t, obs_flags) == 14U);
+static_assert(offsetof(lmnk_port_observation_t, age_epochs) == 15U);
 
 static_assert(sizeof(lmnk_boundary_pulse_t) == 64U && alignof(lmnk_boundary_pulse_t) == 64U);
-static_assert(offsetof(lmnk_boundary_pulse_t, pulse_flags) == 22U);
-static_assert(offsetof(lmnk_boundary_pulse_t, state_code) == 30U);
-static_assert(offsetof(lmnk_boundary_pulse_t, reserved) == 43U);
+static_assert(offsetof(lmnk_boundary_pulse_t, parent_delta_epochs) == 8U);
+static_assert(offsetof(lmnk_boundary_pulse_t, source_port_mask) == 12U);
+static_assert(offsetof(lmnk_boundary_pulse_t, egress_blocked_mask) == 20U);
+static_assert(offsetof(lmnk_boundary_pulse_t, pressure_q15) == 22U);
+static_assert(offsetof(lmnk_boundary_pulse_t, pulse_flags) == 26U);
+static_assert(offsetof(lmnk_boundary_pulse_t, tension_port_mask) == 28U);
+static_assert(offsetof(lmnk_boundary_pulse_t, domain_tag) == 30U);
+static_assert(offsetof(lmnk_boundary_pulse_t, active_lane_mask) == 32U);
+static_assert(offsetof(lmnk_boundary_pulse_t, state_code) == 38U);
+static_assert(offsetof(lmnk_boundary_pulse_t, tension_q7) == 49U);
+static_assert(offsetof(lmnk_boundary_pulse_t, tension_kind) == 50U);
+static_assert(offsetof(lmnk_boundary_pulse_t, ensemble_spread_q7) == 51U);
+static_assert(offsetof(lmnk_boundary_pulse_t, reserved) == 52U);
 
 static_assert(sizeof(lmnk_space_topology_t) == 216U);
 static_assert(sizeof(lmnk_kernel_state_t) == 20U);
@@ -45,6 +57,15 @@ static_assert(sizeof(lmnk_kernel_step_params_t) == 280U);
 static_assert(offsetof(lmnk_kernel_step_params_t, observations) == 12U);
 static_assert(offsetof(lmnk_kernel_step_params_t, load_sample_q15) == 268U);
 static_assert(sizeof(lmnk_kernel_step_decision_t) == 32U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, resolved_port_mask) == 4U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, lane_weights_q7) == 12U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, primary_lane) == 20U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, decision_flags) == 24U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, action_clearance_count) == 29U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, commit_clearance_count) == 30U);
+static_assert(offsetof(lmnk_kernel_step_decision_t, reserved) == 31U);
+static_assert(offsetof(lmnk_cut_face_raw_t, temporal_kind) == 15U);
+static_assert(offsetof(lmnk_seam_match_info_t, match_flags) == 11U);
 
 static_assert(sizeof(lmnk_composed_vector64_t) == 192U && alignof(lmnk_composed_vector64_t) == 64U);
 static_assert(offsetof(lmnk_composed_vector64_t, q7) == 0U);
@@ -157,7 +178,8 @@ void test_spatial_kernel() {
     dec.struct_size = static_cast<uint32_t>(sizeof(dec));
     LMNK_CHECK(lmnk_kernel_step(&topo, &policy, &state, &params, &pulse, &dec) == LMNK_OK);
     LMNK_CHECK(pulse.epoch_id == 1U);
-    LMNK_CHECK(dec.early_calm_return == 1U);
+    LMNK_CHECK((dec.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) != 0U);
+    LMNK_CHECK((dec.decision_flags & LMNK_DECISION_FLAG_BYPASS_OK) != 0U);
     LMNK_CHECK((pulse.pulse_flags & LMNK_PULSE_FLAG_CALM_RETURN) != 0U);
 
     // 2. Untrusted exterior signal on secret + egress lane triggers TAINTED_EGRESS_TRIAD veto.
@@ -322,7 +344,9 @@ void test_organs() {
                                      static_cast<uint8_t>(LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD)};
     LMNK_CHECK(lmnk_horizon_map_step(&hmap, &hp, &hr) == LMNK_OK);
     LMNK_CHECK(hr.found == 1U && hr.born_epoch == 10U && hr.active_count == 0U &&
-               hr.match_info.overlap_mask == 0x003CU);
+               hr.match_info.overlap_mask == 0x003CU &&
+               hr.match_info.link_energy_q7 == hr.remaining_energy_q7 &&
+               hr.remaining_energy_q7 < 40U);
 }
 
 void test_container() {
@@ -394,6 +418,6 @@ int main() {
     test_composer();
     test_organs();
     test_container();
-    std::printf("All LiminiKa v0.7.0 C++20 C-ABI smoke tests passed (14 exports).\n");
+    std::printf("All LiminiKa v0.8.0 C++20 C-ABI smoke tests passed (14 exports).\n");
     return 0;
 }

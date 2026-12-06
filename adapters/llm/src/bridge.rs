@@ -218,7 +218,7 @@ pub struct LlmTurnInput {
 }
 
 /// Complete observable telemetry and actuation decision emitted by [`LlmKernelBridge::process_turn`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LlmTurnOutcome {
     /// Logical epoch assigned by `Lv.1 step_kernel`.
     pub epoch_id: liminika_liminal::LogicalEpoch,

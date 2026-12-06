@@ -196,7 +196,7 @@ fn all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
             restrict_mask: RESTRICT_EPHEMERAL,
             energy_q7: 40,
-            reserved: 0,
+            temporal_kind: 0,
             source_sig: 0xAA_BB_CC_DD,
         },
         seam_policy: SeamPolicy::with_egress_triad(),

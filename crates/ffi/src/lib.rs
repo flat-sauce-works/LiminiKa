@@ -1,7 +1,7 @@
 // name: crates/ffi/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0700`) over the pure LiminiKa
+//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0800`) over the pure LiminiKa
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
@@ -34,7 +34,7 @@ pub mod container;
 pub mod kernel;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
 pub mod organs;
-/// Canonical `0x0000_0700` C-ABI constants, status codes, and zero-padding POD layouts.
+/// Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
 
 pub use self::compose::lmnk_compose_signed_slots_16x64;
@@ -45,7 +45,7 @@ pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_v
 pub use self::organs::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
 pub use self::types::*;
 
-const ABI_VERSION_CSTR: &CStr = c"0.7.0";
+const ABI_VERSION_CSTR: &CStr = c"0.8.0";
 
 /// Wraps an FFI body in `std::panic::catch_unwind`, converting any panic into
 /// [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
@@ -251,14 +251,14 @@ const fn compiled_capability_flags() -> u64 {
 // Category 1: Version Handshake & Diagnostics (4 exports)
 // ===================================================================
 
-/// Returns the packed hexadecimal ABI version (`0x0000_0700`).
+/// Returns the packed hexadecimal ABI version (`0x0000_0800`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX
 }
 
-/// Returns a static NUL-terminated UTF-8 version string (`"0.7.0"`).
+/// Returns a static NUL-terminated UTF-8 version string (`"0.8.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {

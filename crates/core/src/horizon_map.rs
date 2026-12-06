@@ -24,12 +24,25 @@
 
 #![deny(missing_docs)]
 
-use core::mem::size_of;
+use core::mem::{align_of, size_of};
 
-use liminika_kernel::{BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged};
+use liminika_kernel::{
+    BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged_with_energy,
+};
 use liminika_liminal::{Actual, LogicalEpoch, Predicted};
 
-use crate::invariants::POD_SIZE_HORIZON_ENTRY;
+use crate::invariants::{POD_SIZE_HORIZON_ENTRY, POD_SIZE_RETENTION_VESSEL, U32_BYTES};
+
+/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) concrete retention vessel holding the
+/// live decaying energy and birth epoch separately from the immutable `Predicted` [`CutFace`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionVessel {
+    /// Turn-cadence consumptive energy decay tracker (`4` bytes).
+    pub trace: EnergyTrace,
+    /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
+    pub born_epoch: LogicalEpoch,
+}
 
 /// Compact 28-byte (`#[repr(C)]`, zero implicit padding) unresolved `Predicted` hypothesis entry
 /// retained inside [`HorizonMap`].
@@ -38,10 +51,8 @@ use crate::invariants::POD_SIZE_HORIZON_ENTRY;
 pub struct HorizonEntry {
     /// Retained virtual `Predicted` [`CutFace`] descriptor (`20` bytes, `align(4)`).
     pub face: CutFace<Predicted>,
-    /// Turn-cadence consumptive energy decay tracker (`4` bytes).
-    pub trace: EnergyTrace,
-    /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
-    pub born_epoch: LogicalEpoch,
+    /// Concrete retention vessel owning the live decayed trace and birth epoch (`8` bytes).
+    pub vessel: RetentionVessel,
 }
 
 impl HorizonEntry {
@@ -64,8 +75,7 @@ impl HorizonEntry {
         }
         Some(Self {
             face,
-            trace,
-            born_epoch,
+            vessel: RetentionVessel { trace, born_epoch },
         })
     }
 }
@@ -150,10 +160,10 @@ impl<const N: usize> HorizonMap<N> {
     #[must_use]
     pub const fn restore_entry(&mut self, idx: usize, entry: HorizonEntry) -> bool {
         if idx >= N
-            || !entry.trace.is_valid()
-            || entry.trace.level_q7 == 0
-            || entry.trace.floor_q7 != 0
-            || entry.trace.level_q7 > entry.face.raw().energy_q7
+            || !entry.vessel.trace.is_valid()
+            || entry.vessel.trace.level_q7 == 0
+            || entry.vessel.trace.floor_q7 != 0
+            || entry.vessel.trace.level_q7 > entry.face.raw().energy_q7
         {
             return false;
         }
@@ -179,8 +189,10 @@ impl<const N: usize> HorizonMap<N> {
         let domain_id = face.raw().domain_id;
         let entry = HorizonEntry {
             face,
-            trace: EnergyTrace::new(energy, 0),
-            born_epoch: epoch,
+            vessel: RetentionVessel {
+                trace: EnergyTrace::new(energy, 0),
+                born_epoch: epoch,
+            },
         };
 
         // 1. Update matching `domain_id` in-place.
@@ -210,9 +222,9 @@ impl<const N: usize> HorizonMap<N> {
         let mut k = 1usize;
         while k < N {
             if let (Some(cand), Some(cur)) = (self.entries[k], self.entries[victim]) {
-                let weaker = cand.trace.level_q7 < cur.trace.level_q7
-                    || (cand.trace.level_q7 == cur.trace.level_q7
-                        && cand.born_epoch.raw() < cur.born_epoch.raw());
+                let weaker = cand.vessel.trace.level_q7 < cur.vessel.trace.level_q7
+                    || (cand.vessel.trace.level_q7 == cur.vessel.trace.level_q7
+                        && cand.vessel.born_epoch.raw() < cur.vessel.born_epoch.raw());
                 if weaker {
                     victim = k;
                 }
@@ -232,8 +244,8 @@ impl<const N: usize> HorizonMap<N> {
         let mut i = 0usize;
         while i < N {
             if let Some(mut entry) = self.entries[i] {
-                entry.trace.evaporate(decay_shift, 0);
-                if entry.trace.level_q7 == 0 {
+                entry.vessel.trace.evaporate(decay_shift, 0);
+                if entry.vessel.trace.level_q7 == 0 {
                     self.entries[i] = None;
                     reaped += 1;
                 } else {
@@ -248,6 +260,8 @@ impl<const N: usize> HorizonMap<N> {
     /// Probes all live retained `Predicted` hypotheses against a newly arrived `Actual`
     /// [`CutFace`] under `policy`.
     ///
+    /// Applies the live decayed `entry.vessel.trace.level_q7` into [`match_bridged_with_energy`]
+    /// so `link.info().link_energy_q7` equals `min(incoming.raw().energy_q7, remaining_energy_q7)`.
     /// Selects the highest-overlap (tie-breaking on highest remaining energy) legal cross-turn
     /// match, consumes that hypothesis from the horizon, and returns [`HorizonMatch`] carrying
     /// strictly [`SeamLink<BridgedLink>`].
@@ -267,17 +281,22 @@ impl<const N: usize> HorizonMap<N> {
         let mut i = 0usize;
         while i < N {
             if let Some(entry) = self.entries[i]
-                && entry.trace.level_q7 > 0
-                && let Some(link) = match_bridged(incoming, &entry.face, policy)
+                && entry.vessel.trace.level_q7 > 0
+                && let Some(link) = match_bridged_with_energy(
+                    incoming,
+                    &entry.face,
+                    entry.vessel.trace.level_q7,
+                    policy,
+                )
             {
                 let ov = link.info().overlap_bits;
-                let en = entry.trace.level_q7;
+                let en = entry.vessel.trace.level_q7;
                 if best_idx == N || ov > best_overlap || (ov == best_overlap && en > best_energy) {
                     best_idx = i;
                     best_link = Some(link);
                     best_overlap = ov;
                     best_energy = en;
-                    best_born = entry.born_epoch;
+                    best_born = entry.vessel.born_epoch;
                 }
             }
             i += 1;
@@ -296,7 +315,10 @@ impl<const N: usize> HorizonMap<N> {
 }
 
 const _: () = {
+    assert!(size_of::<RetentionVessel>() == POD_SIZE_RETENTION_VESSEL);
+    assert!(align_of::<RetentionVessel>() == U32_BYTES);
     assert!(size_of::<HorizonEntry>() == POD_SIZE_HORIZON_ENTRY);
+    assert!(align_of::<HorizonEntry>() == U32_BYTES);
 };
 
 #[cfg(test)]
@@ -355,32 +377,49 @@ mod tests {
         assert_eq!(live.tick_decay(2), 0);
         assert_eq!(live.tick_decay(2), 0);
         let snap = *live.get(0).unwrap();
-        assert!(snap.trace.level_q7 < snap.face.raw().energy_q7);
+        assert!(snap.vessel.trace.level_q7 < snap.face.raw().energy_q7);
 
         let rebuilt_face = CutFace::<Predicted>::from_raw_verified(snap.face.into_raw()).unwrap();
-        let rebuilt_entry =
-            HorizonEntry::from_verified_parts(rebuilt_face, snap.trace, snap.born_epoch).unwrap();
+        let rebuilt_entry = HorizonEntry::from_verified_parts(
+            rebuilt_face,
+            snap.vessel.trace,
+            snap.vessel.born_epoch,
+        )
+        .unwrap();
 
         let mut restored: HorizonMap<4> = HorizonMap::empty();
         assert!(restored.restore_entry(0, rebuilt_entry));
         assert_eq!(restored, live);
 
-        // Both decay identically and produce identical BridgedLink matches.
+        // Both decay identically and produce identical BridgedLink matches whose `link_energy_q7`
+        // reflects the decayed vessel level rather than stale `face.raw().energy_q7`.
         assert_eq!(live.tick_decay(2), restored.tick_decay(2));
+        let decayed_q7 = live.get(0).unwrap().vessel.trace.level_q7;
+        assert!(decayed_q7 < pred.raw().energy_q7);
         let anchor =
             CutFace::actual(9, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
-        assert_eq!(
-            live.probe_actual(&anchor, &policy),
-            restored.probe_actual(&anchor, &policy)
-        );
+        let live_hit = live.probe_actual(&anchor, &policy).unwrap();
+        let rest_hit = restored.probe_actual(&anchor, &policy).unwrap();
+        assert_eq!(live_hit, rest_hit);
+        assert_eq!(live_hit.remaining_energy_q7, decayed_q7);
+        assert_eq!(live_hit.link.info().link_energy_q7, decayed_q7);
 
         // Tampered energy exceeding face energy or non-zero floor fails closed.
         let mut inflated = snap;
-        inflated.trace.level_q7 = inflated.face.raw().energy_q7 + 1;
+        inflated.vessel.trace.level_q7 = inflated.face.raw().energy_q7 + 1;
         assert!(!restored.restore_entry(0, inflated));
         let mut floored = snap;
-        floored.trace.floor_q7 = 1;
+        floored.vessel.trace.floor_q7 = 1;
         assert!(!restored.restore_entry(0, floored));
         assert!(!restored.restore_entry(4, snap));
+    }
+
+    #[test]
+    fn retention_vessel_and_horizon_entry_offsets_match_abi() {
+        use core::mem::offset_of;
+        assert_eq!(offset_of!(RetentionVessel, trace), 0);
+        assert_eq!(offset_of!(RetentionVessel, born_epoch), 4);
+        assert_eq!(offset_of!(HorizonEntry, face), 0);
+        assert_eq!(offset_of!(HorizonEntry, vessel), 20);
     }
 }
