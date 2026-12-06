@@ -66,6 +66,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
 cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
 cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets --features cuda -- -D warnings
+cargo xtask --check-unix  # Linux x86_64-unknown-linux-gnu cross-target Clippy
 
 # Clean rustdoc with warnings denied
 rm -rf target/doc
@@ -166,6 +167,6 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
-- **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (`cargo deny check licenses bans sources` + copyleft keyword scan).
+- **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `tests/fixtures/`, `cargo deny check licenses bans sources`, and copyleft keyword scan).
 - **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, 10-crate + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval`), `miri` (4 crates), `msrv-check` (`1.100.0`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `ARCHITECTURE_MAP.md` refresh committing directly for same-repo branches or uploading an `autofix.patch` artifact for external forks.

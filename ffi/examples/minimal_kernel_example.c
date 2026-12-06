@@ -5,12 +5,13 @@
  * @file minimal_kernel_example.c
  * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.7.0 (`0x00000700`) C-ABI.
  *
- * Demonstrates zero-allocation caller-owned POD execution across handshake, spatial kernel
- * arbitration, 16x64 signed vector composition, and `LMNK` `0x00000700` binary container I/O.
+ * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, topology
+ * validation, spatial kernel arbitration, and `LMNK` `0x00000700` binary container I/O.
  */
 
 #include <liminika/lmnk_abi.h>
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,7 +19,7 @@ int main(void) {
     /* 1. Two-step ABI handshake */
     const uint32_t ver_hex = lmnk_abi_version_hex();
     if (ver_hex != LMNK_ABI_VERSION_HEX) {
-        fprintf(stderr, "ABI version mismatch: got 0x%08x\n", ver_hex);
+        fprintf(stderr, "ABI version mismatch: got 0x%08" PRIx32 "\n", ver_hex);
         return 1;
     }
 
@@ -136,7 +137,7 @@ int main(void) {
         return 7;
     }
 
-    printf("LiminiKa C-ABI v%s example passed (epoch=%u, calm=%u, container=%zu B).\n",
+    printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", calm=%u, container=%zu B).\n",
            lmnk_abi_version_string(), pulse.epoch_id, (unsigned)decision.early_calm_return,
            written);
     return 0;

@@ -19,6 +19,8 @@
 // Compile-time layout, alignment & offsetof parity assertions (vs Rust types)
 // ---------------------------------------------------------------------------
 static_assert(LMNK_ABI_VERSION_HEX == 0x00000700U);
+static_assert(LMNK_CPLUSPLUS >= 202002L);
+static_assert(noexcept(lmnk_abi_version_hex()));
 static_assert(sizeof(lmnk_abi_info_t) == 64U && alignof(lmnk_abi_info_t) == 8U);
 static_assert(offsetof(lmnk_abi_info_t, capability_flags) == 8U);
 static_assert(offsetof(lmnk_abi_info_t, size_port_observation) == 24U);

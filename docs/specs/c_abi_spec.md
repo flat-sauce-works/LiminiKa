@@ -6,7 +6,7 @@
 
 Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/):
 
-- [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGNAS` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
+- [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGN_MEMBER` / `LMNK_ALIGNAS` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
 - [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 15 status codes, structural capacities, flags, zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `crates/ffi/src/types.rs` 1:1.
 - [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **14** exported `lmnk_*` C-ABI functions.
 

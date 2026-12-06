@@ -21,6 +21,19 @@
 #endif
 
 /* -------------------------------------------------------------------------- */
+/* C++ standard version detection (handles MSVC without /Zc:__cplusplus)      */
+/* -------------------------------------------------------------------------- */
+#if defined(__cplusplus)
+    #if defined(_MSVC_LANG) && _MSVC_LANG > __cplusplus
+        #define LMNK_CPLUSPLUS _MSVC_LANG
+    #else
+        #define LMNK_CPLUSPLUS __cplusplus
+    #endif
+#else
+    #define LMNK_CPLUSPLUS 0L
+#endif
+
+/* -------------------------------------------------------------------------- */
 /* C++ linkage guard                                                          */
 /* -------------------------------------------------------------------------- */
 #ifdef __cplusplus
@@ -88,7 +101,7 @@
 #endif
 
 #if defined(_WIN32) && defined(_MSC_VER) && !defined(_M_X64) && !defined(_M_ARM64)
-    #define LMNK_CALL __stdcall
+    #define LMNK_CALL __cdecl
 #else
     #define LMNK_CALL
 #endif
@@ -153,7 +166,7 @@
     #define LMNK_UNLIKELY(x) (x)
 #endif
 
-#if defined(__cplusplus) && __cplusplus >= 201703L
+#if LMNK_CPLUSPLUS >= 201703L
     #define LMNK_NODISCARD [[nodiscard]]
 #elif defined(__GNUC__) || defined(__clang__)
     #define LMNK_NODISCARD __attribute__((warn_unused_result))
@@ -163,7 +176,7 @@
     #define LMNK_NODISCARD
 #endif
 
-#if defined(__cplusplus) && __cplusplus >= 201103L
+#if LMNK_CPLUSPLUS >= 201103L
     #define LMNK_NOEXCEPT noexcept
 #else
     #define LMNK_NOEXCEPT
@@ -172,19 +185,22 @@
 /* -------------------------------------------------------------------------- */
 /* Cacheline / SIMD alignment macros (C11, C++11/20, MSVC, GCC, Clang)        */
 /* -------------------------------------------------------------------------- */
-#if defined(__cplusplus) && __cplusplus >= 201103L
+#if LMNK_CPLUSPLUS >= 201103L
     #define LMNK_ALIGN_PREFIX(n) alignas(n)
     #define LMNK_ALIGN_SUFFIX(n)
+    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNAS(n) alignas(n)
     #define LMNK_ALIGNOF(type) alignof(type)
 #elif defined(_MSC_VER)
     #define LMNK_ALIGN_PREFIX(n) __declspec(align(n))
     #define LMNK_ALIGN_SUFFIX(n)
+    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNAS(n) __declspec(align(n))
     #define LMNK_ALIGNOF(type) __alignof(type)
 #elif defined(__GNUC__) || defined(__clang__)
     #define LMNK_ALIGN_PREFIX(n)
     #define LMNK_ALIGN_SUFFIX(n) __attribute__((aligned(n)))
+    #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNAS(n) __attribute__((aligned(n)))
     #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
         #define LMNK_ALIGNOF(type) _Alignof(type)
@@ -194,28 +210,30 @@
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
     #define LMNK_ALIGN_PREFIX(n)
     #define LMNK_ALIGN_SUFFIX(n)
+    #define LMNK_ALIGN_MEMBER(n) _Alignas(n)
     #define LMNK_ALIGNAS(n) _Alignas(n)
     #define LMNK_ALIGNOF(type) _Alignof(type)
 #else
-    #define LMNK_ALIGN_PREFIX(n)
-    #define LMNK_ALIGN_SUFFIX(n)
-    #define LMNK_ALIGNAS(n)
-    #define LMNK_ALIGNOF(type) sizeof(type)
+    #error "LiminiKa C-ABI requires C++11+, ISO C11+, MSVC, GCC, or Clang for alignment support."
 #endif
 
 /* -------------------------------------------------------------------------- */
 /* Compile-time layout assertions                                             */
 /* -------------------------------------------------------------------------- */
-#if defined(__cplusplus) && __cplusplus >= 201103L
+#define LMNK_CONCAT_IMPL(a, b) a##b
+#define LMNK_CONCAT(a, b) LMNK_CONCAT_IMPL(a, b)
+
+#if LMNK_CPLUSPLUS >= 201103L
     #define LMNK_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
     #define LMNK_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #elif defined(__GNUC__) || defined(__clang__)
-    #define LMNK_STATIC_ASSERT(cond, msg) \
-        typedef char lmnk_static_assert_##__LINE__[(cond) ? 1 : -1] __attribute__((unused))
+    #define LMNK_STATIC_ASSERT(cond, msg)                                        \
+        typedef char LMNK_CONCAT(lmnk_static_assert_, __LINE__)[(cond) ? 1 : -1] \
+            __attribute__((unused))
 #else
     #define LMNK_STATIC_ASSERT(cond, msg) \
-        typedef char lmnk_static_assert_##__LINE__[(cond) ? 1 : -1]
+        typedef char LMNK_CONCAT(lmnk_static_assert_, __LINE__)[(cond) ? 1 : -1]
 #endif
 
 #endif /* LIMINIKA_LMNK_CONFIG_H */
