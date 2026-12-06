@@ -1,14 +1,14 @@
 // name: crates/kernel/src/imprint.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Ephemeral contact boundary imprinting ([`ContactLens`], [`UnmarkedResident`],
-//! [`imprint_resident`], [`imprint_contacts`]) with zero global semantic dictionaries and zero
-//! empirical cutoff knobs.
+//! Ephemeral boundary channel projection ([`ContactLens`], [`UnmarkedResident`],
+//! [`imprint_resident`], [`imprint_contacts`]) with zero global semantic dictionaries and no
+//! empirical cutoff thresholds.
 //!
-//! Dormant residents remain [`liminika_liminal::Indivisible`] carrying only their static
-//! [`PortSpec`] and current [`liminika_liminal::PortObservation`]. On contact, a visitor's
-//! [`ContactLens`] stamps local channel bits using a single `> 0` excess criterion and 4x8-bit
-//! `locality_sig` band matching onto a stack [`CutPool`].
+//! Dormant residents remain wrapped in [`liminika_liminal::Indivisible`], carrying only their
+//! static [`PortSpec`] and latest [`liminika_liminal::PortObservation`]. During evaluation,
+//! [`ContactLens`] stamps local channel bits using a single `> 0` baseline-subtracted excess
+//! criterion and 4x8-bit `locality_sig` band matching into a stack [`CutPool`].
 //!
 //! # Compile-Time Unmarked Isolation
 //!
@@ -63,7 +63,7 @@ pub struct ResidentWindow {
     pub obs: PortObservation,
 }
 
-/// Dormant resident wrapped as pre-contact [`Indivisible<ResidentWindow>`].
+/// Dormant resident wrapped as an unvalidated [`Indivisible<ResidentWindow>`].
 pub type UnmarkedResident = Indivisible<ResidentWindow>;
 
 /// Wraps a dormant port window into [`UnmarkedResident`].
@@ -82,11 +82,11 @@ pub const fn unmarked_resident(
     })
 }
 
-/// Zero-knob 16-byte (`#[repr(C, align(4))]`, zero implicit padding) visitor contact lens.
+/// Parameter-free 16-byte (`#[repr(C, align(4))]`, zero implicit padding) channel selector.
 ///
 /// Carries strictly structural matching masks and 4x8-bit `locality_sig` band selectors; all
-/// numeric observations are evaluated against the single externally tare-subtracted `> 0` excess
-/// criterion.
+/// numeric observations are evaluated against the single externally baseline-subtracted `> 0`
+/// excess criterion.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContactLens {
@@ -136,7 +136,7 @@ impl ContactLens {
     }
 }
 
-/// Polarity-preserving result of pressing a [`ContactLens`] onto one [`UnmarkedResident`].
+/// Polarity-preserving result of applying a [`ContactLens`] to one [`UnmarkedResident`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImprintedCut {
     /// Confirmed physical observation (`Actual` polarity).
@@ -145,8 +145,8 @@ pub enum ImprintedCut {
     Predicted(CutFace<Predicted>),
 }
 
-/// Computes local 16-bit contact channel mask from `(spec, obs)` under `lens` using the single
-/// tare-subtracted `> 0` excess criterion and 4x8-bit `locality_sig` band matching.
+/// Computes local 16-bit channel mask from `(spec, obs)` under `lens` using the single
+/// baseline-subtracted `> 0` excess criterion and 4x8-bit `locality_sig` band matching.
 #[inline]
 #[must_use]
 pub const fn stamp_contact_channels(
@@ -219,7 +219,7 @@ pub const fn stamp_contact_channels(
     bits & lens.channel_mask
 }
 
-/// Presses `lens` onto one [`UnmarkedResident`], producing an ephemeral [`ImprintedCut`].
+/// Applies `lens` to one [`UnmarkedResident`], producing an ephemeral [`ImprintedCut`].
 ///
 /// **Safety Invariant #2 (Guard 1)**: Live `POLICY_TAG_EGRESS_SINK` residents are physical
 /// actuators and are NEVER downgraded into `Predicted` polarity.

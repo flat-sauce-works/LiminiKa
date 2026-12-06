@@ -5,7 +5,8 @@
 //!
 //! Features:
 //! - Zero-round-trip GPU-native RoPE steering (`GpuSteer`) with CPU/GPU numerical parity proof
-//! - Shader-cache style `.lmnkc` prebake (`Lv.2` 64 B-aligned CRC32 container; cold bake vs `< 1 ms`
+//! - Disposable compiled `.lmnkc` prebake (`Lv.2` 64 B-aligned CRC32 container; cold bake vs
+//!   `< 1 ms`
 //!   warm load, default path `<repo>/target/v07_prebake_cache.lmnkc`, zero working-tree dirt)
 //! - 3-turn continuous dialogue drama + `TAINTED_EGRESS_TRIAD` security trap (zero keyword branches)
 //! - `--audit`: 16-slot multi-memory SimHash collision audit + continuous-turn bridge check
@@ -322,7 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = model.forward_step(&[1], 0, None, 0)?;
     model.clear_kv_cache();
 
-    // Stage 0: Shader-cache style `.lmnkc` prebake (cold bake or `< 1 ms` warm load).
+    // Stage 0: Disposable compiled `.lmnkc` prebake (cold bake or `< 1 ms` warm load).
     let (artifact, _cache_hit) = load_or_bake_prebake(
         &model,
         &tokenizer,

@@ -60,7 +60,7 @@ pub const LMNKP_ALIGN_EXTRA_HEADER_ID: u16 = 0x4C4D;
 /// Canonical `.lmnkp` JSON metadata manifest entry name.
 pub const LMNKP_ENTRY_MANIFEST: &str = "manifest.json";
 
-/// Canonical `.lmnkp` portable zero-knob `.lmnk` specification source entry name.
+/// Canonical `.lmnkp` portable structure-only `.lmnk` specification source entry name.
 pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 
 /// Extensible `Lv.2` section kind (`0x0110`) wrapping an immutable resource payload inside an
@@ -203,11 +203,11 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
     })
 }
 
-/// Enforces the **triple hard-reject** border wall on every `.lmnkp` entry (both on pack and load):
-/// 1. Extension wall: rejects any `.lmnkl` entry name (case-insensitive).
-/// 2. Binary content wall: inspects every entry bearing `"LMNK"` magic regardless of filename,
+/// Enforces the **three-stage validation check** on every `.lmnkp` entry (both on pack and load):
+/// 1. Extension check: rejects any `.lmnkl` entry name (case-insensitive).
+/// 2. Binary flag check: inspects every entry bearing `"LMNK"` magic regardless of filename,
 ///    rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
-/// 3. Source spec wall: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
+/// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
 fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
     let lower = name.to_ascii_lowercase();
@@ -347,7 +347,7 @@ impl LmnkPackageBuilder {
     /// starts at an exact multiple of `64` bytes from byte `0` of the `.lmnkp` archive.
     ///
     /// # Errors
-    /// Returns [`LmnkPackageError`] on invalid/duplicate names, capacity overflow, or border-wall
+    /// Returns [`LmnkPackageError`] on invalid/duplicate names, capacity overflow, or validation-gate
     /// rejection (`.lmnkl`, `CONTAINER_FLAG_LOCAL`, or `.lmnk` `local_only`/`ephemeral`).
     pub fn add_entry(
         &mut self,
@@ -773,7 +773,7 @@ pub struct VerifiedPackage {
     pub archive: LmnkPackageOwned,
     /// Cryptographic digest and Ed25519 verification report.
     pub integrity: IntegrityReport,
-    /// Parsed and validated portable zero-knob `.lmnk` document from `source.lmnk`.
+    /// Parsed and validated portable structure-only `.lmnk` document from `source.lmnk`.
     pub document: SpecDocument,
 }
 
@@ -987,13 +987,14 @@ pub fn pack_lmnk_to_lmnkp(
 }
 
 /// Verifies an untrusted `.lmnkp` byte buffer fail-closed:
-/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and triple hard-reject wall.
+/// 1. Validates PKZIP Store-only framing, CRC32, spans, path guard, and three-stage validation.
 /// 2. Verifies archive-wide SHA-256 or BLAKE3 digest + Ed25519 signature under `policy`.
 /// 3. Parses `source.lmnk`, confirms every declared `resource` has a 64B-aligned verified
 ///    `CONTAINER_FLAG_IMMUTABLE` container whose inner payload matches its declared digest.
 ///
 /// # Errors
-/// Returns [`LmnkPackageError`] on any framing, border-wall, integrity, resource, or `.lmnk` spec failure.
+/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk`
+/// spec failure.
 pub fn verify_lmnkp(
     bytes: Vec<u8>,
     policy: &IntegrityPolicy,
@@ -1305,7 +1306,7 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
             });
         }
 
-        // Triple hard-reject border wall on every entry during load.
+        // Three-stage validation check on every entry during load.
         validate_portable_package_entry(&name, payload)?;
 
         spans.push((lfh_offset, data_end));

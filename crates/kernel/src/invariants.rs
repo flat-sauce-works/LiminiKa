@@ -22,7 +22,7 @@ pub const MAX_LANES: usize = 8;
 /// Maximum simultaneous ensemble width (`4` lanes = half of `MAX_LANES`, exact cache packing).
 pub const MAX_ENSEMBLE_K: u8 = 4;
 
-/// Maximum extra synthesized or residual cut faces alongside the `MAX_PORTS` port slots (`4`).
+/// Maximum extra synthesized or residual descriptors alongside the `MAX_PORTS` port slots (`4`).
 pub const MAX_AUX_SEAMS: usize = 4;
 
 /// Fixed stack capacity of [`crate::seam::CutPool`] (`MAX_PORTS + MAX_AUX_SEAMS = 20`).
@@ -37,7 +37,7 @@ pub const NO_LANE_SELECTED: u8 = 0xFF;
 /// Reserved synthetic domain identifier for an emitted residual energy trace (`0x00FF`).
 pub const RESIDUAL_DOMAIN_ID: u16 = 0x00FF;
 
-/// High-bit tag applied to synthesized `LatentEcho` cut faces so they never alias physical ports.
+/// High-bit tag applied to synthesized `LatentEcho` descriptors so they never alias physical ports.
 pub const SYNTH_DOMAIN_BIT: u16 = 1 << 15;
 
 /// Discrete safety invariant: minimum overlapping channel bits required for a seam coupling (`2`,
@@ -175,7 +175,7 @@ pub const BUDGET_FLAG_EXHAUSTED: u8 = 1 << 0;
 /// Local imprint bit `0`: resident is observed (`Interior | Exterior`, `0x0001`).
 pub const IMPRINT_OBSERVED: u16 = 1 << 0;
 
-/// Local imprint bit `1`: resident reads inside the self deadband (`Lacuna::Interior`, `0x0002`).
+/// Local imprint bit `1`: resident reads inside the interior deadband (`Lacuna::Interior`, `0x0002`).
 pub const IMPRINT_INTERIOR: u16 = 1 << 1;
 
 /// Local imprint bit `2`: resident is exterior difference (`Lacuna::Exterior`, `0x0004`).

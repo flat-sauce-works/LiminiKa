@@ -1,7 +1,7 @@
 // name: crates/spec/src/parser.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency deterministic recursive-descent lexer and parser for universal zero-knob
+//! Zero-dependency deterministic recursive-descent lexer and parser for universal structure-only
 //! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
 
 use std::fmt;
@@ -33,7 +33,7 @@ pub const LMNK_SPEC_MAX_LANES_PER_SPACE: usize = 8;
 pub enum SpecErrorKind {
     /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).
     LimitExceeded,
-    /// Lexical error (control character, unterminated string, invalid integer, floating-point knob).
+    /// Lexical error (control character, unterminated string, invalid integer, floating-point literal).
     LexError,
     /// Grammar or unexpected lexeme error.
     SyntaxError,

@@ -229,10 +229,10 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 
 /// Scenario C: Multi-sensor weak signal corroboration domain.
 ///
-/// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) sharpen into a common cut
-/// face via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated reference
-/// anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while `Commit`
-/// remains refused due to `UNTRUSTED_IN`.
+/// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) refine into a common
+/// [`CutFace`] via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated
+/// reference anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while
+/// `Commit` remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let policy = SeamPolicy::with_egress_triad();
@@ -271,13 +271,13 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
         panic!("expected Predicted vibration sensor cut");
     };
 
-    // Step 1: Predicted x Predicted -> LatentEcho -> sharpened Predicted synthesis.
+    // Step 1: Predicted x Predicted -> LatentEcho -> refined Predicted synthesis.
     let echo = match_latent_echo(&pred_t, &pred_v, &policy).unwrap();
     assert!(echo.info().overlap_bits >= MIN_OVERLAP_BITS);
     let sharpened = echo.synthesize_predicted(&mut budget, 2).unwrap();
     assert!(sharpened.raw().shape.channel_mask == echo.info().overlap_mask);
 
-    // Step 2: Calibrated Actual reference anchor (port 2) bridges against the sharpened Predicted cut.
+    // Step 2: Calibrated Actual reference anchor (port 2) bridges against the refined Predicted descriptor.
     let anchor = CutFace::actual(
         2,
         CutShape::new(sharpened.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),

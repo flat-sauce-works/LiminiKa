@@ -1,7 +1,7 @@
 // name: crates/spec/src/ast.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-knob declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
+//! Structure-only declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
 //! `#![forbid(unsafe_code)]`).
 //!
 //! Declares strictly structural elements:
@@ -12,7 +12,7 @@
 //!   `evaporation_unit_sec`).
 //! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
-//! Zero floating-point weights, zero empirical tuning knobs, and zero domain-specific jargon
+//! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
 //! appear anywhere in this AST.
 
 use std::collections::BTreeSet;
@@ -250,7 +250,7 @@ pub enum ParentPortRef {
     Slot(u8),
 }
 
-/// Declarative zero-knob space node inside a `.lmnk` document.
+/// Declarative structure-only space node inside a `.lmnk` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
@@ -287,7 +287,7 @@ pub struct SpaceDecl {
     pub span: Span,
 }
 
-/// Validated zero-knob `.lmnk` blueprint document (flattened pre-order space list + resources).
+/// Validated structure-only `.lmnk` blueprint document (flattened pre-order space list + resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecDocument {
     /// Top-level immutable resource references.

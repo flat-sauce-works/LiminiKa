@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Strict zero-heap-allocation proof (`C_alloc == 0`, `alloc_bytes == 0`) across the full
-//! `Lv.1 kernel -> Lv.2 core` data-plane + 3-organ pipeline using a thread-local RAII guard
+//! `Lv.1 kernel -> Lv.2 core` data-plane + 3-bank pipeline using a thread-local RAII guard
 //! (immune to parallel `libtest` harness threads), plus reproducible Release latency probe
 //! (run with `--release -- --ignored --nocapture`).
 
@@ -262,7 +262,7 @@ fn release_lv2_core_latency_probe() {
     }
     let e2e_ns = (t_e2e.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 3. Three macro organs step (BoundBank<3> + TraceBank<8> + HorizonMap<8>).
+    // 3. Three fixed-capacity state banks step (BoundBank<3> + TraceBank<8> + HorizonMap<8>).
     let mut bbank = BoundBank::new(
         [
             PhysicalBoundSpec::new(24_000, 2_000, 2, 12, 32),

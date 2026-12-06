@@ -46,7 +46,7 @@ pub const EXT_BLUEPRINT: &str = "lmnk";
 pub const EXT_LOCAL_STATE: &str = "lmnkl";
 /// Universal 4-extension model: local disposable executor cache extension (`"lmnkc"`).
 pub const EXT_CACHE: &str = "lmnkc";
-/// Universal 4-extension model: portable border-checked package extension (`"lmnkp"`).
+/// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
 pub const EXT_PACKAGE: &str = "lmnkp";
 
 pub use self::atlas::*;

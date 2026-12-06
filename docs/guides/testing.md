@@ -113,7 +113,7 @@ MIRIFLAGS="-Zmiri-symbolic-alignment-check -Zmiri-strict-provenance" \
   cargo +nightly-2026-11-20 miri test --locked -p liminika-ffi --lib --tests
 ```
 
-On Windows, if the global Miri sysroot cache is read-only or locked, set `MIRI_SYSROOT` to a workspace-local `target/miri-sysroot` and run `cargo +nightly-2026-11-20 miri setup` first.
+On Windows, if the global Miri sysroot cache is read-only or locked, set `MIRI_SYSROOT` to a workspace-local `target/miri-sysroot` and run `cargo +nightly-2026-11-20 miri setup` first. When invoking from `cmd.exe`, always quote the assignment (`set "MIRI_SYSROOT=<path>"`) so a trailing space before `&&` does not cause `os error 3`.
 
 ---
 
@@ -156,8 +156,8 @@ done
 
 - `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, and canonical renderer.
 - `lmnkc_container`: Untrusted `LMNK` `0x0000_0700` binary container parsing (`ContainerView::parse`).
-- `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-organ epoch parity checks.
-- `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and triple hard-reject wall.
+- `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-section epoch parity checks.
+- `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
 
 Run on Linux/macOS with nightly `cargo-fuzz`:
 
@@ -170,3 +170,4 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 - **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `tests/fixtures/`, `cargo deny check licenses bans sources`, and copyleft keyword scan).
 - **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, 10-crate + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval`), `miri` (4 crates), `msrv-check` (`1.100.0`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `ARCHITECTURE_MAP.md` refresh committing directly for same-repo branches or uploading an `autofix.patch` artifact for external forks.
+- **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

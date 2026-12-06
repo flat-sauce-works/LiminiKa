@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Virtual-memory on-demand [`PageManager`] scaling from `16 -> 256 -> 4,096` spaces within a
-//! fixed LRU working set (`0` CPU and `0` organ residency for dormant spaces).
+//! fixed LRU working set (`0` CPU and `0` state-bank residency for dormant spaces).
 //!
 //! Only resonant subspace ports unfold within a bounded [`liminika_kernel::StepBudget`] (`2..=3`
 //! hops max), run `Lv.1 step_kernel`, update the separated [`DynamicSpaceTable`]
@@ -316,7 +316,7 @@ pub struct PageManager {
 
 impl PageManager {
     /// Builds a [`PageManager`] from an [`AtlasBlueprint`] with all spaces initially dormant
-    /// (`0` resident organs until unfolded).
+    /// (`0` resident state banks until unfolded).
     ///
     /// # Errors
     /// Returns [`PagerError`] if blueprint validation or static taint auditing fails.

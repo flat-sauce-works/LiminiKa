@@ -1,7 +1,8 @@
 // name: crates/core/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic `#![no_std]` data-plane kernels and macro organs (`liminika-core`, `Lv.2`).
+//! Domain-agnostic `#![no_std]` data-plane kernels and fixed-capacity state banks
+//! (`liminika-core`, `Lv.2`).
 //!
 //! Depends strictly on `liminika-liminal` (`Lv.0`) and `liminika-kernel` (`Lv.1`) with zero
 //! external dependencies, zero floats, zero heap allocations, and `#![forbid(unsafe_code)]`:
@@ -11,9 +12,9 @@
 //! - [`compose`]: Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and direct
 //!   `KernelDecision` bridge (`compose_from_decision`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
-//! - [`trace_bank`]: Long-term consumptive decay memory organ [`TraceBank`].
-//! - [`bound_bank`]: Multi-axis turn-cadence physical bound organ [`BoundBank`].
-//! - [`horizon_map`]: Cross-turn unresolved seam discovery organ [`HorizonMap`].
+//! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
+//! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
+//! - [`horizon_map`]: Cross-turn unresolved seam map [`HorizonMap`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -21,7 +22,7 @@
 
 /// 64-byte cache-line alignment wrapper.
 pub mod aligned;
-/// Multi-axis turn-cadence physical resource bound organ.
+/// Multi-axis turn-cadence physical resource bound bank.
 pub mod bound_bank;
 /// Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and `KernelDecision` bridge.
 pub mod compose;
@@ -31,11 +32,11 @@ pub mod container;
 pub mod crc32;
 /// Pure mathematical 16 KB Slice-by-16 CRC32 lookup table (zero executable functions).
 mod crc32_lut;
-/// Cross-turn unresolved `Predicted` seam discovery organ.
+/// Cross-turn unresolved `Predicted` seam discovery bank.
 pub mod horizon_map;
 /// Single ledger of irreducible `Lv.2` mathematical, structural, and framing invariants.
 pub mod invariants;
-/// Long-term consumptive decay memory organ.
+/// Long-term consumptive decay memory bank.
 pub mod trace_bank;
 
 pub use self::aligned::*;

@@ -1,12 +1,15 @@
 // name: crates/liminal/src/axiom.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Boundary axioms of `Lv.0`: cut [`Polarity`], the four-state [`Lacuna`] reading, the pre-contact
-//! [`Indivisible`] carrier, and graded [`Clearance`] witnesses.
+//! Core type-level boundary primitives of `Lv.0`: observation [`Polarity`] ([`Actual`] vs
+//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Indivisible`] carrier,
+//! and graded [`Clearance`] witnesses.
 //!
-//! A value starts [`Indivisible`] (before any contact). An observed [`Lacuna`] reading turns it
-//! into an [`Observed`] [`Clearance`]. Higher levels ([`Action`], [`Commit`]) require both an
-//! unforgeable clear [`crate::policy::PolicyEvalReport`] proof witness and an open gate verdict
+//! An incoming value starts wrapped in [`Indivisible`], which prevents direct borrowing or
+//! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
+//! ([`Lacuna::Interior`] or [`Lacuna::Exterior`]) yields a [`Clearance`] at level [`Observed`].
+//! Higher authority levels ([`Action`], [`Commit`]) require both an unforgeable clear
+//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict
 //! ([`Clearance::mint_verified`]), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
@@ -94,7 +97,7 @@
 //! }
 //! ```
 //!
-//! 6. A [`Predicted`] face cannot be passed where an [`Actual`] face is required (`E0308`):
+//! 6. A [`Predicted`] descriptor cannot be passed where an [`Actual`] descriptor is required (`E0308`):
 //!
 //! ```compile_fail,E0308
 //! use core::marker::PhantomData;
@@ -161,21 +164,21 @@ mod sealed {
 }
 
 // ===================================================================
-// 1. Cut Polarity (`Actual` / `Predicted`)
+// 1. Observation Polarity (`Actual` / `Predicted`)
 // ===================================================================
 
-/// Polarity marker for a cut face derived from a live physical observation.
+/// Type-level polarity marker for a descriptor derived from a live physical observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Actual;
 
-/// Polarity marker for a virtual cut face projected from a hypothesis or residual energy.
+/// Type-level polarity marker for a virtual descriptor projected from a hypothesis or residual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Predicted;
 
 impl sealed::Sealed for Actual {}
 impl sealed::Sealed for Predicted {}
 
-/// Sealed marker trait unifying the two cut polarities.
+/// Sealed marker trait unifying the two observation polarities (`Actual` and `Predicted`).
 pub trait Polarity: sealed::Sealed {
     /// Returns `true` iff this polarity is [`Actual`].
     const IS_ACTUAL: bool;
@@ -197,12 +200,12 @@ impl Polarity for Predicted {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Lacuna {
-    /// Well-defined zero-aperture non-observation.
+    /// Non-interfering absence of observation (no input signal present).
     #[default]
     Unobserved = LACUNA_CODE_UNOBSERVED,
-    /// Observed difference inside the self deadband (`delta <= eps_self`).
+    /// Observed difference inside the interior deadband (`delta <= eps_interior`).
     Interior = LACUNA_CODE_INTERIOR,
-    /// Observed difference beyond the self deadband (`delta > eps_self`).
+    /// Observed difference beyond the interior deadband (`delta > eps_interior`).
     Exterior = LACUNA_CODE_EXTERIOR,
     /// Fault or out-of-range reading requiring fail-closed isolation.
     Undefined = LACUNA_CODE_UNDEFINED,
@@ -271,7 +274,7 @@ impl Lacuna {
 }
 
 // ===================================================================
-// 3. Pre-Contact Carrier (`Indivisible`)
+// 3. Unvalidated Raw Carrier (`Indivisible`)
 // ===================================================================
 
 /// Zero-overhead carrier for an unvalidated value prior to [`Lacuna`] observation.

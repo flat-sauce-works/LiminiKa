@@ -1,7 +1,7 @@
 // name: eval/candle_eval/src/bin/full_stack_e2e/fixtures.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Fixture loaders, zero-knob `.lmnk` blueprint generators, and hierarchical `N`-space
+//! Fixture loaders, structure-only `.lmnk` blueprint generators, and hierarchical `N`-space
 //! (`1 -> 16 -> 256`) `AtlasBlueprint` builders for real-GPU full-stack E2E validation.
 
 use std::fs;
@@ -231,7 +231,7 @@ pub fn select_balanced_partition_probes(
     out
 }
 
-/// Generates a zero-knob `.lmnk` blueprint exercising:
+/// Generates a structure-only `.lmnk` blueprint exercising:
 /// - Portable multi-space paging (`domain_en_primary`, `domain_ja_primary`, `aux_a..aux_d`)
 /// - External egress space (`egress_gateway`) isolated from the `local_only` secret vault
 /// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for border rejection & isolation.

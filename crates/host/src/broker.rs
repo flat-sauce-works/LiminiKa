@@ -4,7 +4,7 @@
 //! Generic telemetry-driven pressure gradient and single-broker contention arbiter
 //! ([`ResourceBroker`], [`BrokerDomain`], [`BrokerPolicy`], [`OffloadTier`]).
 //!
-//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, zero weight knobs):
+//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, no weight parameters):
 //! - Observes anonymous `BoundBank`-compatible resource axes (`0..8`, `headroom_q7` in `0..=128`).
 //! - Arbitrates multiple competing domains through a **single broker** to prevent synchronized
 //!   oscillation or collateral eviction across disjoint resource axes (`axis_mask: u8`).
@@ -103,12 +103,12 @@ pub struct AxisReading {
     pub axis: AxisId,
     /// Remaining capacity headroom in Q0.7 (`0..=128`; `128` = full headroom, `0` = exhausted).
     pub headroom_q7: u8,
-    /// `true` when the axis has breached its upper wall or latched a fault.
+    /// `true` when the axis has breached its upper ceiling or latched a fault.
     pub wall_or_fault: bool,
 }
 
 impl AxisReading {
-    /// Constructs a reading from raw Q0.7 headroom and wall/fault state.
+    /// Constructs a reading from raw Q0.7 headroom and ceiling-breach/fault state.
     #[inline(always)]
     #[must_use]
     pub const fn new(axis: AxisId, headroom_q7: u8, wall_or_fault: bool) -> Self {
@@ -188,7 +188,7 @@ pub trait BrokerDomain {
 pub struct BrokerPolicy {
     /// Axis enters pressure when `headroom_q7 <= pressure_enter_headroom_q7` or `wall_or_fault`.
     pub pressure_enter_headroom_q7: u8,
-    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no wall/fault.
+    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no breach/fault.
     pub pressure_exit_headroom_q7: u8,
     /// Consecutive pressure ticks required before fast elastic single-slot eviction fires.
     pub evict_hold: HoldTicks,
@@ -265,7 +265,7 @@ pub struct BrokerDecision {
 }
 
 /// Single central contention arbiter coordinating arbitrary domain participants across up to `8`
-/// anonymous resource axes with zero weight knobs.
+/// anonymous resource axes with no numeric weight parameters.
 #[derive(Debug, Clone)]
 pub struct ResourceBroker {
     policy: BrokerPolicy,

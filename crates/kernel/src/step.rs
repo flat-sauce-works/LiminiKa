@@ -99,7 +99,7 @@ impl KernelState {
     }
 }
 
-/// Complete externally injected policy for one [`step_kernel`] call (zero hidden knobs).
+/// Complete externally injected policy for one [`step_kernel`] call (no hidden parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelPolicy {
     /// Turn-cadence continuous physical bound specification (externally injected).
@@ -130,7 +130,7 @@ impl KernelPolicy {
 pub struct KernelInput {
     /// Directed focal / read / write port scope for this turn.
     pub scope: ScopeFrame,
-    /// Per-port 16-byte observations (`locality_sig` + externally tare-subtracted excesses).
+    /// Per-port 16-byte observations (`locality_sig` + externally baseline-subtracted excesses).
     pub observations: [PortObservation; MAX_PORTS],
     /// Live hardware or domain load sample in Q0.15 (`0..=32768`).
     pub load_sample_q15: u16,

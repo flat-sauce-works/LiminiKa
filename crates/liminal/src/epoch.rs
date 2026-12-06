@@ -122,8 +122,8 @@ impl fmt::Display for LogicalEpoch {
     }
 }
 
-/// Low 16-bit logical epoch wire tag carried inside the 16-byte [`crate::PortObservation`] brick
-/// (`#[repr(transparent)]`, `2` bytes).
+/// Low 16-bit logical epoch wire tag carried inside the 16-byte [`crate::PortObservation`] wire
+/// unit (`#[repr(transparent)]`, `2` bytes).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct EpochLow16(u16);

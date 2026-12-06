@@ -1468,7 +1468,7 @@ mod tests {
         .expect("seal");
         assert!(verify_container_integrity(&sealed, &policy).is_ok());
 
-        // Appending trailing smuggled bytes must fail closed.
+        // Appending trailing injected bytes must fail closed.
         let mut trailing = sealed.clone();
         trailing.extend_from_slice(b"smuggled-tail");
         assert!(matches!(

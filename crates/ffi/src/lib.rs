@@ -6,7 +6,7 @@
 //!
 //! Design guarantees:
 //! - **14 `extern "C"` exports** covering handshake, single-path spatial kernel, 16x64 signed
-//!   vector composition, three in-place fixed-capacity organs, and `LMNK` `0x0000_0700` binary
+//!   vector composition, three in-place fixed-capacity state banks, and `LMNK` `0x0000_0700` binary
 //!   containers.
 //! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
@@ -32,7 +32,7 @@ pub mod compose;
 pub mod container;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
-/// In-place fixed-capacity organ FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
+/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
 pub mod organs;
 /// Canonical `0x0000_0700` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;

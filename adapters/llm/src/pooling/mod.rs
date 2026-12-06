@@ -6,7 +6,7 @@
 
 /// Neutral startup prior probes and anisotropic subspace centering.
 pub mod base_prior;
-/// Non-leaking OOD null calibration envelope and Zero-Knob z-score tare quantization.
+/// Non-leaking OOD null calibration envelope and parameter-free z-score baseline quantization.
 pub mod null_calibration;
 
 pub use self::base_prior::*;

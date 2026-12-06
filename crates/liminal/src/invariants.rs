@@ -39,16 +39,17 @@ pub const Q15_UNIT: u16 = 32_768;
 pub const LOW16_MASK: u32 = 0xFFFF;
 
 // ===================================================================
-// 2. Atomic Brick Nesting (`16 B -> 64 B -> 256 B -> 1 KiB -> 4 KiB`)
+// 2. Power-of-Four Wire-Layout Hierarchy (`16 B -> 64 B -> 256 B -> 1 KiB -> 4 KiB`)
 // ===================================================================
 
 /// Fan-out between adjacent nesting levels (every level is exactly `4x` the previous one).
 pub const NESTING_FANOUT: usize = 4;
 
-/// Atomic observation brick (`PortObservation`): the smallest wire unit (`16` bytes).
+/// Smallest fixed-size observation wire unit (`PortObservation`, `16` bytes).
 pub const ATOMIC_OBSERVATION_BYTES: usize = 16;
 
-/// Atomic control frame brick (`BoundaryPulse`): one x86-64 cache line, half an ARM64 128 B line.
+/// Fixed-size control summary frame (`BoundaryPulse`, `64` bytes: one x86-64 cache line, half an
+/// ARM64 128 B line).
 pub const ATOMIC_FRAME_BYTES: usize = 64;
 
 /// One space input window (`16` port observations = `256` bytes).
@@ -83,13 +84,13 @@ const _: () = {
 // 3. Four-State Lacuna Codes & Graded Clearance Codes
 // ===================================================================
 
-/// Two-bit `Lacuna` code `0`: zero-aperture non-observation (`Unobserved`).
+/// Two-bit `Lacuna` code `0`: non-interfering absence of observation (`Unobserved`).
 pub const LACUNA_CODE_UNOBSERVED: u8 = 0;
 
-/// Two-bit `Lacuna` code `1`: observed inside the self deadband (`Interior`).
+/// Two-bit `Lacuna` code `1`: observed inside the interior deadband (`Interior`).
 pub const LACUNA_CODE_INTERIOR: u8 = 1;
 
-/// Two-bit `Lacuna` code `2`: observed beyond the self deadband (`Exterior`).
+/// Two-bit `Lacuna` code `2`: observed beyond the interior deadband (`Exterior`).
 pub const LACUNA_CODE_EXTERIOR: u8 = 2;
 
 /// Two-bit `Lacuna` code `3`: terminal undefined fault (`Undefined`).
@@ -243,10 +244,10 @@ pub const PULSE_FLAG_EXTERIOR_ALERT: u16 = 1 << 2;
 /// Pulse flag bit `3`: calm stationary early-return path completed (`0x0008`).
 pub const PULSE_FLAG_CALM_RETURN: u16 = 1 << 3;
 
-/// Pulse flag bit `4`: policy clauses or egress rail vetoed candidate wiring (`0x0010`).
+/// Pulse flag bit `4`: policy clauses or egress enforcement vetoed candidate wiring (`0x0010`).
 pub const PULSE_FLAG_POLICY_VETO: u16 = 1 << 4;
 
-/// Pulse flag bit `5`: physical resource bound wall breached or contracted (`0x0020`).
+/// Pulse flag bit `5`: physical resource ceiling breached or headroom contracted (`0x0020`).
 pub const PULSE_FLAG_BOUND_WALL: u16 = 1 << 5;
 
 /// Pulse flag bit `6`: seam resolution produced at least one coupling (`0x0040`).

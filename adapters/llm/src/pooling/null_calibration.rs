@@ -140,7 +140,8 @@ pub struct NullProbeSample {
     pub guard_margin: f32,
 }
 
-/// Out-of-sample OOD null distribution envelope providing Zero-Knob tare subtraction before
+/// Out-of-sample OOD null distribution envelope providing parameter-free baseline subtraction
+/// before
 /// quantizing LLM observations into `Lv.0 PortObservation` (16 B).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NullCalibrationEnvelope {
@@ -246,7 +247,7 @@ impl NullCalibrationEnvelope {
         })
     }
 
-    /// Computes positive tare-subtracted robust z-score for coherence above null envelope.
+    /// Computes positive baseline-subtracted robust z-score for coherence above null envelope.
     #[inline]
     #[must_use]
     pub fn coherence_excess_z(&self, coherence: f32) -> f32 {
@@ -257,7 +258,7 @@ impl NullCalibrationEnvelope {
         ((coherence - self.calibrated_min_coherence) / sigma).max(0.0)
     }
 
-    /// Computes positive tare-subtracted robust z-score for unexplained novelty above the
+    /// Computes positive baseline-subtracted robust z-score for unexplained novelty above the
     /// calibrated upper null envelope (`calibrated_max_unexplained`).
     #[inline]
     #[must_use]
@@ -269,7 +270,7 @@ impl NullCalibrationEnvelope {
         ((unexplained_ratio - self.calibrated_max_unexplained) / sigma).max(0.0)
     }
 
-    /// Computes positive tare-subtracted robust z-score for guard conflict above the calibrated
+    /// Computes positive baseline-subtracted robust z-score for guard conflict above the calibrated
     /// upper null envelope (`calibrated_max_guard_margin`).
     #[inline]
     #[must_use]
@@ -284,7 +285,7 @@ impl NullCalibrationEnvelope {
     /// Maps a non-negative z-score excess monotonically into Q0.7 (`0..=127`) via `z / (1 + z)`.
     ///
     /// Guarantees `0.0 -> 0` and any strictly positive excess maps into `1..=127` with zero
-    /// empirical cutoff knobs.
+    /// empirical cutoff thresholds.
     #[inline]
     #[must_use]
     pub fn quantize_excess_z_q7(z_excess: f32) -> u8 {

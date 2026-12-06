@@ -13,7 +13,7 @@
 //! - Model-level immutable calibration data ([`crate::prebake::PrebakeArtifact`] and
 //!   [`crate::simhash::SimHashEncoder`]) are shared behind [`std::sync::Arc`] across all
 //!   spaces running on the same model (`< 1 MiB` constant footprint even at `4,096` spaces), while
-//!   per-space state (`LlmKernelBridge` organs and `ShortTextMemory`) stays strictly isolated.
+//!   per-space state (`LlmKernelBridge` state banks and `ShortTextMemory`) stays strictly isolated.
 //! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
 //! - Focused accuracy floor (active space + immediate parent hub) is never evicted to satisfy a

@@ -117,7 +117,7 @@ impl ScopeFrame {
 pub struct PortObservation {
     /// 4x8-bit locality-preserving neighborhood signature for contact band matching.
     pub locality_sig: u32,
-    /// Externally tare-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
+    /// Externally baseline-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`).
     pub pressure_q15: u16,
     /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`).
     pub lacuna_code: u8,
@@ -125,9 +125,9 @@ pub struct PortObservation {
     pub policy_tag: u8,
     /// Upward-taintable restriction bits (`RESTRICT_UPWARD_TAINT_MASK`).
     pub restrict_mask: u8,
-    /// Externally tare-subtracted conflict excess in Q0.7 (`0..=127`).
+    /// Externally baseline-subtracted conflict excess in Q0.7 (`0..=127`).
     pub conflict_q7: u8,
-    /// Externally tare-subtracted scarcity excess in Q0.7 (`0..=128`).
+    /// Externally baseline-subtracted scarcity excess in Q0.7 (`0..=128`).
     pub deficit_q7: u8,
     /// Effective signal strength in Q0.7 (`0..=128`).
     pub confidence_q7: u8,
@@ -140,7 +140,7 @@ pub struct PortObservation {
 }
 
 impl PortObservation {
-    /// Returns an inert zero-aperture [`Lacuna::Unobserved`] observation.
+    /// Returns an inert non-interfering [`Lacuna::Unobserved`] observation.
     #[inline(always)]
     #[must_use]
     pub const fn unobserved() -> Self {

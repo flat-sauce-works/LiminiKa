@@ -1,7 +1,7 @@
 // name: crates/core/src/bound_bank.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Generic multi-axis turn-cadence physical bound organ ([`BoundBank`], [`BoundSummary`])
+//! Generic multi-axis turn-cadence physical bound bank ([`BoundBank`], [`BoundSummary`])
 //! composing `Lv.1` [`liminika_kernel::ResourceBound`] across arbitrary physical telemetry axes
 //! (`#![no_std]`, `0 alloc`, `0 float`, `0 unsafe`).
 //!

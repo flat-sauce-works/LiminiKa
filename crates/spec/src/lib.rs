@@ -1,7 +1,7 @@
 // name: crates/spec/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency, zero-knob declarative `.lmnk` boundary specification parser and structural
+//! Zero-dependency, structure-only declarative `.lmnk` boundary specification parser and structural
 //! validator (`liminika-spec`, `#![forbid(unsafe_code)]`, `0` external deps, `0` `std::fs`,
 //! WASM-compatible).
 //!
@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Zero-knob `.lmnk` declarative AST types and canonical renderer.
+/// Structure-only `.lmnk` declarative AST types and canonical renderer.
 pub mod ast;
 /// Deterministic DoS-bounded recursive-descent lexer and parser.
 pub mod parser;

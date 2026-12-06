@@ -27,7 +27,7 @@ pub mod math;
 pub mod model_adapter;
 /// Neutral base-prior centering and robust OOD null-calibration envelopes.
 pub mod pooling;
-/// Shader-cache style prebake codec (`.lmnkc`) and deterministic bake routine.
+/// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic bake routine.
 pub mod prebake;
 /// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge (`LlmSlotCache`, `LlmBrokerDomain`,
 /// `PagedLlmRuntime`) synchronizing CPU RAM LRU <-> SSD `.lmnkc` at `0 B` GPU VRAM delta.

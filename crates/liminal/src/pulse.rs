@@ -29,7 +29,7 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 ///
 /// All-zero memory represents an inert, unobserved, zero-force pulse. The final `21` bytes are
 /// reserved and must stay zero so a future continuation frame can claim them without growing the
-/// 64-byte brick.
+/// 64-byte control frame.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
@@ -41,7 +41,7 @@ pub struct BoundaryPulse {
     pub source_port_mask: u16,
     /// Final resolved safe port wiring mask.
     pub selected_port_mask: u16,
-    /// Ports dropped or vetoed by policy or confinement rails.
+    /// Ports dropped or vetoed by policy or confinement rules.
     pub dropped_port_mask: u16,
     /// Bitmask of fired `PolicyClause` entries.
     pub vetoed_clause_mask: u16,

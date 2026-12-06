@@ -181,12 +181,12 @@ pub fn encode_lmnkl(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four organs via
-/// `Lv.1`/`Lv.2` SSOT verified restore APIs.
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four state sections
+/// via `Lv.1`/`Lv.2` SSOT verified restore APIs.
 ///
 /// # Errors
 /// Returns [`StateIoError`] on CRC32/integrity failure, missing `LOCAL | SNAPSHOT` flags,
-/// `topology_crc32` mismatch, or invalid organ invariants.
+/// `topology_crc32` mismatch, or invalid state-bank invariants.
 pub fn decode_lmnkl(
     bytes: &[u8],
     expected_topology_crc32: u32,

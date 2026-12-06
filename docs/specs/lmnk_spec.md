@@ -4,7 +4,7 @@
 
 `liminika-spec` (`crates/spec`) is a zero-dependency (`0` internal deps, `0` external deps), `#![forbid(unsafe_code)]`, zero-float, zero-`std::fs`, `wasm32-unknown-unknown`-compatible recursive-descent lexer, parser, structural validator, local-subtree detacher, and canonical renderer for `.lmnk` boundary blueprints (`parse_and_validate_lmnk`).
 
-- **Zero-Knob Design**: `.lmnk` files declare strictly structural topology, roles, policy tags, confinement restrictions, content-addressed resources, and discrete space-local time granularity (`evaporation_unit_sec`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
+- **Structure-Only Design**: `.lmnk` files declare strictly structural topology, roles, policy tags, confinement restrictions, content-addressed resources, and discrete space-local time granularity (`evaporation_unit_sec`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
 - **Compilation Bridge**: `crates/store/src/spec_bridge.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_atlas`) compiles a validated `SpecDocument` into a `liminika-host::TopologyAtlas` (Kahn DAG ordering, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
 
 ---
@@ -15,7 +15,7 @@
 
 - **Line comments**: Both `// ...` and `# ...` skip to the next `\n`.
 - **Punctuation**: `{`, `}`, `=`, `|`.
-- **Identifiers**: Start with `[A-Za-z_]` followed by `[A-Za-z0-9_-]*` (max `64` bytes).
+- **Identifiers**: Start with `[A-Za-z_]` followed by `[A-Za-z0-9_]*` (max `64` bytes).
 - **Unsigned 32-bit integers**: Decimal (`0..=4294967295`) or hexadecimal (`0x...`). Negative numbers and floating-point literals (e.g., `0.85`) are rejected.
 - **Booleans**: `true` or `false`.
 - **String literals**: Single-line double-quoted `"..."` strings. Embedded newlines, NUL (`0x00`), ASCII control bytes (`< 0x20`), and DEL (`0x7F`) are rejected.

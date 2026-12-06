@@ -13,8 +13,8 @@
 //! # Compile-Time Capability Soundness
 //!
 //! Valid `Actual x Actual` links grant action and commit clearances cleanly, while `Predicted x
-//! Predicted` echoes synthesize sharpened `Predicted` cuts that must bridge against an `Actual`
-//! anchor and pass explicit verification before granting a [`liminika_liminal::Clearance`]:
+//! Predicted` echoes synthesize refined `Predicted` descriptors that must bridge against an
+//! `Actual` anchor and pass explicit verification before granting a [`liminika_liminal::Clearance`]:
 //!
 //! ```
 //! use liminika_kernel::bound::StepBudget;
@@ -116,7 +116,7 @@
 //! }
 //! ```
 //!
-//! 5. A [`liminika_liminal::Predicted`] cut face cannot enter [`match_verified`] (`E0308`):
+//! 5. A [`liminika_liminal::Predicted`] [`CutFace`] cannot enter [`match_verified`] (`E0308`):
 //!
 //! ```compile_fail,E0308
 //! use liminika_kernel::seam::{CutFace, SeamPolicy, match_verified};
@@ -179,10 +179,10 @@ const fn has_egress_conflict(info: SeamMatchInfo) -> bool {
 }
 
 // ===================================================================
-// 1. Cut Shape & Raw Cut Face (`0 alloc`, `0 float`)
+// 1. Channel Shape & Raw Descriptor (`0 alloc`, `0 float`)
 // ===================================================================
 
-/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local cut face.
+/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local [`CutFace`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CutShape {
@@ -264,8 +264,8 @@ impl CutShape {
     }
 }
 
-/// Compact 20-byte (`#[repr(C)]`, zero implicit padding) polarity-erased cut face stored in
-/// stack-allocated [`CutPool`].
+/// Compact 20-byte (`#[repr(C)]`, zero implicit padding) polarity-erased channel descriptor stored
+/// in stack-allocated [`CutPool`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CutFaceRaw {
@@ -275,9 +275,9 @@ pub struct CutFaceRaw {
     pub polarity: u8,
     /// Upward abstraction / retreat depth (`0` for direct physical observations).
     pub depth: u8,
-    /// Local 16-channel cut face geometry.
+    /// Local 16-channel bitmask geometry.
     pub shape: CutShape,
-    /// Effective 8-bit [`PolicyTag`] carried across this cut face.
+    /// Effective 8-bit [`PolicyTag`] carried by this descriptor.
     pub policy_tag: PolicyTag,
     /// Upward-taintable restriction mask (`RESTRICT_UPWARD_TAINT_MASK`).
     pub restrict_mask: u8,
@@ -339,7 +339,7 @@ impl<P: Polarity> CutFace<P> {
 }
 
 impl CutFace<Actual> {
-    /// Constructs a confirmed [`Actual`] cut face from a live observation (`energy_q7 > 0`).
+    /// Constructs a confirmed [`Actual`] [`CutFace`] from a live observation (`energy_q7 > 0`).
     #[inline(always)]
     #[must_use]
     pub const fn actual(
@@ -370,8 +370,8 @@ impl CutFace<Actual> {
         })
     }
 
-    /// Projects an [`Actual`] cut face upward into a confined [`Predicted`] cut face, consuming
-    /// `1` unit from `budget` and decaying energy by `-1 LSB` minimum.
+    /// Projects an [`Actual`] [`CutFace`] upward into a confined [`Predicted`] descriptor,
+    /// consuming `1` unit from `budget` and decaying energy by `-1 LSB` minimum.
     ///
     /// Live `POLICY_TAG_EGRESS_SINK` cuts are physical actuators and can never be projected into
     /// [`Predicted`] polarity (`returns None`).
@@ -410,10 +410,10 @@ impl CutFace<Actual> {
 
 impl CutFace<Predicted> {
     /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
-    /// [`Predicted`] cut face, consuming `1` unit from `budget`.
+    /// [`Predicted`] [`CutFace`], consuming `1` unit from `budget`.
     ///
     /// Explicitly refuses `POLICY_TAG_EGRESS_SINK` so an active egress actuator can never be
-    /// converted into a `Predicted` cut face.
+    /// converted into a `Predicted` descriptor.
     #[inline]
     #[must_use]
     pub fn from_observed_channels(
@@ -450,7 +450,7 @@ impl CutFace<Predicted> {
         })
     }
 
-    /// Stamps a confined [`Predicted`] cut face from an active [`EnergyTrace`].
+    /// Builds a confined [`Predicted`] [`CutFace`] from an active [`EnergyTrace`].
     #[inline]
     #[must_use]
     pub const fn from_energy_trace(
@@ -484,7 +484,7 @@ impl CutFace<Predicted> {
     ///
     /// Rejects non-`Predicted` polarity, zero depth, invalid [`CutShape`], live
     /// `POLICY_TAG_EGRESS_SINK`, unknown restriction bits, out-of-range energy, or non-zero
-    /// reserved bytes, and re-applies `Predicted` confinement tags and restriction rails while
+    /// reserved bytes, and re-applies `Predicted` confinement tags and restriction rules while
     /// preserving any additional taint bits carried in `raw`.
     #[inline]
     #[must_use]
@@ -567,7 +567,7 @@ impl ActionAuthorized for VerifiedLink {}
 pub trait CommitAuthorized: SeamMode {}
 impl CommitAuthorized for VerifiedLink {}
 
-/// Minimal TCAM seam policy (zero empirical cutoff knobs).
+/// Minimal TCAM seam policy (no empirical cutoff thresholds).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SeamPolicy {
@@ -594,7 +594,7 @@ impl SeamPolicy {
         eval_tag_clauses(combined_tags, &self.tag_clauses)
     }
 
-    /// Evaluates tag clauses over the combined tag union of two cut faces.
+    /// Evaluates tag clauses over the combined tag union of two descriptors.
     #[inline(always)]
     #[must_use]
     pub const fn is_vetoed(&self, combined_tags: PolicyTag) -> bool {
@@ -606,15 +606,15 @@ impl SeamPolicy {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SeamMatchInfo {
-    /// Domain identifier of the left cut face.
+    /// Domain identifier of the left descriptor.
     pub left_domain: u16,
-    /// Domain identifier of the right cut face.
+    /// Domain identifier of the right descriptor.
     pub right_domain: u16,
     /// Overlapping 16-bit channel mask (`popcnt >= MIN_OVERLAP_BITS`).
     pub overlap_mask: u16,
-    /// Combined effective [`PolicyTag`] union of both cut faces.
+    /// Combined effective [`PolicyTag`] union of both descriptors.
     pub combined_tags: PolicyTag,
-    /// Combined upward-taintable restriction bits of both cut faces.
+    /// Combined upward-taintable restriction bits of both descriptors.
     pub combined_restrict: u8,
     /// Number of overlapping channel bits.
     pub overlap_bits: u8,
@@ -624,7 +624,7 @@ pub struct SeamMatchInfo {
     pub max_depth: u8,
     /// Explicit zero-initialized reserved byte.
     pub reserved: u8,
-    /// Bitwise intersection of the two cut faces' locality signatures.
+    /// Bitwise intersection of both descriptors' locality signatures.
     pub shared_sig: u32,
 }
 
@@ -698,7 +698,7 @@ impl SeamLink<VerifiedLink> {
     }
 
     /// Grants ephemeral [`Clearance<Action, SeamMatchInfo>`] after evaluating `policy` into a
-    /// [`PolicyEvalReport`] proof witness and verifying confinement rails.
+    /// [`PolicyEvalReport`] witness and verifying confinement rules.
     #[inline]
     #[must_use]
     pub fn mint_action_clearance(
@@ -750,7 +750,7 @@ impl SeamLink<BridgedLink> {
 }
 
 impl SeamLink<LatentEcho> {
-    /// Synthesizes a sharpened [`CutFace<Predicted>`] concentrated strictly on `overlap_mask`,
+    /// Synthesizes a refined [`CutFace<Predicted>`] concentrated strictly on `overlap_mask`,
     /// bounded by `budget` and `-1 LSB` decay. Never escalates to `Actual` or grants clearances.
     #[inline]
     #[must_use]
@@ -881,10 +881,10 @@ pub const fn match_latent_echo(
 // 3. Stack-Allocated Ephemeral Cut Pool & Single-Pass Resolution
 // ===================================================================
 
-/// Fixed-capacity stack pool of ephemeral imprinted cut faces (`0 alloc`).
+/// Fixed-capacity stack pool of ephemeral [`CutFaceRaw`] descriptors (`0 alloc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CutPool {
-    /// Stored raw cut faces (`0..len` are populated).
+    /// Stored raw descriptors (`0..len` are populated).
     pub entries: [CutFaceRaw; MAX_SEAMS],
     /// Number of populated entries (`0..=MAX_SEAMS`).
     pub len: u8,
@@ -934,7 +934,7 @@ pub struct SeamResolution {
     pub action_clearances: u8,
     /// Count of `VerifiedLink` entries that legally granted `Commit` clearance.
     pub commit_clearances: u8,
-    /// Count of sharpened `Predicted` echoes synthesized within `StepBudget`.
+    /// Count of refined `Predicted` echoes synthesized within `StepBudget`.
     pub synthesized_count: u8,
 }
 
@@ -957,11 +957,12 @@ impl SeamResolution {
     }
 }
 
-/// Single-pass pairwise resolution across all imprinted cut faces in `pool` (`0 alloc`, `0 float`).
+/// Single-pass pairwise resolution across all [`CutFaceRaw`] descriptors in `pool` (`0 alloc`,
+/// `0 float`).
 ///
 /// Enforces policy clauses on every pair in a single overlap/veto pass, counts `VerifiedLink` /
 /// `BridgedLink` / `LatentEcho`, checks `Action` / `Commit` clearance eligibility on
-/// `VerifiedLink`, and synthesizes sharpened `Predicted` cuts from `LatentEcho` pairs while
+/// `VerifiedLink`, and synthesizes refined `Predicted` descriptors from `LatentEcho` pairs while
 /// `budget` has remaining units.
 #[inline]
 #[must_use]

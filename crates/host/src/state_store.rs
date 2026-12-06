@@ -52,7 +52,7 @@ pub struct HostMeta {
     pub last_pulse: BoundaryPulse,
 }
 
-/// Complete persisted four-organ dormant state for one space.
+/// Complete persisted four-section dormant state for one space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DormantSpaceState {
     /// Host metadata and dormant `BoundaryPulse`.
@@ -117,7 +117,7 @@ pub enum StateStoreError {
     EphemeralPersistDenied,
     /// Relative path failed `path_policy` or confined path guard validation.
     PathGuard(PathGuardError),
-    /// Persisted state failed integrity, topology CRC32, schema, or organ invariant checks.
+    /// Persisted state failed integrity, topology CRC32, schema, or state-bank invariant checks.
     VerificationFailed(String),
     /// Backing storage I/O error.
     Io(String),

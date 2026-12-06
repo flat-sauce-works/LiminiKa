@@ -1,7 +1,7 @@
 // name: crates/store/tests/spec_and_package.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Integration proofs for zero-knob `.lmnk` spec (`liminika-spec`), `spec_bridge`,
+//! Integration proofs for structure-only `.lmnk` spec (`liminika-spec`), `spec_bridge`,
 //! `.lmnkp` triple hard-reject packer/verifier, SHA-256 / BLAKE3 + Ed25519 integrity, and
 //! validation of all `examples/spec/*.lmnk` blueprints.
 

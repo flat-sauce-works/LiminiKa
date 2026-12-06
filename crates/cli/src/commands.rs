@@ -419,8 +419,8 @@ where
 /// Executes a parsed [`CliCommand`], writing deterministic output to `out`.
 ///
 /// # Errors
-/// Returns [`CliError`] on path guard violations, `.lmnk` spec or Atlas validation failures, package border
-/// rejections, cryptographic verification errors, or I/O failures.
+/// Returns [`CliError`] on path guard violations, `.lmnk` spec or Atlas validation failures,
+/// package validation-gate rejections, cryptographic verification errors, or I/O failures.
 pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), CliError> {
     match cmd {
         CliCommand::Help => write_usage(out),

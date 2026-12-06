@@ -9,7 +9,8 @@
 //! - [`topology`]: Flat 16-port / 8-lane [`SpaceTopology`] and minimal [`ResonancePolicy`].
 //! - [`bound`]: Two-clock separation of turn-cadence [`ResourceBound`] vs chain-cadence [`StepBudget`].
 //! - [`trace`]: Energy-conserving [`EnergyTrace`] and half-life [`attenuate_by_age`].
-//! - [`imprint`]: Zero-knob [`ContactLens`] ephemeral imprinting over [`UnmarkedResident`].
+//! - [`imprint`]: Parameter-free [`ContactLens`] ephemeral channel projection over
+//!   [`UnmarkedResident`].
 //! - [`seam`]: 3-mode seam resolution (`VerifiedLink` / `BridgedLink` / `LatentEcho`) and clearances.
 //! - [`ensemble`]: Union-safe Top-K lane selection with 3-Way Turn-Taint TCAM and exact Q0.7 sum.
 //! - [`step`]: Single-path [`step_kernel`] pipeline with O(1) calm early return.
@@ -22,7 +23,7 @@
 pub mod bound;
 /// Union-safe Top-K lane selection, 3-Way Turn-Taint TCAM, and exact Q0.7 normalization.
 pub mod ensemble;
-/// Zero-knob ephemeral contact imprinting (`ContactLens` over `UnmarkedResident`).
+/// Parameter-free ephemeral channel projection (`ContactLens` over `UnmarkedResident`).
 pub mod imprint;
 /// Single ledger of irreducible kernel invariants.
 pub mod invariants;

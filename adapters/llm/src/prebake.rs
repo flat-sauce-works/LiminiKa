@@ -1,7 +1,8 @@
 // name: adapters/llm/src/prebake.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shader-cache style model prebake (`.lmnkc`): a pure binary codec for startup calibration
+//! Disposable compiled model calibration cache (`.lmnkc`): a pure binary codec for startup
+//! calibration
 //! results plus the deterministic bake routine that produces them.
 //!
 //! The codec wraps `Lv.2` [`liminika_core::container`] (64-byte aligned, CRC32-protected, custom
@@ -185,7 +186,7 @@ impl std::fmt::Display for PrebakeError {
 
 impl std::error::Error for PrebakeError {}
 
-/// Complete startup calibration result (the "compiled shader cache" of one model).
+/// Complete startup calibration result (the disposable `.lmnkc` calibration cache of one model).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrebakeArtifact {
     /// Identity of the model and calibration inputs.

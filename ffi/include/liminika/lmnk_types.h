@@ -8,15 +8,15 @@
  *
  * Portable Wire & Caller-Owned Storage Contract:
  * - Canonical byte order across the C-ABI and `LMNK` container surface is Little-Endian.
- * - All state, observation, pulse, topology, organ, and composer structures are caller-owned,
+ * - All state, observation, pulse, topology, bank, and composer structures are caller-owned,
  *   fixed-capacity PODs with zero implicit padding, zero floating-point members, and zero `void*`.
  * - Versioned parameter and report structs carry a leading `uint32_t struct_size` member validated
  *   fail-closed across the C-ABI boundary.
  *
  * Canonical 4-State Lacuna Classification:
- * - `0` (`Unobserved`): well-defined zero-aperture non-observation
- * - `1` (`Interior`): observed inside the self deadband
- * - `2` (`Exterior`): observed beyond the self deadband
+ * - `0` (`Unobserved`): non-interfering absence of observation
+ * - `1` (`Interior`): observed inside the interior deadband
+ * - `2` (`Exterior`): observed beyond the interior deadband
  * - `3` (`Undefined`): terminal fault state requiring immediate fail-closed isolation
  */
 
@@ -76,7 +76,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_FAILED(status) ((status) != LMNK_OK)
 
 /* -------------------------------------------------------------------------- */
-/* Structural capacities, fixed-point scales & atomic brick constants         */
+/* Structural capacities, fixed-point scales & wire-layout constants          */
 /* -------------------------------------------------------------------------- */
 #define LMNK_MAX_PORTS 16U
 #define LMNK_MAX_LANES 8U
@@ -183,7 +183,7 @@ typedef int32_t lmnk_status_t;
 
 #define LMNK_TRACE_SLOT_FLAG_OCCUPIED (1U << 0)
 
-/* Organ operation tags */
+/* State-bank operation tags */
 #define LMNK_TRACE_OP_INIT 0U
 #define LMNK_TRACE_OP_DEPOSIT 1U
 #define LMNK_TRACE_OP_RECALL 2U
@@ -459,7 +459,7 @@ struct LMNK_ALIGN_PREFIX(16) lmnk_section_entry {
 typedef struct lmnk_section_entry lmnk_section_entry_t;
 
 /* -------------------------------------------------------------------------- */
-/* Versioned FFI Parameter, Organ State & Report Structures                   */
+/* Versioned FFI Parameter, State-Bank & Report Structures                    */
 /* -------------------------------------------------------------------------- */
 
 struct LMNK_ALIGN_PREFIX(8) lmnk_abi_info {

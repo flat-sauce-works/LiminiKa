@@ -1,8 +1,8 @@
 // name: crates/store/src/spec_bridge.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-duplication bridge compiling a validated zero-knob [`liminika_spec::SpecDocument`] into an
-//! [`liminika_host::AtlasBlueprint`] and immutable [`liminika_host::TopologyAtlas`].
+//! Zero-duplication bridge compiling a validated structure-only [`liminika_spec::SpecDocument`]
+//! into an [`liminika_host::AtlasBlueprint`] and immutable [`liminika_host::TopologyAtlas`].
 //!
 //! All structural acyclicity, port-slot uniqueness, transitive taint propagation, and static
 //! indirect egress hazard auditing remain owned solely by
@@ -27,7 +27,7 @@ use liminika_liminal::{
 };
 use liminika_spec::{ParentPortRef, SpaceDecl, SpecDocument, SpecError, parse_and_validate_lmnk};
 
-/// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning knobs.
+/// Default lane capacity budget when compiling declarative `.lmnk` lanes without tuning parameters.
 const DEFAULT_LANE_COST_BUDGET: u8 = 64;
 
 /// Structured fail-closed error produced when compiling `.lmnk` into an [`AtlasBlueprint`] or
@@ -98,7 +98,7 @@ pub const fn default_host_resonance() -> ResonancePolicy {
     ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
-/// Compiles a validated zero-knob [`SpecDocument`] into an [`AtlasBlueprint`].
+/// Compiles a validated structure-only [`SpecDocument`] into an [`AtlasBlueprint`].
 ///
 /// Each space's compiled [`SpaceTopology`] depends strictly on that space's own declaration
 /// (never on attached child nodes), guaranteeing bit-for-bit [`TopologyAtlas::public_base_crc32`]
