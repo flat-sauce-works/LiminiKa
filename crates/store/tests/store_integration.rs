@@ -419,3 +419,111 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
 
     let _ = fs::remove_dir_all(&root_dir);
 }
+
+#[test]
+fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
+    let root_dir = unique_temp_dir("corrupt_symlink_guard");
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let mut ks = KernelState::new(0, 0);
+    ks.epoch_id = LogicalEpoch::new(3);
+    let mut pulse = BoundaryPulse::zeroed();
+    pulse.epoch_id = LogicalEpoch::new(3);
+    let state = DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(3),
+            last_active_unix_sec: WallClockSec::new(1_700_000_000),
+            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
+            last_pulse: pulse,
+        },
+        kernel_state: ks,
+        trace_bank: TraceBank::empty(),
+        bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
+        horizon_map: HorizonMap::empty(),
+    };
+
+    // 1. Pre-existing directory at `.corrupt` is never removed or overwritten on quarantine.
+    let dir_target = store
+        .save_state_file("local/dir_case.lmnkl", &state)
+        .expect("save dir_case");
+    let dir_corrupt = root_dir.join("local/dir_case.lmnkl.corrupt");
+    fs::create_dir_all(&dir_corrupt).expect("mkdir .corrupt");
+    let marker = dir_corrupt.join("keep.txt");
+    fs::write(&marker, b"keep").expect("write marker");
+    let err = store.load_state_file("local/dir_case.lmnkl", topo_crc ^ 0xFFFF);
+    assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+    assert!(
+        dir_target.exists(),
+        "target must stay intact when .corrupt is a dir"
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+
+    // 2. Unix symlink at `.corrupt` is refused without overwriting the symlink target.
+    #[cfg(unix)]
+    {
+        let sym_target = store
+            .save_state_file("local/sym_case.lmnkl", &state)
+            .expect("save sym_case");
+        let victim = root_dir.join("local/corrupt_victim.bin");
+        fs::write(&victim, b"victim-untouched").expect("write victim");
+        let sym_corrupt = root_dir.join("local/sym_case.lmnkl.corrupt");
+        std::os::unix::fs::symlink(&victim, &sym_corrupt).expect("symlink .corrupt");
+        let err = store.load_state_file("local/sym_case.lmnkl", topo_crc ^ 0xFFFF);
+        assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
+        assert!(
+            sym_target.exists(),
+            "quarantine must refuse to rename over a .corrupt symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&sym_corrupt)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = fs::remove_file(&sym_corrupt);
+    }
+
+    // 3. Windows junction at `.corrupt` (when permitted by the host environment) is refused.
+    #[cfg(windows)]
+    {
+        let junc_target = store
+            .save_state_file("local/junc_case.lmnkl", &state)
+            .expect("save junc_case");
+        let victim_dir = root_dir.join("local/junc_victim_dir");
+        fs::create_dir_all(&victim_dir).expect("mkdir victim_dir");
+        let victim_file = victim_dir.join("sentinel.txt");
+        fs::write(&victim_file, b"junction-untouched").expect("write sentinel");
+        let junc_corrupt = root_dir.join("local/junc_case.lmnkl.corrupt");
+        let mklink = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_corrupt.to_string_lossy(),
+                &victim_dir.to_string_lossy(),
+            ])
+            .output();
+        if mklink.is_ok_and(|o| o.status.success()) {
+            let err = store.load_state_file("local/junc_case.lmnkl", topo_crc ^ 0xFFFF);
+            assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+            assert_eq!(fs::read(&victim_file).unwrap(), b"junction-untouched");
+            assert!(
+                junc_target.exists(),
+                "quarantine must refuse to rename over a .corrupt junction"
+            );
+            let _ = fs::remove_dir(&junc_corrupt);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root_dir);
+}

@@ -117,11 +117,19 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use crate::scanner::is_test_path;
+
+    use super::dag::{scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source};
+    use super::mermaid::check_architecture_map_freshness;
     use super::purity::{
-        scan_adapter_vocabulary_in_source, scan_disallowed_clearance_grant_in_source,
-        scan_disallowed_unsafe_in_source, scan_ffi_boundary_source, scan_invariants_ledger_source,
-        scan_llm_host_isolation_in_source, scan_magic_numbers_in_source, scan_pure_lut_source,
-        scan_pure_vocabulary_in_source, scan_raw_cjk_in_source,
+        has_non_test_code_compact, scan_adapter_vocabulary_in_source,
+        scan_disallowed_clearance_grant_in_source, scan_disallowed_clippy_allow_in_source,
+        scan_disallowed_unsafe_in_source, scan_ffi_boundary_source, scan_float_usage_in_source,
+        scan_invariants_ledger_source, scan_llm_host_isolation_in_source,
+        scan_magic_numbers_in_source, scan_pure_lut_source, scan_pure_vocabulary_in_source,
+        scan_raw_cjk_in_source,
     };
 
     #[test]
@@ -322,5 +330,169 @@ mod tests {
         assert!(hits.iter().any(|h| h.contains("allow(clippy::")));
         assert!(hits.iter().any(|h| h.contains("SAFETY:")));
         assert!(hits.iter().any(|h| h.contains("Zero-float gate")));
+    }
+
+    #[test]
+    fn lexical_hardening_catches_trailing_dot_floats_and_allows_methods_ranges_tuples() {
+        for bad in ["let a = 1.;", "let b = 0. + 1.;", "let c = (0.);"] {
+            let fhits = scan_float_usage_in_source(bad, "crates/kernel/src/demo.rs");
+            assert!(
+                !fhits.is_empty(),
+                "expected trailing-dot float violation for `{bad}`"
+            );
+            let mhits = scan_magic_numbers_in_source(bad, "crates/kernel/src/demo.rs");
+            assert!(
+                !mhits.is_empty(),
+                "expected magic-number float violation for `{bad}`"
+            );
+        }
+        let clean = concat!(
+            "pub fn ok(t: ((u32, u32), u32)) -> u32 {\n",
+            "    let _bytes = 0u32.to_le_bytes();\n",
+            "    let _m = 0.to_le_bytes();\n",
+            "    for _ in 0..1 {}\n",
+            "    for _ in 0..=1 {}\n",
+            "    t.0.1 + t.1\n",
+            "}\n",
+        );
+        assert!(
+            scan_float_usage_in_source(clean, "crates/kernel/src/ok.rs").is_empty(),
+            "unexpected float false positive on method/range/tuple"
+        );
+        assert!(
+            scan_magic_numbers_in_source(clean, "crates/kernel/src/ok.rs").is_empty(),
+            "unexpected magic-number false positive on method/range/tuple"
+        );
+    }
+
+    #[test]
+    fn lexical_hardening_catches_clippy_allow_comment_spoof_multiline_unsafe_and_block_comments() {
+        // 1. Workspace-wide clippy allow prohibition (single-line, multiline, cfg_attr, inner).
+        for bad in [
+            "#[allow(clippy::too_many_arguments)]\npub fn f() {}\n",
+            "#![allow(clippy::all)]\npub fn f() {}\n",
+            "#[allow(\n    dead_code,\n    clippy::needless_return\n)]\npub fn f() {}\n",
+            "#[cfg_attr(not(test), allow(clippy::unwrap_used))]\npub fn f() {}\n",
+        ] {
+            let hits = scan_disallowed_clippy_allow_in_source(bad, "crates/host/src/demo.rs");
+            assert!(
+                hits.iter().any(|h| h.contains("allow(clippy::")),
+                "expected clippy allow violation for `{bad}`"
+            );
+        }
+        // Comments, string literals, #[deny(clippy::...)], and #[cfg(test)] stay allowed.
+        let ok_clippy = concat!(
+            "// #[allow(clippy::all)]\n",
+            "#[deny(clippy::all)]\n",
+            "pub fn f() -> &'static str { \"#[allow(clippy::all)]\" }\n",
+            "#[cfg(test)]\nmod tests {\n    #[allow(clippy::all)]\n    fn t() {}\n}\n",
+        );
+        assert!(
+            scan_disallowed_clippy_allow_in_source(ok_clippy, "crates/host/src/ok.rs").is_empty()
+        );
+
+        // 2. Comment-spoofed `#![no_std]` must NOT pass.
+        assert!(!has_non_test_code_compact(
+            "// #![no_std]\npub fn f() {}\n",
+            "#![no_std]"
+        ));
+        assert!(!has_non_test_code_compact(
+            "/* #![no_std] */\npub fn f() {}\n",
+            "#![no_std]"
+        ));
+        assert!(has_non_test_code_compact(
+            "#![ no_std ]\npub fn f() {}\n",
+            "#![no_std]"
+        ));
+
+        // 3. Multiline `unsafe\n{` without `// SAFETY:` must be caught in FFI boundary gate.
+        let multiline_unsafe = concat!(
+            "#[allow(unsafe_code)]\n",
+            "pub unsafe fn bad(p: *const u32) -> u32 {\n",
+            "    unsafe\n",
+            "    {\n",
+            "        *p\n",
+            "    }\n",
+            "}\n",
+        );
+        let uhits = scan_ffi_boundary_source(multiline_unsafe, "crates/ffi/src/bad.rs");
+        assert!(uhits.iter().any(|h| h.contains("SAFETY:")));
+
+        // 4. Block-comment `/* */ pub const` and `/* doc */` must NOT satisfy `///` ledger rule.
+        let block_spoof = concat!(
+            "/* sneaky */ pub const HIDDEN: u8 = 5;\n",
+            "/* block doc */\n",
+            "pub const ALSO_HIDDEN: u8 = 6;\n",
+        );
+        let lhits = scan_invariants_ledger_source(block_spoof, "crates/kernel/src/invariants.rs");
+        assert!(lhits.iter().any(|h| h.contains("HIDDEN")));
+        assert!(lhits.iter().any(|h| h.contains("ALSO_HIDDEN")));
+    }
+
+    #[test]
+    fn lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map() {
+        // 1. `"phase field"` allows only that phrase, not a second spatial `field` on the same line.
+        let ok_phase = "// Computes phase field delta cleanly.\npub fn f() {}\n";
+        assert!(scan_pure_vocabulary_in_source(ok_phase, "crates/core/src/ok.rs").is_empty());
+        assert!(scan_adapter_vocabulary_in_source(ok_phase, "adapters/llm/src/ok.rs").is_empty());
+
+        let sneaky_phase =
+            "// Computes phase field inside a second spatial field.\npub fn f() {}\n";
+        assert_eq!(
+            scan_pure_vocabulary_in_source(sneaky_phase, "crates/core/src/bad.rs").len(),
+            1
+        );
+        assert_eq!(
+            scan_adapter_vocabulary_in_source(sneaky_phase, "adapters/llm/src/bad.rs").len(),
+            1
+        );
+
+        // 2. Braced `use std::{fs};` and multiline `std::{io, fs::File}` caught by zero-fs gate.
+        for bad_fs in [
+            "use std::{fs};\n",
+            "use std::{io, fs::File};\n",
+            "use std::{\n    io,\n    fs,\n};\n",
+            "fn f() { let _ = std :: fs :: read(\"a\"); }\n",
+        ] {
+            let fshits =
+                scan_disallowed_std_fs_in_source(bad_fs, "crates/host/src/bad.rs", "crates/host");
+            assert!(
+                !fshits.is_empty(),
+                "expected zero-fs violation for `{bad_fs}`"
+            );
+        }
+        assert!(
+            scan_disallowed_std_fs_in_source(
+                "use std::{io, path::Path};\nlet fs = 1;\n",
+                "crates/host/src/ok.rs",
+                "crates/host"
+            )
+            .is_empty()
+        );
+
+        // 3. `src/tests.rs` is no longer unconditionally skipped as a test path.
+        assert!(!is_test_path(Path::new("crates/kernel/src/tests.rs")));
+        assert!(is_test_path(Path::new("crates/kernel/tests/unit.rs")));
+
+        // 4. `adapters/llm/src/lib.rs` runtime feature gate normalization (`feature="runtime"`).
+        let ok_lib = concat!(
+            "#[cfg(feature=\"runtime\")]\n",
+            "pub mod runtime_bridge;\n",
+            "#[cfg(feature = \"runtime\")]\n",
+            "pub use liminika_host as host;\n",
+        );
+        assert!(scan_adapter_lib_feature_gates(ok_lib, "adapters/llm/src/lib.rs").is_empty());
+        let bad_lib = "pub mod runtime_bridge;\npub use liminika_host as host;\n";
+        assert_eq!(
+            scan_adapter_lib_feature_gates(bad_lib, "adapters/llm/src/lib.rs").len(),
+            2
+        );
+
+        // 5. Missing `docs/architecture/ARCHITECTURE_MAP.md` fails closed.
+        let missing_hits = check_architecture_map_freshness(Path::new(
+            "nonexistent_dir_for_missing_arch_map_test",
+        ));
+        assert_eq!(missing_hits.len(), 1);
+        assert!(missing_hits[0].contains("missing"));
     }
 }

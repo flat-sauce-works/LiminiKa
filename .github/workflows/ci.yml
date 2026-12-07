@@ -127,7 +127,9 @@ jobs:
               - '.editorconfig'
               - '.gitignore'
               - '.gitattributes'
-              - 'docs/architecture/ARCHITECTURE_MAP.md'
+              - 'docs/**'
+              - '*.md'
+              - '**/*.md'
               - '.github/dependabot.yml'
               - '.github/SECURITY.md'
               - '.github/workflows/**'
@@ -138,6 +140,7 @@ jobs:
               - 'docs/**'
               - '*.md'
               - '**/*.md'
+              - '.github/SECURITY.md'
               - '.github/workflows/**'
 
   # =========================================================================
@@ -211,13 +214,13 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Run cargo-deny check (Licenses, Bans, Sources)
+      - name: Run cargo-deny check (Advisories, Licenses, Bans, Sources)
         run: |
-          if [ -f "deny.toml" ]; then
-            cargo deny check licenses bans sources
-          else
-            echo "No deny.toml found; skipping cargo-deny check."
+          if [ ! -f "deny.toml" ]; then
+            echo "Error: Required deny.toml is missing."
+            exit 1
           fi
+          cargo deny check advisories bans licenses sources
 
       - name: Scan Copyleft & Non-Permissive License Keywords
         run: |
@@ -786,12 +789,13 @@ jobs:
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check standalone eval/candle_eval workspace (Unix)
+      - name: Check & test standalone eval/candle_eval workspace (Unix)
         if: runner.os != 'Windows'
         run: |
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
 
-      - name: Check standalone eval/candle_eval workspace (Windows)
+      - name: Check & test standalone eval/candle_eval workspace (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -799,6 +803,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify fuzz target compilation (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --manifest-path fuzz/Cargo.toml --bins
 
       - name: Run cargo clippy & AVX2/FMA SIMD verification (x86_64 Linux)
         if: runner.os == 'Linux'
@@ -914,6 +925,7 @@ jobs:
           cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
+          cargo check --locked -p liminika-llm --no-default-features --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
 
@@ -1065,6 +1077,6 @@ jobs:
       - name: Check markdown broken links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
-          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" '**/*.md'
+          args: --verbose --no-progress --offline --exclude ".*target/criterion.*" '**/*.md' '.github/SECURITY.md'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

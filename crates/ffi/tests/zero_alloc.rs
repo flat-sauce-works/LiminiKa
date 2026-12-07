@@ -402,3 +402,17 @@ fn all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     );
     assert_eq!(bytes, 0, "expected 0 heap bytes across all 14 FFI exports");
 }
+
+#[cfg(not(all(miri, windows)))]
+#[test]
+fn counting_alloc_positive_control_canary() {
+    let guard = AllocGuard::start();
+    let boxed = std::hint::black_box(Box::new(1u64));
+    let (calls, bytes) = guard.snapshot();
+    drop(guard);
+    drop(boxed);
+    assert!(
+        calls >= 1 && bytes >= std::mem::size_of::<u64>(),
+        "CountingAlloc failed to intercept heap allocation: calls={calls}, bytes={bytes}"
+    );
+}

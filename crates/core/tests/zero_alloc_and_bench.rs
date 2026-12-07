@@ -217,6 +217,20 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
     );
 }
 
+#[cfg(not(all(miri, windows)))]
+#[test]
+fn counting_alloc_positive_control_canary() {
+    let guard = AllocGuard::start();
+    let boxed = std::hint::black_box(Box::new(1u64));
+    let (calls, bytes) = guard.snapshot();
+    drop(guard);
+    drop(boxed);
+    assert!(
+        calls >= 1 && bytes >= std::mem::size_of::<u64>(),
+        "CountingAlloc failed to intercept heap allocation: calls={calls}, bytes={bytes}"
+    );
+}
+
 #[test]
 #[ignore = "manual release latency probe"]
 fn release_lv2_core_latency_probe() {

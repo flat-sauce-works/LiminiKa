@@ -718,11 +718,17 @@ typedef struct lmnk_container_section_view {
 } lmnk_container_section_view_t;
 
 /* -------------------------------------------------------------------------- */
-/* Compile-time size & alignment assertions (1:1 Rust parity)                 */
+/* Compile-time size & alignment assertions (1:1 Rust parity, all 41 PODs)    */
 /* -------------------------------------------------------------------------- */
 LMNK_STATIC_ASSERT(sizeof(lmnk_policy_clause_t) == 4U, "lmnk_policy_clause_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_policy_clause_t) == 2U,
+                   "lmnk_policy_clause_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_tag_clause_t) == 2U, "lmnk_tag_clause_t must be 2 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_tag_clause_t) == 1U,
+                   "lmnk_tag_clause_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_scope_frame_t) == 8U, "lmnk_scope_frame_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_scope_frame_t) == 2U,
+                   "lmnk_scope_frame_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_port_observation_t) == 16U,
                    "lmnk_port_observation_t must be 16 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_port_observation_t) == 4U,
@@ -731,28 +737,55 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_boundary_pulse_t) == 64U, "lmnk_boundary_pulse_t 
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_boundary_pulse_t) == 64U,
                    "lmnk_boundary_pulse_t must be 64-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_port_spec_t) == 4U, "lmnk_port_spec_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_port_spec_t) == 1U, "lmnk_port_spec_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_lane_spec_t) == 8U, "lmnk_lane_spec_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_lane_spec_t) == 2U, "lmnk_lane_spec_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_space_topology_t) == 216U,
                    "lmnk_space_topology_t must be 216 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_space_topology_t) == 2U,
+                   "lmnk_space_topology_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_physical_bound_spec_t) == 8U,
                    "lmnk_physical_bound_spec_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_physical_bound_spec_t) == 2U,
+                   "lmnk_physical_bound_spec_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_resource_bound_t) == 8U, "lmnk_resource_bound_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_resource_bound_t) == 2U,
+                   "lmnk_resource_bound_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_energy_trace_t) == 4U, "lmnk_energy_trace_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_energy_trace_t) == 1U,
+                   "lmnk_energy_trace_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_state_t) == 20U, "lmnk_kernel_state_t must be 20 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_state_t) == 4U,
+                   "lmnk_kernel_state_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_resonance_policy_t) == 4U,
                    "lmnk_resonance_policy_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_resonance_policy_t) == 1U,
+                   "lmnk_resonance_policy_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_contact_lens_t) == 16U, "lmnk_contact_lens_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_contact_lens_t) == 4U,
+                   "lmnk_contact_lens_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_seam_policy_t) == 16U, "lmnk_seam_policy_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_seam_policy_t) == 1U,
+                   "lmnk_seam_policy_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_cut_shape_t) == 8U, "lmnk_cut_shape_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_cut_shape_t) == 2U, "lmnk_cut_shape_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_cut_face_raw_t) == 20U, "lmnk_cut_face_raw_t must be 20 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_cut_face_raw_t) == 4U,
+                   "lmnk_cut_face_raw_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_seam_match_info_t) == 16U,
                    "lmnk_seam_match_info_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_seam_match_info_t) == 4U,
+                   "lmnk_seam_match_info_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_composed_vector64_t) == 192U,
                    "lmnk_composed_vector64_t must be 192 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_composed_vector64_t) == 64U,
                    "lmnk_composed_vector64_t must be 64-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_slot_t) == 16U, "lmnk_trace_slot_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_slot_t) == 4U,
+                   "lmnk_trace_slot_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_summary_t) == 8U, "lmnk_bound_summary_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_summary_t) == 1U,
+                   "lmnk_bound_summary_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_header_t) == 64U,
                    "lmnk_container_header_t must be 64 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_header_t) == 64U,
@@ -762,36 +795,71 @@ LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_entry_t) == 16U,
                    "lmnk_section_entry_t must be 16-byte aligned");
 
 LMNK_STATIC_ASSERT(sizeof(lmnk_abi_info_t) == 64U, "lmnk_abi_info_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_abi_info_t) == 8U, "lmnk_abi_info_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_policy_t) == 52U, "lmnk_kernel_policy_t must be 52 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_policy_t) == 4U,
+                   "lmnk_kernel_policy_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 280U,
                    "lmnk_kernel_step_params_t must be 280 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_params_t) == 4U,
+                   "lmnk_kernel_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_decision_t) == 32U,
                    "lmnk_kernel_step_decision_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_decision_t) == 4U,
+                   "lmnk_kernel_step_decision_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_compose_slots_params_t) == 32U,
                    "lmnk_compose_slots_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_compose_slots_params_t) == 4U,
+                   "lmnk_compose_slots_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_t) == 256U, "lmnk_trace_bank_t must be 256 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_t) == 4U,
+                   "lmnk_trace_bank_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_params_t) == 32U,
                    "lmnk_trace_bank_step_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_params_t) == 4U,
+                   "lmnk_trace_bank_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_result_t) == 24U,
                    "lmnk_trace_bank_step_result_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_result_t) == 4U,
+                   "lmnk_trace_bank_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_t) == 132U, "lmnk_bound_bank_t must be 132 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_t) == 4U,
+                   "lmnk_bound_bank_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_observe_params_t) == 96U,
                    "lmnk_bound_bank_observe_params_t must be 96 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_observe_params_t) == 4U,
+                   "lmnk_bound_bank_observe_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_slot_t) == 32U, "lmnk_horizon_slot_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_slot_t) == 4U,
+                   "lmnk_horizon_slot_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_t) == 512U, "lmnk_horizon_map_t must be 512 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_t) == 4U,
+                   "lmnk_horizon_map_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_step_params_t) == 52U,
                    "lmnk_horizon_map_step_params_t must be 52 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_step_params_t) == 4U,
+                   "lmnk_horizon_map_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_step_result_t) == 32U,
                    "lmnk_horizon_map_step_result_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_step_result_t) == 4U,
+                   "lmnk_horizon_map_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 24U,
                    "lmnk_container_write_params_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_write_params_t) == 8U,
+                   "lmnk_container_write_params_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_verify_report_t) == 64U,
                    "lmnk_container_verify_report_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_verify_report_t) == 8U,
+                   "lmnk_container_verify_report_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_section_input_t) == sizeof(const uint8_t*) + sizeof(size_t) + 8U,
                    "lmnk_section_input_t must have zero implicit padding");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_input_t) == LMNK_ALIGNOF(const uint8_t*),
+                   "lmnk_section_input_t must be pointer-aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) ==
                        24U + sizeof(const uint8_t*) + sizeof(size_t),
                    "lmnk_container_section_view_t must have zero implicit padding");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(const uint8_t*),
+                   "lmnk_container_section_view_t must be pointer-aligned");
 
 LMNK_EXTERN_C_END
 

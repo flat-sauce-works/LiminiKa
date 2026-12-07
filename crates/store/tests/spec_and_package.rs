@@ -560,6 +560,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
     let origin = WallClockSec::new(1_700_000_000);
     let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
 
+    let mut saw_hierarchy_timescale = false;
     for rel in [
         "examples/spec/composite_demo.lmnk",
         "examples/spec/limina_poc.lmnk",
@@ -605,6 +606,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         assert_eq!(out.pulse.epoch_id, LogicalEpoch::new(1));
 
         if rel.ends_with("hierarchy_timescale.lmnk") {
+            saw_hierarchy_timescale = true;
             // Verify depth 0/1 physical clocks, depth 2 ParentTurns(4), Timeless baseline, and
             // problem-triggered non-unfolding CrossBoundaryLink consultation.
             let atlas = rt.atlas();
@@ -675,6 +677,10 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
             assert!(live_mmd.contains("TIMELESS"));
         }
     }
+    assert!(
+        saw_hierarchy_timescale,
+        "expected examples/spec/hierarchy_timescale.lmnk to be exercised"
+    );
 }
 
 #[test]

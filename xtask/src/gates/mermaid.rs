@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use crate::scanner::{is_test_path, rel_posix, strip_cfg_test_tail, walk_rs_files};
+use crate::scanner::{
+    extract_non_test_code, is_test_path, rel_posix, strip_cfg_test_tail, walk_rs_files,
+};
 
 use super::dag::parse_manifest_deps;
 use super::{
@@ -161,10 +163,12 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
             src_dir.join("main.rs")
         };
         let entry_raw = fs::read_to_string(&entry_path).unwrap_or_default();
-        let is_no_std = entry_raw.lines().any(|l| l.trim() == "#![no_std]");
-        let forbids_unsafe = entry_raw
-            .lines()
-            .any(|l| l.trim() == "#![forbid(unsafe_code)]");
+        let entry_compact: String = extract_non_test_code(&entry_raw)
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let is_no_std = entry_compact.contains("#![no_std]");
+        let forbids_unsafe = entry_compact.contains("#![forbid(unsafe_code)]");
         let zero_float = PURE_NO_STD_CRATES.contains(&dir)
             || SPEC_CRATES.contains(&dir)
             || FFI_BOUNDARY_CRATES.contains(&dir);
@@ -319,12 +323,15 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
     out
 }
 
-/// Verifies that `docs/architecture/ARCHITECTURE_MAP.md` (when present) matches live workspace
-/// state exactly, preventing stale architecture documentation from drifting out of sync with code.
+/// Verifies that `docs/architecture/ARCHITECTURE_MAP.md` exists and matches live workspace state
+/// exactly, failing closed if missing or stale.
 pub fn check_architecture_map_freshness(repo_root: &Path) -> Vec<String> {
     let map_path = repo_root.join(ARCHITECTURE_MAP_REL_PATH);
     if !map_path.is_file() {
-        return Vec::new();
+        return vec![format!(
+            "Architecture map gate: missing {ARCHITECTURE_MAP_REL_PATH}; generate with \
+             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
     }
     let expected = render_architecture_map_md(repo_root);
     let Ok(actual) = fs::read_to_string(&map_path) else {

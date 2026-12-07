@@ -335,3 +335,17 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LMNK_ERR_PANIC_CAUGHT, LMNK_OK, LmnkStatus, ffi_guard};
+
+    #[test]
+    fn ffi_guard_converts_unwind_panic_into_panic_caught_status() {
+        assert_eq!(ffi_guard(|| LMNK_OK), LMNK_OK);
+        let status = ffi_guard(|| -> LmnkStatus {
+            panic!("intentional ffi_guard unwind boundary test");
+        });
+        assert_eq!(status, LMNK_ERR_PANIC_CAUGHT);
+    }
+}
