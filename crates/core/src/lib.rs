@@ -9,8 +9,8 @@
 //! - [`invariants`]: Single ledger of irreducible `Lv.2` constants.
 //! - [`aligned`]: 64-byte atomic-frame alignment wrapper [`Aligned64`].
 //! - [`crc32`]: Pure integrity-only 16 KB Slice-by-16 IEEE 802.3 CRC32 (separated from locality).
-//! - [`compose`]: Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and direct
-//!   `KernelDecision` bridge (`compose_from_decision`).
+//! - [`compose`]: Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and clearance-gated
+//!   `KernelDecision` bridge (`compose_authorized`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
 //! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].

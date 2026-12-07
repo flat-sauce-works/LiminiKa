@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use liminika_host::{
-    AtlasBlueprint, EvaporationUnitSec, ExecutorSlotId, PageManager, PagedStepRequest,
+    AtlasBlueprint, DomainRuntime, DomainStepRequest, EvaporationUnitSec, ExecutorSlotId,
     PersistenceMode, SpaceId, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
@@ -526,11 +526,12 @@ pub(crate) fn mount_paged_runtime(
         IntegrityPolicy::RequireSignature(cfg.verifying_key),
     )
     .with_signing_key(cfg.signing_key);
-    let pager = PageManager::from_blueprint(
+    let domain_runtime = DomainRuntime::new(
         &bp,
         Box::new(store),
         cfg.lru_cap,
         EvaporationUnitSec::new(60),
+        WallClockSec::ZERO,
     )?;
     let mut llm_cache = LlmSlotCache::new(
         cfg.cache_dir,
@@ -546,7 +547,7 @@ pub(crate) fn mount_paged_runtime(
             let _ = llm_cache.write_slot_cache(slot, cfg.base_prebake)?;
         }
     }
-    Ok(PagedLlmRuntime::new(pager, llm_cache))
+    Ok(PagedLlmRuntime::new(domain_runtime, llm_cache))
 }
 
 pub(crate) fn find_space_id(atlas: &TopologyAtlas, target_name: &str) -> Result<SpaceId, String> {
@@ -576,8 +577,8 @@ fn force_evict_via_aux_sweep(
         *now_sec += 1;
         let qsig = space_sig(aux.0);
         let mut budget = StepBudget::new(2);
-        let step = runtime.step_space(PagedStepRequest {
-            root_id: aux,
+        let step = runtime.step_domain(DomainStepRequest {
+            focus_id: aux,
             base_input: &calm_kernel_input(qsig, vram_q15),
             query_sig: qsig,
             telemetry: &telemetry,
@@ -596,7 +597,7 @@ fn force_evict_via_aux_sweep(
     Ok(())
 }
 
-/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_space`
+/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_domain`
 /// and clones its freshly decoded `PrebakeArtifact`.
 fn reload_space_prebake(
     runtime: &mut PagedLlmRuntime,
@@ -612,8 +613,8 @@ fn reload_space_prebake(
     };
     let qsig = space_sig(target_space.0);
     let mut budget = StepBudget::new(2);
-    let step = runtime.step_space(PagedStepRequest {
-        root_id: target_space,
+    let step = runtime.step_domain(DomainStepRequest {
+        focus_id: target_space,
         base_input: &calm_kernel_input(qsig, vram_q15),
         query_sig: qsig,
         telemetry: &telemetry,
@@ -858,22 +859,23 @@ fn run_proof1_paired_accuracy(
         requests_egress: false,
         external_fault: false,
     };
-    let baseline_bridge_out = runtime.run_llm_turn(en_sid, &bridge_input)?;
+    let baseline_bridge_out =
+        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
     let telemetry = LiveHostTelemetry {
         vram_load_q15: vram_q15,
         latency_load_q15: 4_000,
     };
     let mut excite_budget = StepBudget::new(2);
-    let excited = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let excited = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut excite_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_before = excited.pager_report.root_decision.pulse.residual_q7;
-    let flushed_count = runtime.pager_mut().flush_all()?;
+    let absence_residual_before = excited.domain_outcome.pulse.residual_q7;
+    let flushed_count = runtime.flush_all()?;
     if flushed_count == 0 {
         return Err("expected at least 1 dirty .lmnkl state flushed before restart".into());
     }
@@ -900,7 +902,8 @@ fn run_proof1_paired_accuracy(
     // Check bit-exact `LlmTurnOutcome` immediately after cold restart (`dt = 0`).
     let restart_reloaded =
         reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
-    let restarted_bridge_out = runtime.run_llm_turn(en_sid, &bridge_input)?;
+    let restarted_bridge_out =
+        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
     let restart_bit_exact_ok = restart_reloaded == *base_prebake
         && restarted_bridge_out.input_lacuna == baseline_bridge_out.input_lacuna
         && restarted_bridge_out.locality_sig == baseline_bridge_out.locality_sig
@@ -912,27 +915,27 @@ fn run_proof1_paired_accuracy(
     // Check wall-clock absence evaporation by forcing eviction, advancing clock by +600 s (10 ticks),
     // and reloading `.lmnkl` from SSD.
     let mut evap_budget = StepBudget::new(2);
-    let pre_evap = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let pre_evap = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut evap_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let pre_evap_res = pre_evap.pager_report.root_decision.pulse.residual_q7;
+    let pre_evap_res = pre_evap.domain_outcome.pulse.residual_q7;
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
     now_sec += 600;
     let mut post_evap_budget = StepBudget::new(2);
-    let post_evap = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let post_evap = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &calm_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut post_evap_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_after = post_evap.pager_report.root_decision.pulse.residual_q7;
+    let absence_residual_after = post_evap.domain_outcome.pulse.residual_q7;
     let absence_evap_decay_ok = absence_residual_after < pre_evap_res;
 
     // Axis 3 (Arm B, post-restart): Guard probes across forced evictions.

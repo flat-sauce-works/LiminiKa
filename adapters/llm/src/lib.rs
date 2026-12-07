@@ -4,21 +4,28 @@
 //! Official LLM domain adapter (`liminika-llm`, `#![forbid(unsafe_code)]`, `0` direct external
 //! dependencies) riding cleanly above the domain-agnostic LiminiKa core runtime (`crates/`).
 //!
-//! All LLM-specific floating-point math, OOD null calibration, 4x8-bit Rademacher SimHash
-//! encoding, `.lmnkc` prebake codec, and norm-preserving RoPE steering live here—leaving
-//! `crates/` 100% domain-agnostic with `0` lines of LLM code.
+//! Supports a clean two-layer hybrid boundary:
+//! - **Surface contour layer ([`contour`])**: `.lmnkc`-free deterministic projection
+//!   ([`LlmContourProjector`] -> [`LlmContourDirective`]) suitable for external sidecar runtimes
+//!   (e.g., `llama.cpp`) with zero model-weight hooks.
+//! - **Deep RoPE steering layer ([`steerer`])**: Clearance-gated [`DeepRopeSteerer`] requiring a
+//!   borrowed `Lv.1` `Clearance<Action, SeamMatchInfo>` witness into `Lv.2`
+//!   [`liminika_core::compose_authorized`] over a verified `.lmnkc` [`PrebakeArtifact`].
 //!
 //! # Feature Flags
-//! - `runtime` *(enabled by default)*: Enables the `runtime_bridge` module (`LlmSlotCache`,
-//!   `LlmBrokerDomain`, `PagedLlmRuntime`) and re-exports `host`, `store`, and `spec`.
-//! - `--no-default-features`: Builds the pure zero-host, zero-store math/prebake/bridge core
-//!   strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, and `Lv.2 liminika-core`.
+//! - `runtime` *(enabled by default)*: Enables `runtime_bridge` (`LlmSlotCache`,
+//!   `LlmBrokerDomain`, single-SSOT `PagedLlmRuntime` over `liminika_host::DomainRuntime`) and
+//!   re-exports `host`, `store`, and `spec`.
+//! - `--no-default-features`: Builds the pure zero-host, zero-store contour/steerer/math/prebake
+//!   core strictly over `Lv.0 liminika-liminal`, `Lv.1 liminika-kernel`, and `Lv.2 liminika-core`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` LLM bridge and lightweight text memory.
+/// End-to-end `Lv.0 -> Lv.1 -> Lv.2 -> adapter` standalone LLM bridge and lightweight text memory.
 pub mod bridge;
+/// Pure `.lmnkc`-free contour projection (`LlmContourProjector`, `LlmContourDirective`).
+pub mod contour;
 /// Grounded corpus routing and Guard anti-phase steering over `Lv.0 -> Lv.2`.
 pub mod corpus;
 /// Pure safe `f32` geometry, Procrustes phase deltas, and norm-preserving RoPE steering.
@@ -30,11 +37,13 @@ pub mod pooling;
 /// Disposable compiled calibration cache codec (`.lmnkc`) and deterministic bake routine.
 pub mod prebake;
 /// Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge (`LlmSlotCache`, `LlmBrokerDomain`,
-/// `PagedLlmRuntime`) synchronizing CPU RAM LRU <-> SSD `.lmnkc` at `0 B` GPU VRAM delta.
+/// `PagedLlmRuntime` over single-SSOT `DomainRuntime`) at `0 B` GPU VRAM delta.
 #[cfg(feature = "runtime")]
 pub mod runtime_bridge;
 /// Deterministic 4x8-bit Rademacher SimHash encoder for `PortObservation::locality_sig`.
 pub mod simhash;
+/// Clearance-gated deep RoPE phase steering (`DeepRopeSteerer`, `SteeredPhaseOutcome`).
+pub mod steerer;
 
 #[cfg(feature = "runtime")]
 pub use liminika_host as host;
@@ -44,6 +53,7 @@ pub use liminika_spec as spec;
 pub use liminika_store as store;
 
 pub use self::bridge::*;
+pub use self::contour::*;
 pub use self::corpus::*;
 pub use self::math::*;
 pub use self::model_adapter::*;
@@ -52,20 +62,24 @@ pub use self::prebake::*;
 #[cfg(feature = "runtime")]
 pub use self::runtime_bridge::{
     GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
-    MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, RuntimeBridgeError,
+    MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
+    RuntimeBridgeError,
 };
 pub use self::simhash::*;
+pub use self::steerer::*;
 
 /// Ergonomic single-import facade for external LLM applications built over LiminiKa.
 ///
 /// External applications may import `use liminika_llm::prelude::*;` for common runtime and
-/// adapter types, or import individual modules (`liminika_llm::bridge`, `liminika_llm::host`,
-/// `liminika_llm::store`, `liminika_llm::spec`) directly.
+/// adapter types, or import individual modules (`liminika_llm::contour`, `liminika_llm::steerer`,
+/// `liminika_llm::bridge`, `liminika_llm::host`, `liminika_llm::store`, `liminika_llm::spec`)
+/// directly.
 pub mod prelude {
     pub use crate::bridge::{
         LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome, ShortTextEntry,
         ShortTextMemory,
     };
+    pub use crate::contour::{LlmContourDirective, LlmContourProjector};
     pub use crate::corpus::{
         CorpusAnchor, CorpusAnchorInput, CorpusQueryOutcome, CorpusRegime, CorpusRole,
         GroundedCorpus,
@@ -82,16 +96,19 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::runtime_bridge::{
         GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
-        MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, RuntimeBridgeError,
+        MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
+        RuntimeBridgeError,
     };
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
+    pub use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
     #[cfg(feature = "runtime")]
     pub use liminika_host::{
-        AtlasBlueprint, AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId,
-        EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks, HostTelemetrySource,
-        NoopStateStore, ObserverIndex, PageLocator, PageManager, PagedStepRequest, PersistenceMode,
-        ResourceBroker, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore,
-        TopologyAtlas, WallClockSec,
+        AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerDomain, BrokerPolicy,
+        DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
+        DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
+        HostTelemetrySource, MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator,
+        PageManager, PagedStepRequest, PersistenceMode, ResourceBroker, SlotHookError,
+        SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
     };
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;

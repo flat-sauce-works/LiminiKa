@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic non-saturating 16-slot x 64-element signed Q0.7/Q0.15 vector composer
-//! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_authorized`],
-//! [`compose_from_decision`]).
+//! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_authorized`]).
 //!
 //! Normalizes by `max(W_source, W_active)` via loop-hoisted integer restoring division (`0 fdiv`,
 //! `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under `+avx2,+fma`.
@@ -241,24 +240,6 @@ pub const fn compose_authorized(
     if clearance.as_ref().link_energy_q7 == 0 {
         return None;
     }
-    compose_decision_inner(decision, lane_vectors)
-}
-
-/// Direct `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors directly from a
-/// [`KernelDecision`]:
-/// - **Calm early return** (`decision.early_calm_return == true`): returns `None` immediately
-///   (zero composition compute).
-/// - **Fail-closed safety**: faulted or `ensemble_k == 0` decisions return `None`.
-/// - **Zero union-veto leakage**: only lanes present in `decision.ensemble.active_lane_mask`
-///   receive their normalized `lane_weights_q7` (vetoed/dropped lanes receive weight `0` and bit
-///   `0` in `pull_mask`).
-/// - **Monotonic contraction**: output scales smoothly by `decision.pulse.headroom_q7`.
-#[inline]
-#[must_use]
-pub const fn compose_from_decision(
-    decision: &KernelDecision,
-    lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
-) -> Option<ComposedVector64> {
     compose_decision_inner(decision, lane_vectors)
 }
 

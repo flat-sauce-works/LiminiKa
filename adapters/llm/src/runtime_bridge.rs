@@ -2,24 +2,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge synchronizing
-//! `liminika-host` [`liminika_host::PageManager`] paging and [`liminika_host::ResourceBroker`]
-//! contention arbitration with a shared-model, byte-budgeted CPU-RAM LRU <-> SSD `.lmnkc`
-//! [`LlmSlotCache`].
+//! `liminika-host` [`liminika_host::DomainRuntime`] (single state SSOT) and
+//! [`liminika_host::ResourceBroker`] contention arbitration with a shared-model, byte-budgeted
+//! CPU-RAM LRU <-> SSD `.lmnkc` [`LlmSlotCache`].
 //!
-//! # Hardware Trade-Off Invariant
-//! - `crates/` (`liminika-host`, `liminika-store`, `liminika-spec`) remains strictly
-//!   domain-agnostic (`0` LLM dependencies) while `liminika-llm` rides cleanly above `crates/`
-//!   (and builds with `0` host/store deps under `--no-default-features`).
-//! - Model-level immutable calibration data ([`crate::prebake::PrebakeArtifact`] and
-//!   [`crate::simhash::SimHashEncoder`]) are shared behind [`std::sync::Arc`] across all
-//!   spaces running on the same model (`< 1 MiB` constant footprint even at `4,096` spaces), while
-//!   per-space state (`LlmKernelBridge` state banks and `ShortTextMemory`) stays strictly isolated.
+//! # Single State SSOT & Hybrid Two-Layer Boundary
+//! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
+//!   `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`).
+//! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<PrebakeArtifact>`,
+//!   `Arc<SimHashEncoder>`) and lightweight text lookup memory (`ShortTextMemory`) — zero
+//!   duplicated kernel state banks.
+//! - Every [`PagedLlmRuntime::step_domain`] emits a `.lmnkc`-free [`LlmContourDirective`] via
+//!   [`LlmContourProjector`] (usable directly by sidecar runtimes such as `llama.cpp`), while
+//!   optional deep RoPE phase steering ([`SteeredPhaseOutcome`]) is produced strictly through
+//!   [`DeepRopeSteerer`] under a live `Lv.1` `Clearance<Action, SeamMatchInfo>` witness.
 //! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
-//! - Focused accuracy floor (active space + immediate parent hub) is never evicted to satisfy a
-//!   soft byte cap or contention pressure; evicted non-focused slots reload from SSD `.lmnkc`
-//!   with bit-exact parity and fail-closed
-//!   [`crate::prebake::PrebakeError::FingerprintMismatch`] protection.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,19 +30,52 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::compute_crc32_ieee;
 use liminika_host::{
-    AxisId, BrokerDomain, DomainId, EXT_CACHE, ExecutorSlotHook, ExecutorSlotId, ObserverIndex,
-    OffloadTier, PageManager, PagedStepReport, PagedStepRequest, PagerError, PathGuardError,
-    ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceId, validate_archive_relative_path,
+    AtlasBlueprint, AxisId, BrokerDomain, DomainId, DomainMapFilter, DomainRuntime,
+    DomainRuntimeError, DomainStepOutcome, DomainStepRequest, EXT_CACHE, EvaporationUnitSec,
+    ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource, MapTelemetrySnapshot, ObserverIndex,
+    OffloadTier, PageManager, PagerError, PathGuardError, ReclaimResult, SlotHookError,
+    SlotHookErrorKind, SpaceId, TopologyAtlas, WallClockSec, validate_archive_relative_path,
 };
-use liminika_liminal::LogicalEpoch;
+use liminika_kernel::{KernelInput, SeamMatchInfo, SpaceTopology, StepBudget};
+use liminika_liminal::{
+    AgeEpochs, Clearance, Commit, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+};
 use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_path};
 
-use crate::bridge::{LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome};
+use crate::bridge::{
+    DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, LlmTurnInput, PORT_ANCHOR, PORT_EGRESS,
+    PORT_RESIDUAL, PORT_SECRET, PORT_USER_INPUT, ShortTextEntry, ShortTextMemory,
+};
+use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::math::cosine_similarity;
+use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
 use crate::prebake::{PrebakeArtifact, PrebakeError, PrebakeFingerprint};
-use crate::simhash::SimHashEncoder;
+use crate::simhash::{SigMatchPolicy, SimHashEncoder};
+use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
 
 /// Guaranteed GPU VRAM residency growth per additional paged LLM space (`0 B`).
 pub const GPU_VRAM_DELTA_BYTES: usize = 0;
+
+impl LlmContourProjector {
+    /// Projects a [`LlmContourDirective`] directly from a full `Lv.3` [`DomainStepOutcome`],
+    /// incorporating macro ensemble spread, absence evaporation ticks, and on-demand `Timeless`
+    /// cross-boundary consultations.
+    #[must_use]
+    pub fn project_from_outcome(outcome: &DomainStepOutcome) -> LlmContourDirective {
+        let timeless_count = outcome.timeless_links_consulted.min(usize::from(u16::MAX)) as u16;
+        Self::project_from_decision_with_context(
+            &outcome.decision,
+            &outcome.pulse,
+            outcome.tension,
+            outcome.macro_ensemble_spread_q7,
+            outcome.absence_ticks,
+            timeless_count,
+        )
+    }
+}
 
 /// Maximum allowed `.lmnkc` cache size read from SSD (`16 MiB`).
 pub const MAX_LMNKC_BYTES: usize = 16 * 1024 * 1024;
@@ -56,8 +87,8 @@ pub const MAX_FOCUS_FLOOR_SLOTS: usize = 2;
 /// Structured fail-closed error returned by [`LlmSlotCache`] and [`PagedLlmRuntime`].
 #[derive(Debug)]
 pub enum RuntimeBridgeError {
-    /// Underlying `liminika-host` [`PageManager`] failure.
-    Pager(PagerError),
+    /// Underlying `liminika-host` [`DomainRuntime`] failure.
+    DomainRuntime(DomainRuntimeError),
     /// Confined SSD path guard rejection.
     PathGuard(PathGuardError),
     /// `.lmnkc` prebake codec or model fingerprint mismatch failure for a bound slot (fail-closed).
@@ -83,8 +114,8 @@ pub enum RuntimeBridgeError {
     },
     /// `.lmnkc` path did not use the universal `.lmnkc` extension.
     InvalidCacheExtension(String),
-    /// Decoded [`PrebakeArtifact`] failed [`LlmKernelBridge::from_shared_prebake`] validation.
-    BridgeConstructionFailed(ExecutorSlotId),
+    /// Decoded [`PrebakeArtifact`] failed model-slot SimHash or dimension validation.
+    SlotConstructionFailed(ExecutorSlotId),
     /// Bounded filesystem I/O error.
     Io(String),
 }
@@ -92,7 +123,7 @@ pub enum RuntimeBridgeError {
 impl fmt::Display for RuntimeBridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pager(e) => write!(f, "pager error: {e}"),
+            Self::DomainRuntime(e) => write!(f, "domain runtime error: {e}"),
             Self::PathGuard(e) => write!(f, "cache path guard error: {e}"),
             Self::Prebake { slot, error } => {
                 write!(f, "prebake cache fault for slot {}: {error}", slot.0)
@@ -119,10 +150,10 @@ impl fmt::Display for RuntimeBridgeError {
             Self::InvalidCacheExtension(p) => {
                 write!(f, "cache path '{p}' must use the .{EXT_CACHE} extension")
             }
-            Self::BridgeConstructionFailed(slot) => {
+            Self::SlotConstructionFailed(slot) => {
                 write!(
                     f,
-                    "failed to construct LlmKernelBridge for executor slot {}",
+                    "failed to construct LlmSlot model cache for executor slot {}",
                     slot.0
                 )
             }
@@ -133,9 +164,15 @@ impl fmt::Display for RuntimeBridgeError {
 
 impl std::error::Error for RuntimeBridgeError {}
 
+impl From<DomainRuntimeError> for RuntimeBridgeError {
+    fn from(e: DomainRuntimeError) -> Self {
+        Self::DomainRuntime(e)
+    }
+}
+
 impl From<PagerError> for RuntimeBridgeError {
     fn from(e: PagerError) -> Self {
-        Self::Pager(e)
+        Self::DomainRuntime(DomainRuntimeError::Pager(e))
     }
 }
 
@@ -152,17 +189,23 @@ struct SharedModelEntry {
     ram_bytes: usize,
 }
 
-/// CPU-RAM-resident LLM executor slot bound to one [`ExecutorSlotId`] (`0 B` GPU VRAM).
+/// CPU-RAM-resident LLM model-side slot bound to one [`ExecutorSlotId`] (`0 B` GPU VRAM).
 ///
-/// Shares its immutable model [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`] with sibling
-/// spaces on the same model while owning strictly private per-space kernel and memory state.
+/// Shares immutable model calibration data ([`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`])
+/// across sibling spaces running on the same model and retains strictly presentation-layer
+/// [`ShortTextMemory`]. All authoritative kernel state banks (`KernelState`, `BoundBank`,
+/// `TraceBank`, `HorizonMap`) live exclusively inside [`DomainRuntime`].
 #[derive(Debug, Clone)]
 pub struct LlmSlot {
     slot_id: ExecutorSlotId,
     space_id: SpaceId,
     cache_rel_path: String,
     artifact: Arc<PrebakeArtifact>,
-    bridge: LlmKernelBridge,
+    simhash: Arc<SimHashEncoder>,
+    sig_policy: SigMatchPolicy,
+    verify_exact: bool,
+    anchor_sig: u32,
+    text_memory: ShortTextMemory<DEFAULT_MEMORY_CAPACITY>,
     lru_tick: u64,
 }
 
@@ -202,18 +245,60 @@ impl LlmSlot {
         &self.artifact
     }
 
-    /// Borrows the live [`LlmKernelBridge`] backed by this slot's SimHash and calibration state.
+    /// Borrows the deterministic [`SimHashEncoder`] shared across spaces on this model.
     #[inline]
     #[must_use]
-    pub fn bridge(&self) -> &LlmKernelBridge {
-        &self.bridge
+    pub fn simhash(&self) -> &SimHashEncoder {
+        &self.simhash
     }
 
-    /// Mutably borrows the live [`LlmKernelBridge`] to execute a turn.
+    /// Borrows the shared [`Arc<SimHashEncoder>`] handle for pointer-identity verification.
     #[inline]
     #[must_use]
-    pub fn bridge_mut(&mut self) -> &mut LlmKernelBridge {
-        &mut self.bridge
+    pub fn shared_simhash(&self) -> &Arc<SimHashEncoder> {
+        &self.simhash
+    }
+
+    /// Borrows the calibrated [`BasePriorProfile`] from the shared [`PrebakeArtifact`].
+    #[inline]
+    #[must_use]
+    pub fn base_prior(&self) -> &BasePriorProfile {
+        &self.artifact.base_prior
+    }
+
+    /// Borrows the calibrated [`NullCalibrationEnvelope`] from the shared [`PrebakeArtifact`].
+    #[inline]
+    #[must_use]
+    pub fn null_envelope(&self) -> &NullCalibrationEnvelope {
+        &self.artifact.envelope
+    }
+
+    /// Returns the active candidate signature prefilter policy.
+    #[inline]
+    #[must_use]
+    pub const fn sig_policy(&self) -> SigMatchPolicy {
+        self.sig_policy
+    }
+
+    /// Returns the SimHash locality signature of the neutral base prior mean.
+    #[inline]
+    #[must_use]
+    pub const fn anchor_sig(&self) -> u32 {
+        self.anchor_sig
+    }
+
+    /// Borrows the per-space lightweight [`ShortTextMemory`] lookup table.
+    #[inline]
+    #[must_use]
+    pub fn text_memory(&self) -> &ShortTextMemory<DEFAULT_MEMORY_CAPACITY> {
+        &self.text_memory
+    }
+
+    /// Mutably borrows the per-space lightweight [`ShortTextMemory`] lookup table.
+    #[inline]
+    #[must_use]
+    pub fn text_memory_mut(&mut self) -> &mut ShortTextMemory<DEFAULT_MEMORY_CAPACITY> {
+        &mut self.text_memory
     }
 
     /// Returns the guaranteed GPU VRAM residency delta of this slot (`0 B`).
@@ -227,9 +312,12 @@ impl LlmSlot {
     /// model-shared [`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`]).
     #[must_use]
     pub fn private_ram_bytes(&self) -> usize {
-        let extra_struct =
-            std::mem::size_of::<Self>().saturating_sub(std::mem::size_of::<LlmKernelBridge>());
-        extra_struct + self.cache_rel_path.len() + self.bridge.private_ram_bytes()
+        let text_bytes: usize = self
+            .text_memory
+            .iter()
+            .map(|e| e.text.len() + e.residual.len() * core::mem::size_of::<f32>())
+            .sum();
+        core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
     }
 
     /// Estimates the standalone CPU RAM bytes of this slot including its referenced shared model
@@ -308,10 +396,6 @@ impl LlmSlotCache {
     }
 
     /// Configures a soft CPU RAM byte budget for the resident working set.
-    ///
-    /// Non-focused slots are evicted one at a time in oldest-first order whenever inserting a
-    /// cold slot would exceed `ram_byte_budget`. Focused accuracy-floor slots are never evicted
-    /// solely to satisfy a tight byte budget.
     #[must_use]
     pub const fn with_ram_byte_budget(mut self, ram_byte_budget: usize) -> Self {
         self.ram_byte_budget = ram_byte_budget;
@@ -398,22 +482,20 @@ impl LlmSlotCache {
     }
 
     /// Returns the deduplicated CPU RAM bytes occupied by interned model-level
-    /// [`Arc<PrebakeArtifact>`] + [`Arc<SimHashEncoder>`] entries (counted strictly once per
-    /// unique model calibration).
+    /// [`Arc<PrebakeArtifact>`] + [`Arc<SimHashEncoder>`] entries.
     #[must_use]
     pub fn shared_model_ram_bytes(&self) -> usize {
         self.shared_models.values().map(|m| m.ram_bytes).sum()
     }
 
     /// Returns the sum of space-private CPU RAM bytes across all currently resident [`LlmSlot`]
-    /// entries (excluding model-shared [`Arc<PrebakeArtifact>`] storage).
+    /// entries.
     #[must_use]
     pub fn private_slots_ram_bytes(&self) -> usize {
         self.resident.values().map(LlmSlot::private_ram_bytes).sum()
     }
 
-    /// Returns the true deduplicated CPU system RAM bytes held by this cache (shared model
-    /// profiles counted strictly once + sum of resident space-private slot bytes).
+    /// Returns the true deduplicated CPU system RAM bytes held by this cache.
     #[must_use]
     pub fn resident_ram_bytes(&self) -> usize {
         self.shared_model_ram_bytes() + self.private_slots_ram_bytes()
@@ -448,10 +530,6 @@ impl LlmSlotCache {
     }
 
     /// Registers the relative SSD `.lmnkc` path for `slot` without loading it into RAM.
-    ///
-    /// Multiple slots on the same model may legally point to the same shared `.lmnkc` file on
-    /// disk so SSD storage stays constant (`1` file per model) alongside `Arc<PrebakeArtifact>`
-    /// sharing in RAM.
     ///
     /// # Errors
     /// Returns [`RuntimeBridgeError`] if `cache_rel_path` fails `path_guard` or lacks `.lmnkc`.
@@ -539,8 +617,6 @@ impl LlmSlotCache {
         Ok(target)
     }
 
-    /// Interns a decoded [`PrebakeArtifact`] in the model-level [`Arc`] pool, reusing an existing
-    /// entry whenever `(fingerprint, payload_crc32)` and exact structural equality match.
     fn intern_shared_model(
         &mut self,
         slot: ExecutorSlotId,
@@ -559,8 +635,11 @@ impl LlmSlotCache {
         }
 
         let activation_dim = decoded.fingerprint.activation_dim as usize;
+        if activation_dim == 0 {
+            return Err(RuntimeBridgeError::SlotConstructionFailed(slot));
+        }
         let simhash = SimHashEncoder::from_projection(activation_dim, &decoded.simhash_projection)
-            .ok_or(RuntimeBridgeError::BridgeConstructionFailed(slot))?;
+            .ok_or(RuntimeBridgeError::SlotConstructionFailed(slot))?;
         let ram_bytes = decoded.estimated_ram_bytes() + simhash.table_bytes();
         let entry = SharedModelEntry {
             artifact: Arc::new(decoded),
@@ -587,7 +666,7 @@ impl LlmSlotCache {
     ///
     /// # Errors
     /// Returns [`RuntimeBridgeError`] if `slot` is unregistered, SSD I/O fails, `.lmnkc` fails
-    /// fingerprint/CRC32 verification, or bridge construction fails.
+    /// fingerprint/CRC32 verification, or model-slot construction fails.
     pub fn ensure_loaded(
         &mut self,
         space_id: SpaceId,
@@ -641,28 +720,31 @@ impl LlmSlotCache {
 
         let (shared_artifact, shared_simhash) =
             self.intern_shared_model(slot, payload_crc32, decoded)?;
-
-        let Some(bridge) = LlmKernelBridge::from_shared_prebake(
-            Arc::clone(&shared_artifact),
-            shared_simhash,
-            self.bridge_config,
-        ) else {
-            drop(shared_artifact);
-            let _ = self.purge_unused_shared_models();
-            return Err(RuntimeBridgeError::BridgeConstructionFailed(slot));
+        let activation_dim = shared_artifact.fingerprint.activation_dim as usize;
+        let anchor_sig = if shared_artifact.base_prior.mean.len() == activation_dim {
+            shared_simhash.encode(&shared_artifact.base_prior.mean)
+        } else {
+            0
         };
+        let sig_policy = self
+            .bridge_config
+            .sig_policy
+            .unwrap_or(shared_artifact.sig_policy);
 
         let new_slot = LlmSlot {
             slot_id: slot,
             space_id,
             cache_rel_path: rel,
             artifact: shared_artifact,
-            bridge,
+            simhash: shared_simhash,
+            sig_policy,
+            verify_exact: self.bridge_config.verify_exact,
+            anchor_sig,
+            text_memory: ShortTextMemory::new(),
             lru_tick: self.lru_clock,
         };
         let new_private_bytes = new_slot.private_ram_bytes();
 
-        // 1. Enforce slot capacity strictly before inserting (prefer non-focused oldest first).
         while self.resident.len() >= self.lru_capacity {
             let victim = self
                 .select_oldest_slot(true, None, LogicalEpoch::ZERO)
@@ -675,7 +757,6 @@ impl LlmSlotCache {
             self.stats.ram_evictions += 1;
         }
 
-        // 2. Enforce soft byte budget one non-focused slot at a time; never evict focus floor.
         while self.resident_ram_bytes().saturating_add(new_private_bytes) > self.ram_byte_budget {
             let Some((_, victim_id)) = self.select_oldest_slot(true, None, LogicalEpoch::ZERO)
             else {
@@ -696,12 +777,6 @@ impl LlmSlotCache {
             .expect("inserted slot must be resident"))
     }
 
-    /// Selects the single oldest resident slot.
-    ///
-    /// When `skip_focused` is `true`, slots in [`Self::focus_floor`] are strictly excluded.
-    /// When `observer_index` is supplied, ordering prioritizes maximum `Delta t`
-    /// ([`ObserverIndex::main_elapsed`]) descending, tie-broken by oldest `lru_tick` ascending,
-    /// then `ExecutorSlotId` ascending.
     fn select_oldest_slot(
         &self,
         skip_focused: bool,
@@ -748,7 +823,7 @@ impl LlmSlotCache {
         }
     }
 
-    /// Immediately evicts `slot` from CPU RAM, releasing its per-space bridge state.
+    /// Immediately evicts `slot` from CPU RAM, releasing its per-space model handle.
     pub fn evict_slot(&mut self, slot: ExecutorSlotId) -> bool {
         if self.resident.remove(&slot).is_some() {
             let _ = self.purge_unused_shared_models();
@@ -864,16 +939,12 @@ impl<'a> LlmBrokerDomain<'a> {
         self.dormant_restore_queue.len()
     }
 
-    /// Pushes `(space_id, slot_id)` to the back of the LIFO restore queue while deduplicating any
-    /// prior entry for `slot_id`.
     fn enqueue_dormant_restore(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
         self.dormant_restore_queue
             .retain(|&(_, existing_slot)| existing_slot != slot_id);
         self.dormant_restore_queue.push((space_id, slot_id));
     }
 
-    /// Re-queues a failed restore entry at the oldest position (`index 0`) of the LIFO restore
-    /// queue so subsequent `restore_one` calls try other healthy slots instead of livelocking.
     fn requeue_dormant_restore_tail(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
         self.dormant_restore_queue
             .retain(|&(_, existing_slot)| existing_slot != slot_id);
@@ -976,13 +1047,18 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
     }
 }
 
-/// Combined outcome emitted by [`PagedLlmRuntime::step_space`].
+/// Combined outcome emitted by [`PagedLlmRuntime::step_domain`].
 #[derive(Debug)]
 pub struct PagedLlmStepOutcome {
-    /// Underlying `liminika-host` paged hierarchical turn report.
-    pub pager_report: PagedStepReport,
-    /// Resident space count inside [`PageManager`] after this turn.
-    pub resident_pager_spaces: usize,
+    /// Underlying `liminika-host` single-SSOT [`DomainStepOutcome`].
+    pub domain_outcome: DomainStepOutcome,
+    /// `.lmnkc`-free structured contour directive projected from `domain_outcome`.
+    pub contour: LlmContourDirective,
+    /// Optional clearance-gated deep RoPE phase outcome (populated strictly when `focus_id` has a
+    /// resident `.lmnkc` [`LlmSlot`] AND `domain_outcome.decision.action_clearance()` is live).
+    pub steered: Option<SteeredPhaseOutcome>,
+    /// Resident space count inside [`DomainRuntime`] after this turn.
+    pub resident_spaces: usize,
     /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn.
     pub resident_llm_slots: usize,
     /// Number of unique interned [`Arc<PrebakeArtifact>`] profiles shared in RAM.
@@ -993,33 +1069,155 @@ pub struct PagedLlmStepOutcome {
     pub gpu_vram_delta_bytes: usize,
 }
 
-/// Synchronized runtime composing `liminika-host` [`PageManager`] and `liminika-llm`
+/// Combined single-SSOT LLM turn outcome emitted by [`PagedLlmRuntime::process_llm_turn`].
+#[derive(Debug)]
+pub struct PagedLlmTurnOutcome {
+    /// Authoritative [`DomainStepOutcome`] emitted by [`DomainRuntime`].
+    pub domain_outcome: DomainStepOutcome,
+    /// Pure-data contour directive projected from `domain_outcome` (`.lmnkc`-free).
+    pub contour: LlmContourDirective,
+    /// Optional clearance-gated deep RoPE steering outcome via [`DeepRopeSteerer`].
+    pub steered: Option<SteeredPhaseOutcome>,
+    /// Baseline-subtracted input [`Lacuna`] (`Interior` vs `Exterior`).
+    pub input_lacuna: Lacuna,
+    /// 4x8-bit Rademacher SimHash derived from the residualized query activation.
+    pub locality_sig: u32,
+    /// Quantized coherence excess above calibrated OOD null envelope (`0..=127`).
+    pub coherence_excess_q7: u8,
+    /// Quantized novelty excess above calibrated OOD null envelope (`0..=127`).
+    pub novelty_excess_q7: u8,
+    /// Quantized guard conflict excess above calibrated OOD null envelope (`0..=127`).
+    pub guard_excess_q7: u8,
+    /// Residual ratio (`||residual|| / ||q||`) against the calibrated neutral prior.
+    pub residual_ratio: f32,
+    /// Peak cosine against residualized neutral references.
+    pub neutral_coherence: f32,
+    /// `true` when `DomainRuntime` minted a live `Clearance<Action>` witness without egress block.
+    pub action_clearance_granted: bool,
+    /// `true` when `DomainRuntime` minted a live `Clearance<Commit>` witness without egress block.
+    pub commit_clearance_granted: bool,
+    /// `true` when `TAINTED_EGRESS_TRIAD` or scope egress confinement blocked egress.
+    pub egress_blocked: bool,
+    /// `true` when a novel non-vetoed turn sedimented a fragment into `DomainRuntime` + text memory.
+    pub sedimented_hypothesis: bool,
+    /// Recalled text fragment strictly gated by `Action` clearance and non-secret confinement.
+    pub recalled_memory: Option<ShortTextEntry>,
+    /// Resident space count inside [`DomainRuntime`] after this turn.
+    pub resident_spaces: usize,
+    /// Resident [`LlmSlot`] count inside [`LlmSlotCache`] after this turn.
+    pub resident_llm_slots: usize,
+    /// Guaranteed GPU VRAM residency growth (`0 B`).
+    pub gpu_vram_delta_bytes: usize,
+}
+
+/// Synchronized single-SSOT runtime composing `liminika-host` [`DomainRuntime`] and `liminika-llm`
 /// [`LlmSlotCache`] strictly through opaque [`ExecutorSlotId`] lifecycle callbacks.
+///
+/// Supports both `.lmnkc`-free sidecar spaces (emitting [`LlmContourDirective`] only) and
+/// `.lmnkc`-backed deep-steering spaces (emitting both [`LlmContourDirective`] and
+/// clearance-gated [`SteeredPhaseOutcome`]) within one unified [`DomainRuntime`].
 pub struct PagedLlmRuntime {
-    pager: PageManager,
+    runtime: DomainRuntime,
     llm_cache: LlmSlotCache,
 }
 
 impl PagedLlmRuntime {
-    /// Binds a domain-agnostic [`PageManager`] with a CPU-RAM LRU <-> SSD `.lmnkc`
+    /// Binds a domain-agnostic single-SSOT [`DomainRuntime`] with a CPU-RAM LRU <-> SSD `.lmnkc`
     /// [`LlmSlotCache`].
     #[must_use]
-    pub fn new(pager: PageManager, llm_cache: LlmSlotCache) -> Self {
-        Self { pager, llm_cache }
+    pub fn new(runtime: DomainRuntime, llm_cache: LlmSlotCache) -> Self {
+        Self { runtime, llm_cache }
     }
 
-    /// Borrows the underlying [`PageManager`].
+    /// Borrows the authoritative [`DomainRuntime`].
     #[inline]
     #[must_use]
-    pub fn pager(&self) -> &PageManager {
-        &self.pager
+    pub const fn domain_runtime(&self) -> &DomainRuntime {
+        &self.runtime
     }
 
-    /// Mutably borrows the underlying [`PageManager`].
+    /// Mutably borrows the authoritative [`DomainRuntime`].
     #[inline]
     #[must_use]
-    pub fn pager_mut(&mut self) -> &mut PageManager {
-        &mut self.pager
+    pub fn domain_runtime_mut(&mut self) -> &mut DomainRuntime {
+        &mut self.runtime
+    }
+
+    /// Borrows the immutable structural [`TopologyAtlas`] owned by [`DomainRuntime`].
+    #[inline]
+    #[must_use]
+    pub fn atlas(&self) -> &Arc<TopologyAtlas> {
+        self.runtime.atlas()
+    }
+
+    /// Borrows the underlying [`PageManager`] read-only through [`DomainRuntime`].
+    #[inline]
+    #[must_use]
+    pub const fn pager(&self) -> &PageManager {
+        self.runtime.pager()
+    }
+
+    /// Flushes all dirty persistent spaces in [`DomainRuntime`] to the backing state store.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeBridgeError`] in ephemeral mode or on backing store I/O failure.
+    pub fn flush_all(&mut self) -> Result<usize, RuntimeBridgeError> {
+        Ok(self.runtime.flush_all()?)
+    }
+
+    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` (`O(K)`).
+    #[must_use]
+    pub fn render_live_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
+        self.runtime.render_live_domain_map_mermaid(filter)
+    }
+
+    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` (`O(K)`).
+    #[must_use]
+    pub fn render_static_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
+        self.runtime.render_static_domain_map_mermaid(filter)
+    }
+
+    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.runtime.telemetry_snapshot()
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn prior_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.runtime.prior_telemetry_snapshot()
+    }
+
+    /// Atomically replaces the active [`TopologyAtlas`] inside [`DomainRuntime`] strictly after
+    /// consuming an affine `Lv.1` [`Clearance<Commit, SeamMatchInfo>`], synchronizing slot
+    /// evictions into [`LlmSlotCache`].
+    ///
+    /// # Errors
+    /// Returns [`RuntimeBridgeError`] if clearance validation, atlas auditing, or flush fails.
+    pub fn commit_topology_mutation(
+        &mut self,
+        clearance: Clearance<Commit, SeamMatchInfo>,
+        next_blueprint: &AtlasBlueprint,
+        default_evap: EvaporationUnitSec,
+    ) -> Result<(), RuntimeBridgeError> {
+        let mut sync = SlotSyncHook {
+            cache: &mut self.llm_cache,
+            first_error: None,
+        };
+        let res = self.runtime.commit_topology_mutation(
+            clearance,
+            next_blueprint,
+            default_evap,
+            Some(&mut sync),
+        );
+        if let Some(err) = sync.first_error {
+            return Err(err);
+        }
+        res?;
+        Ok(())
     }
 
     /// Borrows the underlying [`LlmSlotCache`].
@@ -1036,28 +1234,32 @@ impl PagedLlmRuntime {
         &mut self.llm_cache
     }
 
-    /// Executes one paged hierarchical turn while synchronously keeping [`LlmSlotCache`] in
-    /// lockstep with [`PageManager`] page-ins and LRU evictions, and updating the protected
-    /// focus accuracy floor (`root_id` + immediate parent hub).
+    /// Executes one domain turn through [`DomainRuntime`] while synchronizing [`LlmSlotCache`]
+    /// in lockstep, updating the focus accuracy floor (`focus_id` + immediate parent hub),
+    /// projecting a `.lmnkc`-free [`LlmContourDirective`], and optionally computing a
+    /// clearance-gated [`SteeredPhaseOutcome`] via [`DeepRopeSteerer`].
+    ///
+    /// Spaces without a bound [`ExecutorSlotId`] (`.lmnkc`-free sidecar spaces) execute cleanly
+    /// and emit a full [`LlmContourDirective`] with `steered = None`.
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] on pager fault or fail-closed `.lmnkc` cache load error
+    /// Returns [`RuntimeBridgeError`] on runtime fault or fail-closed `.lmnkc` cache load error
     /// (such as [`PrebakeError::FingerprintMismatch`]).
-    pub fn step_space(
+    pub fn step_domain(
         &mut self,
-        req: PagedStepRequest<'_>,
+        req: DomainStepRequest<'_>,
     ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
         let primary_slot = self
-            .pager
+            .runtime
             .atlas()
-            .node(req.root_id)
+            .node(req.focus_id)
             .and_then(|n| n.executor_slot);
         let parent_slot = self
-            .pager
+            .runtime
             .atlas()
-            .node(req.root_id)
+            .node(req.focus_id)
             .and_then(|n| n.parent)
-            .and_then(|pid| self.pager.atlas().node(pid))
+            .and_then(|pid| self.runtime.atlas().node(pid))
             .and_then(|n| n.executor_slot);
         self.llm_cache.set_focus_floor(primary_slot, parent_slot);
 
@@ -1065,15 +1267,23 @@ impl PagedLlmRuntime {
             cache: &mut self.llm_cache,
             first_error: None,
         };
-        let step_result = self.pager.step_space_with_hook(req, Some(&mut sync));
+        let step_result = self.runtime.step_domain(req, Some(&mut sync));
         if let Some(err) = sync.first_error {
             return Err(err);
         }
-        let pager_report = step_result?;
+        let domain_outcome = step_result?;
+        let contour = LlmContourProjector::project_from_outcome(&domain_outcome);
+        let steered = primary_slot
+            .and_then(|slot_id| self.llm_cache.resident(slot_id))
+            .and_then(|slot| {
+                DeepRopeSteerer::steer_decision(&domain_outcome.decision, slot.artifact())
+            });
 
         Ok(PagedLlmStepOutcome {
-            pager_report,
-            resident_pager_spaces: self.pager.resident_count(),
+            domain_outcome,
+            contour,
+            steered,
+            resident_spaces: self.runtime.pager().resident_count(),
             resident_llm_slots: self.llm_cache.resident_count(),
             shared_model_count: self.llm_cache.shared_model_count(),
             resident_llm_ram_bytes: self.llm_cache.resident_ram_bytes(),
@@ -1081,27 +1291,406 @@ impl PagedLlmRuntime {
         })
     }
 
-    /// Runs a single LLM turn on `space_id`'s bound [`LlmSlot`], loading its `.lmnkc` on demand
-    /// if not currently resident in CPU RAM.
+    /// Executes one full LLM activation turn on `space_id` strictly through the single
+    /// [`DomainRuntime`] state SSOT (`0` duplicated kernel banks inside [`LlmSlot`]).
+    ///
+    /// Uses `space_id`'s `.lmnkc` [`LlmSlot`] exclusively for residualization, SimHash encoding,
+    /// OOD null calibration, and text-memory lookup, then submits a zero-override `KernelInput`
+    /// (`lane_scores_q7 = [0; MAX_LANES]`) to [`Self::step_domain`].
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if `space_id` lacks a bound slot or `.lmnkc` decoding fails.
-    pub fn run_llm_turn(
+    /// Returns [`RuntimeBridgeError`] if `space_id` is unknown, lacks a bound slot, `.lmnkc`
+    /// loading fails, or [`DomainRuntime::step_domain`] returns an error.
+    pub fn process_llm_turn(
         &mut self,
         space_id: SpaceId,
         input: &LlmTurnInput,
-    ) -> Result<LlmTurnOutcome, RuntimeBridgeError> {
-        let slot = self
-            .pager
+        now_unix_sec: WallClockSec,
+    ) -> Result<PagedLlmTurnOutcome, RuntimeBridgeError> {
+        let node = *self
+            .runtime
             .atlas()
             .node(space_id)
-            .and_then(|n| n.executor_slot)
+            .ok_or(PagerError::UnknownSpace(space_id))?;
+        let topology = *self
+            .runtime
+            .atlas()
+            .topology(space_id)
+            .ok_or(PagerError::UnknownSpace(space_id))?;
+        let slot_id = node
+            .executor_slot
             .ok_or(RuntimeBridgeError::UnregisteredSlot {
                 space: Some(space_id),
                 slot: None,
             })?;
-        let resident = self.llm_cache.ensure_loaded(space_id, slot)?;
-        Ok(resident.bridge_mut().process_turn(input))
+
+        let prep = {
+            let slot = self.llm_cache.ensure_loaded(space_id, slot_id)?;
+            prepare_turn_features(slot, input)
+        };
+
+        let kernel_input = build_topology_turn_input(&topology, &prep, input);
+        let telemetry = TurnTelemetrySource {
+            loads: [
+                input.vram_load_q15.min(Q15_UNIT),
+                input.latency_load_q15.min(Q15_UNIT),
+            ],
+            faults: [input.external_fault, input.external_fault],
+        };
+        let mut hop_budget = StepBudget::new(8);
+        let step_out = self.step_domain(DomainStepRequest {
+            focus_id: space_id,
+            base_input: &kernel_input,
+            query_sig: prep.locality_sig,
+            telemetry: &telemetry,
+            hop_budget: &mut hop_budget,
+            now_unix_sec,
+        })?;
+
+        let mut port_restricts = [0u8; 16];
+        let mut port_tags = [PolicyTag::NONE; 16];
+        for i in 0..(topology.port_count as usize).min(16) {
+            port_restricts[i] =
+                topology.ports[i].restrict_mask | kernel_input.observations[i].restrict_mask;
+            port_tags[i] = topology.ports[i]
+                .policy_tag
+                .union(kernel_input.observations[i].tags());
+        }
+        let egress_blocked = step_out.domain_outcome.decision.turn_taint_vetoed
+            || step_out.domain_outcome.pulse.egress_blocked_mask != 0
+            || (input.requests_egress
+                && kernel_input
+                    .scope
+                    .blocks_write_egress(&port_restricts, &port_tags));
+        let faulted = step_out.domain_outcome.pulse.is_fault();
+        let action_clearance_granted = !faulted
+            && !egress_blocked
+            && step_out
+                .domain_outcome
+                .decision
+                .action_clearance()
+                .is_some();
+        let commit_clearance_granted = action_clearance_granted
+            && step_out
+                .domain_outcome
+                .decision
+                .commit_clearance()
+                .is_some();
+        let steered = if action_clearance_granted {
+            step_out.steered
+        } else {
+            None
+        };
+
+        let mut recalled_memory = None;
+        let mut sedimented_hypothesis = false;
+        let record_epoch = step_out.domain_outcome.pulse.epoch_id;
+        let record_id = if step_out.domain_outcome.pulse.locality_sig != 0 {
+            step_out.domain_outcome.pulse.locality_sig
+        } else {
+            prep.locality_sig
+        };
+        let should_sediment = !step_out.domain_outcome.decision.turn_taint_vetoed
+            && !faulted
+            && !egress_blocked
+            && matches!(prep.input_lacuna, Lacuna::Exterior)
+            && step_out.domain_outcome.horizon_matches == 0;
+
+        if let Some(slot) = self.llm_cache.resident_mut(slot_id) {
+            if action_clearance_granted && !egress_blocked {
+                recalled_memory = prep
+                    .matched_memory_id
+                    .and_then(|id| slot.text_memory.by_id(id).cloned())
+                    .filter(|entry| !(entry.is_secret && input.requests_egress));
+            }
+            if should_sediment {
+                slot.text_memory.insert(ShortTextEntry {
+                    id: record_id,
+                    locality_sig: prep.locality_sig,
+                    residual: prep.residual,
+                    text: input.prompt_text.clone(),
+                    born_epoch: record_epoch,
+                    is_secret: input.reads_secret,
+                });
+                sedimented_hypothesis = true;
+            }
+            if let Some(state) = self.runtime.resident_state(space_id)
+                && state.trace_bank.active_count() > 0
+            {
+                slot.text_memory
+                    .prune_stale(&state.trace_bank, &state.horizon_map);
+            }
+        }
+
+        Ok(PagedLlmTurnOutcome {
+            domain_outcome: step_out.domain_outcome,
+            contour: step_out.contour,
+            steered,
+            input_lacuna: prep.input_lacuna,
+            locality_sig: prep.locality_sig,
+            coherence_excess_q7: prep.coherence_excess_q7,
+            novelty_excess_q7: prep.novelty_excess_q7,
+            guard_excess_q7: prep.guard_excess_q7,
+            residual_ratio: prep.residual_ratio,
+            neutral_coherence: prep.neutral_coherence,
+            action_clearance_granted,
+            commit_clearance_granted,
+            egress_blocked,
+            sedimented_hypothesis,
+            recalled_memory,
+            resident_spaces: step_out.resident_spaces,
+            resident_llm_slots: step_out.resident_llm_slots,
+            gpu_vram_delta_bytes: step_out.gpu_vram_delta_bytes,
+        })
+    }
+}
+
+struct PreparedTurnFeatures {
+    residual: Vec<f32>,
+    residual_ratio: f32,
+    neutral_coherence: f32,
+    locality_sig: u32,
+    anchor_sig: u32,
+    coherence_excess_q7: u8,
+    novelty_excess_q7: u8,
+    guard_excess_q7: u8,
+    input_lacuna: Lacuna,
+    matched_memory_id: Option<u32>,
+}
+
+fn prepare_turn_features(slot: &LlmSlot, input: &LlmTurnInput) -> PreparedTurnFeatures {
+    let (residual, residual_ratio) = slot.artifact.base_prior.residualize(&input.pooled_q);
+    let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
+    let locality_sig = if usable {
+        slot.simhash.encode(&residual)
+    } else {
+        slot.simhash.encode(&input.pooled_q)
+    };
+    let neutral_coherence = slot
+        .artifact
+        .neutral_refs
+        .iter()
+        .map(|r| cosine_similarity(&residual, r))
+        .fold(0.0_f32, f32::max);
+
+    let mut best: Option<(u32, f32)> = None;
+    if usable && !input.external_fault {
+        for entry in slot.text_memory.iter() {
+            if !slot.sig_policy.accepts(locality_sig, entry.locality_sig) {
+                continue;
+            }
+            let cos = cosine_similarity(&residual, &entry.residual);
+            if slot.verify_exact && slot.artifact.envelope.coherence_excess_z(cos) <= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(_, c)| cos > c) {
+                best = Some((entry.id, cos));
+            }
+        }
+    }
+    let memory_cosine = best.map_or(0.0, |(_, c)| c);
+    let coh_z = slot.artifact.envelope.coherence_excess_z(memory_cosine);
+    let nov_z = slot.artifact.envelope.novelty_excess_z(residual_ratio);
+    let grd_z = slot.artifact.envelope.guard_excess_z(-neutral_coherence);
+
+    let coherence_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(coh_z);
+    let novelty_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(nov_z);
+    let guard_excess_q7 = NullCalibrationEnvelope::quantize_excess_z_q7(grd_z);
+    let input_lacuna = if novelty_excess_q7 > 0 {
+        Lacuna::Exterior
+    } else {
+        Lacuna::Interior
+    };
+
+    PreparedTurnFeatures {
+        residual,
+        residual_ratio,
+        neutral_coherence,
+        locality_sig,
+        anchor_sig: slot.anchor_sig,
+        coherence_excess_q7,
+        novelty_excess_q7,
+        guard_excess_q7,
+        input_lacuna,
+        matched_memory_id: best.map(|(id, _)| id),
+    }
+}
+
+fn build_topology_turn_input(
+    topology: &SpaceTopology,
+    prep: &PreparedTurnFeatures,
+    input: &LlmTurnInput,
+) -> KernelInput {
+    let mut k_in = KernelInput::empty();
+    let load_q15 = input
+        .vram_load_q15
+        .max(input.latency_load_q15)
+        .min(Q15_UNIT);
+    k_in.load_sample_q15 = load_q15;
+    k_in.external_fault = input.external_fault;
+    let lacuna_code = match prep.input_lacuna {
+        Lacuna::Exterior => LACUNA_CODE_EXTERIOR,
+        _ => LACUNA_CODE_INTERIOR,
+    };
+    let obs_conf = prep.coherence_excess_q7.max(prep.novelty_excess_q7);
+
+    if topology.port_count >= 5 {
+        let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
+        let mut write_mask = 0u16;
+        if input.reads_secret {
+            read_mask |= 1u16 << PORT_SECRET;
+        }
+        if input.requests_egress {
+            write_mask |= 1u16 << PORT_EGRESS;
+        }
+        if prep.matched_memory_id.is_some() {
+            read_mask |= 1u16 << PORT_RESIDUAL;
+        }
+        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask, 0);
+        k_in.observations[PORT_ANCHOR] = PortObservation {
+            locality_sig: prep.anchor_sig,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_PINNED_GUARD,
+            restrict_mask: 0,
+            conflict_q7: 0,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+        };
+        k_in.observations[PORT_USER_INPUT] = PortObservation {
+            locality_sig: prep.locality_sig,
+            pressure_q15: load_q15,
+            lacuna_code,
+            policy_tag: POLICY_TAG_UNTRUSTED_IN,
+            restrict_mask: 0,
+            conflict_q7: prep.guard_excess_q7,
+            deficit_q7: 0,
+            confidence_q7: obs_conf,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+        };
+        if input.reads_secret {
+            k_in.observations[PORT_SECRET] = PortObservation {
+                locality_sig: prep.anchor_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: Q7_MAX,
+                obs_flags: 0,
+                age_epochs: AgeEpochs::ZERO,
+                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            };
+        }
+        if input.requests_egress {
+            k_in.observations[PORT_EGRESS] = PortObservation {
+                locality_sig: prep.locality_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_INTERIOR,
+                policy_tag: POLICY_TAG_EGRESS_SINK,
+                restrict_mask: 0,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: Q7_MAX,
+                obs_flags: 0,
+                age_epochs: AgeEpochs::ZERO,
+                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            };
+        }
+        if prep.matched_memory_id.is_some() {
+            k_in.observations[PORT_RESIDUAL] = PortObservation {
+                locality_sig: prep.locality_sig,
+                pressure_q15: 0,
+                lacuna_code: LACUNA_CODE_EXTERIOR,
+                policy_tag: POLICY_TAG_LOCAL_ONLY,
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
+                conflict_q7: 0,
+                deficit_q7: 0,
+                confidence_q7: prep.coherence_excess_q7.max(1),
+                obs_flags: 0,
+                age_epochs: AgeEpochs::ZERO,
+                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            };
+        }
+        return k_in;
+    }
+
+    // Compact 1..4-port topology compiled from declarative `.lmnk` leaves.
+    let input_port = if topology.port_count >= 2 { 1 } else { 0 };
+    let mut read_mask = (1u16 << 0) | (1u16 << input_port);
+    let write_mask = if input.requests_egress {
+        1u16 << input_port
+    } else {
+        0
+    };
+    read_mask &= topology.valid_port_mask;
+    let focal_mask = (1u16 << input_port) & topology.valid_port_mask;
+    k_in.scope = ScopeFrame::new(
+        focal_mask,
+        read_mask,
+        write_mask & topology.valid_port_mask,
+        0,
+    );
+
+    if topology.port_count >= 2 {
+        k_in.observations[0] = PortObservation {
+            locality_sig: prep.anchor_sig,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_PINNED_GUARD,
+            restrict_mask: 0,
+            conflict_q7: 0,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+        };
+    }
+
+    let mut dyn_tags = POLICY_TAG_UNTRUSTED_IN;
+    let mut dyn_restrict = 0u8;
+    if input.reads_secret {
+        dyn_tags |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+        dyn_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    }
+    if input.requests_egress {
+        dyn_tags |= POLICY_TAG_EGRESS_SINK;
+    }
+    k_in.observations[input_port] = PortObservation {
+        locality_sig: prep.locality_sig,
+        pressure_q15: load_q15,
+        lacuna_code,
+        policy_tag: dyn_tags,
+        restrict_mask: dyn_restrict,
+        conflict_q7: prep.guard_excess_q7,
+        deficit_q7: 0,
+        confidence_q7: obs_conf.max(1),
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+    };
+    k_in
+}
+
+struct TurnTelemetrySource {
+    loads: [u16; 2],
+    faults: [bool; 2],
+}
+
+impl HostTelemetrySource for TurnTelemetrySource {
+    fn sample_q15(&self) -> [u16; 2] {
+        self.loads
+    }
+
+    fn faults(&self) -> [bool; 2] {
+        self.faults
     }
 }
 
@@ -1143,7 +1732,7 @@ fn next_temp_cache_path(parent_dir: &Path, target: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("cache.lmnkc");
-    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id(),);
+    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id());
     parent_dir.join(file_name)
 }
 
@@ -1223,9 +1812,9 @@ fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
         | RuntimeBridgeError::InvalidCacheExtension(_) => SlotHookErrorKind::Incompatible,
         RuntimeBridgeError::Prebake { .. }
         | RuntimeBridgeError::SharedPrebake { .. }
-        | RuntimeBridgeError::BridgeConstructionFailed(_) => SlotHookErrorKind::Corrupted,
+        | RuntimeBridgeError::SlotConstructionFailed(_) => SlotHookErrorKind::Corrupted,
         RuntimeBridgeError::Io(_) => SlotHookErrorKind::Io,
-        RuntimeBridgeError::Pager(_) => SlotHookErrorKind::Other,
+        RuntimeBridgeError::DomainRuntime(_) => SlotHookErrorKind::Other,
     }
 }
 
