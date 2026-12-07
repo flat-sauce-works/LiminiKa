@@ -14,6 +14,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
@@ -320,33 +322,60 @@ impl LocalStateStore {
         }
         let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
         let encoded = encode_lmnkl(state, self.signing_key.as_ref())?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| StateIoError::Io(e.to_string()))?;
+        const MAX_CREATE_ATTEMPTS: usize = 16;
+
+        let label = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.lmnkl");
+        reject_symlink_or_reparse_at(&target, label)?;
+
+        let legacy_tmp = append_suffix(&target, ".tmp");
+        reject_symlink_or_reparse_at(&legacy_tmp, ".tmp")?;
+        if fs::symlink_metadata(&legacy_tmp).is_ok() {
+            fs::remove_file(&legacy_tmp).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
-        let tmp_path = append_suffix(&target, ".tmp");
-        reject_symlink_or_reparse_at(&tmp_path, ".tmp")?;
-        if fs::symlink_metadata(&tmp_path).is_ok() {
-            fs::remove_file(&tmp_path).map_err(|e| StateIoError::Io(e.to_string()))?;
+
+        let parent_dir = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if parent_dir != Path::new(".") {
+            fs::create_dir_all(parent_dir).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
+
+        let mut created: Option<(PathBuf, File)> = None;
+        for _ in 0..MAX_CREATE_ATTEMPTS {
+            let candidate = next_temp_state_path(parent_dir, &target);
+            match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let cleanup = fs::remove_file(&tmp_path);
-            drop(cleanup);
-            return Err(StateIoError::Io(e.to_string()));
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(StateIoError::Io(e.to_string())),
+            }
         }
-        if let Err(rename_err) = fs::rename(&tmp_path, &target) {
-            let cleanup = fs::remove_file(&tmp_path);
-            drop(cleanup);
-            return Err(StateIoError::Io(rename_err.to_string()));
-        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            StateIoError::Io(format!(
+                "failed to allocate unique temp state file next to '{}'",
+                target.display()
+            ))
+        })?;
+        let mut guard = TempStateFileGuard::new(tmp_path.clone());
+        file.write_all(&encoded)
+            .map_err(|e| StateIoError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| StateIoError::Io(e.to_string()))?;
+        drop(file);
+
+        reject_symlink_or_reparse_at(&target, label)?;
+        fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        guard.disarm();
         Ok(target)
     }
 
@@ -375,11 +404,7 @@ impl LocalStateStore {
             .map_err(|e| StateIoError::Io(e.to_string()))?;
         if bytes.len() > MAX_CONTAINER_BYTES {
             if self.mode == PersistenceMode::Persistent {
-                let corrupt_path = append_suffix(&target, ".corrupt");
-                if corrupt_path.exists() {
-                    let _ = fs::remove_file(&corrupt_path);
-                }
-                let _ = fs::rename(&target, &corrupt_path);
+                quarantine_corrupt_state(&target);
             }
             return Err(StateIoError::Container(ContainerError::Corrupted));
         }
@@ -387,11 +412,7 @@ impl LocalStateStore {
             Ok(state) => Ok(Some(state)),
             Err(err) => {
                 if self.mode == PersistenceMode::Persistent {
-                    let corrupt_path = append_suffix(&target, ".corrupt");
-                    if corrupt_path.exists() {
-                        let _ = fs::remove_file(&corrupt_path);
-                    }
-                    let _ = fs::rename(&target, &corrupt_path);
+                    quarantine_corrupt_state(&target);
                 }
                 Err(err)
             }
@@ -418,6 +439,54 @@ impl SpaceStateStore for LocalStateStore {
         let _ = self.save_state_file(rel_path, state)?;
         Ok(())
     }
+}
+
+struct TempStateFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempStateFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempStateFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn next_temp_state_path(parent_dir: &Path, target: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.lmnkl");
+    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id());
+    parent_dir.join(file_name)
+}
+
+fn quarantine_corrupt_state(target: &Path) {
+    let corrupt_path = append_suffix(target, ".corrupt");
+    if reject_symlink_or_reparse_at(&corrupt_path, ".corrupt").is_err() {
+        return;
+    }
+    if fs::symlink_metadata(&corrupt_path).is_ok() {
+        let _ = fs::remove_file(&corrupt_path);
+    }
+    let _ = fs::rename(target, &corrupt_path);
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -910,11 +979,41 @@ mod tests {
         );
 
         // Legacy schema v1 container must fail closed with `UnsupportedSchema(1)`.
-        let mut legacy = state;
+        let mut legacy = state.clone();
         legacy.meta.schema_version = 1;
         let v1_bytes = encode_lmnkl(&legacy, None).expect("encode v1 fixture");
         let err =
             decode_lmnkl(&v1_bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap_err();
         assert_eq!(err, StateIoError::UnsupportedSchema(1));
+
+        // Repeated atomic saves overwrite cleanly and leave zero temporary files behind.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("liminika_state_io_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = LocalStateStore::new(
+            tmp_dir.clone(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let p1 = store
+            .save_state_file("spaces/root.lmnkl", &state)
+            .expect("initial atomic save");
+        let mut updated = state;
+        updated.meta.last_seen_parent_epoch = LogicalEpoch::new(99);
+        let p2 = store
+            .save_state_file("spaces/root.lmnkl", &updated)
+            .expect("overwrite atomic save");
+        assert_eq!(p1, p2);
+        let reloaded = store
+            .load_state_file("spaces/root.lmnkl", 0xDEAD_BEEF)
+            .expect("reload")
+            .expect("present");
+        assert_eq!(reloaded.meta.last_seen_parent_epoch, LogicalEpoch::new(99));
+        let entries: Vec<_> = fs::read_dir(tmp_dir.join("spaces"))
+            .expect("read spaces dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["root.lmnkl".to_string()]);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

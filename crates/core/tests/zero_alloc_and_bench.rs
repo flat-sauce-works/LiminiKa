@@ -158,7 +158,7 @@ fn build_pipeline_fixture() -> (
 }
 
 #[test]
-fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
+fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations() {
     let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
     let mut kstate = KernelState::new(8_192, 0);
     let mut bbank = BoundBank::new(
@@ -316,6 +316,6 @@ fn release_lv2_core_latency_probe() {
     std::hint::black_box(sink);
     println!(
         "LV2_RELEASE_LATENCY ({target_tag}): compose_16x64={comp_ns:.2} ns, \
-         kernel_to_compose={e2e_ns:.2} ns, three_organs_step={org_ns:.2} ns (iters={iters})"
+         kernel_to_compose={e2e_ns:.2} ns, three_state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

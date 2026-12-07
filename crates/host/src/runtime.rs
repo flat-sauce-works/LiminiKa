@@ -817,11 +817,11 @@ impl DomainRuntime {
                 if lower_than_drift {
                     decision.pulse.tension_kind = TENSION_KIND_CLOCK_DRIFT;
                     decision.pulse.tension_q7 = decision.pulse.tension_q7.max(drift_mag.max(1));
+                    decision.pulse.tension_port_mask |= decision.pulse.source_port_mask;
                     decision.seams.cross_kind_tension = CrossKindTension {
                         kind: TensionKind::ClockDrift,
                         magnitude_q7: decision.pulse.tension_q7,
-                        port_mask: decision.pulse.tension_port_mask
-                            | decision.pulse.source_port_mask,
+                        port_mask: decision.pulse.tension_port_mask,
                         ensemble_spread_q7: decision.pulse.ensemble_spread_q7,
                     };
                 }

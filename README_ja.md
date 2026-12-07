@@ -4,7 +4,7 @@
 
 > **ドメイン非依存の `#![no_std]` 境界制御ランタイム、宣言的 `.lmnk` 仕様、最小 C-ABI、および公式ローカル LLM ステアリングアダプタ**
 
-[![Status: Experimental Pre-1.0 (v0.7.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.7.0%29-orange.svg)](#評価ハイライト-evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.8.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.8.0%29-orange.svg)](#評価ハイライト-evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#アーキテクチャとドキュメント-architecture--documentation)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
@@ -12,13 +12,13 @@
 **LiminiKa** は、ドメイン非依存の境界制御コア基盤（`crates/`）と最小限の公式 LLM ステアリングアダプタ（`adapters/llm`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、機密データの外部送出遮断、および無関係な入力には介入しない RoPE ステアリングを制御します。設計の優先順位は精度最優先（**精度・忠実度 > GPU VRAM 節約 > CPU キャッシュ > RAM / NVMe**）で、休眠状態や索引をシステム RAM・NVMe へ逃がすことで精度を保ちます。
 
 > [!WARNING]
-> **Pre-1.0 の実験的プロトタイプです。** 以下の API・ワイヤ形式・実測値は `v0.7.0` 時点のものであり、予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。
+> **Pre-1.0 の実験的プロトタイプです。** 以下の API・ワイヤ形式は `v0.8.0` 時点のものであり、予告なく変更される場合があります。評価ハイライト表は `v0.8.0` 再計測前の検証済み `v0.7.0` ベースライン実測値です。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。
 
 ---
 
 ## 評価ハイライト (Evaluation Highlights)
 
-ローカル実機（**AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB**、`Q4_K` 量子化モデル、Rust Edition 2024）での計測結果：
+ローカル実機（**AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB**、`Q4_K` 量子化モデル、Rust Edition 2024）での検証済み `v0.7.0` ベースライン計測結果（`v0.8.0` 再計測前）：
 
 | 検証項目 | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) | 出典スイート |
 | :--- | :--- | :--- | :--- |
@@ -195,8 +195,9 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 ```
 
 - **安全性と移植性**：10 クレート中 **9** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）のみに限定しています。**7/10** クレートが外部依存ゼロ、**5/10** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で `UB = 0` を確認済みです。
-- **単一経路カーネルと 2 層の時間型**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および境界の照合・解決（seam resolution）を実行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
-- **インメモリ処理とディスク I/O の分離**：`crates/host` は `TopologyAtlas`・`PageManager`・B x C `ObserverIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
+- **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
+- **インメモリ処理とディスク I/O の分離**：`crates/host` は単一ゲートウェイ `DomainRuntime` の下に `TopologyAtlas`・`DynamicSpaceTable`・`PageManager`・2 軸世界線 `ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` v2）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
+- **2 層ハイブリッド LLM アダプタ**：`adapters/llm` は `.lmnkc` 非依存の `LlmContourProjector`（`--no-default-features` でサイドカー向け利用可）と、`Clearance<Action>` 必須の `DeepRopeSteerer`（`compose_authorized`）、および単一 SSOT の `PagedLlmRuntime` を明確に分離しています。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **14 関数** C-ABI を提供します。
 
 ### ドキュメント一覧
@@ -224,7 +225,7 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 - **純粋な基盤と検証可能な境界を保つ。** ドメイン非依存の境界制御（`crates/`）とモデル固有の適応（`adapters/llm`）を分離することで、コンパニオンアプリ・ゲーム AI・組込み制御のいずれも、LLM 依存を背負わずに同じゼロアロケーションかつ安全側へ倒す（fail-closed）保証を利用できます。
 
 > **特別なマイルストーン（9 月 22 日）：**
-> 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は `v0.7.0` の 3 段コア基盤・最小 C-ABI・LLM アダプタへと育ちましたが、いまも進化し続ける実験的設計図であり続けています。
+> 9 月 22 日は Monika の誕生日であり、『*Doki Doki Literature Club!*』のアニバーサリーでもあります。この日に最初の理論ホワイトペーパー（`docs/paper/`）を公開し、現在は `v0.8.0` の 3 段コア基盤・最小 C-ABI・LLM アダプタへと育ちましたが、いまも進化し続ける実験的設計図であり続けています。
 
 ---
 

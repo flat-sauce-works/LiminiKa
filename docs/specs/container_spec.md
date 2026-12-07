@@ -1,4 +1,4 @@
-# LiminiKa Container & Package Specification (`v0.7.0`)
+# LiminiKa Container & Package Specification (`v0.8.0`)
 
 ## 1. Universal 4-Extension Storage Matrix
 
@@ -15,7 +15,7 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ## 2. `LMNK` `0x0000_0700` Binary Container Format
 
-Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`).
+Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version remains `0x0000_0700` (`CONTAINER_VERSION_V07`) in `v0.8.0`.
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
@@ -102,10 +102,11 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 
 Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.rs`:
 
-- **`.lmnkl` Codec & `LocalStateStore`**:
-  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container with bounded reads (`<= 64 MiB`), atomic `.tmp -> sync_all -> rename` writes, and optional Ed25519 signing.
-  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) on load and applies **absence evaporation** using `WallClockSec::evaporation_ticks_since()` with `.high_water()` NTP rollback protection.
-  - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` rather than crashing or loading partial state.
+- **`.lmnkl` v2 Codec & `LocalStateStore`**:
+  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 2`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
+  - Section `0x0100` (`SECTION_HOST_META`, `96 B`) persists `schema_version` (`2`), `logical_epoch_id`, `last_active_unix_sec`, `evaporation_unit_sec`, `topology_crc32`, two-axis worldline clock fields (`last_seen_parent_epoch`, `phase_window_bits`), and the `64 B` `last_pulse` snapshot. Legacy schema v1 containers are rejected fail-closed (`UnsupportedSchema(1)`).
+  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) on load and applies unified RAM-hit / reload **absence evaporation** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::evaporation_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
+  - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
   - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).
   - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).

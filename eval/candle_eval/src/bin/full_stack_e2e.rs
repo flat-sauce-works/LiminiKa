@@ -1,7 +1,7 @@
 // name: eval/candle_eval/src/bin/full_stack_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Real-GPU RTX 4070 end-to-end validation harness across the complete `v0.7.0` stack
+//! Real-GPU RTX 4070 end-to-end validation harness across the complete `v0.8.0` stack
 //! (`crates/{liminal,kernel,core,spec,host,store}` + `adapters/llm`) and universal 4-extension
 //! pipeline (`.lmnk -> .lmnkp -> .lmnkc -> .lmnkl`) on both `Phi-4-mini Q4_K_M` and
 //! `Ministral-3-3B Q4_K` (`#![forbid(unsafe_code)]`).
@@ -58,7 +58,7 @@ use crate::models::{
 };
 use crate::scaling::{
     IsolationPaths, run_proof2_and_proof3_scaling_and_latency, run_proof4_cross_space_isolation,
-    verify_cross_model_fingerprint_firewall,
+    verify_cross_model_fingerprint_gate,
 };
 
 pub(crate) const MAX_GEN_TOKENS: usize = 64;
@@ -111,7 +111,7 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
         repo_root
             .join(".scratch")
             .join("bench")
-            .join("v0.7.0")
+            .join("v0.8.0")
             .join("phase4d")
             .join(format!("work_{}", model.slug()))
     });
@@ -987,7 +987,7 @@ fn run_proof1_paired_accuracy(
     }
 
     // Cross-model FingerprintMismatch check inside live `LlmSlotCache`.
-    verify_cross_model_fingerprint_firewall(
+    verify_cross_model_fingerprint_gate(
         backend,
         repo_root,
         &mut runtime,
@@ -1198,7 +1198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("========================================================================");
     println!(
-        "LiminiKa v0.7.0 Real-GPU Full-Stack E2E Validation ({})",
+        "LiminiKa v0.8.0 Real-GPU Full-Stack E2E Validation ({})",
         cfg.model.label()
     );
     println!("========================================================================");
@@ -1342,7 +1342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pass_str(proof3_ok)
     );
     println!(
-        "  Proof 4 (Cross-Space Isolation & Border Gate):     {}",
+        "  Proof 4 (Cross-Space Isolation & Package Gate):    {}",
         pass_str(proof4_ok)
     );
     println!("========================================================================");

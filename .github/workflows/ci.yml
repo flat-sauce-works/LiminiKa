@@ -128,6 +128,8 @@ jobs:
               - '.gitignore'
               - '.gitattributes'
               - 'docs/architecture/ARCHITECTURE_MAP.md'
+              - '.github/dependabot.yml'
+              - '.github/SECURITY.md'
               - '.github/workflows/**'
             meta:
               - 'CITATION.cff'
@@ -356,7 +358,7 @@ jobs:
           print(f"Active workspace manifests match {ver}; CMake & C headers match {c_str}.")
           PY
 
-      - name: Verify v0.7 DAG, Purity, Invariants Ledger & Hygiene (xtask)
+      - name: Verify Workspace DAG, Purity, Invariants Ledger & Hygiene (xtask)
         run: cargo run --locked -p xtask -- --check
 
   # =========================================================================

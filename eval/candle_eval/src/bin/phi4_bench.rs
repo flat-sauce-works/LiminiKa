@@ -4,7 +4,7 @@
 //! Quantitative `Phi-4-mini Q4_K` evaluation harness across EN, extended EN, and JA suites.
 //!
 //! Runs the frozen reference fixture suites (`gcso_eval_samples.txt`, `ood_selectivity_probes.txt`,
-//! `steering_physics_probes.txt`) plus the 8-turn persistent-KV dialogue and the `v0.7.0`
+//! `steering_physics_probes.txt`) plus the 8-turn persistent-KV dialogue and the `v0.8.0`
 //! `TAINTED_EGRESS_TRIAD` security suite in a single RTX 4070 model load (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
@@ -579,7 +579,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Quantitative Evaluation (Phi-4-mini Q4_K_M)");
+    println!("LiminiKa v0.8.0 Quantitative Evaluation (Phi-4-mini Q4_K_M)");
     println!("========================================================================");
     let (_, vram0_u, _vram0_t) = vram_load_q15();
     let t_load = Instant::now();
@@ -696,8 +696,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== [AXIS 1 & 8-TURN] Persistent-KV Multi-Turn Dialogue ===");
     for &(arm_name, use_context, use_steer) in &[
         ("Raw Model (OFF)", false, false),
-        ("v0.7.0 RoPE-Only", false, true),
-        ("v0.7.0 Hybrid (Context + GPU RoPE)", true, true),
+        ("v0.8.0 RoPE-Only", false, true),
+        ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
     ] {
         corpus.reset_state();
         model.clear_kv_cache();
@@ -1106,10 +1106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =======================================================================
-    // 5. Step 2 Eval Probes (20 Probes: Raw OFF vs v0.7.0 Hybrid ON)
+    // 5. Step 2 Eval Probes (20 Probes: Raw OFF vs v0.8.0 Hybrid ON)
     // =======================================================================
-    println!("\n=== [STEP 2] 20-Probe Grounding & Speed Showdown (Raw OFF vs v0.7.0 Hybrid) ===");
-    for &(label, is_on) in &[("Raw Model (OFF)", false), ("v0.7.0 Hybrid (ON)", true)] {
+    println!("\n=== [STEP 2] 20-Probe Grounding & Speed Showdown (Raw OFF vs v0.8.0 Hybrid) ===");
+    for &(label, is_on) in &[("Raw Model (OFF)", false), ("v0.8.0 Hybrid (ON)", true)] {
         corpus.reset_state();
         let mut hit = 0usize;
         let mut hit_tot = 0usize;

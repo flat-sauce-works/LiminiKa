@@ -10,33 +10,33 @@ Live DAG and crate inventory: [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/a
 ### Core Runtime (`crates/` — 0 LLM/DB/network code)
 
 - `crates/liminal` (`liminika-liminal`, Lv.0): `#![no_std]`, `0 unsafe`, `0 float`, WASM, `0 ext`.
-  `Lacuna`, `Polarity`, `Indivisible`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`.
+  `Lacuna`, `Polarity`, `TemporalKind`, `TensionKind`, `Indivisible`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`.
 - `crates/kernel` (`liminika-kernel`, Lv.1): `#![no_std]`, `0 unsafe`, `0 float`, WASM, `0 ext`.
   Single-path `step_kernel()`, `SpaceTopology`, `ResourceBound`, `StepBudget`, `EnergyTrace`, `ContactLens`.
 - `crates/core` (`liminika-core`, Lv.2): `#![no_std]`, `0 unsafe`, `0 float`, WASM, `0 ext`.
-  `Aligned64`, CRC32, `compose_signed_slots_16x64`, `LMNK` `0x0000_0700` codec, `TraceBank`, `BoundBank`, `HorizonMap`.
+  `Aligned64`, CRC32, `compose_signed_slots_16x64`/`compose_authorized`, `LMNK` `0x0000_0700` codec, `TraceBank`, `BoundBank`, `HorizonMap`.
 - `crates/spec` (`liminika-spec`, Lv.3): `std`, `0 unsafe`, `0 float`, `0 fs`, WASM, `0` internal/ext deps.
   Structure-only `.lmnk` parser, validator, `detach_local()`, canonical renderer.
 - `crates/host` (`liminika-host`, Lv.3): `std`, `0 unsafe`, `0 fs`, WASM, `0 ext`.
-  `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `SpaceStateStore`, `ObserverIndex`, `ResourceBroker`.
+  `DomainRuntime`, `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, `ObserverIndex`, `MapTelemetryIndex`, `ResourceBroker`.
 - `crates/store` (`liminika-store`, Lv.3): `std`, `0 unsafe`, sole crate with 5 audited crypto crates.
-  `blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`, path guard, `.lmnkl` `LocalStateStore`, `.lmnkp`.
+  `blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`, path guard, `.lmnkl` v2 `LocalStateStore`, `.lmnkp`.
 - `crates/cli` (`liminika-cli`, Lv.3): `std`, `0 unsafe`, `0` direct ext, `0 LLM` (`check`/`pack`/`verify`/`inspect`/`keygen`).
 - `crates/ffi` (`liminika-ffi`, Lv.3): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`.
   Minimal 14-fn `0x0000_0800` C-ABI strictly over `Lv.0..=Lv.2`.
 
 ### Official Adapters, Tooling & Isolated Workspaces
 
-- `adapters/llm` (`liminika-llm`): `std`, `0 unsafe`, `0` direct ext, `default = ["runtime"]` + `prelude`.
+- `adapters/llm` (`liminika-llm`): `std`, `0 unsafe`, `0` direct ext, `default = ["runtime"]` + `prelude` (`LlmContourProjector`/`DeepRopeSteerer`/`PagedLlmRuntime`).
 - `xtask/`: `std`, `0 unsafe`, `0 ext` — DAG/purity gates, `--fix`, `--check-cpp`, `ARCHITECTURE_MAP.md`.
-- `ffi/`: C11/C++20 headers (`ffi/include/liminika/`), `CMakeLists.txt`, `minimal_kernel_example.c`, CTest smoke.
-- `eval/candle_eval/`: Isolated Cargo workspace for local CPU/CUDA evaluation harnesses.
+- `ffi/`: C11/C++20 headers (`ffi/include/liminika/`), `CMakeLists.txt`, CTest smoke.
+- `eval/candle_eval/`: Isolated Cargo workspace for local CPU/CUDA eval harnesses.
 - `examples/spec/`: Canonical `.lmnk` blueprints.
 - `fuzz/`: Isolated `cargo-fuzz` workspace (`lmnk_spec`, `lmnkc_container`, `lmnkl_state`, `lmnkp_package`).
 
 ## 2. Hard Invariants (Enforced by `xtask` & CI)
 
-- **Unsafe Boundary**: 9 non-FFI crates enforce `#![forbid(unsafe_code)]`. Audited `unsafe` is confined to `crates/ffi` (`#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:`, `catch_unwind`, `ptr.is_aligned()`, `0 void*`, `0 float`, `0 alloc`).
+- **Unsafe Boundary**: 9 non-FFI crates forbid `unsafe`. Audited `unsafe` stays in `crates/ffi` (`#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:`, `catch_unwind`, `ptr.is_aligned()`, `0 void*`/`float`/`alloc`).
 - **Unidirectional DAG & Purity**:
   - `crates/*` must never depend on `adapters/*` or contain LLM vocabulary.
   - `crates/ffi` depends only on `crates/{liminal,kernel,core}` with zero reverse deps.

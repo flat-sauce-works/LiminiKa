@@ -21,10 +21,10 @@ use std::rc::Rc;
 use liminika_core::TraceDeposit;
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DomainMapFilter,
-    DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES,
-    HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator, PersistenceMode, SpaceBlueprint,
-    SpaceId, SpaceStateStore, StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec,
-    validate_archive_relative_path,
+    DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
+    ExecutorSlotId, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
+    PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
+    StaticTelemetrySource, TopologyAtlas, WallClockSec, validate_archive_relative_path,
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS,
@@ -1028,4 +1028,122 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         0,
         "matched hypothesis must be consumed from HorizonMap"
     );
+}
+
+#[derive(Default)]
+struct CountingSlotHook {
+    activations: usize,
+    evictions: usize,
+}
+
+impl ExecutorSlotHook for CountingSlotHook {
+    fn on_slot_activated(
+        &mut self,
+        _space_id: SpaceId,
+        _slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError> {
+        self.activations += 1;
+        Ok(())
+    }
+
+    fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {
+        self.evictions += 1;
+    }
+}
+
+#[test]
+fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mask() {
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(3, false),
+        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+            60,
+        ))),
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(7));
+    let ethics_sp = make_space(
+        "timeless_ethics",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    let bp = AtlasBlueprint {
+        spaces: vec![root_sp, ethics_sp],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 0,
+            local_port: 2,
+            target: 1,
+        }],
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("runtime");
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut hook = CountingSlotHook::default();
+
+    // Turn 1: cold-birth calm step establishes logical_epoch == 1.
+    let mut calm = KernelInput::empty();
+    calm.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    calm.observations[0].locality_sig = 0x1122_3344;
+    calm.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    calm.observations[0].confidence_q7 = 100;
+    let mut b1 = StepBudget::new(4);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            Some(&mut hook),
+        )
+        .expect("turn 1");
+    assert_eq!(out1.pulse.epoch_id, LogicalEpoch::new(1));
+    assert_eq!(hook.activations, 1);
+
+    // Turn 2: long physical absence triggers host_clock_drift + on-demand Timeless rollback re-cut.
+    // Hook activation must happen strictly once for turn 2 (total == 2), local_epoch must advance
+    // strictly once (== 2), and pulse.tension_port_mask must match tension.port_mask.
+    let after_long_gap = origin.saturating_add_sec(60 * 300);
+    let mut b2 = StepBudget::new(4);
+    let out2 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: after_long_gap,
+            },
+            Some(&mut hook),
+        )
+        .expect("turn 2 drift + rollback");
+    assert_eq!(out2.timeless_links_consulted, 1);
+    assert_eq!(out2.pulse.epoch_id, LogicalEpoch::new(2));
+    assert_eq!(
+        hook.activations, 2,
+        "rollback re-cut must never double-invoke ExecutorSlotHook::on_slot_activated"
+    );
+    assert_eq!(out2.absence_ticks, 255);
+    assert_ne!(out2.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+    assert_eq!(
+        out2.pulse.tension_port_mask, out2.tension.port_mask,
+        "BoundaryPulse::tension_port_mask must remain synchronized with CrossKindTension::port_mask"
+    );
+    assert_ne!(out2.pulse.tension_port_mask, 0);
 }

@@ -977,7 +977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Cross-Model Evaluation (Ministral-3-3B Q4_K)");
+    println!("LiminiKa v0.8.0 Cross-Model Evaluation (Ministral-3-3B Q4_K)");
     println!("========================================================================");
     let (_, vram0_u, _) = vram_load_q15();
     let t_load = Instant::now();
@@ -1025,7 +1025,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =======================================================================
     // 1. Prebake v2 Cold/Warm + Cross-Model Fingerprint Verification Gate Proof
     // =======================================================================
-    println!("\n=== [PREBAKE] Shader-Cache v2 & Cross-Model Fingerprint Firewall ===");
+    println!("\n=== [PREBAKE] Compiled Cache v2 & Cross-Model Fingerprint Gate ===");
     let probes = default_startup_prior_probes();
     let geom = ministral3_geometry();
     let model_hash = compute_dir_model_hash(&model_dir)?;
@@ -1122,7 +1122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Ministral-3 cache MUST be rejected by Phi-4 fingerprint"
         );
         println!(
-            "  [Cross-Model Firewall] Phi-4->Ministral3=FingerprintMismatch (PASS) | Ministral3->Phi-4=FingerprintMismatch (PASS)"
+            "  [Cross-Model Gate] Phi-4->Ministral3=FingerprintMismatch (PASS) | Ministral3->Phi-4=FingerprintMismatch (PASS)"
         );
     }
 
@@ -1188,7 +1188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     for &(arm, use_ctx, use_steer) in &[
         ("Raw Model (OFF)", false, false),
-        ("v0.7.0 Hybrid (Context + GPU RoPE)", true, true),
+        ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
     ] {
         en_corpus.reset_state();
         model.clear_kv_cache();

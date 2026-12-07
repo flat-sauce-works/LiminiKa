@@ -376,7 +376,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
 }
 
 #[test]
-fn test4_four_organ_reversible_paging_roundtrip_and_continuation() {
+fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 2;
     topo.ports[0] = PortSpec::new(

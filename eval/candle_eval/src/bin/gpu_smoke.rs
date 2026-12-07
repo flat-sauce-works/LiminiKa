@@ -305,7 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
+    println!("LiminiKa v0.8.0 Live Smoke (Phi-4-mini Q4_K_M on RTX 4070)");
     println!("========================================================================");
     let (vram0_q15, vram0_used, vram0_tot) = vram_load_q15();
     println!("Initial GPU VRAM: {vram0_used}/{vram0_tot} MiB (Q0.15={vram0_q15})");

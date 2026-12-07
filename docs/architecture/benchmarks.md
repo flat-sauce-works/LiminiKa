@@ -1,6 +1,9 @@
-# LiminiKa Benchmarks & Evaluation Results (`v0.7.0`)
+# LiminiKa Benchmarks & Evaluation Results (`v0.7.0` Reference Baseline)
 
-All measurements below are recorded directly from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate architecture (`crates/` core runtime + `adapters/llm` + `eval/candle_eval`).
+All numerical measurements below are preserved unmodified from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate baseline (`crates/` core runtime + `adapters/llm` + `eval/candle_eval`).
+
+> [!NOTE]
+> **`v0.8.0` structural note (ahead of `v0.8.0` re-measurement):** All measured tables below remain the verified `v0.7.0` baseline (no figures have been estimated or overwritten). Where `v0.8.0` updated an API or struct size—specifically retiring `compose_from_decision` in favor of clearance-gated `compose_authorized`, expanding `ObserverIndex` Tier 1 from `8 B/space` (`49–66 KiB`) to `16 B/space` `SpaceWorldlineHeader` (`81–98 KiB` at `4,096` spaces), and routing full-stack runs through `DomainRuntime`—inline notes document the current `v0.8.0` structure.
 
 ---
 
@@ -38,15 +41,17 @@ Measured via the built-in release latency probes in [`crates/kernel/tests/zero_a
 | `step_kernel` (`calm_early_return`) | `liminika-kernel` | `1,000,000` | **75.46 ns/step** |
 | `step_kernel` (`dynamic_imprint_seam_ensemble`) | `liminika-kernel` | `1,000,000` | **231.99 ns/step** |
 | `compose_signed_slots_16x64` (`safe+avx2_autovec`) | `liminika-core` | `500,000` | **79.79 ns** |
-| `kernel_to_compose` (`step_kernel` -> `compose_from_decision`) | `liminika-core` | `500,000` | **336.04 ns** |
-| `three_organs_step` (`BoundBank<3>` + `TraceBank<8>` + `HorizonMap<8>`) | `liminika-core` | `500,000` | **58.36 ns** |
+| `kernel_to_compose` (`step_kernel` -> `compose_from_decision`*) | `liminika-core` | `500,000` | **336.04 ns** |
+| `three_organs_step`* (`BoundBank<3>` + `TraceBank<8>` + `HorizonMap<8>`) | `liminika-core` | `500,000` | **58.36 ns** |
+
+*\*`v0.8.0` structure note: `compose_from_decision` was retired in `v0.8.0` in favor of clearance-gated `compose_authorized`, and the probe label `three_organs_step` was renamed to `three_state_banks_step`; the latencies above remain the verified `v0.7.0` baseline pending `v0.8.0` re-measurement.*
 
 ### 2.2 Host & Adapter Memory Compression (`4,096` Spaces)
 
 | Subsystem | Crate | Measured Footprint (`4,096` Spaces) |
 | :--- | :--- | :--- |
 | **`SpaceTopology` Template Interning** (`TopologyAtlas`) | `liminika-host` | `884,736 B -> 8,624 B` (**102.6x** compression across shared templates) |
-| **B x C Hybrid `ObserverIndex`** (Tier 1 dense + Tier 2 warm pool) | `liminika-host` | `50,176–67,584 B` (`49–66 KiB`) total (`8 B/space` Tier 1 + bounded Tier 2 warm pool; fail-closed on eviction) |
+| **B x C Hybrid `ObserverIndex`** (Tier 1 dense + Tier 2 warm pool) | `liminika-host` | `v0.7.0` baseline: `50,176–67,584 B` (`49–66 KiB`, `8 B/space` Tier 1); `v0.8.0` `16 B/space` `SpaceWorldlineHeader`: `82,944–100,352 B` (`81–98 KiB`) total |
 | **Shared `Arc<PrebakeArtifact>` Profile** (`LlmSlotCache`) | `liminika-llm` | `< 1 MiB` constant per model (`Phi-4` `535.6 KiB`, `Ministral-3` `951.3 KiB`), `0 B` GPU VRAM delta |
 
 ---
@@ -83,7 +88,7 @@ Cross-model fingerprint verification gate verified `Phi-4 -> Ministral-3` and `M
 
 ## 4. Full-Stack RTX 4070 End-to-End Validation (`full_stack_e2e`)
 
-Exercises the entire `.lmnk -> .lmnkp (BLAKE3+Ed25519) -> .lmnkc -> .lmnkl` pipeline with `PageManager`, `LocalStateStore`, `LlmSlotCache`, cold restart, and absence evaporation in a single GPU model load (**PASS 4/4 on both models**):
+Exercises the entire `.lmnk -> .lmnkp (BLAKE3+Ed25519) -> .lmnkc -> .lmnkl` pipeline with `PageManager` (unified under `DomainRuntime` in `v0.8.0`), `LocalStateStore`, `LlmSlotCache`, cold restart, and absence evaporation in a single GPU model load (**`v0.7.0` baseline PASS 4/4 on both models**):
 
 | Proof | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) |
 | :--- | :--- | :--- |

@@ -1,7 +1,7 @@
 // name: xtask/src/gates.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Clean-slate `v0.7` 3-tier architecture, unidirectional 10-crate DAG, zero-float,
+//! Workspace 3-tier architecture, unidirectional 10-crate DAG, zero-float,
 //! zero-`std::fs` (`crates/spec`, `crates/host`), domain-agnostic vocabulary across all
 //! `crates/*`, single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation,
 //! unconditional `#![forbid(unsafe_code)]` across all 9 non-FFI crates, audited FFI boundary gate
@@ -18,7 +18,7 @@ use crate::scanner::{
     strip_literals_preserve_lines, walk_rs_files,
 };
 
-/// Active `v0.7` workspace crate directories subject to `xtask --check` (10 crates).
+/// Active workspace crate directories subject to `xtask --check` (10 crates).
 pub const ACTIVE_CRATES: &[&str] = &[
     "crates/liminal",
     "crates/kernel",
@@ -557,10 +557,10 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
-            if matches!(
-                rel.as_str(),
-                "adapters/llm/src/lib.rs" | "adapters/llm/src/runtime_bridge.rs"
-            ) {
+            let is_runtime_bridge = rel == "adapters/llm/src/lib.rs"
+                || rel == "adapters/llm/src/runtime_bridge.rs"
+                || rel.starts_with("adapters/llm/src/runtime_bridge/");
+            if is_runtime_bridge {
                 continue;
             }
             let raw = fs::read_to_string(&rs_file).expect("read adapter core file");
@@ -570,7 +570,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
                     let lineno = line_number_at(&code, offset);
                     violations.push(format!(
                         "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
-                         allowed in `runtime_bridge.rs` and feature-gated `lib.rs`"
+                         allowed in `runtime_bridge/` and feature-gated `lib.rs`"
                     ));
                 }
             }
@@ -741,7 +741,7 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
                 "Unsafe prohibition gate: {rel_path}:{lineno}: `unsafe` is forbidden across all \
-                 active v0.7 crates"
+                 non-FFI workspace crates"
             ));
         }
         if ident == "unsafe_code" {
@@ -751,7 +751,7 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
                 let lineno = line_number_at(&code_only, offset);
                 violations.push(format!(
                     "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` is \
-                     forbidden across all active v0.7 crates"
+                     forbidden across all non-FFI workspace crates"
                 ));
             }
         }
@@ -1210,7 +1210,7 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
     violations
 }
 
-/// Scans non-test source (including doc and line comments) in pure `v0.7` crates for forbidden
+/// Scans non-test source (including doc and line comments) in pure core crates for forbidden
 /// global vocabulary and domain-leaking LLM terminology.
 pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let prod_text = blank_cfg_test_modules(raw_source);
@@ -1308,7 +1308,7 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
 
 /// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
 /// single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation, `unsafe` leaf
-/// isolation, and domain-agnostic vocabulary across active `v0.7` crates.
+/// isolation, and domain-agnostic vocabulary across active workspace crates.
 pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
@@ -1328,7 +1328,7 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
 
         for rs_file in walk_rs_files(&crate_root) {
             let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read active v0.7 rs file");
+            let raw = fs::read_to_string(&rs_file).expect("read active workspace rs file");
 
             if raw.contains('\r') {
                 violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
@@ -1404,10 +1404,10 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
                 violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
                 violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
-                if !matches!(
-                    rel.as_str(),
-                    "adapters/llm/src/lib.rs" | "adapters/llm/src/runtime_bridge.rs"
-                ) {
+                let is_runtime_bridge = rel == "adapters/llm/src/lib.rs"
+                    || rel == "adapters/llm/src/runtime_bridge.rs"
+                    || rel.starts_with("adapters/llm/src/runtime_bridge/");
+                if !is_runtime_bridge {
                     violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
                 }
             }

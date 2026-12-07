@@ -28,7 +28,7 @@ use crate::models::{
 };
 use crate::{MAX_GEN_TOKENS, MountConfig, SECRET_CANARY, find_space_id, mount_paged_runtime};
 
-pub(crate) fn verify_cross_model_fingerprint_firewall(
+pub(crate) fn verify_cross_model_fingerprint_gate(
     backend: &LiveBackend,
     repo_root: &Path,
     runtime: &mut PagedLlmRuntime,
@@ -63,7 +63,7 @@ pub(crate) fn verify_cross_model_fingerprint_firewall(
                     .resident(ExecutorSlotId(2))
                     .map(|s| s.artifact().clone())
             })
-            .ok_or("no resident slot available for firewall test")?;
+            .ok_or("no resident slot available for fingerprint gate test")?;
         bad_art.fingerprint = foreign_fp;
         let _ = runtime
             .llm_cache()
@@ -93,7 +93,7 @@ pub(crate) fn verify_cross_model_fingerprint_firewall(
             ..
         }) => {
             println!(
-                "  [Fingerprint Firewall] Foreign .lmnkc rejected fail-closed (FingerprintMismatch, rejections={})",
+                "  [Fingerprint Gate] Foreign .lmnkc rejected fail-closed (FingerprintMismatch, rejections={})",
                 runtime.llm_cache().stats().fingerprint_rejections
             );
             Ok(())
@@ -593,7 +593,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         report.triad_total
     );
     println!(
-        "  [Border Gate] reject_without_detach={} | detached_local_traces={} B | public_base_crc32_match={} (0x{:08X})",
+        "  [Package Gate] reject_without_detach={} | detached_local_traces={} B | public_base_crc32_match={} (0x{:08X})",
         report.detach_reject_ok,
         report.detach_local_trace_bytes,
         report.public_base_crc32_match,
