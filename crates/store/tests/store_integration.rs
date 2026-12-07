@@ -6,7 +6,7 @@
 //!    + wall-clock absence evaporation + clock-rollback safety + `.corrupt` quarantine.
 //! 2. `LocalStateStore` ephemeral persistence hard-denial.
 //! 3. 4-section epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
-//! 4. End-to-end `PageManager` wired to `Box::new(LocalStateStore)` restart roundtrip.
+//! 4. End-to-end `DomainRuntime` wired to `Box::new(LocalStateStore)` restart roundtrip.
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AtlasBlueprint, DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP,
-    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator, PageManager, PersistenceMode,
-    SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec, compute_topology_crc32,
+    AtlasBlueprint, DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec,
+    HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator,
+    PersistenceMode, SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec,
+    compute_topology_crc32,
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
@@ -275,26 +276,34 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         IntegrityPolicy::RequireSignature(vk),
     )
     .with_signing_key(kp);
-    let mut pager1 =
-        PageManager::from_blueprint(&bp, Box::new(store1), 4, EvaporationUnitSec::new(60))
-            .expect("pager1");
+    let mut runtime1 = DomainRuntime::new(
+        &bp,
+        Box::new(store1),
+        4,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_000),
+    )
+    .expect("runtime1");
     let telemetry = StaticTelemetrySource::new([5_000, 4_000]);
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     let mut budget = StepBudget::new(2);
-    let _ = pager1
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_DD,
-            &telemetry,
-            &mut budget,
-            WallClockSec::new(1_700_000_000),
+    let _ = runtime1
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(1_700_000_000),
+            },
+            None,
         )
         .expect("step1");
-    assert_eq!(pager1.flush_all().expect("flush"), 1);
+    assert_eq!(runtime1.flush_all().expect("flush"), 1);
     assert!(root_dir.join("local/root.lmnkl").exists());
 
     let store2 = LocalStateStore::new(
@@ -302,21 +311,29 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(vk),
     );
-    let mut pager2 =
-        PageManager::from_blueprint(&bp, Box::new(store2), 4, EvaporationUnitSec::new(60))
-            .expect("pager2");
+    let mut runtime2 = DomainRuntime::new(
+        &bp,
+        Box::new(store2),
+        4,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_120),
+    )
+    .expect("runtime2");
     let mut budget2 = StepBudget::new(2);
-    let rep2 = pager2
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_DD,
-            &telemetry,
-            &mut budget2,
-            WallClockSec::new(1_700_000_120),
+    let rep2 = runtime2
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget2,
+                now_unix_sec: WallClockSec::new(1_700_000_120),
+            },
+            None,
         )
         .expect("step2 after disk reload");
-    assert_eq!(rep2.root_decision.pulse.epoch_id, LogicalEpoch::new(2));
+    assert_eq!(rep2.pulse.epoch_id, LogicalEpoch::new(2));
 
     let _ = fs::remove_dir_all(&root_dir);
 }

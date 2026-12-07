@@ -790,7 +790,7 @@ fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
         if let Some(entry) = map.get(idx) {
             let r = entry.face.raw();
             out.extend_from_slice(&(idx as u16).to_le_bytes());
-            out.extend_from_slice(&r.domain_id.to_le_bytes());
+            out.extend_from_slice(&r.channel_id.to_le_bytes());
             out.push(r.polarity);
             out.push(r.depth);
             out.extend_from_slice(&r.shape.channel_mask.to_le_bytes());
@@ -827,7 +827,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
         let sl = &b[off..off + HORIZON_RECORD_BYTES];
         let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
         let raw = CutFaceRaw {
-            domain_id: u16::from_le_bytes([sl[2], sl[3]]),
+            channel_id: u16::from_le_bytes([sl[2], sl[3]]),
             polarity: sl[4],
             depth: sl[5],
             shape: CutShape {
@@ -880,7 +880,7 @@ mod tests {
     fn decode_horizon_map_rejects_duplicate_slot_index() {
         let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
-            domain_id: 1,
+            channel_id: 1,
             polarity: SEAM_POLARITY_PREDICTED,
             depth: 1,
             shape,
@@ -932,7 +932,7 @@ mod tests {
 
         let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let tl_face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
-            domain_id: 2,
+            channel_id: 2,
             polarity: SEAM_POLARITY_PREDICTED,
             depth: 1,
             shape,

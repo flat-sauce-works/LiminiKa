@@ -217,12 +217,13 @@ impl KernelDecision {
     }
 }
 
-/// Folds observed 4x8-bit locality signatures via locality-preserving weighted bit majority
-/// (`O(1)` fast path when 0, 1, or all-identical signatures are observed; deterministic focal/weight
-/// tie-breaking on equal bit votes).
+/// Folds observed 4x8-bit locality signatures over set slots in `slot_mask` via
+/// locality-preserving weighted bit majority (`O(1)` fast path when 0, 1, or all-identical
+/// signatures are observed; deterministic focal/weight tie-breaking on equal bit votes).
 #[inline]
 const fn fold_locality_signatures(
     obs_count: u8,
+    slot_mask: u16,
     first_sig: u32,
     all_same_sig: bool,
     sigs: &[u32; MAX_PORTS],
@@ -237,9 +238,10 @@ const fn fold_locality_signatures(
     }
     let mut ones = [0u16; LOCALITY_SIG_BITS];
     let mut total_w = 0u16;
-    let count = obs_count as usize;
-    let mut i = 0usize;
-    while i < count {
+    let mut mask = slot_mask;
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
         let sig = sigs[i];
         let w = weights[i];
         total_w = total_w.saturating_add(w);
@@ -250,7 +252,6 @@ const fn fold_locality_signatures(
             }
             b += 1;
         }
-        i += 1;
     }
     let mut out = 0u32;
     let mut b = 0usize;
@@ -456,6 +457,7 @@ pub fn step_kernel(
     let mut peak_pressure_q15 = input.load_sample_q15;
     let mut deposit_energy_q7 = 0u8;
 
+    let mut observed_port_mask = 0u16;
     let mut observed_temporal_mask = 0u16;
     let mut observed_temporal_interior_mask = 0u16;
     let mut clock_drift_mask = 0u16;
@@ -463,12 +465,21 @@ pub fn step_kernel(
     let mut has_topology_view = false;
 
     let mut obs_count = 0u8;
-    let mut first_sig = 0u32;
-    let mut all_same_sig = true;
     let mut sig_buf = [0u32; MAX_PORTS];
     let mut sig_weights = [0u16; MAX_PORTS];
-    let mut best_tie_key = 0u32;
-    let mut best_tie_sig = 0u32;
+    let mut dyn_count = 0u8;
+    let mut dyn_slot_mask = 0u16;
+    let mut dyn_first_sig = 0u32;
+    let mut dyn_all_same = true;
+    let mut dyn_tie_key = 0u32;
+    let mut dyn_tie_sig = 0u32;
+    let mut anc_count = 0u8;
+    let mut anc_slot_mask = 0u16;
+    let mut anc_first_sig = 0u32;
+    let mut anc_all_same = true;
+    let mut anc_tie_key = 0u32;
+    let mut anc_tie_sig = 0u32;
+    let mut view_first_sig = 0u32;
 
     let mut scan = active_mask;
     while scan != 0 {
@@ -495,6 +506,7 @@ pub fn step_kernel(
         }
         folded_lacuna = folded_lacuna.fold_lossless(lac);
         if lac.observed() {
+            observed_port_mask |= bit;
             let is_timeless_obs = spec.is_timeless() || obs.is_timeless_source();
             if is_timeless_obs {
                 timeless_port_mask |= bit;
@@ -530,21 +542,46 @@ pub fn step_kernel(
             let is_focal = ((input.scope.focal_mask >> p) & 1) != 0;
             let tie_key = (u32::from(is_focal) << FOCAL_TIE_KEY_SHIFT) | u32::from(sig_w);
             let slot = obs_count as usize;
-            if obs_count == 0 {
-                first_sig = obs.locality_sig;
-                best_tie_key = tie_key;
-                best_tie_sig = obs.locality_sig;
-            } else {
-                if obs.locality_sig != first_sig {
-                    all_same_sig = false;
-                }
-                if tie_key > best_tie_key {
-                    best_tie_key = tie_key;
-                    best_tie_sig = obs.locality_sig;
-                }
-            }
             sig_buf[slot] = obs.locality_sig;
             sig_weights[slot] = sig_w;
+            let slot_bit = 1u16 << slot;
+            if spec.is_topology_view() {
+                if view_first_sig == 0 {
+                    view_first_sig = obs.locality_sig;
+                }
+            } else if spec.is_anchor() {
+                if anc_count == 0 {
+                    anc_first_sig = obs.locality_sig;
+                    anc_tie_key = tie_key;
+                    anc_tie_sig = obs.locality_sig;
+                } else {
+                    if obs.locality_sig != anc_first_sig {
+                        anc_all_same = false;
+                    }
+                    if tie_key > anc_tie_key {
+                        anc_tie_key = tie_key;
+                        anc_tie_sig = obs.locality_sig;
+                    }
+                }
+                anc_slot_mask |= slot_bit;
+                anc_count += 1;
+            } else {
+                if dyn_count == 0 {
+                    dyn_first_sig = obs.locality_sig;
+                    dyn_tie_key = tie_key;
+                    dyn_tie_sig = obs.locality_sig;
+                } else {
+                    if obs.locality_sig != dyn_first_sig {
+                        dyn_all_same = false;
+                    }
+                    if tie_key > dyn_tie_key {
+                        dyn_tie_key = tie_key;
+                        dyn_tie_sig = obs.locality_sig;
+                    }
+                }
+                dyn_slot_mask |= slot_bit;
+                dyn_count += 1;
+            }
             obs_count += 1;
 
             if obs.conflict_q7 > peak_conflict_q7 {
@@ -576,14 +613,29 @@ pub fn step_kernel(
         return build_fault_decision(state, policy, active_mask);
     }
 
-    let folded_sig = fold_locality_signatures(
-        obs_count,
-        first_sig,
-        all_same_sig,
-        &sig_buf,
-        &sig_weights,
-        best_tie_sig,
-    );
+    let folded_sig = if dyn_count > 0 {
+        fold_locality_signatures(
+            dyn_count,
+            dyn_slot_mask,
+            dyn_first_sig,
+            dyn_all_same,
+            &sig_buf,
+            &sig_weights,
+            dyn_tie_sig,
+        )
+    } else if anc_count > 0 {
+        fold_locality_signatures(
+            anc_count,
+            anc_slot_mask,
+            anc_first_sig,
+            anc_all_same,
+            &sig_buf,
+            &sig_weights,
+            anc_tie_sig,
+        )
+    } else {
+        view_first_sig
+    };
     let any_observed = folded_lacuna.observed();
     let any_exterior = matches!(folded_lacuna, Lacuna::Exterior);
     let any_temporal_observed = observed_temporal_mask != 0;
@@ -699,6 +751,7 @@ pub fn step_kernel(
     if calm_candidate {
         let calm_ctx = EnsembleContext {
             scope: input.scope,
+            observed_port_mask,
             eff_tags: &eff_tags,
             eff_restricts: &eff_restricts,
             lane_scores_q7: &input.lane_scores_q7,
@@ -772,6 +825,7 @@ pub fn step_kernel(
     let target_k = state.resource_bound.scale_width(policy.max_k);
     let full_ctx = EnsembleContext {
         scope: input.scope,
+        observed_port_mask,
         eff_tags: &eff_tags,
         eff_restricts: &eff_restricts,
         lane_scores_q7: &input.lane_scores_q7,
@@ -809,20 +863,20 @@ pub fn step_kernel(
     } else if blocked_ports != 0 {
         if let Some(ref act) = seams.primary_action_clearance {
             let info = act.as_ref();
-            let l_blk = (info.left_domain as usize) < MAX_PORTS
-                && ((blocked_ports >> info.left_domain) & 1) != 0;
-            let r_blk = (info.right_domain as usize) < MAX_PORTS
-                && ((blocked_ports >> info.right_domain) & 1) != 0;
+            let l_blk = (info.left_channel as usize) < MAX_PORTS
+                && ((blocked_ports >> info.left_channel) & 1) != 0;
+            let r_blk = (info.right_channel as usize) < MAX_PORTS
+                && ((blocked_ports >> info.right_channel) & 1) != 0;
             if l_blk || r_blk {
                 seams.primary_action_clearance = None;
             }
         }
         if let Some(ref com) = seams.primary_commit_clearance {
             let info = com.as_ref();
-            let l_blk = (info.left_domain as usize) < MAX_PORTS
-                && ((blocked_ports >> info.left_domain) & 1) != 0;
-            let r_blk = (info.right_domain as usize) < MAX_PORTS
-                && ((blocked_ports >> info.right_domain) & 1) != 0;
+            let l_blk = (info.left_channel as usize) < MAX_PORTS
+                && ((blocked_ports >> info.left_channel) & 1) != 0;
+            let r_blk = (info.right_channel as usize) < MAX_PORTS
+                && ((blocked_ports >> info.right_channel) & 1) != 0;
             if l_blk || r_blk {
                 seams.primary_commit_clearance = None;
             }
@@ -1420,14 +1474,18 @@ mod tests {
         };
         let mut state = KernelState::new(4_096, 0);
         let mut input = KernelInput::empty();
-        // Zero external lane_scores_q7: Stage 4 verified seam alone must elevate Lane 1 above Lane 0.
-        input.scope = ScopeFrame::new(0b001, 0b011, 0, 0);
+        // Zero external lane_scores_q7: Stage 4 verified seam alone must elevate Lane 1 above Lane 0
+        // while port 2 is observed so Lane 0 satisfies its `required_mask` and forms a 2-lane split.
+        input.scope = ScopeFrame::new(0b001, 0b111, 0, 0);
         input.observations[0].lacuna_code = Lacuna::Interior.code();
         input.observations[0].confidence_q7 = 110;
         input.observations[0].locality_sig = 0x12_34_56_78;
         input.observations[1].lacuna_code = Lacuna::Interior.code();
         input.observations[1].confidence_q7 = 105;
         input.observations[1].locality_sig = 0x12_34_56_78;
+        input.observations[2].lacuna_code = Lacuna::Interior.code();
+        input.observations[2].confidence_q7 = 10;
+        input.observations[2].locality_sig = 0xAA_BB_CC_DD;
 
         let mut dec = step_kernel(&topo, &policy, &mut state, &input);
         assert_eq!(dec.ensemble.primary_lane, 1);
@@ -1446,5 +1504,47 @@ mod tests {
         assert!(taken.is_some());
         assert!(dec.take_commit_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
+    }
+
+    #[test]
+    fn folded_sig_prefers_dynamic_ports_over_anchor_and_falls_back_when_anchor_only() {
+        use crate::invariants::PORT_ROLE_TEMPORAL;
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // 1. Anchor-only calm turn: falls back to anchor signature cleanly.
+        let mut anc_only = KernelInput::empty();
+        anc_only.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        anc_only.observations[0].lacuna_code = Lacuna::Interior.code();
+        anc_only.observations[0].confidence_q7 = Q7_MAX;
+        anc_only.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        let d_anc = step_kernel(&topo, &policy, &mut state, &anc_only);
+        assert_eq!(d_anc.pulse.locality_sig, 0xAA_BB_CC_DD);
+
+        // 2. Anchor (conf=127) + dynamic port (conf=12): dynamic port signature is preserved.
+        let mut with_dyn = anc_only;
+        with_dyn.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+        with_dyn.observations[1].lacuna_code = Lacuna::Exterior.code();
+        with_dyn.observations[1].confidence_q7 = 12;
+        with_dyn.observations[1].locality_sig = 0x11_22_33_44;
+        let d_dyn = step_kernel(&topo, &policy, &mut state, &with_dyn);
+        assert_eq!(d_dyn.pulse.locality_sig, 0x11_22_33_44);
     }
 }

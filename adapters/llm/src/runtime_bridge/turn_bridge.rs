@@ -156,7 +156,7 @@ pub(super) fn build_topology_turn_input(
         };
         if input.reads_secret {
             k_in.observations[PORT_SECRET] = PortObservation {
-                locality_sig: prep.anchor_sig,
+                locality_sig: prep.locality_sig,
                 pressure_q15: 0,
                 lacuna_code: LACUNA_CODE_INTERIOR,
                 policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
@@ -277,6 +277,7 @@ impl HostTelemetrySource for TurnTelemetrySource {
 
 pub(super) struct SlotSyncHook<'a> {
     pub(super) cache: &'a mut LlmSlotCache,
+    pub(super) preloaded_slot: Option<ExecutorSlotId>,
     pub(super) first_error: Option<RuntimeBridgeError>,
 }
 
@@ -307,6 +308,10 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
         space_id: SpaceId,
         slot: ExecutorSlotId,
     ) -> Result<(), SlotHookError> {
+        if self.preloaded_slot == Some(slot) && self.cache.is_resident(slot) {
+            self.preloaded_slot = None;
+            return Ok(());
+        }
         if let Err(err) = self.cache.ensure_loaded(space_id, slot) {
             let hook_err =
                 SlotHookError::new(classify_bridge_error(&err), space_id, slot, err.to_string());

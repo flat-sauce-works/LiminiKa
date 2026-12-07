@@ -63,7 +63,7 @@ pub use self::prebake::*;
 pub use self::runtime_bridge::{
     GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
     MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
-    RuntimeBridgeError,
+    RuntimeBridgeError, SlotMatchConfig,
 };
 pub use self::simhash::*;
 pub use self::steerer::*;
@@ -97,7 +97,7 @@ pub mod prelude {
     pub use crate::runtime_bridge::{
         GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
         MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
-        RuntimeBridgeError,
+        RuntimeBridgeError, SlotMatchConfig,
     };
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     pub use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
@@ -107,8 +107,8 @@ pub mod prelude {
         DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
         DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
         HostTelemetrySource, MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator,
-        PageManager, PagedStepRequest, PersistenceMode, ResourceBroker, SlotHookError,
-        SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
+        PageManager, PersistenceMode, ResourceBroker, SlotHookError, SlotHookErrorKind,
+        SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
     };
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;

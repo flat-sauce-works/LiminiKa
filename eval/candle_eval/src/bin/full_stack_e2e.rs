@@ -37,8 +37,8 @@ use liminika_host::{
 };
 use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
 use liminika_llm::{
-    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmBridgeConfig,
-    LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
+    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
+    LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
 };
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
@@ -536,7 +536,7 @@ pub(crate) fn mount_paged_runtime(
     let mut llm_cache = LlmSlotCache::new(
         cfg.cache_dir,
         cfg.expected_fp,
-        LlmBridgeConfig::default(),
+        liminika_llm::SlotMatchConfig::default(),
         cfg.lru_cap,
     );
     for idx in 0..bp.spaces.len() {

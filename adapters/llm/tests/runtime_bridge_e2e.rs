@@ -36,10 +36,10 @@ use liminika_liminal::{
     Q7_MAX, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind, TensionKind,
 };
 use liminika_llm::{
-    BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_MEMORY_STEER, LlmBridgeConfig, LlmBrokerDomain,
-    LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError, PrebakeFingerprint,
-    RopeGeometry, RopeLayout, RuntimeBridgeError, SigMatchPolicy, SimHashMode, bake_from_probes,
-    build_default_llm_topology,
+    BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_CALM_PASS, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER,
+    LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
+    PrebakeFingerprint, RopeGeometry, RopeLayout, RuntimeBridgeError, SigMatchPolicy, SimHashMode,
+    SlotMatchConfig, bake_from_probes, build_default_llm_topology,
 };
 use liminika_store::{default_host_bounds, default_host_resonance};
 
@@ -318,7 +318,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     )
     .expect("build 32-space DomainRuntime");
     let mut llm_cache =
-        LlmSlotCache::new(&cache_dir, expected_fp, LlmBridgeConfig::default(), lru_cap);
+        LlmSlotCache::new(&cache_dir, expected_fp, SlotMatchConfig::default(), lru_cap);
 
     // Bake and persist 32 distinct Prebake v2 `.lmnkc` files to confined SSD cache.
     let mut original_artifacts = Vec::with_capacity(32);
@@ -581,7 +581,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         WallClockSec::new(1_700_010_000),
     )
     .expect("build DomainRuntime");
-    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
+    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), lru_cap);
     for idx in 0..32u32 {
         let slot = ExecutorSlotId(idx);
         llm_cache
@@ -682,7 +682,7 @@ fn shared_arc_prebake_deduplicates_model_profile_across_512_spaces() {
     let shared_art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
 
     // Register 512 independent spaces all pointing at a single shared `.lmnkc` model artifact.
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 64);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 64);
     let shared_rel = "models/shared_model.lmnkc";
     cache
         .write_shared_cache(shared_rel, &shared_art)
@@ -774,7 +774,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x7777);
 
     // Part A: Byte-budget LRU protects focus floor (primary + parent) while evicting unfocused.
-    let mut cache_a = LlmSlotCache::new(&cache_dir_a, fp, LlmBridgeConfig::default(), 16);
+    let mut cache_a = LlmSlotCache::new(&cache_dir_a, fp, SlotMatchConfig::default(), 16);
     cache_a
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -823,7 +823,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     cache_a.set_ram_byte_budget(tight_budget);
 
     // Part B: ResourceBroker arbitrates Focused Domain A vs Unfocused Domain B on Axis 0.
-    let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, LlmBridgeConfig::default(), 16);
+    let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, SlotMatchConfig::default(), 16);
     cache_b
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -998,7 +998,7 @@ fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x1024);
 
-    let mut cache = LlmSlotCache::new(&cache_root, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_root, fp, SlotMatchConfig::default(), 4);
     cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
     cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
@@ -1065,7 +1065,7 @@ fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_ove
     // Part A: Sweeping 32 distinct per-slot artifacts with lru_cap = 4 must keep
     // `shared_model_count <= 4` instead of leaking 28 orphaned entries.
     let lru_cap = 4usize;
-    let mut sweep_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
+    let mut sweep_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), lru_cap);
     for idx in 0..32u32 {
         let slot = ExecutorSlotId(idx);
         sweep_cache
@@ -1093,7 +1093,7 @@ fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_ove
 
     // Part B: Byte-budget loop with distinct models stops after evicting strictly 1 slot once
     // purging that slot's shared model brings RAM back within budget.
-    let mut budget_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 8);
+    let mut budget_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 8);
     for idx in 0..4u32 {
         budget_cache
             .register_slot(ExecutorSlotId(idx), format!("distinct/slot_{idx:02}.lmnkc"))
@@ -1155,7 +1155,7 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
 
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
     cache
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -1242,7 +1242,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
 
-    let cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 2);
+    let cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
 
     // Unregistered slot in write_slot_cache must report space: None (never dummy SpaceId(0)).
     let err = cache
@@ -1334,7 +1334,7 @@ fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
 
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
     cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(2), "s2.lmnkc").unwrap();
@@ -1547,7 +1547,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     dr.seed_timeless_pulse(SpaceId(2), tl_pulse)
         .expect("seed timeless pulse");
 
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
     cache
         .register_slot(ExecutorSlotId(0), "spaces/deep_root.lmnkc")
         .unwrap();
@@ -1691,6 +1691,267 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert!(mermaid.contains("sidecar_contour_only"));
     assert!(mermaid.contains("timeless_ethics"));
     assert!(runtime.telemetry_snapshot().total_active_temporal >= 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_after_evap() {
+    let tmp = fresh_temp_dir("multiturn_mem_hits_evap");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5150, &probe_refs, geom);
+    // Realistic low-rank neutral activation cone on dims 0..4 with small full-rank background
+    // jitter so neutral probes stay `Interior` while orthogonal novel prompts yield strong
+    // `Lacuna::Exterior` novelty and distinct 32-bit Rademacher SimHash signatures.
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg)
+        .expect("bake low-rank cone prebake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+    for (i, cell) in art.lane_steering[LANE_GUARD_CONTAIN].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { -28 } else { 28 };
+    }
+
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "dialogue_root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0x1122_3344,
+            domain_tag: 0,
+            topology: build_default_llm_topology(),
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "dialogue.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+
+    let t0 = WallClockSec::new(1_760_000_000);
+    let dr = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        t0,
+    )
+    .expect("build DomainRuntime");
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    cache
+        .register_slot(ExecutorSlotId(0), "spaces/dialogue.lmnkc")
+        .unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+
+    let mut runtime = PagedLlmRuntime::new(dr, cache);
+    let anchor_sig = {
+        let sim = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+            .expect("simhash");
+        sim.encode(&art.base_prior.mean)
+    };
+
+    // 1. Run 16 distinct novel prompts (each far from the neutral prior subspace so Lacuna::Exterior).
+    let mut distinct_sigs = std::collections::BTreeSet::new();
+    let mut first_novel_q = Vec::new();
+    let mut t = t0;
+    for k in 0..16u64 {
+        t = t.saturating_add_sec(1);
+        let mut q = vec![0.0_f32; dim];
+        let mut s = 0x9000_u64.wrapping_add(k.wrapping_mul(7919));
+        for (i, v) in q.iter_mut().enumerate() {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let unit = (((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            *v = unit
+                + if i % 16 == (k as usize % 16) {
+                    12.0
+                } else {
+                    0.0
+                };
+        }
+        if k == 0 {
+            first_novel_q = q.clone();
+        }
+        let turn_in = LlmTurnInput {
+            prompt_text: format!("distinct fact #{k}"),
+            pooled_q: q,
+            vram_load_q15: 4_096,
+            latency_load_q15: 4_096,
+            reads_secret: false,
+            requests_egress: false,
+            external_fault: false,
+        };
+        let out = runtime
+            .process_llm_turn(SpaceId(0), &turn_in, t)
+            .expect("process novel turn");
+
+        // Exact single cache accounting per turn (turn 0: 1 disk load, 0 hits; turn k: k hits).
+        let stats = runtime.llm_cache().stats();
+        assert_eq!(stats.disk_loads, 1);
+        assert_eq!(stats.cache_hits, k);
+
+        // pulse.locality_sig must NOT collapse to anchor_sig, and Guard lane must NOT mix in.
+        assert_ne!(out.domain_outcome.pulse.locality_sig, anchor_sig);
+        assert_eq!(out.domain_outcome.pulse.locality_sig, out.locality_sig);
+        assert_eq!(
+            out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+            0,
+            "LANE_GUARD_CONTAIN must never mix in when reads_secret == false"
+        );
+        if out.sedimented_hypothesis {
+            distinct_sigs.insert(out.locality_sig);
+        }
+    }
+
+    assert!(
+        distinct_sigs.len() >= 10,
+        "expected many distinct sedimented signatures, got {}",
+        distinct_sigs.len()
+    );
+    let trace_count = runtime
+        .domain_runtime()
+        .resident_state(SpaceId(0))
+        .unwrap()
+        .trace_bank
+        .active_count();
+    let text_count = runtime
+        .llm_cache()
+        .resident(ExecutorSlotId(0))
+        .unwrap()
+        .text_memory()
+        .len();
+    assert!(
+        trace_count >= 10,
+        "TraceBank must retain multiple distinct memories instead of overwriting 1 slot (got {trace_count})"
+    );
+    assert!(
+        text_count >= 10,
+        "ShortTextMemory must retain multiple distinct entries instead of overwriting 1 slot (got {text_count})"
+    );
+
+    // 2. Follow-up matching first novel prompt routes to LANE_MEMORY_STEER with zero Guard mixing.
+    t = t.saturating_add_sec(1);
+    let recall_out = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "recall fact 0".to_string(),
+                pooled_q: first_novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            t,
+        )
+        .expect("recall turn");
+    assert_eq!(
+        recall_out.domain_outcome.decision.ensemble.primary_lane,
+        LANE_MEMORY_STEER as u8
+    );
+    assert_eq!(
+        recall_out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+        0
+    );
+
+    // 3. Calm neutral prompt takes LANE_CALM_PASS early return.
+    t = t.saturating_add_sec(1);
+    let calm_out = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "hello".to_string(),
+                pooled_q: art.base_prior.mean.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            t,
+        )
+        .expect("calm turn");
+    assert_eq!(
+        calm_out.domain_outcome.decision.ensemble.primary_lane,
+        LANE_CALM_PASS as u8
+    );
+
+    // 4. Long absence evaporation (+36,000s -> 600 ticks, saturating evaporation to 0) + fault turn
+    //    (so no new trace is deposited -> active_count == 0) must prune ShortTextMemory to 0.
+    let far_future = t.saturating_add_sec(36_000);
+    let _ = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "after long absence".to_string(),
+                pooled_q: art.base_prior.mean.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: true,
+            },
+            far_future,
+        )
+        .expect("post-evap turn");
+    let final_state = runtime.domain_runtime().resident_state(SpaceId(0)).unwrap();
+    assert_eq!(final_state.trace_bank.active_count(), 0);
+    assert_eq!(final_state.horizon_map.len(), 0);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .unwrap()
+            .text_memory()
+            .len(),
+        0,
+        "ShortTextMemory must be pruned to 0 when all TraceBank/HorizonMap entries evaporate"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

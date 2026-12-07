@@ -19,12 +19,12 @@ use std::time::Instant;
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AtlasError, DormantSpaceState, EvaporationUnitSec,
-    ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta,
-    LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager, PagedStepRequest, PagerError,
-    PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore,
-    StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec, compute_topology_crc32,
-    validate_archive_relative_path,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, DomainRuntime, DomainRuntimeError,
+    DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId,
+    HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator,
+    PageManager, PagerError, PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
+    SpaceId, SpaceStateStore, StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec,
+    compute_topology_crc32, validate_archive_relative_path,
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
@@ -274,19 +274,21 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         spaces,
         cross_links: Vec::new(),
     };
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(1_000),
     )
-    .expect("4096 pager");
+    .expect("4096 runtime");
 
-    let topo_bytes = pager.atlas().topology_storage_bytes();
-    assert_eq!(pager.atlas().topology_template_count(), 2);
+    let topo_bytes = runtime.atlas().topology_storage_bytes();
+    assert_eq!(runtime.atlas().topology_template_count(), 2);
     assert_eq!(topo_bytes, 2 * 216 + 4_096 * 2);
     assert!(topo_bytes < 16_384);
-    let ram_total = pager.atlas().estimated_ram_bytes() + pager.dynamic().estimated_ram_bytes();
+    let ram_total =
+        runtime.atlas().estimated_ram_bytes() + runtime.pager().dynamic().estimated_ram_bytes();
     assert!(
         ram_total < 1_048_576,
         "4,096-space index+pulse RAM {ram_total} B exceeded 1 MiB ceiling"
@@ -300,26 +302,29 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 
     let t0 = Instant::now();
     let mut budget = StepBudget::new(2);
-    let rep_int = pager
-        .step_space(
-            SpaceId(0),
-            &input_interior,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget,
-            WallClockSec::new(1_000),
+    let rep_int = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input_interior,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(1_000),
+            },
+            None,
         )
         .expect("step interior");
     let elapsed_us = t0.elapsed().as_micros();
     assert!(elapsed_us < 100_000);
     assert_eq!(rep_int.unfolded_children.len(), 2);
     assert_eq!(rep_int.dormant_skipped, 43);
-    assert!(pager.resident_count() <= 8);
+    assert!(runtime.pager().resident_count() <= 8);
 
     let child_out = rep_int.unfolded_children[0];
     assert_eq!(child_out.child_internal_lacuna, Lacuna::Interior);
     assert_eq!(
-        pager.dynamic().space_lacuna(child_out.child_id),
+        runtime.pager().dynamic().space_lacuna(child_out.child_id),
         Lacuna::Interior
     );
     assert_eq!(child_out.folded_observation.lacuna(), Lacuna::Exterior);
@@ -329,7 +334,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     );
 
     let touched: usize = (0..4_096u32)
-        .filter(|&i| pager.dynamic().step_count(SpaceId(i)) > 0)
+        .filter(|&i| runtime.pager().dynamic().step_count(SpaceId(i)) > 0)
         .count();
     assert_eq!(touched, 3);
 
@@ -340,14 +345,17 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     input_ext.observations[1].lacuna_code = Lacuna::Exterior.code();
     input_ext.observations[1].confidence_q7 = 72;
     let mut budget2 = StepBudget::new(1);
-    let rep_ext = pager
-        .step_space(
-            SpaceId(0),
-            &input_ext,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget2,
-            WallClockSec::new(1_001),
+    let rep_ext = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input_ext,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget2,
+                now_unix_sec: WallClockSec::new(1_001),
+            },
+            None,
         )
         .expect("step exterior");
     assert_eq!(rep_ext.unfolded_children.len(), 1);
@@ -361,14 +369,17 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     );
 
     let mut zero_budget = StepBudget::new(0);
-    let rep_zero = pager
-        .step_space(
-            SpaceId(0),
-            &input_interior,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut zero_budget,
-            WallClockSec::new(1_002),
+    let rep_zero = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input_interior,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut zero_budget,
+                now_unix_sec: WallClockSec::new(1_002),
+            },
+            None,
         )
         .expect("step zero budget");
     assert!(rep_zero.unfolded_children.is_empty());
@@ -431,13 +442,14 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
     };
 
     // LRU capacity 1 forces eviction flush to MemoryStateStore between child and root execution.
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &blueprint,
         Box::new(store.clone()),
         1,
         EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_000),
     )
-    .expect("pager");
+    .expect("runtime");
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
@@ -446,37 +458,48 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
     input.observations[0].confidence_q7 = 96;
 
     let mut budget = StepBudget::new(2);
-    let rep = pager
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget,
-            WallClockSec::new(1_700_000_000),
+    let rep = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(1_700_000_000),
+            },
+            None,
         )
         .expect("step 1");
     assert_eq!(rep.evictions, 1);
-    assert_eq!(pager.flush_all().expect("flush"), 1);
+    assert_eq!(runtime.flush_all().expect("flush"), 1);
     assert_eq!(store.entries.borrow().len(), 2);
 
-    // Reload into a fresh PageManager backed by the same in-memory store at +300s (5 evap ticks).
-    let mut pager2 =
-        PageManager::from_blueprint(&blueprint, Box::new(store), 2, EvaporationUnitSec::new(60))
-            .expect("pager2");
+    // Reload into a fresh DomainRuntime backed by the same in-memory store at +300s (5 evap ticks).
+    let mut runtime2 = DomainRuntime::new(
+        &blueprint,
+        Box::new(store),
+        2,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_300),
+    )
+    .expect("runtime2");
     let mut budget2 = StepBudget::new(2);
-    let rep2 = pager2
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget2,
-            WallClockSec::new(1_700_000_300),
+    let rep2 = runtime2
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget2,
+                now_unix_sec: WallClockSec::new(1_700_000_300),
+            },
+            None,
         )
         .expect("step 2 after reload");
     assert_eq!(rep2.unfolded_children.len(), 1);
-    assert_eq!(pager2.resident_count(), 2);
+    assert_eq!(runtime2.pager().resident_count(), 2);
 }
 
 #[test]
@@ -948,14 +971,15 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         spaces,
         cross_links: Vec::new(),
     };
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(1_700_000_000),
     )
-    .expect("pager");
-    pager.set_max_unfolds_per_parent(1);
+    .expect("runtime");
+    runtime.set_max_unfolds_per_parent(1);
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
@@ -964,14 +988,17 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     input.observations[0].confidence_q7 = 96;
 
     let mut budget_3 = StepBudget::new(3);
-    let outcome_3 = pager
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget_3,
-            WallClockSec::new(1_700_000_000),
+    let outcome_3 = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget_3,
+                now_unix_sec: WallClockSec::new(1_700_000_000),
+            },
+            None,
         )
         .expect("3-hop recursive step");
 
@@ -999,14 +1026,17 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     }
 
     let mut budget_2 = StepBudget::new(2);
-    let outcome_2 = pager
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_11,
-            &telemetry,
-            &mut budget_2,
-            WallClockSec::new(1_700_000_010),
+    let outcome_2 = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_11,
+                telemetry: &telemetry,
+                hop_budget: &mut budget_2,
+                now_unix_sec: WallClockSec::new(1_700_000_010),
+            },
+            None,
         )
         .expect("2-hop recursive step");
     assert_eq!(outcome_2.unfolded_children.len(), 2);
@@ -1014,7 +1044,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     assert_eq!(outcome_2.unfolded_children[0].hop_depth, 1);
     assert_eq!(outcome_2.unfolded_children[1].hop_depth, 2);
 
-    assert!(pager.resident_count() <= 4);
+    assert!(runtime.pager().resident_count() <= 4);
 }
 
 #[test]
@@ -1159,13 +1189,14 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         cross_links: Vec::new(),
     };
 
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &blueprint,
         Box::new(FailingSaveStore),
         1,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(100),
     )
-    .expect("pager");
+    .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
@@ -1173,37 +1204,46 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
     input.observations[0].confidence_q7 = 100;
 
     let mut b0 = StepBudget::new(2);
-    pager
-        .step_space(
-            SpaceId(0),
-            &input,
-            0x11_22_33_44,
-            &telemetry,
-            &mut b0,
-            WallClockSec::new(100),
+    runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b0,
+                now_unix_sec: WallClockSec::new(100),
+            },
+            None,
         )
         .expect("load s0");
-    assert_eq!(pager.resident_count(), 1);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(runtime.pager().resident_count(), 1);
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
 
     let mut b1 = StepBudget::new(2);
-    let err = pager
-        .step_space(
-            SpaceId(1),
-            &input,
-            0x55_66_77_88,
-            &telemetry,
-            &mut b1,
-            WallClockSec::new(101),
+    let err = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &input,
+                query_sig: 0x55_66_77_88,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: WallClockSec::new(101),
+            },
+            None,
         )
         .expect_err("evicting dirty s0 must fail when store save fails");
     assert!(matches!(
         err,
-        liminika_host::PagerError::StateStore(StateStoreError::Io(_))
+        DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
     ));
-    assert_eq!(pager.resident_count(), 1);
-    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(0)]);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(runtime.pager().resident_count(), 1);
+    assert_eq!(
+        runtime.pager().resident_executor_slots(),
+        vec![ExecutorSlotId(0)]
+    );
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
 }
 
 #[test]
@@ -1297,13 +1337,14 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         cross_links: Vec::new(),
     };
     let backing = Rc::new(RefCell::new(BTreeMap::new()));
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &blueprint,
         Box::new(RecordingStore(Rc::clone(&backing))),
         2,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(100),
     )
-    .expect("pager");
+    .expect("runtime");
 
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
@@ -1319,10 +1360,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         evicted: Vec::new(),
     };
     let mut budget = StepBudget::new(2);
-    let err = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    let err = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x11_22_33_44,
                 telemetry: &telemetry,
@@ -1334,17 +1375,17 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         .expect_err("cold-miss hook failure must propagate");
     assert!(matches!(
         err,
-        PagerError::SlotHook(ref e)
+        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Unavailable
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(pager.resident_count(), 0);
+    assert_eq!(runtime.pager().resident_count(), 0);
     assert_eq!(
-        pager.dynamic().pulse(SpaceId(0)),
+        runtime.pager().dynamic().pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
-    assert!(!pager.dynamic().is_dirty(SpaceId(0)));
+    assert!(!runtime.pager().dynamic().is_dirty(SpaceId(0)));
     assert!(cold_fail_hook.activated.is_empty());
 
     // 2. Populate s0 (LRU tick 1) and s1 (LRU tick 2) cleanly.
@@ -1359,10 +1400,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         (SpaceId(1), 0x22_33_44_55, 102),
     ] {
         let mut b = StepBudget::new(2);
-        pager
-            .step_space_with_hook(
-                PagedStepRequest {
-                    root_id: sid,
+        runtime
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
                     base_input: &input,
                     query_sig: sig,
                     telemetry: &telemetry,
@@ -1373,9 +1414,13 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             )
             .expect("load space");
     }
-    assert_eq!(pager.resident_count(), 2);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
-    let s0_pulse_before = *pager.dynamic().pulse(SpaceId(0)).expect("s0 pulse");
+    assert_eq!(runtime.pager().resident_count(), 2);
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    let s0_pulse_before = *runtime
+        .pager()
+        .dynamic()
+        .pulse(SpaceId(0))
+        .expect("s0 pulse");
     assert_eq!(s0_pulse_before.epoch_id, LogicalEpoch::new(1));
 
     // 3. Cache-hit hook failure on dirty s0 must preserve s0 resident + dirty state and MUST NOT
@@ -1387,10 +1432,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         evicted: Vec::new(),
     };
     let mut b_hit = StepBudget::new(2);
-    let err_hit = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    let err_hit = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x11_22_33_44,
                 telemetry: &telemetry,
@@ -1402,23 +1447,26 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         .expect_err("cache-hit hook failure must propagate");
     assert!(matches!(
         err_hit,
-        PagerError::SlotHook(ref e)
+        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Incompatible
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(pager.resident_count(), 2);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
-    assert_eq!(pager.dynamic().pulse(SpaceId(0)), Some(&s0_pulse_before));
+    assert_eq!(runtime.pager().resident_count(), 2);
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(
+        runtime.pager().dynamic().pulse(SpaceId(0)),
+        Some(&s0_pulse_before)
+    );
     assert!(hit_fail_hook.activated.is_empty());
 
     // 4. Stepping s2 must evict s0 (NOT s1), proving s0's lru_tick was not bumped on failed hit,
     //    and must flush s0's intact dirty state to the backing store.
     let mut b2 = StepBudget::new(2);
-    let rep2 = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(2),
+    let rep2 = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
                 base_input: &input,
                 query_sig: 0x33_44_55_66,
                 telemetry: &telemetry,
@@ -1511,13 +1559,14 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         cross_links: Vec::new(),
     };
 
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(200),
     )
-    .expect("pager");
+    .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
@@ -1526,10 +1575,10 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
 
     let mut hook = FailOnSlot(ExecutorSlotId(1));
     let mut budget = StepBudget::new(4);
-    let err = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    let err = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA_BB_CC_DD,
                 telemetry: &telemetry,
@@ -1541,18 +1590,18 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         .expect_err("child activation failure must abort turn");
     assert!(matches!(
         err,
-        PagerError::SlotHook(ref e)
+        DomainRuntimeError::Pager(PagerError::SlotHook(ref e))
             if e.kind() == SlotHookErrorKind::Corrupted
                 && e.space_id() == SpaceId(1)
                 && e.slot() == ExecutorSlotId(1)
     ));
-    assert_eq!(pager.resident_count(), 0);
+    assert_eq!(runtime.pager().resident_count(), 0);
     assert_eq!(
-        pager.dynamic().pulse(SpaceId(0)),
+        runtime.pager().dynamic().pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
     assert_eq!(
-        pager.dynamic().pulse(SpaceId(1)),
+        runtime.pager().dynamic().pulse(SpaceId(1)),
         Some(&BoundaryPulse::zeroed())
     );
 }
@@ -1703,13 +1752,14 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         cross_links: Vec::new(),
     };
 
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &bp1,
         Box::new(NoopStateStore::new()),
         4,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(100),
     )
-    .expect("pager");
+    .expect("runtime");
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut budget = StepBudget::new(4);
@@ -1721,10 +1771,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let mut tracker = EvictTracker {
         evicted: Vec::new(),
     };
-    let _ = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    let _ = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0xAA00_0002,
                 telemetry: &tel,
@@ -1734,7 +1784,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             Some(&mut tracker),
         )
         .expect("step root");
-    let before_slots = pager.resident_executor_slots();
+    let before_slots = runtime.pager().resident_executor_slots();
     assert!(!before_slots.is_empty());
 
     let policy = SeamPolicy::with_egress_triad();
@@ -1751,17 +1801,17 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     };
     let bad_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
     assert!(
-        pager
-            .commit_atlas_mutation_with_hook(
+        runtime
+            .commit_topology_mutation(
                 bad_clearance,
                 &bad_bp,
                 EvaporationUnitSec::DISABLED,
-                &mut tracker,
+                Some(&mut tracker),
             )
             .is_err()
     );
     assert!(tracker.evicted.is_empty());
-    assert_eq!(pager.resident_executor_slots(), before_slots);
+    assert_eq!(runtime.pager().resident_executor_slots(), before_slots);
 
     // Valid swap notifies on_slot_evicted for every bound resident slot before clearing.
     let bp2 = AtlasBlueprint {
@@ -1787,16 +1837,16 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         cross_links: Vec::new(),
     };
     let ok_clearance = verified_link.mint_commit_clearance(&policy).unwrap();
-    pager
-        .commit_atlas_mutation_with_hook(
+    runtime
+        .commit_topology_mutation(
             ok_clearance,
             &bp2,
             EvaporationUnitSec::DISABLED,
-            &mut tracker,
+            Some(&mut tracker),
         )
         .expect("commit with hook");
-    assert_eq!(pager.atlas().len(), 1);
-    assert!(pager.resident_executor_slots().is_empty());
+    assert_eq!(runtime.atlas().len(), 1);
+    assert!(runtime.pager().resident_executor_slots().is_empty());
     let evicted_slots: Vec<ExecutorSlotId> = tracker.evicted.iter().map(|(_, s)| *s).collect();
     assert_eq!(evicted_slots, before_slots);
 }
@@ -1900,15 +1950,16 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         cross_links: Vec::new(),
     };
 
-    let mut pager = PageManager::from_blueprint(
+    let mut runtime = DomainRuntime::new(
         &bp,
         Box::new(FailLoadForPathStore {
             fail_rel: "state/corrupt_child.lmnkl".to_string(),
         }),
         1,
         EvaporationUnitSec::DISABLED,
+        WallClockSec::new(100),
     )
-    .expect("pager");
+    .expect("runtime");
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut input = KernelInput::empty();
@@ -1922,10 +1973,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         evicted: Vec::new(),
     };
     let mut budget1 = StepBudget::new(4);
-    pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x1122_3344,
                 telemetry: &tel,
@@ -1935,15 +1986,18 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             Some(&mut recorder),
         )
         .expect("step root");
-    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(1)]);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(
+        runtime.pager().resident_executor_slots(),
+        vec![ExecutorSlotId(1)]
+    );
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
 
     // Cold-miss load failure on corrupt_child must NOT evict the healthy dirty root resident.
     let mut budget2 = StepBudget::new(4);
-    let err = pager
-        .step_space_with_hook(
-            PagedStepRequest {
-                root_id: SpaceId(0),
+    let err = runtime
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
                 base_input: &input,
                 query_sig: 0x5566_7788,
                 telemetry: &tel,
@@ -1953,8 +2007,14 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             Some(&mut recorder),
         )
         .expect_err("corrupt child load must fail");
-    assert!(matches!(err, PagerError::StateStore(_)));
+    assert!(matches!(
+        err,
+        DomainRuntimeError::Pager(PagerError::StateStore(_))
+    ));
     assert!(recorder.evicted.is_empty());
-    assert_eq!(pager.resident_executor_slots(), vec![ExecutorSlotId(1)]);
-    assert!(pager.dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(
+        runtime.pager().resident_executor_slots(),
+        vec![ExecutorSlotId(1)]
+    );
+    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
 }

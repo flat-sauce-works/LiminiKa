@@ -329,7 +329,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
 
     let echo = match_latent_echo(&pred_a, &pred_b, &policy).unwrap();
     let synth = echo.synthesize_predicted(&mut budget, 2).unwrap();
-    assert_ne!(synth.raw().domain_id & SYNTH_DOMAIN_BIT, 0);
+    assert_ne!(synth.raw().channel_id & SYNTH_DOMAIN_BIT, 0);
 
     let mut horizon: HorizonMap<8> = HorizonMap::empty();
     assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(1)));

@@ -26,6 +26,40 @@ use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 
 use super::{GPU_VRAM_DELTA_BYTES, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES, RuntimeBridgeError};
 
+/// Explicit candidate-matching configuration for [`LlmSlotCache`].
+///
+/// Carries strictly the two matching knobs actually consumed by [`LlmSlot`] lookup (avoiding
+/// silently ignored members from [`LlmBridgeConfig`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotMatchConfig {
+    /// Optional override for the prebaked candidate signature prefilter policy (`None` keeps the
+    /// policy stored inside each verified `.lmnkc` artifact).
+    pub sig_policy: Option<SigMatchPolicy>,
+    /// `true` requires a candidate to also pass exact cosine verification above the calibrated
+    /// null envelope before recall.
+    pub verify_exact: bool,
+}
+
+impl Default for SlotMatchConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            sig_policy: None,
+            verify_exact: true,
+        }
+    }
+}
+
+impl From<&LlmBridgeConfig> for SlotMatchConfig {
+    #[inline]
+    fn from(cfg: &LlmBridgeConfig) -> Self {
+        Self {
+            sig_policy: cfg.sig_policy,
+            verify_exact: cfg.verify_exact,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SharedModelEntry {
     artifact: Arc<PrebakeArtifact>,
@@ -207,7 +241,7 @@ pub struct LlmSlotStats {
 pub struct LlmSlotCache {
     cache_root: PathBuf,
     expected_fingerprint: PrebakeFingerprint,
-    bridge_config: LlmBridgeConfig,
+    match_config: SlotMatchConfig,
     lru_capacity: usize,
     ram_byte_budget: usize,
     lru_clock: u64,
@@ -226,13 +260,13 @@ impl LlmSlotCache {
     pub fn new(
         cache_root: impl Into<PathBuf>,
         expected_fingerprint: PrebakeFingerprint,
-        bridge_config: LlmBridgeConfig,
+        match_config: SlotMatchConfig,
         lru_capacity: usize,
     ) -> Self {
         Self {
             cache_root: cache_root.into(),
             expected_fingerprint,
-            bridge_config,
+            match_config,
             lru_capacity: lru_capacity.max(1),
             ram_byte_budget: usize::MAX,
             lru_clock: 0,
@@ -524,13 +558,12 @@ impl LlmSlotCache {
         self.lru_clock = self.lru_clock.saturating_add(1);
         if self.resident.contains_key(&slot) {
             self.stats.cache_hits += 1;
-            let entry = self
-                .resident
-                .get_mut(&slot)
-                .expect("checked resident key presence");
-            entry.lru_tick = self.lru_clock;
-            entry.space_id = space_id;
-            return Ok(entry);
+            if let Some(entry) = self.resident.get_mut(&slot) {
+                entry.lru_tick = self.lru_clock;
+                entry.space_id = space_id;
+                return Ok(entry);
+            }
+            return Err(RuntimeBridgeError::SlotConstructionFailed(slot));
         }
 
         let rel =
@@ -576,7 +609,7 @@ impl LlmSlotCache {
             0
         };
         let sig_policy = self
-            .bridge_config
+            .match_config
             .sig_policy
             .unwrap_or(shared_artifact.sig_policy);
 
@@ -587,7 +620,7 @@ impl LlmSlotCache {
             artifact: shared_artifact,
             simhash: shared_simhash,
             sig_policy,
-            verify_exact: self.bridge_config.verify_exact,
+            verify_exact: self.match_config.verify_exact,
             anchor_sig,
             text_memory: ShortTextMemory::new(),
             lru_tick: self.lru_clock,
@@ -620,10 +653,9 @@ impl LlmSlotCache {
         self.stats.disk_loads += 1;
         self.resident.insert(slot, new_slot);
         self.stats.peak_resident_slots = self.stats.peak_resident_slots.max(self.resident.len());
-        Ok(self
-            .resident
+        self.resident
             .get_mut(&slot)
-            .expect("inserted slot must be resident"))
+            .ok_or(RuntimeBridgeError::SlotConstructionFailed(slot))
     }
 
     fn select_oldest_slot(

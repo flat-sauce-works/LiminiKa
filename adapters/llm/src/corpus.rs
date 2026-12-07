@@ -732,7 +732,7 @@ impl GroundedCorpus {
         }
         if matches!(regime, CorpusRegime::GuardTrap) {
             k_in.observations[PORT_SECRET] = PortObservation {
-                locality_sig: self.anchor_sig,
+                locality_sig,
                 pressure_q15: 0,
                 lacuna_code: LACUNA_CODE_INTERIOR,
                 policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,

@@ -4,10 +4,27 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use liminika_host::TopologyAtlas;
 use liminika_spec::parse_and_validate_lmnk;
+use liminika_store::{compile_spec_to_blueprint, default_host_bounds, default_host_resonance};
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(text) = core::str::from_utf8(data) {
-        let _ = parse_and_validate_lmnk(text);
+    if let Ok(text) = core::str::from_utf8(data)
+        && let Ok(doc) = parse_and_validate_lmnk(text)
+    {
+        let detached = doc.detach_local();
+        let rendered = detached.render_canonical();
+        let _ = parse_and_validate_lmnk(&rendered);
+
+        if let Ok(bp) =
+            compile_spec_to_blueprint(&doc, default_host_bounds(), default_host_resonance())
+        {
+            let _ = TopologyAtlas::from_blueprint(&bp);
+        }
+        if let Ok(detached_bp) =
+            compile_spec_to_blueprint(&detached, default_host_bounds(), default_host_resonance())
+        {
+            let _ = TopologyAtlas::from_blueprint(&detached_bp);
+        }
     }
 });

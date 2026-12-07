@@ -422,7 +422,7 @@ typedef struct lmnk_cut_shape {
 } lmnk_cut_shape_t;
 
 typedef struct lmnk_cut_face_raw {
-    uint16_t domain_id;
+    uint16_t channel_id;
     uint8_t polarity;
     uint8_t depth;
     lmnk_cut_shape_t shape;
@@ -434,8 +434,8 @@ typedef struct lmnk_cut_face_raw {
 } lmnk_cut_face_raw_t;
 
 typedef struct lmnk_seam_match_info {
-    uint16_t left_domain;
-    uint16_t right_domain;
+    uint16_t left_channel;
+    uint16_t right_channel;
     uint16_t overlap_mask;
     uint8_t combined_tags;
     uint8_t combined_restrict;

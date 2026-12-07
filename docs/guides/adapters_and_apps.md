@@ -1,4 +1,4 @@
-# Adapters & External Applications (`v0.8.0`)
+# Adapters & External Applications
 
 LiminiKa separates its domain-agnostic core runtime (`crates/`) from official minimal domain adapters (`adapters/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on either an official adapter or the core runtime crates directly.
 
@@ -36,7 +36,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 
 **Multi-space single-SSOT runtime flow (`0 B` GPU VRAM delta)**:
 1. Parse and compile a `.lmnk` topology into an `AtlasBlueprint` with `compile_spec_to_blueprint(...)`.
-2. Mount a single-SSOT `DomainRuntime` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) and bind it to an `LlmSlotCache` inside `PagedLlmRuntime`.
+2. Mount a single-SSOT `DomainRuntime` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) and bind it to an `LlmSlotCache` (configured with explicit `SlotMatchConfig`) inside `PagedLlmRuntime`.
 3. `DomainRuntime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<PrebakeArtifact>` + `Arc<SimHashEncoder>` per `PrebakeFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
 4. Drive turns through `PagedLlmRuntime::step_domain` (supporting both `.lmnkc`-free sidecar spaces and `.lmnkc`-backed steering spaces) or `PagedLlmRuntime::process_llm_turn`, inspect live telemetry via `render_live_domain_map_mermaid` / `telemetry_snapshot`, and optionally couple `ResourceBroker` + `LlmBrokerDomain` for elastic contention arbitration.
 

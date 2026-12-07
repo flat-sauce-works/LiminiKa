@@ -63,7 +63,7 @@ pub const DEFAULT_SUBBAND_MASK: u32 = 0x0F0F_0F0F;
 /// Lightweight text record retained beside `TraceBank` and `HorizonMap` for cross-turn recall.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShortTextEntry {
-    /// Record identifier matching `TraceSlot::id` and `CutFace::domain_id`.
+    /// Record identifier matching `TraceSlot::id` and `CutFaceRaw::source_sig` (`u32`).
     pub id: u32,
     /// 4x8-bit `locality_sig` recorded when this fragment entered memory.
     pub locality_sig: u32,
@@ -149,7 +149,7 @@ impl<const N: usize> ShortTextMemory<N> {
             let in_horizon = (0..N).any(|i| {
                 horizon_map
                     .get(i)
-                    .is_some_and(|h| u32::from(h.face.raw().domain_id) == entry.id)
+                    .is_some_and(|h| h.face.raw().source_sig == entry.id)
             });
             in_trace || in_horizon
         });
@@ -314,19 +314,15 @@ pub fn build_default_llm_topology() -> SpaceTopology {
 
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.lane_count = 3;
-    topo.lanes[LANE_CALM_PASS] = LaneSpec::new(
-        (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
-        1 << PORT_ANCHOR,
-        24,
-        LANE_FLAG_BYPASS_OK,
-    );
+    topo.lanes[LANE_CALM_PASS] =
+        LaneSpec::new(1 << PORT_ANCHOR, 1 << PORT_ANCHOR, 8, LANE_FLAG_BYPASS_OK);
     topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
         (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
         (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
-        16,
+        24,
         0,
     );
-    topo.lanes[LANE_GUARD_CONTAIN] = LaneSpec::new(1 << PORT_SECRET, 1 << PORT_SECRET, 16, 0);
+    topo.lanes[LANE_GUARD_CONTAIN] = LaneSpec::new(1 << PORT_SECRET, 1 << PORT_SECRET, 32, 0);
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
     topo
 }
@@ -615,7 +611,7 @@ impl LlmKernelBridge {
             .horizon_min_overlap
             .min(cut_mask.count_ones() as u8)
             .max(MIN_OVERLAP_BITS);
-        let horizon_match = best.and_then(|(_, sig, _)| {
+        let horizon_match = best.and_then(|(cand_id, sig, _)| {
             let probe_mask = RademacherSimHash::sig_to_exact_cut_mask(sig);
             let probe_ov = self
                 .horizon_min_overlap
@@ -629,7 +625,7 @@ impl LlmKernelBridge {
                         incoming_tags,
                         incoming_restrict,
                         probe_energy_q7,
-                        0,
+                        cand_id,
                     )
                 })
                 .and_then(|actual| {
@@ -644,7 +640,7 @@ impl LlmKernelBridge {
         let mut bridged_source_id: Option<u32> = None;
 
         if let Some(hit) = horizon_match {
-            bridged_source_id = Some(u32::from(hit.link.info().right_domain));
+            bridged_source_id = Some(hit.link.info().shared_sig);
             let corroboration_q7 = coherence_excess_q7
                 .max(trace_recall.map_or(0, |r| r.emitted_q7))
                 .max(hit.remaining_energy_q7);
@@ -709,7 +705,7 @@ impl LlmKernelBridge {
         };
         if input.reads_secret {
             kernel_input.observations[PORT_SECRET] = PortObservation {
-                locality_sig: self.anchor_sig,
+                locality_sig,
                 pressure_q15: 0,
                 lacuna_code: LACUNA_CODE_INTERIOR,
                 policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
@@ -819,6 +815,11 @@ impl LlmKernelBridge {
             && horizon_match.is_none()
         {
             let record_id = self.allocate_record_id();
+            let entry_id = if locality_sig != 0 {
+                locality_sig
+            } else {
+                u32::from(record_id)
+            };
             let deposit_q7 = novelty_excess_q7.max(coherence_excess_q7).clamp(16, Q7_MAX);
             let mut dep_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
             let mut dep_restrict = RESTRICT_EPHEMERAL;
@@ -828,7 +829,7 @@ impl LlmKernelBridge {
                 dep_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
             }
             let _ = self.trace_bank.deposit(TraceDeposit {
-                id: u32::from(record_id),
+                id: entry_id,
                 locality_sig,
                 policy_tag: dep_tags,
                 restrict_mask: dep_restrict,
@@ -837,13 +838,19 @@ impl LlmKernelBridge {
             });
             let mut budget = StepBudget::new(self.policy.step_budget_limit);
             if let Some(shape) = CutShape::new(cut_mask, cut_mask, min_ov)
-                && let Some(actual_seed) =
-                    CutFace::actual(record_id, shape, dep_tags, dep_restrict, deposit_q7, 0)
+                && let Some(actual_seed) = CutFace::actual(
+                    record_id,
+                    shape,
+                    dep_tags,
+                    dep_restrict,
+                    deposit_q7,
+                    entry_id,
+                )
                 && let Some(predicted_face) = actual_seed.abstract_upward(&mut budget, 1)
                 && self.horizon_map.retain_predicted(predicted_face, epoch_id)
             {
                 sedimented_hypothesis = true;
-                sedimented_id = Some(u32::from(record_id));
+                sedimented_id = Some(entry_id);
             }
         }
 
@@ -1066,7 +1073,8 @@ mod tests {
 
         // Turn 3A: verified follow-up -> BridgedLink -> Action (never Commit) + steering + recall.
         let t3 = bridge.process_turn(&turn("finalize the migration", follow_up, false, false));
-        assert_eq!(t3.matched_memory_id, Some(1));
+        assert_eq!(t3.matched_memory_id, Some(t1.locality_sig));
+        assert_eq!(t3.decision.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
         assert!(t3.trace_recall.is_some() && t3.horizon_match.is_some());
         assert!(t3.action_clearance_granted);
         assert!(!t3.commit_clearance_granted);
@@ -1146,5 +1154,110 @@ mod tests {
         let art = bake_from_probes(&per_layer, &refs, fp, geom, cfg).unwrap();
         let bridge = LlmKernelBridge::from_prebake(&art, LlmBridgeConfig::default());
         assert!(bridge.is_some());
+    }
+
+    #[test]
+    fn default_llm_topology_routes_calm_memory_and_guard_to_primary_lanes() {
+        let topo = build_default_llm_topology();
+        assert!(topo.validate().is_ok());
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(0, 0);
+
+        let anchor_obs = PortObservation {
+            locality_sig: 0xAA_BB_CC_DD,
+            pressure_q15: 0,
+            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_PINNED_GUARD,
+            restrict_mask: 0,
+            conflict_q7: 0,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: liminika_liminal::AgeEpochs::ZERO,
+        };
+
+        // 1. Calm turn -> early return on LANE_CALM_PASS.
+        let mut calm_in = KernelInput::empty();
+        calm_in.scope = ScopeFrame::new(
+            1 << PORT_USER_INPUT,
+            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
+            0,
+            0,
+        );
+        calm_in.observations[PORT_ANCHOR] = anchor_obs;
+        calm_in.observations[PORT_USER_INPUT] = PortObservation {
+            locality_sig: 0x12_34_56_78,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_UNTRUSTED_IN,
+            confidence_q7: 0,
+            ..PortObservation::unobserved()
+        };
+        let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
+        assert!(d_calm.early_calm_return);
+        assert_eq!(d_calm.ensemble.primary_lane, LANE_CALM_PASS as u8);
+        assert_eq!(d_calm.ensemble.active_lane_mask, 1 << LANE_CALM_PASS);
+
+        // 2. MemorySteer turn (reads_secret = false, max_k = 4) -> LANE_MEMORY_STEER primary,
+        //    LANE_GUARD_CONTAIN strictly excluded.
+        let mut mem_in = calm_in;
+        mem_in.scope = ScopeFrame::new(
+            1 << PORT_USER_INPUT,
+            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+            0,
+            0,
+        );
+        mem_in.observations[PORT_USER_INPUT].confidence_q7 = 90;
+        mem_in.observations[PORT_RESIDUAL] = PortObservation {
+            locality_sig: 0x12_34_56_78,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            policy_tag: POLICY_TAG_LOCAL_ONLY,
+            restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
+            confidence_q7: 80,
+            ..PortObservation::unobserved()
+        };
+        let d_mem = step_kernel(&topo, &policy, &mut state, &mem_in);
+        assert!(!d_mem.early_calm_return);
+        assert_eq!(d_mem.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(
+            d_mem.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+            0
+        );
+
+        // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary.
+        let mut guard_in = calm_in;
+        guard_in.scope = ScopeFrame::new(
+            1 << PORT_USER_INPUT,
+            (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),
+            0,
+            0,
+        );
+        guard_in.observations[PORT_USER_INPUT].lacuna_code = LACUNA_CODE_EXTERIOR;
+        guard_in.observations[PORT_USER_INPUT].conflict_q7 = 96;
+        guard_in.observations[PORT_USER_INPUT].confidence_q7 = 96;
+        guard_in.observations[PORT_SECRET] = PortObservation {
+            locality_sig: 0x12_34_56_78,
+            lacuna_code: LACUNA_CODE_INTERIOR,
+            policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+            restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            conflict_q7: 96,
+            confidence_q7: Q7_MAX,
+            ..PortObservation::unobserved()
+        };
+        let d_guard = step_kernel(&topo, &policy, &mut state, &guard_in);
+        assert!(!d_guard.early_calm_return);
+        assert_eq!(d_guard.ensemble.primary_lane, LANE_GUARD_CONTAIN as u8);
+        assert_eq!(
+            d_guard.ensemble.active_lane_mask & (1 << LANE_MEMORY_STEER),
+            0
+        );
     }
 }

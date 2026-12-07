@@ -107,18 +107,27 @@ pub fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), Path
 }
 
 /// Validates and joins a strict relative path `relative` under `root`, rejecting traversal,
-/// reserved names, and any existing symlink or Windows NTFS reparse-point prefix along the
-/// resolved path.
+/// reserved names, and any existing symlink or Windows NTFS reparse-point prefix on `root` itself
+/// or along the resolved path beneath `root`.
 ///
 /// # Errors
-/// Returns [`PathGuardError`] if `relative` fails Track A validation, the combined path fails
-/// Track B validation, or any existing component beneath `root` is a symbolic link or reparse
-/// point.
+/// Returns [`PathGuardError`] if `relative` fails Track A validation, `root` is empty or a
+/// symlink/reparse point, the combined path fails Track B validation, or any existing component
+/// beneath `root` is a symbolic link or reparse point.
 pub fn validate_confined_relative_path(
     root: &Path,
     relative: &str,
 ) -> Result<PathBuf, PathGuardError> {
     validate_archive_relative_path(relative)?;
+    if root.as_os_str().is_empty() {
+        return Err(PathGuardError::EmptyPath);
+    }
+    let normalized_root = root.components().as_path();
+    let root_label = normalized_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("<root>");
+    reject_symlink_or_reparse_at(normalized_root, root_label)?;
     let mut cur = root.to_path_buf();
     for segment in relative.split('/') {
         cur.push(segment);
@@ -222,5 +231,71 @@ mod tests {
         let root = std::env::temp_dir();
         assert!(validate_confined_relative_path(&root, "spaces/root.lmnkl").is_ok());
         assert!(validate_confined_relative_path(&root, "../escape.lmnkl").is_err());
+        assert!(validate_confined_relative_path(Path::new(""), "spaces/root.lmnkl").is_err());
+    }
+
+    #[test]
+    fn confined_path_rejects_symlink_or_junction_root_itself() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "lmnk_root_reparse_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let real_dir = base.join("real_target");
+        let link_root = base.join("linked_root");
+        fs::create_dir_all(&real_dir).expect("create real target dir");
+
+        // Regular directory root (with or without trailing separator) must succeed.
+        assert!(validate_confined_relative_path(&real_dir, "spaces/root.lmnkl").is_ok());
+        let real_with_sep = PathBuf::from(format!(
+            "{}{}",
+            real_dir.display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        assert_eq!(real_with_sep.components().as_path(), real_dir.as_path());
+        assert!(validate_confined_relative_path(&real_with_sep, "spaces/root.lmnkl").is_ok());
+
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&real_dir, &link_root).expect("create test symlink root");
+            true
+        };
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_root.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+
+        if linked {
+            let err = validate_confined_relative_path(&link_root, "spaces/root.lmnkl")
+                .expect_err("symlink or junction root must be rejected");
+            assert!(matches!(err, PathGuardError::SymlinkComponent(_)));
+
+            // Trailing separator on junction/symlink root must also be rejected without
+            // dereferencing.
+            let with_sep = PathBuf::from(format!(
+                "{}{}",
+                link_root.display(),
+                std::path::MAIN_SEPARATOR
+            ));
+            let err_sep = validate_confined_relative_path(&with_sep, "spaces/root.lmnkl")
+                .expect_err("trailing-separator symlink/junction root must be rejected");
+            assert!(matches!(err_sep, PathGuardError::SymlinkComponent(_)));
+            let _ = fs::remove_dir(&link_root);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

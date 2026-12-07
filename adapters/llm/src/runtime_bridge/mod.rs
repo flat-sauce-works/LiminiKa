@@ -40,7 +40,7 @@ use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
 
 pub use self::broker_domain::LlmBrokerDomain;
-pub use self::slot_cache::{LlmSlot, LlmSlotCache, LlmSlotStats};
+pub use self::slot_cache::{LlmSlot, LlmSlotCache, LlmSlotStats, SlotMatchConfig};
 
 use self::turn_bridge::{
     SlotSyncHook, TurnTelemetrySource, build_topology_turn_input, prepare_turn_features,
@@ -330,6 +330,7 @@ impl PagedLlmRuntime {
     ) -> Result<(), RuntimeBridgeError> {
         let mut sync = SlotSyncHook {
             cache: &mut self.llm_cache,
+            preloaded_slot: None,
             first_error: None,
         };
         let res = self.runtime.commit_topology_mutation(
@@ -374,6 +375,14 @@ impl PagedLlmRuntime {
         &mut self,
         req: DomainStepRequest<'_>,
     ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
+        self.step_domain_inner(req, None)
+    }
+
+    fn step_domain_inner(
+        &mut self,
+        req: DomainStepRequest<'_>,
+        preloaded_slot: Option<ExecutorSlotId>,
+    ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
         let primary_slot = self
             .runtime
             .atlas()
@@ -390,6 +399,7 @@ impl PagedLlmRuntime {
 
         let mut sync = SlotSyncHook {
             cache: &mut self.llm_cache,
+            preloaded_slot,
             first_error: None,
         };
         let step_result = self.runtime.step_domain(req, Some(&mut sync));
@@ -449,6 +459,12 @@ impl PagedLlmRuntime {
                 slot: None,
             })?;
 
+        let parent_slot = node
+            .parent
+            .and_then(|pid| self.runtime.atlas().node(pid))
+            .and_then(|n| n.executor_slot);
+        self.llm_cache.set_focus_floor(Some(slot_id), parent_slot);
+
         let prep = {
             let slot = self.llm_cache.ensure_loaded(space_id, slot_id)?;
             prepare_turn_features(slot, input)
@@ -463,14 +479,17 @@ impl PagedLlmRuntime {
             faults: [input.external_fault, input.external_fault],
         };
         let mut hop_budget = StepBudget::new(8);
-        let step_out = self.step_domain(DomainStepRequest {
-            focus_id: space_id,
-            base_input: &kernel_input,
-            query_sig: prep.locality_sig,
-            telemetry: &telemetry,
-            hop_budget: &mut hop_budget,
-            now_unix_sec,
-        })?;
+        let step_out = self.step_domain_inner(
+            DomainStepRequest {
+                focus_id: space_id,
+                base_input: &kernel_input,
+                query_sig: prep.locality_sig,
+                telemetry: &telemetry,
+                hop_budget: &mut hop_budget,
+                now_unix_sec,
+            },
+            Some(slot_id),
+        )?;
 
         let mut port_restricts = [0u8; 16];
         let mut port_tags = [PolicyTag::NONE; 16];
@@ -539,9 +558,7 @@ impl PagedLlmRuntime {
                 });
                 sedimented_hypothesis = true;
             }
-            if let Some(state) = self.runtime.resident_state(space_id)
-                && state.trace_bank.active_count() > 0
-            {
+            if let Some(state) = self.runtime.resident_state(space_id) {
                 slot.text_memory_mut()
                     .prune_stale(&state.trace_bank, &state.horizon_map);
             }

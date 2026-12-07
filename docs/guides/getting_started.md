@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers building LiminiKa (`v0.8.0`) locally, running `liminika-cli`, `cargo xtask`, and native C11/C++20 C-ABI tests, and optionally running local GPU evaluation under `eval/candle_eval/`. Command examples use POSIX shell syntax; on Windows PowerShell, run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`) and check `$LASTEXITCODE` explicitly.
+This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtask`, and native C11/C++20 C-ABI tests, and optionally running local GPU evaluation under `eval/candle_eval/`. Command examples use POSIX shell syntax; on Windows PowerShell, run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`) and check `$LASTEXITCODE` explicitly.
 
 ## 1. Prerequisites
 
@@ -100,7 +100,7 @@ See the [C-ABI Specification](../specs/c_abi_spec.md) and [`ffi/examples/minimal
 
 ## 5. Local LLM Evaluation (`eval/candle_eval`)
 
-`eval/candle_eval/` is an isolated Cargo workspace (`v0.8.0`, `candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
+`eval/candle_eval/` is an isolated Cargo workspace (`candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
 
 ```bash
 # Check CPU compilation & lints without requiring model weights or CUDA

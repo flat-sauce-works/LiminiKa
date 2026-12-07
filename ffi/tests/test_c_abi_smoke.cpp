@@ -64,7 +64,10 @@ static_assert(offsetof(lmnk_kernel_step_decision_t, decision_flags) == 24U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, action_clearance_count) == 29U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, commit_clearance_count) == 30U);
 static_assert(offsetof(lmnk_kernel_step_decision_t, reserved) == 31U);
+static_assert(offsetof(lmnk_cut_face_raw_t, channel_id) == 0U);
 static_assert(offsetof(lmnk_cut_face_raw_t, temporal_kind) == 15U);
+static_assert(offsetof(lmnk_seam_match_info_t, left_channel) == 0U);
+static_assert(offsetof(lmnk_seam_match_info_t, right_channel) == 2U);
 static_assert(offsetof(lmnk_seam_match_info_t, match_flags) == 11U);
 
 static_assert(sizeof(lmnk_composed_vector64_t) == 192U && alignof(lmnk_composed_vector64_t) == 64U);
@@ -230,7 +233,7 @@ void test_composer() {
     LMNK_CHECK(out.q15[1] == 0);
 }
 
-void test_organs() {
+void test_state_banks() {
     // 1. TraceBank<16>
     lmnk_trace_bank_t tbank{};
     lmnk_trace_bank_step_params_t tp{};
@@ -416,7 +419,7 @@ int main() {
     test_handshake();
     test_spatial_kernel();
     test_composer();
-    test_organs();
+    test_state_banks();
     test_container();
     std::printf("All LiminiKa v0.8.0 C++20 C-ABI smoke tests passed (14 exports).\n");
     return 0;

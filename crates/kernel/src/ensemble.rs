@@ -276,6 +276,8 @@ const fn normalize_wide_scores_q7(
 pub struct EnsembleContext<'a> {
     /// Directed focal / read / write scope for the turn.
     pub scope: ScopeFrame,
+    /// Bitmask of active ports with observed [`liminika_liminal::Lacuna`] readings.
+    pub observed_port_mask: u16,
     /// Merged per-port policy tags (`static | observed`).
     pub eff_tags: &'a [PolicyTag; MAX_PORTS],
     /// Merged per-port upward-taint restriction masks.
@@ -363,7 +365,10 @@ pub const fn select_safe_ensemble(
         visited_mask |= 1u8 << best_idx;
 
         let lane = topology.lanes[best_idx];
-        if lane.port_mask == 0 {
+        if lane.port_mask == 0
+            || (lane.required_mask & ctx.observed_port_mask) != lane.required_mask
+        {
+            step += 1;
             continue;
         }
         sel.candidate_mask |= lane.port_mask;
@@ -470,6 +475,7 @@ mod tests {
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = EnsembleContext {
             scope: ScopeFrame::new(1, 0b11, 1 << 2, 0),
+            observed_port_mask: 0b111,
             eff_tags: &tags,
             eff_restricts: &restricts,
             lane_scores_q7: &scores,
@@ -492,5 +498,47 @@ mod tests {
         // Exact sum == 128 across 3 arbitrary scores.
         let w = normalize_lane_weights_q7(0b0111, 0, &[33, 27, 19, 0, 0, 0, 0, 0]);
         assert_eq!(w.iter().map(|&x| x as u16).sum::<u16>(), 128);
+    }
+
+    #[test]
+    fn required_mask_excludes_lanes_with_inactive_or_unobserved_ports_even_at_max_k_4() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 3;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 40, 0);
+        topo.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), (1 << 0) | (1 << 1), 80, 0);
+        topo.lanes[2] = LaneSpec::new(1 << 2, 1 << 2, 90, 0);
+
+        let tags = [PolicyTag::NONE; MAX_PORTS];
+        let restricts = [0u8; MAX_PORTS];
+        let scores = [0u8; MAX_LANES];
+        let zero_boost = [0u8; MAX_LANES];
+        let clauses = ActiveClauseMasks::scan(&topo);
+
+        // Port 1 is active in scope but unobserved; port 2 is completely inactive.
+        let ctx = EnsembleContext {
+            scope: ScopeFrame::new(0b001, 0b011, 0, 0),
+            observed_port_mask: 0b001,
+            eff_tags: &tags,
+            eff_restricts: &restricts,
+            lane_scores_q7: &scores,
+            seam_lane_boost_q7: &zero_boost,
+            target_k: 4,
+            turn_taint_tags: PolicyTag::NONE,
+            turn_read_taint_blocks_egress: false,
+        };
+
+        let sel = select_safe_ensemble(&topo, &ctx, clauses);
+        assert_eq!(sel.ensemble_k, 1);
+        assert_eq!(sel.primary_lane, 0);
+        assert_eq!(sel.active_lane_mask, 0b001);
+        assert_eq!(sel.drop_res.dropped_mask, 0);
+        assert_eq!(sel.lane_weights_q7[0], Q7_UNIT);
+        assert_eq!(sel.lane_weights_q7[1], 0);
+        assert_eq!(sel.lane_weights_q7[2], 0);
     }
 }

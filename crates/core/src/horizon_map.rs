@@ -173,7 +173,7 @@ impl<const N: usize> HorizonMap<N> {
 
     /// Retains an unresolved [`CutFace<Predicted>`] on the horizon for future cross-turn matching.
     ///
-    /// Replaces an existing entry with the same `domain_id`, claims an empty slot, or
+    /// Replaces an existing entry with the same `channel_id`, claims an empty slot, or
     /// deterministically evicts the lowest-energy (oldest on tie) hypothesis. Returns `false` if
     /// `N == 0` or `face` has zero energy.
     #[inline]
@@ -186,7 +186,7 @@ impl<const N: usize> HorizonMap<N> {
         if N == 0 || energy == 0 {
             return false;
         }
-        let domain_id = face.raw().domain_id;
+        let channel_id = face.raw().channel_id;
         let entry = HorizonEntry {
             face,
             vessel: RetentionVessel {
@@ -195,11 +195,11 @@ impl<const N: usize> HorizonMap<N> {
             },
         };
 
-        // 1. Update matching `domain_id` in-place.
+        // 1. Update matching `channel_id` in-place.
         let mut i = 0usize;
         while i < N {
             if let Some(existing) = self.entries[i]
-                && existing.face.raw().domain_id == domain_id
+                && existing.face.raw().channel_id == channel_id
             {
                 self.entries[i] = Some(entry);
                 return true;

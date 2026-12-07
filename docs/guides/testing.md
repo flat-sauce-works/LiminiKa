@@ -1,6 +1,6 @@
 # Testing & Verification
 
-This document defines the complete local and CI verification matrix for LiminiKa (`v0.8.0`). Examples use POSIX shell syntax; on Windows PowerShell 5.1, check `$LASTEXITCODE` explicitly, run MSVC/CMake commands inside `vcvars64.bat`, and remove `target\doc` before clean rustdoc runs.
+This document defines the complete local and CI verification matrix for LiminiKa. Examples use POSIX shell syntax; on Windows PowerShell 5.1, check `$LASTEXITCODE` explicitly, run MSVC/CMake commands inside `vcvars64.bat`, and remove `target\doc` before clean rustdoc runs.
 
 ---
 
@@ -152,9 +152,9 @@ done
 
 ### Continuous Fuzzing (`fuzz/`)
 
-`fuzz/` is an isolated `v0.8.0` Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
+`fuzz/` is an isolated Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
-- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, and canonical renderer.
+- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyAtlas::from_blueprint()`.
 - `lmnkc_container`: Untrusted `LMNK` `0x0000_0700` binary container parsing (`ContainerView::parse`).
 - `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-section epoch parity checks.
 - `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.

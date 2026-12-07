@@ -189,7 +189,7 @@ fn all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         op: LMNK_HORIZON_OP_INIT,
         epoch_id: 1,
         face: liminika_kernel::CutFaceRaw {
-            domain_id: 1,
+            channel_id: 1,
             polarity: SEAM_POLARITY_PREDICTED,
             depth: 1,
             shape,

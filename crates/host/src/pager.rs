@@ -14,14 +14,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank};
-use liminika_kernel::{
-    ContactLens, KernelDecision, KernelInput, KernelPolicy, KernelState,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SeamPolicy,
-    StepBudget, step_kernel,
-};
+use liminika_kernel::{KernelState, PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo};
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, MAX_PORTS, PortObservation,
-    Q15_UNIT, TemporalKind,
+    BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, PortObservation, TemporalKind,
 };
 
 use crate::atlas::{
@@ -32,7 +27,7 @@ use crate::state_store::{
     DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
     PersistenceMode, SpaceStateStore, StateStoreError,
 };
-use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
+use crate::telemetry::HOST_BOUND_AXES;
 
 /// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
 pub const DEFAULT_LRU_CAPACITY: usize = 8;
@@ -221,44 +216,6 @@ pub trait ExecutorSlotHook {
     /// state persistence is handled separately by [`SpaceStateStore::save_state`] prior to
     /// eviction.
     fn on_slot_evicted(&mut self, space_id: SpaceId, slot: ExecutorSlotId);
-}
-
-/// Borrowed inputs for one paged hierarchical turn executed by
-/// [`PageManager::step_space_with_hook`].
-pub struct PagedStepRequest<'a> {
-    /// Root space identifier to execute.
-    pub root_id: SpaceId,
-    /// Base `Lv.1` kernel observation packet.
-    pub base_input: &'a KernelInput,
-    /// Query 4x8-bit locality signature for zero-unfold child resonance discovery.
-    pub query_sig: u32,
-    /// Live hardware telemetry source feeding `BoundBank`.
-    pub telemetry: &'a dyn HostTelemetrySource,
-    /// Shared recursive hop budget bounding subspace unfolding.
-    pub hop_budget: &'a mut StepBudget,
-    /// Current host wall-clock timestamp in UNIX seconds.
-    pub now_unix_sec: WallClockSec,
-}
-
-/// Observable execution report returned by [`PageManager::step_space`].
-#[derive(Debug)]
-pub struct PagedStepReport {
-    /// Root space decision emitted by `Lv.1 step_kernel`.
-    pub root_decision: KernelDecision,
-    /// Outcomes of every child subspace unfolded during this turn.
-    pub unfolded_children: Vec<UnfoldedChildOutcome>,
-    /// Number of dormant child spaces skipped without unfolding (`0 CPU`).
-    pub dormant_skipped: usize,
-    /// Number of LRU evictions performed while servicing this turn.
-    pub evictions: usize,
-    /// Remaining [`StepBudget`] hops at turn completion.
-    pub budget_remaining: u8,
-    /// Spaces evicted from the LRU working set during this turn (in eviction order).
-    pub evicted_spaces: Vec<SpaceId>,
-    /// Opaque [`ExecutorSlotId`] handles evicted during this turn (in eviction order).
-    pub evicted_slots: Vec<ExecutorSlotId>,
-    /// Opaque [`ExecutorSlotId`] handles activated or refreshed during this turn (in access order).
-    pub activated_slots: Vec<ExecutorSlotId>,
 }
 
 /// Structured error returned by [`PageManager`].
@@ -507,218 +464,6 @@ impl PageManager {
         Ok(flushed)
     }
 
-    /// Executes one multi-hop recursive hierarchical turn rooted at `root_id` with shared
-    /// [`StepBudget`] on-demand unfolding (`16 -> 256 -> 4,096`), hardware telemetry contraction,
-    /// and strict cross-space pulse folding at every hop.
-    ///
-    /// # Errors
-    /// Returns [`PagerError`] if `root_id` is unknown or `.lmnkl` state reload fails closed.
-    pub fn step_space(
-        &mut self,
-        root_id: SpaceId,
-        base_input: &KernelInput,
-        query_sig: u32,
-        telemetry: &dyn HostTelemetrySource,
-        hop_budget: &mut StepBudget,
-        now_unix_sec: WallClockSec,
-    ) -> Result<PagedStepReport, PagerError> {
-        self.step_space_with_hook(
-            PagedStepRequest {
-                root_id,
-                base_input,
-                query_sig,
-                telemetry,
-                hop_budget,
-                now_unix_sec,
-            },
-            None,
-        )
-    }
-
-    /// Executes one multi-hop recursive hierarchical turn while synchronously notifying an
-    /// optional domain-agnostic [`ExecutorSlotHook`] on every LRU eviction and slot activation.
-    ///
-    /// # Errors
-    /// Returns [`PagerError`] if `req.root_id` is unknown, `.lmnkl` state reload fails closed, or
-    /// [`ExecutorSlotHook::on_slot_activated`] returns [`SlotHookError`].
-    pub fn step_space_with_hook(
-        &mut self,
-        req: PagedStepRequest<'_>,
-        hook: Option<&mut dyn ExecutorSlotHook>,
-    ) -> Result<PagedStepReport, PagerError> {
-        if self.atlas.node(req.root_id).is_none() {
-            return Err(PagerError::UnknownSpace(req.root_id));
-        }
-
-        let mut ctx = RecursiveStepCtx {
-            base_input: req.base_input,
-            query_sig: req.query_sig,
-            telemetry: req.telemetry,
-            hop_budget: req.hop_budget,
-            now_unix_sec: req.now_unix_sec,
-            unfolded: Vec::new(),
-            dormant_skipped: 0,
-            trace: ResidencyTrace::default(),
-            hook,
-        };
-        let root_decision = self.step_space_recursive(req.root_id, 0, &mut ctx)?;
-
-        Ok(PagedStepReport {
-            root_decision,
-            unfolded_children: ctx.unfolded,
-            dormant_skipped: ctx.dormant_skipped,
-            evictions: ctx.trace.evictions,
-            budget_remaining: ctx.hop_budget.remaining(),
-            evicted_spaces: ctx.trace.evicted_spaces,
-            evicted_slots: ctx.trace.evicted_slots,
-            activated_slots: ctx.trace.activated_slots,
-        })
-    }
-
-    fn step_space_recursive(
-        &mut self,
-        space_id: SpaceId,
-        depth: u8,
-        ctx: &mut RecursiveStepCtx<'_, '_>,
-    ) -> Result<KernelDecision, PagerError> {
-        // 1. Discover resonant children using zero-unfold hints and dormant 64 B pulses.
-        let children: Vec<SpaceId> = self.atlas.children(space_id).to_vec();
-        let mut resonant_candidates: Vec<(SpaceId, u8, u8)> = Vec::new();
-        for child_id in children {
-            let Some(child_node) = self.atlas.node(child_id) else {
-                continue;
-            };
-            let dormant_sig = self.dynamic.pulse(child_id).map_or(0, |p| p.locality_sig);
-            let bands_hint = count_matching_bands(ctx.query_sig, child_node.locality_sig_hint);
-            let bands_pulse = if dormant_sig == 0 {
-                0
-            } else {
-                count_matching_bands(ctx.query_sig, dormant_sig)
-            };
-            let best_bands = bands_hint.max(bands_pulse);
-            if best_bands >= RESONANCE_MIN_BANDS {
-                resonant_candidates.push((child_id, child_node.parent_port, best_bands));
-            } else {
-                ctx.dormant_skipped += 1;
-            }
-        }
-
-        // Highest-resonance first, deterministic tie-break by SpaceId.
-        resonant_candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
-        let mut parent_input = *ctx.base_input;
-        let mut unfolded_count = 0usize;
-
-        // 2. Recursively unfold up to `max_unfolds_per_parent` resonant children bounded by shared
-        //    `hop_budget` across `16 -> 256 -> 4,096` hierarchy levels.
-        for (child_id, parent_port, _bands) in resonant_candidates {
-            if unfolded_count >= self.max_unfolds_per_parent || !ctx.hop_budget.try_consume() {
-                ctx.dormant_skipped += 1;
-                continue;
-            }
-            let next_depth = depth.saturating_add(1);
-            let insert_pos = ctx.unfolded.len();
-            let child_decision = self.step_space_recursive(child_id, next_depth, ctx)?;
-            unfolded_count += 1;
-
-            let child_pulse = child_decision.pulse;
-            let child_internal_lacuna = child_pulse.lacuna();
-            let emitted_tags = self
-                .atlas
-                .node(child_id)
-                .map_or(liminika_liminal::PolicyTag::NONE, |n| n.transitive_tags)
-                .union(liminika_liminal::PolicyTag::new(
-                    child_pulse.active_tag_mask,
-                ));
-
-            // Strict Lv.0 zero-trust cross-space fold (always demotes observed child to Exterior).
-            let folded_obs = PortObservation::from_cross_space_pulse(
-                &child_pulse,
-                emitted_tags,
-                AgeEpochs::ZERO,
-            );
-            let port_idx = parent_port as usize;
-            if port_idx < MAX_PORTS {
-                parent_input.observations[port_idx] = folded_obs;
-                parent_input.scope.read_mask |= 1u16 << port_idx;
-            }
-
-            ctx.unfolded.insert(
-                insert_pos,
-                UnfoldedChildOutcome {
-                    child_id,
-                    parent_port,
-                    hop_depth: next_depth,
-                    child_internal_lacuna,
-                    folded_observation: folded_obs,
-                    child_pulse,
-                },
-            );
-        }
-
-        // 3. Execute current space with folded child observations and live telemetry.
-        let decision = self.execute_single_space(space_id, &parent_input, ctx)?;
-        Ok(decision)
-    }
-
-    fn execute_single_space(
-        &mut self,
-        id: SpaceId,
-        input: &KernelInput,
-        ctx: &mut RecursiveStepCtx<'_, '_>,
-    ) -> Result<KernelDecision, PagerError> {
-        let (res_idx, _) = self.ensure_resident_raw(
-            id,
-            ctx.now_unix_sec,
-            ctx.hook.as_deref_mut(),
-            &mut ctx.trace,
-        )?;
-        let topology = self
-            .atlas
-            .topology(id)
-            .ok_or(PagerError::UnknownSpace(id))?;
-        let cold = self.cold_specs[id.index()];
-        let loads = ctx.telemetry.sample_q15();
-        let faults = ctx.telemetry.faults();
-
-        let slot = &mut self.resident[res_idx];
-        // Unified RAM-hit / disk-reload absence catch-up (fixes LRU cache-hit evaporation skip).
-        let _ = slot.state.apply_absence_for_mode(
-            cold.absence_mode,
-            ctx.now_unix_sec,
-            0,
-            cold.resonance.decay_shift,
-            cold.resonance.floor_q7,
-        );
-        let summary = slot.state.bound_bank.observe_all(&loads, &faults);
-        let peak_load = loads[0].max(loads[1]).min(Q15_UNIT);
-
-        let mut live_input = *input;
-        live_input.load_sample_q15 = live_input.load_sample_q15.max(peak_load).min(Q15_UNIT);
-        live_input.external_fault = live_input.external_fault || faults[0] || faults[1];
-
-        let policy = KernelPolicy {
-            bound_spec: cold.bound_specs[0],
-            resonance: cold.resonance,
-            contact_lens: ContactLens::open(ctx.query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            seam_policy: SeamPolicy::with_egress_triad(),
-            step_budget_limit: 8,
-            max_k: summary.scale_width(4),
-        };
-        let decision = step_kernel(topology, &policy, &mut slot.state.kernel_state, &live_input);
-        slot.state.meta.logical_epoch_id = slot.state.kernel_state.epoch_id;
-        slot.state.meta.last_active_unix_sec = slot
-            .state
-            .meta
-            .last_active_unix_sec
-            .high_water(ctx.now_unix_sec);
-        slot.state.meta.last_pulse = decision.pulse;
-
-        // O(1) update to separated mutable DynamicSpaceTable (immutable TopologyAtlas untouched).
-        self.dynamic.record_pulse(id, decision.pulse);
-        Ok(decision)
-    }
-
     pub(crate) fn ensure_resident_raw(
         &mut self,
         id: SpaceId,
@@ -870,18 +615,6 @@ fn build_cold_specs(
             }
         })
         .collect()
-}
-
-struct RecursiveStepCtx<'a, 'h> {
-    base_input: &'a KernelInput,
-    query_sig: u32,
-    telemetry: &'a dyn HostTelemetrySource,
-    hop_budget: &'a mut StepBudget,
-    now_unix_sec: WallClockSec,
-    unfolded: Vec<UnfoldedChildOutcome>,
-    dormant_skipped: usize,
-    trace: ResidencyTrace,
-    hook: Option<&'h mut dyn ExecutorSlotHook>,
 }
 
 #[inline(always)]

@@ -1,4 +1,4 @@
-# LiminiKa Declarative `.lmnk` Specification (`v0.8.0`)
+# LiminiKa Declarative `.lmnk` Specification
 
 ## 1. Scope & Purity Guarantees
 

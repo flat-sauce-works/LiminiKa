@@ -1,4 +1,4 @@
-// name: crates/ffi/src/organs.rs
+// name: crates/ffi/src/state_banks.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Category 4: In-place fixed-capacity state-bank C-ABI exports (`lmnk_trace_bank_step`,
@@ -666,7 +666,7 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                     c += 1;
                 }
                 let Some(actual) = CutFace::<Actual>::actual_with_kind(
-                    p.face.domain_id,
+                    p.face.channel_id,
                     p.face.shape,
                     p.face.policy_tag,
                     p.face.restrict_mask,

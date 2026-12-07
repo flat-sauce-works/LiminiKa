@@ -1,4 +1,4 @@
-# LiminiKa C-ABI Specification (`v0.8.0` / `0x0000_0800`)
+# LiminiKa C-ABI Specification (`0x0000_0800`)
 
 ## 1. Overview & Binary Contract
 
@@ -36,7 +36,7 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 
 ## 2. Exported Function Surface (14 Functions)
 
-Rust exports (`crates/ffi/src/{lib,kernel,compose,organs,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
+Rust exports (`crates/ffi/src/{lib,kernel,compose,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
 
 ### 2.1 Version Handshake & Diagnostics (4 Functions)
 
@@ -101,8 +101,8 @@ All sizes and alignments below are enforced at compile time on both sides (`LMNK
 | `lmnk_contact_lens_t` | `liminika_kernel::ContactLens` | `16` | `4` | No |
 | `lmnk_seam_policy_t` | `liminika_kernel::SeamPolicy` | `16` | `1` | No |
 | `lmnk_cut_shape_t` | `liminika_kernel::CutShape` | `8` | `2` | No |
-| `lmnk_cut_face_raw_t` | `liminika_kernel::CutFaceRaw` | `20` | `4` | No |
-| `lmnk_seam_match_info_t` | `liminika_kernel::SeamMatchInfo` | `16` | `4` | No |
+| `lmnk_cut_face_raw_t` | `liminika_kernel::CutFaceRaw` (`channel_id: u16`) | `20` | `4` | No |
+| `lmnk_seam_match_info_t` | `liminika_kernel::SeamMatchInfo` (`left_channel`, `right_channel`) | `16` | `4` | No |
 | `lmnk_composed_vector64_t` | `liminika_core::ComposedVector64` | `192` | `64` | No |
 | `lmnk_trace_slot_t` | `liminika_core::TraceSlot` | `16` | `4` | No |
 | `lmnk_bound_summary_t` | `liminika_core::BoundSummary` | `8` | `1` | No |

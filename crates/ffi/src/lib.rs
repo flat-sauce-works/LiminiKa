@@ -33,7 +33,7 @@ pub mod container;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
-pub mod organs;
+pub mod state_banks;
 /// Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
 
@@ -42,7 +42,7 @@ pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
 pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate};
-pub use self::organs::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
+pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
 pub use self::types::*;
 
 const ABI_VERSION_CSTR: &CStr = c"0.8.0";

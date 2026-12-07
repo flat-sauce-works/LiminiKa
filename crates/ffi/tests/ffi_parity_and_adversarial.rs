@@ -434,7 +434,7 @@ fn composer_export_matches_rust_bit_exact_and_rejects_adversarial_inputs() {
 }
 
 #[test]
-fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
+fn state_banks_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
     // 1. TraceBank<16>
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
@@ -556,7 +556,7 @@ fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
     let mut rust_hmap = HorizonMap::<16>::empty();
     let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let pred_raw = CutFaceRaw {
-        domain_id: 7,
+        channel_id: 7,
         polarity: SEAM_POLARITY_PREDICTED,
         depth: 1,
         shape,
@@ -600,7 +600,7 @@ fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
 
     hp.op = LMNK_HORIZON_OP_PROBE;
     hp.face = CutFaceRaw {
-        domain_id: 9,
+        channel_id: 9,
         polarity: SEAM_POLARITY_ACTUAL,
         depth: 0,
         shape,

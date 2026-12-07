@@ -1,4 +1,4 @@
-# LiminiKa Container & Package Specification (`v0.8.0`)
+# LiminiKa Container & Package Specification
 
 ## 1. Universal 4-Extension Storage Matrix
 
@@ -15,7 +15,7 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ## 2. `LMNK` `0x0000_0700` Binary Container Format
 
-Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version remains `0x0000_0700` (`CONTAINER_VERSION_V07`) in `v0.8.0`.
+Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0700` (`CONTAINER_VERSION_V07`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
@@ -109,4 +109,4 @@ Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.r
   - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
   - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).
-  - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).
+  - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`, verifying that `root` itself and every walked path segment are free of symlinks/reparse points) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).

@@ -272,8 +272,8 @@ impl CutShape {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CutFaceRaw {
-    /// Source port or synthetic residual domain identifier.
-    pub domain_id: u16,
+    /// Source port or synthetic residual channel identifier.
+    pub channel_id: u16,
     /// `SEAM_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
     pub polarity: u8,
     /// Upward abstraction / retreat depth (`0` for direct physical observations).
@@ -298,7 +298,7 @@ impl CutFaceRaw {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            domain_id: 0,
+            channel_id: 0,
             polarity: SEAM_POLARITY_EMPTY,
             depth: 0,
             shape: CutShape {
@@ -354,7 +354,7 @@ impl CutFace<Actual> {
     #[inline(always)]
     #[must_use]
     pub const fn actual(
-        domain_id: u16,
+        channel_id: u16,
         shape: CutShape,
         policy_tag: PolicyTag,
         restrict_mask: u8,
@@ -362,7 +362,7 @@ impl CutFace<Actual> {
         source_sig: u32,
     ) -> Option<Self> {
         Self::actual_with_kind(
-            domain_id,
+            channel_id,
             shape,
             policy_tag,
             restrict_mask,
@@ -377,7 +377,7 @@ impl CutFace<Actual> {
     #[inline(always)]
     #[must_use]
     pub const fn actual_with_kind(
-        domain_id: u16,
+        channel_id: u16,
         shape: CutShape,
         policy_tag: PolicyTag,
         restrict_mask: u8,
@@ -391,7 +391,7 @@ impl CutFace<Actual> {
         }
         Some(Self {
             raw: CutFaceRaw {
-                domain_id,
+                channel_id,
                 polarity: SEAM_POLARITY_ACTUAL,
                 depth: 0,
                 shape,
@@ -428,7 +428,7 @@ impl CutFace<Actual> {
             confine_predicted(self.raw.policy_tag, self.raw.restrict_mask);
         Some(CutFace {
             raw: CutFaceRaw {
-                domain_id: self.raw.domain_id,
+                channel_id: self.raw.channel_id,
                 polarity: SEAM_POLARITY_PREDICTED,
                 depth: self.raw.depth.saturating_add(1),
                 shape: self.raw.shape,
@@ -454,7 +454,7 @@ impl CutFace<Predicted> {
     #[must_use]
     pub fn from_observed_channels(
         observed_channels: Clearance<Observed, u16>,
-        domain_id: u16,
+        channel_id: u16,
         policy_tag: PolicyTag,
         restrict_mask: u8,
         energy_q7: u8,
@@ -463,7 +463,7 @@ impl CutFace<Predicted> {
     ) -> Option<Self> {
         Self::from_observed_channels_with_kind(
             observed_channels,
-            domain_id,
+            channel_id,
             (policy_tag, restrict_mask),
             (TemporalKind::Temporal, energy_q7),
             source_sig,
@@ -478,7 +478,7 @@ impl CutFace<Predicted> {
     #[must_use]
     pub(crate) fn from_observed_channels_with_kind(
         observed_channels: Clearance<Observed, u16>,
-        domain_id: u16,
+        channel_id: u16,
         confinement: (PolicyTag, u8),
         kind_energy: (TemporalKind, u8),
         source_sig: u32,
@@ -497,7 +497,7 @@ impl CutFace<Predicted> {
         let (confined_tags, confined_restrict) = confine_predicted(policy_tag, restrict_mask);
         Some(Self {
             raw: CutFaceRaw {
-                domain_id,
+                channel_id,
                 polarity: SEAM_POLARITY_PREDICTED,
                 depth: 1,
                 shape,
@@ -515,7 +515,7 @@ impl CutFace<Predicted> {
     #[inline]
     #[must_use]
     pub const fn from_energy_trace(
-        domain_id: u16,
+        channel_id: u16,
         shape: CutShape,
         trace: EnergyTrace,
         source_sig: u32,
@@ -527,7 +527,7 @@ impl CutFace<Predicted> {
         let (policy_tag, restrict_mask) = confine_predicted(PolicyTag::NONE, 0);
         Some(Self {
             raw: CutFaceRaw {
-                domain_id,
+                channel_id,
                 polarity: SEAM_POLARITY_PREDICTED,
                 depth: 1,
                 shape,
@@ -646,10 +646,10 @@ impl SeamPolicy {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SeamMatchInfo {
-    /// Domain identifier of the left descriptor.
-    pub left_domain: u16,
-    /// Domain identifier of the right descriptor.
-    pub right_domain: u16,
+    /// Channel identifier of the left descriptor.
+    pub left_channel: u16,
+    /// Channel identifier of the right descriptor.
+    pub right_channel: u16,
     /// Overlapping 16-bit channel mask (`popcnt >= MIN_OVERLAP_BITS`).
     pub overlap_mask: u16,
     /// Combined effective [`PolicyTag`] union of both descriptors.
@@ -674,8 +674,8 @@ impl SeamMatchInfo {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            left_domain: 0,
-            right_domain: 0,
+            left_channel: 0,
+            right_channel: 0,
             overlap_mask: 0,
             combined_tags: PolicyTag::NONE,
             combined_restrict: 0,
@@ -821,7 +821,7 @@ impl SeamLink<LatentEcho> {
         };
         Some(CutFace {
             raw: CutFaceRaw {
-                domain_id: self.info.left_domain | SYNTH_DOMAIN_BIT,
+                channel_id: self.info.left_channel | SYNTH_DOMAIN_BIT,
                 polarity: SEAM_POLARITY_PREDICTED,
                 depth: self.info.max_depth.saturating_add(1),
                 shape,
@@ -863,8 +863,8 @@ const fn build_match_info(
         match_flags |= SEAM_MATCH_FLAG_TIMELESS_RIGHT;
     }
     SeamMatchInfo {
-        left_domain: a.domain_id,
-        right_domain: b.domain_id,
+        left_channel: a.channel_id,
+        right_channel: b.channel_id,
         overlap_mask,
         combined_tags,
         combined_restrict,
@@ -882,7 +882,7 @@ const fn match_raw_pair(
     b: &CutFaceRaw,
     policy: &SeamPolicy,
 ) -> Option<SeamMatchInfo> {
-    if a.domain_id == b.domain_id || a.energy_q7 == 0 || b.energy_q7 == 0 {
+    if a.channel_id == b.channel_id || a.energy_q7 == 0 || b.energy_q7 == 0 {
         return None;
     }
     let Some(overlap_mask) = a.shape.overlap(b.shape) else {
@@ -1035,9 +1035,9 @@ impl CrossKindTension {
 }
 
 #[inline(always)]
-const fn domain_port_bit(domain_id: u16) -> u16 {
-    if (domain_id as usize) < MAX_PORTS {
-        1u16 << domain_id
+const fn channel_port_bit(channel_id: u16) -> u16 {
+    if (channel_id as usize) < MAX_PORTS {
+        1u16 << channel_id
     } else {
         0
     }
@@ -1155,7 +1155,7 @@ pub fn resolve_seams(
                     let tj = tm.trailing_zeros() as usize;
                     tm &= tm - 1;
                     let te = pool.entries[tj];
-                    if e.domain_id != te.domain_id && e.shape.overlap(te.shape).is_some() {
+                    if e.channel_id != te.channel_id && e.shape.overlap(te.shape).is_some() {
                         timeless_on_temporal_mask |= 1u32 << ti;
                         break;
                     }
@@ -1176,7 +1176,7 @@ pub fn resolve_seams(
         let mut j = i + 1;
         while j < count {
             let b = pool.entries[j];
-            if a.domain_id != b.domain_id && a.energy_q7 > 0 && b.energy_q7 > 0 {
+            if a.channel_id != b.channel_id && a.energy_q7 > 0 && b.energy_q7 > 0 {
                 let a_tl = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let b_tl = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let a_act = a.polarity == SEAM_POLARITY_ACTUAL;
@@ -1185,7 +1185,7 @@ pub fn resolve_seams(
                     (a.shape.channel_mask & (IMPRINT_EXTERIOR | IMPRINT_CONFLICT)) != 0;
                 let b_disturbed =
                     (b.shape.channel_mask & (IMPRINT_EXTERIOR | IMPRINT_CONFLICT)) != 0;
-                let pair_ports = domain_port_bit(a.domain_id) | domain_port_bit(b.domain_id);
+                let pair_ports = channel_port_bit(a.channel_id) | channel_port_bit(b.channel_id);
                 let pair_energy = if a.energy_q7 < b.energy_q7 {
                     a.energy_q7
                 } else {
@@ -1204,13 +1204,13 @@ pub fn resolve_seams(
                             let link = SeamLink::<VerifiedLink>::from_info(info);
                             if let Some(act_c) = link.mint_action_with_report(&report) {
                                 res.action_clearances = res.action_clearances.saturating_add(1);
-                                let ld = a.domain_id as usize;
+                                let ld = a.channel_id as usize;
                                 if ld < MAX_PORTS
                                     && info.link_energy_q7 > res.port_verified_energy_q7[ld]
                                 {
                                     res.port_verified_energy_q7[ld] = info.link_energy_q7;
                                 }
-                                let rd = b.domain_id as usize;
+                                let rd = b.channel_id as usize;
                                 if rd < MAX_PORTS
                                     && info.link_energy_q7 > res.port_verified_energy_q7[rd]
                                 {
@@ -1426,12 +1426,13 @@ mod tests {
     #[test]
     fn cut_face_raw_and_seam_match_info_layout_offsets_match_abi() {
         use core::mem::offset_of;
-        assert_eq!(offset_of!(CutFaceRaw, domain_id), 0);
+        assert_eq!(offset_of!(CutFaceRaw, channel_id), 0);
         assert_eq!(offset_of!(CutFaceRaw, shape), 4);
         assert_eq!(offset_of!(CutFaceRaw, energy_q7), 14);
         assert_eq!(offset_of!(CutFaceRaw, temporal_kind), 15);
         assert_eq!(offset_of!(CutFaceRaw, source_sig), 16);
-        assert_eq!(offset_of!(SeamMatchInfo, left_domain), 0);
+        assert_eq!(offset_of!(SeamMatchInfo, left_channel), 0);
+        assert_eq!(offset_of!(SeamMatchInfo, right_channel), 2);
         assert_eq!(offset_of!(SeamMatchInfo, link_energy_q7), 9);
         assert_eq!(offset_of!(SeamMatchInfo, match_flags), 11);
         assert_eq!(offset_of!(SeamMatchInfo, shared_sig), 12);

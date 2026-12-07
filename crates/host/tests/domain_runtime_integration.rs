@@ -1,7 +1,7 @@
-// name: crates/host/tests/wave2_domain_runtime.rs
+// name: crates/host/tests/domain_runtime_integration.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Wave 2 pure in-memory integration proofs for `liminika-host`:
+//! Pure in-memory `DomainRuntime` integration proofs for `liminika-host`:
 //! 1. Two-axis worldline clock counterexamples (same-frequency opposite-phase co-activity == 0,
 //!    past-burst vs active regular separation, >= 35 s wall-clock invariance, NTP rollback safety,
 //!    3-week sleep saturated evaporation + `ClockDrift` with `RESTRICT_PINNED` intact).
@@ -1146,4 +1146,67 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
         "BoundaryPulse::tension_port_mask must remain synchronized with CrossKindTension::port_mask"
     );
     assert_ne!(out2.pulse.tension_port_mask, 0);
+}
+
+#[test]
+fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_on_resume() {
+    use liminika_host::MapTelemetryIndex;
+    use liminika_liminal::{BoundaryPulse, TENSION_KIND_TEMPORAL_TIMELESS};
+
+    let mut idx = MapTelemetryIndex::new(4);
+    let root = SpaceId(0);
+    let child_a = SpaceId(1);
+    let child_b = SpaceId(2);
+
+    // 1. child_a spikes tension=80, spread=40 and wakes after parent_delta=20.
+    let mut p_a = BoundaryPulse::zeroed();
+    p_a.epoch_id = LogicalEpoch::new(1);
+    p_a.tension_q7 = 80;
+    p_a.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    p_a.ensemble_spread_q7 = 40;
+    p_a.parent_delta_epochs = 20;
+    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_a, 40);
+
+    // 2. child_b spikes lower tension=30, spread=10 and wakes after parent_delta=10.
+    let mut p_b = BoundaryPulse::zeroed();
+    p_b.epoch_id = LogicalEpoch::new(1);
+    p_b.tension_q7 = 30;
+    p_b.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    p_b.ensemble_spread_q7 = 10;
+    p_b.parent_delta_epochs = 10;
+    idx.record_pulse(child_b, root, TemporalKind::Temporal, &p_b, 10);
+
+    let snap1 = idx.live_snapshot();
+    assert_eq!(snap1.longest_frozen_space, Some(child_a));
+    assert_eq!(snap1.longest_frozen_delta, 20);
+    assert_eq!(snap1.active_subtrees()[0].tension_count, 2);
+    assert_eq!(snap1.active_subtrees()[0].max_tension_q7, 80);
+    assert_eq!(snap1.active_subtrees()[0].max_spread_q7, 40);
+
+    // 3. child_a clears tension & resumes stepping (parent_delta=1): peaks drop to child_b's values.
+    let mut p_a_calm = BoundaryPulse::zeroed();
+    p_a_calm.epoch_id = LogicalEpoch::new(2);
+    p_a_calm.parent_delta_epochs = 1;
+    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_a_calm, 0);
+
+    let snap2 = idx.live_snapshot();
+    assert_eq!(snap2.longest_frozen_space, Some(child_b));
+    assert_eq!(snap2.longest_frozen_delta, 10);
+    assert_eq!(snap2.active_subtrees()[0].tension_count, 1);
+    assert_eq!(snap2.active_subtrees()[0].max_tension_q7, 30);
+    assert_eq!(snap2.active_subtrees()[0].max_spread_q7, 10);
+
+    // 4. Both spaces clear tension & parent_delta=0: peaks and longest_frozen reset cleanly to 0/None.
+    let mut p_zero = BoundaryPulse::zeroed();
+    p_zero.epoch_id = LogicalEpoch::new(3);
+    p_zero.parent_delta_epochs = 0;
+    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_zero, 0);
+    idx.record_pulse(child_b, root, TemporalKind::Temporal, &p_zero, 0);
+
+    let snap3 = idx.live_snapshot();
+    assert_eq!(snap3.longest_frozen_space, None);
+    assert_eq!(snap3.longest_frozen_delta, 0);
+    assert_eq!(snap3.active_subtrees()[0].tension_count, 0);
+    assert_eq!(snap3.active_subtrees()[0].max_tension_q7, 0);
+    assert_eq!(snap3.active_subtrees()[0].max_spread_q7, 0);
 }
