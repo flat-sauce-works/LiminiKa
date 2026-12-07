@@ -1,7 +1,7 @@
 // name: crates/ffi/tests/ffi_parity_and_adversarial.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 14 `0x0000_0700` C-ABI
+//! Bit-exact Rust-vs-FFI parity and adversarial input tests covering all 14 `0x0000_0800` C-ABI
 //! exports (`NULL`, unaligned raw byte-array `+1` pointers without creating invalid references,
 //! bad `struct_size`, invalid discriminants, corrupt states, small buffers, and 1-bit tamper).
 
@@ -86,7 +86,7 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(lmnk_abi_version_hex(), LMNK_ABI_VERSION_HEX);
     // SAFETY: `lmnk_abi_version_string` returns a static NUL-terminated ASCII C string.
     let ver = unsafe { CStr::from_ptr(lmnk_abi_version_string()) };
-    assert_eq!(ver.to_str().unwrap(), "0.7.0");
+    assert_eq!(ver.to_str().unwrap(), "0.8.0");
 
     for (code, expected) in [
         (LMNK_OK, "LMNK_OK"),
@@ -230,7 +230,12 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
     );
     assert_eq!(ffi_pulse, rust_dec.pulse);
     assert_eq!(ffi_state, rust_state);
-    assert_eq!(ffi_dec.early_calm_return, 1);
+    assert_ne!(
+        ffi_dec.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN,
+        0
+    );
+    assert_ne!(ffi_dec.decision_flags & LMNK_DECISION_FLAG_BYPASS_OK, 0);
+    assert_eq!(ffi_dec.reserved, 0);
     assert_ne!(ffi_pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
 
     // Step 2: TAINTED_EGRESS_TRIAD veto parity (even when lane 1 has higher dynamic score).
@@ -429,7 +434,7 @@ fn composer_export_matches_rust_bit_exact_and_rejects_adversarial_inputs() {
 }
 
 #[test]
-fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
+fn state_banks_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
     // 1. TraceBank<16>
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
@@ -551,14 +556,14 @@ fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
     let mut rust_hmap = HorizonMap::<16>::empty();
     let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let pred_raw = CutFaceRaw {
-        domain_id: 7,
+        channel_id: 7,
         polarity: SEAM_POLARITY_PREDICTED,
         depth: 1,
         shape,
         policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         restrict_mask: RESTRICT_EPHEMERAL,
         energy_q7: 48,
-        reserved: 0,
+        temporal_kind: 0,
         source_sig: 0xAABB_CCDD,
     };
     let pred_face = CutFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
@@ -595,14 +600,14 @@ fn organs_exports_match_rust_and_reject_invalid_ops_and_corrupt_state() {
 
     hp.op = LMNK_HORIZON_OP_PROBE;
     hp.face = CutFaceRaw {
-        domain_id: 9,
+        channel_id: 9,
         polarity: SEAM_POLARITY_ACTUAL,
         depth: 0,
         shape,
         policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         restrict_mask: 0,
         energy_q7: 100,
-        reserved: 0,
+        temporal_kind: 0,
         source_sig: 0xAABB_CCDD,
     };
     assert_eq!(

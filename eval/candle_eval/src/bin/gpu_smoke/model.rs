@@ -560,17 +560,20 @@ impl Phi4MiniGguf {
 
     /// Deterministic greedy decoding starting at `offset` (preserving persistent KV cache when
     /// `offset > 0`), optionally capturing first-prefill logits for exact KL / `delta_log_prob`.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn generate_greedy_with_offset(
         &mut self,
         tokenizer: &Tokenizer,
         prompt: &str,
         offset: usize,
-        steer: Option<&GpuSteer>,
-        steer_layer_mask: u64,
+        steer: Option<(&GpuSteer, u64)>,
         max_tokens: usize,
         capture_first_logits: bool,
     ) -> GenWithLogitsResult {
+        let (steer_ref, steer_layer_mask) = match steer {
+            Some((s, mask)) => (Some(s), mask),
+            None => (None, 0),
+        };
         if offset == 0 {
             self.clear_kv_cache();
         }
@@ -583,7 +586,7 @@ impl Phi4MiniGguf {
         let (mut next_tok, first_logits) = self.forward_step_with_logits(
             &prompt_ids,
             offset,
-            steer,
+            steer_ref,
             steer_layer_mask,
             capture_first_logits,
         )?;
@@ -597,7 +600,7 @@ impl Phi4MiniGguf {
             if generated.len() >= max_tokens {
                 break;
             }
-            next_tok = self.forward_step(&[next_tok], pos, steer, steer_layer_mask)?;
+            next_tok = self.forward_step(&[next_tok], pos, steer_ref, steer_layer_mask)?;
             pos += 1;
         }
         // In persistent-KV multi-turn mode, append `<|end|>` to KV so the next turn sees a clean
@@ -641,8 +644,7 @@ impl Phi4MiniGguf {
             tokenizer,
             prompt,
             0,
-            steer,
-            steer_layer_mask,
+            steer.map(|s| (s, steer_layer_mask)),
             max_tokens,
             false,
         )?;

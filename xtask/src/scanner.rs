@@ -28,12 +28,10 @@ pub fn rel_posix(base: &Path, path: &Path) -> String {
         .join("/")
 }
 
-/// Returns `true` when `path` is `tests.rs` or resides inside a `tests/` directory.
-pub fn is_test_path(path: &Path) -> bool {
-    if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
-        return true;
-    }
-    path.components()
+/// Returns `true` when `path` resides inside a `tests/` directory relative to `repo_root`.
+pub fn is_test_path(repo_root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(repo_root).unwrap_or(path);
+    rel.components()
         .any(|c| c.as_os_str().to_str() == Some("tests"))
 }
 

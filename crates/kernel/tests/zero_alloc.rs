@@ -178,6 +178,20 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
     }
 }
 
+#[cfg(not(all(miri, windows)))]
+#[test]
+fn counting_alloc_positive_control_canary() {
+    let guard = AllocGuard::start();
+    let boxed = std::hint::black_box(Box::new(1u64));
+    let (calls, bytes) = guard.snapshot();
+    drop(guard);
+    drop(boxed);
+    assert!(
+        calls >= 1 && bytes >= std::mem::size_of::<u64>(),
+        "CountingAlloc failed to intercept heap allocation: calls={calls}, bytes={bytes}"
+    );
+}
+
 #[test]
 #[ignore = "manual release latency probe"]
 fn release_single_path_latency_probe() {

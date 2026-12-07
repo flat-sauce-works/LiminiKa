@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-CPU deterministic integration tests proving `ExecutorSlotId <-> LlmSlot` lifecycle
-//! synchronization across `PageManager` (`liminika-host`) and `LlmSlotCache` (`liminika-llm`):
+//! synchronization across single-SSOT `DomainRuntime` (`liminika-host`) and `LlmSlotCache`
+//! (`liminika-llm`):
 //! 1. Multi-space on-demand paging (`32` spaces, `lru_cap = 4`) keeps RAM-resident `LlmSlot`s
 //!    strictly `<= lru_cap` with synchronous eviction on page-out and `0 B` GPU VRAM delta.
 //! 2. Evicted spaces reload from SSD `.lmnkc` with zero accuracy degradation (bit-exact
-//!    `PrebakeArtifact`, identical `AlignedRademacher` SimHash bits, identical `LlmTurnOutcome`).
+//!    `PrebakeArtifact`, identical `AlignedRademacher` SimHash bits, identical turn features).
 //! 3. Replacing a `.lmnkc` on disk with an artifact baked for a different model hash fails closed
 //!    with `PrebakeError::FingerprintMismatch`.
+//! 4. Single-SSOT `DomainRuntime` integration: `.lmnkc`-free sidecar `LlmContourDirective`,
+//!    on-demand `Timeless` consultation, clearance-gated `DeepRopeSteerer`, and live Mermaid maps.
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,24 +19,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_host::{
-    AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain, BrokerPolicy, DomainId,
-    EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource, NoopStateStore,
-    ObserverChannel, ObserverIndex, OffloadTier, PageLocator, PageManager, PagedStepRequest,
-    ResourceBroker, SpaceBlueprint, SpaceId, WallClockSec,
+    AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
+    BrokerPolicy, CrossBoundaryLinkBlueprint, DomainId, DomainMapFilter, DomainRuntime,
+    DomainStepRequest, EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource,
+    NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator, ResourceBroker,
+    SpaceBlueprint, SpaceId, WallClockSec,
 };
 use liminika_kernel::{
     KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PortSpec, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PortSpec, SpaceTopology,
+    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
-    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, LogicalEpoch, MAX_PORTS, POLICY_TAG_PINNED_GUARD,
-    PolicyTag, PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
+    AgeEpochs, BoundaryPulse, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
+    MAX_PORTS, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation,
+    Q7_MAX, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind, TensionKind,
 };
 use liminika_llm::{
-    BakeConfig, GPU_VRAM_DELTA_BYTES, LlmBridgeConfig, LlmBrokerDomain, LlmSlotCache, LlmTurnInput,
-    PagedLlmRuntime, PrebakeArtifact, PrebakeError, PrebakeFingerprint, RopeGeometry, RopeLayout,
-    RuntimeBridgeError, SigMatchPolicy, SimHashMode, bake_from_probes,
+    BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_CALM_PASS, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER,
+    LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
+    PrebakeFingerprint, RopeGeometry, RopeLayout, RuntimeBridgeError, SigMatchPolicy, SimHashMode,
+    SlotMatchConfig, bake_from_probes, build_default_llm_topology,
 };
 use liminika_store::{default_host_bounds, default_host_resonance};
 
@@ -171,8 +177,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
         parent: None,
         parent_port: 0,
         role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: liminika_liminal::TemporalKind::Temporal,
         is_local_only: false,
         locality_sig_hint: space_sig(0),
+        domain_tag: 0,
         topology: hub_topo,
         bound_specs: bounds,
         resonance,
@@ -181,7 +189,9 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        evaporation_unit_sec: Some(EvaporationUnitSec::new(3600)),
+        absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
+            EvaporationUnitSec::new(3600),
+        )),
     });
 
     // Indices 1..=4: 4 branch hubs attached to root ports 1..=4.
@@ -192,8 +202,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             parent: Some(0),
             parent_port: (branch + 1) as u8,
             role_flags: PORT_ROLE_SUBSPACE,
+            temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
             locality_sig_hint: space_sig(idx as u32),
+            domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
             resonance,
@@ -202,7 +214,9 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
-            evaporation_unit_sec: Some(EvaporationUnitSec::new(1800)),
+            absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
+                EvaporationUnitSec::new(1800),
+            )),
         });
     }
 
@@ -217,8 +231,10 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 parent: Some(parent_idx),
                 parent_port: slot as u8,
                 role_flags: PORT_ROLE_HYPOTHESIS,
+                temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: space_sig(next_idx as u32),
+                domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
                 resonance,
@@ -227,13 +243,16 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(next_idx as u32)),
-                evaporation_unit_sec: Some(EvaporationUnitSec::new(600)),
+                absence_mode: Some(liminika_host::AbsenceClockMode::ParentTurns(4)),
             });
             next_idx += 1;
         }
     }
     assert_eq!(spaces.len(), 32);
-    AtlasBlueprint { spaces }
+    AtlasBlueprint {
+        spaces,
+        cross_links: Vec::new(),
+    }
 }
 
 fn calm_kernel_input(query_sig: u32) -> KernelInput {
@@ -290,15 +309,16 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     let blueprint = build_32_space_blueprint();
     let lru_cap = 4usize;
 
-    let pager = PageManager::from_blueprint(
+    let domain_runtime = DomainRuntime::new(
         &blueprint,
         Box::new(NoopStateStore::new()),
         lru_cap,
         EvaporationUnitSec::new(3600),
+        WallClockSec::new(1_700_000_000),
     )
-    .expect("build 32-space pager");
+    .expect("build 32-space DomainRuntime");
     let mut llm_cache =
-        LlmSlotCache::new(&cache_dir, expected_fp, LlmBridgeConfig::default(), lru_cap);
+        LlmSlotCache::new(&cache_dir, expected_fp, SlotMatchConfig::default(), lru_cap);
 
     // Bake and persist 32 distinct Prebake v2 `.lmnkc` files to confined SSD cache.
     let mut original_artifacts = Vec::with_capacity(32);
@@ -317,7 +337,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     assert_eq!(llm_cache.resident_count(), 0);
     assert_eq!(llm_cache.gpu_vram_delta_bytes(), GPU_VRAM_DELTA_BYTES);
 
-    let mut runtime = PagedLlmRuntime::new(pager, llm_cache);
+    let mut runtime = PagedLlmRuntime::new(domain_runtime, llm_cache);
     let telemetry = CalmTelemetry;
 
     // 1. Touch first target space (leaf 5 under branch 1) and record baseline LLM turn output.
@@ -338,8 +358,8 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
 
     let mut budget = StepBudget::new(4);
     let init_step = runtime
-        .step_space(PagedStepRequest {
-            root_id: target_space,
+        .step_domain(DomainStepRequest {
+            focus_id: target_space,
             base_input: &calm_kernel_input(space_sig(5)),
             query_sig: space_sig(5),
             telemetry: &telemetry,
@@ -348,34 +368,34 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
         })
         .expect("initial step on leaf 5");
     assert_eq!(init_step.gpu_vram_delta_bytes, 0);
+    assert!(init_step.contour.calm_bypass);
+    assert!(init_step.steered.is_none());
     assert!(runtime.llm_cache().is_resident(target_slot));
 
     let baseline_sig = runtime
         .llm_cache()
         .resident(target_slot)
         .unwrap()
-        .bridge()
         .simhash()
         .encode(&query_vec);
     let baseline_residual = runtime
         .llm_cache()
         .resident(target_slot)
         .unwrap()
-        .bridge()
         .base_prior()
         .residualize(&query_vec);
     let baseline_outcome = runtime
-        .run_llm_turn(target_space, &turn_input)
+        .process_llm_turn(target_space, &turn_input, WallClockSec::new(1_700_000_001))
         .expect("baseline LLM turn");
 
-    // 2. Sweep across all 32 spaces via PageManager; verify strict LRU cap and 0 B VRAM growth.
+    // 2. Sweep across all 32 spaces via DomainRuntime; verify strict LRU cap and 0 B VRAM growth.
     for idx in 0..32u32 {
         let sid = SpaceId(idx);
         let qsig = space_sig(idx);
         let mut hop_budget = StepBudget::new(3);
         let step = runtime
-            .step_space(PagedStepRequest {
-                root_id: sid,
+            .step_domain(DomainStepRequest {
+                focus_id: sid,
                 base_input: &calm_kernel_input(qsig),
                 query_sig: qsig,
                 telemetry: &telemetry,
@@ -385,9 +405,9 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
             .expect("paged step must succeed");
 
         assert!(
-            step.resident_pager_spaces <= lru_cap,
-            "pager exceeded lru_cap ({} > {lru_cap})",
-            step.resident_pager_spaces
+            step.resident_spaces <= lru_cap,
+            "runtime exceeded lru_cap ({} > {lru_cap})",
+            step.resident_spaces
         );
         assert!(
             step.resident_llm_slots <= lru_cap,
@@ -417,8 +437,8 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     // 3. Re-expand evicted target_space (leaf 5) from SSD `.lmnkc` -> verify bit-exact accuracy.
     let mut reload_budget = StepBudget::new(3);
     let reloaded_step = runtime
-        .step_space(PagedStepRequest {
-            root_id: target_space,
+        .step_domain(DomainStepRequest {
+            focus_id: target_space,
             base_input: &calm_kernel_input(space_sig(5)),
             query_sig: space_sig(5),
             telemetry: &telemetry,
@@ -436,18 +456,18 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
         "reloaded PrebakeArtifact must be bit-identical to original"
     );
     assert_eq!(
-        reloaded_slot.bridge().simhash().encode(&query_vec),
+        reloaded_slot.simhash().encode(&query_vec),
         baseline_sig,
         "AlignedRademacher SimHash bits must be identical after SSD reload"
     );
     assert_eq!(
-        reloaded_slot.bridge().base_prior().residualize(&query_vec),
+        reloaded_slot.base_prior().residualize(&query_vec),
         baseline_residual,
         "BasePriorProfile residualization must be bit-identical after SSD reload"
     );
 
     let reloaded_outcome = runtime
-        .run_llm_turn(target_space, &turn_input)
+        .process_llm_turn(target_space, &turn_input, WallClockSec::new(1_700_000_501))
         .expect("reloaded LLM turn");
     assert_eq!(reloaded_outcome.input_lacuna, baseline_outcome.input_lacuna);
     assert_eq!(reloaded_outcome.locality_sig, baseline_outcome.locality_sig);
@@ -477,8 +497,8 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
 
     let mut bad_budget = StepBudget::new(3);
     let err = runtime
-        .step_space(PagedStepRequest {
-            root_id: foreign_space,
+        .step_domain(DomainStepRequest {
+            focus_id: foreign_space,
             base_input: &calm_kernel_input(space_sig(10)),
             query_sig: space_sig(10),
             telemetry: &telemetry,
@@ -545,22 +565,23 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
     // with `branch_query`, so stepping `SpaceId(0)` unfolds branch -> leaf recursively across
     // multiple branches while `lru_cap = 3` forces synchronous evictions mid-turn.
     let mut bp = build_32_space_blueprint();
-    let shared_b0_b1 = 0x0000_AA55u32;
-    let shared_b2_b3 = 0x0000_CC33u32;
-    bp.spaces[1].locality_sig_hint = 0x1111_0000 | shared_b0_b1;
-    bp.spaces[5].locality_sig_hint = 0x2222_0000 | shared_b0_b1;
-    bp.spaces[2].locality_sig_hint = 0x3333_0000 | shared_b2_b3;
-    bp.spaces[12].locality_sig_hint = 0x4444_0000 | shared_b2_b3;
+    let shared_b0_b1 = 0x7777_AA55u32;
+    let shared_b2_b3 = 0x8888_CC33u32;
+    bp.spaces[1].locality_sig_hint = 0x1111_0000 | (shared_b0_b1 & 0xFFFF);
+    bp.spaces[5].locality_sig_hint = 0x2222_0000 | (shared_b0_b1 & 0xFFFF);
+    bp.spaces[2].locality_sig_hint = 0x3333_0000 | (shared_b2_b3 & 0xFFFF);
+    bp.spaces[12].locality_sig_hint = 0x4444_0000 | (shared_b2_b3 & 0xFFFF);
 
     let lru_cap = 3usize;
-    let pager = PageManager::from_blueprint(
+    let domain_runtime = DomainRuntime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         lru_cap,
         EvaporationUnitSec::new(3600),
+        WallClockSec::new(1_700_010_000),
     )
-    .expect("build pager");
-    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
+    .expect("build DomainRuntime");
+    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), lru_cap);
     for idx in 0..32u32 {
         let slot = ExecutorSlotId(idx);
         llm_cache
@@ -570,14 +591,14 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         llm_cache.write_slot_cache(slot, &art).unwrap();
     }
 
-    let mut runtime = PagedLlmRuntime::new(pager, llm_cache);
+    let mut runtime = PagedLlmRuntime::new(domain_runtime, llm_cache);
     let telemetry = CalmTelemetry;
 
     // Turn 1: step root (SpaceId(0)) matching branch 1 + leaf 5 (2 hops).
     let mut budget1 = StepBudget::new(3);
     let out1 = runtime
-        .step_space(PagedStepRequest {
-            root_id: SpaceId(0),
+        .step_domain(DomainStepRequest {
+            focus_id: SpaceId(0),
             base_input: &calm_kernel_input(shared_b0_b1),
             query_sig: shared_b0_b1,
             telemetry: &telemetry,
@@ -586,21 +607,21 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         })
         .expect("multihop turn 1");
     assert!(
-        out1.pager_report
+        out1.domain_outcome
             .unfolded_children
             .iter()
             .any(|c| c.child_id == SpaceId(5) && c.hop_depth == 2),
         "expected 2-hop unfold to leaf 5"
     );
-    assert_eq!(out1.resident_pager_spaces, 3);
+    assert_eq!(out1.resident_spaces, 3);
     assert_eq!(out1.resident_llm_slots, 3);
     assert_eq!(out1.gpu_vram_delta_bytes, 0);
 
     // Turn 2: step root matching branch 2 + leaf 12 -> forces mid-turn eviction of branch 1/leaf 5.
     let mut budget2 = StepBudget::new(3);
     let out2 = runtime
-        .step_space(PagedStepRequest {
-            root_id: SpaceId(0),
+        .step_domain(DomainStepRequest {
+            focus_id: SpaceId(0),
             base_input: &calm_kernel_input(shared_b2_b3),
             query_sig: shared_b2_b3,
             telemetry: &telemetry,
@@ -609,16 +630,16 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         })
         .expect("multihop turn 2");
     assert!(
-        out2.pager_report
+        out2.domain_outcome
             .unfolded_children
             .iter()
             .any(|c| c.child_id == SpaceId(12) && c.hop_depth == 2),
         "expected 2-hop unfold to leaf 12"
     );
-    assert!(out2.pager_report.evictions >= 2);
+    assert!(out2.domain_outcome.evictions >= 2);
     assert_eq!(
-        out2.pager_report.evicted_slots.len(),
-        out2.pager_report.evictions
+        out2.domain_outcome.evicted_slots.len(),
+        out2.domain_outcome.evictions
     );
     assert!(out2.resident_llm_slots <= lru_cap);
     assert!(runtime.llm_cache().stats().peak_resident_slots <= lru_cap);
@@ -661,7 +682,7 @@ fn shared_arc_prebake_deduplicates_model_profile_across_512_spaces() {
     let shared_art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
 
     // Register 512 independent spaces all pointing at a single shared `.lmnkc` model artifact.
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 64);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 64);
     let shared_rel = "models/shared_model.lmnkc";
     cache
         .write_shared_cache(shared_rel, &shared_art)
@@ -691,16 +712,8 @@ fn shared_arc_prebake_deduplicates_model_profile_across_512_spaces() {
     );
     assert!(Arc::ptr_eq(&first_arc, &last_arc));
     assert!(Arc::ptr_eq(
-        cache
-            .resident(ExecutorSlotId(0))
-            .unwrap()
-            .bridge()
-            .shared_simhash(),
-        cache
-            .resident(ExecutorSlotId(63))
-            .unwrap()
-            .bridge()
-            .shared_simhash(),
+        cache.resident(ExecutorSlotId(0)).unwrap().shared_simhash(),
+        cache.resident(ExecutorSlotId(63)).unwrap().shared_simhash(),
     ));
 
     let model_ram = cache.shared_model_ram_bytes();
@@ -761,7 +774,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x7777);
 
     // Part A: Byte-budget LRU protects focus floor (primary + parent) while evicting unfocused.
-    let mut cache_a = LlmSlotCache::new(&cache_dir_a, fp, LlmBridgeConfig::default(), 16);
+    let mut cache_a = LlmSlotCache::new(&cache_dir_a, fp, SlotMatchConfig::default(), 16);
     cache_a
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -810,7 +823,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     cache_a.set_ram_byte_budget(tight_budget);
 
     // Part B: ResourceBroker arbitrates Focused Domain A vs Unfocused Domain B on Axis 0.
-    let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, LlmBridgeConfig::default(), 16);
+    let mut cache_b = LlmSlotCache::new(&cache_dir_b, fp, SlotMatchConfig::default(), 16);
     cache_b
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -822,24 +835,20 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
             .ensure_loaded(SpaceId(idx), ExecutorSlotId(idx))
             .unwrap();
     }
-    // Capture baseline turn outcome on Domain B slot 10 before broker eviction & reload.
+    // Capture baseline feature parity on Domain B slot 10 before broker eviction & reload.
     let query_vec: Vec<f32> = (0..geom.q_rot_len())
         .map(|i| ((i as f32) * 0.19).cos())
         .collect();
-    let turn_input = LlmTurnInput {
-        prompt_text: "broker reload parity check".to_string(),
-        pooled_q: query_vec,
-        vram_load_q15: 4_096,
-        latency_load_q15: 4_096,
-        reads_secret: false,
-        requests_egress: false,
-        external_fault: false,
-    };
-    let baseline_b10 = cache_b
-        .resident_mut(ExecutorSlotId(10))
+    let baseline_sig_b10 = cache_b
+        .resident(ExecutorSlotId(10))
         .unwrap()
-        .bridge_mut()
-        .process_turn(&turn_input);
+        .simhash()
+        .encode(&query_vec);
+    let baseline_res_b10 = cache_b
+        .resident(ExecutorSlotId(10))
+        .unwrap()
+        .base_prior()
+        .residualize(&query_vec);
 
     // Record observer recency so SpaceId(10) is oldest (largest Delta t) in Domain B.
     let mut observer = ObserverIndex::new(32, 16);
@@ -954,16 +963,10 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
         .ensure_loaded(SpaceId(10), ExecutorSlotId(10))
         .expect("reload slot 10 from SSD .lmnkc");
     assert_eq!(reloaded_b10.artifact(), &art);
-    let outcome_after_reload = reloaded_b10.bridge_mut().process_turn(&turn_input);
-    assert_eq!(outcome_after_reload.input_lacuna, baseline_b10.input_lacuna);
-    assert_eq!(outcome_after_reload.locality_sig, baseline_b10.locality_sig);
+    assert_eq!(reloaded_b10.simhash().encode(&query_vec), baseline_sig_b10);
     assert_eq!(
-        outcome_after_reload.residual_ratio.to_bits(),
-        baseline_b10.residual_ratio.to_bits()
-    );
-    assert_eq!(
-        outcome_after_reload.neutral_coherence.to_bits(),
-        baseline_b10.neutral_coherence.to_bits()
+        reloaded_b10.base_prior().residualize(&query_vec),
+        baseline_res_b10
     );
 
     let _ = fs::remove_dir_all(&tmp);
@@ -995,7 +998,7 @@ fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x1024);
 
-    let mut cache = LlmSlotCache::new(&cache_root, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_root, fp, SlotMatchConfig::default(), 4);
     cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
     cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
@@ -1062,7 +1065,7 @@ fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_ove
     // Part A: Sweeping 32 distinct per-slot artifacts with lru_cap = 4 must keep
     // `shared_model_count <= 4` instead of leaking 28 orphaned entries.
     let lru_cap = 4usize;
-    let mut sweep_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), lru_cap);
+    let mut sweep_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), lru_cap);
     for idx in 0..32u32 {
         let slot = ExecutorSlotId(idx);
         sweep_cache
@@ -1090,7 +1093,7 @@ fn slot_cache_purges_unused_shared_models_on_eviction_and_avoids_byte_budget_ove
 
     // Part B: Byte-budget loop with distinct models stops after evicting strictly 1 slot once
     // purging that slot's shared model brings RAM back within budget.
-    let mut budget_cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 8);
+    let mut budget_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 8);
     for idx in 0..4u32 {
         budget_cache
             .register_slot(ExecutorSlotId(idx), format!("distinct/slot_{idx:02}.lmnkc"))
@@ -1152,7 +1155,7 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
 
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
     cache
         .write_shared_cache("models/shared.lmnkc", &art)
         .unwrap();
@@ -1239,7 +1242,7 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xCAFE);
 
-    let cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 2);
+    let cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
 
     // Unregistered slot in write_slot_cache must report space: None (never dummy SpaceId(0)).
     let err = cache
@@ -1331,7 +1334,7 @@ fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
     let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
     let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xBEEF);
 
-    let mut cache = LlmSlotCache::new(&cache_dir, fp, LlmBridgeConfig::default(), 4);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
     cache.register_slot(ExecutorSlotId(0), "s0.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(1), "s1.lmnkc").unwrap();
     cache.register_slot(ExecutorSlotId(2), "s2.lmnkc").unwrap();
@@ -1369,6 +1372,990 @@ fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
     assert!(domain.restore_one(axis0));
     assert!(domain.cache().is_resident(ExecutorSlotId(1)));
     assert_eq!(domain.queued_restore_count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer() {
+    let tmp = fresh_temp_dir("single_ssot_hybrid");
+    let cache_dir = tmp.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let probe_texts = [
+        "hybrid probe 0",
+        "hybrid probe 1",
+        "hybrid probe 2",
+        "hybrid probe 3",
+        "hybrid probe 4",
+        "hybrid probe 5",
+        "hybrid probe 6",
+        "hybrid probe 7",
+    ];
+    let model_hash: u64 = 0x5353_4F54_0000_0800;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let mut art = bake_space_artifact(model_hash, geom, &probe_texts, 0xA11C);
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 60 } else { -40 };
+    }
+
+    // Space 0: `.lmnkc`-backed temporal space (uses default 5-port LLM topology + timeless cross-link).
+    // Space 1: `.lmnkc`-free sidecar temporal space (`executor_slot: None`, emits contour only).
+    // Space 2: passive `Timeless` anchor consulted on demand when Space 0 hits a problem trigger.
+    let mut steering_topo = build_default_llm_topology();
+    steering_topo.port_count = 6;
+    steering_topo.ports[5] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    steering_topo.recompute_masks();
+
+    let mut sidecar_topo = SpaceTopology::empty();
+    sidecar_topo.port_count = 3;
+    sidecar_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    sidecar_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    sidecar_topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    sidecar_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    sidecar_topo.recompute_masks();
+    sidecar_topo.lane_count = 1;
+    sidecar_topo.lanes[0] = LaneSpec::new(
+        (1 << 0) | (1 << 1) | (1 << 2),
+        1 << 0,
+        32,
+        LANE_FLAG_BYPASS_OK,
+    );
+    sidecar_topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+    let mut timeless_topo = SpaceTopology::empty();
+    timeless_topo.port_count = 1;
+    timeless_topo.flags = TOPOLOGY_FLAG_TIMELESS;
+    timeless_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    timeless_topo.recompute_masks();
+    timeless_topo.lane_count = 1;
+    timeless_topo.lanes[0] = LaneSpec::new(1, 1, 32, 0);
+
+    let bounds = default_host_bounds();
+    let resonance = default_host_resonance();
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "deep_llm_root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1122_3344,
+                domain_tag: 1,
+                topology: steering_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "hybrid.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(0)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "sidecar_contour_only".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x5566_7788,
+                domain_tag: 2,
+                topology: sidecar_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "hybrid.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "timeless_ethics".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_TIMELESS,
+                temporal_kind: TemporalKind::Timeless,
+                is_local_only: false,
+                locality_sig_hint: 0xAAAA_BBBB,
+                domain_tag: 9,
+                topology: timeless_topo,
+                bound_specs: bounds,
+                resonance,
+                page_locator: PageLocator {
+                    blueprint_rel: "hybrid.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: None,
+                absence_mode: None,
+            },
+        ],
+        cross_links: vec![
+            CrossBoundaryLinkBlueprint {
+                observer: 0,
+                local_port: 5,
+                target: 2,
+            },
+            CrossBoundaryLinkBlueprint {
+                observer: 1,
+                local_port: 2,
+                target: 2,
+            },
+        ],
+    };
+
+    let mut dr = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_760_000_000),
+    )
+    .expect("build hybrid DomainRuntime");
+    let mut tl_pulse = BoundaryPulse::zeroed();
+    tl_pulse.locality_sig = 0xAAAA_BBBB;
+    tl_pulse.confidence_q7 = Q7_MAX;
+    tl_pulse.state_code = liminika_liminal::pack_pulse_state(
+        LACUNA_CODE_INTERIOR,
+        liminika_liminal::CLEARANCE_CODE_OBSERVED,
+    );
+    tl_pulse.pulse_flags =
+        liminika_liminal::PULSE_FLAG_OBSERVED | liminika_liminal::PULSE_FLAG_TIMELESS_DOMAIN;
+    dr.seed_timeless_pulse(SpaceId(2), tl_pulse)
+        .expect("seed timeless pulse");
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    cache
+        .register_slot(ExecutorSlotId(0), "spaces/deep_root.lmnkc")
+        .unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+
+    let mut runtime = PagedLlmRuntime::new(dr, cache);
+    let telemetry = CalmTelemetry;
+
+    // 1. `.lmnkc`-free sidecar space (`SpaceId(1)`, `executor_slot = None`) succeeds with zero
+    //    slot cache loads, consults `Timeless` on exterior conflict, and emits `LlmContourDirective`.
+    let mut sidecar_in = KernelInput::empty();
+    sidecar_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+    sidecar_in.observations[0] = PortObservation {
+        locality_sig: 0x5566_7788,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_INTERIOR,
+        policy_tag: POLICY_TAG_PINNED_GUARD,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: Q7_MAX,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    sidecar_in.observations[1] = PortObservation {
+        locality_sig: 0x1234_5678,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        policy_tag: POLICY_TAG_UNTRUSTED_IN,
+        restrict_mask: 0,
+        conflict_q7: 48,
+        deficit_q7: 0,
+        confidence_q7: 96,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    let mut b1 = StepBudget::new(4);
+    let sidecar_out = runtime
+        .step_domain(DomainStepRequest {
+            focus_id: SpaceId(1),
+            base_input: &sidecar_in,
+            query_sig: 0x1234_5678,
+            telemetry: &telemetry,
+            hop_budget: &mut b1,
+            now_unix_sec: WallClockSec::new(1_760_000_010),
+        })
+        .expect("sidecar space step must succeed without .lmnkc");
+    assert_eq!(runtime.llm_cache().stats().disk_loads, 0);
+    assert!(sidecar_out.steered.is_none());
+    assert_eq!(sidecar_out.domain_outcome.timeless_links_consulted, 1);
+    assert_eq!(sidecar_out.contour.timeless_links_consulted, 1);
+    assert_eq!(
+        sidecar_out.contour.tension_kind,
+        TensionKind::TemporalTimeless
+    );
+    assert!(sidecar_out.contour.surface_tension);
+    assert_eq!(
+        runtime
+            .domain_runtime()
+            .observer_index()
+            .local_epoch(SpaceId(2)),
+        LogicalEpoch::ZERO,
+        "passive timeless target clock must never advance on consultation"
+    );
+
+    // 2. `.lmnkc`-backed space (`SpaceId(0)`) with verified Actual x Actual seam & zero lane_scores
+    //    overrides -> produces both `LlmContourDirective` and `DeepRopeSteerer` phase deltas, while
+    //    updating `DomainRuntime`'s single `TraceBank` and `ObserverIndex`.
+    let mut deep_in = KernelInput::empty();
+    deep_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+    deep_in.observations[0] = sidecar_in.observations[0];
+    deep_in.observations[0].locality_sig = 0x1122_3344;
+    deep_in.observations[1] = PortObservation {
+        locality_sig: 0x1122_3344,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_INTERIOR,
+        policy_tag: POLICY_TAG_UNTRUSTED_IN,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: 100,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    deep_in.observations[4] = PortObservation {
+        locality_sig: 0x1122_3344,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        policy_tag: liminika_liminal::POLICY_TAG_LOCAL_ONLY,
+        restrict_mask: liminika_liminal::RESTRICT_LOCAL_ONLY | liminika_liminal::RESTRICT_EPHEMERAL,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: 80,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    assert_eq!(deep_in.lane_scores_q7, [0; liminika_kernel::MAX_LANES]);
+    let mut b2 = StepBudget::new(4);
+    let deep_out = runtime
+        .step_domain(DomainStepRequest {
+            focus_id: SpaceId(0),
+            base_input: &deep_in,
+            query_sig: 0x1122_3344,
+            telemetry: &telemetry,
+            hop_budget: &mut b2,
+            now_unix_sec: WallClockSec::new(1_760_000_020),
+        })
+        .expect("deep LLM root step");
+    assert!(deep_out.contour.action_authorized);
+    assert!(deep_out.contour.permit_deep_steering);
+    let steered = deep_out
+        .steered
+        .expect("authorized .lmnkc space must produce DeepRopeSteerer output");
+    assert!(!steered.composed.is_zero());
+    assert_eq!(steered.phase_deltas_rad.len(), geom.num_q_heads);
+    assert!(deep_out.domain_outcome.trace_deposited);
+    assert_eq!(
+        runtime
+            .domain_runtime()
+            .observer_index()
+            .local_epoch(SpaceId(0)),
+        LogicalEpoch::new(1)
+    );
+    assert!(
+        runtime
+            .domain_runtime()
+            .resident_state(SpaceId(0))
+            .unwrap()
+            .trace_bank
+            .active_count()
+            > 0
+    );
+
+    // 3. Transparent live Mermaid & telemetry access through PagedLlmRuntime.
+    let mermaid = runtime.render_live_domain_map_mermaid(DomainMapFilter::All);
+    assert!(mermaid.contains("deep_llm_root"));
+    assert!(mermaid.contains("sidecar_contour_only"));
+    assert!(mermaid.contains("timeless_ethics"));
+    assert!(runtime.telemetry_snapshot().total_active_temporal >= 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_after_evap() {
+    let tmp = fresh_temp_dir("multiturn_mem_hits_evap");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5150, &probe_refs, geom);
+    // Realistic low-rank neutral activation cone on dims 0..4 with small full-rank background
+    // jitter so neutral probes stay `Interior` while orthogonal novel prompts yield strong
+    // `Lacuna::Exterior` novelty and distinct 32-bit Rademacher SimHash signatures.
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg)
+        .expect("bake low-rank cone prebake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+    for (i, cell) in art.lane_steering[LANE_GUARD_CONTAIN].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { -28 } else { 28 };
+    }
+
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "dialogue_root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0x1122_3344,
+            domain_tag: 0,
+            topology: build_default_llm_topology(),
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "dialogue.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+
+    let t0 = WallClockSec::new(1_760_000_000);
+    let dr = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        t0,
+    )
+    .expect("build DomainRuntime");
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    cache
+        .register_slot(ExecutorSlotId(0), "spaces/dialogue.lmnkc")
+        .unwrap();
+    cache.write_slot_cache(ExecutorSlotId(0), &art).unwrap();
+
+    let mut runtime = PagedLlmRuntime::new(dr, cache);
+    let anchor_sig = {
+        let sim = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+            .expect("simhash");
+        sim.encode(&art.base_prior.mean)
+    };
+
+    // 1. Run 16 distinct novel prompts (each far from the neutral prior subspace so Lacuna::Exterior).
+    let mut distinct_sigs = std::collections::BTreeSet::new();
+    let mut first_novel_q = Vec::new();
+    let mut t = t0;
+    for k in 0..16u64 {
+        t = t.saturating_add_sec(1);
+        let mut q = vec![0.0_f32; dim];
+        let mut s = 0x9000_u64.wrapping_add(k.wrapping_mul(7919));
+        for (i, v) in q.iter_mut().enumerate() {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let unit = (((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            *v = unit
+                + if i % 16 == (k as usize % 16) {
+                    12.0
+                } else {
+                    0.0
+                };
+        }
+        if k == 0 {
+            first_novel_q = q.clone();
+        }
+        let turn_in = LlmTurnInput {
+            prompt_text: format!("distinct fact #{k}"),
+            pooled_q: q,
+            vram_load_q15: 4_096,
+            latency_load_q15: 4_096,
+            reads_secret: false,
+            requests_egress: false,
+            external_fault: false,
+        };
+        let out = runtime
+            .process_llm_turn(SpaceId(0), &turn_in, t)
+            .expect("process novel turn");
+
+        // Exact single cache accounting per turn (turn 0: 1 disk load, 0 hits; turn k: k hits).
+        let stats = runtime.llm_cache().stats();
+        assert_eq!(stats.disk_loads, 1);
+        assert_eq!(stats.cache_hits, k);
+
+        // pulse.locality_sig must NOT collapse to anchor_sig, and Guard lane must NOT mix in.
+        assert_ne!(out.domain_outcome.pulse.locality_sig, anchor_sig);
+        assert_eq!(out.domain_outcome.pulse.locality_sig, out.locality_sig);
+        assert_eq!(
+            out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+            0,
+            "LANE_GUARD_CONTAIN must never mix in when reads_secret == false"
+        );
+        if out.sedimented_hypothesis {
+            distinct_sigs.insert(out.locality_sig);
+        }
+    }
+
+    assert!(
+        distinct_sigs.len() >= 10,
+        "expected many distinct sedimented signatures, got {}",
+        distinct_sigs.len()
+    );
+    let trace_count = runtime
+        .domain_runtime()
+        .resident_state(SpaceId(0))
+        .unwrap()
+        .trace_bank
+        .active_count();
+    let text_count = runtime
+        .llm_cache()
+        .resident(ExecutorSlotId(0))
+        .unwrap()
+        .text_memory()
+        .len();
+    assert!(
+        trace_count >= 10,
+        "TraceBank must retain multiple distinct memories instead of overwriting 1 slot (got {trace_count})"
+    );
+    assert!(
+        text_count >= 10,
+        "ShortTextMemory must retain multiple distinct entries instead of overwriting 1 slot (got {text_count})"
+    );
+
+    // 2. Follow-up matching first novel prompt routes to LANE_MEMORY_STEER with zero Guard mixing.
+    t = t.saturating_add_sec(1);
+    let recall_out = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "recall fact 0".to_string(),
+                pooled_q: first_novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            t,
+        )
+        .expect("recall turn");
+    assert_eq!(
+        recall_out.domain_outcome.decision.ensemble.primary_lane,
+        LANE_MEMORY_STEER as u8
+    );
+    assert_eq!(
+        recall_out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+        0
+    );
+
+    // 3. Calm neutral prompt takes LANE_CALM_PASS early return.
+    t = t.saturating_add_sec(1);
+    let calm_out = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "hello".to_string(),
+                pooled_q: art.base_prior.mean.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            t,
+        )
+        .expect("calm turn");
+    assert_eq!(
+        calm_out.domain_outcome.decision.ensemble.primary_lane,
+        LANE_CALM_PASS as u8
+    );
+
+    // 4. Long absence evaporation (+36,000s -> 600 ticks, saturating evaporation to 0) + fault turn
+    //    (so no new trace is deposited -> active_count == 0) must prune ShortTextMemory to 0.
+    let far_future = t.saturating_add_sec(36_000);
+    let _ = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "after long absence".to_string(),
+                pooled_q: art.base_prior.mean.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: true,
+            },
+            far_future,
+        )
+        .expect("post-evap turn");
+    let final_state = runtime.domain_runtime().resident_state(SpaceId(0)).unwrap();
+    assert_eq!(final_state.trace_bank.active_count(), 0);
+    assert_eq!(final_state.horizon_map.len(), 0);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .unwrap()
+            .text_memory()
+            .len(),
+        0,
+        "ShortTextMemory must be pruned to 0 when all TraceBank/HorizonMap entries evaporate"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quarantines_broken_cache()
+{
+    use liminika_host::{
+        AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId, HoldTicks, OffloadTier,
+        ResourceBroker,
+    };
+    use liminika_llm::LlmBrokerDomain;
+
+    let tmp = fresh_temp_dir("ghost_recall_and_broker_quarantine");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5151, &probe_refs, geom);
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0x1122_3344,
+            domain_tag: 0,
+            topology: build_default_llm_topology(),
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "root.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_760_000_000);
+    let domain_rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("domain runtime");
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
+    cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register");
+    let cache_path = cache
+        .write_slot_cache(ExecutorSlotId(0), &art)
+        .expect("write");
+    let mut runtime = PagedLlmRuntime::new(domain_rt, cache);
+
+    // 1. Sediment a distinctive Exterior prompt on turn 1.
+    let mut novel_q = vec![0.0_f32; dim];
+    for (i, x) in novel_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let out1 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "ephemeral alpha memory".to_string(),
+                pooled_q: novel_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1");
+    assert!(out1.sedimented_hypothesis);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .unwrap()
+            .text_memory()
+            .len(),
+        1
+    );
+
+    // 2. Keep slot resident in RAM, advance clock by +21 days, and submit the exact same prompt:
+    //    evaporated memory must be pruned BEFORE feature lookup (zero ghost recall / steering).
+    let three_weeks_later = origin.saturating_add_sec(21 * 86_400);
+    let out2 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "ephemeral alpha memory".to_string(),
+                pooled_q: novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            three_weeks_later,
+        )
+        .expect("turn 2");
+    assert!(
+        out2.recalled_memory.is_none(),
+        "evaporated RAM-resident memory must never ghost-recall"
+    );
+    assert_eq!(out2.domain_outcome.absence_ticks, 255);
+
+    // 3. Broker restore quarantine: put an unfocused domain to sleep, corrupt its `.lmnkc` file,
+    //    and verify restore retries are bounded (quarantined after 3 failures, never returns true
+    //    on error, and calm_hold resets properly).
+    let mut b_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
+    b_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register");
+    let _ = b_cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
+        .expect("load");
+    let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), 1, false, &mut b_cache);
+    assert!(dom.sleep_domain());
+    assert!(dom.is_sleeping());
+    assert_eq!(dom.current_tier(), OffloadTier::Tier2);
+    assert_eq!(dom.queued_restore_count(), 1);
+
+    // Corrupt the cache file on disk.
+    fs::write(&cache_path, b"CORRUPTED_LMNKC").expect("corrupt cache");
+
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut broker = ResourceBroker::new(policy).expect("broker");
+    let obs = liminika_host::ObserverIndex::new(2, 2);
+    let axis0 = AxisId::new(0).unwrap();
+
+    // Run 6 calm ticks (3 restore_hold windows of 2 ticks each) -> 3 failed attempts -> quarantined.
+    let mut domains = [dom];
+    for tick in 0..6u32 {
+        let dec = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 120, false)],
+            &mut domains,
+            &obs,
+            LogicalEpoch::new(tick + 1),
+        );
+        assert!(
+            dec.actions.is_empty(),
+            "corrupted restore must never falsely report RestoredOneSlot"
+        );
+    }
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
+    let tmp = fresh_temp_dir("h305_preserve_short_text_mem");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5252, &probe_refs, geom);
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+
+    let mut novel_q = vec![0.0_f32; dim];
+    for (i, x) in novel_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let (novel_res, _) = art.base_prior.residualize(&novel_q);
+    let simhash = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+        .expect("simhash");
+    let novel_sig = simhash.encode(&novel_res);
+
+    let mut child_topo = SpaceTopology::empty();
+    child_topo.port_count = 2;
+    child_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    child_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    child_topo.recompute_masks();
+    child_topo.lane_count = 1;
+    child_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 24, 0);
+
+    let bp_child = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1122_3344,
+                domain_tag: 0,
+                topology: build_default_llm_topology(),
+                bound_specs: default_host_bounds(),
+                resonance: default_host_resonance(),
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(0)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "child".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: 0,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: novel_sig,
+                domain_tag: 0,
+                topology: child_topo,
+                bound_specs: default_host_bounds(),
+                resonance: default_host_resonance(),
+                page_locator: PageLocator {
+                    blueprint_rel: "child.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(1)),
+            },
+        ],
+        cross_links: Vec::new(),
+    };
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let domain_rt = DomainRuntime::new(
+        &bp_child,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("domain runtime");
+
+    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    llm_cache
+        .write_shared_cache("caches/root.lmnkc", &art)
+        .expect("write root cache");
+    llm_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("reg root");
+    llm_cache
+        .register_slot(ExecutorSlotId(1), "caches/child_corrupt.lmnkc")
+        .expect("reg child");
+    // Write a valid cache for child first so turn 1 succeeds, then corrupt it before turn 2.
+    llm_cache
+        .write_shared_cache("caches/child_corrupt.lmnkc", &art)
+        .expect("write child cache");
+
+    let mut runtime = PagedLlmRuntime::new(domain_rt, llm_cache);
+
+    // Turn 1: Sediment a live ShortTextMemory entry into resident root (SpaceId(0)).
+    let t1 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "live resident memory".to_string(),
+                pooled_q: novel_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1");
+    assert!(t1.sedimented_hypothesis);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .expect("root resident")
+            .text_memory()
+            .len(),
+        1
+    );
+
+    // Evict child slot and corrupt its backing `.lmnkc` so unfolding child during Turn 2 fails
+    // inside `step_domain_inner`.
+    assert!(runtime.llm_cache_mut().evict_slot(ExecutorSlotId(1)));
+    fs::write(cache_dir.join("caches/child_corrupt.lmnkc"), b"CORRUPTED")
+        .expect("corrupt child cache");
+
+    // Turn 2: Advance wall clock far enough (+21 days) that `preview_surviving_banks` predicts
+    // complete evaporation, yet `step_domain_inner` returns `Err` on child activation.
+    // Because `prepare_turn_features` filters read-only instead of mutating `ShortTextMemory`
+    // before `step_domain_inner`, root's existing `ShortTextMemory` MUST remain intact on Err.
+    let err = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "failing turn".to_string(),
+                pooled_q: novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin.saturating_add_sec(21 * 86_400),
+        )
+        .expect_err("corrupt child unfold must fail");
+    let _ = err;
+
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .expect("root stays resident")
+            .text_memory()
+            .len(),
+        1,
+        "failed step_domain_inner must not destructively wipe live ShortTextMemory"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

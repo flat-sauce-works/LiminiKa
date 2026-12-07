@@ -1,7 +1,7 @@
 // name: crates/cli/tests/cli_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! End-to-end integration tests invoking the compiled `liminika` binary across all `v0.7.0`
+//! End-to-end integration tests invoking the compiled `liminika` binary across all `v0.8.0`
 //! example `.lmnk` blueprints (`check`, `pack`, `verify`, `inspect --mermaid`, `keygen`).
 
 use std::fs;

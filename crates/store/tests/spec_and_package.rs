@@ -229,8 +229,10 @@ space local_parent {
                 parent: None,
                 parent_port: 0,
                 role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: true,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
                 resonance: default_host_resonance(),
@@ -239,15 +241,17 @@ space local_parent {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
             SpaceBlueprint {
                 name: "portable_c".to_string(),
                 parent: Some(0),
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: 0,
+                domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
                 resonance: default_host_resonance(),
@@ -256,9 +260,10 @@ space local_parent {
                     state_rel: None,
                 },
                 executor_slot: None,
-                evaporation_unit_sec: None,
+                absence_mode: None,
             },
         ],
+        cross_links: Vec::new(),
     };
     assert_eq!(
         TopologyAtlas::from_blueprint(&bp).unwrap_err(),
@@ -534,4 +539,308 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
         matches!(err, LmnkPackageError::UnsupportedFeature(_)),
         "expected UnsupportedFeature when non-ASCII name lacks UTF-8 flag, got {err:?}"
     );
+}
+
+#[test]
+fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_timescale() {
+    use liminika_host::{
+        AbsenceClockMode, DomainMapFilter, DomainRuntime, DomainStepRequest, EvaporationUnitSec,
+        NoopStateStore, SpaceId, StaticTelemetrySource, WallClockSec,
+    };
+    use liminika_kernel::{KernelInput, StepBudget};
+    use liminika_liminal::{
+        LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_CALM_RETURN,
+        ScopeFrame, TemporalKind,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let origin = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let mut saw_hierarchy_timescale = false;
+    for rel in [
+        "examples/spec/composite_demo.lmnk",
+        "examples/spec/limina_poc.lmnk",
+        "examples/spec/hierarchy_timescale.lmnk",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
+        let (_doc, bp, _atlas) = compile_lmnk_source_to_atlas(
+            &src,
+            rel,
+            default_host_bounds(),
+            default_host_resonance(),
+        )
+        .expect("compile example .lmnk");
+
+        let mut rt = DomainRuntime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            EvaporationUnitSec::DISABLED,
+            origin,
+        )
+        .expect("build DomainRuntime from example .lmnk");
+
+        let mut calm_in = KernelInput::empty();
+        calm_in.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        calm_in.observations[0].locality_sig = 0x0A0B_0C0D;
+        calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        calm_in.observations[0].confidence_q7 = 100;
+        let mut budget = StepBudget::new(4);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &calm_in,
+                    query_sig: 0x0A0B_0C0D,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step root in DomainRuntime");
+        assert_eq!(out.pulse.epoch_id, LogicalEpoch::new(1));
+
+        if rel.ends_with("hierarchy_timescale.lmnk") {
+            saw_hierarchy_timescale = true;
+            // Verify depth 0/1 physical clocks, depth 2 ParentTurns(4), Timeless baseline, and
+            // problem-triggered non-unfolding CrossBoundaryLink consultation.
+            let atlas = rt.atlas();
+            assert_eq!(atlas.len(), 4);
+            assert_eq!(atlas.node(SpaceId(0)).unwrap().depth, 0);
+            assert_eq!(atlas.node(SpaceId(1)).unwrap().depth, 1);
+            assert_eq!(atlas.node(SpaceId(2)).unwrap().depth, 2);
+            assert_eq!(
+                atlas.node(SpaceId(2)).unwrap().absence_mode,
+                AbsenceClockMode::ParentTurns(4)
+            );
+            assert_eq!(
+                atlas.node(SpaceId(3)).unwrap().temporal_kind,
+                TemporalKind::Timeless
+            );
+            assert_eq!(atlas.cross_links(SpaceId(2)).len(), 1);
+            assert_eq!(atlas.cross_links(SpaceId(2))[0].target, SpaceId(3));
+
+            // Calm turn on depth-2 fast_monitor -> 0 timeless link consultations.
+            let mut b_calm = StepBudget::new(4);
+            let fm_calm = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(2),
+                        base_input: &calm_in,
+                        query_sig: 0x2A2B_2C2D,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_calm,
+                        now_unix_sec: origin.saturating_add_sec(1),
+                    },
+                    None,
+                )
+                .expect("fast_monitor calm");
+            assert_ne!(fm_calm.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+            assert_eq!(fm_calm.timeless_links_consulted, 0);
+
+            // Problem turn on fast_monitor -> consults stable_baseline once, local_epoch += 1,
+            // and stable_baseline stays at epoch 0.
+            let mut prob_in = calm_in;
+            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0, 0);
+            prob_in.observations[1].locality_sig = 0x3A3B_3C3D;
+            prob_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+            prob_in.observations[1].conflict_q7 = 48;
+            prob_in.observations[1].confidence_q7 = 96;
+            let mut b_prob = StepBudget::new(4);
+            let fm_prob = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(2),
+                        base_input: &prob_in,
+                        query_sig: 0x3A3B_3C3D,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_prob,
+                        now_unix_sec: origin.saturating_add_sec(2),
+                    },
+                    None,
+                )
+                .expect("fast_monitor problem");
+            assert_eq!(fm_prob.timeless_links_consulted, 1);
+            assert_eq!(fm_prob.pulse.epoch_id, LogicalEpoch::new(2));
+            assert_eq!(
+                rt.observer_index().local_epoch(SpaceId(3)),
+                LogicalEpoch::ZERO
+            );
+
+            let live_mmd = rt.render_live_domain_map_mermaid(DomainMapFilter::All);
+            assert!(live_mmd.contains("-.->"));
+            assert!(live_mmd.contains("TIMELESS"));
+        }
+    }
+    assert!(
+        saw_hierarchy_timescale,
+        "expected examples/spec/hierarchy_timescale.lmnk to be exercised"
+    );
+}
+
+#[test]
+fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
+    use liminika_host::{
+        DomainRuntime, DomainStepRequest, EvaporationUnitSec, PersistenceMode, SpaceId,
+        StaticTelemetrySource, WallClockSec,
+    };
+    use liminika_kernel::{KernelInput, StepBudget};
+    use liminika_liminal::{LACUNA_CODE_INTERIOR, LogicalEpoch, ScopeFrame};
+    use liminika_store::{IntegrityPolicy, LocalStateStore};
+
+    let src = r#"
+space root {
+    role = anchor
+    allow_bypass = true
+    allow_zoom = true
+    evaporation_unit_sec = 60
+    local_only = true
+    state = "local/root.lmnkl"
+
+    space branch {
+        parent_port = 1
+        role = subspace
+        allow_bypass = true
+        allow_zoom = true
+        evaporation_unit_sec = 60
+        local_only = true
+        state = "local/branch.lmnkl"
+
+        space leaf {
+            parent_port = 1
+            role = hypothesis
+            allow_bypass = true
+            parent_evap_epochs = 2
+            local_only = true
+            state = "local/leaf.lmnkl"
+        }
+    }
+}
+"#;
+    let (_doc, bp, _atlas) = compile_lmnk_source_to_atlas(
+        src,
+        "parity.lmnk",
+        default_host_bounds(),
+        default_host_resonance(),
+    )
+    .expect("compile parity .lmnk");
+
+    let dir_ram = unique_temp_dir("domain_runtime_ram_parity");
+    let dir_disk = unique_temp_dir("domain_runtime_disk_parity");
+    let origin = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let make_in = |sig: u32| {
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.observations[0].locality_sig = sig;
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp
+    };
+
+    let run_workload = |dir: &Path, lru_cap: usize| {
+        let store = LocalStateStore::new(
+            dir.to_path_buf(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let mut rt = DomainRuntime::new(
+            &bp,
+            Box::new(store),
+            lru_cap,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .expect("runtime");
+
+        // 1. Step branch (epoch 1) and leaf (cold birth at parent_epoch=1 -> delta=0).
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &make_in(0x1111_2222),
+                    query_sig: 0x1111_2222,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = StepBudget::new(4);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &make_in(0x3333_4444),
+                    query_sig: 0x3333_4444,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .unwrap();
+
+        // 2. Step branch 6 more times (advancing branch epoch from 1 -> 7, delta = 6 -> 3
+        //    ParentTurns(2) evaporation ticks on leaf; with lru_cap=1, leaf is evicted to SSD!).
+        for step_i in 1..=6u64 {
+            let mut b = StepBudget::new(4);
+            let _ = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(1),
+                        base_input: &make_in(0x1111_2222),
+                        query_sig: 0x1111_2222,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: origin.saturating_add_sec(step_i * 10),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v2 reload (lru_cap=1).
+        let mut b = StepBudget::new(4);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &make_in(0x3333_4444),
+                    query_sig: 0x3333_4444,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(120),
+                },
+                None,
+            )
+            .unwrap();
+        let hdr = *rt.observer_index().header(SpaceId(2)).unwrap();
+        let st = rt.resident_state(SpaceId(2)).unwrap().clone();
+        (out, hdr, st)
+    };
+
+    let (out_ram, hdr_ram, st_ram) = run_workload(&dir_ram, 4);
+    let (out_disk, hdr_disk, st_disk) = run_workload(&dir_disk, 1);
+
+    assert_eq!(out_ram.absence_ticks, 3);
+    assert_eq!(out_disk.absence_ticks, 3);
+    assert_eq!(out_ram.pulse.parent_delta_epochs, 6);
+    assert_eq!(out_disk.pulse.parent_delta_epochs, 6);
+    assert_eq!(out_ram.pulse, out_disk.pulse);
+    assert_eq!(hdr_ram, hdr_disk);
+    assert_eq!(hdr_disk.last_seen_parent_epoch, LogicalEpoch::new(7));
+    assert_eq!(hdr_disk.phase_window_bits, (1u32 << 6) | 1);
+    assert_eq!(st_ram, st_disk);
+
+    let _ = fs::remove_dir_all(&dir_ram);
+    let _ = fs::remove_dir_all(&dir_disk);
 }

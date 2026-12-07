@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use liminika_core::{
     BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_from_decision, compose_signed_slots_16x64,
+    compose_authorized, compose_signed_slots_16x64,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, KernelInput, KernelMode, KernelPolicy,
@@ -158,7 +158,7 @@ fn build_pipeline_fixture() -> (
 }
 
 #[test]
-fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
+fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations() {
     let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
     let mut kstate = KernelState::new(8_192, 0);
     let mut bbank = BoundBank::new(
@@ -182,7 +182,10 @@ fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
 
     for step in 0..iters {
         let dec = step_kernel(&topo, &policy, &mut kstate, &input);
-        let composed = compose_from_decision(&dec, &lane_vecs).unwrap();
+        let clearance = dec
+            .action_clearance()
+            .expect("verified anchor seam must mint Action clearance");
+        let composed = compose_authorized(clearance, &dec, &lane_vecs).unwrap();
         assert!(!composed.is_zero());
 
         let summary = bbank.observe_all(&[10_000, 9_000, 8_000], &[false, false, false]);
@@ -211,6 +214,20 @@ fn test4_lv1_to_lv2_pipeline_and_three_organs_perform_zero_heap_allocations() {
         guard.snapshot(),
         (0, 0),
         "Lv.1 -> Lv.2 pipeline allocated on heap"
+    );
+}
+
+#[cfg(not(all(miri, windows)))]
+#[test]
+fn counting_alloc_positive_control_canary() {
+    let guard = AllocGuard::start();
+    let boxed = std::hint::black_box(Box::new(1u64));
+    let (calls, bytes) = guard.snapshot();
+    drop(guard);
+    drop(boxed);
+    assert!(
+        calls >= 1 && bytes >= std::mem::size_of::<u64>(),
+        "CountingAlloc failed to intercept heap allocation: calls={calls}, bytes={bytes}"
     );
 }
 
@@ -247,7 +264,7 @@ fn release_lv2_core_latency_probe() {
     }
     let comp_ns = (t_comp.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 2. End-to-end step_kernel (dynamic) -> compose_from_decision.
+    // 2. End-to-end step_kernel (dynamic) -> compose_authorized.
     let t_e2e = Instant::now();
     for _ in 0..iters {
         let dec = step_kernel(
@@ -256,7 +273,9 @@ fn release_lv2_core_latency_probe() {
             &mut kstate,
             std::hint::black_box(&input),
         );
-        if let Some(v) = compose_from_decision(&dec, std::hint::black_box(&lane_vecs)) {
+        if let Some(clearance) = dec.action_clearance()
+            && let Some(v) = compose_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
+        {
             sink = sink.wrapping_add(i64::from(v.q15[0]));
         }
     }
@@ -311,6 +330,6 @@ fn release_lv2_core_latency_probe() {
     std::hint::black_box(sink);
     println!(
         "LV2_RELEASE_LATENCY ({target_tag}): compose_16x64={comp_ns:.2} ns, \
-         kernel_to_compose={e2e_ns:.2} ns, three_organs_step={org_ns:.2} ns (iters={iters})"
+         kernel_to_compose={e2e_ns:.2} ns, three_state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

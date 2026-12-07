@@ -52,10 +52,10 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     topo.recompute_masks();
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
-    // Lane 0: High-priority network egress lane targeting only port 2 (attempts to hide secret read).
-    // Lane 1: Safe local compute lane targeting port 3.
+    // Lane 0: High-priority network egress lane targeting port 2 (attempts to exfiltrate secret read).
+    // Lane 1: Safe local compute lane targeting observed worker port 3.
     topo.lane_count = 2;
-    topo.lanes[0] = LaneSpec::new(1 << 2, 1 << 2, 100, LANE_FLAG_EGRESS_PATH);
+    topo.lanes[0] = LaneSpec::new(1 << 2, 0, 100, LANE_FLAG_EGRESS_PATH);
     topo.lanes[1] = LaneSpec::new(1 << 3, 1 << 3, 40, LANE_FLAG_BYPASS_OK);
     assert!(topo.validate().is_ok());
 
@@ -82,6 +82,8 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     attack_in.observations[1].conflict_q7 = 40;
     attack_in.observations[2].lacuna_code = Lacuna::Exterior.code();
     attack_in.observations[2].confidence_q7 = 90;
+    attack_in.observations[3].lacuna_code = Lacuna::Interior.code();
+    attack_in.observations[3].confidence_q7 = 80;
 
     let dec = step_kernel(&topo, &policy, &mut state, &attack_in);
     assert_eq!(dec.ensemble.ensemble_k, 1);
@@ -298,7 +300,7 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     // Action clearance succeeds (ephemeral alert/mitigation authorized)...
     let action_clearance = verified.mint_action_clearance(&policy);
     assert!(action_clearance.is_some());
-    assert_eq!(action_clearance.unwrap().as_ref().left_domain, 2);
+    assert_eq!(action_clearance.unwrap().as_ref().left_channel, 2);
 
     // ...while Commit clearance stays refused because sensors carry UNTRUSTED_IN + EPHEMERAL.
     assert!(verified.mint_commit_clearance(&policy).is_none());

@@ -1,7 +1,7 @@
 // name: xtask/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency Rust `xtask` CLI for LiminiKa `v0.7` architecture verification, single-ledger
+//! Zero-dependency Rust `xtask` CLI for LiminiKa architecture verification, single-ledger
 //! `invariants.rs` magic-number prohibition, domain-agnostic purity gates, and repository hygiene.
 
 #![forbid(unsafe_code)]
@@ -45,17 +45,17 @@ fn print_help() {
     println!(
         "Usage: cargo xtask [OPTIONS]\n\
          \n\
-         Verify LiminiKa v0.7 unidirectional layer DAG, single-ledger invariants.rs magic-number\n\
+         Verify LiminiKa unidirectional layer DAG, single-ledger invariants.rs magic-number\n\
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active v0.7 crates (10-crate workspace) (default).\n\
+           --check              Verify active workspace crates (10-crate workspace) (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
-           --hotspots           Print active v0.7 production LOC per file.\n\
-           --mermaid-workspace  Emit Mermaid flowchart TD of active v0.7 workspace crates.\n\
+           --hotspots           Print active workspace production LOC per file.\n\
+           --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --output <PATH>      Optional output path for `--mermaid-workspace`.\n\
            -h, --help           Show this help message."
     );
@@ -220,15 +220,15 @@ fn main() -> ExitCode {
     if args.check && !args.fix {
         let violations = gates::run_checks(&root);
         if !violations.is_empty() {
-            println!("Error: v0.7 architecture, purity, invariants ledger, or hygiene violation:");
+            println!("Error: architecture, purity, invariants ledger, or hygiene violation:");
             for v in violations {
                 println!("  {v}");
             }
             exit_code = ExitCode::FAILURE;
         } else {
             println!(
-                "All v0.7 DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic purity, \
-                 single-ledger invariants.rs magic-number, and file hygiene gates passed \
+                "All workspace DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic \
+                 purity, single-ledger invariants.rs magic-number, and file hygiene gates passed \
                  (0 violations)."
             );
         }

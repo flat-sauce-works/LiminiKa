@@ -1,6 +1,6 @@
 # Testing & Verification
 
-This document defines the complete local and CI verification matrix for LiminiKa (`v0.7.0`). Examples use POSIX shell syntax; on Windows PowerShell 5.1, check `$LASTEXITCODE` explicitly, run MSVC/CMake commands inside `vcvars64.bat`, and remove `target\doc` before clean rustdoc runs.
+This document defines the complete local and CI verification matrix for LiminiKa. Examples use POSIX shell syntax; on Windows PowerShell 5.1, check `$LASTEXITCODE` explicitly, run MSVC/CMake commands inside `vcvars64.bat`, and remove `target\doc` before clean rustdoc runs.
 
 ---
 
@@ -152,9 +152,9 @@ done
 
 ### Continuous Fuzzing (`fuzz/`)
 
-`fuzz/` is an isolated `v0.7.0` Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
+`fuzz/` is an isolated Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
-- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, and canonical renderer.
+- `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyAtlas::from_blueprint()`.
 - `lmnkc_container`: Untrusted `LMNK` `0x0000_0700` binary container parsing (`ContainerView::parse`).
 - `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-section epoch parity checks.
 - `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
@@ -167,7 +167,7 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
-- **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `tests/fixtures/`, `cargo deny check licenses bans sources`, and copyleft keyword scan).
-- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, 10-crate + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval`), `miri` (4 crates), `msrv-check` (`1.100.0`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline`).
+- **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `tests/fixtures/`, fail-closed `deny.toml` check with `cargo deny check advisories bans licenses sources`, and copyleft keyword scan).
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, 10-crate + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval` clippy & offline tests + Linux `fuzz/` compile check), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `ARCHITECTURE_MAP.md` refresh committing directly for same-repo branches or uploading an `autofix.patch` artifact for external forks.
 - **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

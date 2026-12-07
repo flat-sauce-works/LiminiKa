@@ -19,8 +19,9 @@ use crate::invariants::{
     MAX_LANES, POD_SIZE_KERNEL_MODE, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC,
     POD_SIZE_RESONANCE_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
     PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
-    TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT,
-    TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS,
+    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE,
+    TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH,
+    TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS, TOPOLOGY_FLAG_TIMELESS,
     TOPOLOGY_KNOWN_FLAGS,
 };
 
@@ -165,6 +166,22 @@ impl PortSpec {
     pub const fn is_temporal(self) -> bool {
         (self.role_flags & PORT_ROLE_TEMPORAL) != 0
     }
+
+    /// Returns `true` when this port represents a passive clockless abstract source
+    /// (`PORT_ROLE_TIMELESS`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_timeless(self) -> bool {
+        (self.role_flags & PORT_ROLE_TIMELESS) != 0
+    }
+
+    /// Returns `true` when this port delivers read-only topology-view telemetry
+    /// (`PORT_ROLE_TOPOLOGY_VIEW`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_topology_view(self) -> bool {
+        (self.role_flags & PORT_ROLE_TOPOLOGY_VIEW) != 0
+    }
 }
 
 /// Compact 8-byte (`#[repr(C)]`) immutable descriptor for one candidate routing lane across 16 ports.
@@ -261,6 +278,14 @@ impl SpaceTopology {
         }
     }
 
+    /// Returns `true` when this space operates as a clockless `Timeless` domain
+    /// (`TOPOLOGY_FLAG_TIMELESS`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_timeless_domain(&self) -> bool {
+        (self.flags & TOPOLOGY_FLAG_TIMELESS) != 0
+    }
+
     /// Computes `valid_port_mask` and `pinned_port_mask` deterministically from `ports[0..port_count]`.
     #[inline]
     pub const fn recompute_masks(&mut self) {
@@ -306,10 +331,7 @@ impl SpaceTopology {
         let mut i = 0usize;
         while i < p_cnt {
             let p = self.ports[i];
-            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
-                || p.reserved != 0
-                || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
-            {
+            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0 || p.reserved != 0 {
                 return Err(TopologyError::UnknownFlags);
             }
             let bit = 1u16 << i;
@@ -371,6 +393,7 @@ const _: () = {
     assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
     assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
     assert!(size_of::<SpaceTopology>() == POD_SIZE_SPACE_TOPOLOGY);
+    assert!(PORT_ROLE_KNOWN_MASK == u8::MAX);
 };
 
 #[cfg(test)]
@@ -395,5 +418,19 @@ mod tests {
 
         topo.lanes[0].port_mask = 0b100;
         assert_eq!(topo.validate(), Err(TopologyError::InvalidLaneMask));
+    }
+
+    #[test]
+    fn topology_and_port_spec_layout_offsets_match_abi() {
+        use core::mem::offset_of;
+        assert_eq!(offset_of!(PortSpec, policy_tag), 0);
+        assert_eq!(offset_of!(PortSpec, restrict_mask), 1);
+        assert_eq!(offset_of!(PortSpec, role_flags), 2);
+        assert_eq!(offset_of!(PortSpec, reserved), 3);
+        assert_eq!(offset_of!(SpaceTopology, valid_port_mask), 0);
+        assert_eq!(offset_of!(SpaceTopology, ports), 8);
+        assert_eq!(offset_of!(SpaceTopology, lanes), 72);
+        assert_eq!(offset_of!(SpaceTopology, policy_clauses), 136);
+        assert_eq!(offset_of!(SpaceTopology, tag_clauses), 200);
     }
 }

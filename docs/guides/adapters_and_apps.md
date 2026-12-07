@@ -1,4 +1,4 @@
-# Adapters & External Applications (`v0.7.0`)
+# Adapters & External Applications
 
 LiminiKa separates its domain-agnostic core runtime (`crates/`) from official minimal domain adapters (`adapters/`). External applications—such as desktop companions, game AI controllers, robotics supervisors, or embedded runtimes—live in their own repositories and depend on either an official adapter or the core runtime crates directly.
 
@@ -8,7 +8,7 @@ LiminiKa separates its domain-agnostic core runtime (`crates/`) from official mi
         +--> adapters/llm (`liminika-llm`)           # Official local LLM steering adapter
         +--> crates/{liminal,kernel,core,spec,host}  # Domain-agnostic core runtime (0 LLM, WASM-ready)
         +--> crates/store (`liminika-store`)         # Optional local .lmnkl/.lmnkp I/O & crypto
-        +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0700 C-ABI
+        +--> crates/ffi (`liminika-ffi` + `ffi/`)    # Native C11 / C++20 14-fn 0x0000_0800 C-ABI
 ```
 
 ---
@@ -24,17 +24,21 @@ With default features enabled (`default = ["runtime"]`), `liminika-llm` exposes 
 liminika-llm = { path = "../LiminiKa/adapters/llm" }
 ```
 
-**Single-space bridge flow**:
+**Two-layer hybrid inference boundary**:
+- **Surface contour layer (`contour.rs`, `.lmnkc`-free)**: `LlmContourProjector` projects `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `DomainStepOutcome` directly into a deterministic `LlmContourDirective` without requiring `.lmnkc` prebake caches or model weight hooks (suitable for external sidecars such as `llama.cpp` even under `--no-default-features`).
+- **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, SeamMatchInfo>` witness into `liminika_core::compose_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `PrebakeArtifact`.
+
+**Single-space bridge flow (`--no-default-features` compatible)**:
 1. Collect neutral probe activations once per base model (for example using `default_startup_prior_probes()`), then call `bake_from_probes(...)` to build a model-level `PrebakeArtifact` (or load a cached `.lmnkc` via `PrebakeArtifact::decode`).
 2. Construct an isolated `LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())` for the active space.
 3. On each turn, pass the pooled query activation (`pooled_q`), host load samples, and taint flags (`reads_secret`, `requests_egress`, `external_fault`) into `bridge.process_turn(&LlmTurnInput { .. })`.
-4. When `outcome.steering_vector` is `Some(vec)`, convert it to phase deltas via `composed_vector_phase_deltas_rad(...)` and apply norm-preserving RoPE steering with `apply_rope_phase_deltas_f32(...)` strictly on the CKA-selected layers (`artifact.layer_mask`). When `outcome.input_lacuna == Lacuna::Unobserved` or `outcome.egress_blocked` is true, skip steering completely.
+4. Consume `outcome.contour` (`LlmContourDirective`) for structured sidecar control, and when `outcome.steering_vector` is `Some(vec)` (strictly authorized via `DeepRopeSteerer` / `compose_authorized`), convert it to phase deltas via `composed_vector_phase_deltas_rad(...)` and apply norm-preserving RoPE steering with `apply_rope_phase_deltas_f32(...)` strictly on the CKA-selected layers (`artifact.layer_mask`).
 
-**Multi-space paged runtime flow (`0 B` GPU VRAM delta)**:
-1. Parse and compile a `.lmnk` topology into an `Arc<TopologyAtlas>` with `compile_lmnk_source_to_atlas(...)`.
-2. Mount a `PageManager` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) with an `LlmSlotCache` as its `ExecutorSlotHook`.
-3. `LlmSlotCache` automatically shares one immutable `Arc<PrebakeArtifact>` per `PrebakeFingerprint` across every space using the same model (`< 1 MiB` constant calibration RAM) while bounding resident slot RAM by exact byte budget and preserving a 2-slot focus floor (active space + immediate parent hub).
-4. Drive multi-space steps through `PagedLlmRuntime`, optionally coupling host telemetry (`HostTelemetrySource`) and contention arbitration (`ResourceBroker` + `LlmBrokerDomain`) so background spaces demote (`Tier0 -> Tier1 -> Tier2`) without perturbing the focused space.
+**Multi-space single-SSOT runtime flow (`0 B` GPU VRAM delta)**:
+1. Parse and compile a `.lmnk` topology into an `AtlasBlueprint` with `compile_spec_to_blueprint(...)`.
+2. Mount a single-SSOT `DomainRuntime` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) and bind it to an `LlmSlotCache` (configured with explicit `SlotMatchConfig`) inside `PagedLlmRuntime`.
+3. `DomainRuntime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<PrebakeArtifact>` + `Arc<SimHashEncoder>` per `PrebakeFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
+4. Drive turns through `PagedLlmRuntime::step_domain` (supporting both `.lmnkc`-free sidecar spaces and `.lmnkc`-backed steering spaces) or `PagedLlmRuntime::process_llm_turn`, inspect live telemetry via `render_live_domain_map_mermaid` / `telemetry_snapshot`, and optionally couple `ResourceBroker` + `LlmBrokerDomain` for elastic contention arbitration.
 
 ### 1.2 Minimal Core Mode (`--no-default-features`)
 
@@ -80,7 +84,7 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
 - **14 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, `compose_signed_slots_16x64`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` `0x0000_0700` container write/verify/find).
-- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0700`).
+- **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0800`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 
 ---

@@ -19,9 +19,9 @@ name = "liminika_host"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-core = { version = "0.7.0", path = "../core" }
-liminika-kernel = { version = "0.7.0", path = "../kernel" }
-liminika-liminal = { version = "0.7.0", path = "../liminal" }
+liminika-core = { version = "0.8.0", path = "../core" }
+liminika-kernel = { version = "0.8.0", path = "../kernel" }
+liminika-liminal = { version = "0.8.0", path = "../liminal" }
 
 [lints]
 workspace = true

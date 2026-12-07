@@ -42,10 +42,10 @@ mod tests {
     const SAMPLE_BLAKE3: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     #[test]
-    fn parses_zero_knob_hierarchy_resources_and_detaches_local_cleanly() {
+    fn parses_structure_only_hierarchy_resources_and_detaches_local_cleanly() {
         let src = format!(
             r#"
-// Universal zero-knob blueprint
+// Universal structure-only blueprint
 resource ref_table {{
     path = "assets/ref_table.bin"
     sha256 = "{SAMPLE_SHA256}"
@@ -253,6 +253,100 @@ space s {
             t0.elapsed().as_secs() < 2,
             "lane bitmask validation should complete in milliseconds, took {:?}",
             t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn validates_temporal_kind_depth_clock_rules_and_observes_links() {
+        let valid = r#"
+space root {
+    evaporation_unit_sec = 86400
+    port p_anchor { slot = 0 role = anchor }
+    port p_branch { slot = 1 role = subspace }
+    port p_rules { slot = 2 role = timeless observes = shared_rules }
+    port p_view { slot = 3 role = topology_view }
+
+    space branch {
+        parent_port = p_branch
+        evaporation_unit_sec = 3600
+
+        space leaf {
+            parent_evap_epochs = 8
+            observes = shared_rules
+        }
+    }
+
+    space shared_rules {
+        kind = timeless
+        role = timeless | read_only
+    }
+}
+"#;
+        let doc = parse_and_validate_lmnk(valid).expect("valid v0.8 .lmnk");
+        assert_eq!(doc.spaces[3].kind, SpecTemporalKind::Timeless);
+        assert_eq!(doc.spaces[2].parent_evap_epochs, Some(8));
+        assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
+        assert_eq!(
+            doc.spaces[0].ports[2].observes.as_deref(),
+            Some("shared_rules")
+        );
+        // Canonical render roundtrips idempotently.
+        let rendered = doc.render_canonical();
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical v0.8");
+        assert_eq!(reparsed.render_canonical(), rendered);
+
+        // 1. Reject depth >= 2 with non-zero evaporation_unit_sec.
+        let bad_depth2 = r#"
+space r {
+    space b {
+        space leaf {
+            evaporation_unit_sec = 60
+        }
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(bad_depth2).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 2. Reject timeless space with non-zero evaporation or parent_evap_epochs.
+        for bad_tl in [
+            "space t { kind = timeless evaporation_unit_sec = 60 }\n",
+            "space t { kind = timeless parent_evap_epochs = 4 }\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad_tl).unwrap_err().kind,
+                SpecErrorKind::InvalidStructure
+            );
+        }
+
+        // 3. Reject self-observation, unknown target, and portable observing local_only.
+        assert_eq!(
+            parse_and_validate_lmnk("space a { observes = a }\n")
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+        assert_eq!(
+            parse_and_validate_lmnk("space a { observes = ghost }\n")
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::UnknownReference
+        );
+        let portable_obs_local = r#"
+space pub_root {
+    observes = priv_vault
+    space priv_vault {
+        local_only = true
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(portable_obs_local)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
         );
     }
 }

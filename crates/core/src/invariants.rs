@@ -281,5 +281,8 @@ pub const POD_SIZE_TRACE_SLOT: usize = 16;
 /// Exact byte size of `BoundSummary` (`8` bytes, `align(1)`).
 pub const POD_SIZE_BOUND_SUMMARY: usize = 8;
 
+/// Exact byte size of `RetentionVessel` (`8` bytes, `align(4)`).
+pub const POD_SIZE_RETENTION_VESSEL: usize = 8;
+
 /// Exact byte size of `HorizonEntry` (`28` bytes, `align(4)`).
 pub const POD_SIZE_HORIZON_ENTRY: usize = 28;

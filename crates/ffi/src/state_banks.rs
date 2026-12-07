@@ -1,4 +1,4 @@
-// name: crates/ffi/src/organs.rs
+// name: crates/ffi/src/state_banks.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Category 4: In-place fixed-capacity state-bank C-ABI exports (`lmnk_trace_bank_step`,
@@ -15,7 +15,7 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, PolicyTag, Predicted, Q7_MAX, Q15_UNIT,
-    RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK,
+    RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
 use crate::types::{
@@ -515,8 +515,8 @@ fn store_horizon_map(map: &HorizonMap<LMNK_HORIZON_MAP_CAPACITY>, dst: &mut Lmnk
         if let Some(entry) = map.get(i) {
             dst.slots[i] = LmnkHorizonSlot {
                 face: entry.face.into_raw(),
-                trace: entry.trace,
-                born_epoch: entry.born_epoch.raw(),
+                trace: entry.vessel.trace,
+                born_epoch: entry.vessel.born_epoch.raw(),
                 occupied: 1,
                 reserved: [0; 3],
             };
@@ -646,13 +646,15 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 out.retained = u8::from(retained);
             }
             LMNK_HORIZON_OP_PROBE => {
+                let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
+                    return LMNK_ERR_INVALID_ARGUMENT;
+                };
                 if p.face.polarity != SEAM_POLARITY_ACTUAL
                     || p.face.depth != 0
                     || !p.face.shape.is_valid()
                     || (p.face.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
                     || p.face.energy_q7 == 0
                     || p.face.energy_q7 > Q7_MAX
-                    || p.face.reserved != 0
                 {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
@@ -663,12 +665,13 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                     }
                     c += 1;
                 }
-                let Some(actual) = CutFace::<Actual>::actual(
-                    p.face.domain_id,
+                let Some(actual) = CutFace::<Actual>::actual_with_kind(
+                    p.face.channel_id,
                     p.face.shape,
                     p.face.policy_tag,
                     p.face.restrict_mask,
                     p.face.energy_q7,
+                    temporal_kind,
                     p.face.source_sig,
                 ) else {
                     return LMNK_ERR_INVALID_ARGUMENT;

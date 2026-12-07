@@ -231,6 +231,146 @@ impl fmt::Display for HoldTicks {
     }
 }
 
+/// Absence evaporation clock axis governing dormant decay for one space.
+///
+/// - [`AbsenceClockMode::ParentTurns`]: discrete parent cut-turn interval (`0` disables
+///   evaporation). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
+/// - [`AbsenceClockMode::HostPhysicalSec`]: depth-0 host physical wall-clock interval
+///   (`EvaporationUnitSec::DISABLED` disables evaporation). Strictly restricted to `depth <= 1`
+///   so deeper subspaces never drift out of sync with their parent's discrete worldline clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbsenceClockMode {
+    /// Absence evaporation measured in discrete parent cut turns (`0` disables evaporation).
+    ParentTurns(u32),
+    /// Absence evaporation measured in depth-0 host physical seconds (strictly `depth <= 1`).
+    HostPhysicalSec(EvaporationUnitSec),
+}
+
+impl Default for AbsenceClockMode {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::ParentTurns(0)
+    }
+}
+
+impl AbsenceClockMode {
+    /// Disabled absence evaporation (`ParentTurns(0)`).
+    pub const DISABLED: Self = Self::ParentTurns(0);
+
+    /// Returns `true` when this clock mode performs zero absence evaporation.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_disabled(self) -> bool {
+        match self {
+            Self::ParentTurns(turns) => turns == 0,
+            Self::HostPhysicalSec(unit) => unit.is_disabled(),
+        }
+    }
+
+    /// Returns `true` when this clock mode uses host physical wall-clock seconds.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_host_physical_sec(self) -> bool {
+        matches!(self, Self::HostPhysicalSec(_))
+    }
+
+    /// Computes bounded absence ticks for [`AbsenceClockMode::ParentTurns`] from `delta_parent`
+    /// (`0` for disabled or non-`ParentTurns` modes).
+    #[inline(always)]
+    #[must_use]
+    pub const fn parent_turn_ticks(self, delta_parent: u32, max_ticks: u32) -> u32 {
+        match self {
+            Self::ParentTurns(unit) if unit > 0 => {
+                let raw = delta_parent / unit;
+                if raw > max_ticks { max_ticks } else { raw }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Computes bounded absence ticks for [`AbsenceClockMode::HostPhysicalSec`] from host wall
+    /// clock timestamps (`0` for disabled or non-`HostPhysicalSec` modes).
+    #[inline(always)]
+    #[must_use]
+    pub const fn physical_sec_ticks(
+        self,
+        now: WallClockSec,
+        last_active: WallClockSec,
+        max_ticks: u32,
+    ) -> u32 {
+        match self {
+            Self::HostPhysicalSec(unit) => {
+                now.evaporation_ticks_since(last_active, unit, max_ticks)
+            }
+            Self::ParentTurns(_) => 0,
+        }
+    }
+}
+
+/// Depth-0 host physical wall-clock anchor with monotonic NTP rollback protection (`high_water`)
+/// projecting relative uptime seconds into a `u32` epoch (`~136` years without truncation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostPhysicalClock {
+    origin_unix_sec: WallClockSec,
+    high_water_unix_sec: WallClockSec,
+}
+
+impl HostPhysicalClock {
+    /// Initializes a depth-0 [`HostPhysicalClock`] anchored at `origin_unix_sec`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(origin_unix_sec: WallClockSec) -> Self {
+        Self {
+            origin_unix_sec,
+            high_water_unix_sec: origin_unix_sec,
+        }
+    }
+
+    /// Returns the immutable anchor timestamp `origin_unix_sec`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn origin(self) -> WallClockSec {
+        self.origin_unix_sec
+    }
+
+    /// Returns the monotonic high-water host timestamp observed so far.
+    #[inline(always)]
+    #[must_use]
+    pub const fn high_water(self) -> WallClockSec {
+        self.high_water_unix_sec
+    }
+
+    /// Returns the monotonic relative physical-second epoch since [`Self::origin`], saturating at
+    /// `u32::MAX` (`~136` years).
+    #[inline(always)]
+    #[must_use]
+    pub const fn physical_sec_epoch(self) -> u32 {
+        let rel = self.high_water_unix_sec.elapsed_since(self.origin_unix_sec);
+        if rel > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            rel as u32
+        }
+    }
+
+    /// Returns saturating physical seconds elapsed from `earlier` to the current high-water mark.
+    #[inline(always)]
+    #[must_use]
+    pub const fn delta_physical_sec(self, earlier: WallClockSec) -> u64 {
+        self.high_water_unix_sec.elapsed_since(earlier)
+    }
+
+    /// Observes a host wall-clock reading `now_unix_sec`, updating the monotonic high-water mark
+    /// safely against NTP rollbacks and returning `(physical_sec_epoch, delta_physical_sec)`.
+    #[inline(always)]
+    pub fn observe(&mut self, now_unix_sec: WallClockSec) -> (u32, u64) {
+        let next = self.high_water_unix_sec.high_water(now_unix_sec);
+        let delta = next.elapsed_since(self.high_water_unix_sec);
+        self.high_water_unix_sec = next;
+        (self.physical_sec_epoch(), delta)
+    }
+}
+
 const _: () = {
     assert!(size_of::<WallClockSec>() == 8);
     assert!(align_of::<WallClockSec>() == 8);

@@ -1,7 +1,7 @@
 // name: crates/ffi/src/types.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Canonical `0x0000_0700` C-ABI constants, status codes, and zero-padding `#[repr(C)]` POD
+//! Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding `#[repr(C)]` POD
 //! structures shared 1:1 with `ffi/include/liminika/lmnk_types.h`.
 //!
 //! Every C-facing struct in this module uses fixed-width integer primitives only (zero Rust enums,
@@ -24,17 +24,17 @@ use liminika_liminal::{
 // 1. ABI Version & Capability Constants
 // ===================================================================
 
-/// Major version of the LiminiKa `0x0000_0700` C-ABI.
+/// Major version of the LiminiKa `0x0000_0800` C-ABI.
 pub const LMNK_ABI_VERSION_MAJOR: u32 = 0;
 
-/// Minor version of the LiminiKa `0x0000_0700` C-ABI.
-pub const LMNK_ABI_VERSION_MINOR: u32 = 7;
+/// Minor version of the LiminiKa `0x0000_0800` C-ABI.
+pub const LMNK_ABI_VERSION_MINOR: u32 = 8;
 
-/// Patch version of the LiminiKa `0x0000_0700` C-ABI.
+/// Patch version of the LiminiKa `0x0000_0800` C-ABI.
 pub const LMNK_ABI_VERSION_PATCH: u32 = 0;
 
-/// Packed hexadecimal ABI version (`0x0000_0700`).
-pub const LMNK_ABI_VERSION_HEX: u32 = 0x0000_0700;
+/// Packed hexadecimal ABI version (`0x0000_0800`).
+pub const LMNK_ABI_VERSION_HEX: u32 = 0x0000_0800;
 
 /// Compatibility mask matching major and minor ABI version bytes (`0xFFFF_FF00`).
 pub const LMNK_ABI_COMPAT_MASK: u32 = 0xFFFF_FF00;
@@ -152,6 +152,18 @@ pub const LMNK_HORIZON_OP_RETAIN: u32 = 1;
 /// `lmnk_horizon_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
 pub const LMNK_HORIZON_OP_PROBE: u32 = 2;
 
+/// Decision flag bit `0`: single pipeline exited via calm stationary early return (`0x01`).
+pub const LMNK_DECISION_FLAG_EARLY_CALM_RETURN: u8 = 1 << 0;
+
+/// Decision flag bit `1`: 3-Way Turn-Taint TCAM vetoed the turn's observed tag union (`0x02`).
+pub const LMNK_DECISION_FLAG_TURN_TAINT_VETOED: u8 = 1 << 1;
+
+/// Decision flag bit `2`: individually legal lane was rejected by union safety checks (`0x04`).
+pub const LMNK_DECISION_FLAG_UNION_VETOED: u8 = 1 << 2;
+
+/// Decision flag bit `3`: winning single lane carried `LANE_FLAG_BYPASS_OK` (`0x08`).
+pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 3;
+
 /// `lmnk_horizon_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
 pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
 
@@ -165,7 +177,7 @@ pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
 pub struct LmnkAbiInfo {
     /// Caller must initialize to `sizeof(lmnk_abi_info_t)` (`64`).
     pub struct_size: u32,
-    /// Packed hexadecimal ABI version (`0x0000_0700`).
+    /// Packed hexadecimal ABI version (`0x0000_0800`).
     pub abi_version_hex: u32,
     /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags.
     pub capability_flags: u64,
@@ -255,42 +267,42 @@ pub struct LmnkKernelStepParams {
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkKernelStepDecision {
-    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`32`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`32`, offset `0`).
     pub struct_size: u32,
-    /// Primary winning lane (`0..8`, or `0xFF` when none).
-    pub primary_lane: u8,
-    /// 8-bit bitmask of adopted lanes.
-    pub active_lane_mask: u8,
-    /// Number of adopted lanes (`0..=4`).
-    pub ensemble_k: u8,
-    /// Requested target `K` prior to union safety packing (`1..=4`).
-    pub target_k: u8,
-    /// Exact integer Q0.7 lane weights (sum == `128` whenever `ensemble_k >= 1`).
-    pub lane_weights_q7: [u8; MAX_LANES],
-    /// Final legal port wiring mask.
+    /// Final legal port wiring mask (offset `4`).
     pub resolved_port_mask: u16,
-    /// Ports dropped by policy or egress vetoes.
+    /// Ports dropped by policy or egress vetoes (offset `6`).
     pub dropped_port_mask: u16,
-    /// Ports blocked specifically by egress confinement.
+    /// Ports blocked specifically by egress confinement (offset `8`).
     pub egress_blocked_mask: u16,
-    /// Candidate union wiring mask before veto drops.
+    /// Candidate union wiring mask before veto drops (offset `10`).
     pub candidate_mask: u16,
-    /// `1` if the single pipeline returned via the O(1) calm early-return gate, else `0`.
-    pub early_calm_return: u8,
-    /// `1` if 3-Way Turn-Taint TCAM vetoed the turn's observed tag union, else `0`.
-    pub turn_taint_vetoed: u8,
-    /// `1` if an individually legal lane was rejected by union safety checks, else `0`.
-    pub union_vetoed: u8,
-    /// `1` if `ensemble_k == 1` and the winning lane carried `LANE_FLAG_BYPASS_OK`, else `0`.
-    pub bypass_ok: u8,
-    /// Consumptive residual energy emitted this turn (`0` in `Strict` mode).
+    /// Exact integer Q0.7 lane weights (sum == `128` whenever `ensemble_k >= 1`, offset `12`).
+    pub lane_weights_q7: [u8; MAX_LANES],
+    /// Primary winning lane (`0..8`, or `0xFF` when none, offset `20`).
+    pub primary_lane: u8,
+    /// 8-bit bitmask of adopted lanes (offset `21`).
+    pub active_lane_mask: u8,
+    /// Number of adopted lanes (`0..=4`, offset `22`).
+    pub ensemble_k: u8,
+    /// Requested target `K` prior to union safety packing (`1..=4`, offset `23`).
+    pub target_k: u8,
+    /// Bitwise OR of `LMNK_DECISION_FLAG_*` booleans (bits `0..=3`; bits `4..=7` reserved, offset `24`).
+    pub decision_flags: u8,
+    /// Consumptive residual energy emitted this turn (`0` in `Strict` mode, offset `25`).
     pub emitted_residual_q7: u8,
-    /// Remaining chain step budget units at turn end.
+    /// Remaining chain step budget units at turn end (offset `26`).
     pub budget_remaining: u8,
-    /// Total seam links resolved during this turn.
+    /// Total seam links resolved during this turn (offset `27`).
     pub seam_link_count: u8,
-    /// Count of candidate seam pairs vetoed by `SeamPolicy`.
+    /// Count of candidate seam pairs vetoed by `SeamPolicy` (offset `28`).
     pub seam_vetoed_pairs: u8,
+    /// Count of verified seam links that granted `Action` clearance (offset `29`).
+    pub action_clearance_count: u8,
+    /// Count of verified seam links that granted `Commit` clearance (offset `30`).
+    pub commit_clearance_count: u8,
+    /// Explicit zero-initialized reserved byte (offset `31`).
+    pub reserved: u8,
 }
 
 /// Versioned 32-byte (`#[repr(C, align(4))]`) descriptor for `lmnk_compose_signed_slots_16x64`.
@@ -660,10 +672,14 @@ const _: () = {
 
     assert!(size_of::<LmnkKernelStepDecision>() == 32);
     assert!(align_of::<LmnkKernelStepDecision>() == 4);
-    assert!(offset_of!(LmnkKernelStepDecision, lane_weights_q7) == 8);
-    assert!(offset_of!(LmnkKernelStepDecision, resolved_port_mask) == 16);
-    assert!(offset_of!(LmnkKernelStepDecision, early_calm_return) == 24);
-    assert!(offset_of!(LmnkKernelStepDecision, seam_vetoed_pairs) == 31);
+    assert!(offset_of!(LmnkKernelStepDecision, resolved_port_mask) == 4);
+    assert!(offset_of!(LmnkKernelStepDecision, candidate_mask) == 10);
+    assert!(offset_of!(LmnkKernelStepDecision, lane_weights_q7) == 12);
+    assert!(offset_of!(LmnkKernelStepDecision, primary_lane) == 20);
+    assert!(offset_of!(LmnkKernelStepDecision, decision_flags) == 24);
+    assert!(offset_of!(LmnkKernelStepDecision, action_clearance_count) == 29);
+    assert!(offset_of!(LmnkKernelStepDecision, commit_clearance_count) == 30);
+    assert!(offset_of!(LmnkKernelStepDecision, reserved) == 31);
 
     assert!(size_of::<LmnkComposeSlotsParams>() == 32);
     assert!(align_of::<LmnkComposeSlotsParams>() == 4);

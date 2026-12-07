@@ -32,7 +32,7 @@ use core::mem::{align_of, size_of};
 use liminika_liminal::{
     Actual, Indivisible, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
 use crate::bound::StepBudget;
@@ -255,6 +255,12 @@ pub fn imprint_resident(
         return None;
     }
 
+    let temporal_kind = if w.spec.is_timeless() || w.obs.is_timeless_source() {
+        TemporalKind::Timeless
+    } else {
+        TemporalKind::Temporal
+    };
+
     let as_predicted = !eff_tags.has_any(POLICY_TAG_EGRESS_SINK)
         && (w.spec.is_residual()
             || (matches!(lac, Lacuna::Exterior)
@@ -262,24 +268,24 @@ pub fn imprint_resident(
 
     if as_predicted {
         let observed_channels = observed.map_observed(|_| stamped);
-        let pred = CutFace::<Predicted>::from_observed_channels(
+        let pred = CutFace::<Predicted>::from_observed_channels_with_kind(
             observed_channels,
             w.domain_id,
-            eff_tags,
-            eff_restrict,
-            energy,
+            (eff_tags, eff_restrict),
+            (temporal_kind, energy),
             w.obs.locality_sig,
             budget,
         )?;
         Some(ImprintedCut::Predicted(pred))
     } else {
         let shape = CutShape::new(stamped, 0, MIN_OVERLAP_BITS)?;
-        let act = CutFace::<Actual>::actual(
+        let act = CutFace::<Actual>::actual_with_kind(
             w.domain_id,
             shape,
             eff_tags,
             eff_restrict,
             energy,
+            temporal_kind,
             w.obs.locality_sig,
         )?;
         Some(ImprintedCut::Actual(act))
@@ -298,11 +304,40 @@ pub fn imprint_contacts(
     emitted_residual: EnergyTrace,
     budget: &mut StepBudget,
 ) -> CutPool {
+    imprint_contacts_scoped(
+        lens,
+        topology,
+        observations,
+        u16::MAX,
+        emitted_residual,
+        budget,
+    )
+}
+
+/// Presses `lens` onto populated residents enabled in `active_mask` inside `topology` plus an
+/// optional emitted residual [`EnergyTrace`], returning a stack-allocated [`CutPool`] (`0 alloc`,
+/// residents untouched).
+///
+/// Out-of-scope observations (ports cleared in `active_mask`) are never imprinted and therefore
+/// cannot mint clearances or contribute seam support energy.
+#[inline]
+#[must_use]
+pub fn imprint_contacts_scoped(
+    lens: &ContactLens,
+    topology: &SpaceTopology,
+    observations: &[PortObservation; MAX_PORTS],
+    active_mask: u16,
+    emitted_residual: EnergyTrace,
+    budget: &mut StepBudget,
+) -> CutPool {
     let mut pool = CutPool::empty();
     let limit = (topology.port_count as usize).min(MAX_PORTS);
+    let limit_mask = ((1u32 << limit) - 1) as u16;
+    let mut scan = active_mask & limit_mask;
 
-    let mut i = 0usize;
-    while i < limit {
+    while scan != 0 {
+        let i = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
         let res = unmarked_resident(i as u16, topology.ports[i], observations[i]);
         if let Some(cut) = imprint_resident(lens, &res, budget) {
             let raw = match cut {
@@ -311,7 +346,6 @@ pub fn imprint_contacts(
             };
             let _ = pool.push(raw);
         }
-        i += 1;
     }
 
     if (lens.lens_flags & LENS_FLAG_STAMP_RESIDUAL) != 0

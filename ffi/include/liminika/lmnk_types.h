@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_types.h
- * @brief LiminiKa v0.7.0 (`0x00000700`) minimal zero-alloc C-ABI types, constants, status codes,
+ * @brief LiminiKa v0.8.0 (`0x00000800`) minimal zero-alloc C-ABI types, constants, status codes,
  *        and zero-padding POD layouts matching `liminika-ffi` (`crates/ffi/src/types.rs`) 1:1.
  *
  * Portable Wire & Caller-Owned Storage Contract:
@@ -34,12 +34,12 @@ LMNK_EXTERN_C_BEGIN
 /* Version & capability constants                                             */
 /* -------------------------------------------------------------------------- */
 #define LMNK_ABI_VERSION_MAJOR 0U
-#define LMNK_ABI_VERSION_MINOR 7U
+#define LMNK_ABI_VERSION_MINOR 8U
 #define LMNK_ABI_VERSION_PATCH 0U
-#define LMNK_ABI_VERSION_HEX 0x00000700U
+#define LMNK_ABI_VERSION_HEX 0x00000800U
 #define LMNK_ABI_COMPAT_MASK 0xFFFFFF00U
 #define LMNK_ABI_COMPAT_VERSION_HEX (LMNK_ABI_VERSION_HEX & LMNK_ABI_COMPAT_MASK)
-#define LMNK_ABI_VERSION_STRING "0.7.0"
+#define LMNK_ABI_VERSION_STRING "0.8.0"
 
 #define LMNK_CAP_SWAR_BASELINE (1ULL << 0)
 #define LMNK_CAP_SIMD_AVX2 (1ULL << 1)
@@ -107,6 +107,17 @@ typedef int32_t lmnk_status_t;
 #define LMNK_CLEARANCE_ACTION 2U
 #define LMNK_CLEARANCE_COMMIT 3U
 
+/* Orthogonal TemporalKind & non-veto TensionKind codes */
+#define LMNK_TEMPORAL_KIND_TEMPORAL 0U
+#define LMNK_TEMPORAL_KIND_TIMELESS 1U
+
+#define LMNK_TENSION_KIND_NONE 0U
+#define LMNK_TENSION_KIND_TEMPORAL_TIMELESS 1U
+#define LMNK_TENSION_KIND_INTER_TIMELESS 2U
+#define LMNK_TENSION_KIND_BRANCH_DIVERGENCE 3U
+#define LMNK_TENSION_KIND_CLOCK_DRIFT 4U
+#define LMNK_TENSION_KIND_UNOBSERVED_GAP 5U
+
 /* PolicyTag (8-bit) & Restriction (5-bit) bitmasks */
 #define LMNK_POLICY_TAG_SECRET (1U << 0)
 #define LMNK_POLICY_TAG_UNTRUSTED_IN (1U << 1)
@@ -135,6 +146,10 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PORT_OBS_FLAG_FAULT (1U << 1)
 #define LMNK_PORT_OBS_FLAG_VETOED (1U << 2)
 #define LMNK_PORT_OBS_FLAG_RESOLVED (1U << 3)
+#define LMNK_PORT_OBS_FLAG_CROSS_KIND_TENSION (1U << 4)
+#define LMNK_PORT_OBS_FLAG_TIMELESS_SOURCE (1U << 5)
+#define LMNK_PORT_OBS_FLAG_ENSEMBLE_SPLIT (1U << 6)
+#define LMNK_PORT_OBS_KNOWN_FLAGS 0x7FU
 
 #define LMNK_PULSE_TRIGGER_NONE 0U
 #define LMNK_PULSE_TRIGGER_SEAM_RESOLVED 1U
@@ -151,10 +166,17 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PULSE_FLAG_BOUND_WALL (1U << 5)
 #define LMNK_PULSE_FLAG_SEAM_ACTIVE (1U << 6)
 #define LMNK_PULSE_FLAG_RESIDUAL_EMITTED (1U << 7)
+#define LMNK_PULSE_FLAG_TIMELESS_DOMAIN (1U << 8)
+#define LMNK_PULSE_FLAG_CROSS_KIND_TENSION (1U << 9)
+#define LMNK_PULSE_FLAG_ENSEMBLE_SPLIT (1U << 10)
+#define LMNK_PULSE_FLAG_CLOCK_DRIFT (1U << 11)
+#define LMNK_PULSE_FLAG_TOPOLOGY_VIEW (1U << 12)
+#define LMNK_PULSE_KNOWN_FLAGS 0x1FFFU
 
-/* Topology, port role, lane, kernel mode, lens & seam polarity flags */
+/* Topology, port role, lane, kernel mode, lens, decision & seam polarity flags */
 #define LMNK_TOPOLOGY_FLAG_ALLOW_ZOOM (1U << 0)
 #define LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS (1U << 1)
+#define LMNK_TOPOLOGY_FLAG_TIMELESS (1U << 2)
 
 #define LMNK_PORT_ROLE_ANCHOR (1U << 0)
 #define LMNK_PORT_ROLE_HYPOTHESIS (1U << 1)
@@ -162,10 +184,17 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PORT_ROLE_READ_ONLY (1U << 3)
 #define LMNK_PORT_ROLE_RESIDUAL (1U << 4)
 #define LMNK_PORT_ROLE_TEMPORAL (1U << 5)
+#define LMNK_PORT_ROLE_TIMELESS (1U << 6)
+#define LMNK_PORT_ROLE_TOPOLOGY_VIEW (1U << 7)
 
 #define LMNK_LANE_FLAG_SPECULATIVE (1U << 0)
 #define LMNK_LANE_FLAG_BYPASS_OK (1U << 1)
 #define LMNK_LANE_FLAG_EGRESS_PATH (1U << 2)
+
+#define LMNK_DECISION_FLAG_EARLY_CALM_RETURN (1U << 0)
+#define LMNK_DECISION_FLAG_TURN_TAINT_VETOED (1U << 1)
+#define LMNK_DECISION_FLAG_UNION_VETOED (1U << 2)
+#define LMNK_DECISION_FLAG_BYPASS_OK (1U << 3)
 
 #define LMNK_KERNEL_MODE_STRICT 0U
 #define LMNK_KERNEL_MODE_ECHO 1U
@@ -180,6 +209,10 @@ typedef int32_t lmnk_status_t;
 #define LMNK_SEAM_POLARITY_EMPTY 0U
 #define LMNK_SEAM_POLARITY_ACTUAL 1U
 #define LMNK_SEAM_POLARITY_PREDICTED 2U
+
+#define LMNK_SEAM_MATCH_FLAG_CROSS_KIND (1U << 0)
+#define LMNK_SEAM_MATCH_FLAG_TIMELESS_LEFT (1U << 1)
+#define LMNK_SEAM_MATCH_FLAG_TIMELESS_RIGHT (1U << 2)
 
 #define LMNK_TRACE_SLOT_FLAG_OCCUPIED (1U << 0)
 
@@ -246,6 +279,7 @@ typedef struct lmnk_scope_frame {
 struct LMNK_ALIGN_PREFIX(4) lmnk_port_observation {
     LMNK_ALIGN_MEMBER(4) uint32_t locality_sig;
     uint16_t pressure_q15;
+    uint16_t source_epoch_low16;
     uint8_t lacuna_code;
     uint8_t policy_tag;
     uint8_t restrict_mask;
@@ -254,21 +288,23 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_port_observation {
     uint8_t confidence_q7;
     uint8_t obs_flags;
     uint8_t age_epochs;
-    uint16_t source_epoch_low16;
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_port_observation lmnk_port_observation_t;
 
 struct LMNK_ALIGN_PREFIX(64) lmnk_boundary_pulse {
     LMNK_ALIGN_MEMBER(64) uint32_t epoch_id;
     uint32_t locality_sig;
+    uint32_t parent_delta_epochs;
     uint16_t source_port_mask;
     uint16_t selected_port_mask;
     uint16_t dropped_port_mask;
     uint16_t vetoed_clause_mask;
+    uint16_t egress_blocked_mask;
     uint16_t pressure_q15;
     int16_t pressure_delta_q15;
-    uint16_t egress_blocked_mask;
     uint16_t pulse_flags;
+    uint16_t tension_port_mask;
+    uint16_t domain_tag;
     uint8_t active_lane_mask;
     uint8_t primary_lane;
     uint8_t ensemble_k;
@@ -286,9 +322,10 @@ struct LMNK_ALIGN_PREFIX(64) lmnk_boundary_pulse {
     uint8_t latent_echo_count;
     uint8_t budget_remaining;
     uint8_t confidence_q7;
-    uint8_t action_clearance_count;
-    uint8_t commit_clearance_count;
-    uint8_t reserved[21];
+    uint8_t tension_q7;
+    uint8_t tension_kind;
+    uint8_t ensemble_spread_q7;
+    uint8_t reserved[12];
 } LMNK_ALIGN_SUFFIX(64);
 typedef struct lmnk_boundary_pulse lmnk_boundary_pulse_t;
 
@@ -385,27 +422,27 @@ typedef struct lmnk_cut_shape {
 } lmnk_cut_shape_t;
 
 typedef struct lmnk_cut_face_raw {
-    uint16_t domain_id;
+    uint16_t channel_id;
     uint8_t polarity;
     uint8_t depth;
     lmnk_cut_shape_t shape;
     uint8_t policy_tag;
     uint8_t restrict_mask;
     uint8_t energy_q7;
-    uint8_t reserved;
+    uint8_t temporal_kind;
     uint32_t source_sig;
 } lmnk_cut_face_raw_t;
 
 typedef struct lmnk_seam_match_info {
-    uint16_t left_domain;
-    uint16_t right_domain;
+    uint16_t left_channel;
+    uint16_t right_channel;
     uint16_t overlap_mask;
     uint8_t combined_tags;
     uint8_t combined_restrict;
     uint8_t overlap_bits;
     uint8_t link_energy_q7;
     uint8_t max_depth;
-    uint8_t reserved;
+    uint8_t match_flags;
     uint32_t shared_sig;
 } lmnk_seam_match_info_t;
 
@@ -505,23 +542,23 @@ typedef struct lmnk_kernel_step_params lmnk_kernel_step_params_t;
 
 struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_decision {
     LMNK_ALIGN_MEMBER(4) uint32_t struct_size;
-    uint8_t primary_lane;
-    uint8_t active_lane_mask;
-    uint8_t ensemble_k;
-    uint8_t target_k;
-    uint8_t lane_weights_q7[LMNK_MAX_LANES];
     uint16_t resolved_port_mask;
     uint16_t dropped_port_mask;
     uint16_t egress_blocked_mask;
     uint16_t candidate_mask;
-    uint8_t early_calm_return;
-    uint8_t turn_taint_vetoed;
-    uint8_t union_vetoed;
-    uint8_t bypass_ok;
+    uint8_t lane_weights_q7[LMNK_MAX_LANES];
+    uint8_t primary_lane;
+    uint8_t active_lane_mask;
+    uint8_t ensemble_k;
+    uint8_t target_k;
+    uint8_t decision_flags;
     uint8_t emitted_residual_q7;
     uint8_t budget_remaining;
     uint8_t seam_link_count;
     uint8_t seam_vetoed_pairs;
+    uint8_t action_clearance_count;
+    uint8_t commit_clearance_count;
+    uint8_t reserved;
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_kernel_step_decision lmnk_kernel_step_decision_t;
 
@@ -681,11 +718,17 @@ typedef struct lmnk_container_section_view {
 } lmnk_container_section_view_t;
 
 /* -------------------------------------------------------------------------- */
-/* Compile-time size & alignment assertions (1:1 Rust parity)                 */
+/* Compile-time size & alignment assertions (1:1 Rust parity, all 41 PODs)    */
 /* -------------------------------------------------------------------------- */
 LMNK_STATIC_ASSERT(sizeof(lmnk_policy_clause_t) == 4U, "lmnk_policy_clause_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_policy_clause_t) == 2U,
+                   "lmnk_policy_clause_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_tag_clause_t) == 2U, "lmnk_tag_clause_t must be 2 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_tag_clause_t) == 1U,
+                   "lmnk_tag_clause_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_scope_frame_t) == 8U, "lmnk_scope_frame_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_scope_frame_t) == 2U,
+                   "lmnk_scope_frame_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_port_observation_t) == 16U,
                    "lmnk_port_observation_t must be 16 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_port_observation_t) == 4U,
@@ -694,28 +737,55 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_boundary_pulse_t) == 64U, "lmnk_boundary_pulse_t 
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_boundary_pulse_t) == 64U,
                    "lmnk_boundary_pulse_t must be 64-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_port_spec_t) == 4U, "lmnk_port_spec_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_port_spec_t) == 1U, "lmnk_port_spec_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_lane_spec_t) == 8U, "lmnk_lane_spec_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_lane_spec_t) == 2U, "lmnk_lane_spec_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_space_topology_t) == 216U,
                    "lmnk_space_topology_t must be 216 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_space_topology_t) == 2U,
+                   "lmnk_space_topology_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_physical_bound_spec_t) == 8U,
                    "lmnk_physical_bound_spec_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_physical_bound_spec_t) == 2U,
+                   "lmnk_physical_bound_spec_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_resource_bound_t) == 8U, "lmnk_resource_bound_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_resource_bound_t) == 2U,
+                   "lmnk_resource_bound_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_energy_trace_t) == 4U, "lmnk_energy_trace_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_energy_trace_t) == 1U,
+                   "lmnk_energy_trace_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_state_t) == 20U, "lmnk_kernel_state_t must be 20 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_state_t) == 4U,
+                   "lmnk_kernel_state_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_resonance_policy_t) == 4U,
                    "lmnk_resonance_policy_t must be 4 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_resonance_policy_t) == 1U,
+                   "lmnk_resonance_policy_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_contact_lens_t) == 16U, "lmnk_contact_lens_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_contact_lens_t) == 4U,
+                   "lmnk_contact_lens_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_seam_policy_t) == 16U, "lmnk_seam_policy_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_seam_policy_t) == 1U,
+                   "lmnk_seam_policy_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_cut_shape_t) == 8U, "lmnk_cut_shape_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_cut_shape_t) == 2U, "lmnk_cut_shape_t must be 2-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_cut_face_raw_t) == 20U, "lmnk_cut_face_raw_t must be 20 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_cut_face_raw_t) == 4U,
+                   "lmnk_cut_face_raw_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_seam_match_info_t) == 16U,
                    "lmnk_seam_match_info_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_seam_match_info_t) == 4U,
+                   "lmnk_seam_match_info_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_composed_vector64_t) == 192U,
                    "lmnk_composed_vector64_t must be 192 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_composed_vector64_t) == 64U,
                    "lmnk_composed_vector64_t must be 64-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_slot_t) == 16U, "lmnk_trace_slot_t must be 16 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_slot_t) == 4U,
+                   "lmnk_trace_slot_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_summary_t) == 8U, "lmnk_bound_summary_t must be 8 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_summary_t) == 1U,
+                   "lmnk_bound_summary_t must be 1-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_header_t) == 64U,
                    "lmnk_container_header_t must be 64 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_header_t) == 64U,
@@ -725,36 +795,71 @@ LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_entry_t) == 16U,
                    "lmnk_section_entry_t must be 16-byte aligned");
 
 LMNK_STATIC_ASSERT(sizeof(lmnk_abi_info_t) == 64U, "lmnk_abi_info_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_abi_info_t) == 8U, "lmnk_abi_info_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_policy_t) == 52U, "lmnk_kernel_policy_t must be 52 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_policy_t) == 4U,
+                   "lmnk_kernel_policy_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 280U,
                    "lmnk_kernel_step_params_t must be 280 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_params_t) == 4U,
+                   "lmnk_kernel_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_decision_t) == 32U,
                    "lmnk_kernel_step_decision_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_decision_t) == 4U,
+                   "lmnk_kernel_step_decision_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_compose_slots_params_t) == 32U,
                    "lmnk_compose_slots_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_compose_slots_params_t) == 4U,
+                   "lmnk_compose_slots_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_t) == 256U, "lmnk_trace_bank_t must be 256 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_t) == 4U,
+                   "lmnk_trace_bank_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_params_t) == 32U,
                    "lmnk_trace_bank_step_params_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_params_t) == 4U,
+                   "lmnk_trace_bank_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_trace_bank_step_result_t) == 24U,
                    "lmnk_trace_bank_step_result_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_trace_bank_step_result_t) == 4U,
+                   "lmnk_trace_bank_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_t) == 132U, "lmnk_bound_bank_t must be 132 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_t) == 4U,
+                   "lmnk_bound_bank_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_bound_bank_observe_params_t) == 96U,
                    "lmnk_bound_bank_observe_params_t must be 96 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_bound_bank_observe_params_t) == 4U,
+                   "lmnk_bound_bank_observe_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_slot_t) == 32U, "lmnk_horizon_slot_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_slot_t) == 4U,
+                   "lmnk_horizon_slot_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_t) == 512U, "lmnk_horizon_map_t must be 512 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_t) == 4U,
+                   "lmnk_horizon_map_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_step_params_t) == 52U,
                    "lmnk_horizon_map_step_params_t must be 52 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_step_params_t) == 4U,
+                   "lmnk_horizon_map_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_horizon_map_step_result_t) == 32U,
                    "lmnk_horizon_map_step_result_t must be 32 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_horizon_map_step_result_t) == 4U,
+                   "lmnk_horizon_map_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 24U,
                    "lmnk_container_write_params_t must be 24 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_write_params_t) == 8U,
+                   "lmnk_container_write_params_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_verify_report_t) == 64U,
                    "lmnk_container_verify_report_t must be 64 bytes");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_verify_report_t) == 8U,
+                   "lmnk_container_verify_report_t must be 8-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_section_input_t) == sizeof(const uint8_t*) + sizeof(size_t) + 8U,
                    "lmnk_section_input_t must have zero implicit padding");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_input_t) == LMNK_ALIGNOF(const uint8_t*),
+                   "lmnk_section_input_t must be pointer-aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) ==
                        24U + sizeof(const uint8_t*) + sizeof(size_t),
                    "lmnk_container_section_view_t must have zero implicit padding");
+LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(const uint8_t*),
+                   "lmnk_container_section_view_t must be pointer-aligned");
 
 LMNK_EXTERN_C_END
 
