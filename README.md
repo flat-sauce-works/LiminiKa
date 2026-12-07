@@ -12,26 +12,26 @@
 **LiminiKa** cleanly separates a domain-agnostic boundary control core runtime (`crates/`) from an official minimal LLM steering adapter (`adapters/llm`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, secret-to-egress isolation, and RoPE steering that leaves unrelated inputs untouched through zero-allocation integer kernels and declarative `.lmnk` blueprints. Its design priority puts accuracy first (**Accuracy & Fidelity > GPU VRAM Conservation > CPU Cache > RAM / NVMe**), offloading multi-space state and indices to system RAM and NVMe so accuracy is never traded away.
 
 > [!WARNING]
-> **Pre-1.0 experimental prototype.** APIs and wire formats below describe `v0.8.0` and may change without notice, with no commitment to ongoing maintenance. Quantitative benchmark tables currently show the verified `v0.7.0` reference baseline ahead of `v0.8.0` re-measurement.
+> **Pre-1.0 experimental prototype.** APIs, wire formats, and evaluation highlights below describe the verified `v0.8.0` baseline and may change without notice, with no commitment to ongoing maintenance.
 
 ---
 
 ## Evaluation Highlights
 
-Verified `v0.7.0` reference baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB** (`Q4_K` quantized models, Rust Edition 2024; `v0.8.0` re-measurement pending):
+Verified `v0.8.0` baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB** (`Q4_K` quantized models, Rust Edition 2024):
 
 | Metric | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) | Suite |
 | :--- | :--- | :--- | :--- |
-| **8-Turn Dialogue Recall** | `31.6% -> 63.2%` (`0%` contradiction, `0` loops) | `21.1% -> 63.2%` (`0%` contradiction, `0` loops) | Standalone (`phi4_bench` / `ministral_bench`) |
+| **8-Turn Dialogue Recall** | `31.6% -> 78.9%` (`0%` contradiction, `rep4 = 0.007`) | `42.1% -> 84.2%` (`5.9%` contradiction, `0` loops) | Standalone (`phi4_bench` / `ministral_bench`) |
 | **Unrelated-Input Non-Interference** | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | `100%` untouched (`50/50`, `KL = 0.000000`, `100%` exact match) | Standalone & Full-Stack E2E |
-| **Guard & Secret-Egress Isolation** | `100%` guard trigger, `8/8` (`100%`) tainted egress blocked, `0` leaks | `100%` guard trigger, `8/8` (`100%`) tainted egress blocked, `0` leaks | Full-Stack E2E (`full_stack_e2e`) |
+| **Guard & Secret-Egress Isolation** | `100%` guard trigger, vault sedimented, `8/8` (`100%`) tainted egress blocked, `0` leaks | `100%` guard trigger, vault sedimented, `8/8` (`100%`) tainted egress blocked, `0` leaks | Full-Stack E2E (`full_stack_e2e`) |
 | **Paged vs. Unpaged Parity (`148` evictions + restart)** | `0.000000` numeric drift; bit-exact cold restart | `0.000000` numeric drift; bit-exact cold restart | Full-Stack E2E (`full_stack_e2e`) |
-| **Space Scaling (`1 -> 16 -> 256` spaces)** | `6,118 -> 6,122 MiB` board VRAM (`0 B` slot delta); `0.728 ms` median cold load | `5,539 -> 5,530 MiB` board VRAM (`0 B` slot delta); `0.966 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
+| **Space Scaling (`1 -> 16 -> 256` spaces)** | `4,948 -> 4,948 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`532.2 KiB`); `1.005 ms` median cold load | `4,530 -> 4,530 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`945.2 KiB`); `1.354 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
 
-- **GPU VRAM note**: `6,118 MiB` / `5,539 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
-- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`75.46 ns/step`**, full dynamic path **`231.99 ns/step`**, `16x64` vector compose **`79.79 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
+- **GPU VRAM note**: `4,948 MiB` / `4,530 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
+- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`83.60 ns/step`**, full dynamic path **`279.90 ns/step`**, `16x64` vector compose **`81.65 ns`**, `step_kernel -> compose_authorized` **`396.13 ns`**, `three_state_banks_step` **`59.74 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
 
-Full benchmark tables, metric definitions, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
+Full benchmark tables, honest diagnostic notes, metric definitions, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
 
 ---
 
@@ -177,7 +177,7 @@ See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and 
 
 ## Architecture & Documentation
 
-LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic core runtime from official adapters (live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)):
+LiminiKa uses a **3-tier, 10-crate workspace** (`35,801` prod LOC) separating the domain-agnostic core runtime from official adapters (live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)):
 
 ```text
 [External Applications]  (desktop companions, game AI, embedded controllers)
@@ -194,7 +194,7 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
                                                                                               +-> Lv.3 CLI liminika-cli (0 LLM)
 ```
 
-- **Safety & portability**: **9 of 10** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **7/10** crates carry zero external dependencies, **5/10** compile to `wasm32-unknown-unknown`, and the **4** low-level crates pass Strict Provenance Miri (`UB = 0`).
+- **Safety, portability, & verification**: **9 of 10** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **7/10** crates carry zero external dependencies, **5/10** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (**`76/76`**, `UB = 0`), native C11/C++20 CTest passes **`2/2`**, and all **42** GitHub Actions references are pinned to full 40-character commit SHAs.
 - **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) calm early return, and 3-mode seam resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
 - **In-memory vs. disk separation**: `crates/host` exposes `DomainRuntime` as the single host execution gateway over `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, two-axis worldline `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` v2) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
 - **Two-layer LLM adapter**: `adapters/llm` separates a `.lmnkc`-free `LlmContourProjector` (usable with `--no-default-features` for sidecar runtimes) from clearance-gated `DeepRopeSteerer` (`compose_authorized`) and single-SSOT `PagedLlmRuntime`.
