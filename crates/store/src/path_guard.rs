@@ -34,28 +34,43 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     if raw_str.ends_with('/') || raw_str.ends_with('\\') {
         return Err(PathGuardError::MissingFileName);
     }
+    if raw_str.starts_with(r"\/") || raw_str.starts_with(r"/\") {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            "mixed leading separator prefix is rejected".to_string(),
+        ));
+    }
 
     let mut saw_normal = false;
     let mut last_was_normal = false;
+    let mut saw_disk_prefix = false;
+    let mut saw_root_after_disk = false;
 
     for comp in path.components() {
         match comp {
             Component::Prefix(prefix_comp) => {
-                if matches!(
-                    prefix_comp.kind(),
+                match prefix_comp.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                        saw_disk_prefix = true;
+                    }
                     Prefix::DeviceNS(_)
-                        | Prefix::Verbatim(_)
-                        | Prefix::VerbatimUNC(_, _)
-                        | Prefix::UNC(_, _)
-                ) {
-                    return Err(PathGuardError::DisallowedPathSyntax(
-                        "Win32 device, UNC, or non-disk verbatim namespace prefix is rejected"
-                            .to_string(),
-                    ));
+                    | Prefix::Verbatim(_)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::UNC(_, _) => {
+                        return Err(PathGuardError::DisallowedPathSyntax(
+                            "Win32 device, UNC, or non-disk verbatim namespace prefix is rejected"
+                                .to_string(),
+                        ));
+                    }
                 }
                 last_was_normal = false;
             }
-            Component::RootDir | Component::CurDir | Component::ParentDir => {
+            Component::RootDir => {
+                if saw_disk_prefix {
+                    saw_root_after_disk = true;
+                }
+                last_was_normal = false;
+            }
+            Component::CurDir | Component::ParentDir => {
                 last_was_normal = false;
             }
             Component::Normal(os_seg) => {
@@ -67,6 +82,11 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
         }
     }
 
+    if saw_disk_prefix && !saw_root_after_disk {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            "drive-relative path without root separator is rejected".to_string(),
+        ));
+    }
     if !saw_normal || !last_was_normal {
         return Err(PathGuardError::MissingFileName);
     }
@@ -130,6 +150,15 @@ pub fn validate_confined_relative_path(
             "confined root path must not contain parent traversal (`..`) components".to_string(),
         ));
     }
+    // Syntactically validate the joined path BEFORE any `fs::symlink_metadata` syscall so UNC
+    // roots (`\\attacker\share`), device prefixes, or drive-relative roots never trigger network
+    // probes or filesystem metadata queries before rejection.
+    let mut precheck = root.to_path_buf();
+    for segment in relative.split('/') {
+        precheck.push(segment);
+    }
+    validate_local_output_path(&precheck)?;
+
     let normalized_root = root.components().as_path();
     let root_label = normalized_root
         .file_name()
@@ -141,7 +170,6 @@ pub fn validate_confined_relative_path(
         cur.push(segment);
         reject_symlink_or_reparse_at(&cur, segment)?;
     }
-    validate_local_output_path(&cur)?;
     Ok(cur)
 }
 
@@ -159,27 +187,37 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
         ));
     }
 
-    let remainder =
-        if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
-            &raw[2..]
-        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            if stripped.len() >= 2
-                && stripped.as_bytes()[0].is_ascii_alphabetic()
-                && stripped.as_bytes()[1] == b':'
-            {
-                &stripped[2..]
-            } else {
-                return Err(PathGuardError::DisallowedPathSyntax(
-                    "Win32 non-disk verbatim namespace prefix (\\\\?\\) is rejected".to_string(),
-                ));
-            }
-        } else if raw.starts_with(r"\\") || raw.starts_with("//") {
+    let bytes = raw.as_bytes();
+    let starts_two_seps =
+        bytes.len() >= 2 && matches!(bytes[0], b'/' | b'\\') && matches!(bytes[1], b'/' | b'\\');
+    let remainder = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() < 3 || !matches!(bytes[2], b'/' | b'\\') {
             return Err(PathGuardError::DisallowedPathSyntax(
-                "UNC network path prefix (\\\\server\\share) is rejected".to_string(),
+                "drive-relative path without root separator is rejected".to_string(),
             ));
+        }
+        &raw[2..]
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let sb = stripped.as_bytes();
+        if sb.len() >= 3
+            && sb[0].is_ascii_alphabetic()
+            && sb[1] == b':'
+            && matches!(sb[2], b'/' | b'\\')
+        {
+            &stripped[2..]
         } else {
-            raw
-        };
+            return Err(PathGuardError::DisallowedPathSyntax(
+                "Win32 non-disk or drive-relative verbatim prefix (\\\\?\\) is rejected"
+                    .to_string(),
+            ));
+        }
+    } else if starts_two_seps {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            "UNC or mixed-separator network path prefix is rejected".to_string(),
+        ));
+    } else {
+        raw
+    };
 
     if remainder.is_empty() || remainder.ends_with('/') || remainder.ends_with('\\') {
         return Err(PathGuardError::MissingFileName);
@@ -234,12 +272,37 @@ mod tests {
             r"\\?\UNC\server\share\escape.lmnkl",
             r"\\server\share\escape.lmnkl",
             r"//server/share/escape.lmnkl",
+            r"\/server\share\escape.lmnkl",
+            r"/\server/share/escape.lmnkl",
+            r"\\?\C:rel.lmnkl",
+            r"C:rel.lmnkl",
+            r"C:",
             r"C:\",
             r"C:\out\",
         ] {
             assert!(validate_windows_style_output_path(bad_win).is_err());
             #[cfg(windows)]
             assert!(validate_local_output_path(Path::new(bad_win)).is_err());
+        }
+
+        // UNC / mixed-separator / drive-relative roots must be syntactically rejected BEFORE any
+        // filesystem metadata probe (`DisallowedPathSyntax`, never an I/O probe error).
+        for bad_root in [
+            r"\\192.0.2.1\share",
+            r"\/192.0.2.1\share",
+            r"/\192.0.2.1/share",
+            r"\\?\C:rel",
+            r"C:",
+        ] {
+            let err = validate_confined_relative_path(Path::new(bad_root), "spaces/root.lmnkl")
+                .expect_err("hazard root must be rejected before metadata probe");
+            #[cfg(windows)]
+            assert!(
+                matches!(err, PathGuardError::DisallowedPathSyntax(_)),
+                "unexpected error for {bad_root}: {err:?}"
+            );
+            #[cfg(not(windows))]
+            let _ = err;
         }
 
         let root = std::env::temp_dir();

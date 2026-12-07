@@ -488,12 +488,18 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         const MAX_ATTEMPTS: usize = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
         let mut last_err = None;
         for attempt in 0..MAX_ATTEMPTS {
             match fs::rename(from, to) {
                 Ok(()) => return Ok(()),
                 Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ))
                         && attempt + 1 < MAX_ATTEMPTS =>
                 {
                     last_err = Some(e);

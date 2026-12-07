@@ -1785,3 +1785,372 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
         "TraceBank must deposit focal dynamic sig, not Timeless sig"
     );
 }
+
+#[test]
+fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
+    use liminika_host::{SlotHookError, SlotHookErrorKind};
+
+    struct FailOnSlotHook {
+        fail_slot: ExecutorSlotId,
+    }
+    impl ExecutorSlotHook for FailOnSlotHook {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if slot == self.fail_slot {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Io,
+                    space_id,
+                    slot,
+                    "injected sibling activation failure",
+                ));
+            }
+            Ok(())
+        }
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        None,
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(1));
+
+    let mut child_a = make_space(
+        "child_a",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_a.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_a.executor_slot = Some(ExecutorSlotId(2));
+
+    let mut child_b = make_space(
+        "child_b",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_b.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_b.executor_slot = Some(ExecutorSlotId(3));
+
+    let bp = AtlasBlueprint {
+        spaces: vec![root_sp, child_a, child_b],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+
+    // Turn 1 succeeds: root=1, child_a=1 (seen parent=1), child_b=1 (seen parent=1), macro=1.
+    let mut b1 = StepBudget::new(8);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("turn 1");
+    assert_eq!(out1.unfolded_children.len(), 2);
+    assert_eq!(rt.macro_epoch(), LogicalEpoch::new(1));
+    let a_hdr_before = *rt.observer_index().header(SpaceId(1)).unwrap();
+    let a_macro_before = rt.observer_index().last_active_macro_epoch(SpaceId(1));
+    let a_step_before = rt.dynamic().step_count(SpaceId(1));
+    let live_before = *rt.telemetry_snapshot();
+
+    // Turn 2 fails when activating child_b (slot 3) AFTER child_a has already stepped.
+    let mut fail_hook = FailOnSlotHook {
+        fail_slot: ExecutorSlotId(3),
+    };
+    let mut b2 = StepBudget::new(8);
+    let err = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(60),
+            },
+            Some(&mut fail_hook),
+        )
+        .expect_err("sibling failure must fail the turn");
+    assert!(matches!(err, liminika_host::DomainRuntimeError::Pager(_)));
+
+    // Macro epoch, physical clock, child_a worldline/macro/dynamic state, and live telemetry
+    // must all be rolled back cleanly to turn 1 state.
+    assert_eq!(rt.macro_epoch(), LogicalEpoch::new(1));
+    assert_eq!(rt.physical_clock().high_water(), origin);
+    assert_eq!(
+        *rt.observer_index().header(SpaceId(1)).unwrap(),
+        a_hdr_before
+    );
+    assert_eq!(
+        rt.observer_index().last_active_macro_epoch(SpaceId(1)),
+        a_macro_before
+    );
+    assert_eq!(rt.dynamic().step_count(SpaceId(1)), a_step_before);
+    assert_eq!(
+        rt.resident_state(SpaceId(1)).unwrap().meta.logical_epoch_id,
+        LogicalEpoch::new(1)
+    );
+    assert_eq!(*rt.telemetry_snapshot(), live_before);
+}
+
+#[test]
+fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store() {
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    root_sp.page_locator.state_rel = Some("root.lmnkl".to_string());
+
+    let mut child_sp = make_space(
+        "child",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_sp.page_locator.state_rel = Some("child.lmnkl".to_string());
+    child_sp.locality_sig_hint = 0x11_22_33_44;
+
+    let bp = AtlasBlueprint {
+        spaces: vec![root_sp, child_sp],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let shared_store = MemStateStore::default();
+
+    // Session 1: step child once at parent=1, then advance parent alone 40 more turns so child's
+    // TraceBank will fully evaporate on next ParentTurns wake, then flush.
+    {
+        let mut rt = DomainRuntime::new(
+            &bp,
+            Box::new(shared_store.clone()),
+            4,
+            EvaporationUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt1");
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp.observations[0].locality_sig = 0x11_22_33_44;
+        let mut b = StepBudget::new(8);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &inp,
+                    query_sig: 0x11_22_33_44,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("initial unfold");
+        // Advance parent alone with non-resonant sig so child stays at last_seen_parent=1.
+        inp.observations[0].locality_sig = 0x99_88_77_66;
+        for _ in 0..40 {
+            let mut bp_step = StepBudget::new(8);
+            let _ = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &inp,
+                        query_sig: 0x99_88_77_66,
+                        telemetry: &telemetry,
+                        hop_budget: &mut bp_step,
+                        now_unix_sec: origin,
+                    },
+                    None,
+                )
+                .expect("parent step");
+        }
+        let _ = rt.flush_all().expect("flush");
+    }
+
+    // Session 2 (cold restart): inject a single transient load error on `root.lmnkl` while loading
+    // `child` into RAM. `child` becomes resident with its persisted pre-evap trace, while `root`
+    // remains unloaded (`observer_index.local_epoch(root) == 0`). Once the transient error clears,
+    // `preview_surviving_banks(child)` must peek persisted `root` (epoch 41) and report zero
+    // surviving traces, matching `step_domain` identically.
+    struct FailRootOnceStore {
+        inner: MemStateStore,
+        fail_root: std::sync::atomic::AtomicBool,
+    }
+    impl SpaceStateStore for FailRootOnceStore {
+        fn mode(&self) -> liminika_host::PersistenceMode {
+            self.inner.mode()
+        }
+        fn load_state(
+            &self,
+            state_rel: &str,
+            expected_topology_crc32: u32,
+        ) -> Result<Option<liminika_host::DormantSpaceState>, liminika_host::StateStoreError>
+        {
+            if state_rel == "root.lmnkl"
+                && self
+                    .fail_root
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(liminika_host::StateStoreError::Io(
+                    "injected transient parent read failure".to_string(),
+                ));
+            }
+            self.inner.load_state(state_rel, expected_topology_crc32)
+        }
+        fn save_state(
+            &self,
+            state_rel: &str,
+            state: &liminika_host::DormantSpaceState,
+        ) -> Result<(), liminika_host::StateStoreError> {
+            self.inner.save_state(state_rel, state)
+        }
+    }
+
+    let mut rt2 = DomainRuntime::new(
+        &bp,
+        Box::new(FailRootOnceStore {
+            inner: shared_store,
+            fail_root: std::sync::atomic::AtomicBool::new(true),
+        }),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt2");
+    let mut inp_child = KernelInput::empty();
+    inp_child.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp_child.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp_child.observations[0].confidence_q7 = 100;
+    inp_child.observations[0].locality_sig = 0x11_22_33_44;
+
+    let mut b_fail = StepBudget::new(8);
+    let err = rt2
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &inp_child,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b_fail,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect_err("transient parent load failure must error");
+    assert!(matches!(err, liminika_host::DomainRuntimeError::Pager(_)));
+    assert_eq!(
+        rt2.observer_index().local_epoch(SpaceId(0)),
+        LogicalEpoch::ZERO,
+        "parent must remain unloaded in ObserverIndex"
+    );
+    assert!(
+        rt2.resident_state(SpaceId(1))
+            .expect("child must be resident")
+            .trace_bank
+            .active_count()
+            > 0
+    );
+
+    let (preview_tb, _preview_hm) = rt2
+        .preview_surviving_banks(SpaceId(1), origin)
+        .expect("resident child preview");
+    assert_eq!(
+        preview_tb.active_count(),
+        0,
+        "preview_surviving_banks must peek persisted parent epoch (41) and fully evaporate stale trace"
+    );
+}
+
+#[test]
+fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() {
+    use liminika_host::{MapTelemetryIndex, TELEMETRY_TOP_TENSION_CAP};
+    use liminika_liminal::{BoundaryPulse, TENSION_KIND_TEMPORAL_TIMELESS};
+
+    let mut idx = MapTelemetryIndex::new(20);
+    let root = SpaceId(0);
+
+    // Fill all 16 slots with tension=40 for SpaceId(1..=16) in ascending order.
+    for raw in 1..=(TELEMETRY_TOP_TENSION_CAP as u32) {
+        let mut p = BoundaryPulse::zeroed();
+        p.epoch_id = LogicalEpoch::new(1);
+        p.tension_q7 = 40;
+        p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+        idx.record_pulse(SpaceId(raw), root, TemporalKind::Temporal, &p, 0);
+    }
+
+    // Insert SpaceId(17) with higher tension=80 -> must evict the highest tied SpaceId(16), NOT
+    // the lowest SpaceId(1).
+    let mut p_hi = BoundaryPulse::zeroed();
+    p_hi.epoch_id = LogicalEpoch::new(1);
+    p_hi.tension_q7 = 80;
+    p_hi.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    idx.record_pulse(SpaceId(17), root, TemporalKind::Temporal, &p_hi, 0);
+
+    let after_insert: Vec<SpaceId> = idx
+        .live_snapshot()
+        .active_tensions()
+        .iter()
+        .map(|e| e.space_id)
+        .collect();
+    assert!(
+        after_insert.contains(&SpaceId(1)),
+        "lowest tied SpaceId(1) must survive full-ring eviction"
+    );
+    assert!(
+        !after_insert.contains(&SpaceId(16)),
+        "highest tied SpaceId(16) must be evicted first to match rebuild_top_tensions"
+    );
+
+    // Lower SpaceId(17) to 50 (still > 40) to trigger rebuild_top_tensions and verify 100% parity.
+    p_hi.tension_q7 = 50;
+    idx.record_pulse(SpaceId(17), root, TemporalKind::Temporal, &p_hi, 0);
+    let after_rebuild: Vec<SpaceId> = idx
+        .live_snapshot()
+        .active_tensions()
+        .iter()
+        .map(|e| e.space_id)
+        .collect();
+    assert_eq!(after_insert, after_rebuild);
+}

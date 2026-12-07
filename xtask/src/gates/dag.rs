@@ -382,7 +382,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
             continue;
         }
         for rs_file in walk_rs_files(&src_dir) {
-            if is_test_path(&rs_file) {
+            if is_test_path(repo_root, &rs_file) {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
@@ -417,7 +417,7 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
     let llm_src_dir = repo_root.join("adapters/llm/src");
     if llm_src_dir.is_dir() {
         for rs_file in walk_rs_files(&llm_src_dir) {
-            if is_test_path(&rs_file) {
+            if is_test_path(repo_root, &rs_file) {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
@@ -473,8 +473,13 @@ pub fn scan_adapter_lib_feature_gates(raw_source: &str, rel_path: &str) -> Vec<S
         let mut back = idx;
         let mut checked = 0usize;
         // Walk backwards across the item header and stacked attributes to locate the cfg gate.
+        // Never cross a completed preceding item (`;` or `}`) so an adjacent item's gate cannot
+        // mask an unguarded re-export below it.
         loop {
             let line = attr_lines.get(back).copied().unwrap_or("").trim();
+            if back < idx && (line.ends_with(';') || line.ends_with('}')) {
+                break;
+            }
             if is_cfg_feature_runtime_attr(line) {
                 has_gate = true;
                 break;

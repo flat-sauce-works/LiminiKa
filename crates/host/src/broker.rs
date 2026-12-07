@@ -435,7 +435,7 @@ impl ResourceBroker {
 
         // Step 1: Try sequential 1-slot elastic eviction along the ordered candidates.
         let mut any_must_sleep = false;
-        let mut unfocused_must_sleep = false;
+        let mut unfocused_must_sleep_indices: Vec<usize> = Vec::new();
         for &(idx, focused, _dt, domain_id) in &candidates {
             match domains[idx].reclaim_one(axis) {
                 ReclaimResult::Freed => {
@@ -445,22 +445,35 @@ impl ResourceBroker {
                 ReclaimResult::MustSleep => {
                     any_must_sleep = true;
                     if !focused {
-                        unfocused_must_sleep = true;
+                        unfocused_must_sleep_indices.push(idx);
                     }
                 }
             }
         }
 
         // Step 2: All matching domains are at their accuracy floor -> put the stalest unfocused
-        // domain cleanly to sleep (`Tier2`) once `sleep_hold` is reached OR an unfocused domain
-        // explicitly signaled `MustSleep`.
+        // domain cleanly to sleep (`Tier2`) once `sleep_hold` is reached, OR before `sleep_hold`
+        // put strictly those unfocused domains that explicitly signaled `MustSleep` to sleep.
         let mut any_unfocused_pending_sleep = false;
-        if pressure_hold.reached(self.policy.sleep_hold) || unfocused_must_sleep {
+        let sleep_hold_reached = pressure_hold.reached(self.policy.sleep_hold);
+        if sleep_hold_reached {
             for &(idx, focused, _dt, domain_id) in &candidates {
                 if !focused && domains[idx].sleep_domain() {
                     return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
                 }
             }
+        } else if !unfocused_must_sleep_indices.is_empty() {
+            for &(idx, focused, _dt, domain_id) in &candidates {
+                if !focused
+                    && unfocused_must_sleep_indices.contains(&idx)
+                    && domains[idx].sleep_domain()
+                {
+                    return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
+                }
+            }
+            any_unfocused_pending_sleep = candidates.iter().any(|&(idx, focused, _, _)| {
+                !focused && !unfocused_must_sleep_indices.contains(&idx)
+            });
         } else {
             any_unfocused_pending_sleep = candidates.iter().any(|&(_, focused, _, _)| !focused);
         }
@@ -1152,5 +1165,64 @@ mod tests {
                 domain_id: DomainId(1),
             }]
         );
+
+        // 4. Before `sleep_hold`, only the specific unfocused domain that returned `MustSleep`
+        //    may be put to sleep; a staler unfocused `AlreadyAtFloor` peer must remain awake.
+        let mut obs_multi = ObserverIndex::new(3, 8);
+        let _ = obs_multi.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
+        let _ = obs_multi.record_macro_activity(SpaceId(1), LogicalEpoch::new(1)); // dt = 99
+        let _ = obs_multi.record_macro_activity(SpaceId(2), LogicalEpoch::new(90)); // dt = 10
+        let now_multi = LogicalEpoch::new(100);
+        let mut b_target = ResourceBroker::new(policy).unwrap();
+        let mut d_target = [
+            CustomDomain {
+                id: DomainId(1),
+                space: SpaceId(0),
+                mask: axis0.bit(),
+                focused: true,
+                sleeping: false,
+                force_must_sleep: false,
+                allow_sleep: false,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(2),
+                space: SpaceId(1),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: false, // AlreadyAtFloor, staler (dt = 99)
+                allow_sleep: true,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(3),
+                space: SpaceId(2),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: true, // MustSleep, fresher (dt = 10)
+                allow_sleep: true,
+                restore_attempts: 0,
+            },
+        ];
+        let dec_target = b_target.arbitrate_tick(
+            &[AxisReading::new(axis0, 10, true)],
+            &mut d_target,
+            &obs_multi,
+            now_multi,
+        );
+        assert_eq!(
+            dec_target.actions,
+            vec![BrokerAction::PutDomainToSleep {
+                axis: axis0,
+                domain_id: DomainId(3),
+            }]
+        );
+        assert!(
+            !d_target[1].sleeping,
+            "staler AlreadyAtFloor peer must stay awake"
+        );
+        assert!(d_target[2].sleeping, "MustSleep domain must sleep");
     }
 }

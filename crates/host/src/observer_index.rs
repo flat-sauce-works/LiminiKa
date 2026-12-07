@@ -396,6 +396,23 @@ impl ObserverIndex {
         true
     }
 
+    /// Restores both the Tier 1 worldline header and the parallel global macro-activity epoch of
+    /// `space_id` verbatim when rolling back a partially executed domain turn.
+    pub(crate) fn restore_exact(
+        &mut self,
+        space_id: SpaceId,
+        header: SpaceWorldlineHeader,
+        last_active_macro_epoch: LogicalEpoch,
+    ) {
+        let idx = space_id.index();
+        if let Some(h) = self.headers.get_mut(idx) {
+            *h = header;
+        }
+        if let Some(slot) = self.last_active_macro_epochs.get_mut(idx) {
+            *slot = last_active_macro_epoch;
+        }
+    }
+
     /// Records an observation of `space_id` by `channel` at clockless logical `epoch`.
     ///
     /// - Single-observer spaces stay strictly in Tier 1 (`0` Tier 2 slots consumed).

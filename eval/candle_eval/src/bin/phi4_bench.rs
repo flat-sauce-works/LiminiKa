@@ -501,23 +501,40 @@ fn load_or_bake(
     tokenizer: &Tokenizer,
     gguf_path: &Path,
     cache_path: &Path,
+    rebuild_cache: bool,
 ) -> Result<PrebakeArtifact, Box<dyn std::error::Error>> {
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
     let model_hash = compute_model_file_hash(gguf_path)?;
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
-    if cache_path.exists()
-        && let Ok(bytes) = fs::read(cache_path)
-    {
-        let t0 = Instant::now();
-        if let Ok(art) = PrebakeArtifact::decode(&bytes, &expected_fp) {
-            println!(
-                "[WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
-                cache_path.display(),
-                bytes.len(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok(art);
+    if !rebuild_cache && cache_path.exists() {
+        match fs::read(cache_path) {
+            Ok(bytes) => {
+                let t0 = Instant::now();
+                match PrebakeArtifact::decode(&bytes, &expected_fp) {
+                    Ok(art) => {
+                        println!(
+                            "[WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
+                            cache_path.display(),
+                            bytes.len(),
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                        return Ok(art);
+                    }
+                    Err(err) => {
+                        println!(
+                            "[CACHE INVALID] {} ({err:?}) -> falling back to cold prebake",
+                            cache_path.display()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                println!(
+                    "[CACHE READ ERROR] {} ({err}) -> falling back to cold prebake",
+                    cache_path.display()
+                );
+            }
         }
     }
     let t_cold = Instant::now();
@@ -562,6 +579,7 @@ fn load_or_bake(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let rebuild_cache = std::env::args().skip(1).any(|a| a == "--rebuild-cache");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -593,7 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_load.elapsed().as_secs_f64()
     );
 
-    let prebake = load_or_bake(&model, &tokenizer, &gguf_path, &cache_path)?;
+    let prebake = load_or_bake(&model, &tokenizer, &gguf_path, &cache_path, rebuild_cache)?;
     let geom = phi4_geometry();
 
     // Ground the GCSO fixture anchors into `Lv.3 GroundedCorpus` (macro + micro tokens).

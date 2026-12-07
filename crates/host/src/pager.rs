@@ -342,6 +342,28 @@ impl PageManager {
         &mut self.resident[res_idx].state
     }
 
+    /// Rolls back a space's state, dynamic pulse table entry, and (if it was evicted to persistent
+    /// cold storage during the failed turn) persisted snapshot to their pre-execution values.
+    pub(crate) fn rollback_space_execution(
+        &mut self,
+        id: SpaceId,
+        prev_state: DormantSpaceState,
+        prev_pulse: BoundaryPulse,
+        prev_step_count: u32,
+        prev_dirty: bool,
+    ) {
+        if let Some(slot) = self.resident.iter_mut().find(|r| r.id == id) {
+            slot.state = prev_state;
+        } else if self.store.mode() == PersistenceMode::Persistent
+            && let Some(loc) = self.atlas.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            let _ = self.store.save_state(state_rel, &prev_state);
+        }
+        self.dynamic
+            .restore_entry(id, prev_pulse, prev_step_count, prev_dirty);
+    }
+
     /// Borrows the live [`DormantSpaceState`] of `id` if it is currently resident in the LRU
     /// working set (`None` when dormant).
     #[must_use]

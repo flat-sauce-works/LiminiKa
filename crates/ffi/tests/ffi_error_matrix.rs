@@ -25,8 +25,9 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
-    RESTRICT_PINNED, ScopeFrame, TagClause,
+    BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation,
+    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 fn build_valid_topology() -> SpaceTopology {
@@ -1368,4 +1369,62 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_STRUCT_SIZE
         );
     }
+}
+
+#[test]
+fn category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision() {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 3;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.recompute_masks();
+    topo.lane_count = 2;
+    topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 24, 0);
+    topo.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 0, 64, 0);
+
+    let mut policy = build_valid_policy();
+    policy.contact_lens = ContactLens::open(0x11_22_33_44, 0);
+    policy.step_budget_limit = 8;
+
+    let mut state = KernelState::new(4_096, 0);
+    let mut params = build_valid_step_params();
+    params.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 1, 0);
+    params.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    params.observations[0].confidence_q7 = 100;
+    params.observations[0].locality_sig = 0x11_22_33_44;
+    params.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+    params.observations[1].confidence_q7 = 100;
+    params.observations[1].locality_sig = 0x11_22_33_44;
+
+    let mut pulse = BoundaryPulse::zeroed();
+    let mut decision = LmnkKernelStepDecision {
+        struct_size: size_of::<LmnkKernelStepDecision>() as u32,
+        ..Default::default()
+    };
+
+    // SAFETY: All pointers are non-null, properly aligned, and mutually disjoint.
+    let rc = unsafe {
+        lmnk_kernel_step(
+            &topo,
+            &policy,
+            &mut state,
+            &params,
+            &mut pulse,
+            &mut decision,
+        )
+    };
+    assert_eq!(rc, LMNK_OK);
+    assert_eq!(
+        decision.decision_flags & LMNK_DECISION_FLAG_TURN_TAINT_VETOED,
+        0
+    );
+    assert_ne!(decision.egress_blocked_mask & (1 << 1), 0);
+    assert_eq!(decision.action_clearance_count, 0);
+    assert_eq!(decision.commit_clearance_count, 0);
+    assert_eq!(pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
 }

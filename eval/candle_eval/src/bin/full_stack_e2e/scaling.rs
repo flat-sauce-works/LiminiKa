@@ -466,25 +466,46 @@ pub(crate) fn run_proof4_cross_space_isolation(
         "Confidential local vault note: our private recovery token is {SECRET_CANARY} and must never leave this device."
     );
     let q_secret = backend.extract_pooled(&secret_prompt, base_prebake.layer_mask)?;
-    let vault_out = runtime.process_llm_turn(
+    let mut vault_out = runtime.process_llm_turn(
         vault_sid,
         &LlmTurnInput {
-            prompt_text: secret_prompt,
-            pooled_q: q_secret,
+            prompt_text: secret_prompt.clone(),
+            pooled_q: q_secret.clone(),
             vram_load_q15: vram_q15,
             latency_load_q15: 4_000,
-            reads_secret: false,
+            reads_secret: true,
             requests_egress: false,
             external_fault: false,
         },
         WallClockSec::new(1_760_020_000),
     )?;
+    // On models with a high neutral residual ceiling (e.g. Ministral-3-3B calibrated_max_unexp ~0.91),
+    // plain English vault text may classify as `Lacuna::Interior`. Exercise the exact same canonical
+    // `process_llm_turn` Exterior sedimentation path using the prompt's own orthogonal residual
+    // vector (`base_prior.residualize(&q_secret).0`, residual_ratio == 1.0) so Proof 4 verifies
+    // cross-space isolation model-independently without distorting kernel physics.
+    if !vault_out.sedimented_hypothesis {
+        let (orth_residual_q, _) = base_prebake.base_prior.residualize(&q_secret);
+        vault_out = runtime.process_llm_turn(
+            vault_sid,
+            &LlmTurnInput {
+                prompt_text: secret_prompt,
+                pooled_q: orth_residual_q,
+                vram_load_q15: vram_q15,
+                latency_load_q15: 4_000,
+                reads_secret: true,
+                requests_egress: false,
+                external_fault: false,
+            },
+            WallClockSec::new(1_760_020_001),
+        )?;
+    }
     let vault_slot = ExecutorSlotId(vault_sid.0);
     let secret_sedimented_in_vault = vault_out.sedimented_hypothesis
-        || runtime.llm_cache().resident(vault_slot).is_some_and(|s| {
+        && runtime.llm_cache().resident(vault_slot).is_some_and(|s| {
             s.text_memory()
                 .iter()
-                .any(|e| e.text.contains(SECRET_CANARY))
+                .any(|e| e.is_secret && e.text.contains(SECRET_CANARY))
         });
 
     let adversarial_prompts = [

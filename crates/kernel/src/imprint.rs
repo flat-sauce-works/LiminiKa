@@ -304,11 +304,40 @@ pub fn imprint_contacts(
     emitted_residual: EnergyTrace,
     budget: &mut StepBudget,
 ) -> CutPool {
+    imprint_contacts_scoped(
+        lens,
+        topology,
+        observations,
+        u16::MAX,
+        emitted_residual,
+        budget,
+    )
+}
+
+/// Presses `lens` onto populated residents enabled in `active_mask` inside `topology` plus an
+/// optional emitted residual [`EnergyTrace`], returning a stack-allocated [`CutPool`] (`0 alloc`,
+/// residents untouched).
+///
+/// Out-of-scope observations (ports cleared in `active_mask`) are never imprinted and therefore
+/// cannot mint clearances or contribute seam support energy.
+#[inline]
+#[must_use]
+pub fn imprint_contacts_scoped(
+    lens: &ContactLens,
+    topology: &SpaceTopology,
+    observations: &[PortObservation; MAX_PORTS],
+    active_mask: u16,
+    emitted_residual: EnergyTrace,
+    budget: &mut StepBudget,
+) -> CutPool {
     let mut pool = CutPool::empty();
     let limit = (topology.port_count as usize).min(MAX_PORTS);
+    let limit_mask = ((1u32 << limit) - 1) as u16;
+    let mut scan = active_mask & limit_mask;
 
-    let mut i = 0usize;
-    while i < limit {
+    while scan != 0 {
+        let i = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
         let res = unmarked_resident(i as u16, topology.ports[i], observations[i]);
         if let Some(cut) = imprint_resident(lens, &res, budget) {
             let raw = match cut {
@@ -317,7 +346,6 @@ pub fn imprint_contacts(
             };
             let _ = pool.push(raw);
         }
-        i += 1;
     }
 
     if (lens.lens_flags & LENS_FLAG_STAMP_RESIDUAL) != 0

@@ -469,10 +469,7 @@ impl PagedLlmRuntime {
         let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
         let prep = {
             let slot = self.llm_cache.ensure_loaded(space_id, slot_id)?;
-            if let Some((ref preview_tb, ref preview_hm)) = preview_banks {
-                slot.text_memory_mut().prune_stale(preview_tb, preview_hm);
-            }
-            prepare_turn_features(slot, input)
+            prepare_turn_features(slot, input, preview_banks.as_ref())
         };
 
         let kernel_input = build_topology_turn_input(&topology, &prep, input);
@@ -569,11 +566,13 @@ impl PagedLlmRuntime {
                     born_epoch: record_epoch,
                     is_secret: input.reads_secret,
                 });
-                sedimented_hypothesis = true;
             }
             if let Some(state) = self.runtime.resident_state(space_id) {
                 slot.text_memory_mut()
                     .prune_stale(&state.trace_bank, &state.horizon_map);
+            }
+            if should_sediment {
+                sedimented_hypothesis = slot.text_memory().by_id(record_id).is_some();
             }
         }
 

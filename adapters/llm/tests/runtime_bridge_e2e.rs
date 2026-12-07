@@ -2155,3 +2155,207 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
+    let tmp = fresh_temp_dir("h305_preserve_short_text_mem");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5252, &probe_refs, geom);
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+
+    let mut novel_q = vec![0.0_f32; dim];
+    for (i, x) in novel_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let (novel_res, _) = art.base_prior.residualize(&novel_q);
+    let simhash = liminika_llm::SimHashEncoder::from_projection(dim, &art.simhash_projection)
+        .expect("simhash");
+    let novel_sig = simhash.encode(&novel_res);
+
+    let mut child_topo = SpaceTopology::empty();
+    child_topo.port_count = 2;
+    child_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+    child_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    child_topo.recompute_masks();
+    child_topo.lane_count = 1;
+    child_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 24, 0);
+
+    let bp_child = AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1122_3344,
+                domain_tag: 0,
+                topology: build_default_llm_topology(),
+                bound_specs: default_host_bounds(),
+                resonance: default_host_resonance(),
+                page_locator: PageLocator {
+                    blueprint_rel: "root.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(0)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "child".to_string(),
+                parent: Some(0),
+                parent_port: 1,
+                role_flags: 0,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: novel_sig,
+                domain_tag: 0,
+                topology: child_topo,
+                bound_specs: default_host_bounds(),
+                resonance: default_host_resonance(),
+                page_locator: PageLocator {
+                    blueprint_rel: "child.lmnk".to_string(),
+                    state_rel: None,
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(1)),
+            },
+        ],
+        cross_links: Vec::new(),
+    };
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let domain_rt = DomainRuntime::new(
+        &bp_child,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("domain runtime");
+
+    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    llm_cache
+        .write_shared_cache("caches/root.lmnkc", &art)
+        .expect("write root cache");
+    llm_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("reg root");
+    llm_cache
+        .register_slot(ExecutorSlotId(1), "caches/child_corrupt.lmnkc")
+        .expect("reg child");
+    // Write a valid cache for child first so turn 1 succeeds, then corrupt it before turn 2.
+    llm_cache
+        .write_shared_cache("caches/child_corrupt.lmnkc", &art)
+        .expect("write child cache");
+
+    let mut runtime = PagedLlmRuntime::new(domain_rt, llm_cache);
+
+    // Turn 1: Sediment a live ShortTextMemory entry into resident root (SpaceId(0)).
+    let t1 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "live resident memory".to_string(),
+                pooled_q: novel_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1");
+    assert!(t1.sedimented_hypothesis);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .expect("root resident")
+            .text_memory()
+            .len(),
+        1
+    );
+
+    // Evict child slot and corrupt its backing `.lmnkc` so unfolding child during Turn 2 fails
+    // inside `step_domain_inner`.
+    assert!(runtime.llm_cache_mut().evict_slot(ExecutorSlotId(1)));
+    fs::write(cache_dir.join("caches/child_corrupt.lmnkc"), b"CORRUPTED")
+        .expect("corrupt child cache");
+
+    // Turn 2: Advance wall clock far enough (+21 days) that `preview_surviving_banks` predicts
+    // complete evaporation, yet `step_domain_inner` returns `Err` on child activation.
+    // Because `prepare_turn_features` filters read-only instead of mutating `ShortTextMemory`
+    // before `step_domain_inner`, root's existing `ShortTextMemory` MUST remain intact on Err.
+    let err = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "failing turn".to_string(),
+                pooled_q: novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin.saturating_add_sec(21 * 86_400),
+        )
+        .expect_err("corrupt child unfold must fail");
+    let _ = err;
+
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .expect("root stays resident")
+            .text_memory()
+            .len(),
+        1,
+        "failed step_domain_inner must not destructively wipe live ShortTextMemory"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

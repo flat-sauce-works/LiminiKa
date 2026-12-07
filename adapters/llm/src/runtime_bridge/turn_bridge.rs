@@ -4,9 +4,10 @@
 //! Internal helpers preparing per-turn LLM activation features, zero-override `KernelInput`
 //! packets, telemetry sources, and [`ExecutorSlotHook`] synchronization for [`super::PagedLlmRuntime`].
 
+use liminika_core::{HorizonMap, TraceBank};
 use liminika_host::{
-    ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource, SlotHookError, SlotHookErrorKind,
-    SpaceId,
+    ExecutorSlotHook, ExecutorSlotId, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostTelemetrySource,
+    SlotHookError, SlotHookErrorKind, SpaceId,
 };
 use liminika_kernel::{KernelInput, SpaceTopology};
 use liminika_liminal::{
@@ -18,6 +19,7 @@ use liminika_liminal::{
 
 use crate::bridge::{
     LlmTurnInput, PORT_ANCHOR, PORT_EGRESS, PORT_RESIDUAL, PORT_SECRET, PORT_USER_INPUT,
+    ShortTextMemory,
 };
 use crate::math::cosine_similarity;
 use crate::pooling::NullCalibrationEnvelope;
@@ -39,7 +41,11 @@ pub(super) struct PreparedTurnFeatures {
     pub(super) matched_memory_id: Option<u32>,
 }
 
-pub(super) fn prepare_turn_features(slot: &LlmSlot, input: &LlmTurnInput) -> PreparedTurnFeatures {
+pub(super) fn prepare_turn_features(
+    slot: &LlmSlot,
+    input: &LlmTurnInput,
+    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)>,
+) -> PreparedTurnFeatures {
     let artifact = slot.artifact();
     let (residual, residual_ratio) = artifact.base_prior.residualize(&input.pooled_q);
     let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
@@ -57,6 +63,13 @@ pub(super) fn prepare_turn_features(slot: &LlmSlot, input: &LlmTurnInput) -> Pre
     let mut best: Option<(u32, f32)> = None;
     if usable && !input.external_fault {
         for entry in slot.text_memory().iter() {
+            if let Some((preview_tb, preview_hm)) = preview_banks
+                && !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(
+                    entry.id, preview_tb, preview_hm,
+                )
+            {
+                continue;
+            }
             if !slot.sig_policy().accepts(locality_sig, entry.locality_sig) {
                 continue;
             }

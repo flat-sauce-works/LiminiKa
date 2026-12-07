@@ -470,11 +470,24 @@ mod tests {
             .is_empty()
         );
 
-        // 3. `src/tests.rs` is no longer unconditionally skipped as a test path.
-        assert!(!is_test_path(Path::new("crates/kernel/src/tests.rs")));
-        assert!(is_test_path(Path::new("crates/kernel/tests/unit.rs")));
+        // 3. `src/tests.rs` is not a test path, and external ancestor `.../tests/LiminiKa/` must
+        //    never cause repo production files to be skipped as test paths.
+        let fake_root = Path::new("/tmp/tests/LiminiKa");
+        assert!(!is_test_path(
+            fake_root,
+            &fake_root.join("crates/kernel/src/tests.rs")
+        ));
+        assert!(!is_test_path(
+            fake_root,
+            &fake_root.join("crates/kernel/src/lib.rs")
+        ));
+        assert!(is_test_path(
+            fake_root,
+            &fake_root.join("crates/kernel/tests/unit.rs")
+        ));
 
-        // 4. `adapters/llm/src/lib.rs` runtime feature gate normalization (`feature="runtime"`).
+        // 4. `adapters/llm/src/lib.rs` runtime feature gate normalization (`feature="runtime"`)
+        //    must not cross a completed prior statement (`;`).
         let ok_lib = concat!(
             "#[cfg(feature=\"runtime\")]\n",
             "pub mod runtime_bridge;\n",
@@ -487,6 +500,15 @@ mod tests {
             scan_adapter_lib_feature_gates(bad_lib, "adapters/llm/src/lib.rs").len(),
             2
         );
+        let crossed_lib = concat!(
+            "#[cfg(feature = \"runtime\")]\n",
+            "pub mod runtime_bridge;\n",
+            "pub use liminika_host as host;\n",
+        );
+        assert_eq!(
+            scan_adapter_lib_feature_gates(crossed_lib, "adapters/llm/src/lib.rs").len(),
+            1
+        );
 
         // 5. Missing `docs/architecture/ARCHITECTURE_MAP.md` fails closed.
         let missing_hits = check_architecture_map_freshness(Path::new(
@@ -494,5 +516,31 @@ mod tests {
         ));
         assert_eq!(missing_hits.len(), 1);
         assert!(missing_hits[0].contains("missing"));
+
+        // 6. `#[expect(clippy::...)]`, multi-item `#![allow(..., unsafe_code)]`, and multiline
+        //    attributes in `invariants.rs` are properly handled.
+        let expect_clippy = "#[expect(clippy::too_many_arguments)]\npub fn f() {}\n";
+        assert_eq!(
+            scan_disallowed_clippy_allow_in_source(expect_clippy, "crates/core/src/bad.rs").len(),
+            1
+        );
+        let multi_unsafe = "#![allow(dead_code, unsafe_code)]\npub fn f() {}\n";
+        assert!(
+            scan_ffi_boundary_source(multi_unsafe, "crates/ffi/src/lib.rs")
+                .iter()
+                .any(|v| v.contains("unsafe_code"))
+        );
+        let multiline_attr_const = concat!(
+            "/// Well-documented invariant constant.\n",
+            "/// .\n",
+            "#[cfg(\n",
+            "    all()\n",
+            ")]\n",
+            "pub const OK_CONST: u8 = 4;\n",
+        );
+        assert!(
+            scan_invariants_ledger_source(multiline_attr_const, "crates/kernel/src/invariants.rs")
+                .is_empty()
+        );
     }
 }

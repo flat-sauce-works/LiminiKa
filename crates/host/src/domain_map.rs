@@ -450,8 +450,8 @@ impl MapTelemetryIndex {
             self.live.top_tensions[len] = entry;
             self.live.active_tension_count = (len + 1) as u8;
         } else {
-            let mut min_idx = 0usize;
-            let mut min_score = tension_sort_key(self.live.top_tensions[0]);
+            let mut worst_idx = 0usize;
+            let mut worst = self.live.top_tensions[0];
             for (i, &cand) in self
                 .live
                 .top_tensions
@@ -460,16 +460,19 @@ impl MapTelemetryIndex {
                 .take(TELEMETRY_TOP_TENSION_CAP)
                 .skip(1)
             {
-                let s = tension_sort_key(cand);
-                if s < min_score {
-                    min_score = s;
-                    min_idx = i;
+                let cur_key = tension_sort_key(cand);
+                let worst_key = tension_sort_key(worst);
+                if cur_key < worst_key || (cur_key == worst_key && cand.space_id > worst.space_id) {
+                    worst = cand;
+                    worst_idx = i;
                 }
             }
-            if new_score <= min_score {
+            let worst_key = tension_sort_key(worst);
+            if new_score < worst_key || (new_score == worst_key && entry.space_id >= worst.space_id)
+            {
                 return;
             }
-            self.live.top_tensions[min_idx] = entry;
+            self.live.top_tensions[worst_idx] = entry;
         }
 
         let new_len = (self.live.active_tension_count as usize).min(TELEMETRY_TOP_TENSION_CAP);

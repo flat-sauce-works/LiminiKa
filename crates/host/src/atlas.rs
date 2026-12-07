@@ -1212,6 +1212,24 @@ impl DynamicSpaceTable {
         }
     }
 
+    /// Restores `id`'s pulse, step counter, and dirty flag verbatim (used when rolling back a
+    /// partially unfolded domain turn after a sibling/parent execution error).
+    #[inline]
+    pub(crate) fn restore_entry(
+        &mut self,
+        id: SpaceId,
+        pulse: BoundaryPulse,
+        step_count: u32,
+        dirty: bool,
+    ) {
+        let idx = id.index();
+        if idx < self.pulses.len() {
+            self.pulses[idx] = pulse;
+            self.step_counts[idx] = step_count;
+            self.dirty[idx] = dirty;
+        }
+    }
+
     /// Returns the RAM footprint of this mutable pulse table in bytes (`~69 B` / space).
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {

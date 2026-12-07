@@ -31,7 +31,7 @@ use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
 use crate::ensemble::{
     ActiveClauseMasks, EnsembleContext, EnsembleSelection, select_safe_ensemble,
 };
-use crate::imprint::{ContactLens, imprint_contacts};
+use crate::imprint::{ContactLens, imprint_contacts_scoped};
 use crate::invariants::{
     FOCAL_TIE_KEY_SHIFT, LOCALITY_SIG_BITS, MAX_LANES, MIN_INTER_TIMELESS_COUNT, MIN_SPLIT_LANES,
     NO_LANE_SELECTED, PAIR_OBSERVATION_COUNT, POD_SIZE_KERNEL_STATE, TOPOLOGY_FLAG_ALLOW_BYPASS,
@@ -820,10 +820,11 @@ pub fn step_kernel(
     // 3-Mode Seam Resolution.
     let mut budget = StepBudget::new(policy.step_budget_limit);
     let emitted_trace_view = EnergyTrace::new(emitted_residual_q7, 0);
-    let pool = imprint_contacts(
+    let pool = imprint_contacts_scoped(
         &policy.contact_lens,
         topology,
         &input.observations,
+        active_mask,
         emitted_trace_view,
         &mut budget,
     );
@@ -903,6 +904,7 @@ pub fn step_kernel(
                     && ((blocked_ports >> info.right_channel) & 1) != 0;
                 if l_blk || r_blk {
                     seams.primary_action_clearance = None;
+                    seams.action_clearances = 0;
                 }
             }
             if let Some(ref com) = seams.primary_commit_clearance {
@@ -913,6 +915,7 @@ pub fn step_kernel(
                     && ((blocked_ports >> info.right_channel) & 1) != 0;
                 if l_blk || r_blk {
                     seams.primary_commit_clearance = None;
+                    seams.commit_clearances = 0;
                 }
             }
         }
@@ -1809,5 +1812,104 @@ mod tests {
             bucket.tie_sig = tie_sig;
             assert_eq!(bucket.fold(&obs), expected);
         }
+    }
+
+    #[test]
+    fn out_of_scope_observations_never_imprint_or_mint_clearances() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 16, 0);
+        topo.lanes[1] = LaneSpec::new((1 << 1) | (1 << 2), 1 << 1, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        // Scope covers ONLY Port 0; Ports 1 and 2 are out-of-scope despite high-confidence
+        // observations and untrusted taint placed in `input.observations[1..=2]`.
+        input.scope = ScopeFrame::new(1 << 0, 1 << 0, 0, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 120;
+        input.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+        input.observations[1].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[2].lacuna_code = Lacuna::Interior.code();
+        input.observations[2].confidence_q7 = 120;
+        input.observations[2].locality_sig = 0xAA_BB_CC_DD;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(dec.seams.link_count, 0);
+        assert_eq!(dec.seams.action_clearances, 0);
+        assert_eq!(dec.seams.commit_clearances, 0);
+        assert!(dec.action_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+        assert_eq!(dec.seams.port_verified_energy_q7[1], 0);
+        assert_eq!(dec.seams.port_verified_energy_q7[2], 0);
+        assert_eq!(dec.pulse.primary_lane, 0);
+        assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
+    }
+
+    #[test]
+    fn blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse() {
+        use liminika_liminal::{
+            POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, RESTRICT_LOCAL_ONLY,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 24, 0);
+        topo.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 0, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        // Port 0 (`LOCAL_ONLY`) and Port 1 (`EGRESS_SINK`) both active & observed.
+        // Lane 1 is dropped by egress confinement (blocked_ports = 1 << 1), while Lane 0 stays
+        // feasible so `turn_revoked == false` yet `blocked_ports != 0`.
+        input.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 1, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0x11_22_33_44;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 100;
+        input.observations[1].locality_sig = 0x11_22_33_44;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert!(!dec.turn_taint_vetoed);
+        assert_ne!(dec.ensemble.drop_res.egress_blocked_mask & (1 << 1), 0);
+        assert!(dec.action_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+        assert_eq!(dec.seams.action_clearances, 0);
+        assert_eq!(dec.seams.commit_clearances, 0);
+        assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
     }
 }

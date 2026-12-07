@@ -282,39 +282,60 @@ fn iter_attributes(code_only: &str) -> Vec<(usize, bool, String)> {
     out
 }
 
-fn attr_allows_clippy(compact_attr: &str) -> bool {
+fn attr_has_lint_in_directives(
+    compact_attr: &str,
+    directives: &[&str],
+    predicate: impl Fn(&str) -> bool,
+) -> bool {
     let bytes = compact_attr.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = compact_attr[pos..].find("allow(") {
-        let start = pos + rel;
-        let preceded_by_ident = start > 0 && is_ident_cont(bytes[start - 1]);
-        if !preceded_by_ident {
-            let mut depth = 0isize;
-            let mut k = start + "allow".len();
-            let group_start = k;
-            while k < bytes.len() {
-                if bytes[k] == b'(' {
-                    depth += 1;
-                } else if bytes[k] == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        let inner = &compact_attr[group_start..=k];
-                        if inner.contains("clippy::") {
-                            return true;
+    for &kw in directives {
+        let mut pos = 0usize;
+        while let Some(rel) = compact_attr[pos..].find(kw) {
+            let start = pos + rel;
+            let preceded_by_ident = start > 0 && is_ident_cont(bytes[start - 1]);
+            if !preceded_by_ident {
+                let mut depth = 0isize;
+                let mut k = start + kw.len() - 1;
+                let group_start = k;
+                while k < bytes.len() {
+                    if bytes[k] == b'(' {
+                        depth += 1;
+                    } else if bytes[k] == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            let inner = &compact_attr[group_start + 1..k];
+                            if predicate(inner) {
+                                return true;
+                            }
+                            break;
                         }
-                        break;
                     }
+                    k += 1;
                 }
-                k += 1;
             }
+            pos = start + kw.len();
         }
-        pos = start + "allow(".len();
     }
     false
 }
 
-/// Rejects any `#[allow(clippy::...)]`, `#![allow(clippy::...)]`, or `cfg_attr(..., allow(clippy::...))`
-/// in non-test source across all workspace crates and `eval/candle_eval/`.
+fn attr_allows_clippy(compact_attr: &str) -> bool {
+    attr_has_lint_in_directives(compact_attr, &["allow(", "expect("], |inner| {
+        inner.contains("clippy::")
+    })
+}
+
+fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
+    attr_has_lint_in_directives(compact_attr, &["allow(", "expect("], |inner| {
+        inner
+            .split(',')
+            .any(|item| item == "unsafe_code" || item.ends_with("::unsafe_code"))
+    })
+}
+
+/// Rejects any `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, `#![allow(clippy::...)]`, or
+/// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates and
+/// `eval/candle_eval/`.
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
@@ -322,7 +343,8 @@ pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) 
         if attr_allows_clippy(&compact) {
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
-                "Clippy allow gate: {rel_path}:{lineno}: `allow(clippy::...)` is forbidden"
+                "Clippy allow gate: {rel_path}:{lineno}: `allow(clippy::...)` / \
+                 `expect(clippy::...)` is forbidden"
             ));
         }
     }
@@ -352,11 +374,12 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
     }
 
     for (offset, is_inner, compact) in iter_attributes(&code_only) {
-        if is_inner && compact.contains("allow(unsafe_code)") {
+        if is_inner && attr_allows_unsafe_code(&compact) {
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
-                "FFI boundary gate: {rel_path}:{lineno}: crate-wide `#![allow(unsafe_code)]` is \
-                 forbidden (scope `#[allow(unsafe_code)]` to audited boundary items)"
+                "FFI boundary gate: {rel_path}:{lineno}: crate-wide `#![allow(unsafe_code)]` / \
+                 `#![expect(unsafe_code)]` is forbidden (scope `#[allow(unsafe_code)]` to audited \
+                 boundary items)"
             ));
         }
     }
@@ -692,14 +715,29 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
         let lineno = line_number_at(&code_no_attrs, offset);
         let mut has_doc = false;
         let mut back = lineno - 1;
+        let mut in_multiline_attr = false;
         while back > 0 {
             back -= 1;
             let prev = all_lines.get(back).copied().unwrap_or("").trim();
+            if in_multiline_attr {
+                if prev.starts_with("#[") {
+                    in_multiline_attr = false;
+                }
+                continue;
+            }
             if prev.starts_with("#[") {
                 continue;
             }
-            if prev.starts_with("///") && prev.trim_start_matches('/').trim().len() >= 4 {
-                has_doc = true;
+            if prev.ends_with(']') && !prev.starts_with("///") && !prev.starts_with("//") {
+                in_multiline_attr = true;
+                continue;
+            }
+            if prev.starts_with("///") {
+                if prev.trim_start_matches('/').trim().len() >= 4 {
+                    has_doc = true;
+                    break;
+                }
+                continue;
             }
             break;
         }
@@ -952,7 +990,7 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 }
             }
 
-            if is_test_path(&rs_file) {
+            if is_test_path(repo_root, &rs_file) {
                 continue;
             }
 
@@ -1014,7 +1052,7 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
     let eval_src_dir = repo_root.join("eval/candle_eval/src");
     if eval_src_dir.is_dir() {
         for rs_file in walk_rs_files(&eval_src_dir) {
-            if is_test_path(&rs_file) {
+            if is_test_path(repo_root, &rs_file) {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);

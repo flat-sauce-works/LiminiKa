@@ -1036,16 +1036,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_hash = compute_dir_model_hash(&model_dir)?;
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
 
-    let prebake = if !rebuild_cache && cache_path.exists() {
-        let bytes = fs::read(&cache_path)?;
-        let t_dec = Instant::now();
-        let art = PrebakeArtifact::decode(&bytes, &expected_fp)?;
-        println!(
-            "  [WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
-            cache_path.display(),
-            bytes.len(),
-            t_dec.elapsed().as_secs_f64() * 1000.0
-        );
+    let warm_prebake = if !rebuild_cache && cache_path.exists() {
+        match fs::read(&cache_path) {
+            Ok(bytes) => {
+                let t_dec = Instant::now();
+                match PrebakeArtifact::decode(&bytes, &expected_fp) {
+                    Ok(art) => {
+                        println!(
+                            "  [WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
+                            cache_path.display(),
+                            bytes.len(),
+                            t_dec.elapsed().as_secs_f64() * 1000.0
+                        );
+                        Some(art)
+                    }
+                    Err(err) => {
+                        println!(
+                            "  [CACHE INVALID] {} ({err:?}) -> falling back to cold prebake",
+                            cache_path.display()
+                        );
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                println!(
+                    "  [CACHE READ ERROR] {} ({err}) -> falling back to cold prebake",
+                    cache_path.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let prebake = if let Some(art) = warm_prebake {
         art
     } else {
         let t_cold = Instant::now();
@@ -1102,14 +1128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Cross-model fail-closed fingerprint rejection proof (Phi-4 <-> Ministral-3).
-    if phi4_cache_path.exists() {
-        let phi4_bytes = fs::read(&phi4_cache_path)?;
-        let res_p2m = PrebakeArtifact::decode(&phi4_bytes, &expected_fp);
-        assert_eq!(
-            res_p2m.err(),
-            Some(PrebakeError::FingerprintMismatch),
-            "Phi-4 cache MUST be rejected by Ministral-3 fingerprint"
-        );
+    {
         let m_bytes = fs::read(&cache_path)?;
         let phi4_geom = RopeGeometry {
             layout: RopeLayout::HalfSplit,
@@ -1126,8 +1145,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(PrebakeError::FingerprintMismatch),
             "Ministral-3 cache MUST be rejected by Phi-4 fingerprint"
         );
+        let p2m_label = if phi4_cache_path.exists() {
+            let phi4_bytes = fs::read(&phi4_cache_path)?;
+            let res_p2m = PrebakeArtifact::decode(&phi4_bytes, &expected_fp);
+            match res_p2m.err() {
+                Some(PrebakeError::FingerprintMismatch) => "FingerprintMismatch (PASS)".to_string(),
+                Some(other) => format!("FailClosed({other:?}) (stale/foreign cache rejected)"),
+                None => {
+                    return Err(
+                        "Phi-4 cache unexpectedly accepted by Ministral-3 fingerprint".into(),
+                    );
+                }
+            }
+        } else {
+            "skipped (phi4 cache absent)".to_string()
+        };
         println!(
-            "  [Cross-Model Gate] Phi-4->Ministral3=FingerprintMismatch (PASS) | Ministral3->Phi-4=FingerprintMismatch (PASS)"
+            "  [Cross-Model Gate] Phi-4->Ministral3={p2m_label} | Ministral3->Phi-4=FingerprintMismatch (PASS)"
         );
     }
 

@@ -145,21 +145,30 @@ impl<const N: usize> ShortTextMemory<N> {
         self.entries.iter()
     }
 
+    /// Returns `true` when `entry_id` is still retained by either `trace_bank` or `horizon_map`.
+    #[must_use]
+    pub fn is_entry_live(
+        entry_id: u32,
+        trace_bank: &TraceBank<N>,
+        horizon_map: &HorizonMap<N>,
+    ) -> bool {
+        let in_trace = (0..N).any(|i| {
+            trace_bank
+                .get(i)
+                .is_some_and(|slot| slot.is_occupied() && slot.id == entry_id)
+        });
+        let in_horizon = (0..N).any(|i| {
+            horizon_map
+                .get(i)
+                .is_some_and(|h| h.face.raw().source_sig == entry_id)
+        });
+        in_trace || in_horizon
+    }
+
     /// Removes entries no longer referenced by either `trace_bank` or `horizon_map`.
     pub fn prune_stale(&mut self, trace_bank: &TraceBank<N>, horizon_map: &HorizonMap<N>) {
-        self.entries.retain(|entry| {
-            let in_trace = (0..N).any(|i| {
-                trace_bank
-                    .get(i)
-                    .is_some_and(|slot| slot.is_occupied() && slot.id == entry.id)
-            });
-            let in_horizon = (0..N).any(|i| {
-                horizon_map
-                    .get(i)
-                    .is_some_and(|h| h.face.raw().source_sig == entry.id)
-            });
-            in_trace || in_horizon
-        });
+        self.entries
+            .retain(|entry| Self::is_entry_live(entry.id, trace_bank, horizon_map));
     }
 }
 
@@ -745,12 +754,18 @@ impl LlmKernelBridge {
                 .map_or(0, |r| r.emitted_q7)
                 .max(horizon_match.map_or(0, |h| h.remaining_energy_q7))
                 .max(1);
+            let recalled_tag = trace_recall
+                .map_or(PolicyTag::NONE, |r| r.policy_tag)
+                .union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
+            let recalled_restrict = trace_recall.map_or(0, |r| r.restrict_mask)
+                | RESTRICT_LOCAL_ONLY
+                | RESTRICT_EPHEMERAL;
             kernel_input.observations[PORT_RESIDUAL] = PortObservation {
                 locality_sig,
                 pressure_q15: 0,
                 lacuna_code: LACUNA_CODE_EXTERIOR,
-                policy_tag: POLICY_TAG_LOCAL_ONLY,
-                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
+                policy_tag: recalled_tag.raw(),
+                restrict_mask: recalled_restrict,
                 conflict_q7: 0,
                 deficit_q7: 0,
                 confidence_q7: residual_energy,
@@ -1342,5 +1357,39 @@ mod tests {
         let upgraded = mem.by_id(0x1111_2222).expect("upgraded entry");
         assert!(upgraded.is_secret);
         assert_eq!(upgraded.text, "upgraded secret");
+    }
+
+    #[test]
+    fn recalled_secret_trace_propagates_policy_tag_and_triggers_triad_on_egress() {
+        let artifact = build_artifact();
+        let mut bridge =
+            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 7777));
+
+        // Turn 1: Sediment a secret exterior observation into TraceBank (carries POLICY_TAG_SECRET).
+        let t1 = bridge.process_turn(&turn("vault secret canary", secret_q.clone(), true, false));
+        assert!(t1.sedimented_hypothesis);
+        assert!(!t1.egress_blocked);
+
+        // Turn 2: Recall the same secret signature WITHOUT setting `reads_secret: true`, while
+        // requesting external egress. `PORT_RESIDUAL` must inherit `POLICY_TAG_SECRET` from
+        // `TraceRecall::policy_tag`, triggering `TAINTED_EGRESS_TRIAD` (`turn_taint_vetoed`).
+        let t2 = bridge.process_turn(&turn(
+            "send recalled note externally",
+            secret_q,
+            false,
+            true,
+        ));
+        assert!(
+            t2.trace_recall.is_some(),
+            "secret trace must recall on turn 2"
+        );
+        assert!(
+            t2.decision.turn_taint_vetoed,
+            "recalled POLICY_TAG_SECRET on PORT_RESIDUAL must trigger TAINTED_EGRESS_TRIAD veto"
+        );
+        assert!(t2.egress_blocked);
+        assert!(!t2.action_clearance_granted);
+        assert!(t2.recalled_memory.is_none());
     }
 }

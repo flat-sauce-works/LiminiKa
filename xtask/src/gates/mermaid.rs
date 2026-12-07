@@ -27,7 +27,7 @@ pub fn format_hotspots(repo_root: &Path) -> String {
             continue;
         }
         for rs_file in walk_rs_files(&src_dir) {
-            if is_test_path(&rs_file) {
+            if is_test_path(repo_root, &rs_file) {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
@@ -148,7 +148,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         let mut prod_loc = 0usize;
         if src_dir.is_dir() {
             for rs_file in walk_rs_files(&src_dir) {
-                if is_test_path(&rs_file) {
+                if is_test_path(repo_root, &rs_file) {
                     continue;
                 }
                 let raw = fs::read_to_string(&rs_file).unwrap_or_default();
