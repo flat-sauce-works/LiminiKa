@@ -10,6 +10,10 @@ updates:
     target-branch: "develop"
     schedule:
       interval: "monthly"
+      time: "09:00"
+      timezone: "Asia/Tokyo"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 1
     commit-message:
       prefix: "ci(deps)"
@@ -17,3 +21,8 @@ updates:
       github-actions:
         patterns:
           - "*"
+    # dtolnay/rust-toolchain does not publish SemVer tags, and commits on non-master
+    # branches (e.g., `stable`) are subject to upstream force-push and GC. Maintain
+    # its `master` history SHA manually during periodic verifier maintenance.
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
