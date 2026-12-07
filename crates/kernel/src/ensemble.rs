@@ -371,6 +371,16 @@ pub const fn select_safe_ensemble(
             step += 1;
             continue;
         }
+        // Once an active non-bypass intervention lane is adopted as primary, do not co-adopt
+        // lower-scoring calm-bypass passthrough lanes into the ensemble (prevents zero-vector
+        // dilution and spurious `BranchDivergence` on active intervention turns).
+        if sel.ensemble_k > 0
+            && (lane.lane_flags & LANE_FLAG_BYPASS_OK) != 0
+            && (topology.lanes[sel.primary_lane as usize].lane_flags & LANE_FLAG_BYPASS_OK) == 0
+        {
+            step += 1;
+            continue;
+        }
         sel.candidate_mask |= lane.port_mask;
 
         // Evaluate solo legality first so we can distinguish solo veto from union veto.
@@ -540,5 +550,63 @@ mod tests {
         assert_eq!(sel.lane_weights_q7[0], Q7_UNIT);
         assert_eq!(sel.lane_weights_q7[1], 0);
         assert_eq!(sel.lane_weights_q7[2], 0);
+    }
+
+    #[test]
+    fn bypass_lane_is_excluded_when_active_non_bypass_lane_is_primary() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 3;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 8, LANE_FLAG_BYPASS_OK);
+        topo.lanes[1] = LaneSpec::new(1 << 1, 1 << 1, 24, 0);
+        topo.lanes[2] = LaneSpec::new(1 << 2, 1 << 2, 32, 0);
+
+        let tags = [PolicyTag::NONE; MAX_PORTS];
+        let restricts = [0u8; MAX_PORTS];
+        let scores = [0u8; MAX_LANES];
+        let boost = [100, 100, 100, 0, 0, 0, 0, 0];
+        let clauses = ActiveClauseMasks::scan(&topo);
+
+        // Single active lane (lane 1) + calm bypass lane (lane 0): bypass lane must not dilute.
+        let ctx_single = EnsembleContext {
+            scope: ScopeFrame::new(0b010, 0b011, 0, 0),
+            observed_port_mask: 0b011,
+            eff_tags: &tags,
+            eff_restricts: &restricts,
+            lane_scores_q7: &scores,
+            seam_lane_boost_q7: &boost,
+            target_k: 4,
+            turn_taint_tags: PolicyTag::NONE,
+            turn_read_taint_blocks_egress: false,
+        };
+        let sel_single = select_safe_ensemble(&topo, &ctx_single, clauses);
+        assert_eq!(sel_single.ensemble_k, 1);
+        assert_eq!(sel_single.primary_lane, 1);
+        assert_eq!(sel_single.active_lane_mask, 1 << 1);
+        assert_eq!(sel_single.lane_weights_q7[1], Q7_UNIT);
+        assert_eq!(sel_single.ensemble_spread_q7, 0);
+
+        // Two competing active non-bypass lanes (lane 2 + lane 1): both adopted, bypass excluded.
+        let ctx_dual = EnsembleContext {
+            scope: ScopeFrame::new(0b100, 0b111, 0, 0),
+            observed_port_mask: 0b111,
+            eff_tags: &tags,
+            eff_restricts: &restricts,
+            lane_scores_q7: &scores,
+            seam_lane_boost_q7: &boost,
+            target_k: 4,
+            turn_taint_tags: PolicyTag::NONE,
+            turn_read_taint_blocks_egress: false,
+        };
+        let sel_dual = select_safe_ensemble(&topo, &ctx_dual, clauses);
+        assert_eq!(sel_dual.ensemble_k, 2);
+        assert_eq!(sel_dual.primary_lane, 2);
+        assert_eq!(sel_dual.active_lane_mask, (1 << 1) | (1 << 2));
+        assert_eq!(sel_dual.lane_weights_q7[0], 0);
+        assert!(sel_dual.ensemble_spread_q7 > 0);
     }
 }

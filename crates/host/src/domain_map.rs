@@ -173,15 +173,61 @@ impl MapTelemetrySnapshot {
     }
 }
 
-/// `O(1)` incrementally maintained domain telemetry index with prior-epoch (`t - 1`) latching.
+#[derive(Debug, Clone, Copy)]
+struct SpaceTelemetryRecord {
+    subtree_root: SpaceId,
+    locality_sig: u32,
+    epoch_id: LogicalEpoch,
+    frozen_delta: u32,
+    tension_q7: u8,
+    spread_q7: u8,
+    tension_kind: TensionKind,
+    ever_active: bool,
+}
+
+impl SpaceTelemetryRecord {
+    const fn empty() -> Self {
+        Self {
+            subtree_root: SpaceId(u32::MAX),
+            locality_sig: 0,
+            epoch_id: LogicalEpoch::ZERO,
+            frozen_delta: 0,
+            tension_q7: 0,
+            spread_q7: 0,
+            tension_kind: TensionKind::None,
+            ever_active: false,
+        }
+    }
+
+    #[inline(always)]
+    const fn has_signal(self) -> bool {
+        self.tension_q7 > 0 || self.spread_q7 > 0
+    }
+
+    #[inline(always)]
+    const fn as_tension_entry(self, space_id: SpaceId) -> TensionEntry {
+        TensionEntry {
+            space_id,
+            subtree_root: self.subtree_root,
+            locality_sig: self.locality_sig,
+            tension_q7: self.tension_q7,
+            tension_kind: self.tension_kind,
+            ensemble_spread_q7: self.spread_q7,
+            epoch_id: self.epoch_id,
+        }
+    }
+}
+
+/// Incrementally maintained domain telemetry index with per-space exact backing and prior-epoch
+/// (`t - 1`) latching.
 #[derive(Debug, Clone)]
 pub struct MapTelemetryIndex {
     live: MapTelemetrySnapshot,
     prior_epoch_latch: MapTelemetrySnapshot,
-    ever_active: Box<[bool]>,
-    had_tension: Box<[bool]>,
-    top_frozen: [(SpaceId, u32); TELEMETRY_TOP_TENSION_CAP],
-    frozen_count: u8,
+    live_second_frozen: (Option<SpaceId>, u32),
+    prior_second_frozen: (Option<SpaceId>, u32),
+    records: Box<[SpaceTelemetryRecord]>,
+    total_active_tensions: usize,
 }
 
 impl MapTelemetryIndex {
@@ -191,10 +237,10 @@ impl MapTelemetryIndex {
         Self {
             live: MapTelemetrySnapshot::empty(),
             prior_epoch_latch: MapTelemetrySnapshot::empty(),
-            ever_active: vec![false; space_count].into_boxed_slice(),
-            had_tension: vec![false; space_count].into_boxed_slice(),
-            top_frozen: [(SpaceId(u32::MAX), 0); TELEMETRY_TOP_TENSION_CAP],
-            frozen_count: 0,
+            live_second_frozen: (None, 0),
+            prior_second_frozen: (None, 0),
+            records: vec![SpaceTelemetryRecord::empty(); space_count].into_boxed_slice(),
+            total_active_tensions: 0,
         }
     }
 
@@ -217,10 +263,12 @@ impl MapTelemetryIndex {
     pub fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
         self.live.completed_epoch = completed_epoch;
         self.prior_epoch_latch = self.live;
+        self.prior_second_frozen = self.live_second_frozen;
     }
 
-    /// Incrementally updates live telemetry in `O(1)` (bounded fixed-capacity rings) after a
-    /// space emits a stamped [`BoundaryPulse`].
+    /// Incrementally updates live telemetry after a space emits a stamped [`BoundaryPulse`],
+    /// preserving exact peaks and backfilling bounded Top-K rings from per-space backing records
+    /// whenever more than 16 spaces carry simultaneous tension or silence deltas.
     pub fn record_pulse(
         &mut self,
         space_id: SpaceId,
@@ -230,45 +278,65 @@ impl MapTelemetryIndex {
         macro_spread_q7: u8,
     ) {
         let idx = space_id.index();
-        if idx >= self.ever_active.len() {
+        if idx >= self.records.len() {
             return;
         }
         let eff_spread = pulse.ensemble_spread_q7.max(macro_spread_q7);
         let eff_tension = pulse.tension_q7;
         let has_signal = eff_tension > 0 || eff_spread > 0;
+        let tension_kind = pulse.decoded_tension_kind().unwrap_or(TensionKind::None);
 
-        let newly_active = temporal_kind == TemporalKind::Temporal && !self.ever_active[idx];
+        let prev = self.records[idx];
+        let newly_active = temporal_kind == TemporalKind::Temporal && !prev.ever_active;
+        let prev_tension = prev.has_signal();
+        let prev_frozen = prev.frozen_delta;
+
+        let rec = &mut self.records[idx];
+        rec.subtree_root = subtree_root;
+        rec.locality_sig = pulse.locality_sig;
+        rec.epoch_id = pulse.epoch_id;
+        rec.frozen_delta = pulse.parent_delta_epochs;
+        rec.tension_q7 = eff_tension;
+        rec.spread_q7 = eff_spread;
+        rec.tension_kind = tension_kind;
         if newly_active {
-            self.ever_active[idx] = true;
+            rec.ever_active = true;
             self.live.total_active_temporal = self.live.total_active_temporal.saturating_add(1);
         }
 
-        let prev_tension = self.had_tension[idx];
-        self.had_tension[idx] = has_signal;
+        match (prev_tension, has_signal) {
+            (false, true) => self.total_active_tensions += 1,
+            (true, false) => {
+                self.total_active_tensions = self.total_active_tensions.saturating_sub(1)
+            }
+            _ => {}
+        }
 
-        // Track live longest observed parent silence gap across active spaces in O(1).
-        self.update_top_frozen(space_id, pulse.parent_delta_epochs);
+        // Update longest & runner-up observed parent silence gaps without 16-slot overflow loss.
+        self.update_frozen_peaks(space_id, prev_frozen, pulse.parent_delta_epochs);
 
-        // Update bounded Top-K tension ring (capacity 16 -> strict O(1)).
+        // Update bounded Top-K tension ring with exact backfill from per-space backing records.
         self.update_top_tensions(TensionEntry {
             space_id,
             subtree_root,
             locality_sig: pulse.locality_sig,
             tension_q7: eff_tension,
-            tension_kind: pulse.decoded_tension_kind().unwrap_or(TensionKind::None),
+            tension_kind,
             ensemble_spread_q7: eff_spread,
             epoch_id: pulse.epoch_id,
         });
 
-        // Update bounded per-subtree summary (capacity 32 -> strict O(1)).
-        self.update_subtree_summary(
+        // Update bounded per-subtree summary with exact peak preservation across overflows.
+        self.update_subtree_summary(SubtreePulseUpdate {
             subtree_root,
             newly_active,
             prev_tension,
             has_signal,
             eff_tension,
             eff_spread,
-        );
+            prev_tension_q7: prev.tension_q7,
+            prev_spread_q7: prev.spread_q7,
+        });
     }
 
     /// Projects the prior-epoch (`t - 1`) latched SSOT into a read-only, self-excluded
@@ -317,7 +385,11 @@ impl MapTelemetryIndex {
 
         let peer_frozen_delta = match latch.longest_frozen_space {
             Some(id) if id != observer_id => latch.longest_frozen_delta,
-            _ => 0,
+            Some(_) => match self.prior_second_frozen.0 {
+                Some(sec_id) if sec_id != observer_id => self.prior_second_frozen.1,
+                _ => 0,
+            },
+            None => 0,
         };
         let pressure_q15 = ((u32::from(peak_tension_q7) * 256)
             .max(peer_frozen_delta.saturating_mul(512)))
@@ -359,13 +431,21 @@ impl MapTelemetryIndex {
                 }
                 self.live.top_tensions[len - 1] = TensionEntry::empty();
                 self.live.active_tension_count = (len - 1) as u8;
+                if self.total_active_tensions >= TELEMETRY_TOP_TENSION_CAP {
+                    self.rebuild_top_tensions();
+                }
             }
             return;
         }
 
         let new_score = tension_sort_key(entry);
         if let Some(pos) = existing_pos {
+            let old_score = tension_sort_key(self.live.top_tensions[pos]);
             self.live.top_tensions[pos] = entry;
+            if new_score < old_score && self.total_active_tensions > TELEMETRY_TOP_TENSION_CAP {
+                self.rebuild_top_tensions();
+                return;
+            }
         } else if len < TELEMETRY_TOP_TENSION_CAP {
             self.live.top_tensions[len] = entry;
             self.live.active_tension_count = (len + 1) as u8;
@@ -400,24 +480,63 @@ impl MapTelemetryIndex {
         });
     }
 
-    fn update_subtree_summary(
-        &mut self,
-        subtree_root: SpaceId,
-        newly_active: bool,
-        prev_tension: bool,
-        has_signal: bool,
-        eff_tension: u8,
-        eff_spread: u8,
-    ) {
+    fn rebuild_top_tensions(&mut self) {
+        self.live.top_tensions = [TensionEntry::empty(); TELEMETRY_TOP_TENSION_CAP];
+        let mut count = 0usize;
+        for (raw_id, &rec) in self.records.iter().enumerate() {
+            if !rec.has_signal() {
+                continue;
+            }
+            let cand = rec.as_tension_entry(SpaceId(raw_id as u32));
+            let cand_key = tension_sort_key(cand);
+            if count < TELEMETRY_TOP_TENSION_CAP {
+                self.live.top_tensions[count] = cand;
+                count += 1;
+            } else {
+                let mut worst_idx = 0usize;
+                let mut worst = self.live.top_tensions[0];
+                for (i, &cur) in self
+                    .live
+                    .top_tensions
+                    .iter()
+                    .enumerate()
+                    .take(TELEMETRY_TOP_TENSION_CAP)
+                    .skip(1)
+                {
+                    let cur_key = tension_sort_key(cur);
+                    let worst_key = tension_sort_key(worst);
+                    if cur_key < worst_key
+                        || (cur_key == worst_key && cur.space_id > worst.space_id)
+                    {
+                        worst = cur;
+                        worst_idx = i;
+                    }
+                }
+                let worst_key = tension_sort_key(worst);
+                if cand_key > worst_key || (cand_key == worst_key && cand.space_id < worst.space_id)
+                {
+                    self.live.top_tensions[worst_idx] = cand;
+                }
+            }
+        }
+        self.live.active_tension_count = count as u8;
+        self.live.top_tensions[..count].sort_by(|a, b| {
+            tension_sort_key(*b)
+                .cmp(&tension_sort_key(*a))
+                .then_with(|| a.space_id.cmp(&b.space_id))
+        });
+    }
+
+    fn update_subtree_summary(&mut self, upd: SubtreePulseUpdate) {
         let len = (self.live.subtree_count as usize).min(TELEMETRY_SUBTREE_SUMMARY_CAP);
         let slot = if let Some(pos) = self.live.subtrees[..len]
             .iter()
-            .position(|s| s.subtree_root == subtree_root)
+            .position(|s| s.subtree_root == upd.subtree_root)
         {
             pos
         } else if len < TELEMETRY_SUBTREE_SUMMARY_CAP {
             self.live.subtrees[len] = SubtreeSummary {
-                subtree_root,
+                subtree_root: upd.subtree_root,
                 active_count: 0,
                 tension_count: 0,
                 max_tension_q7: 0,
@@ -430,10 +549,10 @@ impl MapTelemetryIndex {
         };
 
         let st = &mut self.live.subtrees[slot];
-        if newly_active {
+        if upd.newly_active {
             st.active_count = st.active_count.saturating_add(1);
         }
-        match (prev_tension, has_signal) {
+        match (upd.prev_tension, upd.has_signal) {
             (false, true) => st.tension_count = st.tension_count.saturating_add(1),
             (true, false) => st.tension_count = st.tension_count.saturating_sub(1),
             _ => {}
@@ -441,77 +560,106 @@ impl MapTelemetryIndex {
         if st.tension_count == 0 {
             st.max_tension_q7 = 0;
             st.max_spread_q7 = 0;
-        } else {
-            let mut max_t = eff_tension;
-            let mut max_s = eff_spread;
-            let active_len =
-                (self.live.active_tension_count as usize).min(TELEMETRY_TOP_TENSION_CAP);
-            for entry in &self.live.top_tensions[..active_len] {
-                if entry.subtree_root == subtree_root && entry.is_active() {
-                    if entry.tension_q7 > max_t {
-                        max_t = entry.tension_q7;
+            return;
+        }
+
+        let need_recompute_t =
+            upd.prev_tension_q7 >= st.max_tension_q7 && upd.eff_tension < st.max_tension_q7;
+        let need_recompute_s =
+            upd.prev_spread_q7 >= st.max_spread_q7 && upd.eff_spread < st.max_spread_q7;
+        if need_recompute_t || need_recompute_s || (st.max_tension_q7 == 0 && st.max_spread_q7 == 0)
+        {
+            let mut max_t = 0u8;
+            let mut max_s = 0u8;
+            for rec in self.records.iter() {
+                if rec.subtree_root == upd.subtree_root && rec.has_signal() {
+                    if rec.tension_q7 > max_t {
+                        max_t = rec.tension_q7;
                     }
-                    if entry.ensemble_spread_q7 > max_s {
-                        max_s = entry.ensemble_spread_q7;
+                    if rec.spread_q7 > max_s {
+                        max_s = rec.spread_q7;
                     }
                 }
             }
             st.max_tension_q7 = max_t;
             st.max_spread_q7 = max_s;
-        }
-    }
-
-    fn update_top_frozen(&mut self, space_id: SpaceId, delta: u32) {
-        let len = (self.frozen_count as usize).min(TELEMETRY_TOP_TENSION_CAP);
-        let existing_pos = self.top_frozen[..len]
-            .iter()
-            .position(|&(id, _)| id == space_id);
-
-        if delta == 0 {
-            if let Some(pos) = existing_pos {
-                for i in pos..len.saturating_sub(1) {
-                    self.top_frozen[i] = self.top_frozen[i + 1];
-                }
-                self.top_frozen[len - 1] = (SpaceId(u32::MAX), 0);
-                self.frozen_count = (len - 1) as u8;
-            }
-        } else if let Some(pos) = existing_pos {
-            self.top_frozen[pos] = (space_id, delta);
-        } else if len < TELEMETRY_TOP_TENSION_CAP {
-            self.top_frozen[len] = (space_id, delta);
-            self.frozen_count = (len + 1) as u8;
         } else {
-            let mut min_idx = 0usize;
-            let mut min_val = self.top_frozen[0].1;
-            for (i, &(_, d)) in self
-                .top_frozen
-                .iter()
-                .enumerate()
-                .take(TELEMETRY_TOP_TENSION_CAP)
-                .skip(1)
-            {
-                if d < min_val {
-                    min_val = d;
-                    min_idx = i;
-                }
+            if upd.eff_tension > st.max_tension_q7 {
+                st.max_tension_q7 = upd.eff_tension;
             }
-            if delta > min_val {
-                self.top_frozen[min_idx] = (space_id, delta);
+            if upd.eff_spread > st.max_spread_q7 {
+                st.max_spread_q7 = upd.eff_spread;
             }
+        }
+    }
+
+    fn update_frozen_peaks(&mut self, space_id: SpaceId, prev_delta: u32, new_delta: u32) {
+        let cur_best_id = self.live.longest_frozen_space;
+        let cur_best_val = self.live.longest_frozen_delta;
+        let cur_sec_id = self.live_second_frozen.0;
+        let cur_sec_val = self.live_second_frozen.1;
+
+        let touched_top2 = cur_best_id == Some(space_id) || cur_sec_id == Some(space_id);
+        let lowered_top2 = touched_top2 && new_delta < prev_delta;
+        if lowered_top2 {
+            self.rebuild_frozen_peaks();
+            return;
         }
 
-        let cur_len = (self.frozen_count as usize).min(TELEMETRY_TOP_TENSION_CAP);
-        let mut best_space: Option<SpaceId> = None;
-        let mut best_delta = 0u32;
-        for &(id, d) in &self.top_frozen[..cur_len] {
-            if d > best_delta || (d == best_delta && best_space.is_some_and(|b| id < b)) {
-                best_delta = d;
-                best_space = Some(id);
+        if new_delta == 0 {
+            return;
+        }
+
+        if cur_best_id == Some(space_id) {
+            self.live.longest_frozen_delta = new_delta;
+        } else if new_delta > cur_best_val
+            || (new_delta == cur_best_val && cur_best_id.is_none_or(|b| space_id < b))
+        {
+            if cur_best_val > 0 {
+                self.live_second_frozen = (cur_best_id, cur_best_val);
+            }
+            self.live.longest_frozen_space = Some(space_id);
+            self.live.longest_frozen_delta = new_delta;
+        } else if cur_sec_id == Some(space_id)
+            || new_delta > cur_sec_val
+            || (new_delta == cur_sec_val && cur_sec_id.is_none_or(|s| space_id < s))
+        {
+            self.live_second_frozen = (Some(space_id), new_delta);
+        }
+    }
+
+    fn rebuild_frozen_peaks(&mut self) {
+        let mut best: (Option<SpaceId>, u32) = (None, 0);
+        let mut second: (Option<SpaceId>, u32) = (None, 0);
+        for (raw_id, rec) in self.records.iter().enumerate() {
+            let d = rec.frozen_delta;
+            if d == 0 {
+                continue;
+            }
+            let id = SpaceId(raw_id as u32);
+            if d > best.1 || (d == best.1 && best.0.is_none_or(|b| id < b)) {
+                second = best;
+                best = (Some(id), d);
+            } else if d > second.1 || (d == second.1 && second.0.is_none_or(|s| id < s)) {
+                second = (Some(id), d);
             }
         }
-        self.live.longest_frozen_space = best_space;
-        self.live.longest_frozen_delta = best_delta;
+        self.live.longest_frozen_space = best.0;
+        self.live.longest_frozen_delta = best.1;
+        self.live_second_frozen = second;
     }
+}
+
+#[derive(Clone, Copy)]
+struct SubtreePulseUpdate {
+    subtree_root: SpaceId,
+    newly_active: bool,
+    prev_tension: bool,
+    has_signal: bool,
+    eff_tension: u8,
+    eff_spread: u8,
+    prev_tension_q7: u8,
+    prev_spread_q7: u8,
 }
 
 #[inline(always)]

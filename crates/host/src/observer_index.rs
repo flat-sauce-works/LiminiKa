@@ -172,6 +172,7 @@ impl WarmObserverSlot {
 #[derive(Debug, Clone)]
 pub struct ObserverIndex {
     headers: Box<[SpaceWorldlineHeader]>,
+    last_active_macro_epochs: Box<[LogicalEpoch]>,
     warm_pool: Box<[WarmObserverSlot]>,
     owner_space_id: Box<[u32]>,
     warm_evictions: u64,
@@ -185,6 +186,7 @@ impl ObserverIndex {
         let cap = warm_capacity.clamp(1, MAX_WARM_POOL_CAPACITY);
         Self {
             headers: vec![SpaceWorldlineHeader::empty(); space_count].into_boxed_slice(),
+            last_active_macro_epochs: vec![LogicalEpoch::ZERO; space_count].into_boxed_slice(),
             warm_pool: vec![WarmObserverSlot::zeroed(); cap].into_boxed_slice(),
             owner_space_id: vec![OWNER_SPACE_NONE; cap].into_boxed_slice(),
             warm_evictions: 0,
@@ -227,12 +229,13 @@ impl ObserverIndex {
         self.warm_evictions
     }
 
-    /// Returns the exact resident byte footprint of Tier 1 worldline headers, Tier 2 warm pool,
-    /// and reverse ownership index (`82,944 B` at `4,096` spaces / `256` slots; `100,352 B` at
-    /// `512` slots).
+    /// Returns the exact resident byte footprint of Tier 1 worldline headers, parallel global
+    /// macro-activity epochs, Tier 2 warm pool, and reverse ownership index (`99,328 B` at
+    /// `4,096` spaces / `256` slots; `116,736 B` at `512` slots).
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
         size_of_val(self.headers.as_ref())
+            + size_of_val(self.last_active_macro_epochs.as_ref())
             + size_of_val(self.warm_pool.as_ref())
             + size_of_val(self.owner_space_id.as_ref())
     }
@@ -252,6 +255,29 @@ impl ObserverIndex {
         self.headers
             .get(space_id.index())
             .map_or(LogicalEpoch::ZERO, |h| h.local_epoch)
+    }
+
+    /// Returns the global macro-turn epoch at which `space_id` was last active (`LogicalEpoch::ZERO`
+    /// if never active or out of range).
+    #[inline(always)]
+    #[must_use]
+    pub fn last_active_macro_epoch(&self, space_id: SpaceId) -> LogicalEpoch {
+        self.last_active_macro_epochs
+            .get(space_id.index())
+            .copied()
+            .unwrap_or(LogicalEpoch::ZERO)
+    }
+
+    /// Monotonically records global macro-turn activity on `space_id` (`O(1)`).
+    ///
+    /// Returns `false` if `space_id` is out of range.
+    #[inline(always)]
+    pub fn record_macro_activity(&mut self, space_id: SpaceId, macro_epoch: LogicalEpoch) -> bool {
+        let Some(slot) = self.last_active_macro_epochs.get_mut(space_id.index()) else {
+            return false;
+        };
+        *slot = max_epoch(*slot, macro_epoch);
+        true
     }
 
     /// Previews the parent-epoch delta for `space_id` without mutating state.
@@ -394,6 +420,7 @@ impl ObserverIndex {
         let bit = channel.bit();
         let next_mask = prev_header.observer_mask | bit;
         let next_main = max_epoch(prev_header.local_epoch, epoch);
+        self.last_active_macro_epochs[idx] = max_epoch(self.last_active_macro_epochs[idx], epoch);
 
         // Fast path: single observer (<= 1 distinct channel) never consumes a Tier 2 warm slot.
         if next_mask.count_ones() <= 1 {
@@ -467,14 +494,15 @@ impl ObserverIndex {
             .map(|last| now.elapsed_since(last))
     }
 
-    /// Space-level recency distance `Delta t_i = now - local_epoch` from Tier 1 (`O(1)`),
-    /// directly reusable by single-broker eviction ordering without scanning Tier 2.
+    /// Space-level global idle distance `Delta t_i = now - last_active_macro_epoch` (`O(1)`),
+    /// directly reusable by single-broker eviction ordering without conflating per-space local
+    /// step counters with global macro turn epochs.
     #[inline]
     #[must_use]
     pub fn main_elapsed(&self, space_id: SpaceId, now: LogicalEpoch) -> u32 {
-        self.headers
+        self.last_active_macro_epochs
             .get(space_id.index())
-            .map_or(now.raw(), |h| now.elapsed_since(h.local_epoch))
+            .map_or(now.raw(), |&last| now.elapsed_since(last))
     }
 
     /// Horizontal (cross-observer) temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct
@@ -543,9 +571,10 @@ impl ObserverIndex {
                 return slot_idx;
             }
             let owner_epoch = self
-                .headers
+                .last_active_macro_epochs
                 .get(owner_raw as usize)
-                .map_or(LogicalEpoch::ZERO, |h| h.local_epoch);
+                .copied()
+                .unwrap_or(LogicalEpoch::ZERO);
             if owner_epoch < oldest_epoch {
                 oldest_epoch = owner_epoch;
                 victim_slot = slot_idx;
@@ -575,20 +604,40 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED};
 
     #[test]
-    fn memory_footprint_matches_64_kib_tier1_worldline_budget_at_4096_spaces() {
+    fn memory_footprint_matches_tier1_worldline_budget_at_4096_spaces() {
         let idx_256 = ObserverIndex::new(4_096, 256);
         assert_eq!(
             idx_256.estimated_ram_bytes(),
-            4_096 * 16 + 256 * 64 + 256 * 4
+            4_096 * 16 + 4_096 * 4 + 256 * 64 + 256 * 4
         );
-        assert_eq!(idx_256.estimated_ram_bytes(), 82_944);
+        assert_eq!(idx_256.estimated_ram_bytes(), 99_328);
 
         let idx_512 = ObserverIndex::new(4_096, 512);
         assert_eq!(
             idx_512.estimated_ram_bytes(),
-            4_096 * 16 + 512 * 64 + 512 * 4
+            4_096 * 16 + 4_096 * 4 + 512 * 64 + 512 * 4
         );
-        assert_eq!(idx_512.estimated_ram_bytes(), 100_352);
+        assert_eq!(idx_512.estimated_ram_bytes(), 116_736);
+    }
+
+    #[test]
+    fn main_elapsed_uses_global_macro_activity_not_local_step_count() {
+        let mut idx = ObserverIndex::new(4, 4);
+        let old_busy = SpaceId(0);
+        let fresh_new = SpaceId(1);
+        for _ in 0..100 {
+            let _ = idx.record_step(old_busy, None);
+        }
+        assert!(idx.record_macro_activity(old_busy, LogicalEpoch::new(100)));
+
+        let _ = idx.record_step(fresh_new, None);
+        assert!(idx.record_macro_activity(fresh_new, LogicalEpoch::new(200)));
+
+        let now = LogicalEpoch::new(200);
+        assert_eq!(idx.local_epoch(old_busy), LogicalEpoch::new(100));
+        assert_eq!(idx.local_epoch(fresh_new), LogicalEpoch::new(1));
+        assert_eq!(idx.main_elapsed(old_busy, now), 100);
+        assert_eq!(idx.main_elapsed(fresh_new, now), 0);
     }
 
     #[test]

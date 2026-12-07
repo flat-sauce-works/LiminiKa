@@ -332,7 +332,13 @@ impl LocalStateStore {
 
         let legacy_tmp = append_suffix(&target, ".tmp");
         reject_symlink_or_reparse_at(&legacy_tmp, ".tmp")?;
-        if fs::symlink_metadata(&legacy_tmp).is_ok() {
+        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp) {
+            if meta.is_dir() {
+                return Err(StateIoError::Io(format!(
+                    "legacy temp path '{}' is a directory",
+                    legacy_tmp.display()
+                )));
+            }
             fs::remove_file(&legacy_tmp).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
 
@@ -346,7 +352,7 @@ impl LocalStateStore {
 
         let mut created: Option<(PathBuf, File)> = None;
         for _ in 0..MAX_CREATE_ATTEMPTS {
-            let candidate = next_temp_state_path(parent_dir, &target);
+            let candidate = next_temp_state_path(parent_dir);
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -360,21 +366,25 @@ impl LocalStateStore {
                 Err(e) => return Err(StateIoError::Io(e.to_string())),
             }
         }
-        let (tmp_path, mut file) = created.ok_or_else(|| {
+        let (tmp_path, file) = created.ok_or_else(|| {
             StateIoError::Io(format!(
                 "failed to allocate unique temp state file next to '{}'",
                 target.display()
             ))
         })?;
+        // Declare guard BEFORE binding `file` inside the inner scope so `file` is always closed
+        // before `TempStateFileGuard::drop` removes `tmp_path` on error (required on Windows).
         let mut guard = TempStateFileGuard::new(tmp_path.clone());
-        file.write_all(&encoded)
-            .map_err(|e| StateIoError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| StateIoError::Io(e.to_string()))?;
-        drop(file);
+        {
+            let mut file = file;
+            file.write_all(&encoded)
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
+        }
 
         reject_symlink_or_reparse_at(&target, label)?;
-        fs::rename(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        rename_with_retry(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
         guard.disarm();
         Ok(target)
     }
@@ -464,18 +474,45 @@ impl Drop for TempStateFileGuard {
     }
 }
 
-fn next_temp_state_path(parent_dir: &Path, target: &Path) -> PathBuf {
+fn next_temp_state_path(parent_dir: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos()) as u64;
-    let stem = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state.lmnkl");
-    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id());
+    let file_name = format!(".lmnkl.{}.{nanos:016x}.{seq}.tmp", std::process::id());
     parent_dir.join(file_name)
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename retry exhausted",
+            )
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }
 
 fn quarantine_corrupt_state(target: &Path) {
@@ -483,10 +520,13 @@ fn quarantine_corrupt_state(target: &Path) {
     if reject_symlink_or_reparse_at(&corrupt_path, ".corrupt").is_err() {
         return;
     }
-    if fs::symlink_metadata(&corrupt_path).is_ok() {
+    if let Ok(meta) = fs::symlink_metadata(&corrupt_path) {
+        if meta.is_dir() {
+            return;
+        }
         let _ = fs::remove_file(&corrupt_path);
     }
-    let _ = fs::rename(target, &corrupt_path);
+    let _ = rename_with_retry(target, &corrupt_path);
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {

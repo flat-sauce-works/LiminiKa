@@ -1276,7 +1276,7 @@ pub fn resolve_seams(
                             }
                         }
                     }
-                } else {
+                } else if a_tl || b_tl {
                     // Disjoint cuts: only flag non-veto mismatch when real non-alignment occurs.
                     let combined_tags = a.policy_tag.union(b.policy_tag);
                     if !policy.is_vetoed(combined_tags) {

@@ -310,6 +310,7 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
     ) -> Result<(), SlotHookError> {
         if self.preloaded_slot == Some(slot) && self.cache.is_resident(slot) {
             self.preloaded_slot = None;
+            self.cache.touch_lru(space_id, slot);
             return Ok(());
         }
         if let Err(err) = self.cache.ensure_loaded(space_id, slot) {

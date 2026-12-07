@@ -24,7 +24,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_core::TraceDeposit;
+use liminika_core::{HorizonMap, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, CrossKindTension, ImprintedCut, KernelDecision, KernelInput, KernelPolicy,
     KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, SeamMatchInfo, SeamPolicy, StepBudget,
@@ -34,16 +34,18 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR,
     Lacuna, LogicalEpoch, MAX_PORTS, PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CALM_RETURN,
     PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
-    Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind,
-    pack_pulse_state,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag,
+    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
+    TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, pack_pulse_state,
 };
 
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
 use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
-use crate::clock::{EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec};
+use crate::clock::{
+    AbsenceClockMode, EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec,
+};
 use crate::domain_map::{
     DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, render_live_domain_map_mermaid,
     render_static_domain_map_mermaid,
@@ -53,7 +55,7 @@ use crate::pager::{
     ExecutorSlotHook, PageManager, PagerError, RESONANCE_MIN_BANDS, ResidencyTrace,
     UnfoldedChildOutcome, count_matching_bands,
 };
-use crate::state_store::{MAX_ABSENCE_TICKS, SpaceStateStore};
+use crate::state_store::{HOST_HORIZON_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore};
 use crate::telemetry::HostTelemetrySource;
 
 /// Borrowed request packet for one [`DomainRuntime::step_domain`] execution turn.
@@ -270,12 +272,16 @@ impl DomainRuntime {
         }
 
         let (physical_sec_epoch, _delta_phys) = self.physical_clock.observe(req.now_unix_sec);
+        let turn_macro_epoch = self.macro_epoch.next();
         let mut ctx = DomainStepCtx {
             base_input: req.base_input,
             query_sig: req.query_sig,
             telemetry: req.telemetry,
             hop_budget: req.hop_budget,
             now_unix_sec: req.now_unix_sec,
+            turn_macro_epoch,
+            pending_parent_epochs: Vec::new(),
+            protected_spaces: Vec::new(),
             unfolded: Vec::new(),
             dormant_skipped: 0,
             trace: ResidencyTrace::default(),
@@ -285,7 +291,7 @@ impl DomainRuntime {
         let focus_exec = self.step_space_recursive(req.focus_id, 0, &mut ctx)?;
 
         // Commit turn `t` into the prior-epoch latch so turn `t + 1` reads committed `t`.
-        self.macro_epoch = self.macro_epoch.next();
+        self.macro_epoch = turn_macro_epoch;
         self.telemetry_index.commit_epoch(self.macro_epoch);
 
         let pulse = focus_exec.decision.pulse;
@@ -434,6 +440,48 @@ impl DomainRuntime {
         self.pager.resident_state(id)
     }
 
+    /// Non-mutating preview of `id`'s surviving `TraceBank` and `HorizonMap` after applying the
+    /// exact absence catch-up and active-turn evaporation ticks that `step_domain` will execute at
+    /// `now_unix_sec` (`None` when `id` is not currently resident in RAM).
+    #[must_use]
+    pub fn preview_surviving_banks(
+        &self,
+        id: SpaceId,
+        now_unix_sec: WallClockSec,
+    ) -> Option<(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)> {
+        let res = self.pager.resident_state(id)?;
+        let node = self.pager.atlas().node(id)?;
+        let cold = self.pager.cold_spec(id)?;
+        let mut trace_bank = res.trace_bank;
+        let mut horizon_map = res.horizon_map;
+        if node.temporal_kind == TemporalKind::Temporal
+            && res.meta.logical_epoch_id != LogicalEpoch::ZERO
+        {
+            let parent_epoch = node.parent.map(|p| self.observer_index.local_epoch(p));
+            let parent_delta = self.observer_index.parent_delta_preview(id, parent_epoch);
+            let absence_ticks = if cold.absence_mode.is_disabled() {
+                0
+            } else {
+                match cold.absence_mode {
+                    AbsenceClockMode::HostPhysicalSec(_) => cold.absence_mode.physical_sec_ticks(
+                        now_unix_sec,
+                        res.meta.last_active_unix_sec,
+                        MAX_ABSENCE_TICKS,
+                    ),
+                    AbsenceClockMode::ParentTurns(_) => cold
+                        .absence_mode
+                        .parent_turn_ticks(parent_delta, MAX_ABSENCE_TICKS),
+                }
+            };
+            let total_ticks = absence_ticks.saturating_add(1);
+            for _ in 0..total_ticks {
+                let _ = trace_bank.evaporate_all(cold.resonance.decay_shift);
+                let _ = horizon_map.tick_decay(cold.resonance.decay_shift);
+            }
+        }
+        Some((trace_bank, horizon_map))
+    }
+
     /// Borrows the owned [`ResourceBroker`] read-only.
     #[inline(always)]
     #[must_use]
@@ -448,12 +496,55 @@ impl DomainRuntime {
         &mut self.broker
     }
 
+    fn resolve_temporal_local_epoch(
+        &mut self,
+        id: SpaceId,
+    ) -> Result<LogicalEpoch, DomainRuntimeError> {
+        let cur = self.observer_index.local_epoch(id);
+        if cur != LogicalEpoch::ZERO {
+            return Ok(cur);
+        }
+        if let Some(res) = self.pager.resident_state(id) {
+            let meta = res.meta;
+            if meta.logical_epoch_id != LogicalEpoch::ZERO {
+                let _ = self.observer_index.restore_worldline_header(
+                    id,
+                    meta.logical_epoch_id,
+                    meta.last_seen_parent_epoch,
+                    meta.phase_window_bits,
+                );
+                return Ok(meta.logical_epoch_id);
+            }
+        }
+        if let Some(persisted) = self.pager.peek_persisted_state(id)? {
+            let meta = persisted.meta;
+            let _ = self.observer_index.restore_worldline_header(
+                id,
+                meta.logical_epoch_id,
+                meta.last_seen_parent_epoch,
+                meta.phase_window_bits,
+            );
+            if meta.last_pulse.epoch_id != LogicalEpoch::ZERO {
+                self.pager
+                    .dynamic_mut()
+                    .seed_dormant_pulse(id, meta.last_pulse);
+            }
+            return Ok(meta.logical_epoch_id);
+        }
+        Ok(LogicalEpoch::ZERO)
+    }
+
     fn step_space_recursive(
         &mut self,
         space_id: SpaceId,
         depth: u8,
         ctx: &mut DomainStepCtx<'_, '_>,
     ) -> Result<SingleSpaceExec, DomainRuntimeError> {
+        let self_is_temporal = self
+            .pager
+            .atlas()
+            .node(space_id)
+            .is_some_and(|n| n.temporal_kind == TemporalKind::Temporal);
         let children: Vec<SpaceId> = self.pager.atlas().children(space_id).to_vec();
         let mut resonant_candidates: Vec<(SpaceId, u8, u8)> = Vec::new();
         for child_id in children {
@@ -499,48 +590,70 @@ impl DomainRuntime {
         let max_unfolds = self.pager.max_unfolds_per_parent();
         let mut unfolded_count = 0usize;
 
-        for (child_id, parent_port, _bands) in resonant_candidates {
-            if unfolded_count >= max_unfolds || !ctx.hop_budget.try_consume() {
-                ctx.dormant_skipped += 1;
-                continue;
+        // Publish this parent's in-flight target epoch (`current + 1`) and protect it from LRU
+        // eviction while unfolding resonant children so children synchronize to the parent's current
+        // turn rather than lagging 1 turn behind.
+        let pushed_parent_epoch = if self_is_temporal && !resonant_candidates.is_empty() {
+            let cur_parent_ep = self.resolve_temporal_local_epoch(space_id)?;
+            ctx.pending_parent_epochs
+                .push((space_id, cur_parent_ep.next()));
+            true
+        } else {
+            false
+        };
+        ctx.protected_spaces.push(space_id);
+
+        let unfold_res: Result<(), DomainRuntimeError> = (|| {
+            for (child_id, parent_port, _bands) in resonant_candidates {
+                if unfolded_count >= max_unfolds || !ctx.hop_budget.try_consume() {
+                    ctx.dormant_skipped += 1;
+                    continue;
+                }
+                let next_depth = depth.saturating_add(1);
+                let insert_pos = ctx.unfolded.len();
+                let child_exec = self.step_space_recursive(child_id, next_depth, ctx)?;
+                unfolded_count += 1;
+
+                let child_pulse = child_exec.decision.pulse;
+                let child_internal_lacuna = child_pulse.lacuna();
+                let emitted_tags = self
+                    .pager
+                    .atlas()
+                    .node(child_id)
+                    .map_or(PolicyTag::NONE, |n| n.transitive_tags)
+                    .union(PolicyTag::new(child_pulse.active_tag_mask));
+
+                let folded_obs = PortObservation::from_cross_space_pulse(
+                    &child_pulse,
+                    emitted_tags,
+                    AgeEpochs::ZERO,
+                );
+                let port_idx = parent_port as usize;
+                if port_idx < MAX_PORTS {
+                    parent_input.observations[port_idx] = folded_obs;
+                    parent_input.scope.read_mask |= 1u16 << port_idx;
+                }
+
+                ctx.unfolded.insert(
+                    insert_pos,
+                    UnfoldedChildOutcome {
+                        child_id,
+                        parent_port,
+                        hop_depth: next_depth,
+                        child_internal_lacuna,
+                        folded_observation: folded_obs,
+                        child_pulse,
+                    },
+                );
             }
-            let next_depth = depth.saturating_add(1);
-            let insert_pos = ctx.unfolded.len();
-            let child_exec = self.step_space_recursive(child_id, next_depth, ctx)?;
-            unfolded_count += 1;
+            Ok(())
+        })();
 
-            let child_pulse = child_exec.decision.pulse;
-            let child_internal_lacuna = child_pulse.lacuna();
-            let emitted_tags = self
-                .pager
-                .atlas()
-                .node(child_id)
-                .map_or(PolicyTag::NONE, |n| n.transitive_tags)
-                .union(PolicyTag::new(child_pulse.active_tag_mask));
-
-            let folded_obs = PortObservation::from_cross_space_pulse(
-                &child_pulse,
-                emitted_tags,
-                AgeEpochs::ZERO,
-            );
-            let port_idx = parent_port as usize;
-            if port_idx < MAX_PORTS {
-                parent_input.observations[port_idx] = folded_obs;
-                parent_input.scope.read_mask |= 1u16 << port_idx;
-            }
-
-            ctx.unfolded.insert(
-                insert_pos,
-                UnfoldedChildOutcome {
-                    child_id,
-                    parent_port,
-                    hop_depth: next_depth,
-                    child_internal_lacuna,
-                    folded_observation: folded_obs,
-                    child_pulse,
-                },
-            );
+        let _ = ctx.protected_spaces.pop();
+        if pushed_parent_epoch {
+            let _ = ctx.pending_parent_epochs.pop();
         }
+        unfold_res?;
 
         let mut exec = self.execute_single_space(space_id, &parent_input, macro_spread_q7, ctx)?;
         exec.macro_spread_q7 = exec.macro_spread_q7.max(exec.decision.ensemble_spread_q7());
@@ -557,6 +670,7 @@ impl DomainRuntime {
         let (res_idx, loaded_from_store) = self.pager.ensure_resident_raw(
             id,
             ctx.now_unix_sec,
+            &ctx.protected_spaces,
             ctx.hook.as_deref_mut(),
             &mut ctx.trace,
         )?;
@@ -586,8 +700,27 @@ impl DomainRuntime {
             .cold_spec(id)
             .ok_or(PagerError::UnknownSpace(id))?;
 
-        let parent_epoch = node.parent.map(|p| self.observer_index.local_epoch(p));
+        let (parent_epoch, parent_in_flight) = match node.parent {
+            Some(p) => {
+                if let Some(&(_, target_ep)) = ctx
+                    .pending_parent_epochs
+                    .iter()
+                    .rev()
+                    .find(|&&(pid, _)| pid == p)
+                {
+                    (Some(target_ep), true)
+                } else {
+                    (Some(self.resolve_temporal_local_epoch(p)?), false)
+                }
+            }
+            None => (None, false),
+        };
         let parent_delta_preview = self.observer_index.parent_delta_preview(id, parent_epoch);
+        let absent_parent_delta = if parent_in_flight {
+            parent_delta_preview.saturating_sub(1)
+        } else {
+            parent_delta_preview
+        };
         let is_cold_birth =
             self.pager.resident_state_mut(res_idx).meta.logical_epoch_id == LogicalEpoch::ZERO;
 
@@ -600,7 +733,7 @@ impl DomainRuntime {
                 .apply_absence_for_mode(
                     cold.absence_mode,
                     ctx.now_unix_sec,
-                    parent_delta_preview,
+                    absent_parent_delta,
                     cold.resonance.decay_shift,
                     cold.resonance.floor_q7,
                 )
@@ -685,15 +818,32 @@ impl DomainRuntime {
                     if !ctx.hop_budget.try_consume() {
                         break;
                     }
-                    let Some(target_node) = self.pager.atlas().node(link.target) else {
+                    let Some(target_node) = self.pager.atlas().node(link.target).copied() else {
                         continue;
                     };
-                    let target_pulse = self
+                    let mut target_pulse = self
                         .pager
                         .dynamic()
                         .pulse(link.target)
                         .copied()
                         .unwrap_or_else(BoundaryPulse::zeroed);
+                    if target_node.temporal_kind == TemporalKind::Temporal
+                        && target_pulse.epoch_id == LogicalEpoch::ZERO
+                        && (target_pulse.pulse_flags & PULSE_FLAG_OBSERVED) == 0
+                    {
+                        if let Ok(Some(persisted)) = self.pager.peek_persisted_state(link.target)
+                            && persisted.meta.last_pulse.epoch_id != LogicalEpoch::ZERO
+                        {
+                            target_pulse = persisted.meta.last_pulse;
+                            self.pager
+                                .dynamic_mut()
+                                .seed_dormant_pulse(link.target, target_pulse);
+                        } else {
+                            // Do not inject an all-zero pulse from a cold dormant Temporal target
+                            // (prevents spurious `UnobservedGap` on the observing space).
+                            continue;
+                        }
+                    }
                     let emitted_tags = target_node
                         .transitive_tags
                         .union(PolicyTag::new(target_pulse.active_tag_mask));
@@ -730,6 +880,7 @@ impl DomainRuntime {
         let mut trace_deposited = false;
         if node.temporal_kind == TemporalKind::Temporal {
             let state = self.pager.resident_state_mut(res_idx);
+            let _ = state.trace_bank.evaporate_all(cold.resonance.decay_shift);
             let _ = state.horizon_map.tick_decay(cold.resonance.decay_shift);
 
             // Probe retained Predicted hypotheses against observed concrete Interior ports via
@@ -796,11 +947,19 @@ impl DomainRuntime {
         }
 
         // Stamp host worldline metadata onto BoundaryPulse & sync ObserverIndex + HostMeta.
+        let _ = self
+            .observer_index
+            .record_macro_activity(id, ctx.turn_macro_epoch);
         if node.temporal_kind == TemporalKind::Temporal {
             let parent_delta = self.observer_index.record_step(id, parent_epoch);
             decision.pulse.parent_delta_epochs = parent_delta;
             decision.pulse.domain_tag = node.domain_tag;
-            if host_clock_drift {
+            if host_clock_drift
+                && !decision.pulse.is_fault()
+                && (decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0
+            {
+                decision.pulse.pulse_flags &= !PULSE_FLAG_CALM_RETURN;
+                decision.early_calm_return = false;
                 decision.pulse.pulse_flags |=
                     PULSE_FLAG_CLOCK_DRIFT | PULSE_FLAG_CROSS_KIND_TENSION;
                 let drift_mag = absence_ticks
@@ -892,6 +1051,9 @@ struct DomainStepCtx<'a, 'h> {
     telemetry: &'a dyn HostTelemetrySource,
     hop_budget: &'a mut StepBudget,
     now_unix_sec: WallClockSec,
+    turn_macro_epoch: LogicalEpoch,
+    pending_parent_epochs: Vec<(SpaceId, LogicalEpoch)>,
+    protected_spaces: Vec<SpaceId>,
     unfolded: Vec<UnfoldedChildOutcome>,
     dormant_skipped: usize,
     trace: ResidencyTrace,

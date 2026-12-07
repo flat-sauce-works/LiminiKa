@@ -926,7 +926,8 @@ mod tests {
         )
         .unwrap();
 
-        // Pure in-basin query (all micro tokens explained by Fact A) stays Interior.
+        // Pure in-basin query (all micro tokens explained by Fact A) stays Interior with
+        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_CALM_PASS dilution or BranchDivergence).
         let r_int = corpus.evaluate_query_with_tokens(
             &fact_a,
             &[t_a1.clone(), t_a2.clone()],
@@ -936,6 +937,24 @@ mod tests {
         assert_eq!(r_int.regime, CorpusRegime::Interior);
         assert!(!r_int.interior_ids.is_empty());
         assert!(r_int.exterior_ids.is_empty());
+        assert_eq!(r_int.decision.ensemble.ensemble_k, 1);
+        assert_eq!(
+            r_int.decision.ensemble.primary_lane,
+            LANE_MEMORY_STEER as u8
+        );
+        assert_eq!(
+            r_int.decision.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
+            liminika_liminal::Q7_UNIT
+        );
+        assert_eq!(
+            r_int.decision.ensemble.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
+            0
+        );
+        assert_ne!(
+            r_int.decision.tension().kind,
+            liminika_liminal::TensionKind::BranchDivergence
+        );
+        assert!(!r_int.contour.commit_authorized);
 
         // Mixed query: macro mean still lies inside Fact A's basin, yet 3 of 4 micro tokens are
         // novel unknown concepts -> lossless micro-to-macro abstraction lifts to Exterior.

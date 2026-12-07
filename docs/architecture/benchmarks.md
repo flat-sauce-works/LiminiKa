@@ -3,7 +3,7 @@
 All numerical measurements below are preserved unmodified from local runs on the reference hardware using the `v0.7.0` 3-tier 10-crate baseline (`crates/` core runtime + `adapters/llm` + `eval/candle_eval`).
 
 > [!NOTE]
-> **`v0.8.0` structural note (ahead of `v0.8.0` re-measurement):** All measured tables below remain the verified `v0.7.0` baseline (no figures have been estimated or overwritten). Where `v0.8.0` updated an API or struct size—specifically retiring `compose_from_decision` in favor of clearance-gated `compose_authorized`, expanding `ObserverIndex` Tier 1 from `8 B/space` (`49–66 KiB`) to `16 B/space` `SpaceWorldlineHeader` (`81–98 KiB` at `4,096` spaces), and routing full-stack runs through `DomainRuntime`—inline notes document the current `v0.8.0` structure.
+> **`v0.8.0` structural note (ahead of `v0.8.0` re-measurement):** All measured tables below remain the verified `v0.7.0` baseline (no figures have been estimated or overwritten). Where `v0.8.0` updated an API or struct size—specifically retiring `compose_from_decision` in favor of clearance-gated `compose_authorized`, expanding `ObserverIndex` Tier 1 from `8 B/space` (`49–66 KiB`) to `16 B/space` `SpaceWorldlineHeader` plus a parallel `4 B/space` global macro-activity table (`97–114 KiB` at `4,096` spaces), and routing full-stack runs through `DomainRuntime`—inline notes document the current `v0.8.0` structure.
 
 ---
 
@@ -51,7 +51,7 @@ Measured via the built-in release latency probes in [`crates/kernel/tests/zero_a
 | Subsystem | Crate | Measured Footprint (`4,096` Spaces) |
 | :--- | :--- | :--- |
 | **`SpaceTopology` Template Interning** (`TopologyAtlas`) | `liminika-host` | `884,736 B -> 8,624 B` (**102.6x** compression across shared templates) |
-| **B x C Hybrid `ObserverIndex`** (Tier 1 dense + Tier 2 warm pool) | `liminika-host` | `v0.7.0` baseline: `50,176–67,584 B` (`49–66 KiB`, `8 B/space` Tier 1); `v0.8.0` `16 B/space` `SpaceWorldlineHeader`: `82,944–100,352 B` (`81–98 KiB`) total |
+| **B x C Hybrid `ObserverIndex`** (Tier 1 dense + Tier 2 warm pool) | `liminika-host` | `v0.7.0` baseline: `50,176–67,584 B` (`49–66 KiB`, `8 B/space` Tier 1); `v0.8.0` `16 B/space` `SpaceWorldlineHeader` + `4 B/space` macro-activity table: `99,328–116,736 B` (`97–114 KiB`) total |
 | **Shared `Arc<PrebakeArtifact>` Profile** (`LlmSlotCache`) | `liminika-llm` | `< 1 MiB` constant per model (`Phi-4` `535.6 KiB`, `Ministral-3` `951.3 KiB`), `0 B` GPU VRAM delta |
 
 ---

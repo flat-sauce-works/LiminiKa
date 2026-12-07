@@ -16,14 +16,20 @@ fuzz_target!(|data: &[u8]| {
         let rendered = detached.render_canonical();
         let _ = parse_and_validate_lmnk(&rendered);
 
-        if let Ok(bp) =
-            compile_spec_to_blueprint(&doc, default_host_bounds(), default_host_resonance())
-        {
+        if let Ok(bp) = compile_spec_to_blueprint(
+            &doc,
+            "fuzz.lmnk",
+            default_host_bounds(),
+            default_host_resonance(),
+        ) {
             let _ = TopologyAtlas::from_blueprint(&bp);
         }
-        if let Ok(detached_bp) =
-            compile_spec_to_blueprint(&detached, default_host_bounds(), default_host_resonance())
-        {
+        if let Ok(detached_bp) = compile_spec_to_blueprint(
+            &detached,
+            "fuzz.lmnk",
+            default_host_bounds(),
+            default_host_resonance(),
+        ) {
             let _ = TopologyAtlas::from_blueprint(&detached_bp);
         }
     }

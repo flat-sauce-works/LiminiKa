@@ -412,6 +412,14 @@ impl LlmSlotCache {
         self.resident.get_mut(&slot)
     }
 
+    pub(super) fn touch_lru(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
+        self.lru_clock = self.lru_clock.saturating_add(1);
+        if let Some(entry) = self.resident.get_mut(&slot) {
+            entry.lru_tick = self.lru_clock;
+            entry.space_id = space_id;
+        }
+    }
+
     /// Registers the relative SSD `.lmnkc` path for `slot` without loading it into RAM.
     ///
     /// # Errors

@@ -724,8 +724,8 @@ space root {
     )
     .expect("compile parity .lmnk");
 
-    let dir_ram = unique_temp_dir("wave2_ram_parity");
-    let dir_disk = unique_temp_dir("wave2_disk_parity");
+    let dir_ram = unique_temp_dir("domain_runtime_ram_parity");
+    let dir_disk = unique_temp_dir("domain_runtime_disk_parity");
     let origin = WallClockSec::new(1_700_000_000);
     let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
 

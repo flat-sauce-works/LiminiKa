@@ -12,6 +12,10 @@ use liminika_liminal::LogicalEpoch;
 
 use super::slot_cache::LlmSlotCache;
 
+/// Maximum consecutive `.lmnkc` restore failures before quarantining a broken slot out of the
+/// automatic calm-time retry queue (`3`).
+const MAX_RESTORE_RETRIES: u8 = 3;
+
 /// [`BrokerDomain`] adapter binding an [`LlmSlotCache`] directly to `liminika-host`'s single
 /// [`liminika_host::ResourceBroker`] while keeping `crates/` (`0` LLM deps) strictly orthogonal.
 #[derive(Debug)]
@@ -26,6 +30,8 @@ pub struct LlmBrokerDomain<'a> {
     observer_index: Option<&'a ObserverIndex>,
     now_epoch: LogicalEpoch,
     dormant_restore_queue: Vec<(SpaceId, ExecutorSlotId)>,
+    restore_failures: Vec<(ExecutorSlotId, u8)>,
+    quarantined_restore_slots: Vec<(SpaceId, ExecutorSlotId)>,
 }
 
 impl<'a> LlmBrokerDomain<'a> {
@@ -49,6 +55,8 @@ impl<'a> LlmBrokerDomain<'a> {
             observer_index: None,
             now_epoch: LogicalEpoch::ZERO,
             dormant_restore_queue: Vec::new(),
+            restore_failures: Vec::new(),
+            quarantined_restore_slots: Vec::new(),
         }
     }
 
@@ -96,16 +104,55 @@ impl<'a> LlmBrokerDomain<'a> {
         self.dormant_restore_queue.len()
     }
 
+    /// Returns how many failing slots were quarantined after exhausting bounded restore retries.
+    #[inline]
+    #[must_use]
+    pub fn quarantined_restore_count(&self) -> usize {
+        self.quarantined_restore_slots.len()
+    }
+
     fn enqueue_dormant_restore(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        self.quarantined_restore_slots
+            .retain(|&(_, existing_slot)| existing_slot != slot_id);
+        self.restore_failures
+            .retain(|&(existing_slot, _)| existing_slot != slot_id);
         self.dormant_restore_queue
             .retain(|&(_, existing_slot)| existing_slot != slot_id);
         self.dormant_restore_queue.push((space_id, slot_id));
     }
 
-    fn requeue_dormant_restore_tail(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
-        self.dormant_restore_queue
-            .retain(|&(_, existing_slot)| existing_slot != slot_id);
-        self.dormant_restore_queue.insert(0, (space_id, slot_id));
+    fn clear_restore_failure(&mut self, slot_id: ExecutorSlotId) {
+        self.restore_failures
+            .retain(|&(existing_slot, _)| existing_slot != slot_id);
+    }
+
+    fn record_restore_failure(&mut self, space_id: SpaceId, slot_id: ExecutorSlotId) {
+        let count = if let Some((_, cur)) = self
+            .restore_failures
+            .iter_mut()
+            .find(|(existing_slot, _)| *existing_slot == slot_id)
+        {
+            *cur = cur.saturating_add(1);
+            *cur
+        } else {
+            self.restore_failures.push((slot_id, 1));
+            1
+        };
+        if count >= MAX_RESTORE_RETRIES {
+            self.restore_failures
+                .retain(|&(existing_slot, _)| existing_slot != slot_id);
+            if !self
+                .quarantined_restore_slots
+                .iter()
+                .any(|&(_, existing_slot)| existing_slot == slot_id)
+            {
+                self.quarantined_restore_slots.push((space_id, slot_id));
+            }
+        } else {
+            self.dormant_restore_queue
+                .retain(|&(_, existing_slot)| existing_slot != slot_id);
+            self.dormant_restore_queue.insert(0, (space_id, slot_id));
+        }
     }
 }
 
@@ -170,30 +217,44 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             return false;
         }
         if self.sleeping {
-            self.sleeping = false;
-            self.tier = OffloadTier::Tier1;
             while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
                 if self.cache.is_resident(slot_id) {
+                    self.clear_restore_failure(slot_id);
                     continue;
                 }
-                if self.cache.ensure_loaded(sid, slot_id).is_err() {
-                    self.requeue_dormant_restore_tail(sid, slot_id);
+                if self.cache.ensure_loaded(sid, slot_id).is_ok() {
+                    self.clear_restore_failure(slot_id);
+                    self.sleeping = false;
+                    self.tier = if self.dormant_restore_queue.is_empty() {
+                        OffloadTier::Tier0
+                    } else {
+                        OffloadTier::Tier1
+                    };
+                    return true;
                 }
-                break;
+                self.record_restore_failure(sid, slot_id);
+                return false;
             }
+            self.sleeping = false;
+            self.tier = OffloadTier::Tier1;
             return true;
         }
         while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
             if self.cache.is_resident(slot_id) {
+                self.clear_restore_failure(slot_id);
                 continue;
             }
             if self.cache.ensure_loaded(sid, slot_id).is_ok() {
+                self.clear_restore_failure(slot_id);
                 if self.dormant_restore_queue.is_empty() {
                     self.tier = OffloadTier::Tier0;
                 }
                 return true;
             }
-            self.requeue_dormant_restore_tail(sid, slot_id);
+            self.record_restore_failure(sid, slot_id);
+            if self.dormant_restore_queue.is_empty() && self.tier != OffloadTier::Tier0 {
+                self.tier = OffloadTier::Tier0;
+            }
             return false;
         }
         if self.tier != OffloadTier::Tier0 {

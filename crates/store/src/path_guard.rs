@@ -43,10 +43,13 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
             Component::Prefix(prefix_comp) => {
                 if matches!(
                     prefix_comp.kind(),
-                    Prefix::DeviceNS(_) | Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _)
+                    Prefix::DeviceNS(_)
+                        | Prefix::Verbatim(_)
+                        | Prefix::VerbatimUNC(_, _)
+                        | Prefix::UNC(_, _)
                 ) {
                     return Err(PathGuardError::DisallowedPathSyntax(
-                        "Win32 device or non-disk verbatim namespace prefix is rejected"
+                        "Win32 device, UNC, or non-disk verbatim namespace prefix is rejected"
                             .to_string(),
                     ));
                 }
@@ -122,6 +125,11 @@ pub fn validate_confined_relative_path(
     if root.as_os_str().is_empty() {
         return Err(PathGuardError::EmptyPath);
     }
+    if root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(PathGuardError::DisallowedPathSyntax(
+            "confined root path must not contain parent traversal (`..`) components".to_string(),
+        ));
+    }
     let normalized_root = root.components().as_path();
     let root_label = normalized_root
         .file_name()
@@ -165,6 +173,10 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
                     "Win32 non-disk verbatim namespace prefix (\\\\?\\) is rejected".to_string(),
                 ));
             }
+        } else if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return Err(PathGuardError::DisallowedPathSyntax(
+                "UNC network path prefix (\\\\server\\share) is rejected".to_string(),
+            ));
         } else {
             raw
         };
@@ -220,6 +232,8 @@ mod tests {
             r"\\.\CON",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\escape.lmnkl",
             r"\\?\UNC\server\share\escape.lmnkl",
+            r"\\server\share\escape.lmnkl",
+            r"//server/share/escape.lmnkl",
             r"C:\",
             r"C:\out\",
         ] {
@@ -232,6 +246,11 @@ mod tests {
         assert!(validate_confined_relative_path(&root, "spaces/root.lmnkl").is_ok());
         assert!(validate_confined_relative_path(&root, "../escape.lmnkl").is_err());
         assert!(validate_confined_relative_path(Path::new(""), "spaces/root.lmnkl").is_err());
+        let parent_traversal_root = root.join("sub").join("..");
+        assert!(matches!(
+            validate_confined_relative_path(&parent_traversal_root, "spaces/root.lmnkl"),
+            Err(PathGuardError::DisallowedPathSyntax(_))
+        ));
     }
 
     #[test]

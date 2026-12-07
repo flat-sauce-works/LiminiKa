@@ -7,7 +7,7 @@
 //! - Zero-round-trip GPU-native RoPE steering (`GpuSteer`) with CPU/GPU numerical parity proof
 //! - Disposable compiled `.lmnkc` prebake (`Lv.2` 64 B-aligned CRC32 container; cold bake vs
 //!   `< 1 ms`
-//!   warm load, default path `<repo>/target/v07_prebake_cache.lmnkc`, zero working-tree dirt)
+//!   warm load, default path `<repo>/target/prebake_cache.lmnkc`, zero working-tree dirt)
 //! - 3-turn continuous dialogue drama + `TAINTED_EGRESS_TRIAD` security trap (zero keyword branches)
 //! - `--audit`: 16-slot multi-memory SimHash collision audit + continuous-turn bridge check
 //! - `--ab-test`: deterministic greedy Turn 3A A/B/C controlled study (`--all` runs everything).
@@ -56,7 +56,7 @@ struct CliOptions {
 
 fn parse_cli(repo_root: &Path) -> Result<CliOptions, String> {
     let mut opts = CliOptions {
-        cache_path: repo_root.join("target").join("v07_prebake_phi4.lmnkc"),
+        cache_path: repo_root.join("target").join("prebake_phi4.lmnkc"),
         rebuild_cache: false,
         run_audit: false,
         run_ab_test: false,

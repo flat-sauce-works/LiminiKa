@@ -465,8 +465,13 @@ impl PagedLlmRuntime {
             .and_then(|n| n.executor_slot);
         self.llm_cache.set_focus_floor(Some(slot_id), parent_slot);
 
+        let was_resident_before = self.llm_cache.is_resident(slot_id);
+        let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
         let prep = {
             let slot = self.llm_cache.ensure_loaded(space_id, slot_id)?;
+            if let Some((ref preview_tb, ref preview_hm)) = preview_banks {
+                slot.text_memory_mut().prune_stale(preview_tb, preview_hm);
+            }
             prepare_turn_features(slot, input)
         };
 
@@ -479,7 +484,7 @@ impl PagedLlmRuntime {
             faults: [input.external_fault, input.external_fault],
         };
         let mut hop_budget = StepBudget::new(8);
-        let step_out = self.step_domain_inner(
+        let step_out = match self.step_domain_inner(
             DomainStepRequest {
                 focus_id: space_id,
                 base_input: &kernel_input,
@@ -489,7 +494,15 @@ impl PagedLlmRuntime {
                 now_unix_sec,
             },
             Some(slot_id),
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if !was_resident_before && self.runtime.resident_state(space_id).is_none() {
+                    let _ = self.llm_cache.evict_slot(slot_id);
+                }
+                return Err(err);
+            }
+        };
 
         let mut port_restricts = [0u8; 16];
         let mut port_tags = [PolicyTag::NONE; 16];

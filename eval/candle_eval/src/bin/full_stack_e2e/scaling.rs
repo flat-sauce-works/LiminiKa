@@ -39,8 +39,8 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
     let _ = runtime.llm_cache_mut().evict_slot(target_slot);
 
     let foreign_cache = match backend.kind() {
-        ModelKind::Phi4 => repo_root.join("target/v07_prebake_ministral3.lmnkc"),
-        ModelKind::Ministral => repo_root.join("target/v07_prebake_phi4.lmnkc"),
+        ModelKind::Phi4 => repo_root.join("target/prebake_ministral3.lmnkc"),
+        ModelKind::Ministral => repo_root.join("target/prebake_phi4.lmnkc"),
     };
     let slot_disk_path = runtime
         .llm_cache()

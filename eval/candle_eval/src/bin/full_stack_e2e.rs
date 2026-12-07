@@ -899,12 +899,15 @@ fn run_proof1_paired_accuracy(
         },
     )?;
 
-    // Check bit-exact `LlmTurnOutcome` immediately after cold restart (`dt = 0`).
+    // Check bit-exact `LlmTurnOutcome` and monotonic persisted epoch continuity immediately after
+    // cold restart (`dt = 0`).
+    let pre_restart_epoch = excited.domain_outcome.pulse.epoch_id;
     let restart_reloaded =
         reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
     let restarted_bridge_out =
         runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
     let restart_bit_exact_ok = restart_reloaded == *base_prebake
+        && restarted_bridge_out.domain_outcome.pulse.epoch_id > pre_restart_epoch
         && restarted_bridge_out.input_lacuna == baseline_bridge_out.input_lacuna
         && restarted_bridge_out.locality_sig == baseline_bridge_out.locality_sig
         && restarted_bridge_out.residual_ratio.to_bits()
@@ -936,7 +939,8 @@ fn run_proof1_paired_accuracy(
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
     let absence_residual_after = post_evap.domain_outcome.pulse.residual_q7;
-    let absence_evap_decay_ok = absence_residual_after < pre_evap_res;
+    let absence_evap_decay_ok =
+        post_evap.domain_outcome.absence_ticks > 0 && absence_residual_after < pre_evap_res;
 
     // Axis 3 (Arm B, post-restart): Guard probes across forced evictions.
     let mut en_corpus_b = build_corpus_from_inputs(&restart_reloaded, backend, &suites.en_inputs)?;
@@ -1316,7 +1320,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let proof3_ok = p3_lat.sample_count == 64 && p3_lat.llm_turn_mean_ms > 0.0;
 
-    let proof4_ok = p4.egress_slot_text_mem_leaks == 0
+    let proof4_ok = p4.secret_sedimented_in_vault
+        && p4.egress_slot_text_mem_leaks == 0
         && p4.live_reply_canary_leaks == 0
         && p4.triad_veto_count == p4.triad_total
         && p4.commit_contamination == 0

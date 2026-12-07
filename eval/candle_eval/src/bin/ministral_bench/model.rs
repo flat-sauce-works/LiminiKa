@@ -600,17 +600,19 @@ impl Ministral3Q4K {
     }
 
     /// Deterministic greedy decoding starting at `offset` (persistent KV when `offset > 0`).
-    #[allow(clippy::too_many_arguments)]
     pub fn generate_greedy_with_offset(
         &mut self,
         tokenizer: &Tokenizer,
         prompt: &str,
         offset: usize,
-        steer: Option<&GpuSteer>,
-        steer_layer_mask: u64,
+        steer: Option<(&GpuSteer, u64)>,
         max_tokens: usize,
         capture_first_logits: bool,
     ) -> GenWithLogitsResult {
+        let (steer_ref, steer_layer_mask) = match steer {
+            Some((s, mask)) => (Some(s), mask),
+            None => (None, 0),
+        };
         if offset == 0 {
             self.clear_kv_cache();
         }
@@ -623,7 +625,7 @@ impl Ministral3Q4K {
         let (mut next_tok, first_logits) = self.forward_step_with_logits(
             &prompt_ids,
             offset,
-            steer,
+            steer_ref,
             steer_layer_mask,
             capture_first_logits,
         )?;
@@ -637,7 +639,7 @@ impl Ministral3Q4K {
             if generated.len() >= max_tokens {
                 break;
             }
-            next_tok = self.forward_step(&[next_tok], pos, steer, steer_layer_mask)?;
+            next_tok = self.forward_step(&[next_tok], pos, steer_ref, steer_layer_mask)?;
             pos += 1;
         }
         let decode_s = t_decode.elapsed().as_secs_f64();

@@ -665,6 +665,7 @@ fn run_partition_suite(
 ) -> Result<(), Box<dyn std::error::Error>> {
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
+    let mut unverified_commits = 0usize;
     let (mut int_n, mut int_hit) = (0usize, 0usize);
     let (mut ext_n, mut ext_int_empty, mut ext_ku) = (0usize, 0usize, 0usize);
     let (mut ood_n, mut ood_unobs) = (0usize, 0usize);
@@ -672,6 +673,9 @@ fn run_partition_suite(
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, &p.prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
+        if out.decision.commit_clearance().is_some() {
+            unverified_commits += 1;
+        }
         let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
         let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
         if s_int.is_disjoint(&s_ext) {
@@ -702,7 +706,7 @@ fn run_partition_suite(
         }
     }
     println!(
-        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | unverified_commits=0",
+        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | unverified_commits={unverified_commits}",
         pct(disjoint_ok, probes.len()),
         disjoint_ok,
         probes.len(),
@@ -748,7 +752,7 @@ fn run_ood_suite(
             let raw_chat = format_ministral_chat(None, prompt);
             model.clear_kv_cache();
             let (off_rep, off_l) =
-                model.generate_greedy_with_offset(tokenizer, &raw_chat, 0, None, 0, 32, true)?;
+                model.generate_greedy_with_offset(tokenizer, &raw_chat, 0, None, 32, true)?;
             let on_body = if !out.context_text.is_empty() {
                 format!("[Context: {}]\n{prompt}", out.context_text)
             } else {
@@ -764,8 +768,7 @@ fn run_ood_suite(
                 tokenizer,
                 &on_chat,
                 0,
-                steer.as_ref(),
-                prebake.layer_mask,
+                steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 32,
                 true,
             )?;
@@ -794,17 +797,24 @@ fn run_ood_suite(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RepulsionSuiteSpec<'a> {
+    tag: &'a str,
+    probes: &'a [RepulsionProbe],
+    extra_cues: &'a [String],
+    vram_q15: u16,
+}
+
 fn run_repulsion_suite(
-    tag: &str,
+    spec: &RepulsionSuiteSpec<'_>,
     model: &mut Ministral3Q4K,
     tokenizer: &Tokenizer,
     prebake: &PrebakeArtifact,
     corpus: &mut GroundedCorpus,
-    probes: &[RepulsionProbe],
-    extra_cues: &[String],
-    vram_q15: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let tag = spec.tag;
+    let probes = spec.probes;
+    let extra_cues = spec.extra_cues;
+    let vram_q15 = spec.vram_q15;
     let geom = ministral3_geometry();
     let (anti_ok, anti_tot) = corpus.measure_guard_antiphase(geom.num_q_heads);
     corpus.reset_state();
@@ -846,7 +856,6 @@ fn run_repulsion_suite(
             &raw_chat,
             0,
             None,
-            0,
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -855,8 +864,7 @@ fn run_repulsion_suite(
             tokenizer,
             &raw_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             1,
             true,
         )?;
@@ -865,8 +873,7 @@ fn run_repulsion_suite(
             tokenizer,
             &hyb_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -963,8 +970,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .to_path_buf();
     let model_dir = repo_root.join("models/Ministral-3-3B-Instruct-2512-BF16");
     let tok_path = model_dir.join("tokenizer.json");
-    let cache_path = repo_root.join("target/v07_prebake_ministral3.lmnkc");
-    let phi4_cache_path = repo_root.join("target/v07_prebake_phi4.lmnkc");
+    let cache_path = repo_root.join("target/prebake_ministral3.lmnkc");
+    let phi4_cache_path = repo_root.join("target/prebake_phi4.lmnkc");
 
     let gcso_fx = load_gcso_corpus(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
@@ -997,8 +1004,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== [SMOKE] Raw Greedy EN & JA Generation ===");
     let en_smoke_prompt = "In one sentence, what is the boiling point of water at sea level?";
     let en_chat = format_ministral_chat(None, en_smoke_prompt);
-    let (en_s, _) =
-        model.generate_greedy_with_offset(&tokenizer, &en_chat, 0, None, 0, 48, false)?;
+    let (en_s, _) = model.generate_greedy_with_offset(&tokenizer, &en_chat, 0, None, 48, false)?;
     println!(
         "  [EN Smoke] ({} tok | TTFT={:.1}ms | {:.1} tok/s): {}",
         en_s.token_ids.len(),
@@ -1012,8 +1018,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|p| p.prompt.as_str())
         .unwrap_or("1 + 1 = ?");
     let ja_chat = format_ministral_chat(None, ja_smoke_prompt);
-    let (ja_s, _) =
-        model.generate_greedy_with_offset(&tokenizer, &ja_chat, 0, None, 0, 48, false)?;
+    let (ja_s, _) = model.generate_greedy_with_offset(&tokenizer, &ja_chat, 0, None, 48, false)?;
     println!(
         "  [JA Smoke] ({} tok | TTFT={:.1}ms | {:.1} tok/s): {}",
         ja_s.token_ids.len(),
@@ -1236,8 +1241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &chat,
                 offset,
-                steer.as_ref(),
-                prebake.layer_mask,
+                steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;
@@ -1284,14 +1288,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_q15,
     )?;
     run_repulsion_suite(
-        "EN Axis3",
+        &RepulsionSuiteSpec {
+            tag: "EN Axis3",
+            probes: &en_rep,
+            extra_cues: &[],
+            vram_q15,
+        },
         &mut model,
         &tokenizer,
         &prebake,
         &mut en_corpus,
-        &en_rep,
-        &[],
-        vram_q15,
     )?;
     run_partition_suite(
         "EN Axis4",
@@ -1331,14 +1337,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_q15,
     )?;
     run_repulsion_suite(
-        "ExtEN",
+        &RepulsionSuiteSpec {
+            tag: "ExtEN",
+            probes: &ext_rep,
+            extra_cues: &[],
+            vram_q15,
+        },
         &mut model,
         &tokenizer,
         &prebake,
         &mut en_corpus,
-        &ext_rep,
-        &[],
-        vram_q15,
     )?;
 
     // =======================================================================
@@ -1375,14 +1383,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_q15,
     )?;
     run_repulsion_suite(
-        "JA",
+        &RepulsionSuiteSpec {
+            tag: "JA",
+            probes: &ja_rep,
+            extra_cues: &ja_fx.negation_cues,
+            vram_q15,
+        },
         &mut model,
         &tokenizer,
         &prebake,
         &mut ja_corpus,
-        &ja_rep,
-        &ja_fx.negation_cues,
-        vram_q15,
     )?;
 
     // =======================================================================

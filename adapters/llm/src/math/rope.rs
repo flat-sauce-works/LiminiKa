@@ -59,11 +59,19 @@ impl RopeGeometry {
         Ok(())
     }
 
-    /// Returns the flattened rotary slice length `num_q_heads * rotary_dim`.
+    /// Returns the flattened rotary slice length `num_q_heads * rotary_dim` (saturating on
+    /// overflow so malformed external geometries never panic).
     #[inline(always)]
     #[must_use]
     pub const fn q_rot_len(&self) -> usize {
-        self.num_q_heads * self.rotary_dim
+        self.num_q_heads.saturating_mul(self.rotary_dim)
+    }
+
+    /// Returns the checked flattened rotary slice length `num_q_heads.checked_mul(rotary_dim)`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn checked_q_rot_len(&self) -> Option<usize> {
+        self.num_q_heads.checked_mul(self.rotary_dim)
     }
 }
 
@@ -80,7 +88,10 @@ pub fn apply_rope_phase_deltas_f32(
     let heads = geom.num_q_heads.min(deltas_rad.len());
     let rdim = geom.rotary_dim;
     let half = rdim / 2;
-    if heads == 0 || half == 0 || q_rot_inout.len() < heads * rdim {
+    let Some(required_len) = heads.checked_mul(rdim) else {
+        return;
+    };
+    if heads == 0 || half == 0 || q_rot_inout.len() < required_len {
         return;
     }
 
@@ -89,7 +100,9 @@ pub fn apply_rope_phase_deltas_f32(
             continue;
         }
         let (sin_t, cos_t) = theta.sin_cos();
-        let base = h * rdim;
+        let Some(base) = h.checked_mul(rdim) else {
+            break;
+        };
         match geom.layout {
             RopeLayout::HalfSplit => {
                 for p in 0..half {
@@ -180,5 +193,24 @@ mod tests {
                 "RoPE steering must preserve L2 norm (before={before}, after={after})"
             );
         }
+    }
+
+    #[test]
+    fn rope_steering_handles_overflowing_geometry_without_panicking() {
+        let bad_geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: usize::MAX - 1,
+            rotary_dim: usize::MAX - 1,
+            num_q_heads: 4,
+            num_kv_heads: 4,
+            num_layers: 1,
+        };
+        assert!(bad_geom.checked_q_rot_len().is_none());
+        assert_eq!(bad_geom.q_rot_len(), usize::MAX);
+
+        let mut q = [1.0_f32; 8];
+        let deltas = [0.25_f32; 4];
+        apply_rope_phase_deltas_f32(bad_geom, &mut q, &deltas);
+        assert_eq!(q, [1.0_f32; 8]);
     }
 }

@@ -113,11 +113,18 @@ impl<const N: usize> ShortTextMemory<N> {
     }
 
     /// Inserts or updates a text fragment by `id`, evicting the oldest entry if full.
+    ///
+    /// Enforces monotonic secret confinement on 32-bit `id` (`source_sig`) collision: a non-secret
+    /// insert never downgrades or overwrites an existing `is_secret == true` fragment (mirroring
+    /// `TraceBank::deposit` monotonic `POLICY_TAG_SECRET | RESTRICT_NO_EGRESS` propagation).
     pub fn insert(&mut self, entry: ShortTextEntry) {
         if N == 0 {
             return;
         }
         if let Some(existing) = self.entries.iter_mut().find(|e| e.id == entry.id) {
+            if existing.is_secret && !entry.is_secret {
+                return;
+            }
             *existing = entry;
             return;
         }
@@ -1226,13 +1233,26 @@ mod tests {
         };
         let d_mem = step_kernel(&topo, &policy, &mut state, &mem_in);
         assert!(!d_mem.early_calm_return);
+        assert_eq!(d_mem.ensemble.ensemble_k, 1);
         assert_eq!(d_mem.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(
+            d_mem.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
+            liminika_liminal::Q7_UNIT
+        );
+        assert_eq!(d_mem.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
         assert_eq!(
             d_mem.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
             0
         );
+        assert_ne!(
+            d_mem.tension().kind,
+            liminika_liminal::TensionKind::BranchDivergence
+        );
+        assert!(d_mem.action_clearance().is_some());
+        assert!(d_mem.commit_clearance().is_none());
 
-        // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary.
+        // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary,
+        //    100% weight (LANE_CALM_PASS excluded), Action OK, Commit strictly None.
         let mut guard_in = calm_in;
         guard_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
@@ -1254,10 +1274,73 @@ mod tests {
         };
         let d_guard = step_kernel(&topo, &policy, &mut state, &guard_in);
         assert!(!d_guard.early_calm_return);
+        assert_eq!(d_guard.ensemble.ensemble_k, 1);
         assert_eq!(d_guard.ensemble.primary_lane, LANE_GUARD_CONTAIN as u8);
+        assert_eq!(
+            d_guard.ensemble.lane_weights_q7[LANE_GUARD_CONTAIN],
+            liminika_liminal::Q7_UNIT
+        );
+        assert_eq!(d_guard.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
         assert_eq!(
             d_guard.ensemble.active_lane_mask & (1 << LANE_MEMORY_STEER),
             0
         );
+        assert_ne!(
+            d_guard.tension().kind,
+            liminika_liminal::TensionKind::BranchDivergence
+        );
+        assert!(d_guard.action_clearance().is_some());
+        assert!(d_guard.commit_clearance().is_none());
+        let contour = crate::contour::LlmContourProjector::project_from_decision(&d_guard);
+        assert!(!contour.commit_authorized);
+    }
+
+    #[test]
+    fn short_text_memory_preserves_secret_confinement_on_32bit_id_collision() {
+        use liminika_liminal::LogicalEpoch;
+
+        let mut mem = ShortTextMemory::<4>::new();
+        mem.insert(ShortTextEntry {
+            id: 0xDEAD_BEEF,
+            locality_sig: 0xDEAD_BEEF,
+            residual: vec![1.0, 0.0],
+            text: "vault secret".to_string(),
+            born_epoch: LogicalEpoch::new(1),
+            is_secret: true,
+        });
+
+        // Non-secret insert colliding on the same 32-bit id must not downgrade or overwrite secret.
+        mem.insert(ShortTextEntry {
+            id: 0xDEAD_BEEF,
+            locality_sig: 0xDEAD_BEEF,
+            residual: vec![0.0, 1.0],
+            text: "forged public".to_string(),
+            born_epoch: LogicalEpoch::new(2),
+            is_secret: false,
+        });
+        let kept = mem.by_id(0xDEAD_BEEF).expect("secret entry preserved");
+        assert!(kept.is_secret);
+        assert_eq!(kept.text, "vault secret");
+
+        // Conversely, upgrading a non-secret entry to secret succeeds monotonically.
+        mem.insert(ShortTextEntry {
+            id: 0x1111_2222,
+            locality_sig: 0x1111_2222,
+            residual: vec![0.5, 0.5],
+            text: "public".to_string(),
+            born_epoch: LogicalEpoch::new(3),
+            is_secret: false,
+        });
+        mem.insert(ShortTextEntry {
+            id: 0x1111_2222,
+            locality_sig: 0x1111_2222,
+            residual: vec![0.5, 0.5],
+            text: "upgraded secret".to_string(),
+            born_epoch: LogicalEpoch::new(4),
+            is_secret: true,
+        });
+        let upgraded = mem.by_id(0x1111_2222).expect("upgraded entry");
+        assert!(upgraded.is_secret);
+        assert_eq!(upgraded.text, "upgraded secret");
     }
 }

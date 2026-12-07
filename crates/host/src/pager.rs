@@ -349,6 +349,22 @@ impl PageManager {
         self.resident.iter().find(|r| r.id == id).map(|r| &r.state)
     }
 
+    pub(crate) fn peek_persisted_state(
+        &self,
+        id: SpaceId,
+    ) -> Result<Option<DormantSpaceState>, PagerError> {
+        let Some(node) = self.atlas.node(id) else {
+            return Ok(None);
+        };
+        if let Some(loc) = self.atlas.locator(id)
+            && let Some(ref state_rel) = loc.state_rel
+        {
+            Ok(self.store.load_state(state_rel, node.topology_crc32)?)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Borrows the underlying [`SpaceStateStore`].
     #[inline(always)]
     #[must_use]
@@ -468,6 +484,7 @@ impl PageManager {
         &mut self,
         id: SpaceId,
         now_unix_sec: WallClockSec,
+        protected_spaces: &[SpaceId],
         mut hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
         trace: &mut ResidencyTrace,
     ) -> Result<(usize, bool), PagerError> {
@@ -542,7 +559,14 @@ impl PageManager {
                 .resident
                 .iter()
                 .enumerate()
+                .filter(|(_, r)| !protected_spaces.contains(&r.id))
                 .min_by_key(|(_, r)| r.lru_tick)
+                .or_else(|| {
+                    self.resident
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, r)| r.lru_tick)
+                })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
             let victim_id = self.resident[victim_pos].id;

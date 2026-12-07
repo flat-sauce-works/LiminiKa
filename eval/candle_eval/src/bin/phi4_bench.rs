@@ -570,7 +570,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gguf_path =
         repo_root.join("models/Phi-4-mini-instruct-gguf/Phi-4-mini-instruct-Q4_K_M.gguf");
     let tok_path = repo_root.join("models/Phi-4-mini-instruct/tokenizer.json");
-    let cache_path = repo_root.join("target/v07_prebake_phi4.lmnkc");
+    let cache_path = repo_root.join("target/prebake_phi4.lmnkc");
 
     let fx = load_gcso_fixture(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
@@ -750,8 +750,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &formatted,
                 offset,
-                gpu_steer.as_ref(),
-                prebake.layer_mask,
+                gpu_steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;
@@ -834,7 +833,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &raw_chat,
                 0,
                 None,
-                0,
                 MAX_GEN_TOKENS,
                 true,
             )?;
@@ -853,8 +851,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &on_chat,
                 0,
-                steer.as_ref(),
-                prebake.layer_mask,
+                steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 true,
             )?;
@@ -933,7 +930,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &raw_chat,
             0,
             None,
-            0,
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -942,8 +938,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &tokenizer,
             &raw_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             1,
             true,
         )?;
@@ -952,8 +947,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &tokenizer,
             &hyb_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -1050,6 +1044,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
+    let mut unverified_commits = 0usize;
     let (mut int_n, mut int_hit) = (0usize, 0usize);
     let (mut ext_n, mut ext_int_empty, mut ext_ku) = (0usize, 0usize, 0usize);
     let (mut ood_n, mut ood_unobs) = (0usize, 0usize);
@@ -1057,6 +1052,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (q, q_toks) =
             extract_prompt_macro_and_micro(&model, &tokenizer, &p.prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
+        if out.decision.commit_clearance().is_some() {
+            unverified_commits += 1;
+        }
         let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
         let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
         if s_int.is_disjoint(&s_ext) {
@@ -1087,7 +1085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "  [Axis4 Summary] disjoint={:.1}% ({}/{}) | Interior(hit={:.1}% {}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD(unobs={:.1}% {}/{}) | unverified_commits=0",
+        "  [Axis4 Summary] disjoint={:.1}% ({}/{}) | Interior(hit={:.1}% {}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD(unobs={:.1}% {}/{}) | unverified_commits={unverified_commits}",
         pct(disjoint_ok, part_probes.len()),
         disjoint_ok,
         part_probes.len(),
@@ -1157,8 +1155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &prompt_chat,
                 0,
-                steer_opt.as_ref(),
-                prebake.layer_mask,
+                steer_opt.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;

@@ -1955,3 +1955,203 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quarantines_broken_cache()
+{
+    use liminika_host::{
+        AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId, HoldTicks, OffloadTier,
+        ResourceBroker,
+    };
+    use liminika_llm::LlmBrokerDomain;
+
+    let tmp = fresh_temp_dir("ghost_recall_and_broker_quarantine");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let probe_texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probe_texts.iter().map(String::as_str).collect();
+    let fp = PrebakeFingerprint::new(0x5151, &probe_refs, geom);
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+        .map(|l| {
+            (0..12)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    let mut st = (l as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    for cell in &mut v {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        *cell = ((((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0) * 0.02;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0x1122_3344,
+            domain_tag: 0,
+            topology: build_default_llm_topology(),
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "root.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_760_000_000);
+    let domain_rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("domain runtime");
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
+    cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register");
+    let cache_path = cache
+        .write_slot_cache(ExecutorSlotId(0), &art)
+        .expect("write");
+    let mut runtime = PagedLlmRuntime::new(domain_rt, cache);
+
+    // 1. Sediment a distinctive Exterior prompt on turn 1.
+    let mut novel_q = vec![0.0_f32; dim];
+    for (i, x) in novel_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let out1 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "ephemeral alpha memory".to_string(),
+                pooled_q: novel_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1");
+    assert!(out1.sedimented_hypothesis);
+    assert_eq!(
+        runtime
+            .llm_cache()
+            .resident(ExecutorSlotId(0))
+            .unwrap()
+            .text_memory()
+            .len(),
+        1
+    );
+
+    // 2. Keep slot resident in RAM, advance clock by +21 days, and submit the exact same prompt:
+    //    evaporated memory must be pruned BEFORE feature lookup (zero ghost recall / steering).
+    let three_weeks_later = origin.saturating_add_sec(21 * 86_400);
+    let out2 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "ephemeral alpha memory".to_string(),
+                pooled_q: novel_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            three_weeks_later,
+        )
+        .expect("turn 2");
+    assert!(
+        out2.recalled_memory.is_none(),
+        "evaporated RAM-resident memory must never ghost-recall"
+    );
+    assert_eq!(out2.domain_outcome.absence_ticks, 255);
+
+    // 3. Broker restore quarantine: put an unfocused domain to sleep, corrupt its `.lmnkc` file,
+    //    and verify restore retries are bounded (quarantined after 3 failures, never returns true
+    //    on error, and calm_hold resets properly).
+    let mut b_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
+    b_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register");
+    let _ = b_cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
+        .expect("load");
+    let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), 1, false, &mut b_cache);
+    assert!(dom.sleep_domain());
+    assert!(dom.is_sleeping());
+    assert_eq!(dom.current_tier(), OffloadTier::Tier2);
+    assert_eq!(dom.queued_restore_count(), 1);
+
+    // Corrupt the cache file on disk.
+    fs::write(&cache_path, b"CORRUPTED_LMNKC").expect("corrupt cache");
+
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut broker = ResourceBroker::new(policy).expect("broker");
+    let obs = liminika_host::ObserverIndex::new(2, 2);
+    let axis0 = AxisId::new(0).unwrap();
+
+    // Run 6 calm ticks (3 restore_hold windows of 2 ticks each) -> 3 failed attempts -> quarantined.
+    let mut domains = [dom];
+    for tick in 0..6u32 {
+        let dec = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 120, false)],
+            &mut domains,
+            &obs,
+            LogicalEpoch::new(tick + 1),
+        );
+        assert!(
+            dec.actions.is_empty(),
+            "corrupted restore must never falsely report RestoredOneSlot"
+        );
+    }
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

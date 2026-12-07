@@ -59,6 +59,9 @@ pub const MIN_INTER_TIMELESS_COUNT: u32 = 2;
 /// Minimum simultaneously adopted lanes required for non-zero ensemble divergence (`2`).
 pub const MIN_SPLIT_LANES: u8 = 2;
 
+/// Exact observation count for the O(1) pairwise weighted-majority signature short-circuit (`2`).
+pub const PAIR_OBSERVATION_COUNT: u8 = 2;
+
 /// Bit shift placing the focal-port priority flag above per-port Q0.7 weight keys (`16`).
 pub const FOCAL_TIE_KEY_SHIFT: u32 = 16;
 
