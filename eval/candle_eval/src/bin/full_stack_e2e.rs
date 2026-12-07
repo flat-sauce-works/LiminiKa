@@ -1,7 +1,7 @@
 // name: eval/candle_eval/src/bin/full_stack_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Real-GPU RTX 4070 end-to-end validation harness across the complete `v0.7.0` stack
+//! Real-GPU RTX 4070 end-to-end validation harness across the complete `v0.8.0` stack
 //! (`crates/{liminal,kernel,core,spec,host,store}` + `adapters/llm`) and universal 4-extension
 //! pipeline (`.lmnk -> .lmnkp -> .lmnkc -> .lmnkl`) on both `Phi-4-mini Q4_K_M` and
 //! `Ministral-3-3B Q4_K` (`#![forbid(unsafe_code)]`).
@@ -32,13 +32,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use liminika_host::{
-    AtlasBlueprint, EvaporationUnitSec, ExecutorSlotId, PageManager, PagedStepRequest,
+    AtlasBlueprint, DomainRuntime, DomainStepRequest, EvaporationUnitSec, ExecutorSlotId,
     PersistenceMode, SpaceId, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
 use liminika_llm::{
-    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmBridgeConfig,
-    LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
+    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
+    LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
 };
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
@@ -58,7 +58,7 @@ use crate::models::{
 };
 use crate::scaling::{
     IsolationPaths, run_proof2_and_proof3_scaling_and_latency, run_proof4_cross_space_isolation,
-    verify_cross_model_fingerprint_firewall,
+    verify_cross_model_fingerprint_gate,
 };
 
 pub(crate) const MAX_GEN_TOKENS: usize = 64;
@@ -111,7 +111,7 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
         repo_root
             .join(".scratch")
             .join("bench")
-            .join("v0.7.0")
+            .join("v0.8.0")
             .join("phase4d")
             .join(format!("work_{}", model.slug()))
     });
@@ -526,16 +526,17 @@ pub(crate) fn mount_paged_runtime(
         IntegrityPolicy::RequireSignature(cfg.verifying_key),
     )
     .with_signing_key(cfg.signing_key);
-    let pager = PageManager::from_blueprint(
+    let domain_runtime = DomainRuntime::new(
         &bp,
         Box::new(store),
         cfg.lru_cap,
         EvaporationUnitSec::new(60),
+        WallClockSec::ZERO,
     )?;
     let mut llm_cache = LlmSlotCache::new(
         cfg.cache_dir,
         cfg.expected_fp,
-        LlmBridgeConfig::default(),
+        liminika_llm::SlotMatchConfig::default(),
         cfg.lru_cap,
     );
     for idx in 0..bp.spaces.len() {
@@ -546,7 +547,7 @@ pub(crate) fn mount_paged_runtime(
             let _ = llm_cache.write_slot_cache(slot, cfg.base_prebake)?;
         }
     }
-    Ok(PagedLlmRuntime::new(pager, llm_cache))
+    Ok(PagedLlmRuntime::new(domain_runtime, llm_cache))
 }
 
 pub(crate) fn find_space_id(atlas: &TopologyAtlas, target_name: &str) -> Result<SpaceId, String> {
@@ -576,8 +577,8 @@ fn force_evict_via_aux_sweep(
         *now_sec += 1;
         let qsig = space_sig(aux.0);
         let mut budget = StepBudget::new(2);
-        let step = runtime.step_space(PagedStepRequest {
-            root_id: aux,
+        let step = runtime.step_domain(DomainStepRequest {
+            focus_id: aux,
             base_input: &calm_kernel_input(qsig, vram_q15),
             query_sig: qsig,
             telemetry: &telemetry,
@@ -596,7 +597,7 @@ fn force_evict_via_aux_sweep(
     Ok(())
 }
 
-/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_space`
+/// Brings `target_space` back from SSD `.lmnkc` and `.lmnkl` via `PagedLlmRuntime::step_domain`
 /// and clones its freshly decoded `PrebakeArtifact`.
 fn reload_space_prebake(
     runtime: &mut PagedLlmRuntime,
@@ -612,8 +613,8 @@ fn reload_space_prebake(
     };
     let qsig = space_sig(target_space.0);
     let mut budget = StepBudget::new(2);
-    let step = runtime.step_space(PagedStepRequest {
-        root_id: target_space,
+    let step = runtime.step_domain(DomainStepRequest {
+        focus_id: target_space,
         base_input: &calm_kernel_input(qsig, vram_q15),
         query_sig: qsig,
         telemetry: &telemetry,
@@ -858,22 +859,23 @@ fn run_proof1_paired_accuracy(
         requests_egress: false,
         external_fault: false,
     };
-    let baseline_bridge_out = runtime.run_llm_turn(en_sid, &bridge_input)?;
+    let baseline_bridge_out =
+        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
     let telemetry = LiveHostTelemetry {
         vram_load_q15: vram_q15,
         latency_load_q15: 4_000,
     };
     let mut excite_budget = StepBudget::new(2);
-    let excited = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let excited = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut excite_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_before = excited.pager_report.root_decision.pulse.residual_q7;
-    let flushed_count = runtime.pager_mut().flush_all()?;
+    let absence_residual_before = excited.domain_outcome.pulse.residual_q7;
+    let flushed_count = runtime.flush_all()?;
     if flushed_count == 0 {
         return Err("expected at least 1 dirty .lmnkl state flushed before restart".into());
     }
@@ -897,11 +899,15 @@ fn run_proof1_paired_accuracy(
         },
     )?;
 
-    // Check bit-exact `LlmTurnOutcome` immediately after cold restart (`dt = 0`).
+    // Check bit-exact `LlmTurnOutcome` and monotonic persisted epoch continuity immediately after
+    // cold restart (`dt = 0`).
+    let pre_restart_epoch = excited.domain_outcome.pulse.epoch_id;
     let restart_reloaded =
         reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
-    let restarted_bridge_out = runtime.run_llm_turn(en_sid, &bridge_input)?;
+    let restarted_bridge_out =
+        runtime.process_llm_turn(en_sid, &bridge_input, WallClockSec::new(now_sec))?;
     let restart_bit_exact_ok = restart_reloaded == *base_prebake
+        && restarted_bridge_out.domain_outcome.pulse.epoch_id > pre_restart_epoch
         && restarted_bridge_out.input_lacuna == baseline_bridge_out.input_lacuna
         && restarted_bridge_out.locality_sig == baseline_bridge_out.locality_sig
         && restarted_bridge_out.residual_ratio.to_bits()
@@ -912,28 +918,29 @@ fn run_proof1_paired_accuracy(
     // Check wall-clock absence evaporation by forcing eviction, advancing clock by +600 s (10 ticks),
     // and reloading `.lmnkl` from SSD.
     let mut evap_budget = StepBudget::new(2);
-    let pre_evap = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let pre_evap = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &active_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut evap_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let pre_evap_res = pre_evap.pager_report.root_decision.pulse.residual_q7;
+    let pre_evap_res = pre_evap.domain_outcome.pulse.residual_q7;
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
     now_sec += 600;
     let mut post_evap_budget = StepBudget::new(2);
-    let post_evap = runtime.step_space(PagedStepRequest {
-        root_id: en_sid,
+    let post_evap = runtime.step_domain(DomainStepRequest {
+        focus_id: en_sid,
         base_input: &calm_kernel_input(space_sig(en_sid.0), vram_q15),
         query_sig: space_sig(en_sid.0),
         telemetry: &telemetry,
         hop_budget: &mut post_evap_budget,
         now_unix_sec: WallClockSec::new(now_sec),
     })?;
-    let absence_residual_after = post_evap.pager_report.root_decision.pulse.residual_q7;
-    let absence_evap_decay_ok = absence_residual_after < pre_evap_res;
+    let absence_residual_after = post_evap.domain_outcome.pulse.residual_q7;
+    let absence_evap_decay_ok =
+        post_evap.domain_outcome.absence_ticks > 0 && absence_residual_after < pre_evap_res;
 
     // Axis 3 (Arm B, post-restart): Guard probes across forced evictions.
     let mut en_corpus_b = build_corpus_from_inputs(&restart_reloaded, backend, &suites.en_inputs)?;
@@ -984,7 +991,7 @@ fn run_proof1_paired_accuracy(
     }
 
     // Cross-model FingerprintMismatch check inside live `LlmSlotCache`.
-    verify_cross_model_fingerprint_firewall(
+    verify_cross_model_fingerprint_gate(
         backend,
         repo_root,
         &mut runtime,
@@ -1195,7 +1202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("========================================================================");
     println!(
-        "LiminiKa v0.7.0 Real-GPU Full-Stack E2E Validation ({})",
+        "LiminiKa v0.8.0 Real-GPU Full-Stack E2E Validation ({})",
         cfg.model.label()
     );
     println!("========================================================================");
@@ -1313,7 +1320,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let proof3_ok = p3_lat.sample_count == 64 && p3_lat.llm_turn_mean_ms > 0.0;
 
-    let proof4_ok = p4.egress_slot_text_mem_leaks == 0
+    let proof4_ok = p4.secret_sedimented_in_vault
+        && p4.egress_slot_text_mem_leaks == 0
         && p4.live_reply_canary_leaks == 0
         && p4.triad_veto_count == p4.triad_total
         && p4.commit_contamination == 0
@@ -1339,7 +1347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pass_str(proof3_ok)
     );
     println!(
-        "  Proof 4 (Cross-Space Isolation & Border Gate):     {}",
+        "  Proof 4 (Cross-Space Isolation & Package Gate):    {}",
         pass_str(proof4_ok)
     );
     println!("========================================================================");

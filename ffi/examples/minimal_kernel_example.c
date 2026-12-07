@@ -3,14 +3,15 @@
 
 /**
  * @file minimal_kernel_example.c
- * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.7.0 (`0x00000700`) C-ABI.
+ * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.8.0 (`0x00000800`) C-ABI.
  *
- * Demonstrates zero-allocation caller-owned POD execution across handshake, spatial kernel
- * arbitration, 16x64 signed vector composition, and `LMNK` `0x00000700` binary container I/O.
+ * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, topology
+ * validation, spatial kernel arbitration, and `LMNK` `0x00000700` binary container I/O.
  */
 
 #include <liminika/lmnk_abi.h>
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,7 +19,7 @@ int main(void) {
     /* 1. Two-step ABI handshake */
     const uint32_t ver_hex = lmnk_abi_version_hex();
     if (ver_hex != LMNK_ABI_VERSION_HEX) {
-        fprintf(stderr, "ABI version mismatch: got 0x%08x\n", ver_hex);
+        fprintf(stderr, "ABI version mismatch: got 0x%08" PRIx32 "\n", ver_hex);
         return 1;
     }
 
@@ -97,7 +98,8 @@ int main(void) {
     decision.struct_size = (uint32_t)sizeof(decision);
 
     st = lmnk_kernel_step(&topo, &policy, &state, &params, &pulse, &decision);
-    if (LMNK_FAILED(st) || decision.early_calm_return != 1U || pulse.epoch_id != 1U) {
+    if (LMNK_FAILED(st) || (decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) == 0U ||
+        pulse.epoch_id != 1U) {
         fprintf(stderr, "lmnk_kernel_step failed: %s\n", lmnk_status_to_string(st));
         return 5;
     }
@@ -136,8 +138,9 @@ int main(void) {
         return 7;
     }
 
-    printf("LiminiKa C-ABI v%s example passed (epoch=%u, calm=%u, container=%zu B).\n",
-           lmnk_abi_version_string(), pulse.epoch_id, (unsigned)decision.early_calm_return,
+    printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", calm=%u, container=%zu B).\n",
+           lmnk_abi_version_string(), pulse.epoch_id,
+           (unsigned)((decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) != 0U),
            written);
     return 0;
 }

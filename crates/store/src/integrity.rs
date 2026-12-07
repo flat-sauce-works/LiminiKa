@@ -12,7 +12,8 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_core::{
@@ -25,7 +26,7 @@ use liminika_host::WallClockSec;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::path_guard::{PathGuardError, validate_local_output_path};
+use crate::path_guard::{PathGuardError, reject_symlink_or_reparse_at, validate_local_output_path};
 
 /// Exact byte length of a SHA-256 (`0xFF01`) or BLAKE3 (`0xFF03`) content digest (`32`).
 pub const CONTENT_HASH_BYTES: usize = 32;
@@ -53,6 +54,12 @@ const CONTAINER_SIG_DOMAIN: &[u8] = b"LMNK-V07-SIGNATURE-V2\0";
 const ARCHIVE_HASH_DOMAIN: &[u8] = b"LMNKP-V07-CONTENT-HASH-V1\0";
 const ARCHIVE_SIG_DOMAIN: &[u8] = b"LMNKP-V07-SIGNATURE-V2\0";
 const MAX_KEY_FILE_BYTES: u64 = 1024;
+const MAX_BOUND_SIG_MESSAGE_BYTES: usize = 64;
+
+const _: () = {
+    assert!(CONTAINER_SIG_DOMAIN.len() + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    assert!(ARCHIVE_SIG_DOMAIN.len() + 2 + CONTENT_HASH_BYTES <= MAX_BOUND_SIG_MESSAGE_BYTES);
+};
 
 /// Audited two-choice cryptographic hash algorithm (zero weak legacy hashes at type level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -257,19 +264,25 @@ impl VerifyingPublicKey {
         Self::from_slice(&buf)
     }
 
-    /// Writes this 32-byte verifying public key to `path` after validating `path` through
-    /// `path_guard`.
+    /// Atomically writes this 32-byte verifying public key to `path` after validating `path`
+    /// through `path_guard` and rejecting any existing symbolic link or Windows NTFS reparse point
+    /// at `path`.
     ///
     /// # Errors
-    /// Returns [`IntegrityError`] on path guard rejection or filesystem I/O failure.
+    /// Returns [`IntegrityError`] on path guard or symlink/reparse rejection, entropy error, or
+    /// filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
         validate_local_output_path(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("verifying_key");
+        reject_symlink_or_reparse_at(path, label)?;
+        let parent_dir = parent_dir_for_save(path);
+        if parent_dir != Path::new(".") {
+            std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
         }
-        std::fs::write(path, self.0).map_err(|e| IntegrityError::Io(e.to_string()))
+        write_public_key_atomic(parent_dir, path, label, &self.0)
     }
 
     /// Returns the raw 32-byte public key.
@@ -350,41 +363,35 @@ impl SigningKeyPair {
         Ok(kp)
     }
 
-    /// Writes the 32-byte raw signing seed to `path` after validating `path` through `path_guard`.
+    /// Atomically writes the 32-byte raw signing seed to `path` after validating `path` through
+    /// `path_guard` and rejecting any existing symbolic link or Windows NTFS reparse point at
+    /// `path`.
     ///
-    /// On Unix platforms, restricts file permissions to owner read/write (`0o600`).
+    /// To prevent plaintext exposure before permission hardening, the seed is written into a
+    /// newly created sibling temporary file in the same directory, hardened before rename,
+    /// flushed via `sync_all()`, and atomically renamed onto `path`:
+    /// - On Unix platforms, the temporary file is created with mode `0o600` and verified via
+    ///   `set_permissions(0o600)`.
+    /// - On Windows platforms, the temporary file is created empty, restricted via
+    ///   `%SystemRoot%\System32\icacls.exe` to owner-only full control (`*<SID>:(F)` with
+    ///   inheritance disabled using the SID from `%SystemRoot%\System32\whoami.exe`), opened with
+    ///   exclusive `share_mode(0)` for writing, synced, and renamed onto `path`.
     ///
     /// # Errors
-    /// Returns [`IntegrityError`] on path guard rejection or filesystem I/O failure.
+    /// Returns [`IntegrityError`] on path guard or symlink/reparse rejection, entropy error,
+    /// platform ACL hardening failure, or filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
         validate_local_output_path(path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("signing_key");
+        reject_symlink_or_reparse_at(path, label)?;
+        let parent_dir = parent_dir_for_save(path);
+        if parent_dir != Path::new(".") {
+            std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            file.set_permissions(perms)
-                .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        }
-        file.write_all(self.seed.as_slice())
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        Ok(())
+        write_secret_seed_atomic(parent_dir, path, label, self.seed.as_slice())
     }
 
     /// Returns the paired [`VerifyingPublicKey`].
@@ -402,7 +409,7 @@ impl SigningKeyPair {
     ) -> [u8; SIGNATURE_BYTES] {
         let signing = SigningKey::from_bytes(&self.seed);
         let msg = build_bound_sig_message(CONTAINER_SIG_DOMAIN, algo, content_hash);
-        let sig: Signature = signing.sign(&msg);
+        let sig: Signature = signing.sign(msg.as_bytes());
         sig.to_bytes()
     }
 
@@ -415,8 +422,20 @@ impl SigningKeyPair {
     ) -> [u8; SIGNATURE_BYTES] {
         let signing = SigningKey::from_bytes(&self.seed);
         let msg = build_bound_sig_message(ARCHIVE_SIG_DOMAIN, algo, content_hash);
-        let sig: Signature = signing.sign(&msg);
+        let sig: Signature = signing.sign(msg.as_bytes());
         sig.to_bytes()
+    }
+}
+
+struct BoundSigMessage {
+    buf: [u8; MAX_BOUND_SIG_MESSAGE_BYTES],
+    len: usize,
+}
+
+impl BoundSigMessage {
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 }
 
@@ -424,12 +443,362 @@ fn build_bound_sig_message(
     domain: &[u8],
     algo: HashAlgorithm,
     digest: &[u8; CONTENT_HASH_BYTES],
-) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(domain.len() + 2 + CONTENT_HASH_BYTES);
-    msg.extend_from_slice(domain);
-    msg.extend_from_slice(&algo.section_kind().to_le_bytes());
-    msg.extend_from_slice(digest);
-    msg
+) -> BoundSigMessage {
+    let total = domain.len() + 2 + CONTENT_HASH_BYTES;
+    debug_assert!(total <= MAX_BOUND_SIG_MESSAGE_BYTES);
+    let mut buf = [0u8; MAX_BOUND_SIG_MESSAGE_BYTES];
+    buf[..domain.len()].copy_from_slice(domain);
+    let algo_start = domain.len();
+    buf[algo_start..algo_start + 2].copy_from_slice(&algo.section_kind().to_le_bytes());
+    let digest_start = algo_start + 2;
+    buf[digest_start..total].copy_from_slice(digest);
+    BoundSigMessage { buf, len: total }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn disarmed(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.active = true;
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn parent_dir_for_save(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn next_temp_key_path(parent_dir: &Path, target: &Path) -> Result<PathBuf, IntegrityError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| IntegrityError::Rng(format!("getrandom failed: {e}")))?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stem = target.file_name().and_then(|n| n.to_str()).unwrap_or("key");
+    let file_name = format!(
+        ".{stem}.tmp.{}.{}.{:016x}",
+        std::process::id(),
+        seq,
+        u64::from_le_bytes(nonce),
+    );
+    Ok(parent_dir.join(file_name))
+}
+
+fn write_public_key_atomic(
+    parent_dir: &Path,
+    path: &Path,
+    label: &str,
+    public_bytes: &[u8],
+) -> Result<(), IntegrityError> {
+    let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.write_all(public_bytes)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
+    reject_symlink_or_reparse_at(path, label)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_secret_seed_atomic(
+    parent_dir: &Path,
+    path: &Path,
+    label: &str,
+    seed: &[u8],
+) -> Result<(), IntegrityError> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
+    reject_symlink_or_reparse_at(path, label)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, IntegrityError> {
+    let sys_root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        IntegrityError::Io(
+            "SystemRoot environment variable is unset; cannot apply owner-only ACL".to_string(),
+        )
+    })?;
+    if sys_root.is_empty() {
+        return Err(IntegrityError::Io(
+            "SystemRoot environment variable is empty; cannot apply owner-only ACL".to_string(),
+        ));
+    }
+    let exe = PathBuf::from(sys_root).join("System32").join(tool_name);
+    if !exe.is_file() {
+        return Err(IntegrityError::Io(format!(
+            "required system utility '{}' not found",
+            exe.display()
+        )));
+    }
+    Ok(exe)
+}
+
+#[cfg(any(windows, test))]
+fn parse_whoami_csv_sid(raw: &[u8]) -> Result<String, IntegrityError> {
+    const MAX_SID_BYTES: usize = 184;
+
+    let mut end = raw.len();
+    while end > 0 && matches!(raw[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    let trimmed = &raw[..end];
+    if trimmed.is_empty() || trimmed[trimmed.len() - 1] != b'"' {
+        return Err(IntegrityError::Io(
+            "unexpected whoami CSV output format".to_string(),
+        ));
+    }
+    if trimmed.contains(&b'\n') {
+        return Err(IntegrityError::Io(
+            "expected single-line whoami CSV output".to_string(),
+        ));
+    }
+    let without_trailing_quote = &trimmed[..trimmed.len() - 1];
+    let Some(open_quote) = without_trailing_quote.iter().rposition(|&b| b == b'"') else {
+        return Err(IntegrityError::Io(
+            "missing opening quote around SID in whoami CSV output".to_string(),
+        ));
+    };
+    if open_quote < 3
+        || without_trailing_quote[open_quote - 1] != b','
+        || without_trailing_quote[open_quote - 2] != b'"'
+        || without_trailing_quote[0] != b'"'
+    {
+        return Err(IntegrityError::Io(
+            "malformed account/SID delimiter in whoami CSV output".to_string(),
+        ));
+    }
+
+    let sid_bytes = &without_trailing_quote[open_quote + 1..];
+    if sid_bytes.len() > MAX_SID_BYTES || !sid_bytes.starts_with(b"S-1-") {
+        return Err(IntegrityError::Io(
+            "invalid Windows owner SID prefix from whoami".to_string(),
+        ));
+    }
+    let mut sub_count = 0usize;
+    for part in sid_bytes[4..].split(|&b| b == b'-') {
+        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
+            return Err(IntegrityError::Io(
+                "invalid Windows owner SID sub-authority from whoami".to_string(),
+            ));
+        }
+        sub_count += 1;
+    }
+    if sub_count < 2 {
+        return Err(IntegrityError::Io(
+            "truncated Windows owner SID from whoami".to_string(),
+        ));
+    }
+
+    let sid = std::str::from_utf8(sid_bytes)
+        .map_err(|_| IntegrityError::Io("non-ASCII Windows owner SID".to_string()))?;
+    Ok(sid.to_string())
+}
+
+#[cfg(windows)]
+fn current_windows_owner_sid(whoami_exe: &Path) -> Result<String, IntegrityError> {
+    let output = std::process::Command::new(whoami_exe)
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| IntegrityError::Io(format!("failed to execute whoami.exe: {e}")))?;
+    if !output.status.success() {
+        return Err(IntegrityError::Io(format!(
+            "whoami.exe exited with status {}",
+            output.status
+        )));
+    }
+    parse_whoami_csv_sid(&output.stdout)
+}
+
+#[cfg(windows)]
+fn write_secret_seed_atomic(
+    parent_dir: &Path,
+    path: &Path,
+    label: &str,
+    seed: &[u8],
+) -> Result<(), IntegrityError> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let whoami_exe = resolve_system32_tool("whoami.exe")?;
+    let icacls_exe = resolve_system32_tool("icacls.exe")?;
+    let owner_sid = current_windows_owner_sid(&whoami_exe)?;
+
+    let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut create_opts = std::fs::OpenOptions::new();
+        create_opts.write(true).create_new(true);
+        let _empty = create_opts
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+    }
+
+    reject_symlink_or_reparse_at(&tmp_path, label)?;
+    let abs_tmp = if tmp_path.is_absolute() {
+        tmp_path.clone()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?
+            .join(&tmp_path)
+    };
+    let grant_arg = format!("*{owner_sid}:(F)");
+    let acl_status = std::process::Command::new(&icacls_exe)
+        .arg(&abs_tmp)
+        .args(["/inheritance:r", "/grant:r", &grant_arg, "/L", "/Q"])
+        .output()
+        .map_err(|e| IntegrityError::Io(format!("failed to execute icacls.exe: {e}")))?
+        .status;
+    if !acl_status.success() {
+        return Err(IntegrityError::Io(format!(
+            "icacls.exe failed to apply owner-only ACL (status {acl_status})"
+        )));
+    }
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(IntegrityError::PathGuard(PathGuardError::SymlinkComponent(
+                label.to_string(),
+            )));
+        }
+        file.set_len(0)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
+
+    reject_symlink_or_reparse_at(path, label)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn write_secret_seed_atomic(
+    parent_dir: &Path,
+    path: &Path,
+    label: &str,
+    seed: &[u8],
+) -> Result<(), IntegrityError> {
+    let tmp_path = next_temp_key_path(parent_dir, path)?;
+    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        guard.arm();
+        file.write_all(seed)
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| IntegrityError::Io(e.to_string()))?;
+    }
+    reject_symlink_or_reparse_at(path, label)?;
+    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    guard.disarm();
+    Ok(())
+}
+
+enum StreamHasher {
+    Blake3(Box<blake3::Hasher>),
+    Sha256(Sha256),
+}
+
+impl StreamHasher {
+    fn new(algo: HashAlgorithm) -> Self {
+        match algo {
+            HashAlgorithm::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
+            HashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Blake3(hasher) => {
+                hasher.update(data);
+            }
+            Self::Sha256(hasher) => {
+                hasher.update(data);
+            }
+        }
+    }
+
+    fn finalize(self) -> [u8; CONTENT_HASH_BYTES] {
+        match self {
+            Self::Blake3(hasher) => *hasher.finalize().as_bytes(),
+            Self::Sha256(hasher) => hasher.finalize().into(),
+        }
+    }
 }
 
 /// Computes a raw 32-byte digest over `data` using the selected audited [`HashAlgorithm`].
@@ -517,25 +886,25 @@ pub fn compute_container_digest(
     header: &ContainerHeader,
     sections: &[SectionInput<'_>],
 ) -> [u8; CONTENT_HASH_BYTES] {
-    let mut transcript = Vec::new();
-    transcript.extend_from_slice(CONTAINER_HASH_DOMAIN);
-    transcript.extend_from_slice(&algo.section_kind().to_le_bytes());
-    transcript.extend_from_slice(&header.magic.to_le_bytes());
-    transcript.extend_from_slice(&header.version.to_le_bytes());
-    transcript.extend_from_slice(&header.topology_crc32.to_le_bytes());
-    transcript.extend_from_slice(&header.container_flags.to_le_bytes());
-    transcript.extend_from_slice(&header.timestamp_epoch_sec.to_le_bytes());
+    let mut hasher = StreamHasher::new(algo);
+    hasher.update(CONTAINER_HASH_DOMAIN);
+    hasher.update(&algo.section_kind().to_le_bytes());
+    hasher.update(&header.magic.to_le_bytes());
+    hasher.update(&header.version.to_le_bytes());
+    hasher.update(&header.topology_crc32.to_le_bytes());
+    hasher.update(&header.container_flags.to_le_bytes());
+    hasher.update(&header.timestamp_epoch_sec.to_le_bytes());
 
     for sec in sections {
         if is_security_section_kind(sec.kind) {
             continue;
         }
-        transcript.extend_from_slice(&sec.kind.to_le_bytes());
-        transcript.extend_from_slice(&sec.flags.to_le_bytes());
-        transcript.extend_from_slice(&(sec.payload.len() as u64).to_le_bytes());
-        transcript.extend_from_slice(sec.payload);
+        hasher.update(&sec.kind.to_le_bytes());
+        hasher.update(&sec.flags.to_le_bytes());
+        hasher.update(&(sec.payload.len() as u64).to_le_bytes());
+        hasher.update(sec.payload);
     }
-    compute_digest_bytes(algo, &transcript)
+    hasher.finalize()
 }
 
 /// Computes the canonical domain-separated digest over `.lmnkp` archive entries sorted by UTF-8
@@ -556,16 +925,16 @@ pub fn compute_archive_entries_digest(
         .collect();
     filtered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-    let mut transcript = Vec::new();
-    transcript.extend_from_slice(ARCHIVE_HASH_DOMAIN);
-    transcript.extend_from_slice(&algo.section_kind().to_le_bytes());
+    let mut hasher = StreamHasher::new(algo);
+    hasher.update(ARCHIVE_HASH_DOMAIN);
+    hasher.update(&algo.section_kind().to_le_bytes());
     for (name, payload) in filtered {
-        transcript.extend_from_slice(&(name.len() as u64).to_le_bytes());
-        transcript.extend_from_slice(name.as_bytes());
-        transcript.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        transcript.extend_from_slice(payload);
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(payload.len() as u64).to_le_bytes());
+        hasher.update(payload);
     }
-    compute_digest_bytes(algo, &transcript)
+    hasher.finalize()
 }
 
 /// Encodes `sections` into a 64-byte-aligned `Lv.2` `LMNK` container sealed with the default
@@ -890,7 +1259,7 @@ fn verify_sig_strict(
     let vk = trusted_pk.to_dalek()?;
     let sig = Signature::from_bytes(sig_bytes);
     let msg = build_bound_sig_message(domain, algo, content_hash);
-    vk.verify_strict(&msg, &sig)
+    vk.verify_strict(msg.as_bytes(), &sig)
         .map_err(|_| IntegrityError::SignatureVerificationFailed)
 }
 
@@ -1130,7 +1499,7 @@ mod tests {
         .expect("seal");
         assert!(verify_container_integrity(&sealed, &policy).is_ok());
 
-        // Appending trailing smuggled bytes must fail closed.
+        // Appending trailing injected bytes must fail closed.
         let mut trailing = sealed.clone();
         trailing.extend_from_slice(b"smuggled-tail");
         assert!(matches!(
@@ -1151,13 +1520,16 @@ mod tests {
 
     #[test]
     fn signing_key_save_raw_file_roundtrips_cleanly() {
-        let kp = SigningKeyPair::generate().expect("keygen");
+        let kp1 = SigningKeyPair::generate().expect("keygen 1");
+        let kp2 = SigningKeyPair::generate().expect("keygen 2");
         let dir =
             std::env::temp_dir().join(format!("liminika_key_save_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         let secret_path = dir.join("test.key");
-        kp.save_raw_file(&secret_path).expect("save_raw_file");
+
+        // Initial atomic save + load.
+        kp1.save_raw_file(&secret_path).expect("save_raw_file 1");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1168,8 +1540,248 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let reloaded = SigningKeyPair::load_raw_file(&secret_path).expect("load_raw_file");
-        assert_eq!(reloaded.verifying_key(), kp.verifying_key());
+        #[cfg(windows)]
+        {
+            let icacls_exe = resolve_system32_tool("icacls.exe").expect("icacls.exe");
+            let out = std::process::Command::new(&icacls_exe)
+                .arg(&secret_path)
+                .output()
+                .expect("query icacls");
+            assert!(out.status.success(), "icacls query failed");
+            let acl_text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                acl_text.contains("(F)"),
+                "expected owner full-control ACE in DACL"
+            );
+        }
+        let reloaded1 = SigningKeyPair::load_raw_file(&secret_path).expect("load_raw_file 1");
+        assert_eq!(reloaded1.verifying_key(), kp1.verifying_key());
+
+        // Overwrite existing protected key file (verifies no self-lockout under Windows ACL or
+        // Unix 0o600) and verify zero orphan temporary files remain.
+        kp2.save_raw_file(&secret_path)
+            .expect("overwrite save_raw_file 2");
+        let reloaded2 = SigningKeyPair::load_raw_file(&secret_path).expect("load_raw_file 2");
+        assert_eq!(reloaded2.verifying_key(), kp2.verifying_key());
+        let remaining_entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            remaining_entries.len(),
+            1,
+            "expected zero orphan temp files"
+        );
+
+        // Deleting the hardened key file must also succeed cleanly.
+        std::fs::remove_file(&secret_path).expect("remove hardened key file");
+
+        // Bare filename normalizes parent directory to `.` without empty-path failure.
+        assert_eq!(parent_dir_for_save(Path::new("bare.key")), Path::new("."));
+        assert_eq!(
+            parent_dir_for_save(Path::new("sub/nested.key")),
+            Path::new("sub")
+        );
+
+        // Unix symlink target must be rejected fail-closed without overwriting the link target.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"untouched").expect("write victim");
+            let link_path = dir.join("symlink.key");
+            std::os::unix::fs::symlink(&victim, &link_path).expect("symlink");
+            let err = kp1
+                .save_raw_file(&link_path)
+                .expect_err("symlink target must be rejected");
+            assert!(matches!(
+                err,
+                IntegrityError::PathGuard(PathGuardError::SymlinkComponent(_))
+            ));
+            assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_digests_match_single_buffer_reference_over_large_payloads() {
+        let big_a: Vec<u8> = (0..(160 * 1024usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let big_b: Vec<u8> = (0..(96 * 1024usize))
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(7)) & 0xFF) as u8)
+            .collect();
+
+        let hdr = ContainerHeader {
+            magic: liminika_core::CONTAINER_MAGIC,
+            version: liminika_core::CONTAINER_VERSION_V07,
+            topology_crc32: 0x1234_ABCD,
+            container_flags: CONTAINER_FLAG_SNAPSHOT,
+            total_size: 0,
+            timestamp_epoch_sec: 1_700_000_123,
+            section_table_offset: liminika_core::CONTAINER_HEADER_BYTES as u32,
+            section_count: 2,
+            header_size: liminika_core::CONTAINER_HEADER_BYTES as u16,
+            reserved_future: [0; liminika_core::CONTAINER_RESERVED_LEN],
+            header_crc32: 0,
+        };
+        let sections = [
+            SectionInput {
+                kind: 0x0001,
+                flags: 1,
+                payload: &big_a,
+            },
+            SectionInput {
+                kind: SECTION_KIND_BLAKE3_DIGEST,
+                flags: 0,
+                payload: &[0xAAu8; 32],
+            },
+            SectionInput {
+                kind: 0x0002,
+                flags: 3,
+                payload: &big_b,
+            },
+        ];
+
+        for algo in [HashAlgorithm::Blake3, HashAlgorithm::Sha256] {
+            let mut ref_buf = Vec::new();
+            ref_buf.extend_from_slice(CONTAINER_HASH_DOMAIN);
+            ref_buf.extend_from_slice(&algo.section_kind().to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.magic.to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.version.to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.topology_crc32.to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.container_flags.to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.timestamp_epoch_sec.to_le_bytes());
+            for sec in [&sections[0], &sections[2]] {
+                ref_buf.extend_from_slice(&sec.kind.to_le_bytes());
+                ref_buf.extend_from_slice(&sec.flags.to_le_bytes());
+                ref_buf.extend_from_slice(&(sec.payload.len() as u64).to_le_bytes());
+                ref_buf.extend_from_slice(sec.payload);
+            }
+            assert_eq!(
+                compute_container_digest(algo, &hdr, &sections),
+                compute_digest_bytes(algo, &ref_buf)
+            );
+
+            let archive_entries = [
+                ("z.bin", big_b.as_slice()),
+                (ARCHIVE_ENTRY_BLAKE3, &[0xBBu8; 32][..]),
+                ("a.bin", big_a.as_slice()),
+            ];
+            let mut arch_ref = Vec::new();
+            arch_ref.extend_from_slice(ARCHIVE_HASH_DOMAIN);
+            arch_ref.extend_from_slice(&algo.section_kind().to_le_bytes());
+            for (name, payload) in [("a.bin", big_a.as_slice()), ("z.bin", big_b.as_slice())] {
+                arch_ref.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                arch_ref.extend_from_slice(name.as_bytes());
+                arch_ref.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+                arch_ref.extend_from_slice(payload);
+            }
+            assert_eq!(
+                compute_archive_entries_digest(algo, &archive_entries),
+                compute_digest_bytes(algo, &arch_ref)
+            );
+        }
+    }
+
+    #[test]
+    fn whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids() {
+        assert_eq!(
+            parse_whoami_csv_sid(b"\"HOST\\alice\",\"S-1-5-21-100-200-300-1001\"\r\n").unwrap(),
+            "S-1-5-21-100-200-300-1001"
+        );
+        // Non-UTF-8 CP932 bytes in username column must still yield valid ASCII SID.
+        assert_eq!(
+            parse_whoami_csv_sid(b"\"HOST\\\x8e\x52\x93\x63\",\"S-1-5-21-1-2-3-500\"\r\n").unwrap(),
+            "S-1-5-21-1-2-3-500"
+        );
+        // Comma and spaces inside quoted account name column.
+        assert_eq!(
+            parse_whoami_csv_sid(b"\"CORP\\Doe, Jane\",\"S-1-5-18\"\n").unwrap(),
+            "S-1-5-18"
+        );
+
+        for malformed in [
+            b"" as &[u8],
+            b"\"HOST\\alice\",\"S-1-5\"\r\n",
+            b"\"HOST\\alice\",\"S-1-5-abc\"\r\n",
+            b"\"HOST\\alice\",\"S-2-5-18\"\r\n",
+            b"\"HOST\\alice\",\"S-1-5-18\"extra\r\n",
+            b"\"HOST\\alice\",\"S-1-5-18\"\n\"HOST\\bob\",\"S-1-5-19\"\n",
+            b"HOST\\alice,S-1-5-18\r\n",
+            b"\"HOST\\alice\",\"S-1-5--18\"\r\n",
+        ] {
+            assert!(
+                parse_whoami_csv_sid(malformed).is_err(),
+                "expected malformed whoami output to be rejected: {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bound_sig_message_stack_buffer_matches_wire_format_and_public_key_save_rejects_symlinks() {
+        let digest = [0x42u8; CONTENT_HASH_BYTES];
+        let c_msg = build_bound_sig_message(CONTAINER_SIG_DOMAIN, HashAlgorithm::Blake3, &digest);
+        assert_eq!(c_msg.as_bytes().len(), CONTAINER_SIG_DOMAIN.len() + 2 + 32);
+        assert!(c_msg.as_bytes().starts_with(CONTAINER_SIG_DOMAIN));
+        assert_eq!(
+            &c_msg.as_bytes()[CONTAINER_SIG_DOMAIN.len()..CONTAINER_SIG_DOMAIN.len() + 2],
+            &SECTION_KIND_BLAKE3_DIGEST.to_le_bytes()
+        );
+        assert_eq!(
+            &c_msg.as_bytes()[CONTAINER_SIG_DOMAIN.len() + 2..],
+            &digest[..]
+        );
+
+        let a_msg = build_bound_sig_message(ARCHIVE_SIG_DOMAIN, HashAlgorithm::Sha256, &digest);
+        assert_eq!(a_msg.as_bytes().len(), ARCHIVE_SIG_DOMAIN.len() + 2 + 32);
+        assert!(a_msg.as_bytes().starts_with(ARCHIVE_SIG_DOMAIN));
+
+        let dir = std::env::temp_dir().join(format!("liminika_pub_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let kp1 = SigningKeyPair::from_seed([0x33u8; SECRET_KEY_SEED_BYTES]);
+        let kp2 = SigningKeyPair::from_seed([0x44u8; SECRET_KEY_SEED_BYTES]);
+        let pub_path = dir.join("verify.pub");
+        kp1.verifying_key()
+            .save_raw_file(&pub_path)
+            .expect("save public key");
+        assert_eq!(
+            VerifyingPublicKey::load_raw_file(&pub_path).expect("load public key"),
+            kp1.verifying_key()
+        );
+        kp2.verifying_key()
+            .save_raw_file(&pub_path)
+            .expect("atomic overwrite public key");
+        assert_eq!(
+            VerifyingPublicKey::load_raw_file(&pub_path).expect("reload public key"),
+            kp2.verifying_key()
+        );
+
+        let leftover_tmp = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "no temp key files should remain");
+
+        #[cfg(unix)]
+        {
+            let victim = dir.join("pub_victim.txt");
+            std::fs::write(&victim, b"untouched").expect("write victim");
+            let link_path = dir.join("symlink.pub");
+            std::os::unix::fs::symlink(&victim, &link_path).expect("symlink");
+            let err = kp1
+                .verifying_key()
+                .save_raw_file(&link_path)
+                .expect_err("symlink target must be rejected");
+            assert!(matches!(
+                err,
+                IntegrityError::PathGuard(PathGuardError::SymlinkComponent(_))
+            ));
+            assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

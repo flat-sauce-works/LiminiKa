@@ -23,12 +23,13 @@ use liminika_liminal::{
     MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
     PULSE_FLAG_POLICY_VETO, PolicyTag, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    propagate_upward, restrict_blocks_egress,
+    TemporalKind, propagate_upward, restrict_blocks_egress,
 };
 
+use crate::clock::AbsenceClockMode;
+use crate::domain_map::{DomainMapFilter, render_static_domain_map_mermaid};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
-use crate::time::EvaporationUnitSec;
 
 /// Unique dense index identifying one space inside a [`TopologyAtlas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +58,30 @@ pub struct PageLocator {
     pub state_rel: Option<String>,
 }
 
+/// Declarative non-unfolding cross-boundary observation link before compiling into
+/// [`TopologyAtlas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CrossBoundaryLinkBlueprint {
+    /// Observing space index inside [`AtlasBlueprint::spaces`].
+    pub observer: usize,
+    /// Local port slot on `observer` (`0..MAX_PORTS`) receiving the folded observation.
+    pub local_port: u8,
+    /// Observed target space index inside [`AtlasBlueprint::spaces`] (never unfolded).
+    pub target: usize,
+}
+
+/// Compiled non-unfolding cross-boundary observation link stored in [`TopologyAtlas`] CSR arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CrossBoundaryLink {
+    /// Observing space identifier.
+    pub observer: SpaceId,
+    /// Local port slot on `observer` (`0..MAX_PORTS`).
+    pub local_port: u8,
+    /// Observed target space identifier consulted via its dormant `BoundaryPulse` without
+    /// advancing the target's local clock.
+    pub target: SpaceId,
+}
+
 /// Declarative blueprint describing one space node before compiling into an immutable
 /// [`TopologyAtlas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,10 +94,14 @@ pub struct SpaceBlueprint {
     pub parent_port: u8,
     /// Structural `PORT_ROLE_*` role bits assigned to this node.
     pub role_flags: u8,
+    /// Temporal ontology of this space (`Temporal` vs `Timeless`).
+    pub temporal_kind: TemporalKind,
     /// `true` when this space is strictly local-only (never exported into `.lmnkp`).
     pub is_local_only: bool,
     /// Static 4x8-bit locality signature hint for zero-unfold dormant resonance matching.
     pub locality_sig_hint: u32,
+    /// Optional domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
+    pub domain_tag: u16,
     /// Immutable flat 16-port / 8-lane topology of this space.
     pub topology: SpaceTopology,
     /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
@@ -83,8 +112,9 @@ pub struct SpaceBlueprint {
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-    /// Optional per-space wall-clock evaporation step (`None` uses pager default).
-    pub evaporation_unit_sec: Option<EvaporationUnitSec>,
+    /// Optional per-space absence evaporation clock mode (`HostPhysicalSec` strictly at
+    /// `depth <= 1`; `ParentTurns` at any `Temporal` depth; disabled for `Timeless`).
+    pub absence_mode: Option<AbsenceClockMode>,
 }
 
 /// Complete declarative graph blueprint compiled into an immutable [`TopologyAtlas`].
@@ -92,6 +122,8 @@ pub struct SpaceBlueprint {
 pub struct AtlasBlueprint {
     /// Ordered space definitions (`0..spaces.len()`).
     pub spaces: Vec<SpaceBlueprint>,
+    /// Non-unfolding cross-boundary observation links (`observer -> target`).
+    pub cross_links: Vec<CrossBoundaryLinkBlueprint>,
 }
 
 /// Lean immutable registry descriptor for one space inside [`TopologyAtlas`].
@@ -101,16 +133,26 @@ pub struct SpaceNode {
     pub id: SpaceId,
     /// Parent space identifier (`None` for roots).
     pub parent: Option<SpaceId>,
+    /// Depth-1 subtree root ancestor (roots carry their own [`SpaceId`]).
+    pub subtree_root: SpaceId,
+    /// Tree depth from root (`0` = root, `1` = direct child, `>= 2` = deeper descendant).
+    pub depth: u8,
     /// Port index on parent (`0..MAX_PORTS`).
     pub parent_port: u8,
     /// Structural `PORT_ROLE_*` bits.
     pub role_flags: u8,
+    /// Temporal ontology of this space (`Temporal` vs `Timeless`).
+    pub temporal_kind: TemporalKind,
     /// `true` when confined strictly to local execution and `.lmnkl` state.
     pub is_local_only: bool,
     /// Transitive upward-propagated policy tags from this space and all descendants.
     pub transitive_tags: PolicyTag,
     /// Transitive upward-propagated restriction bits from this space and all descendants.
     pub transitive_restrict: u8,
+    /// Resolved absence evaporation clock mode enforced by depth and temporal kind.
+    pub absence_mode: AbsenceClockMode,
+    /// Domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
+    pub domain_tag: u16,
     /// 4x8-bit locality signature hint for dormant resonance routing.
     pub locality_sig_hint: u32,
     /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
@@ -180,6 +222,24 @@ pub enum AtlasError {
     UntrustedMutationClearance,
     /// Distinct [`SpaceTopology`] templates exceeded the `u16` intern table limit (`65,535`).
     TopologyTemplateOverflow,
+    /// Space declared an absence clock incompatible with its tree depth (`HostPhysicalSec` at
+    /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence evaporation).
+    InvalidAbsenceClock {
+        /// Offending space index.
+        space_index: usize,
+        /// Resolved tree depth of the offending space.
+        depth: u8,
+    },
+    /// Non-unfolding [`CrossBoundaryLinkBlueprint`] referenced an invalid space, self-link,
+    /// colliding/out-of-range port, or portable-to-local observation.
+    InvalidCrossLink {
+        /// Observing space index.
+        observer: usize,
+        /// Target space index.
+        target: usize,
+        /// Local port slot on `observer`.
+        port: u8,
+    },
 }
 
 impl fmt::Display for AtlasError {
@@ -237,6 +297,18 @@ impl fmt::Display for AtlasError {
             Self::TopologyTemplateOverflow => {
                 f.write_str("distinct SpaceTopology templates exceeded u16 intern table limit")
             }
+            Self::InvalidAbsenceClock { space_index, depth } => write!(
+                f,
+                "space {space_index} (depth {depth}) declared an invalid absence clock mode"
+            ),
+            Self::InvalidCrossLink {
+                observer,
+                target,
+                port,
+            } => write!(
+                f,
+                "invalid cross-boundary link from space {observer} port {port} to space {target}"
+            ),
         }
     }
 }
@@ -288,6 +360,10 @@ pub struct TopologyAtlas {
     nodes: Box<[SpaceNode]>,
     child_ranges: Box<[(u32, u16)]>,
     child_ids: Box<[SpaceId]>,
+    cross_link_ranges: Box<[(u32, u16)]>,
+    cross_links: Box<[CrossBoundaryLink]>,
+    subtree_ranges: Box<[(u32, u32)]>,
+    dfs_order: Box<[SpaceId]>,
     names: Box<[String]>,
     locators: Box<[PageLocator]>,
     topology_templates: Box<[SpaceTopology]>,
@@ -325,7 +401,10 @@ impl TopologyAtlas {
                     error,
                 });
             }
-            if !sp.resonance.is_valid() || sp.bound_specs.iter().any(|b| !b.is_valid()) {
+            if !sp.resonance.is_valid()
+                || sp.bound_specs.iter().any(|b| !b.is_valid())
+                || sp.topology.is_timeless_domain() != (sp.temporal_kind == TemporalKind::Timeless)
+            {
                 return Err(AtlasError::InvalidPolicy { space_index: idx });
             }
             if let Err(error) = validate_archive_relative_path(&sp.page_locator.blueprint_rel) {
@@ -391,10 +470,92 @@ impl TopologyAtlas {
             return Err(AtlasError::CycleDetected);
         }
 
-        // Bottom-up transitive taint propagation and static indirect egress hazard audit.
+        // Compute tree depths, depth-1 subtree roots, and enforce depth/temporal absence clocks.
+        let mut depths = vec![0u8; n];
+        let mut subtree_roots = vec![SpaceId(0); n];
+        let mut resolved_absence = vec![AbsenceClockMode::DISABLED; n];
+        for &u in &topo_order {
+            let sp = &blueprint.spaces[u];
+            if let Some(p_idx) = sp.parent {
+                depths[u] = depths[p_idx].saturating_add(1);
+                subtree_roots[u] = if depths[p_idx] == 0 {
+                    SpaceId(u as u32)
+                } else {
+                    subtree_roots[p_idx]
+                };
+            } else {
+                depths[u] = 0;
+                subtree_roots[u] = SpaceId(u as u32);
+            }
+            if sp.temporal_kind == TemporalKind::Timeless {
+                if sp
+                    .absence_mode
+                    .is_some_and(|m| !m.is_disabled() || m.is_host_physical_sec())
+                {
+                    return Err(AtlasError::InvalidAbsenceClock {
+                        space_index: u,
+                        depth: depths[u],
+                    });
+                }
+                resolved_absence[u] = AbsenceClockMode::DISABLED;
+            } else {
+                if depths[u] >= 2
+                    && sp
+                        .absence_mode
+                        .is_some_and(AbsenceClockMode::is_host_physical_sec)
+                {
+                    return Err(AtlasError::InvalidAbsenceClock {
+                        space_index: u,
+                        depth: depths[u],
+                    });
+                }
+                resolved_absence[u] = sp.absence_mode.unwrap_or(AbsenceClockMode::DISABLED);
+            }
+        }
+
+        // Validate and group non-unfolding CrossBoundaryLink edges into CSR per observer.
+        let mut links_per_observer: Vec<Vec<CrossBoundaryLink>> = vec![Vec::new(); n];
+        for cl in &blueprint.cross_links {
+            if cl.observer >= n || cl.target >= n || cl.observer == cl.target {
+                return Err(AtlasError::InvalidCrossLink {
+                    observer: cl.observer,
+                    target: cl.target,
+                    port: cl.local_port,
+                });
+            }
+            let obs_sp = &blueprint.spaces[cl.observer];
+            let tgt_sp = &blueprint.spaces[cl.target];
+            if (cl.local_port as usize) >= MAX_PORTS
+                || cl.local_port >= obs_sp.topology.port_count
+                || !bound_ports.insert((cl.observer, cl.local_port))
+            {
+                return Err(AtlasError::InvalidCrossLink {
+                    observer: cl.observer,
+                    target: cl.target,
+                    port: cl.local_port,
+                });
+            }
+            if !obs_sp.is_local_only && tgt_sp.is_local_only {
+                return Err(AtlasError::InvalidCrossLink {
+                    observer: cl.observer,
+                    target: cl.target,
+                    port: cl.local_port,
+                });
+            }
+            links_per_observer[cl.observer].push(CrossBoundaryLink {
+                observer: SpaceId(cl.observer as u32),
+                local_port: cl.local_port,
+                target: SpaceId(cl.target as u32),
+            });
+        }
+        for links in &mut links_per_observer {
+            links.sort_by_key(|l| (l.local_port, l.target));
+        }
+
+        // Fixed-point transitive taint propagation across parent-child trees AND CrossBoundaryLinks.
         let mut trans_tags = vec![PolicyTag::NONE; n];
         let mut trans_restrict = vec![0u8; n];
-        for &u in topo_order.iter().rev() {
+        for u in 0..n {
             let sp = &blueprint.spaces[u];
             let mut u_tags = PolicyTag::NONE;
             let mut u_res = 0u8;
@@ -402,32 +563,82 @@ impl TopologyAtlas {
                 u_tags = u_tags.union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
                 u_res = propagate_upward(u_res, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
             }
+            let p_cnt = (sp.topology.port_count as usize).min(MAX_PORTS);
+            for port in sp.topology.ports.iter().take(p_cnt) {
+                u_tags = u_tags.union(port.policy_tag);
+                u_res = propagate_upward(u_res, port.restrict_mask);
+            }
+            trans_tags[u] = u_tags;
+            trans_restrict[u] = u_res;
+        }
+        for _ in 0..=n {
+            let mut changed = false;
+            for &u in topo_order.iter().rev() {
+                let mut u_tags = trans_tags[u];
+                let mut u_res = trans_restrict[u];
+                for &child_idx in &adj[u] {
+                    let prop_tags = PolicyTag::new(
+                        trans_tags[child_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+                    );
+                    u_tags = u_tags.union(prop_tags);
+                    u_res = propagate_upward(u_res, trans_restrict[child_idx]);
+                }
+                for link in &links_per_observer[u] {
+                    let t_idx = link.target.index();
+                    let prop_tags =
+                        PolicyTag::new(trans_tags[t_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
+                    u_tags = u_tags.union(prop_tags);
+                    u_res = propagate_upward(u_res, trans_restrict[t_idx]);
+                }
+                if u_tags != trans_tags[u] || u_res != trans_restrict[u] {
+                    trans_tags[u] = u_tags;
+                    trans_restrict[u] = u_res;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Static indirect egress hazard audit over both child ports and CrossBoundaryLink ports.
+        for (u, sp) in blueprint.spaces.iter().enumerate() {
             let mut eff_port_tags = [PolicyTag::NONE; MAX_PORTS];
             let mut eff_port_res = [0u8; MAX_PORTS];
             let p_cnt = (sp.topology.port_count as usize).min(MAX_PORTS);
             for p in 0..p_cnt {
                 eff_port_tags[p] = sp.topology.ports[p].policy_tag;
                 eff_port_res[p] = sp.topology.ports[p].restrict_mask;
-                u_tags = u_tags.union(eff_port_tags[p]);
-                u_res = propagate_upward(u_res, eff_port_res[p]);
             }
-
-            // Fold child subtrees into their bound ports and audit static lanes.
+            let mut audited_ports = 0u16;
             for &child_idx in &adj[u] {
                 let p = blueprint.spaces[child_idx].parent_port as usize;
                 let prop_tags =
                     PolicyTag::new(trans_tags[child_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
-                let prop_res = trans_restrict[child_idx];
                 eff_port_tags[p] = eff_port_tags[p].union(prop_tags);
-                eff_port_res[p] = propagate_upward(eff_port_res[p], prop_res);
-                u_tags = u_tags.union(prop_tags);
-                u_res = propagate_upward(u_res, prop_res);
-
-                // Audit every lane touching this child port for uncontained egress hazard.
-                let l_cnt = sp.topology.lane_count as usize;
-                let child_bit = 1u16 << p;
+                eff_port_res[p] = propagate_upward(eff_port_res[p], trans_restrict[child_idx]);
+                audited_ports |= 1u16 << p;
+            }
+            for link in &links_per_observer[u] {
+                let p = link.local_port as usize;
+                let t_idx = link.target.index();
+                let prop_tags =
+                    PolicyTag::new(trans_tags[t_idx].raw() & CROSS_SPACE_PROPAGATED_TAG_MASK);
+                eff_port_tags[p] = eff_port_tags[p].union(prop_tags);
+                eff_port_res[p] = propagate_upward(eff_port_res[p], trans_restrict[t_idx]);
+                audited_ports |= 1u16 << p;
+            }
+            if audited_ports == 0 {
+                continue;
+            }
+            let l_cnt = sp.topology.lane_count as usize;
+            let mut scan = audited_ports;
+            while scan != 0 {
+                let p = scan.trailing_zeros() as usize;
+                scan &= scan - 1;
+                let port_bit = 1u16 << p;
                 for lane in sp.topology.lanes.iter().copied().take(l_cnt) {
-                    if (lane.port_mask & child_bit) == 0 {
+                    if (lane.port_mask & port_bit) == 0 {
                         continue;
                     }
                     let mut lane_tags = PolicyTag::NONE;
@@ -449,11 +660,9 @@ impl TopologyAtlas {
                     }
                 }
             }
-            trans_tags[u] = u_tags;
-            trans_restrict[u] = u_res;
         }
 
-        // Pack CSR child slices and compute separated public vs active CRC32 digests.
+        // Pack CSR child slices, CSR cross-boundary links, and iterative Euler-tour DFS slices.
         let mut child_ranges = Vec::with_capacity(n);
         let mut child_ids = Vec::with_capacity(n);
         for children in &adj {
@@ -464,6 +673,17 @@ impl TopologyAtlas {
                 child_ids.push(SpaceId(c as u32));
             }
         }
+
+        let mut cross_link_ranges = Vec::with_capacity(n);
+        let mut cross_links = Vec::with_capacity(blueprint.cross_links.len());
+        for links in &links_per_observer {
+            let offset = cross_links.len() as u32;
+            let len = links.len() as u16;
+            cross_link_ranges.push((offset, len));
+            cross_links.extend_from_slice(links);
+        }
+
+        let (subtree_ranges, dfs_order) = build_euler_subtree_csr(n, &blueprint.spaces, &adj);
 
         let mut pub_hash_buf = Vec::new();
         let mut act_hash_buf = Vec::new();
@@ -494,11 +714,16 @@ impl TopologyAtlas {
             let node = SpaceNode {
                 id: SpaceId(idx as u32),
                 parent: sp.parent.map(|p| SpaceId(p as u32)),
+                subtree_root: subtree_roots[idx],
+                depth: depths[idx],
                 parent_port: sp.parent_port,
                 role_flags: sp.role_flags,
+                temporal_kind: sp.temporal_kind,
                 is_local_only: sp.is_local_only,
                 transitive_tags: trans_tags[idx],
                 transitive_restrict: trans_restrict[idx],
+                absence_mode: resolved_absence[idx],
+                domain_tag: sp.domain_tag,
                 locality_sig_hint: sp.locality_sig_hint,
                 topology_crc32: topo_crc,
                 executor_slot: sp.executor_slot,
@@ -507,6 +732,18 @@ impl TopologyAtlas {
             append_active_node_digest(&mut act_hash_buf, &node, &sp.name, parent_name);
             if !sp.is_local_only {
                 append_public_node_digest(&mut pub_hash_buf, &node, &sp.name, parent_name);
+            }
+            for link in &links_per_observer[idx] {
+                let target_name = blueprint.spaces[link.target.index()].name.as_str();
+                append_cross_link_digest(&mut act_hash_buf, &sp.name, link.local_port, target_name);
+                if !sp.is_local_only && !blueprint.spaces[link.target.index()].is_local_only {
+                    append_cross_link_digest(
+                        &mut pub_hash_buf,
+                        &sp.name,
+                        link.local_port,
+                        target_name,
+                    );
+                }
             }
             nodes.push(node);
             names.push(sp.name.clone());
@@ -522,6 +759,10 @@ impl TopologyAtlas {
             nodes: nodes.into_boxed_slice(),
             child_ranges: child_ranges.into_boxed_slice(),
             child_ids: child_ids.into_boxed_slice(),
+            cross_link_ranges: cross_link_ranges.into_boxed_slice(),
+            cross_links: cross_links.into_boxed_slice(),
+            subtree_ranges: subtree_ranges.into_boxed_slice(),
+            dfs_order: dfs_order.into_boxed_slice(),
             names: names.into_boxed_slice(),
             locators: locators.into_boxed_slice(),
             topology_templates: topology_templates.into_boxed_slice(),
@@ -615,6 +856,71 @@ impl TopologyAtlas {
         &self.child_ids[start..end]
     }
 
+    /// Returns the slice of non-unfolding [`CrossBoundaryLink`] entries originating from
+    /// `observer`.
+    #[inline(always)]
+    #[must_use]
+    pub fn cross_links(&self, observer: SpaceId) -> &[CrossBoundaryLink] {
+        let Some(&(offset, len)) = self.cross_link_ranges.get(observer.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + (len as usize);
+        &self.cross_links[start..end]
+    }
+
+    /// Returns the complete contiguous DFS pre-order subtree rooted at `root` in `O(1)` lookup
+    /// (`O(K)` slice).
+    #[inline(always)]
+    #[must_use]
+    pub fn subtree_members(&self, root: SpaceId) -> &[SpaceId] {
+        let Some(&(offset, len)) = self.subtree_ranges.get(root.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + (len as usize);
+        &self.dfs_order[start..end]
+    }
+
+    /// Extracts space IDs matching `filter` strictly in `O(K)` time where `K` is the number of
+    /// returned spaces.
+    #[must_use]
+    pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
+        match filter {
+            DomainMapFilter::All => self.dfs_order.to_vec(),
+            DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
+            DomainMapFilter::BoundedSubtree { root, max_depth } => {
+                let Some(root_node) = self.node(root) else {
+                    return Vec::new();
+                };
+                let max_abs_depth = root_node.depth.saturating_add(max_depth);
+                let mut out = Vec::new();
+                let mut stack = vec![root];
+                while let Some(u) = stack.pop() {
+                    let Some(u_node) = self.node(u) else {
+                        continue;
+                    };
+                    out.push(u);
+                    if u_node.depth < max_abs_depth {
+                        let ch = self.children(u);
+                        for &c in ch.iter().rev() {
+                            stack.push(c);
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter`,
+    /// separating `Temporal` trees from `Timeless` spaces and distinguishing solid time-ownership
+    /// edges from dashed non-unfolding [`CrossBoundaryLink`] edges.
+    #[must_use]
+    pub fn render_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
+        render_static_domain_map_mermaid(self, filter)
+    }
+
     /// Borrows the deduplicated shared [`SpaceTopology`] template assigned to `id`.
     #[inline(always)]
     #[must_use]
@@ -645,6 +951,10 @@ impl TopologyAtlas {
         let base = std::mem::size_of_val(self.nodes.as_ref())
             + std::mem::size_of_val(self.child_ranges.as_ref())
             + std::mem::size_of_val(self.child_ids.as_ref())
+            + std::mem::size_of_val(self.cross_link_ranges.as_ref())
+            + std::mem::size_of_val(self.cross_links.as_ref())
+            + std::mem::size_of_val(self.subtree_ranges.as_ref())
+            + std::mem::size_of_val(self.dfs_order.as_ref())
             + std::mem::size_of_val(self.names.as_ref())
             + std::mem::size_of_val(self.locators.as_ref())
             + self.topology_storage_bytes();
@@ -664,7 +974,7 @@ impl TopologyAtlas {
         let mut out = String::from("flowchart TD\n");
         for node in self.nodes.iter() {
             let id = node.id;
-            let label = self.name(id).unwrap_or("space");
+            let label = escape_mermaid_label(self.name(id).unwrap_or("space"));
             let scope_badge = if node.is_local_only {
                 "LocalOnly"
             } else {
@@ -699,6 +1009,88 @@ impl TopologyAtlas {
     }
 }
 
+/// Escapes syntax-sensitive Mermaid/HTML characters and sanitizes control characters inside a
+/// double-quoted node label in a single pass while keeping standard identifier text unchanged.
+pub(crate) fn escape_mermaid_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            c if c.is_control() => out.push(' '),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '#' => out.push_str("&#35;"),
+            '%' => out.push_str("&#37;"),
+            '`' => out.push_str("&#96;"),
+            '\\' => out.push_str("&#92;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '(' => out.push_str("&#40;"),
+            ')' => out.push_str("&#41;"),
+            '{' => out.push_str("&#123;"),
+            '}' => out.push_str("&#125;"),
+            ';' => out.push_str("&#59;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn build_euler_subtree_csr(
+    n: usize,
+    spaces: &[SpaceBlueprint],
+    adj: &[Vec<usize>],
+) -> (Vec<(u32, u32)>, Vec<SpaceId>) {
+    let mut subtree_ranges = vec![(0u32, 0u32); n];
+    let mut dfs_order = Vec::with_capacity(n);
+    // Iterative DFS stack: `(node_index, is_exit_marker)`.
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n * 2);
+    for (idx, sp) in spaces.iter().enumerate().rev() {
+        if sp.parent.is_none() {
+            stack.push((idx, false));
+        }
+    }
+    while let Some((u, exiting)) = stack.pop() {
+        if exiting {
+            let start = subtree_ranges[u].0;
+            let len = (dfs_order.len() as u32).saturating_sub(start);
+            subtree_ranges[u] = (start, len);
+        } else {
+            let start = dfs_order.len() as u32;
+            subtree_ranges[u] = (start, 0);
+            dfs_order.push(SpaceId(u as u32));
+            stack.push((u, true));
+            for &c in adj[u].iter().rev() {
+                stack.push((c, false));
+            }
+        }
+    }
+    (subtree_ranges, dfs_order)
+}
+
+fn append_absence_mode_digest(buf: &mut Vec<u8>, mode: AbsenceClockMode) {
+    match mode {
+        AbsenceClockMode::ParentTurns(n) => {
+            buf.push(0);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        AbsenceClockMode::HostPhysicalSec(u) => {
+            buf.push(1);
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+}
+
+fn append_cross_link_digest(buf: &mut Vec<u8>, obs_name: &str, port: u8, target_name: &str) {
+    buf.push(0xCC);
+    buf.extend_from_slice(&(obs_name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(obs_name.as_bytes());
+    buf.push(port);
+    buf.extend_from_slice(&(target_name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(target_name.as_bytes());
+}
+
 fn append_public_node_digest(
     buf: &mut Vec<u8>,
     node: &SpaceNode,
@@ -715,6 +1107,9 @@ fn append_public_node_digest(
     }
     buf.push(node.parent_port);
     buf.push(node.role_flags);
+    buf.push(node.temporal_kind.code());
+    buf.extend_from_slice(&node.domain_tag.to_le_bytes());
+    append_absence_mode_digest(buf, node.absence_mode);
     buf.extend_from_slice(&node.locality_sig_hint.to_le_bytes());
     buf.extend_from_slice(&node.topology_crc32.to_le_bytes());
     buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -814,6 +1209,24 @@ impl DynamicSpaceTable {
     pub fn clear_dirty(&mut self, id: SpaceId) {
         if let Some(slot) = self.dirty.get_mut(id.index()) {
             *slot = false;
+        }
+    }
+
+    /// Restores `id`'s pulse, step counter, and dirty flag verbatim (used when rolling back a
+    /// partially unfolded domain turn after a sibling/parent execution error).
+    #[inline]
+    pub(crate) fn restore_entry(
+        &mut self,
+        id: SpaceId,
+        pulse: BoundaryPulse,
+        step_count: u32,
+        dirty: bool,
+    ) {
+        let idx = id.index();
+        if idx < self.pulses.len() {
+            self.pulses[idx] = pulse;
+            self.step_counts[idx] = step_count;
+            self.dirty[idx] = dirty;
         }
     }
 

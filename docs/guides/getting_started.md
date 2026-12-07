@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers building LiminiKa (`v0.7.0`) locally, running `liminika-cli`, `cargo xtask`, and native C11/C++20 C-ABI tests, and optionally running local GPU evaluation under `eval/candle_eval/`. Command examples use POSIX shell syntax; on Windows PowerShell, run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`) and check `$LASTEXITCODE` explicitly.
+This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtask`, and native C11/C++20 C-ABI tests, and optionally running local GPU evaluation under `eval/candle_eval/`. Command examples use POSIX shell syntax; on Windows PowerShell, run CMake/CTest from a Visual Studio x64 Developer Command Prompt (`vcvars64.bat`) and check `$LASTEXITCODE` explicitly.
 
 ## 1. Prerequisites
 
@@ -24,7 +24,7 @@ The root workspace contains **10 crates** organized into three tiers (see [`docs
   - `crates/host` (`liminika-host`): `0 ext`, `0 std::fs`, WASM in-memory host substrate.
   - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
   - `crates/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
-  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0700` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
+  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0800` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
 - **Official Adapter (`adapters/`)**:
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).
 - **Tooling**: `xtask/` (zero-dep architecture gate, hygiene fixer, C/C++ check, Mermaid map generator).
@@ -100,7 +100,7 @@ See the [C-ABI Specification](../specs/c_abi_spec.md) and [`ffi/examples/minimal
 
 ## 5. Local LLM Evaluation (`eval/candle_eval`)
 
-`eval/candle_eval/` is an isolated Cargo workspace (`v0.7.0`, `candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
+`eval/candle_eval/` is an isolated Cargo workspace (`candle 0.11`, `tokenizers 0.23`) kept outside the root `Cargo.lock` so the core workspace remains minimal.
 
 ```bash
 # Check CPU compilation & lints without requiring model weights or CUDA

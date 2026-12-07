@@ -22,7 +22,7 @@ pub const MAX_LANES: usize = 8;
 /// Maximum simultaneous ensemble width (`4` lanes = half of `MAX_LANES`, exact cache packing).
 pub const MAX_ENSEMBLE_K: u8 = 4;
 
-/// Maximum extra synthesized or residual cut faces alongside the `MAX_PORTS` port slots (`4`).
+/// Maximum extra synthesized or residual descriptors alongside the `MAX_PORTS` port slots (`4`).
 pub const MAX_AUX_SEAMS: usize = 4;
 
 /// Fixed stack capacity of [`crate::seam::CutPool`] (`MAX_PORTS + MAX_AUX_SEAMS = 20`).
@@ -37,7 +37,7 @@ pub const NO_LANE_SELECTED: u8 = 0xFF;
 /// Reserved synthetic domain identifier for an emitted residual energy trace (`0x00FF`).
 pub const RESIDUAL_DOMAIN_ID: u16 = 0x00FF;
 
-/// High-bit tag applied to synthesized `LatentEcho` cut faces so they never alias physical ports.
+/// High-bit tag applied to synthesized `LatentEcho` descriptors so they never alias physical ports.
 pub const SYNTH_DOMAIN_BIT: u16 = 1 << 15;
 
 /// Discrete safety invariant: minimum overlapping channel bits required for a seam coupling (`2`,
@@ -49,6 +49,21 @@ pub const SIG_BAND_COUNT: usize = 4;
 
 /// Bit width of one 8-bit locality signature band (`8` bits).
 pub const SIG_BAND_BITS: u32 = 8;
+
+/// Total bit width of a 32-bit `locality_sig` (`4 * 8 = 32` bits).
+pub const LOCALITY_SIG_BITS: usize = 32;
+
+/// Minimum simultaneous `Timeless` projections required to observe `InterTimeless` mismatch (`2`).
+pub const MIN_INTER_TIMELESS_COUNT: u32 = 2;
+
+/// Minimum simultaneously adopted lanes required for non-zero ensemble divergence (`2`).
+pub const MIN_SPLIT_LANES: u8 = 2;
+
+/// Exact observation count for the O(1) pairwise weighted-majority signature short-circuit (`2`).
+pub const PAIR_OBSERVATION_COUNT: u8 = 2;
+
+/// Bit shift placing the focal-port priority flag above per-port Q0.7 weight keys (`16`).
+pub const FOCAL_TIE_KEY_SHIFT: u32 = 16;
 
 /// Bitmask extracting one 8-bit locality signature band (`0xFF`).
 pub const SIG_BAND_MASK: u32 = 0xFF;
@@ -87,8 +102,12 @@ pub const TOPOLOGY_FLAG_ALLOW_ZOOM: u8 = 1 << 0;
 /// Topology flag bit `1`: allows calm stationary early return inside `step_kernel` (`0x02`).
 pub const TOPOLOGY_FLAG_ALLOW_BYPASS: u8 = 1 << 1;
 
-/// Bitmask of all defined `TOPOLOGY_FLAG_*` bits (`0x03`).
-pub const TOPOLOGY_KNOWN_FLAGS: u8 = TOPOLOGY_FLAG_ALLOW_ZOOM | TOPOLOGY_FLAG_ALLOW_BYPASS;
+/// Topology flag bit `2`: marks this space as a clockless `Timeless` domain (`0x04`).
+pub const TOPOLOGY_FLAG_TIMELESS: u8 = 1 << 2;
+
+/// Bitmask of all defined `TOPOLOGY_FLAG_*` bits (`0x07`).
+pub const TOPOLOGY_KNOWN_FLAGS: u8 =
+    TOPOLOGY_FLAG_ALLOW_ZOOM | TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_TIMELESS;
 
 /// Port role bit `0`: reference anchor port of the space (`0x01`).
 pub const PORT_ROLE_ANCHOR: u8 = 1 << 0;
@@ -108,13 +127,21 @@ pub const PORT_ROLE_RESIDUAL: u8 = 1 << 4;
 /// Port role bit `5`: temporal self-history observation port (`0x20`).
 pub const PORT_ROLE_TEMPORAL: u8 = 1 << 5;
 
-/// Bitmask of all defined `PORT_ROLE_*` bits (`0x3F`).
+/// Port role bit `6`: passive clockless abstract port (`0x40`).
+pub const PORT_ROLE_TIMELESS: u8 = 1 << 6;
+
+/// Port role bit `7`: read-only topology-view telemetry port (`0x80`).
+pub const PORT_ROLE_TOPOLOGY_VIEW: u8 = 1 << 7;
+
+/// Bitmask of all defined `PORT_ROLE_*` bits (`0xFF`).
 pub const PORT_ROLE_KNOWN_MASK: u8 = PORT_ROLE_ANCHOR
     | PORT_ROLE_HYPOTHESIS
     | PORT_ROLE_SUBSPACE
     | PORT_ROLE_READ_ONLY
     | PORT_ROLE_RESIDUAL
-    | PORT_ROLE_TEMPORAL;
+    | PORT_ROLE_TEMPORAL
+    | PORT_ROLE_TIMELESS
+    | PORT_ROLE_TOPOLOGY_VIEW;
 
 /// Lane flag bit `0`: lane represents an exploratory speculative branch (`0x01`).
 pub const LANE_FLAG_SPECULATIVE: u8 = 1 << 0;
@@ -175,7 +202,7 @@ pub const BUDGET_FLAG_EXHAUSTED: u8 = 1 << 0;
 /// Local imprint bit `0`: resident is observed (`Interior | Exterior`, `0x0001`).
 pub const IMPRINT_OBSERVED: u16 = 1 << 0;
 
-/// Local imprint bit `1`: resident reads inside the self deadband (`Lacuna::Interior`, `0x0002`).
+/// Local imprint bit `1`: resident reads inside the interior deadband (`Lacuna::Interior`, `0x0002`).
 pub const IMPRINT_INTERIOR: u16 = 1 << 1;
 
 /// Local imprint bit `2`: resident is exterior difference (`Lacuna::Exterior`, `0x0004`).
@@ -228,6 +255,19 @@ pub const SEAM_POLARITY_ACTUAL: u8 = 1;
 
 /// Seam polarity discriminant `2`: virtual projection or hypothesis (`Predicted`).
 pub const SEAM_POLARITY_PREDICTED: u8 = 2;
+
+/// Seam match flag bit `0`: coupled pair crossed `Temporal` vs `Timeless` kinds (`0x01`).
+pub const SEAM_MATCH_FLAG_CROSS_KIND: u8 = 1 << 0;
+
+/// Seam match flag bit `1`: left descriptor originated from a `Timeless` kind (`0x02`).
+pub const SEAM_MATCH_FLAG_TIMELESS_LEFT: u8 = 1 << 1;
+
+/// Seam match flag bit `2`: right descriptor originated from a `Timeless` kind (`0x04`).
+pub const SEAM_MATCH_FLAG_TIMELESS_RIGHT: u8 = 1 << 2;
+
+/// Bitmask of all defined `SEAM_MATCH_FLAG_*` bits (`0x07`).
+pub const SEAM_MATCH_KNOWN_FLAGS: u8 =
+    SEAM_MATCH_FLAG_CROSS_KIND | SEAM_MATCH_FLAG_TIMELESS_LEFT | SEAM_MATCH_FLAG_TIMELESS_RIGHT;
 
 /// Reserved tail byte count inside 8-byte `LaneSpec` (`2` bytes).
 pub const LANE_RESERVED_LEN: usize = 2;

@@ -1,7 +1,7 @@
 // name: xtask/src/main.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency Rust `xtask` CLI for LiminiKa `v0.7` architecture verification, single-ledger
+//! Zero-dependency Rust `xtask` CLI for LiminiKa architecture verification, single-ledger
 //! `invariants.rs` magic-number prohibition, domain-agnostic purity gates, and repository hygiene.
 
 #![forbid(unsafe_code)]
@@ -15,15 +15,18 @@ mod scanner;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use crate::cpp_check::CppCheckMode;
 use crate::fix::FixMode;
+
+const UNIX_CHECK_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 #[derive(Default)]
 struct CliArgs {
     check: bool,
     check_cpp: Option<CppCheckMode>,
+    check_unix: bool,
     fix: bool,
     hotspots: bool,
     mermaid_workspace: bool,
@@ -42,16 +45,17 @@ fn print_help() {
     println!(
         "Usage: cargo xtask [OPTIONS]\n\
          \n\
-         Verify LiminiKa v0.7 unidirectional layer DAG, single-ledger invariants.rs magic-number\n\
+         Verify LiminiKa unidirectional layer DAG, single-ledger invariants.rs magic-number\n\
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active v0.7 crates (10-crate workspace) (default).\n\
+           --check              Verify active workspace crates (10-crate workspace) (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
+           --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
-           --hotspots           Print active v0.7 production LOC per file.\n\
-           --mermaid-workspace  Emit Mermaid flowchart TD of active v0.7 workspace crates.\n\
+           --hotspots           Print active workspace production LOC per file.\n\
+           --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --output <PATH>      Optional output path for `--mermaid-workspace`.\n\
            -h, --help           Show this help message."
     );
@@ -71,6 +75,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                     "invalid value for `--check-cpp`: `{s}` (expected `--check-cpp` or `--check-cpp=wsl`)"
                 ));
             }
+            "--check-unix" => args.check_unix = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
             "--output" => {
@@ -87,12 +92,66 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         && !(args.check
             || args.fix
             || args.check_cpp.is_some()
+            || args.check_unix
             || args.hotspots
             || args.mermaid_workspace)
     {
         args.check = true;
     }
     Ok(args)
+}
+
+fn run_unix_clippy_check(root: &Path) -> Result<(), String> {
+    let rustup_out = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to execute `rustup target list --installed`: {e}"))?;
+    if !rustup_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rustup_out.stderr);
+        return Err(format!(
+            "`rustup target list --installed` failed (exit {:?}):\n{stderr}",
+            rustup_out.status.code()
+        ));
+    }
+    let installed = String::from_utf8_lossy(&rustup_out.stdout);
+    let has_target = installed
+        .lines()
+        .any(|line| line.trim() == UNIX_CHECK_TARGET);
+    if !has_target {
+        return Err(format!(
+            "Rust target `{UNIX_CHECK_TARGET}` is not installed. Run `rustup target add {UNIX_CHECK_TARGET}` first."
+        ));
+    }
+
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(&cargo)
+        .env_remove("RUSTFLAGS")
+        .args([
+            "clippy",
+            "--locked",
+            "--target",
+            UNIX_CHECK_TARGET,
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to execute cargo clippy for `{UNIX_CHECK_TARGET}`: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "Linux cross-target clippy (`{UNIX_CHECK_TARGET}`) failed (exit {:?})",
+            status.code()
+        ));
+    }
+    println!(
+        "Linux cross-target clippy passed (`{UNIX_CHECK_TARGET}`, --workspace --all-targets --all-features)."
+    );
+    Ok(())
 }
 
 fn emit_diagram(
@@ -161,15 +220,15 @@ fn main() -> ExitCode {
     if args.check && !args.fix {
         let violations = gates::run_checks(&root);
         if !violations.is_empty() {
-            println!("Error: v0.7 architecture, purity, invariants ledger, or hygiene violation:");
+            println!("Error: architecture, purity, invariants ledger, or hygiene violation:");
             for v in violations {
                 println!("  {v}");
             }
             exit_code = ExitCode::FAILURE;
         } else {
             println!(
-                "All v0.7 DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic purity, \
-                 single-ledger invariants.rs magic-number, and file hygiene gates passed \
+                "All workspace DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic \
+                 purity, single-ledger invariants.rs magic-number, and file hygiene gates passed \
                  (0 violations)."
             );
         }
@@ -181,6 +240,17 @@ fn main() -> ExitCode {
             println!();
         }
         if let Err(err) = cpp_check::run_cpp_checks(&root, cpp_mode) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.check_unix {
+        if printed_any {
+            println!();
+        }
+        if let Err(err) = run_unix_clippy_check(&root) {
             eprintln!("Error: {err}");
             exit_code = ExitCode::FAILURE;
         }
@@ -283,6 +353,10 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let hotspots = parse_args(vec!["--hotspots".to_string()]).unwrap();
         assert!(hotspots.hotspots);
         assert!(!hotspots.check);
+
+        let check_unix = parse_args(vec!["--check-unix".to_string()]).unwrap();
+        assert!(check_unix.check_unix);
+        assert!(!check_unix.check);
 
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }

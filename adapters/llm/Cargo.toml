@@ -21,12 +21,12 @@ default = ["runtime"]
 runtime = ["dep:liminika-host", "dep:liminika-store", "dep:liminika-spec"]
 
 [dependencies]
-liminika-core = { version = "0.7.0", path = "../../crates/core" }
-liminika-host = { version = "0.7.0", path = "../../crates/host", optional = true }
-liminika-kernel = { version = "0.7.0", path = "../../crates/kernel" }
-liminika-liminal = { version = "0.7.0", path = "../../crates/liminal" }
-liminika-spec = { version = "0.7.0", path = "../../crates/spec", optional = true }
-liminika-store = { version = "0.7.0", path = "../../crates/store", optional = true }
+liminika-core = { version = "0.8.0", path = "../../crates/core" }
+liminika-host = { version = "0.8.0", path = "../../crates/host", optional = true }
+liminika-kernel = { version = "0.8.0", path = "../../crates/kernel" }
+liminika-liminal = { version = "0.8.0", path = "../../crates/liminal" }
+liminika-spec = { version = "0.8.0", path = "../../crates/spec", optional = true }
+liminika-store = { version = "0.8.0", path = "../../crates/store", optional = true }
 
 [[test]]
 name = "runtime_bridge_e2e"

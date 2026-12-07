@@ -189,14 +189,14 @@ fn all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         op: LMNK_HORIZON_OP_INIT,
         epoch_id: 1,
         face: liminika_kernel::CutFaceRaw {
-            domain_id: 1,
+            channel_id: 1,
             polarity: SEAM_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
             restrict_mask: RESTRICT_EPHEMERAL,
             energy_q7: 40,
-            reserved: 0,
+            temporal_kind: 0,
             source_sig: 0xAA_BB_CC_DD,
         },
         seam_policy: SeamPolicy::with_egress_triad(),
@@ -401,4 +401,18 @@ fn all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         "expected 0 heap allocations across all 14 FFI exports"
     );
     assert_eq!(bytes, 0, "expected 0 heap bytes across all 14 FFI exports");
+}
+
+#[cfg(not(all(miri, windows)))]
+#[test]
+fn counting_alloc_positive_control_canary() {
+    let guard = AllocGuard::start();
+    let boxed = std::hint::black_box(Box::new(1u64));
+    let (calls, bytes) = guard.snapshot();
+    drop(guard);
+    drop(boxed);
+    assert!(
+        calls >= 1 && bytes >= std::mem::size_of::<u64>(),
+        "CountingAlloc failed to intercept heap allocation: calls={calls}, bytes={bytes}"
+    );
 }

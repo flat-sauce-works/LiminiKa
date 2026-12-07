@@ -1,22 +1,27 @@
 // name: crates/host/src/observer_index.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic two-tier hybrid multi-observer temporal index ([`ObserverIndex`]).
+//! Domain-agnostic two-tier hybrid multi-observer and worldline temporal index ([`ObserverIndex`]).
 //!
-//! Tracks per-space observation epochs across up to `16` independent observer channels without
-//! enlarging `Lv.0`–`Lv.2` atomic bricks or introducing tuning knobs:
-//! - **Tier 1 (L1-friendly dense header, `8 B` / space)**: `last_main_epoch: LogicalEpoch`
-//!   (`4 B`), `observer_mask: u16` (`2 B`), and `warm_slot: u16` (`2 B`). At `4,096` spaces this
-//!   occupies exactly `32 KiB`.
+//! Tracks per-space discrete cut-turn worldlines, 32-parent-turn phase windows, and observation
+//! epochs across up to `16` independent observer channels without enlarging `Lv.0`–`Lv.2`
+//! fixed-size wire units or introducing tuning parameters:
+//! - **Tier 1 (L1-friendly dense worldline header, `16 B` / space)**: `local_epoch: LogicalEpoch`
+//!   (`4 B`), `last_seen_parent_epoch: LogicalEpoch` (`4 B`), `phase_window_bits: u32` (`4 B`),
+//!   `observer_mask: u16` (`2 B`), and `warm_slot: u16` (`2 B`). At `4,096` spaces this occupies
+//!   exactly `64 KiB` (`0 B` VRAM delta).
 //! - **Tier 2 (L2-friendly sparse warm pool, `256..=512` slots x `64 B` cache lines)**: holds
 //!   per-channel `[LogicalEpoch; 16]` frozen epochs (`16–32 KiB`) paired with a reverse
 //!   `owner_space_id: Box<[u32]>` table (`1–2 KiB`).
+//! - **Flagless freeze**: unstepped spaces incur zero background mutation; `effective_phase_window`
+//!   computes lazy non-mutating phase shifts in `O(1)`, and `local_epoch == LogicalEpoch::ZERO`
+//!   distinguishes cold birth from post-birth silence.
 //! - **Single-observer zero-overhead fast path**: spaces touched by at most one observer channel
 //!   consume zero Tier 2 warm slots. When a second distinct channel arrives, the first channel's
-//!   frozen `last_main_epoch` is promoted losslessly into the newly claimed Tier 2 slot.
+//!   frozen `local_epoch` is promoted losslessly into the newly claimed Tier 2 slot.
 //! - **Read-time ownership verification**: every Tier 2 lookup verifies
 //!   `owner_space_id[slot] == space_id` as the sole source of truth and falls back fail-closed in
-//!   one branch to Tier 1 `last_main_epoch` on reuse/eviction (zero aliasing, monotonic).
+//!   one branch to Tier 1 `local_epoch` on reuse/eviction (zero aliasing, monotonic).
 //! - **Zero privilege interference**: strictly read-only temporal metadata; never interacts with
 //!   `Clearance<Commit>`, `PolicyTag`, or `RESTRICT_PINNED`.
 
@@ -73,37 +78,60 @@ impl ObserverChannel {
     }
 }
 
-/// Tier 1 L1-friendly dense per-space header (`8 B`, `#[repr(C)]`, zero implicit padding).
+/// Width of the discrete parent-turn phase activity window (`32` parent cut turns).
+pub const PHASE_WINDOW_BITS: u32 = 32;
+
+/// Tier 1 L1-friendly dense per-space worldline header (`16 B`, `#[repr(C)]`, zero implicit
+/// padding).
 ///
-/// Uses clockless `Lv.0` [`LogicalEpoch`] (`u32`) rather than truncating `WallClockSec(u64)`.
+/// Unifies discrete space-local cut-turn tracking (`local_epoch`, `last_seen_parent_epoch`,
+/// `phase_window_bits`) with multi-observer Tier 2 warm-slot bookkeeping in `16 B` / space
+/// (`64 KiB` at `4,096` spaces, `0 B` VRAM growth).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpaceObserverHeader {
-    /// Most recent monotonic logical epoch across any observer touching this space (`4 B`).
-    pub last_main_epoch: LogicalEpoch,
+pub struct SpaceWorldlineHeader {
+    /// Space-local discrete cut-turn epoch (or monotonic main observer epoch, `4 B`).
+    pub local_epoch: LogicalEpoch,
+    /// Parent space's `local_epoch` observed at this space's most recent active cut (`4 B`).
+    pub last_seen_parent_epoch: LogicalEpoch,
+    /// Recent 32-parent-turn co-activity bitmask (bit 0 = latest active parent turn, `4 B`).
+    pub phase_window_bits: u32,
     /// Bitmask of observer channels that have touched this space (`0..16`, `2 B`).
     pub observer_mask: u16,
     /// Bound Tier 2 warm pool slot index, or [`WARM_SLOT_NONE`] when unallocated (`2 B`).
     pub warm_slot: u16,
 }
 
-impl Default for SpaceObserverHeader {
+/// Compatibility alias for [`SpaceWorldlineHeader`].
+pub type SpaceObserverHeader = SpaceWorldlineHeader;
+
+impl Default for SpaceWorldlineHeader {
     #[inline(always)]
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl SpaceObserverHeader {
-    /// Returns an untouched dense header with zero epoch, empty mask, and no warm slot.
+impl SpaceWorldlineHeader {
+    /// Returns an untouched dense worldline header with zero epochs, empty phase window, empty
+    /// observer mask, and no warm slot.
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            last_main_epoch: LogicalEpoch::ZERO,
+            local_epoch: LogicalEpoch::ZERO,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
             observer_mask: 0,
             warm_slot: WARM_SLOT_NONE,
         }
+    }
+
+    /// Returns `true` when this space has never executed a cut turn (`local_epoch == ZERO`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_cold_birth(self) -> bool {
+        self.local_epoch.raw() == 0
     }
 
     /// Returns the number of distinct observer channels that have touched this space.
@@ -143,7 +171,8 @@ impl WarmObserverSlot {
 /// Two-tier B x C hybrid multi-observer temporal index (`liminika-host` only).
 #[derive(Debug, Clone)]
 pub struct ObserverIndex {
-    headers: Box<[SpaceObserverHeader]>,
+    headers: Box<[SpaceWorldlineHeader]>,
+    last_active_macro_epochs: Box<[LogicalEpoch]>,
     warm_pool: Box<[WarmObserverSlot]>,
     owner_space_id: Box<[u32]>,
     warm_evictions: u64,
@@ -156,7 +185,8 @@ impl ObserverIndex {
     pub fn new(space_count: usize, warm_capacity: usize) -> Self {
         let cap = warm_capacity.clamp(1, MAX_WARM_POOL_CAPACITY);
         Self {
-            headers: vec![SpaceObserverHeader::empty(); space_count].into_boxed_slice(),
+            headers: vec![SpaceWorldlineHeader::empty(); space_count].into_boxed_slice(),
+            last_active_macro_epochs: vec![LogicalEpoch::ZERO; space_count].into_boxed_slice(),
             warm_pool: vec![WarmObserverSlot::zeroed(); cap].into_boxed_slice(),
             owner_space_id: vec![OWNER_SPACE_NONE; cap].into_boxed_slice(),
             warm_evictions: 0,
@@ -199,20 +229,188 @@ impl ObserverIndex {
         self.warm_evictions
     }
 
-    /// Returns the exact resident byte footprint of Tier 1 headers, Tier 2 warm pool, and reverse
-    /// ownership index (`50,176 B` at `4,096` spaces / `256` slots; `67,584 B` at `512` slots).
+    /// Returns the exact resident byte footprint of Tier 1 worldline headers, parallel global
+    /// macro-activity epochs, Tier 2 warm pool, and reverse ownership index (`99,328 B` at
+    /// `4,096` spaces / `256` slots; `116,736 B` at `512` slots).
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
         size_of_val(self.headers.as_ref())
+            + size_of_val(self.last_active_macro_epochs.as_ref())
             + size_of_val(self.warm_pool.as_ref())
             + size_of_val(self.owner_space_id.as_ref())
     }
 
-    /// Borrows the Tier 1 dense header for `space_id`.
+    /// Borrows the Tier 1 dense worldline header for `space_id`.
     #[inline(always)]
     #[must_use]
-    pub fn header(&self, space_id: SpaceId) -> Option<&SpaceObserverHeader> {
+    pub fn header(&self, space_id: SpaceId) -> Option<&SpaceWorldlineHeader> {
         self.headers.get(space_id.index())
+    }
+
+    /// Returns the space-local discrete cut-turn epoch for `space_id` (`LogicalEpoch::ZERO` if
+    /// cold or out of range).
+    #[inline(always)]
+    #[must_use]
+    pub fn local_epoch(&self, space_id: SpaceId) -> LogicalEpoch {
+        self.headers
+            .get(space_id.index())
+            .map_or(LogicalEpoch::ZERO, |h| h.local_epoch)
+    }
+
+    /// Returns the global macro-turn epoch at which `space_id` was last active (`LogicalEpoch::ZERO`
+    /// if never active or out of range).
+    #[inline(always)]
+    #[must_use]
+    pub fn last_active_macro_epoch(&self, space_id: SpaceId) -> LogicalEpoch {
+        self.last_active_macro_epochs
+            .get(space_id.index())
+            .copied()
+            .unwrap_or(LogicalEpoch::ZERO)
+    }
+
+    /// Monotonically records global macro-turn activity on `space_id` (`O(1)`).
+    ///
+    /// Returns `false` if `space_id` is out of range.
+    #[inline(always)]
+    pub fn record_macro_activity(&mut self, space_id: SpaceId, macro_epoch: LogicalEpoch) -> bool {
+        let Some(slot) = self.last_active_macro_epochs.get_mut(space_id.index()) else {
+            return false;
+        };
+        *slot = max_epoch(*slot, macro_epoch);
+        true
+    }
+
+    /// Previews the parent-epoch delta for `space_id` without mutating state.
+    ///
+    /// Returns `0` for depth-0 roots (`parent_epoch == None`), out-of-range spaces, or cold-birth
+    /// spaces (`local_epoch == LogicalEpoch::ZERO`) to suppress false `ClockDrift` on first cut.
+    #[inline(always)]
+    #[must_use]
+    pub fn parent_delta_preview(
+        &self,
+        space_id: SpaceId,
+        parent_epoch: Option<LogicalEpoch>,
+    ) -> u32 {
+        let Some(pe) = parent_epoch else {
+            return 0;
+        };
+        let Some(h) = self.headers.get(space_id.index()) else {
+            return 0;
+        };
+        if h.is_cold_birth() {
+            0
+        } else {
+            pe.elapsed_since(h.last_seen_parent_epoch)
+        }
+    }
+
+    /// Records one discrete cut turn on `space_id` under flagless-freeze semantics, updating
+    /// `local_epoch` (`+1`), `last_seen_parent_epoch`, and the 32-parent-turn `phase_window_bits`
+    /// in `O(1)`, and returns the elapsed parent-epoch delta (`0` for roots and cold birth).
+    ///
+    /// - Depth-0 root (`parent_epoch == None`): increments `local_epoch` by `1`, shifts
+    ///   `phase_window_bits` left by `1` with bit `0` set, and returns `0`.
+    /// - Child space (`Some(pe)`), cold birth (`local_epoch == LogicalEpoch::ZERO`): initializes
+    ///   `last_seen_parent_epoch = pe`, `phase_window_bits = 1`, `local_epoch = 1`, and returns `0`.
+    /// - Child space (`Some(pe)`), subsequent cuts: computes `delta = pe.elapsed_since(last_seen)`,
+    ///   updates `phase_window_bits = if delta >= 32 { 1 } else { (bits << delta) | 1 }`, advances
+    ///   `last_seen_parent_epoch = max(last_seen, pe)` and `local_epoch += 1`, and returns `delta`.
+    pub fn record_step(&mut self, space_id: SpaceId, parent_epoch: Option<LogicalEpoch>) -> u32 {
+        let Some(h) = self.headers.get_mut(space_id.index()) else {
+            return 0;
+        };
+        let Some(pe) = parent_epoch else {
+            h.local_epoch = h.local_epoch.next();
+            h.phase_window_bits = (h.phase_window_bits << 1) | 1;
+            return 0;
+        };
+        if h.is_cold_birth() {
+            h.local_epoch = h.local_epoch.next();
+            h.last_seen_parent_epoch = pe;
+            h.phase_window_bits = 1;
+            return 0;
+        }
+        let delta = pe.elapsed_since(h.last_seen_parent_epoch);
+        h.phase_window_bits = if delta >= PHASE_WINDOW_BITS {
+            1
+        } else {
+            (h.phase_window_bits << delta) | 1
+        };
+        h.last_seen_parent_epoch = max_epoch(h.last_seen_parent_epoch, pe);
+        h.local_epoch = h.local_epoch.next();
+        delta
+    }
+
+    /// Computes the live 32-parent-turn activity phase window of `space_id` at `parent_epoch`
+    /// without mutating dormant headers (`O(1)` lazy shift).
+    ///
+    /// Returns `0` for cold-birth spaces, out-of-range spaces, or spaces silent for `>= 32`
+    /// parent cut turns.
+    #[inline(always)]
+    #[must_use]
+    pub fn effective_phase_window(&self, space_id: SpaceId, parent_epoch: LogicalEpoch) -> u32 {
+        let Some(h) = self.headers.get(space_id.index()) else {
+            return 0;
+        };
+        if h.is_cold_birth() || h.phase_window_bits == 0 {
+            return 0;
+        }
+        let delta = parent_epoch.elapsed_since(h.last_seen_parent_epoch);
+        if delta >= PHASE_WINDOW_BITS {
+            0
+        } else {
+            h.phase_window_bits << delta
+        }
+    }
+
+    /// Pure-integer two-axis phase co-activity between sibling spaces `a` and `b` at
+    /// `parent_epoch`, returning `(popcnt(A & B), popcnt(A | B))` without mutating either header.
+    #[inline(always)]
+    #[must_use]
+    pub fn phase_coactivity(
+        &self,
+        a: SpaceId,
+        b: SpaceId,
+        parent_epoch: LogicalEpoch,
+    ) -> (u32, u32) {
+        let wa = self.effective_phase_window(a, parent_epoch);
+        let wb = self.effective_phase_window(b, parent_epoch);
+        ((wa & wb).count_ones(), (wa | wb).count_ones())
+    }
+
+    /// Restores persisted `.lmnkl` worldline header members into Tier 1 without clobbering
+    /// observer-channel bookkeeping. Returns `false` if `space_id` is out of range.
+    pub fn restore_worldline_header(
+        &mut self,
+        space_id: SpaceId,
+        local_epoch: LogicalEpoch,
+        last_seen_parent_epoch: LogicalEpoch,
+        phase_window_bits: u32,
+    ) -> bool {
+        let Some(h) = self.headers.get_mut(space_id.index()) else {
+            return false;
+        };
+        h.local_epoch = local_epoch;
+        h.last_seen_parent_epoch = last_seen_parent_epoch;
+        h.phase_window_bits = phase_window_bits;
+        true
+    }
+
+    /// Restores both the Tier 1 worldline header and the parallel global macro-activity epoch of
+    /// `space_id` verbatim when rolling back a partially executed domain turn.
+    pub(crate) fn restore_exact(
+        &mut self,
+        space_id: SpaceId,
+        header: SpaceWorldlineHeader,
+        last_active_macro_epoch: LogicalEpoch,
+    ) {
+        let idx = space_id.index();
+        if let Some(h) = self.headers.get_mut(idx) {
+            *h = header;
+        }
+        if let Some(slot) = self.last_active_macro_epochs.get_mut(idx) {
+            *slot = last_active_macro_epoch;
+        }
     }
 
     /// Records an observation of `space_id` by `channel` at clockless logical `epoch`.
@@ -238,11 +436,12 @@ impl ObserverIndex {
         let prev_header = self.headers[idx];
         let bit = channel.bit();
         let next_mask = prev_header.observer_mask | bit;
-        let next_main = max_epoch(prev_header.last_main_epoch, epoch);
+        let next_main = max_epoch(prev_header.local_epoch, epoch);
+        self.last_active_macro_epochs[idx] = max_epoch(self.last_active_macro_epochs[idx], epoch);
 
         // Fast path: single observer (<= 1 distinct channel) never consumes a Tier 2 warm slot.
         if next_mask.count_ones() <= 1 {
-            self.headers[idx].last_main_epoch = next_main;
+            self.headers[idx].local_epoch = next_main;
             self.headers[idx].observer_mask = next_mask;
             return true;
         }
@@ -258,7 +457,7 @@ impl ObserverIndex {
             while prior_bits != 0 {
                 let ch = prior_bits.trailing_zeros() as usize;
                 prior_bits &= prior_bits - 1;
-                fresh_slot.channel_epochs[ch] = prev_header.last_main_epoch;
+                fresh_slot.channel_epochs[ch] = prev_header.local_epoch;
             }
             self.warm_pool[claimed] = fresh_slot;
             self.owner_space_id[claimed] = space_id.0;
@@ -268,7 +467,7 @@ impl ObserverIndex {
         let ch_idx = channel.index();
         self.warm_pool[slot_idx].channel_epochs[ch_idx] =
             max_epoch(self.warm_pool[slot_idx].channel_epochs[ch_idx], epoch);
-        self.headers[idx].last_main_epoch = next_main;
+        self.headers[idx].local_epoch = next_main;
         self.headers[idx].observer_mask = next_mask;
         self.headers[idx].warm_slot = slot_idx as u16;
         true
@@ -294,7 +493,7 @@ impl ObserverIndex {
             Some(self.warm_pool[slot_idx].channel_epochs[channel.index()])
         } else {
             // Single-observer fast path or evicted Tier 2 slot: fail-closed to Tier 1 header.
-            Some(header.last_main_epoch)
+            Some(header.local_epoch)
         }
     }
 
@@ -312,14 +511,15 @@ impl ObserverIndex {
             .map(|last| now.elapsed_since(last))
     }
 
-    /// Space-level recency distance `Delta t_i = now - last_main_epoch` from Tier 1 (`O(1)`),
-    /// directly reusable by single-broker eviction ordering without scanning Tier 2.
+    /// Space-level global idle distance `Delta t_i = now - last_active_macro_epoch` (`O(1)`),
+    /// directly reusable by single-broker eviction ordering without conflating per-space local
+    /// step counters with global macro turn epochs.
     #[inline]
     #[must_use]
     pub fn main_elapsed(&self, space_id: SpaceId, now: LogicalEpoch) -> u32 {
-        self.headers
+        self.last_active_macro_epochs
             .get(space_id.index())
-            .map_or(now.raw(), |h| now.elapsed_since(h.last_main_epoch))
+            .map_or(now.raw(), |&last| now.elapsed_since(last))
     }
 
     /// Horizontal (cross-observer) temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct
@@ -356,7 +556,7 @@ impl ObserverIndex {
     fn verified_warm_slot_index(
         &self,
         space_id: SpaceId,
-        header: SpaceObserverHeader,
+        header: SpaceWorldlineHeader,
     ) -> Option<usize> {
         if header.warm_slot == WARM_SLOT_NONE {
             return None;
@@ -388,9 +588,10 @@ impl ObserverIndex {
                 return slot_idx;
             }
             let owner_epoch = self
-                .headers
+                .last_active_macro_epochs
                 .get(owner_raw as usize)
-                .map_or(LogicalEpoch::ZERO, |h| h.last_main_epoch);
+                .copied()
+                .unwrap_or(LogicalEpoch::ZERO);
             if owner_epoch < oldest_epoch {
                 oldest_epoch = owner_epoch;
                 victim_slot = slot_idx;
@@ -407,7 +608,8 @@ const fn max_epoch(a: LogicalEpoch, b: LogicalEpoch) -> LogicalEpoch {
 }
 
 const _: () = {
-    assert!(size_of::<SpaceObserverHeader>() == 8);
+    assert!(size_of::<SpaceWorldlineHeader>() == 16);
+    assert!(align_of::<SpaceWorldlineHeader>() == 4);
     assert!(size_of::<WarmObserverSlot>() == 64);
     assert!(align_of::<WarmObserverSlot>() == 64);
 };
@@ -419,20 +621,40 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED};
 
     #[test]
-    fn memory_footprint_matches_50_to_66_kib_budget_at_4096_spaces() {
+    fn memory_footprint_matches_tier1_worldline_budget_at_4096_spaces() {
         let idx_256 = ObserverIndex::new(4_096, 256);
         assert_eq!(
             idx_256.estimated_ram_bytes(),
-            4_096 * 8 + 256 * 64 + 256 * 4
+            4_096 * 16 + 4_096 * 4 + 256 * 64 + 256 * 4
         );
-        assert_eq!(idx_256.estimated_ram_bytes(), 50_176);
+        assert_eq!(idx_256.estimated_ram_bytes(), 99_328);
 
         let idx_512 = ObserverIndex::new(4_096, 512);
         assert_eq!(
             idx_512.estimated_ram_bytes(),
-            4_096 * 8 + 512 * 64 + 512 * 4
+            4_096 * 16 + 4_096 * 4 + 512 * 64 + 512 * 4
         );
-        assert_eq!(idx_512.estimated_ram_bytes(), 67_584);
+        assert_eq!(idx_512.estimated_ram_bytes(), 116_736);
+    }
+
+    #[test]
+    fn main_elapsed_uses_global_macro_activity_not_local_step_count() {
+        let mut idx = ObserverIndex::new(4, 4);
+        let old_busy = SpaceId(0);
+        let fresh_new = SpaceId(1);
+        for _ in 0..100 {
+            let _ = idx.record_step(old_busy, None);
+        }
+        assert!(idx.record_macro_activity(old_busy, LogicalEpoch::new(100)));
+
+        let _ = idx.record_step(fresh_new, None);
+        assert!(idx.record_macro_activity(fresh_new, LogicalEpoch::new(200)));
+
+        let now = LogicalEpoch::new(200);
+        assert_eq!(idx.local_epoch(old_busy), LogicalEpoch::new(100));
+        assert_eq!(idx.local_epoch(fresh_new), LogicalEpoch::new(1));
+        assert_eq!(idx.main_elapsed(old_busy, now), 100);
+        assert_eq!(idx.main_elapsed(fresh_new, now), 0);
     }
 
     #[test]
@@ -457,10 +679,7 @@ mod tests {
         assert_eq!(idx.warm_occupied_count(), 1);
         assert_eq!(idx.channel_epoch(s, ch0), Some(LogicalEpoch::new(25)));
         assert_eq!(idx.channel_epoch(s, ch3), Some(LogicalEpoch::new(40)));
-        assert_eq!(
-            idx.header(s).unwrap().last_main_epoch,
-            LogicalEpoch::new(40)
-        );
+        assert_eq!(idx.header(s).unwrap().local_epoch, LogicalEpoch::new(40));
 
         // Vertical elapsed and horizontal resonance gap queries are exact.
         assert_eq!(

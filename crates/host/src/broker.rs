@@ -4,7 +4,7 @@
 //! Generic telemetry-driven pressure gradient and single-broker contention arbiter
 //! ([`ResourceBroker`], [`BrokerDomain`], [`BrokerPolicy`], [`OffloadTier`]).
 //!
-//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, zero weight knobs):
+//! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, no weight parameters):
 //! - Observes anonymous `BoundBank`-compatible resource axes (`0..8`, `headroom_q7` in `0..=128`).
 //! - Arbitrates multiple competing domains through a **single broker** to prevent synchronized
 //!   oscillation or collateral eviction across disjoint resource axes (`axis_mask: u8`).
@@ -20,8 +20,8 @@ use liminika_core::BoundBank;
 use liminika_liminal::{LogicalEpoch, Q7_UNIT};
 
 use crate::atlas::SpaceId;
+use crate::clock::HoldTicks;
 use crate::observer_index::ObserverIndex;
-use crate::time::HoldTicks;
 
 /// Maximum anonymous telemetry axes arbitrated by [`ResourceBroker`] (`8`, bit width of `u8`).
 pub const MAX_BROKER_AXES: usize = 8;
@@ -103,12 +103,12 @@ pub struct AxisReading {
     pub axis: AxisId,
     /// Remaining capacity headroom in Q0.7 (`0..=128`; `128` = full headroom, `0` = exhausted).
     pub headroom_q7: u8,
-    /// `true` when the axis has breached its upper wall or latched a fault.
+    /// `true` when the axis has breached its upper ceiling or latched a fault.
     pub wall_or_fault: bool,
 }
 
 impl AxisReading {
-    /// Constructs a reading from raw Q0.7 headroom and wall/fault state.
+    /// Constructs a reading from raw Q0.7 headroom and ceiling-breach/fault state.
     #[inline(always)]
     #[must_use]
     pub const fn new(axis: AxisId, headroom_q7: u8, wall_or_fault: bool) -> Self {
@@ -188,7 +188,7 @@ pub trait BrokerDomain {
 pub struct BrokerPolicy {
     /// Axis enters pressure when `headroom_q7 <= pressure_enter_headroom_q7` or `wall_or_fault`.
     pub pressure_enter_headroom_q7: u8,
-    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no wall/fault.
+    /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no breach/fault.
     pub pressure_exit_headroom_q7: u8,
     /// Consecutive pressure ticks required before fast elastic single-slot eviction fires.
     pub evict_hold: HoldTicks,
@@ -265,7 +265,7 @@ pub struct BrokerDecision {
 }
 
 /// Single central contention arbiter coordinating arbitrary domain participants across up to `8`
-/// anonymous resource axes with zero weight knobs.
+/// anonymous resource axes with no numeric weight parameters.
 #[derive(Debug, Clone)]
 pub struct ResourceBroker {
     policy: BrokerPolicy,
@@ -308,6 +308,10 @@ impl ResourceBroker {
     /// `now` for deterministic `max Delta t` ordering across `domains`.
     ///
     /// Guarantees:
+    /// - Duplicate readings for the same [`AxisId`] within one tick are conservatively folded
+    ///   (`min(headroom_q7)` clamped to `Q7_UNIT`, logical OR of `wall_or_fault`) and processed in
+    ///   canonical ascending axis order, keeping hysteresis counts and decisions invariant to
+    ///   input ordering or repeated sensor reports.
     /// - Only domains whose `axis_mask` includes the contended axis are ever touched.
     /// - At most one elastic reclamation or sleep action executes per contended axis per tick.
     /// - Momentary spikes shorter than `evict_hold` produce zero evictions.
@@ -321,7 +325,28 @@ impl ResourceBroker {
     ) -> BrokerDecision {
         let mut decision = BrokerDecision::default();
 
+        // Fold duplicate readings per axis conservatively into a fixed-size stack array so a
+        // single tick can never advance hysteresis more than once per axis and output is
+        // invariant to input ordering.
+        let mut folded: [Option<AxisReading>; MAX_BROKER_AXES] = [None; MAX_BROKER_AXES];
         for &reading in readings {
+            let idx = reading.axis.index();
+            if idx >= MAX_BROKER_AXES {
+                continue;
+            }
+            let clamped =
+                AxisReading::new(reading.axis, reading.headroom_q7, reading.wall_or_fault);
+            folded[idx] = Some(match folded[idx] {
+                None => clamped,
+                Some(existing) => AxisReading {
+                    axis: existing.axis,
+                    headroom_q7: existing.headroom_q7.min(clamped.headroom_q7),
+                    wall_or_fault: existing.wall_or_fault || clamped.wall_or_fault,
+                },
+            });
+        }
+
+        for reading in folded.into_iter().flatten() {
             let axis = reading.axis;
             let st = &mut self.axis_states[axis.index()];
 
@@ -361,12 +386,13 @@ impl ResourceBroker {
                 {
                     decision.actions.push(action);
                 }
-            } else if state_snap.calm_hold.reached(self.policy.restore_hold)
-                && let Some(action) = self.arbitrate_calm_axis(axis, domains, observer_index, now)
-            {
-                // Pace restoration strictly to one slot per calm hold window (prevents ping-pong).
+            } else if state_snap.calm_hold.reached(self.policy.restore_hold) {
+                // Always reset `calm_hold` when a restoration window fires (even if `restore_one`
+                // fails or has nothing pending) so failed loads never spin into every-tick retries.
                 self.axis_states[axis.index()].calm_hold = HoldTicks::ZERO;
-                decision.actions.push(action);
+                if let Some(action) = self.arbitrate_calm_axis(axis, domains, observer_index, now) {
+                    decision.actions.push(action);
+                }
             }
         }
 
@@ -409,7 +435,8 @@ impl ResourceBroker {
 
         // Step 1: Try sequential 1-slot elastic eviction along the ordered candidates.
         let mut any_must_sleep = false;
-        for &(idx, _focused, _dt, domain_id) in &candidates {
+        let mut unfocused_must_sleep_indices: Vec<usize> = Vec::new();
+        for &(idx, focused, _dt, domain_id) in &candidates {
             match domains[idx].reclaim_one(axis) {
                 ReclaimResult::Freed => {
                     return Some(BrokerAction::EvictedElasticSlot { axis, domain_id });
@@ -417,23 +444,42 @@ impl ResourceBroker {
                 ReclaimResult::AlreadyAtFloor => {}
                 ReclaimResult::MustSleep => {
                     any_must_sleep = true;
+                    if !focused {
+                        unfocused_must_sleep_indices.push(idx);
+                    }
                 }
             }
         }
 
-        // Step 2: All matching domains are at their accuracy floor -> only after sustained
-        // `sleep_hold`, put the stalest unfocused domain cleanly to sleep (`Tier2`) so the focused
-        // domain keeps 100% of its accuracy floor.
-        let any_unfocused_awake = candidates.iter().any(|&(_, focused, _, _)| !focused);
-        if pressure_hold.reached(self.policy.sleep_hold) {
+        // Step 2: All matching domains are at their accuracy floor -> put the stalest unfocused
+        // domain cleanly to sleep (`Tier2`) once `sleep_hold` is reached, OR before `sleep_hold`
+        // put strictly those unfocused domains that explicitly signaled `MustSleep` to sleep.
+        let mut any_unfocused_pending_sleep = false;
+        let sleep_hold_reached = pressure_hold.reached(self.policy.sleep_hold);
+        if sleep_hold_reached {
             for &(idx, focused, _dt, domain_id) in &candidates {
                 if !focused && domains[idx].sleep_domain() {
                     return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
                 }
             }
+        } else if !unfocused_must_sleep_indices.is_empty() {
+            for &(idx, focused, _dt, domain_id) in &candidates {
+                if !focused
+                    && unfocused_must_sleep_indices.contains(&idx)
+                    && domains[idx].sleep_domain()
+                {
+                    return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
+                }
+            }
+            any_unfocused_pending_sleep = candidates.iter().any(|&(idx, focused, _, _)| {
+                !focused && !unfocused_must_sleep_indices.contains(&idx)
+            });
+        } else {
+            any_unfocused_pending_sleep = candidates.iter().any(|&(_, focused, _, _)| !focused);
         }
-        // Only when no unfocused awake domain remains, protect the focused domain's 100% floor.
-        if !any_unfocused_awake
+        // Protect the focused domain's 100% floor when no unfocused awake domain can be put to
+        // sleep (either none exist or every unfocused candidate declined `sleep_domain()`).
+        if !any_unfocused_pending_sleep
             && (pressure_hold.reached(self.policy.sleep_hold) || any_must_sleep)
             && let Some(&(_, _, _, focused_id)) = candidates.iter().find(|c| c.1)
         {
@@ -885,5 +931,298 @@ mod tests {
                 domain_id: DomainId(1),
             }]
         );
+    }
+
+    #[test]
+    fn duplicate_axis_readings_in_single_tick_fold_conservatively_and_order_invariantly() {
+        let policy = BrokerPolicy {
+            pressure_enter_headroom_q7: 40,
+            pressure_exit_headroom_q7: 80,
+            evict_hold: HoldTicks::new(2),
+            sleep_hold: HoldTicks::new(3),
+            restore_hold: HoldTicks::new(2),
+        };
+        let axis0 = AxisId::new(0).unwrap();
+        let axis1 = AxisId::new(1).unwrap();
+        let mut obs = ObserverIndex::new(8, 8);
+        let ch0 = ObserverChannel::new(0).unwrap();
+        obs.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
+        obs.record_observation(SpaceId(1), ch0, LogicalEpoch::new(2));
+        let now = LogicalEpoch::new(10);
+
+        // 5 duplicate spike readings on Axis0 within one tick must advance pressure_hold by
+        // strictly 1 tick and must NOT bypass evict_hold = 2.
+        let mut broker = ResourceBroker::new(policy).expect("valid policy");
+        let mut domains = vec![
+            MockDomain::new(1, 0, axis0.bit(), true, 1),
+            MockDomain::new(2, 1, axis0.bit(), false, 1),
+        ];
+        let dup_spikes = [
+            AxisReading::new(axis0, 120, false),
+            AxisReading::new(axis0, 25, false),
+            AxisReading::new(axis0, 10, true),
+            AxisReading::new(axis0, 90, false),
+            AxisReading::new(axis0, 5, false),
+        ];
+        let dec1 = broker.arbitrate_tick(&dup_spikes, &mut domains, &obs, now);
+        assert!(dec1.actions.is_empty());
+        assert_eq!(broker.axis_state(axis0).pressure_hold, HoldTicks::new(1));
+        assert!(broker.axis_state(axis0).under_pressure);
+        assert_eq!(domains[1].elastic_slots, 1);
+
+        // Permuting reading order across axes and duplicate entries yields identical decisions.
+        let mut b_fwd = ResourceBroker::new(policy).expect("valid policy");
+        let mut b_rev = ResourceBroker::new(policy).expect("valid policy");
+        let mut d_fwd = vec![
+            MockDomain::new(1, 0, axis0.bit(), false, 1),
+            MockDomain::new(2, 1, axis1.bit(), false, 1),
+        ];
+        let mut d_rev = d_fwd.clone();
+
+        let fwd_readings = [
+            AxisReading::new(axis0, 110, false),
+            AxisReading::new(axis0, 20, false),
+            AxisReading::new(axis1, 100, false),
+            AxisReading::new(axis1, 10, true),
+        ];
+        let rev_readings = [
+            AxisReading::new(axis1, 10, true),
+            AxisReading::new(axis0, 20, false),
+            AxisReading::new(axis1, 100, false),
+            AxisReading::new(axis0, 110, false),
+        ];
+
+        for _ in 0..2 {
+            let out_fwd = b_fwd.arbitrate_tick(&fwd_readings, &mut d_fwd, &obs, now);
+            let out_rev = b_rev.arbitrate_tick(&rev_readings, &mut d_rev, &obs, now);
+            assert_eq!(out_fwd, out_rev);
+            assert_eq!(b_fwd.axis_state(axis0), b_rev.axis_state(axis0));
+            assert_eq!(b_fwd.axis_state(axis1), b_rev.axis_state(axis1));
+        }
+        assert_eq!(d_fwd[0].elastic_slots, 0);
+        assert_eq!(d_fwd[1].elastic_slots, 0);
+    }
+
+    #[test]
+    fn broker_resets_calm_hold_on_restore_failure_and_handles_must_sleep_and_declined_sleep() {
+        struct CustomDomain {
+            id: DomainId,
+            space: SpaceId,
+            mask: u8,
+            focused: bool,
+            sleeping: bool,
+            force_must_sleep: bool,
+            allow_sleep: bool,
+            restore_attempts: usize,
+        }
+
+        impl BrokerDomain for CustomDomain {
+            fn domain_id(&self) -> DomainId {
+                self.id
+            }
+            fn space_id(&self) -> SpaceId {
+                self.space
+            }
+            fn axis_mask(&self) -> u8 {
+                self.mask
+            }
+            fn current_tier(&self) -> OffloadTier {
+                if self.sleeping {
+                    OffloadTier::Tier2
+                } else {
+                    OffloadTier::Tier1
+                }
+            }
+            fn is_focused(&self) -> bool {
+                self.focused
+            }
+            fn is_sleeping(&self) -> bool {
+                self.sleeping
+            }
+            fn reclaim_one(&mut self, _axis: AxisId) -> ReclaimResult {
+                if self.force_must_sleep {
+                    ReclaimResult::MustSleep
+                } else {
+                    ReclaimResult::AlreadyAtFloor
+                }
+            }
+            fn sleep_domain(&mut self) -> bool {
+                if self.allow_sleep && !self.focused && !self.sleeping {
+                    self.sleeping = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn restore_one(&mut self, _axis: AxisId) -> bool {
+                self.restore_attempts += 1;
+                false
+            }
+        }
+
+        let policy = BrokerPolicy {
+            pressure_enter_headroom_q7: 40,
+            pressure_exit_headroom_q7: 80,
+            evict_hold: HoldTicks::new(1),
+            sleep_hold: HoldTicks::new(4),
+            restore_hold: HoldTicks::new(3),
+        };
+        let axis0 = AxisId::new(0).unwrap();
+        let mut obs = ObserverIndex::new(4, 4);
+        obs.record_macro_activity(SpaceId(0), LogicalEpoch::new(10));
+        obs.record_macro_activity(SpaceId(1), LogicalEpoch::new(2));
+        let now = LogicalEpoch::new(10);
+
+        // 1. Failing restore_one must reset calm_hold (pacing retries to once per restore_hold=3).
+        let mut b_calm = ResourceBroker::new(policy).unwrap();
+        let mut d_fail = [CustomDomain {
+            id: DomainId(1),
+            space: SpaceId(0),
+            mask: axis0.bit(),
+            focused: true,
+            sleeping: false,
+            force_must_sleep: false,
+            allow_sleep: false,
+            restore_attempts: 0,
+        }];
+        for _ in 0..6 {
+            let _ = b_calm.arbitrate_tick(
+                &[AxisReading::new(axis0, 120, false)],
+                &mut d_fail,
+                &obs,
+                now,
+            );
+        }
+        assert_eq!(d_fail[0].restore_attempts, 2);
+
+        // 2. Unfocused MustSleep sleeps immediately before sleep_hold=4.
+        let mut b_ms = ResourceBroker::new(policy).unwrap();
+        let mut d_ms = [
+            CustomDomain {
+                id: DomainId(1),
+                space: SpaceId(0),
+                mask: axis0.bit(),
+                focused: true,
+                sleeping: false,
+                force_must_sleep: false,
+                allow_sleep: false,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(2),
+                space: SpaceId(1),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: true,
+                allow_sleep: true,
+                restore_attempts: 0,
+            },
+        ];
+        let dec_ms =
+            b_ms.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_ms, &obs, now);
+        assert_eq!(
+            dec_ms.actions,
+            vec![BrokerAction::PutDomainToSleep {
+                axis: axis0,
+                domain_id: DomainId(2),
+            }]
+        );
+
+        // 3. When unfocused declines sleep_domain(), broker still protects focused floor.
+        let mut b_decl = ResourceBroker::new(policy).unwrap();
+        let mut d_decl = [
+            CustomDomain {
+                id: DomainId(1),
+                space: SpaceId(0),
+                mask: axis0.bit(),
+                focused: true,
+                sleeping: false,
+                force_must_sleep: false,
+                allow_sleep: false,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(2),
+                space: SpaceId(1),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: false,
+                allow_sleep: false,
+                restore_attempts: 0,
+            },
+        ];
+        let mut last = BrokerDecision::default();
+        for _ in 0..4 {
+            last =
+                b_decl.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_decl, &obs, now);
+        }
+        assert_eq!(
+            last.actions,
+            vec![BrokerAction::FocusedFloorProtected {
+                axis: axis0,
+                domain_id: DomainId(1),
+            }]
+        );
+
+        // 4. Before `sleep_hold`, only the specific unfocused domain that returned `MustSleep`
+        //    may be put to sleep; a staler unfocused `AlreadyAtFloor` peer must remain awake.
+        let mut obs_multi = ObserverIndex::new(3, 8);
+        let _ = obs_multi.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
+        let _ = obs_multi.record_macro_activity(SpaceId(1), LogicalEpoch::new(1)); // dt = 99
+        let _ = obs_multi.record_macro_activity(SpaceId(2), LogicalEpoch::new(90)); // dt = 10
+        let now_multi = LogicalEpoch::new(100);
+        let mut b_target = ResourceBroker::new(policy).unwrap();
+        let mut d_target = [
+            CustomDomain {
+                id: DomainId(1),
+                space: SpaceId(0),
+                mask: axis0.bit(),
+                focused: true,
+                sleeping: false,
+                force_must_sleep: false,
+                allow_sleep: false,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(2),
+                space: SpaceId(1),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: false, // AlreadyAtFloor, staler (dt = 99)
+                allow_sleep: true,
+                restore_attempts: 0,
+            },
+            CustomDomain {
+                id: DomainId(3),
+                space: SpaceId(2),
+                mask: axis0.bit(),
+                focused: false,
+                sleeping: false,
+                force_must_sleep: true, // MustSleep, fresher (dt = 10)
+                allow_sleep: true,
+                restore_attempts: 0,
+            },
+        ];
+        let dec_target = b_target.arbitrate_tick(
+            &[AxisReading::new(axis0, 10, true)],
+            &mut d_target,
+            &obs_multi,
+            now_multi,
+        );
+        assert_eq!(
+            dec_target.actions,
+            vec![BrokerAction::PutDomainToSleep {
+                axis: axis0,
+                domain_id: DomainId(3),
+            }]
+        );
+        assert!(
+            !d_target[1].sleeping,
+            "staler AlreadyAtFloor peer must stay awake"
+        );
+        assert!(d_target[2].sleeping, "MustSleep domain must sleep");
     }
 }

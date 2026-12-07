@@ -22,11 +22,11 @@ crate-type = ["rlib"]
 blake3.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
-liminika-core = { version = "0.7.0", path = "../core" }
-liminika-host = { version = "0.7.0", path = "../host" }
-liminika-kernel = { version = "0.7.0", path = "../kernel" }
-liminika-liminal = { version = "0.7.0", path = "../liminal" }
-liminika-spec = { version = "0.7.0", path = "../spec" }
+liminika-core = { version = "0.8.0", path = "../core" }
+liminika-host = { version = "0.8.0", path = "../host" }
+liminika-kernel = { version = "0.8.0", path = "../kernel" }
+liminika-liminal = { version = "0.8.0", path = "../liminal" }
+liminika-spec = { version = "0.8.0", path = "../spec" }
 sha2.workspace = true
 zeroize.workspace = true
 

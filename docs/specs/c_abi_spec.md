@@ -1,4 +1,4 @@
-# LiminiKa C-ABI Specification (`v0.7.0` / `0x0000_0700`)
+# LiminiKa C-ABI Specification (`0x0000_0800`)
 
 ## 1. Overview & Binary Contract
 
@@ -6,16 +6,16 @@
 
 Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/):
 
-- [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGNAS` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
+- [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGN_MEMBER` / `LMNK_ALIGNAS` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
 - [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 15 status codes, structural capacities, flags, zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `crates/ffi/src/types.rs` 1:1.
 - [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **14** exported `lmnk_*` C-ABI functions.
 
 ### 1.1 ABI Invariants
 
 - **Version Policy**:
-  - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 7`, `LMNK_ABI_VERSION_PATCH = 0`.
-  - `LMNK_ABI_VERSION_HEX = 0x0000_0700`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_FF00`, `LMNK_ABI_VERSION_STRING = "0.7.0"`.
-- **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, organ banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs. There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `crates/ffi/tests/zero_alloc.rs`.
+  - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 8`, `LMNK_ABI_VERSION_PATCH = 0`.
+  - `LMNK_ABI_VERSION_HEX = 0x0000_0800`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_FF00`, `LMNK_ABI_VERSION_STRING = "0.8.0"`.
+- **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, state banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs. There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `crates/ffi/tests/zero_alloc.rs`.
 - **Zero `void*` & Zero Floating-Point**: Every pointer parameter is strongly typed (`const int8_t*`, `const uint8_t*`, `uint8_t*`, or concrete POD struct pointers), and zero `f32`/`f64` values cross the ABI.
 - **Zero-UB POD Validation & Strict Provenance**: Every C-readable struct uses fixed-width integer primitives only (no Rust enums, `bool`, or `Option<T>` directly in wire structs) with zero implicit padding. All pointer inputs check `is_null()` and Strict Provenance `ptr.is_aligned()`, validate leading `uint32_t struct_size` fail-closed, and execute inside `std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
 - **Mandatory Result Checking**: Every export carries `LMNK_NODISCARD`. Canonical byte order is Little-Endian.
@@ -28,22 +28,22 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 | `LMNK_CAP_SIMD_AVX2` | `1 << 1` | Compiled with x86-64 AVX2 target feature enabled |
 | `LMNK_CAP_SIMD_NEON` | `1 << 2` | Compiled with AArch64 / ARM NEON SIMD enabled |
 | `LMNK_CAP_SIMD_WASM128` | `1 << 3` | Compiled with WebAssembly 128-bit SIMD enabled |
-| `LMNK_CAP_ZERO_ALLOC_CORE` | `1 << 4` | Strictly zero heap allocations across all C-ABI entry points |
-| `LMNK_CAP_ZERO_FLOAT_KERNEL` | `1 << 5` | Strictly zero floating-point arithmetic across kernel and organ paths |
+| `LMNK_CAP_ZERO_ALLOC_CORE` | `1 << 4` | Zero heap allocations across all C-ABI entry points |
+| `LMNK_CAP_ZERO_FLOAT_KERNEL` | `1 << 5` | Zero floating-point arithmetic across kernel and state-bank paths |
 | `LMNK_CAP_CONTAINER_V07_BLAKE3` | `1 << 6` | Container codec supports `LMNK` `0x0000_0700` including BLAKE3 `0xFF03` |
 
 ---
 
 ## 2. Exported Function Surface (14 Functions)
 
-Rust exports (`crates/ffi/src/{lib,kernel,compose,organs,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
+Rust exports (`crates/ffi/src/{lib,kernel,compose,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
 
 ### 2.1 Version Handshake & Diagnostics (4 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
-| `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000700U`. |
-| `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.7.0"`. |
+| `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000800U`. |
+| `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.8.0"`. |
 | `lmnk_status_to_string` | `(lmnk_status_t) -> const char*` | Maps status code to a static ASCII symbolic name. |
 | `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size == 64` and populates ABI version, capabilities, container constants, and key POD sizes (`0 alloc`). |
 
@@ -61,7 +61,7 @@ Rust exports (`crates/ffi/src/{lib,kernel,compose,organs,container}.rs`) and C d
 | :--- | :--- | :--- |
 | `lmnk_compose_signed_slots_16x64` | `(const int8_t* slots_16x64, size_t slots_len, const lmnk_compose_slots_params_t*, lmnk_composed_vector64_t* out) -> lmnk_status_t` | Composes up to `16` signed Q0.7 vectors (`64` elements per slot, row-major; `slots_len >= params->slot_count * 64`) into a 192-byte (`align(64)`) dual-precision Q0.7 + Q0.15 `lmnk_composed_vector64_t` (`0 alloc`, `0 float`). |
 
-### 2.4 In-Place Fixed-Capacity Macro Organs (3 Functions)
+### 2.4 In-Place Fixed-Capacity State Banks (3 Functions)
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
@@ -101,8 +101,8 @@ All sizes and alignments below are enforced at compile time on both sides (`LMNK
 | `lmnk_contact_lens_t` | `liminika_kernel::ContactLens` | `16` | `4` | No |
 | `lmnk_seam_policy_t` | `liminika_kernel::SeamPolicy` | `16` | `1` | No |
 | `lmnk_cut_shape_t` | `liminika_kernel::CutShape` | `8` | `2` | No |
-| `lmnk_cut_face_raw_t` | `liminika_kernel::CutFaceRaw` | `20` | `4` | No |
-| `lmnk_seam_match_info_t` | `liminika_kernel::SeamMatchInfo` | `16` | `4` | No |
+| `lmnk_cut_face_raw_t` | `liminika_kernel::CutFaceRaw` (`channel_id: u16`) | `20` | `4` | No |
+| `lmnk_seam_match_info_t` | `liminika_kernel::SeamMatchInfo` (`left_channel`, `right_channel`) | `16` | `4` | No |
 | `lmnk_composed_vector64_t` | `liminika_core::ComposedVector64` | `192` | `64` | No |
 | `lmnk_trace_slot_t` | `liminika_core::TraceSlot` | `16` | `4` | No |
 | `lmnk_bound_summary_t` | `liminika_core::BoundSummary` | `8` | `1` | No |
@@ -135,9 +135,9 @@ All sizes and alignments below are enforced at compile time on both sides (`LMNK
 
 | Constant | Value | Meaning |
 | :--- | :---: | :--- |
-| `LMNK_LACUNA_UNOBSERVED` | `0` | Zero-aperture non-observation (non-interfering) |
-| `LMNK_LACUNA_INTERIOR` | `1` | Observed inside the self deadband (calm shortcut eligible) |
-| `LMNK_LACUNA_EXTERIOR` | `2` | Observed beyond the self deadband (isolated processing) |
+| `LMNK_LACUNA_UNOBSERVED` | `0` | Non-interfering absence of observation (no input signal) |
+| `LMNK_LACUNA_INTERIOR` | `1` | Observed inside the interior deadband (calm shortcut eligible) |
+| `LMNK_LACUNA_EXTERIOR` | `2` | Observed beyond the interior deadband (isolated processing) |
 | `LMNK_LACUNA_UNDEFINED` | `3` | Fault or invariant violation (immediate fail-closed isolation) |
 
 ### 4.2 Status Codes (`lmnk_status_t`, 15 Codes)
@@ -152,7 +152,7 @@ All sizes and alignments below are enforced at compile time on both sides (`LMNK
 | `-6` | `LMNK_ERR_INVALID_STATE` | Caller-supplied state POD violated structural invariants |
 | `-7` | `LMNK_ERR_VERSION_MISMATCH` | Container or payload version did not match `0x0000_0700` |
 | `-8` | `LMNK_ERR_ALIGNMENT` | Pointer did not satisfy required alignment |
-| `-10` | `LMNK_ERR_CAPACITY_EXHAUSTED` | Fixed-capacity organ saturated (e.g., all slots pinned) |
+| `-10` | `LMNK_ERR_CAPACITY_EXHAUSTED` | Fixed-capacity state bank saturated (e.g., all slots pinned) |
 | `-20` | `LMNK_ERR_NOT_FOUND` | Requested container section or entry absent |
 | `-50` | `LMNK_ERR_CONTAINER_CORRUPTED` | Container magic, alignment, span, reserved bytes, or CRC32 failed |
 | `-52` | `LMNK_ERR_TOPOLOGY_INVALID` | `SpaceTopology` failed structural, mask, or TCAM validation |

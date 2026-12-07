@@ -11,7 +11,7 @@ authors.workspace = true
 repository.workspace = true
 keywords = ["liminika", "no-std", "zero-alloc", "fixed-point", "data-plane"]
 categories = ["no-std", "algorithms", "data-structures"]
-description = "Domain-agnostic #![no_std] zero-float data-plane kernels and macro organs for LiminiKa"
+description = "Domain-agnostic #![no_std] zero-float data-plane kernels and fixed-capacity state banks for LiminiKa"
 readme.workspace = true
 
 [lib]
@@ -19,8 +19,8 @@ name = "liminika_core"
 crate-type = ["rlib"]
 
 [dependencies]
-liminika-liminal = { version = "0.7.0", path = "../liminal" }
-liminika-kernel = { version = "0.7.0", path = "../kernel" }
+liminika-liminal = { version = "0.8.0", path = "../liminal" }
+liminika-kernel = { version = "0.8.0", path = "../kernel" }
 
 [lints]
 workspace = true

@@ -172,7 +172,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "liminika-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-host",
  "liminika-spec",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-kernel",
  "liminika-liminal",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-ffi"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-core",
  "liminika-kernel",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-host"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-core",
  "liminika-kernel",
@@ -207,18 +207,18 @@ dependencies = [
 
 [[package]]
 name = "liminika-kernel"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-liminal",
 ]
 
 [[package]]
 name = "liminika-liminal"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "liminika-llm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "liminika-core",
  "liminika-host",
@@ -230,11 +230,11 @@ dependencies = [
 
 [[package]]
 name = "liminika-spec"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "liminika-store"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -347,7 +347,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "xtask"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "zeroize"

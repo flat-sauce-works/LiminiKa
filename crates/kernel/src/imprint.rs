@@ -1,14 +1,14 @@
 // name: crates/kernel/src/imprint.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Ephemeral contact boundary imprinting ([`ContactLens`], [`UnmarkedResident`],
-//! [`imprint_resident`], [`imprint_contacts`]) with zero global semantic dictionaries and zero
-//! empirical cutoff knobs.
+//! Ephemeral boundary channel projection ([`ContactLens`], [`UnmarkedResident`],
+//! [`imprint_resident`], [`imprint_contacts`]) with zero global semantic dictionaries and no
+//! empirical cutoff thresholds.
 //!
-//! Dormant residents remain [`liminika_liminal::Indivisible`] carrying only their static
-//! [`PortSpec`] and current [`liminika_liminal::PortObservation`]. On contact, a visitor's
-//! [`ContactLens`] stamps local channel bits using a single `> 0` excess criterion and 4x8-bit
-//! `locality_sig` band matching onto a stack [`CutPool`].
+//! Dormant residents remain wrapped in [`liminika_liminal::Indivisible`], carrying only their
+//! static [`PortSpec`] and latest [`liminika_liminal::PortObservation`]. During evaluation,
+//! [`ContactLens`] stamps local channel bits using a single `> 0` baseline-subtracted excess
+//! criterion and 4x8-bit `locality_sig` band matching into a stack [`CutPool`].
 //!
 //! # Compile-Time Unmarked Isolation
 //!
@@ -32,7 +32,7 @@ use core::mem::{align_of, size_of};
 use liminika_liminal::{
     Actual, Indivisible, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, RESTRICT_EPHEMERAL,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
 use crate::bound::StepBudget;
@@ -63,7 +63,7 @@ pub struct ResidentWindow {
     pub obs: PortObservation,
 }
 
-/// Dormant resident wrapped as pre-contact [`Indivisible<ResidentWindow>`].
+/// Dormant resident wrapped as an unvalidated [`Indivisible<ResidentWindow>`].
 pub type UnmarkedResident = Indivisible<ResidentWindow>;
 
 /// Wraps a dormant port window into [`UnmarkedResident`].
@@ -82,11 +82,11 @@ pub const fn unmarked_resident(
     })
 }
 
-/// Zero-knob 16-byte (`#[repr(C, align(4))]`, zero implicit padding) visitor contact lens.
+/// Parameter-free 16-byte (`#[repr(C, align(4))]`, zero implicit padding) channel selector.
 ///
 /// Carries strictly structural matching masks and 4x8-bit `locality_sig` band selectors; all
-/// numeric observations are evaluated against the single externally tare-subtracted `> 0` excess
-/// criterion.
+/// numeric observations are evaluated against the single externally baseline-subtracted `> 0`
+/// excess criterion.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContactLens {
@@ -136,7 +136,7 @@ impl ContactLens {
     }
 }
 
-/// Polarity-preserving result of pressing a [`ContactLens`] onto one [`UnmarkedResident`].
+/// Polarity-preserving result of applying a [`ContactLens`] to one [`UnmarkedResident`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImprintedCut {
     /// Confirmed physical observation (`Actual` polarity).
@@ -145,8 +145,8 @@ pub enum ImprintedCut {
     Predicted(CutFace<Predicted>),
 }
 
-/// Computes local 16-bit contact channel mask from `(spec, obs)` under `lens` using the single
-/// tare-subtracted `> 0` excess criterion and 4x8-bit `locality_sig` band matching.
+/// Computes local 16-bit channel mask from `(spec, obs)` under `lens` using the single
+/// baseline-subtracted `> 0` excess criterion and 4x8-bit `locality_sig` band matching.
 #[inline]
 #[must_use]
 pub const fn stamp_contact_channels(
@@ -219,7 +219,7 @@ pub const fn stamp_contact_channels(
     bits & lens.channel_mask
 }
 
-/// Presses `lens` onto one [`UnmarkedResident`], producing an ephemeral [`ImprintedCut`].
+/// Applies `lens` to one [`UnmarkedResident`], producing an ephemeral [`ImprintedCut`].
 ///
 /// **Safety Invariant #2 (Guard 1)**: Live `POLICY_TAG_EGRESS_SINK` residents are physical
 /// actuators and are NEVER downgraded into `Predicted` polarity.
@@ -230,11 +230,11 @@ pub fn imprint_resident(
     resident: &UnmarkedResident,
     budget: &mut StepBudget,
 ) -> Option<ImprintedCut> {
-    // Contact: only an observed Lacuna reading lifts the resident out of Indivisible.
-    let Ok(observed) = (*resident).imprint(resident.as_ref().obs.lacuna()) else {
+    // Only an observed Lacuna reading lifts the resident out of Indivisible.
+    let Ok(observed) = (*resident).imprint_with(|w| w.obs.lacuna()) else {
         return None;
     };
-    let w = observed.as_ref();
+    let w = *observed.as_ref();
     let lac = w.obs.lacuna();
     if w.obs.is_fault() {
         return None;
@@ -255,30 +255,37 @@ pub fn imprint_resident(
         return None;
     }
 
+    let temporal_kind = if w.spec.is_timeless() || w.obs.is_timeless_source() {
+        TemporalKind::Timeless
+    } else {
+        TemporalKind::Temporal
+    };
+
     let as_predicted = !eff_tags.has_any(POLICY_TAG_EGRESS_SINK)
         && (w.spec.is_residual()
             || (matches!(lac, Lacuna::Exterior)
                 && (lens.lens_flags & LENS_FLAG_EXTERIOR_AS_PREDICTED) != 0));
 
     if as_predicted {
-        let pred = CutFace::<Predicted>::from_unmarked(
-            Indivisible::new(stamped),
+        let observed_channels = observed.map_observed(|_| stamped);
+        let pred = CutFace::<Predicted>::from_observed_channels_with_kind(
+            observed_channels,
             w.domain_id,
-            eff_tags,
-            eff_restrict,
-            energy,
+            (eff_tags, eff_restrict),
+            (temporal_kind, energy),
             w.obs.locality_sig,
             budget,
         )?;
         Some(ImprintedCut::Predicted(pred))
     } else {
         let shape = CutShape::new(stamped, 0, MIN_OVERLAP_BITS)?;
-        let act = CutFace::<Actual>::actual(
+        let act = CutFace::<Actual>::actual_with_kind(
             w.domain_id,
             shape,
             eff_tags,
             eff_restrict,
             energy,
+            temporal_kind,
             w.obs.locality_sig,
         )?;
         Some(ImprintedCut::Actual(act))
@@ -297,11 +304,40 @@ pub fn imprint_contacts(
     emitted_residual: EnergyTrace,
     budget: &mut StepBudget,
 ) -> CutPool {
+    imprint_contacts_scoped(
+        lens,
+        topology,
+        observations,
+        u16::MAX,
+        emitted_residual,
+        budget,
+    )
+}
+
+/// Presses `lens` onto populated residents enabled in `active_mask` inside `topology` plus an
+/// optional emitted residual [`EnergyTrace`], returning a stack-allocated [`CutPool`] (`0 alloc`,
+/// residents untouched).
+///
+/// Out-of-scope observations (ports cleared in `active_mask`) are never imprinted and therefore
+/// cannot mint clearances or contribute seam support energy.
+#[inline]
+#[must_use]
+pub fn imprint_contacts_scoped(
+    lens: &ContactLens,
+    topology: &SpaceTopology,
+    observations: &[PortObservation; MAX_PORTS],
+    active_mask: u16,
+    emitted_residual: EnergyTrace,
+    budget: &mut StepBudget,
+) -> CutPool {
     let mut pool = CutPool::empty();
     let limit = (topology.port_count as usize).min(MAX_PORTS);
+    let limit_mask = ((1u32 << limit) - 1) as u16;
+    let mut scan = active_mask & limit_mask;
 
-    let mut i = 0usize;
-    while i < limit {
+    while scan != 0 {
+        let i = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
         let res = unmarked_resident(i as u16, topology.ports[i], observations[i]);
         if let Some(cut) = imprint_resident(lens, &res, budget) {
             let raw = match cut {
@@ -310,7 +346,6 @@ pub fn imprint_contacts(
             };
             let _ = pool.push(raw);
         }
-        i += 1;
     }
 
     if (lens.lens_flags & LENS_FLAG_STAMP_RESIDUAL) != 0

@@ -1,4 +1,4 @@
-// name: crates/liminal/src/time.rs
+// name: crates/liminal/src/epoch.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Clockless, zero-overhead (`#[repr(transparent)]`) logical time primitives shared by `Lv.0`–`Lv.2`.
@@ -122,8 +122,8 @@ impl fmt::Display for LogicalEpoch {
     }
 }
 
-/// Low 16-bit logical epoch wire tag carried inside the 16-byte [`crate::PortObservation`] brick
-/// (`#[repr(transparent)]`, `2` bytes).
+/// Low 16-bit logical epoch wire tag carried inside the 16-byte [`crate::PortObservation`] wire
+/// unit (`#[repr(transparent)]`, `2` bytes).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct EpochLow16(u16);

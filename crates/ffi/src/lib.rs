@@ -1,12 +1,12 @@
 // name: crates/ffi/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0700`) over the pure LiminiKa
+//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0800`) over the pure LiminiKa
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
 //! - **14 `extern "C"` exports** covering handshake, single-path spatial kernel, 16x64 signed
-//!   vector composition, three in-place fixed-capacity organs, and `LMNK` `0x0000_0700` binary
+//!   vector composition, three in-place fixed-capacity state banks, and `LMNK` `0x0000_0700` binary
 //!   containers.
 //! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
@@ -32,9 +32,9 @@ pub mod compose;
 pub mod container;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
-/// In-place fixed-capacity organ FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
-pub mod organs;
-/// Canonical `0x0000_0700` C-ABI constants, status codes, and zero-padding POD layouts.
+/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
+pub mod state_banks;
+/// Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
 
 pub use self::compose::lmnk_compose_signed_slots_16x64;
@@ -42,10 +42,10 @@ pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
 pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate};
-pub use self::organs::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
+pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
 pub use self::types::*;
 
-const ABI_VERSION_CSTR: &CStr = c"0.7.0";
+const ABI_VERSION_CSTR: &CStr = c"0.8.0";
 
 /// Wraps an FFI body in `std::panic::catch_unwind`, converting any panic into
 /// [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
@@ -251,14 +251,14 @@ const fn compiled_capability_flags() -> u64 {
 // Category 1: Version Handshake & Diagnostics (4 exports)
 // ===================================================================
 
-/// Returns the packed hexadecimal ABI version (`0x0000_0700`).
+/// Returns the packed hexadecimal ABI version (`0x0000_0800`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX
 }
 
-/// Returns a static NUL-terminated UTF-8 version string (`"0.7.0"`).
+/// Returns a static NUL-terminated UTF-8 version string (`"0.8.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {
@@ -334,4 +334,18 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             Err(code) => code,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LMNK_ERR_PANIC_CAUGHT, LMNK_OK, LmnkStatus, ffi_guard};
+
+    #[test]
+    fn ffi_guard_converts_unwind_panic_into_panic_caught_status() {
+        assert_eq!(ffi_guard(|| LMNK_OK), LMNK_OK);
+        let status = ffi_guard(|| -> LmnkStatus {
+            panic!("intentional ffi_guard unwind boundary test");
+        });
+        assert_eq!(status, LMNK_ERR_PANIC_CAUGHT);
+    }
 }

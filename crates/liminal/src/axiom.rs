@@ -1,12 +1,15 @@
 // name: crates/liminal/src/axiom.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Boundary axioms of `Lv.0`: cut [`Polarity`], the four-state [`Lacuna`] reading, the pre-contact
-//! [`Indivisible`] carrier, and graded [`Clearance`] witnesses.
+//! Core type-level boundary primitives of `Lv.0`: observation [`Polarity`] ([`Actual`] vs
+//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Indivisible`] carrier,
+//! and graded [`Clearance`] witnesses.
 //!
-//! A value starts [`Indivisible`] (before any contact). An observed [`Lacuna`] reading turns it
-//! into an [`Observed`] [`Clearance`]. Higher levels ([`Action`], [`Commit`]) require both an
-//! unforgeable clear [`crate::policy::PolicyEvalReport`] proof witness and an open gate verdict
+//! An incoming value starts wrapped in [`Indivisible`], which prevents direct borrowing or
+//! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
+//! ([`Lacuna::Interior`] or [`Lacuna::Exterior`]) yields a [`Clearance`] at level [`Observed`].
+//! Higher authority levels ([`Action`], [`Commit`]) require both an unforgeable clear
+//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict
 //! ([`Clearance::mint_verified`]), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
@@ -23,6 +26,12 @@
 //!     Err(_) => unreachable!(),
 //! };
 //! assert_eq!(*observed.as_ref(), 7);
+//!
+//! assert!(Indivisible::new(7u32).imprint_with(|_| Lacuna::Unobserved).is_err());
+//! let classified: Clearance<Observed, u32> = Indivisible::new(7u32)
+//!     .imprint_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
+//!     .unwrap();
+//! assert_eq!(*classified.as_ref(), 7);
 //!
 //! let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
 //! clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
@@ -88,7 +97,7 @@
 //! }
 //! ```
 //!
-//! 6. A [`Predicted`] face cannot be passed where an [`Actual`] face is required (`E0308`):
+//! 6. A [`Predicted`] descriptor cannot be passed where an [`Actual`] descriptor is required (`E0308`):
 //!
 //! ```compile_fail,E0308
 //! use core::marker::PhantomData;
@@ -123,6 +132,22 @@
 //! let mut report = eval_tag_clauses(PolicyTag::new(POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK), &clauses);
 //! report.status = 1;
 //! ```
+//!
+//! 9. An [`Indivisible`] value cannot be borrowed directly via `as_ref()` (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_liminal::Indivisible;
+//! let raw = Indivisible::new(42u32);
+//! let _ = raw.as_ref();
+//! ```
+//!
+//! 10. An [`Indivisible`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
+//!
+//! ```compile_fail,E0599
+//! use liminika_liminal::Indivisible;
+//! let raw = Indivisible::new(42u32);
+//! let _ = raw.into_inner();
+//! ```
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
@@ -130,7 +155,10 @@ use core::mem::{align_of, size_of};
 use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, POD_SIZE_LACUNA,
-    Q7_FAULT_BIT,
+    POD_SIZE_TEMPORAL_KIND, POD_SIZE_TENSION_KIND, Q7_FAULT_BIT, TEMPORAL_KIND_TEMPORAL,
+    TEMPORAL_KIND_TIMELESS, TENSION_KIND_BRANCH_DIVERGENCE, TENSION_KIND_CLOCK_DRIFT,
+    TENSION_KIND_INTER_TIMELESS, TENSION_KIND_NONE, TENSION_KIND_TEMPORAL_TIMELESS,
+    TENSION_KIND_UNOBSERVED_GAP,
 };
 use crate::policy::PolicyEvalReport;
 
@@ -139,21 +167,21 @@ mod sealed {
 }
 
 // ===================================================================
-// 1. Cut Polarity (`Actual` / `Predicted`)
+// 1. Observation Polarity (`Actual` / `Predicted`)
 // ===================================================================
 
-/// Polarity marker for a cut face derived from a live physical observation.
+/// Type-level polarity marker for a descriptor derived from a live physical observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Actual;
 
-/// Polarity marker for a virtual cut face projected from a hypothesis or residual energy.
+/// Type-level polarity marker for a virtual descriptor projected from a hypothesis or residual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Predicted;
 
 impl sealed::Sealed for Actual {}
 impl sealed::Sealed for Predicted {}
 
-/// Sealed marker trait unifying the two cut polarities.
+/// Sealed marker trait unifying the two observation polarities (`Actual` and `Predicted`).
 pub trait Polarity: sealed::Sealed {
     /// Returns `true` iff this polarity is [`Actual`].
     const IS_ACTUAL: bool;
@@ -167,6 +195,98 @@ impl Polarity for Predicted {
     const IS_ACTUAL: bool = false;
 }
 
+/// Ontological temporal axis orthogonal to [`Polarity`] (`Actual`/`Predicted`).
+///
+/// Separates time-bearing concrete domains (`Temporal`) from passive clockless abstractions
+/// (`Timeless`) without conflating them with epistemic safety.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TemporalKind {
+    /// Time-bearing concrete domain advancing on logical cut-turn epochs.
+    #[default]
+    Temporal = TEMPORAL_KIND_TEMPORAL,
+    /// Clockless abstract domain whose epoch and residual trace stay frozen.
+    Timeless = TEMPORAL_KIND_TIMELESS,
+}
+
+impl TemporalKind {
+    /// Decodes a wire discriminant (`0 = Temporal`, `1 = Timeless`), returning `None` fail-closed
+    /// for any unknown value.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            TEMPORAL_KIND_TEMPORAL => Some(Self::Temporal),
+            TEMPORAL_KIND_TIMELESS => Some(Self::Timeless),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire discriminant (`0` or `1`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` iff this kind is [`Self::Timeless`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_timeless(self) -> bool {
+        matches!(self, Self::Timeless)
+    }
+}
+
+/// Non-veto boundary tension classification orthogonal to policy/egress vetoes.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TensionKind {
+    /// No active non-veto boundary tension.
+    #[default]
+    None = TENSION_KIND_NONE,
+    /// Mismatch between a `Temporal` concrete projection and a `Timeless` abstract projection.
+    TemporalTimeless = TENSION_KIND_TEMPORAL_TIMELESS,
+    /// Indirect mismatch between two `Timeless` abstractions co-projected onto one concrete cut.
+    InterTimeless = TENSION_KIND_INTER_TIMELESS,
+    /// Non-veto multi-lane divergence (`ensemble_spread_q7 > 0`).
+    BranchDivergence = TENSION_KIND_BRANCH_DIVERGENCE,
+    /// Observed temporal age gap or parent-clock drift.
+    ClockDrift = TENSION_KIND_CLOCK_DRIFT,
+    /// Required concrete port unobserved, triggering on-demand abstract projection.
+    UnobservedGap = TENSION_KIND_UNOBSERVED_GAP,
+}
+
+impl TensionKind {
+    /// Decodes a wire discriminant (`0..=5`), returning `None` fail-closed for any unknown value.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            TENSION_KIND_NONE => Some(Self::None),
+            TENSION_KIND_TEMPORAL_TIMELESS => Some(Self::TemporalTimeless),
+            TENSION_KIND_INTER_TIMELESS => Some(Self::InterTimeless),
+            TENSION_KIND_BRANCH_DIVERGENCE => Some(Self::BranchDivergence),
+            TENSION_KIND_CLOCK_DRIFT => Some(Self::ClockDrift),
+            TENSION_KIND_UNOBSERVED_GAP => Some(Self::UnobservedGap),
+            _ => None,
+        }
+    }
+
+    /// Returns the compact wire discriminant (`0..=5`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` iff this tension kind is not [`Self::None`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 // ===================================================================
 // 2. Four-State Lacuna Reading
 // ===================================================================
@@ -175,12 +295,12 @@ impl Polarity for Predicted {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Lacuna {
-    /// Well-defined zero-aperture non-observation.
+    /// Non-interfering absence of observation (no input signal present).
     #[default]
     Unobserved = LACUNA_CODE_UNOBSERVED,
-    /// Observed difference inside the self deadband (`delta <= eps_self`).
+    /// Observed difference inside the interior deadband (`delta <= eps_interior`).
     Interior = LACUNA_CODE_INTERIOR,
-    /// Observed difference beyond the self deadband (`delta > eps_self`).
+    /// Observed difference beyond the interior deadband (`delta > eps_interior`).
     Exterior = LACUNA_CODE_EXTERIOR,
     /// Fault or out-of-range reading requiring fail-closed isolation.
     Undefined = LACUNA_CODE_UNDEFINED,
@@ -249,12 +369,13 @@ impl Lacuna {
 }
 
 // ===================================================================
-// 3. Pre-Contact Carrier (`Indivisible`)
+// 3. Unvalidated Raw Carrier (`Indivisible`)
 // ===================================================================
 
-/// Zero-overhead carrier for a value that has not made contact yet (before any cut).
+/// Zero-overhead carrier for an unvalidated value prior to [`Lacuna`] observation.
 ///
-/// Its only way out is [`Indivisible::imprint`] with an observed [`Lacuna`] reading.
+/// The wrapped value cannot be borrowed or unwrapped directly; it can only leave this carrier via
+/// [`Indivisible::imprint`] or [`Indivisible::imprint_with`] with an observed [`Lacuna`] reading.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Indivisible<T> {
@@ -262,29 +383,29 @@ pub struct Indivisible<T> {
 }
 
 impl<T> Indivisible<T> {
-    /// Wraps a value that has not made contact yet.
+    /// Wraps a value prior to [`Lacuna`] observation.
     #[inline(always)]
     #[must_use]
     pub const fn new(value: T) -> Self {
         Self { value }
     }
 
-    /// Borrows the carried value.
+    /// Evaluates `classify(&self.value)` and lifts the value into [`Observed`] clearance only when
+    /// the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
+    ///
+    /// # Errors
+    /// Returns `Err(self)` when `classify` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    #[must_use]
-    pub const fn as_ref(&self) -> &T {
-        &self.value
+    pub fn imprint_with(
+        self,
+        classify: impl FnOnce(&T) -> Lacuna,
+    ) -> Result<Clearance<Observed, T>, Self> {
+        let lacuna = classify(&self.value);
+        self.imprint(lacuna)
     }
 
-    /// Consumes the carrier and returns the value.
-    #[inline(always)]
-    #[must_use]
-    pub fn into_inner(self) -> T {
-        self.value
-    }
-
-    /// Makes contact: an observed `lacuna` yields [`Observed`] clearance, otherwise the carrier is
-    /// returned unchanged.
+    /// Consumes the carrier and yields [`Observed`] clearance when `lacuna` is observed; otherwise
+    /// returns the carrier unchanged.
     ///
     /// # Errors
     /// Returns `Err(self)` when `lacuna` is [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
@@ -353,9 +474,13 @@ impl Covers<Action> for Action {}
 impl Covers<Action> for Commit {}
 impl Covers<Commit> for Commit {}
 
-/// Zero-overhead witness that `T` passed the gate of level `L`.
+/// Zero-overhead affine witness that `T` passed the gate of level `L`.
+///
+/// Intentionally neither `Copy` nor `Clone` so higher-authority witnesses (such as
+/// `Clearance<Commit, _>`) can be consumed at most once via move semantics while still permitting
+/// shared immutable inspection (`as_ref`) within a turn.
 #[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Clearance<L: Level, T> {
     value: T,
     _level: PhantomData<L>,
@@ -395,6 +520,16 @@ impl<L: Level, T> Clearance<L, T> {
     }
 }
 
+impl<T> Clearance<Observed, T> {
+    /// Transforms an already-observed value into a derived value while remaining strictly at the
+    /// [`Observed`] clearance level (never escalates to [`Action`] or [`Commit`]).
+    #[inline(always)]
+    #[must_use]
+    pub fn map_observed<U>(self, f: impl FnOnce(T) -> U) -> Clearance<Observed, U> {
+        Clearance::raw(f(self.value))
+    }
+}
+
 impl<T> Clearance<Action, T> {
     /// Grants [`Action`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
@@ -430,6 +565,10 @@ impl<T> Clearance<Commit, T> {
 const _: () = {
     assert!(size_of::<Lacuna>() == POD_SIZE_LACUNA);
     assert!(align_of::<Lacuna>() == POD_SIZE_LACUNA);
+    assert!(size_of::<TemporalKind>() == POD_SIZE_TEMPORAL_KIND);
+    assert!(align_of::<TemporalKind>() == POD_SIZE_TEMPORAL_KIND);
+    assert!(size_of::<TensionKind>() == POD_SIZE_TENSION_KIND);
+    assert!(align_of::<TensionKind>() == POD_SIZE_TENSION_KIND);
 };
 
 #[cfg(test)]
@@ -495,6 +634,24 @@ mod tests {
         assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
         let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
         assert_eq!(*obs.as_ref(), 9);
+        assert_eq!(obs.map_observed(|v| u16::from(v) + 1).into_inner(), 10);
+
+        let rejected_unobs = Indivisible::new(11u8)
+            .imprint_with(|_| Lacuna::Unobserved)
+            .unwrap_err();
+        let rejected_undef = rejected_unobs
+            .imprint_with(|_| Lacuna::Undefined)
+            .unwrap_err();
+        let accepted = rejected_undef
+            .imprint_with(|&v| {
+                if v > 10 {
+                    Lacuna::Exterior
+                } else {
+                    Lacuna::Interior
+                }
+            })
+            .unwrap();
+        assert_eq!(accepted.into_inner(), 11);
 
         let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
         clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
@@ -517,9 +674,28 @@ mod tests {
         assert!(clear.is_clear());
         let commit = Clearance::<Commit, u8>::mint_verified(&clear, true, 5).unwrap();
         let action: Clearance<Action, u8> = commit.relax();
-        let seen: Clearance<Observed, u8> = commit.relax();
-        assert_eq!(action.into_inner(), seen.into_inner());
+        assert_eq!(*action.as_ref(), 5);
+        let seen: Clearance<Observed, u8> = action.relax();
+        assert_eq!(seen.into_inner(), 5);
         assert!(Clearance::<Commit, u8>::mint_verified(&clear, false, 5).is_none());
         assert_eq!(Commit::code(), CLEARANCE_CODE_COMMIT);
+
+        // TemporalKind and TensionKind fail-closed discriminant decoding.
+        assert_eq!(
+            TemporalKind::from_code(TEMPORAL_KIND_TEMPORAL),
+            Some(TemporalKind::Temporal)
+        );
+        assert_eq!(
+            TemporalKind::from_code(TEMPORAL_KIND_TIMELESS),
+            Some(TemporalKind::Timeless)
+        );
+        assert_eq!(TemporalKind::from_code(2), None);
+        assert!(TemporalKind::Timeless.is_timeless() && !TemporalKind::Temporal.is_timeless());
+        assert_eq!(
+            TensionKind::from_code(TENSION_KIND_INTER_TIMELESS),
+            Some(TensionKind::InterTimeless)
+        );
+        assert_eq!(TensionKind::from_code(6), None);
+        assert!(!TensionKind::None.is_active() && TensionKind::InterTimeless.is_active());
     }
 }

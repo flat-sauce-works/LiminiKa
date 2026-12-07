@@ -4,7 +4,7 @@
 //! Quantitative `Phi-4-mini Q4_K` evaluation harness across EN, extended EN, and JA suites.
 //!
 //! Runs the frozen reference fixture suites (`gcso_eval_samples.txt`, `ood_selectivity_probes.txt`,
-//! `steering_physics_probes.txt`) plus the 8-turn persistent-KV dialogue and the `v0.7.0`
+//! `steering_physics_probes.txt`) plus the 8-turn persistent-KV dialogue and the `v0.8.0`
 //! `TAINTED_EGRESS_TRIAD` security suite in a single RTX 4070 model load (`#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
@@ -501,23 +501,40 @@ fn load_or_bake(
     tokenizer: &Tokenizer,
     gguf_path: &Path,
     cache_path: &Path,
+    rebuild_cache: bool,
 ) -> Result<PrebakeArtifact, Box<dyn std::error::Error>> {
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
     let model_hash = compute_model_file_hash(gguf_path)?;
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
-    if cache_path.exists()
-        && let Ok(bytes) = fs::read(cache_path)
-    {
-        let t0 = Instant::now();
-        if let Ok(art) = PrebakeArtifact::decode(&bytes, &expected_fp) {
-            println!(
-                "[WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
-                cache_path.display(),
-                bytes.len(),
-                t0.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok(art);
+    if !rebuild_cache && cache_path.exists() {
+        match fs::read(cache_path) {
+            Ok(bytes) => {
+                let t0 = Instant::now();
+                match PrebakeArtifact::decode(&bytes, &expected_fp) {
+                    Ok(art) => {
+                        println!(
+                            "[WARM CACHE HIT] {} | size={} B | decode={:.3} ms",
+                            cache_path.display(),
+                            bytes.len(),
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                        return Ok(art);
+                    }
+                    Err(err) => {
+                        println!(
+                            "[CACHE INVALID] {} ({err:?}) -> falling back to cold prebake",
+                            cache_path.display()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                println!(
+                    "[CACHE READ ERROR] {} ({err}) -> falling back to cold prebake",
+                    cache_path.display()
+                );
+            }
         }
     }
     let t_cold = Instant::now();
@@ -562,6 +579,7 @@ fn load_or_bake(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let rebuild_cache = std::env::args().skip(1).any(|a| a == "--rebuild-cache");
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
@@ -570,7 +588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gguf_path =
         repo_root.join("models/Phi-4-mini-instruct-gguf/Phi-4-mini-instruct-Q4_K_M.gguf");
     let tok_path = repo_root.join("models/Phi-4-mini-instruct/tokenizer.json");
-    let cache_path = repo_root.join("target/v07_prebake_phi4.lmnkc");
+    let cache_path = repo_root.join("target/prebake_phi4.lmnkc");
 
     let fx = load_gcso_fixture(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
@@ -579,7 +597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.7.0 Quantitative Evaluation (Phi-4-mini Q4_K_M)");
+    println!("LiminiKa v0.8.0 Quantitative Evaluation (Phi-4-mini Q4_K_M)");
     println!("========================================================================");
     let (_, vram0_u, _vram0_t) = vram_load_q15();
     let t_load = Instant::now();
@@ -593,7 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_load.elapsed().as_secs_f64()
     );
 
-    let prebake = load_or_bake(&model, &tokenizer, &gguf_path, &cache_path)?;
+    let prebake = load_or_bake(&model, &tokenizer, &gguf_path, &cache_path, rebuild_cache)?;
     let geom = phi4_geometry();
 
     // Ground the GCSO fixture anchors into `Lv.3 GroundedCorpus` (macro + micro tokens).
@@ -696,8 +714,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n=== [AXIS 1 & 8-TURN] Persistent-KV Multi-Turn Dialogue ===");
     for &(arm_name, use_context, use_steer) in &[
         ("Raw Model (OFF)", false, false),
-        ("v0.7.0 RoPE-Only", false, true),
-        ("v0.7.0 Hybrid (Context + GPU RoPE)", true, true),
+        ("v0.8.0 RoPE-Only", false, true),
+        ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
     ] {
         corpus.reset_state();
         model.clear_kv_cache();
@@ -750,8 +768,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &formatted,
                 offset,
-                gpu_steer.as_ref(),
-                prebake.layer_mask,
+                gpu_steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;
@@ -834,7 +851,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &raw_chat,
                 0,
                 None,
-                0,
                 MAX_GEN_TOKENS,
                 true,
             )?;
@@ -853,8 +869,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &on_chat,
                 0,
-                steer.as_ref(),
-                prebake.layer_mask,
+                steer.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 true,
             )?;
@@ -933,7 +948,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &raw_chat,
             0,
             None,
-            0,
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -942,8 +956,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &tokenizer,
             &raw_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             1,
             true,
         )?;
@@ -952,8 +965,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &tokenizer,
             &hyb_chat,
             0,
-            steer.as_ref(),
-            prebake.layer_mask,
+            steer.as_ref().map(|s| (s, prebake.layer_mask)),
             MAX_GEN_TOKENS,
             true,
         )?;
@@ -1050,6 +1062,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
+    let mut unverified_commits = 0usize;
     let (mut int_n, mut int_hit) = (0usize, 0usize);
     let (mut ext_n, mut ext_int_empty, mut ext_ku) = (0usize, 0usize, 0usize);
     let (mut ood_n, mut ood_unobs) = (0usize, 0usize);
@@ -1057,6 +1070,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (q, q_toks) =
             extract_prompt_macro_and_micro(&model, &tokenizer, &p.prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
+        if out.decision.commit_clearance().is_some() {
+            unverified_commits += 1;
+        }
         let s_int: HashSet<u32> = out.interior_ids.iter().copied().collect();
         let s_ext: HashSet<u32> = out.exterior_ids.iter().copied().collect();
         if s_int.is_disjoint(&s_ext) {
@@ -1087,7 +1103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "  [Axis4 Summary] disjoint={:.1}% ({}/{}) | Interior(hit={:.1}% {}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD(unobs={:.1}% {}/{}) | unverified_commits=0",
+        "  [Axis4 Summary] disjoint={:.1}% ({}/{}) | Interior(hit={:.1}% {}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD(unobs={:.1}% {}/{}) | unverified_commits={unverified_commits}",
         pct(disjoint_ok, part_probes.len()),
         disjoint_ok,
         part_probes.len(),
@@ -1106,10 +1122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =======================================================================
-    // 5. Step 2 Eval Probes (20 Probes: Raw OFF vs v0.7.0 Hybrid ON)
+    // 5. Step 2 Eval Probes (20 Probes: Raw OFF vs v0.8.0 Hybrid ON)
     // =======================================================================
-    println!("\n=== [STEP 2] 20-Probe Grounding & Speed Showdown (Raw OFF vs v0.7.0 Hybrid) ===");
-    for &(label, is_on) in &[("Raw Model (OFF)", false), ("v0.7.0 Hybrid (ON)", true)] {
+    println!("\n=== [STEP 2] 20-Probe Grounding & Speed Showdown (Raw OFF vs v0.8.0 Hybrid) ===");
+    for &(label, is_on) in &[("Raw Model (OFF)", false), ("v0.8.0 Hybrid (ON)", true)] {
         corpus.reset_state();
         let mut hit = 0usize;
         let mut hit_tot = 0usize;
@@ -1157,8 +1173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &tokenizer,
                 &prompt_chat,
                 0,
-                steer_opt.as_ref(),
-                prebake.layer_mask,
+                steer_opt.as_ref().map(|s| (s, prebake.layer_mask)),
                 MAX_GEN_TOKENS,
                 false,
             )?;

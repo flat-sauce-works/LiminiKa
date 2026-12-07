@@ -13,6 +13,8 @@ use liminika_kernel::{
 use liminika_liminal::{BoundaryPulse, Q7_MAX, Q15_UNIT};
 
 use crate::types::{
+    LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_CALM_RETURN,
+    LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_DECISION_FLAG_UNION_VETOED,
     LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK,
     LmnkKernelPolicy, LmnkKernelStepDecision, LmnkKernelStepParams, LmnkStatus,
 };
@@ -242,25 +244,38 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             return code;
         }
         if !decision_out.is_null() {
+            let mut decision_flags = 0u8;
+            if decision.early_calm_return {
+                decision_flags |= LMNK_DECISION_FLAG_EARLY_CALM_RETURN;
+            }
+            if decision.turn_taint_vetoed {
+                decision_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
+            }
+            if decision.ensemble.union_vetoed {
+                decision_flags |= LMNK_DECISION_FLAG_UNION_VETOED;
+            }
+            if decision.ensemble.bypass_ok {
+                decision_flags |= LMNK_DECISION_FLAG_BYPASS_OK;
+            }
             let dec_val = LmnkKernelStepDecision {
                 struct_size: size_of::<LmnkKernelStepDecision>() as u32,
-                primary_lane: decision.ensemble.primary_lane,
-                active_lane_mask: decision.ensemble.active_lane_mask,
-                ensemble_k: decision.ensemble.ensemble_k,
-                target_k: decision.ensemble.target_k,
-                lane_weights_q7: decision.ensemble.lane_weights_q7,
                 resolved_port_mask: decision.ensemble.drop_res.resolved_mask,
                 dropped_port_mask: decision.ensemble.drop_res.dropped_mask,
                 egress_blocked_mask: decision.ensemble.drop_res.egress_blocked_mask,
                 candidate_mask: decision.ensemble.candidate_mask,
-                early_calm_return: u8::from(decision.early_calm_return),
-                turn_taint_vetoed: u8::from(decision.turn_taint_vetoed),
-                union_vetoed: u8::from(decision.ensemble.union_vetoed),
-                bypass_ok: u8::from(decision.ensemble.bypass_ok),
+                lane_weights_q7: decision.ensemble.lane_weights_q7,
+                primary_lane: decision.ensemble.primary_lane,
+                active_lane_mask: decision.ensemble.active_lane_mask,
+                ensemble_k: decision.ensemble.ensemble_k,
+                target_k: decision.ensemble.target_k,
+                decision_flags,
                 emitted_residual_q7: decision.emitted_residual_q7,
                 budget_remaining: decision.budget_remaining,
                 seam_link_count: decision.seams.link_count,
                 seam_vetoed_pairs: decision.seams.vetoed_pairs,
+                action_clearance_count: decision.seams.action_clearances,
+                commit_clearance_count: decision.seams.commit_clearances,
+                reserved: 0,
             };
             // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes
             // without requiring prior initialization of tail members.

@@ -12,12 +12,15 @@
 //!   [`SpaceStateStore`], [`NoopStateStore`]) isolating cold disk/crypto I/O in `liminika-store`.
 //! - [`telemetry`]: Hardware/domain physical telemetry trait feeding `Lv.2 BoundBank`.
 //! - [`atlas`]: Immutable `Arc<TopologyAtlas>` structural SSOT + separated mutable
-//!   [`DynamicSpaceTable`] + `Clearance<Commit>` mutation gate + Mermaid projection.
+//!   [`DynamicSpaceTable`] + `Clearance<Commit>` mutation gate + CSR subtrees & cross-links.
 //! - [`pager`]: Virtual-memory on-demand [`PageManager`] scaling `16 -> 256 -> 4,096` spaces
 //!   over an injected `Box<dyn SpaceStateStore>`.
-//! - [`time`]: Host wall-clock (`WallClockSec`, `EvaporationUnitSec`) and broker duration
-//!   (`HoldTicks`) `#[repr(transparent)]` primitives.
-//! - [`observer_index`]: Two-tier B x C hybrid multi-observer temporal index (`50–66 KiB`).
+//! - [`clock`]: Two-axis host clocks (`WallClockSec`, `EvaporationUnitSec`, `AbsenceClockMode`,
+//!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
+//! - [`observer_index`]: Unified `16 B` worldline header + Tier 2 warm pool [`ObserverIndex`].
+//! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], `O(K)` [`DomainMapFilter`],
+//!   and two-mode escaped Mermaid view projection.
+//! - [`runtime`]: Single authoritative [`DomainRuntime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
 
 #![forbid(unsafe_code)]
@@ -27,18 +30,22 @@
 pub mod atlas;
 /// Generic telemetry-driven pressure gradient and single-broker contention arbiter.
 pub mod broker;
-/// Two-tier B x C hybrid multi-observer temporal index (`liminika-host` only).
+/// Host wall-clock, two-axis absence clock, and broker duration primitives.
+pub mod clock;
+/// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
+pub mod domain_map;
+/// Two-tier B x C hybrid worldline and multi-observer temporal index (`liminika-host` only).
 pub mod observer_index;
 /// Virtual-memory on-demand hierarchical space pager (`16 -> 256 -> 4,096`).
 pub mod pager;
 /// OS-independent pure-string POSIX relative path sanitizer (Track A, zero `std::fs`).
 pub mod path_policy;
+/// Single unified host execution gateway (`DomainRuntime`).
+pub mod runtime;
 /// Pure in-memory persistence boundary (`DormantSpaceState`, `SpaceStateStore`, `NoopStateStore`).
 pub mod state_store;
 /// Domain-agnostic host physical telemetry source trait.
 pub mod telemetry;
-/// Host wall-clock and broker duration transparent time primitives.
-pub mod time;
 
 /// Universal 4-extension model: portable UTF-8 boundary blueprint extension (`"lmnk"`).
 pub const EXT_BLUEPRINT: &str = "lmnk";
@@ -46,14 +53,16 @@ pub const EXT_BLUEPRINT: &str = "lmnk";
 pub const EXT_LOCAL_STATE: &str = "lmnkl";
 /// Universal 4-extension model: local disposable executor cache extension (`"lmnkc"`).
 pub const EXT_CACHE: &str = "lmnkc";
-/// Universal 4-extension model: portable border-checked package extension (`"lmnkp"`).
+/// Universal 4-extension model: portable boundary-validated package extension (`"lmnkp"`).
 pub const EXT_PACKAGE: &str = "lmnkp";
 
 pub use self::atlas::*;
 pub use self::broker::*;
+pub use self::clock::*;
+pub use self::domain_map::*;
 pub use self::observer_index::*;
 pub use self::pager::*;
 pub use self::path_policy::*;
+pub use self::runtime::*;
 pub use self::state_store::*;
 pub use self::telemetry::*;
-pub use self::time::*;

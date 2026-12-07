@@ -14,6 +14,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
@@ -29,7 +31,9 @@ use liminika_host::{
 use liminika_kernel::{
     CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, PhysicalBoundSpec, ResourceBound,
 };
-use liminika_liminal::{AgeEpochs, BoundaryPulse, LogicalEpoch, PolicyTag, Predicted};
+use liminika_liminal::{
+    AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag, Predicted,
+};
 
 use crate::integrity::{
     IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
@@ -39,7 +43,7 @@ use crate::path_guard::{
     PathGuardError, reject_symlink_or_reparse_at, validate_confined_relative_path,
 };
 
-const HOST_META_BYTES: usize = 88;
+const HOST_META_BYTES: usize = 96;
 const KERNEL_STATE_BYTES: usize = 20;
 const TRACE_SLOT_BYTES: usize = 16;
 const BOUND_AXIS_BYTES: usize = 16;
@@ -181,12 +185,12 @@ pub fn encode_lmnkl(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four organs via
-/// `Lv.1`/`Lv.2` SSOT verified restore APIs.
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four state sections
+/// via `Lv.1`/`Lv.2` SSOT verified restore APIs.
 ///
 /// # Errors
 /// Returns [`StateIoError`] on CRC32/integrity failure, missing `LOCAL | SNAPSHOT` flags,
-/// `topology_crc32` mismatch, or invalid organ invariants.
+/// `topology_crc32` mismatch, or invalid state-bank invariants.
 pub fn decode_lmnkl(
     bytes: &[u8],
     expected_topology_crc32: u32,
@@ -318,33 +322,70 @@ impl LocalStateStore {
         }
         let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
         let encoded = encode_lmnkl(state, self.signing_key.as_ref())?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| StateIoError::Io(e.to_string()))?;
+        const MAX_CREATE_ATTEMPTS: usize = 16;
+
+        let label = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.lmnkl");
+        reject_symlink_or_reparse_at(&target, label)?;
+
+        let legacy_tmp = append_suffix(&target, ".tmp");
+        reject_symlink_or_reparse_at(&legacy_tmp, ".tmp")?;
+        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp) {
+            if meta.is_dir() {
+                return Err(StateIoError::Io(format!(
+                    "legacy temp path '{}' is a directory",
+                    legacy_tmp.display()
+                )));
+            }
+            fs::remove_file(&legacy_tmp).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
-        let tmp_path = append_suffix(&target, ".tmp");
-        reject_symlink_or_reparse_at(&tmp_path, ".tmp")?;
-        if fs::symlink_metadata(&tmp_path).is_ok() {
-            fs::remove_file(&tmp_path).map_err(|e| StateIoError::Io(e.to_string()))?;
+
+        let parent_dir = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if parent_dir != Path::new(".") {
+            fs::create_dir_all(parent_dir).map_err(|e| StateIoError::Io(e.to_string()))?;
         }
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
+
+        let mut created: Option<(PathBuf, File)> = None;
+        for _ in 0..MAX_CREATE_ATTEMPTS {
+            let candidate = next_temp_state_path(parent_dir);
+            match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&tmp_path)?;
-            file.write_all(&encoded)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let cleanup = fs::remove_file(&tmp_path);
-            drop(cleanup);
-            return Err(StateIoError::Io(e.to_string()));
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(StateIoError::Io(e.to_string())),
+            }
         }
-        if let Err(rename_err) = fs::rename(&tmp_path, &target) {
-            let cleanup = fs::remove_file(&tmp_path);
-            drop(cleanup);
-            return Err(StateIoError::Io(rename_err.to_string()));
+        let (tmp_path, file) = created.ok_or_else(|| {
+            StateIoError::Io(format!(
+                "failed to allocate unique temp state file next to '{}'",
+                target.display()
+            ))
+        })?;
+        // Declare guard BEFORE binding `file` inside the inner scope so `file` is always closed
+        // before `TempStateFileGuard::drop` removes `tmp_path` on error (required on Windows).
+        let mut guard = TempStateFileGuard::new(tmp_path.clone());
+        {
+            let mut file = file;
+            file.write_all(&encoded)
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| StateIoError::Io(e.to_string()))?;
         }
+
+        reject_symlink_or_reparse_at(&target, label)?;
+        rename_with_retry(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        guard.disarm();
         Ok(target)
     }
 
@@ -362,21 +403,18 @@ impl LocalStateStore {
         expected_topology_crc32: u32,
     ) -> Result<Option<DormantSpaceState>, StateIoError> {
         let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        if !target.exists() {
-            return Ok(None);
-        }
-        let file = File::open(&target).map_err(|e| StateIoError::Io(e.to_string()))?;
+        let file = match File::open(&target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StateIoError::Io(e.to_string())),
+        };
         let mut bytes = Vec::new();
         file.take((MAX_CONTAINER_BYTES as u64) + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| StateIoError::Io(e.to_string()))?;
         if bytes.len() > MAX_CONTAINER_BYTES {
             if self.mode == PersistenceMode::Persistent {
-                let corrupt_path = append_suffix(&target, ".corrupt");
-                if corrupt_path.exists() {
-                    let _ = fs::remove_file(&corrupt_path);
-                }
-                let _ = fs::rename(&target, &corrupt_path);
+                quarantine_corrupt_state(&target);
             }
             return Err(StateIoError::Container(ContainerError::Corrupted));
         }
@@ -384,11 +422,7 @@ impl LocalStateStore {
             Ok(state) => Ok(Some(state)),
             Err(err) => {
                 if self.mode == PersistenceMode::Persistent {
-                    let corrupt_path = append_suffix(&target, ".corrupt");
-                    if corrupt_path.exists() {
-                        let _ = fs::remove_file(&corrupt_path);
-                    }
-                    let _ = fs::rename(&target, &corrupt_path);
+                    quarantine_corrupt_state(&target);
                 }
                 Err(err)
             }
@@ -417,6 +451,90 @@ impl SpaceStateStore for LocalStateStore {
     }
 }
 
+struct TempStateFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempStateFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempStateFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn next_temp_state_path(parent_dir: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let file_name = format!(".lmnkl.{}.{nanos:016x}.{seq}.tmp", std::process::id());
+    parent_dir.join(file_name)
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ))
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename retry exhausted",
+            )
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn quarantine_corrupt_state(target: &Path) {
+    let corrupt_path = append_suffix(target, ".corrupt");
+    if reject_symlink_or_reparse_at(&corrupt_path, ".corrupt").is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&corrupt_path) {
+        if meta.is_dir() {
+            return;
+        }
+        let _ = fs::remove_file(&corrupt_path);
+    }
+    let _ = rename_with_retry(target, &corrupt_path);
+}
+
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
@@ -427,34 +545,38 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     let mut out = [0u8; 64];
     out[0..4].copy_from_slice(&p.epoch_id.to_le_bytes());
     out[4..8].copy_from_slice(&p.locality_sig.to_le_bytes());
-    out[8..10].copy_from_slice(&p.source_port_mask.to_le_bytes());
-    out[10..12].copy_from_slice(&p.selected_port_mask.to_le_bytes());
-    out[12..14].copy_from_slice(&p.dropped_port_mask.to_le_bytes());
-    out[14..16].copy_from_slice(&p.vetoed_clause_mask.to_le_bytes());
-    out[16..18].copy_from_slice(&p.egress_blocked_mask.to_le_bytes());
-    out[18..20].copy_from_slice(&p.pulse_flags.to_le_bytes());
-    out[20..22].copy_from_slice(&p.pressure_q15.to_le_bytes());
-    out[22..24].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
-    out[24] = p.active_lane_mask;
-    out[25] = p.primary_lane;
-    out[26] = p.ensemble_k;
-    out[27] = p.tag_violation_mask;
-    out[28] = p.active_tag_mask;
-    out[29] = p.taint_restrict_mask;
-    out[30] = p.state_code;
-    out[31] = p.trigger_code;
-    out[32] = p.headroom_q7;
-    out[33] = p.deficit_q7;
-    out[34] = p.conflict_q7;
-    out[35] = p.residual_q7;
-    out[36] = p.verified_link_count;
-    out[37] = p.bridged_link_count;
-    out[38] = p.latent_echo_count;
-    out[39] = p.budget_remaining;
-    out[40] = p.confidence_q7;
-    out[41] = p.action_clearance_count;
-    out[42] = p.commit_clearance_count;
-    out[43..64].copy_from_slice(&p.reserved);
+    out[8..12].copy_from_slice(&p.parent_delta_epochs.to_le_bytes());
+    out[12..14].copy_from_slice(&p.source_port_mask.to_le_bytes());
+    out[14..16].copy_from_slice(&p.selected_port_mask.to_le_bytes());
+    out[16..18].copy_from_slice(&p.dropped_port_mask.to_le_bytes());
+    out[18..20].copy_from_slice(&p.vetoed_clause_mask.to_le_bytes());
+    out[20..22].copy_from_slice(&p.egress_blocked_mask.to_le_bytes());
+    out[22..24].copy_from_slice(&p.pressure_q15.to_le_bytes());
+    out[24..26].copy_from_slice(&p.pressure_delta_q15.to_le_bytes());
+    out[26..28].copy_from_slice(&p.pulse_flags.to_le_bytes());
+    out[28..30].copy_from_slice(&p.tension_port_mask.to_le_bytes());
+    out[30..32].copy_from_slice(&p.domain_tag.to_le_bytes());
+    out[32] = p.active_lane_mask;
+    out[33] = p.primary_lane;
+    out[34] = p.ensemble_k;
+    out[35] = p.tag_violation_mask;
+    out[36] = p.active_tag_mask;
+    out[37] = p.taint_restrict_mask;
+    out[38] = p.state_code;
+    out[39] = p.trigger_code;
+    out[40] = p.headroom_q7;
+    out[41] = p.deficit_q7;
+    out[42] = p.conflict_q7;
+    out[43] = p.residual_q7;
+    out[44] = p.verified_link_count;
+    out[45] = p.bridged_link_count;
+    out[46] = p.latent_echo_count;
+    out[47] = p.budget_remaining;
+    out[48] = p.confidence_q7;
+    out[49] = p.tension_q7;
+    out[50] = p.tension_kind;
+    out[51] = p.ensemble_spread_q7;
+    out[52..64].copy_from_slice(&p.reserved);
     out
 }
 
@@ -464,38 +586,42 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
             "dormant BoundaryPulse must be 64 bytes".to_string(),
         ));
     }
-    let mut reserved = [0u8; 21];
-    reserved.copy_from_slice(&b[43..64]);
+    let mut reserved = [0u8; PULSE_RESERVED_LEN];
+    reserved.copy_from_slice(&b[52..64]);
     let pulse = BoundaryPulse {
         epoch_id: LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]),
         locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        source_port_mask: u16::from_le_bytes([b[8], b[9]]),
-        selected_port_mask: u16::from_le_bytes([b[10], b[11]]),
-        dropped_port_mask: u16::from_le_bytes([b[12], b[13]]),
-        vetoed_clause_mask: u16::from_le_bytes([b[14], b[15]]),
-        egress_blocked_mask: u16::from_le_bytes([b[16], b[17]]),
-        pulse_flags: u16::from_le_bytes([b[18], b[19]]),
-        pressure_q15: u16::from_le_bytes([b[20], b[21]]),
-        pressure_delta_q15: i16::from_le_bytes([b[22], b[23]]),
-        active_lane_mask: b[24],
-        primary_lane: b[25],
-        ensemble_k: b[26],
-        tag_violation_mask: b[27],
-        active_tag_mask: b[28],
-        taint_restrict_mask: b[29],
-        state_code: b[30],
-        trigger_code: b[31],
-        headroom_q7: b[32],
-        deficit_q7: b[33],
-        conflict_q7: b[34],
-        residual_q7: b[35],
-        verified_link_count: b[36],
-        bridged_link_count: b[37],
-        latent_echo_count: b[38],
-        budget_remaining: b[39],
-        confidence_q7: b[40],
-        action_clearance_count: b[41],
-        commit_clearance_count: b[42],
+        parent_delta_epochs: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        source_port_mask: u16::from_le_bytes([b[12], b[13]]),
+        selected_port_mask: u16::from_le_bytes([b[14], b[15]]),
+        dropped_port_mask: u16::from_le_bytes([b[16], b[17]]),
+        vetoed_clause_mask: u16::from_le_bytes([b[18], b[19]]),
+        egress_blocked_mask: u16::from_le_bytes([b[20], b[21]]),
+        pressure_q15: u16::from_le_bytes([b[22], b[23]]),
+        pressure_delta_q15: i16::from_le_bytes([b[24], b[25]]),
+        pulse_flags: u16::from_le_bytes([b[26], b[27]]),
+        tension_port_mask: u16::from_le_bytes([b[28], b[29]]),
+        domain_tag: u16::from_le_bytes([b[30], b[31]]),
+        active_lane_mask: b[32],
+        primary_lane: b[33],
+        ensemble_k: b[34],
+        tag_violation_mask: b[35],
+        active_tag_mask: b[36],
+        taint_restrict_mask: b[37],
+        state_code: b[38],
+        trigger_code: b[39],
+        headroom_q7: b[40],
+        deficit_q7: b[41],
+        conflict_q7: b[42],
+        residual_q7: b[43],
+        verified_link_count: b[44],
+        bridged_link_count: b[45],
+        latent_echo_count: b[46],
+        budget_remaining: b[47],
+        confidence_q7: b[48],
+        tension_q7: b[49],
+        tension_kind: b[50],
+        ensemble_spread_q7: b[51],
         reserved,
     };
     if !pulse.validate_invariants() {
@@ -513,7 +639,9 @@ fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
     out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
     out[16..20].copy_from_slice(&m.evaporation_unit_sec.to_le_bytes());
     out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
-    out[24..88].copy_from_slice(&encode_pulse_le(&m.last_pulse));
+    out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
+    out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
+    out[32..96].copy_from_slice(&encode_pulse_le(&m.last_pulse));
     out
 }
 
@@ -532,7 +660,9 @@ fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
         ]),
         evaporation_unit_sec: EvaporationUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
-        last_pulse: decode_pulse_le(&b[24..88])?,
+        last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
+        phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
+        last_pulse: decode_pulse_le(&b[32..96])?,
     })
 }
 
@@ -706,7 +836,7 @@ fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
         if let Some(entry) = map.get(idx) {
             let r = entry.face.raw();
             out.extend_from_slice(&(idx as u16).to_le_bytes());
-            out.extend_from_slice(&r.domain_id.to_le_bytes());
+            out.extend_from_slice(&r.channel_id.to_le_bytes());
             out.push(r.polarity);
             out.push(r.depth);
             out.extend_from_slice(&r.shape.channel_mask.to_le_bytes());
@@ -716,10 +846,10 @@ fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
             out.push(r.policy_tag.raw());
             out.push(r.restrict_mask);
             out.push(r.energy_q7);
-            out.push(r.reserved);
+            out.push(r.temporal_kind);
             out.extend_from_slice(&r.source_sig.to_le_bytes());
-            out.extend_from_slice(&encode_energy_trace(&entry.trace));
-            out.extend_from_slice(&entry.born_epoch.to_le_bytes());
+            out.extend_from_slice(&encode_energy_trace(&entry.vessel.trace));
+            out.extend_from_slice(&entry.vessel.born_epoch.to_le_bytes());
         }
     }
     out
@@ -743,7 +873,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
         let sl = &b[off..off + HORIZON_RECORD_BYTES];
         let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
         let raw = CutFaceRaw {
-            domain_id: u16::from_le_bytes([sl[2], sl[3]]),
+            channel_id: u16::from_le_bytes([sl[2], sl[3]]),
             polarity: sl[4],
             depth: sl[5],
             shape: CutShape {
@@ -755,7 +885,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
             policy_tag: PolicyTag::new(sl[14]),
             restrict_mask: sl[15],
             energy_q7: sl[16],
-            reserved: sl[17],
+            temporal_kind: sl[17],
             source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
         };
         let trace = decode_energy_trace(&sl[22..26]);
@@ -796,14 +926,14 @@ mod tests {
     fn decode_horizon_map_rejects_duplicate_slot_index() {
         let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
-            domain_id: 1,
+            channel_id: 1,
             polarity: SEAM_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
             restrict_mask: RESTRICT_EPHEMERAL,
             energy_q7: 40,
-            reserved: 0,
+            temporal_kind: 0,
             source_sig: 0x1122_3344,
         })
         .unwrap();
@@ -822,5 +952,114 @@ mod tests {
             matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate horizon slot index")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn lmnkl_v2_roundtrips_new_pulse_and_temporal_kind_and_rejects_v1() {
+        use liminika_core::BoundBank;
+        use liminika_kernel::PhysicalBoundSpec;
+        use liminika_liminal::{
+            PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT, PULSE_FLAG_TIMELESS_DOMAIN,
+            TEMPORAL_KIND_TIMELESS, TENSION_KIND_INTER_TIMELESS,
+        };
+
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = LogicalEpoch::new(7);
+        pulse.locality_sig = 0x1234_5678;
+        pulse.parent_delta_epochs = 13;
+        pulse.tension_port_mask = 0b0110;
+        pulse.domain_tag = 0x0042;
+        pulse.pulse_flags =
+            PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_CROSS_KIND_TENSION | PULSE_FLAG_ENSEMBLE_SPLIT;
+        pulse.tension_q7 = 88;
+        pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
+        pulse.ensemble_spread_q7 = 48;
+        assert!(pulse.validate_invariants());
+
+        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let tl_face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
+            channel_id: 2,
+            polarity: SEAM_POLARITY_PREDICTED,
+            depth: 1,
+            shape,
+            policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+            restrict_mask: RESTRICT_EPHEMERAL,
+            energy_q7: 50,
+            temporal_kind: TEMPORAL_KIND_TIMELESS,
+            source_sig: 0xAA_BB_CC_DD,
+        })
+        .unwrap();
+        let mut hmap = HorizonMap::<HOST_HORIZON_CAP>::empty();
+        assert!(hmap.retain_predicted(tl_face, LogicalEpoch::new(7)));
+
+        let mut kstate = KernelState::new(4_000, 0);
+        kstate.epoch_id = LogicalEpoch::new(7);
+        let bounds = [
+            PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+            PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+        ];
+        let state = DormantSpaceState {
+            meta: HostMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(7),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                topology_crc32: 0xDEAD_BEEF,
+                last_seen_parent_epoch: LogicalEpoch::new(42),
+                phase_window_bits: 0b1010_0101,
+                last_pulse: pulse,
+            },
+            kernel_state: kstate,
+            trace_bank: TraceBank::empty(),
+            bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
+            horizon_map: hmap,
+        };
+
+        let bytes = encode_lmnkl(&state, None).expect("encode v2 .lmnkl");
+        let decoded =
+            decode_lmnkl(&bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap();
+        assert_eq!(decoded, state);
+        assert_eq!(
+            decoded.horizon_map.get(0).unwrap().face.raw().temporal_kind,
+            TEMPORAL_KIND_TIMELESS
+        );
+
+        // Legacy schema v1 container must fail closed with `UnsupportedSchema(1)`.
+        let mut legacy = state.clone();
+        legacy.meta.schema_version = 1;
+        let v1_bytes = encode_lmnkl(&legacy, None).expect("encode v1 fixture");
+        let err =
+            decode_lmnkl(&v1_bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap_err();
+        assert_eq!(err, StateIoError::UnsupportedSchema(1));
+
+        // Repeated atomic saves overwrite cleanly and leave zero temporary files behind.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("liminika_state_io_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = LocalStateStore::new(
+            tmp_dir.clone(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let p1 = store
+            .save_state_file("spaces/root.lmnkl", &state)
+            .expect("initial atomic save");
+        let mut updated = state;
+        updated.meta.last_seen_parent_epoch = LogicalEpoch::new(99);
+        let p2 = store
+            .save_state_file("spaces/root.lmnkl", &updated)
+            .expect("overwrite atomic save");
+        assert_eq!(p1, p2);
+        let reloaded = store
+            .load_state_file("spaces/root.lmnkl", 0xDEAD_BEEF)
+            .expect("reload")
+            .expect("present");
+        assert_eq!(reloaded.meta.last_seen_parent_epoch, LogicalEpoch::new(99));
+        let entries: Vec<_> = fs::read_dir(tmp_dir.join("spaces"))
+            .expect("read spaces dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["root.lmnkl".to_string()]);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

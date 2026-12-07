@@ -1,20 +1,21 @@
 // name: crates/spec/src/ast.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-knob declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
+//! Structure-only declarative AST for universal `.lmnk` boundary blueprints (`0` dependencies,
 //! `#![forbid(unsafe_code)]`).
 //!
 //! Declares strictly structural elements:
 //! - Content-addressed immutable [`ResourceDecl`] references (`sha256` or `blake3`, zero weak
 //!   legacy hashes).
-//! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `role`, `tags`, `restrict`,
-//!   `local_only`, optional `state`, optional `sig_hint`, optional discrete
-//!   `evaporation_unit_sec`).
+//! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `kind`, `role`, `tags`,
+//!   `restrict`, `local_only`, optional `state`, optional `sig_hint`, optional discrete
+//!   `evaporation_unit_sec` / `parent_evap_epochs`, optional non-unfolding `observes`).
 //! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
-//! Zero floating-point weights, zero empirical tuning knobs, and zero domain-specific jargon
+//! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
 //! appear anywhere in this AST.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// Source location (`1`-based line and column) attached to every declaration and error.
@@ -73,6 +74,27 @@ pub struct ResourceDecl {
     pub span: Span,
 }
 
+/// Structural temporal ontology of a space mirroring `Lv.0 TemporalKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpecTemporalKind {
+    /// Concrete time-owning space (`kind = temporal`, default).
+    #[default]
+    Temporal,
+    /// Passive timeless abstract space (`kind = timeless`, frozen clock and residual).
+    Timeless,
+}
+
+impl SpecTemporalKind {
+    /// Returns the canonical `.lmnk` keyword (`"temporal"` or `"timeless"`).
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Temporal => "temporal",
+            Self::Timeless => "timeless",
+        }
+    }
+}
+
 /// Structural port role flags mirroring `Lv.1 PORT_ROLE_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecPortRole {
@@ -88,6 +110,10 @@ pub enum SpecPortRole {
     Residual,
     /// Temporal self-history port (`PORT_ROLE_TEMPORAL`).
     Temporal,
+    /// Passive timeless projection port (`PORT_ROLE_TIMELESS`).
+    Timeless,
+    /// Read-only prior-epoch topology self-map port (`PORT_ROLE_TOPOLOGY_VIEW`).
+    TopologyView,
 }
 
 impl SpecPortRole {
@@ -101,6 +127,8 @@ impl SpecPortRole {
             Self::ReadOnly => "read_only",
             Self::Residual => "residual",
             Self::Temporal => "temporal",
+            Self::Timeless => "timeless",
+            Self::TopologyView => "topology_view",
         }
     }
 
@@ -114,6 +142,8 @@ impl SpecPortRole {
             Self::ReadOnly => 1 << 3,
             Self::Residual => 1 << 4,
             Self::Temporal => 1 << 5,
+            Self::Timeless => 1 << 6,
+            Self::TopologyView => 1 << 7,
         }
     }
 }
@@ -217,6 +247,8 @@ pub struct PortDecl {
     pub tags: Vec<SpecPolicyTag>,
     /// Confinement restriction flags (`RESTRICT_*`).
     pub restricts: Vec<SpecRestrict>,
+    /// Optional explicit non-unfolding cross-boundary target space observed through this port.
+    pub observes: Option<String>,
     /// Source span of the `port` keyword.
     pub span: Span,
 }
@@ -249,7 +281,7 @@ pub enum ParentPortRef {
     Slot(u8),
 }
 
-/// Declarative zero-knob space node inside a `.lmnk` document.
+/// Declarative structure-only space node inside a `.lmnk` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceDecl {
     /// Globally unique space identifier within the `.lmnk` document.
@@ -258,6 +290,8 @@ pub struct SpaceDecl {
     pub parent: Option<String>,
     /// Port slot on the parent space where this child folds.
     pub parent_port: Option<ParentPortRef>,
+    /// Temporal ontology of this space (`temporal` or `timeless`).
+    pub kind: SpecTemporalKind,
     /// Structural role flags (`PORT_ROLE_*`).
     pub roles: Vec<SpecPortRole>,
     /// Space-level policy tags (`POLICY_TAG_*`).
@@ -274,8 +308,14 @@ pub struct SpaceDecl {
     pub state_path: Option<String>,
     /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant resonance matching.
     pub sig_hint: u32,
-    /// Optional discrete space-local time granularity in seconds (`0` disables absence evaporation).
+    /// Optional discrete space-local time granularity in seconds (`0` disables absence evaporation;
+    /// permitted strictly at `depth <= 1`).
     pub evaporation_unit_sec: Option<u32>,
+    /// Optional discrete parent cut-turn interval for absence evaporation (`0` disables; required
+    /// for absence evaporation at `depth >= 2`).
+    pub parent_evap_epochs: Option<u32>,
+    /// Declared space-level non-unfolding cross-boundary observation targets.
+    pub observes: Vec<String>,
     /// Declared top-level resource names referenced by this space.
     pub uses: Vec<String>,
     /// Explicit port declarations (`<= 16`).
@@ -286,7 +326,7 @@ pub struct SpaceDecl {
     pub span: Span,
 }
 
-/// Validated zero-knob `.lmnk` blueprint document (flattened pre-order space list + resources).
+/// Validated structure-only `.lmnk` blueprint document (flattened pre-order space list + resources).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecDocument {
     /// Top-level immutable resource references.
@@ -321,6 +361,12 @@ impl SpecDocument {
     /// topology ordering so `TopologyAtlas::public_base_crc32()` stays bit-for-bit identical.
     #[must_use]
     pub fn detach_local(&self) -> Self {
+        let kept_names: BTreeSet<&str> = self
+            .spaces
+            .iter()
+            .filter(|s| !s.is_local_only_effective())
+            .map(|s| s.name.as_str())
+            .collect();
         let kept_spaces: Vec<SpaceDecl> = self
             .spaces
             .iter()
@@ -328,13 +374,25 @@ impl SpecDocument {
             .cloned()
             .map(|mut s| {
                 s.state_path = None;
+                s.observes.retain(|t| kept_names.contains(t.as_str()));
+                for p in &mut s.ports {
+                    if let Some(ref target) = p.observes
+                        && !kept_names.contains(target.as_str())
+                    {
+                        p.observes = None;
+                    }
+                }
                 s
             })
+            .collect();
+        let used_resources: BTreeSet<&str> = kept_spaces
+            .iter()
+            .flat_map(|s| s.uses.iter().map(String::as_str))
             .collect();
         let kept_resources: Vec<ResourceDecl> = self
             .resources
             .iter()
-            .filter(|r| kept_spaces.iter().any(|s| s.uses.contains(&r.name)))
+            .filter(|r| used_resources.contains(r.name.as_str()))
             .cloned()
             .collect();
         Self {
@@ -368,6 +426,9 @@ impl SpecDocument {
                     ParentPortRef::Slot(i) => out.push_str(&format!("    parent_port = {i}\n")),
                 }
             }
+            if sp.kind != SpecTemporalKind::Temporal {
+                out.push_str(&format!("    kind = {}\n", sp.kind.keyword()));
+            }
             if !sp.roles.is_empty() {
                 let joined: Vec<&str> = sp.roles.iter().map(|r| r.keyword()).collect();
                 out.push_str(&format!("    role = {}\n", joined.join(" | ")));
@@ -398,6 +459,12 @@ impl SpecDocument {
             if let Some(unit) = sp.evaporation_unit_sec {
                 out.push_str(&format!("    evaporation_unit_sec = {unit}\n"));
             }
+            if let Some(epochs) = sp.parent_evap_epochs {
+                out.push_str(&format!("    parent_evap_epochs = {epochs}\n"));
+            }
+            if !sp.observes.is_empty() {
+                out.push_str(&format!("    observes = {}\n", sp.observes.join(" | ")));
+            }
             for u in &sp.uses {
                 out.push_str(&format!("    uses = {u}\n"));
             }
@@ -417,6 +484,9 @@ impl SpecDocument {
                 if !p.restricts.is_empty() {
                     let joined: Vec<&str> = p.restricts.iter().map(|r| r.keyword()).collect();
                     out.push_str(&format!("        restrict = {}\n", joined.join(" | ")));
+                }
+                if let Some(ref target) = p.observes {
+                    out.push_str(&format!("        observes = {target}\n"));
                 }
                 out.push_str("    }\n");
             }

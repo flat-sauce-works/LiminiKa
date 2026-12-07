@@ -3,7 +3,7 @@
 
 /**
  * @file lmnk_abi.h
- * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.7.0 (`0x00000700`) Public Interface (14 exports).
+ * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.8.0 (`0x00000800`) Public Interface (14 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*` C11/C++20 surface over
  * `liminika-ffi` (`crates/ffi`, depending strictly on `liminika-liminal`, `liminika-kernel`, and
@@ -11,7 +11,7 @@
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration (3 functions)
  * 3. Non-saturating 16x64 signed Q0.7/Q0.15 vector composition (1 function)
- * 4. In-place fixed-capacity macro organs: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
+ * 4. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
  * 5. Generic 64B-aligned `LMNK` `0x00000700` binary container I/O & verification (3 functions)
  */
 
@@ -26,10 +26,10 @@ LMNK_EXTERN_C_BEGIN
 /* 1. Version Handshake & Diagnostics (4 functions)                           */
 /* -------------------------------------------------------------------------- */
 
-/** Returns the packed hexadecimal ABI version (`0x00000700`). */
+/** Returns the packed hexadecimal ABI version (`0x00000800`). */
 LMNK_NODISCARD LMNK_API uint32_t LMNK_CALL lmnk_abi_version_hex(void) LMNK_NOEXCEPT;
 
-/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.7.0"`). */
+/** Returns a static NUL-terminated UTF-8 ABI version string (`"0.8.0"`). */
 LMNK_NODISCARD LMNK_API const char* LMNK_CALL lmnk_abi_version_string(void) LMNK_NOEXCEPT;
 
 /** Returns a static NUL-terminated symbolic name for `status`. */
@@ -89,7 +89,7 @@ lmnk_compose_signed_slots_16x64(const int8_t* LMNK_RESTRICT slots_16x64, size_t 
                                 lmnk_composed_vector64_t* LMNK_RESTRICT out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
-/* 4. In-Place Fixed-Capacity Macro Organs (3 functions)                      */
+/* 4. In-Place Fixed-Capacity State Banks (3 functions)                       */
 /* -------------------------------------------------------------------------- */
 
 /**

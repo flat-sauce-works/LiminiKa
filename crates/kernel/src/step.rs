@@ -14,26 +14,29 @@
 use core::mem::size_of;
 
 use liminika_liminal::{
-    BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
-    CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED,
-    Lacuna, LogicalEpoch, MAX_PORTS, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
-    PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_SEAM_ACTIVE, PULSE_TRIGGER_BOUND_CONTRACTED,
-    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
-    PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag, PortObservation, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, pack_pulse_state,
-    restrict_blocks_egress,
+    Action, BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
+    CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
+    LACUNA_CODE_UNOBSERVED, Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_UNTRUSTED_IN,
+    PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT,
+    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT, PULSE_FLAG_EXTERIOR_ALERT,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED,
+    PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAG_TIMELESS_DOMAIN, PULSE_FLAG_TOPOLOGY_VIEW,
+    PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE,
+    PULSE_TRIGGER_POLICY_VETO, PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag,
+    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_UPWARD_TAINT_MASK,
+    ScopeFrame, TensionKind, pack_pulse_state, restrict_blocks_egress,
 };
 
 use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
 use crate::ensemble::{
     ActiveClauseMasks, EnsembleContext, EnsembleSelection, select_safe_ensemble,
 };
-use crate::imprint::{ContactLens, imprint_contacts};
+use crate::imprint::{ContactLens, imprint_contacts_scoped};
 use crate::invariants::{
-    MAX_LANES, NO_LANE_SELECTED, POD_SIZE_KERNEL_STATE, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    FOCAL_TIE_KEY_SHIFT, LOCALITY_SIG_BITS, MAX_LANES, MIN_INTER_TIMELESS_COUNT, MIN_SPLIT_LANES,
+    NO_LANE_SELECTED, PAIR_OBSERVATION_COUNT, POD_SIZE_KERNEL_STATE, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
-use crate::seam::{SeamPolicy, SeamResolution, resolve_seams};
+use crate::seam::{CrossKindTension, SeamMatchInfo, SeamPolicy, SeamResolution, resolve_seams};
 use crate::topology::{KernelMode, ResonancePolicy, SpaceTopology};
 use crate::trace::EnergyTrace;
 
@@ -99,7 +102,7 @@ impl KernelState {
     }
 }
 
-/// Complete externally injected policy for one [`step_kernel`] call (zero hidden knobs).
+/// Complete externally injected policy for one [`step_kernel`] call (no hidden parameters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelPolicy {
     /// Turn-cadence continuous physical bound specification (externally injected).
@@ -130,7 +133,7 @@ impl KernelPolicy {
 pub struct KernelInput {
     /// Directed focal / read / write port scope for this turn.
     pub scope: ScopeFrame,
-    /// Per-port 16-byte observations (`locality_sig` + externally tare-subtracted excesses).
+    /// Per-port 16-byte observations (`locality_sig` + externally baseline-subtracted excesses).
     pub observations: [PortObservation; MAX_PORTS],
     /// Live hardware or domain load sample in Q0.15 (`0..=32768`).
     pub load_sample_q15: u16,
@@ -156,7 +159,10 @@ impl KernelInput {
 }
 
 /// Complete single-turn decision emitted by [`step_kernel`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Intentionally non-`Copy` and non-`Clone` because it owns live affine [`Clearance`] witnesses
+/// inside [`Self::seams`].
+#[derive(Debug, PartialEq, Eq)]
 pub struct KernelDecision {
     /// Unified 64-byte [`BoundaryPulse`] for outer folding or telemetry.
     pub pulse: BoundaryPulse,
@@ -172,6 +178,260 @@ pub struct KernelDecision {
     pub emitted_residual_q7: u8,
     /// Remaining chain [`StepBudget`] units at turn end.
     pub budget_remaining: u8,
+}
+
+impl KernelDecision {
+    /// Borrows the live `Action` clearance witness for reusable in-turn actuation checks.
+    #[inline(always)]
+    #[must_use]
+    pub fn action_clearance(&self) -> Option<&Clearance<Action, SeamMatchInfo>> {
+        self.seams.primary_action_clearance.as_ref()
+    }
+
+    /// Borrows the live `Commit` clearance witness without consuming it.
+    #[inline(always)]
+    #[must_use]
+    pub fn commit_clearance(&self) -> Option<&Clearance<Commit, SeamMatchInfo>> {
+        self.seams.primary_commit_clearance.as_ref()
+    }
+
+    /// Consumes and returns the one-shot `Commit` clearance witness via move semantics.
+    #[inline(always)]
+    #[must_use]
+    pub fn take_commit_clearance(&mut self) -> Option<Clearance<Commit, SeamMatchInfo>> {
+        self.seams.primary_commit_clearance.take()
+    }
+
+    /// Returns the resolved non-veto boundary tension for this turn.
+    #[inline(always)]
+    #[must_use]
+    pub const fn tension(&self) -> CrossKindTension {
+        self.seams.cross_kind_tension
+    }
+
+    /// Returns the multi-lane ensemble spread in Q0.7 (`0..=127`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn ensemble_spread_q7(&self) -> u8 {
+        self.ensemble.ensemble_spread_q7
+    }
+}
+
+#[inline(always)]
+const fn observation_sig_weight(obs: &PortObservation) -> u16 {
+    let raw_w = if obs.confidence_q7 > obs.conflict_q7 {
+        obs.confidence_q7
+    } else {
+        obs.conflict_q7
+    };
+    if raw_w == 0 { 1 } else { raw_w as u16 }
+}
+
+#[derive(Clone, Copy)]
+struct SigBucket {
+    count: u8,
+    port_mask: u16,
+    all_same: bool,
+    first_sig: u32,
+    first_w: u16,
+    second_sig: u32,
+    second_w: u16,
+    tie_key: u32,
+    tie_sig: u32,
+}
+
+impl SigBucket {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self {
+            count: 0,
+            port_mask: 0,
+            all_same: true,
+            first_sig: 0,
+            first_w: 0,
+            second_sig: 0,
+            second_w: 0,
+            tie_key: 0,
+            tie_sig: 0,
+        }
+    }
+
+    #[inline(always)]
+    const fn push(&mut self, port_bit: u16, sig: u32, sig_w: u16, tie_key: u32) {
+        if self.count == 0 {
+            self.first_sig = sig;
+            self.first_w = sig_w;
+            self.tie_key = tie_key;
+            self.tie_sig = sig;
+        } else {
+            if self.count == 1 {
+                self.second_sig = sig;
+                self.second_w = sig_w;
+            }
+            if sig != self.first_sig {
+                self.all_same = false;
+            }
+            if tie_key > self.tie_key {
+                self.tie_key = tie_key;
+                self.tie_sig = sig;
+            }
+        }
+        self.port_mask |= port_bit;
+        self.count += 1;
+    }
+
+    #[inline(always)]
+    const fn fold(self, observations: &[PortObservation; MAX_PORTS]) -> u32 {
+        if self.count == 0 {
+            return 0;
+        }
+        if self.count == 1 || self.all_same {
+            return self.first_sig;
+        }
+        if self.count == PAIR_OBSERVATION_COUNT {
+            // For two observations, weighted bit majority is identically the higher-weight
+            // signature, or bitwise tie resolution `(s0 & s1) | ((s0 ^ s1) & tie_sig)` on ties.
+            return if self.first_w > self.second_w {
+                self.first_sig
+            } else if self.second_w > self.first_w {
+                self.second_sig
+            } else {
+                (self.first_sig & self.second_sig)
+                    | ((self.first_sig ^ self.second_sig) & self.tie_sig)
+            };
+        }
+        fold_locality_signatures_many(self.port_mask, observations, self.tie_sig)
+    }
+}
+
+/// Folds `>= 3` observed 4x8-bit locality signatures over set ports in `port_mask` via
+/// locality-preserving weighted bit majority with deterministic tie-breaking on equal bit votes.
+#[cold]
+#[inline(never)]
+const fn fold_locality_signatures_many(
+    port_mask: u16,
+    observations: &[PortObservation; MAX_PORTS],
+    tie_sig: u32,
+) -> u32 {
+    let mut ones = [0u16; LOCALITY_SIG_BITS];
+    let mut total_w = 0u16;
+    let mut mask = port_mask;
+    while mask != 0 {
+        let p = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let obs = &observations[p];
+        let sig = obs.locality_sig;
+        let w = observation_sig_weight(obs);
+        total_w = total_w.saturating_add(w);
+        let mut b = 0usize;
+        while b < LOCALITY_SIG_BITS {
+            if ((sig >> b) & 1) != 0 {
+                ones[b] = ones[b].saturating_add(w);
+            }
+            b += 1;
+        }
+    }
+    let mut out = 0u32;
+    let mut b = 0usize;
+    while b < LOCALITY_SIG_BITS {
+        let w1 = ones[b];
+        let w0 = total_w.saturating_sub(w1);
+        let bit_set = if w1 > w0 {
+            true
+        } else if w1 < w0 {
+            false
+        } else {
+            ((tie_sig >> b) & 1) != 0
+        };
+        if bit_set {
+            out |= 1u32 << b;
+        }
+        b += 1;
+    }
+    out
+}
+
+/// Computes Stage-4 verified seam support per candidate lane (`0..=127`) from per-port verified
+/// seam energies so Stage 5 lane selection is directly driven by verified seam evidence.
+#[inline]
+const fn compute_seam_lane_boost(
+    topology: &SpaceTopology,
+    port_verified_energy_q7: &[u8; MAX_PORTS],
+) -> [u8; MAX_LANES] {
+    let mut boost = [0u8; MAX_LANES];
+    let lane_cnt = if (topology.lane_count as usize) > MAX_LANES {
+        MAX_LANES
+    } else {
+        topology.lane_count as usize
+    };
+    let mut l = 0usize;
+    while l < lane_cnt {
+        let mut mask = topology.lanes[l].port_mask;
+        let mut max_e = 0u8;
+        while mask != 0 {
+            let p = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if p < MAX_PORTS && port_verified_energy_q7[p] > max_e {
+                max_e = port_verified_energy_q7[p];
+            }
+        }
+        boost[l] = max_e;
+        l += 1;
+    }
+    boost
+}
+
+/// Evaluates whether adopted multi-lane divergence separates distinct `Timeless` or `Temporal` vs
+/// `Timeless` port subsets across opposing lanes, elevating `CrossKindTension` deterministically.
+#[inline]
+const fn detect_lane_split_tension(
+    topology: &SpaceTopology,
+    ensemble: &EnsembleSelection,
+    timeless_port_mask: u16,
+    temporal_port_mask: u16,
+) -> CrossKindTension {
+    if ensemble.ensemble_k < MIN_SPLIT_LANES || ensemble.ensemble_spread_q7 == 0 {
+        return CrossKindTension::none();
+    }
+    let mut mask = ensemble.active_lane_mask;
+    let mut lanes_with_timeless = 0u32;
+    let mut lanes_with_temporal = 0u32;
+    let mut union_timeless = 0u16;
+    let mut union_temporal = 0u16;
+    let mut shared_timeless = u16::MAX;
+    while mask != 0 {
+        let l = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let lmask = topology.lanes[l].port_mask;
+        let tl = lmask & timeless_port_mask;
+        let tp = lmask & temporal_port_mask;
+        if tl != 0 {
+            lanes_with_timeless += 1;
+            union_timeless |= tl;
+            shared_timeless &= tl;
+        }
+        if tp != 0 {
+            lanes_with_temporal += 1;
+            union_temporal |= tp;
+        }
+    }
+    if lanes_with_timeless >= MIN_INTER_TIMELESS_COUNT && (union_timeless & !shared_timeless) != 0 {
+        return CrossKindTension {
+            kind: TensionKind::InterTimeless,
+            magnitude_q7: ensemble.ensemble_spread_q7,
+            port_mask: union_timeless,
+            ensemble_spread_q7: ensemble.ensemble_spread_q7,
+        };
+    }
+    if lanes_with_timeless > 0 && lanes_with_temporal > 0 && union_timeless != 0 {
+        return CrossKindTension {
+            kind: TensionKind::TemporalTimeless,
+            magnitude_q7: ensemble.ensemble_spread_q7,
+            port_mask: union_timeless | union_temporal,
+            ensemble_spread_q7: ensemble.ensemble_spread_q7,
+        };
+    }
+    CrossKindTension::none()
 }
 
 #[inline]
@@ -222,26 +482,47 @@ pub fn step_kernel(
     state: &mut KernelState,
     input: &KernelInput,
 ) -> KernelDecision {
-    state.epoch_id = state.epoch_id.next();
     let active_mask = input.scope.active_mask();
 
-    // Stage 1: Fail-Closed Precheck.
+    // Stage 1: Fail-Closed Precheck (always highest priority, including on Timeless domains).
     if input.external_fault
         || topology.validate().is_err()
         || !policy.is_valid()
         || !input.scope.is_valid(topology.valid_port_mask)
     {
+        if !topology.is_timeless_domain() {
+            state.epoch_id = state.epoch_id.next();
+        }
         return build_fault_decision(state, policy, active_mask);
+    }
+
+    let is_timeless_domain = topology.is_timeless_domain();
+    let domain_flag = if is_timeless_domain {
+        PULSE_FLAG_TIMELESS_DOMAIN
+    } else {
+        0
+    };
+    if !is_timeless_domain {
+        state.epoch_id = state.epoch_id.next();
     }
 
     // Stage 2: Single Sparse Port Scan + 3-Way Turn-Taint Aggregation.
     let mut eff_tags = [PolicyTag::NONE; MAX_PORTS];
     let mut eff_restricts = [0u8; MAX_PORTS];
+    let mut temporal_port_mask = 0u16;
+    let mut timeless_port_mask = 0u16;
     let limit = (topology.port_count as usize).min(MAX_PORTS);
     let mut idx = 0usize;
     while idx < limit {
-        eff_tags[idx] = topology.ports[idx].policy_tag;
-        eff_restricts[idx] = topology.ports[idx].restrict_mask & RESTRICT_UPWARD_TAINT_MASK;
+        let pspec = topology.ports[idx];
+        eff_tags[idx] = pspec.policy_tag;
+        eff_restricts[idx] = pspec.restrict_mask & RESTRICT_UPWARD_TAINT_MASK;
+        let bit = 1u16 << idx;
+        if pspec.is_timeless() {
+            timeless_port_mask |= bit;
+        } else if !pspec.is_topology_view() {
+            temporal_port_mask |= bit;
+        }
         idx += 1;
     }
 
@@ -253,12 +534,23 @@ pub fn step_kernel(
     let mut peak_confidence_q7 = 0u8;
     let mut peak_pressure_q15 = input.load_sample_q15;
     let mut deposit_energy_q7 = 0u8;
-    let mut folded_sig = 0u32;
+
+    let mut observed_port_mask = 0u16;
+    let mut observed_temporal_mask = 0u16;
+    let mut observed_temporal_interior_mask = 0u16;
+    let mut clock_drift_mask = 0u16;
+    let mut clock_drift_mag_q7 = 0u8;
+    let mut has_topology_view = false;
+
+    let mut dyn_bucket = SigBucket::empty();
+    let mut anc_bucket = SigBucket::empty();
+    let mut view_first_sig = 0u32;
 
     let mut scan = active_mask;
     while scan != 0 {
         let p = scan.trailing_zeros() as usize;
         scan &= scan - 1;
+        let bit = 1u16 << p;
         let spec = topology.ports[p];
         let obs = input.observations[p];
         let lac = obs.lacuna();
@@ -279,7 +571,49 @@ pub fn step_kernel(
         }
         folded_lacuna = folded_lacuna.fold_lossless(lac);
         if lac.observed() {
-            folded_sig ^= obs.locality_sig;
+            observed_port_mask |= bit;
+            let is_timeless_obs = spec.is_timeless() || obs.is_timeless_source();
+            if is_timeless_obs {
+                timeless_port_mask |= bit;
+                temporal_port_mask &= !bit;
+            } else if spec.is_topology_view() {
+                has_topology_view = true;
+            } else {
+                observed_temporal_mask |= bit;
+                if matches!(lac, Lacuna::Interior) {
+                    observed_temporal_interior_mask |= bit;
+                }
+            }
+            if spec.is_temporal() && !obs.age_epochs.is_fresh() {
+                clock_drift_mask |= bit;
+                let age_q7 = if obs.age_epochs.raw() > Q7_MAX {
+                    Q7_MAX
+                } else {
+                    obs.age_epochs.raw()
+                };
+                if age_q7 > clock_drift_mag_q7 {
+                    clock_drift_mag_q7 = age_q7;
+                }
+            }
+
+            let raw_w = if obs.confidence_q7 > obs.conflict_q7 {
+                obs.confidence_q7
+            } else {
+                obs.conflict_q7
+            };
+            let sig_w = if raw_w == 0 { 1u16 } else { raw_w as u16 };
+            let is_focal = ((input.scope.focal_mask >> p) & 1) != 0;
+            let tie_key = (u32::from(is_focal) << FOCAL_TIE_KEY_SHIFT) | u32::from(sig_w);
+            if spec.is_topology_view() {
+                if view_first_sig == 0 {
+                    view_first_sig = obs.locality_sig;
+                }
+            } else if spec.is_anchor() || is_timeless_obs {
+                anc_bucket.push(bit, obs.locality_sig, sig_w, tie_key);
+            } else if raw_w > 0 || obs.locality_sig != 0 {
+                dyn_bucket.push(bit, obs.locality_sig, sig_w, tie_key);
+            }
+
             if obs.conflict_q7 > peak_conflict_q7 {
                 peak_conflict_q7 = obs.conflict_q7;
             }
@@ -308,10 +642,24 @@ pub fn step_kernel(
     if any_fault || matches!(folded_lacuna, Lacuna::Undefined) {
         return build_fault_decision(state, policy, active_mask);
     }
+
+    let folded_sig = if dyn_bucket.count > 0 {
+        dyn_bucket.fold(&input.observations)
+    } else if anc_bucket.count > 0 {
+        anc_bucket.fold(&input.observations)
+    } else {
+        view_first_sig
+    };
     let any_observed = folded_lacuna.observed();
     let any_exterior = matches!(folded_lacuna, Lacuna::Exterior);
+    let any_temporal_observed = observed_temporal_mask != 0;
+    let view_flag = if has_topology_view {
+        PULSE_FLAG_TOPOLOGY_VIEW
+    } else {
+        0
+    };
 
-    // Update turn-cadence ResourceBound & EnergyTrace.
+    // Update turn-cadence ResourceBound & EnergyTrace (frozen on `TOPOLOGY_FLAG_TIMELESS`).
     let prev_baseline = state.resource_bound.baseline_q15;
     state
         .resource_bound
@@ -325,22 +673,25 @@ pub fn step_kernel(
         raw_delta as i16
     };
 
-    if deposit_energy_q7 > 0 {
-        state.residual_trace.deposit(deposit_energy_q7);
-    }
-    state
-        .residual_trace
-        .evaporate(policy.resonance.decay_shift, policy.resonance.floor_q7);
-
-    let emitted_residual_q7 = match policy.resonance.mode {
-        KernelMode::Strict => 0,
-        KernelMode::Echo => {
-            if state.resource_bound.headroom_q7 > 0 {
-                state
-                    .residual_trace
-                    .emit_and_consume(1, policy.resonance.emit_cost_q7)
-            } else {
-                0
+    let emitted_residual_q7 = if is_timeless_domain {
+        0
+    } else {
+        if deposit_energy_q7 > 0 {
+            state.residual_trace.deposit(deposit_energy_q7);
+        }
+        state
+            .residual_trace
+            .evaporate(policy.resonance.decay_shift, policy.resonance.floor_q7);
+        match policy.resonance.mode {
+            KernelMode::Strict => 0,
+            KernelMode::Echo => {
+                if state.resource_bound.headroom_q7 > 0 {
+                    state
+                        .residual_trace
+                        .emit_and_consume(1, policy.resonance.emit_cost_q7)
+                } else {
+                    0
+                }
             }
         }
     };
@@ -352,93 +703,171 @@ pub fn step_kernel(
 
     state.prev_active_mask = active_mask;
 
-    // Stage 3: O(1) Calm Stationary Early-Return Gate (inside the same single pipeline).
-    let is_calm = !any_exterior
+    // Stage 3A: Completely Idle Scope (`active_mask == 0`) -> immediate unobserved return,
+    // zero Timeless projection, zero StepBudget consumed.
+    if active_mask == 0 {
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.epoch_id = state.epoch_id;
+        pulse.pressure_q15 = peak_pressure_q15.min(Q15_UNIT);
+        pulse.pressure_delta_q15 = pressure_delta_q15;
+        pulse.primary_lane = NO_LANE_SELECTED;
+        pulse.state_code = pack_pulse_state(LACUNA_CODE_UNOBSERVED, CLEARANCE_CODE_NONE);
+        pulse.trigger_code = PULSE_TRIGGER_NONE;
+        pulse.headroom_q7 = state.resource_bound.headroom_q7;
+        pulse.deficit_q7 = state.resource_bound.deficit_q7;
+        pulse.budget_remaining = policy.step_budget_limit;
+        pulse.pulse_flags = domain_flag
+            | if state.resource_bound.is_wall_or_fault() {
+                PULSE_FLAG_BOUND_WALL
+            } else {
+                0
+            };
+        return KernelDecision {
+            pulse,
+            ensemble: EnsembleSelection::empty(1),
+            seams: SeamResolution::empty(),
+            turn_taint_vetoed: false,
+            early_calm_return: false,
+            emitted_residual_q7: 0,
+            budget_remaining: policy.step_budget_limit,
+        };
+    }
+
+    // Detect unobserved concrete gaps on active focal/temporal ports.
+    let active_temporal_mask = active_mask & temporal_port_mask;
+    let focal_temporal_mask = input.scope.focal_mask & temporal_port_mask;
+    let mut unobserved_gap_mask = (focal_temporal_mask & !observed_temporal_mask)
+        | if !any_temporal_observed {
+            active_temporal_mask
+                | if active_temporal_mask == 0 {
+                    active_mask
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+    let has_clock_drift = clock_drift_mask != 0;
+
+    // Stage 3B: O(1) Calm Stationary Early-Return Gate (requires observed concrete interior,
+    // zero exterior/conflict/residual/veto/drift/unobserved-gap; skips Timeless projection).
+    let zero_boost = [0u8; MAX_LANES];
+    let calm_candidate = any_temporal_observed
+        && unobserved_gap_mask == 0
+        && !any_exterior
         && peak_conflict_q7 == 0
         && emitted_residual_q7 == 0
         && !turn_taint_vetoed
+        && !has_clock_drift
         && (topology.flags & TOPOLOGY_FLAG_ALLOW_BYPASS) != 0
         && state.resource_bound.permit_irreversible(policy.bound_spec);
 
-    if is_calm {
+    if calm_candidate {
         let calm_ctx = EnsembleContext {
             scope: input.scope,
+            observed_port_mask,
             eff_tags: &eff_tags,
             eff_restricts: &eff_restricts,
             lane_scores_q7: &input.lane_scores_q7,
+            seam_lane_boost_q7: &zero_boost,
             target_k: 1,
             turn_taint_tags,
             turn_read_taint_blocks_egress: turn_blocks_egress,
         };
         let ensemble = select_safe_ensemble(topology, &calm_ctx, clauses);
         if ensemble.bypass_ok {
-            let mut pulse = BoundaryPulse::zeroed();
-            pulse.epoch_id = state.epoch_id;
-            pulse.locality_sig = folded_sig;
-            pulse.source_port_mask = active_mask;
-            pulse.selected_port_mask = ensemble.drop_res.resolved_mask;
-            pulse.dropped_port_mask = ensemble.drop_res.dropped_mask;
-            pulse.egress_blocked_mask = ensemble.drop_res.egress_blocked_mask;
-            pulse.pressure_q15 = peak_pressure_q15.min(Q15_UNIT);
-            pulse.pressure_delta_q15 = pressure_delta_q15;
-            pulse.active_lane_mask = ensemble.active_lane_mask;
-            pulse.primary_lane = ensemble.primary_lane;
-            pulse.ensemble_k = ensemble.ensemble_k;
-            pulse.active_tag_mask = ensemble.policy_report.active_tag_mask();
-            pulse.taint_restrict_mask = turn_restrict_bits;
-            pulse.state_code = if any_observed {
-                pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED)
-            } else {
-                pack_pulse_state(LACUNA_CODE_UNOBSERVED, CLEARANCE_CODE_NONE)
-            };
-            pulse.trigger_code = PULSE_TRIGGER_NONE;
-            pulse.headroom_q7 = state.resource_bound.headroom_q7;
-            pulse.deficit_q7 = state.resource_bound.deficit_q7;
-            pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
-            pulse.budget_remaining = policy.step_budget_limit;
-            pulse.pulse_flags =
-                PULSE_FLAG_CALM_RETURN | if any_observed { PULSE_FLAG_OBSERVED } else { 0 };
-            return KernelDecision {
-                pulse,
-                ensemble,
-                seams: SeamResolution::empty(),
-                turn_taint_vetoed: false,
-                early_calm_return: true,
-                emitted_residual_q7: 0,
-                budget_remaining: policy.step_budget_limit,
-            };
+            let req_temporal =
+                topology.lanes[ensemble.primary_lane as usize].required_mask & temporal_port_mask;
+            let missing_req = req_temporal & !observed_temporal_interior_mask;
+            if missing_req == 0 {
+                let mut pulse = BoundaryPulse::zeroed();
+                pulse.epoch_id = state.epoch_id;
+                pulse.locality_sig = folded_sig;
+                pulse.source_port_mask = active_mask;
+                pulse.selected_port_mask = ensemble.drop_res.resolved_mask;
+                pulse.dropped_port_mask = ensemble.drop_res.dropped_mask;
+                pulse.egress_blocked_mask = ensemble.drop_res.egress_blocked_mask;
+                pulse.pressure_q15 = peak_pressure_q15.min(Q15_UNIT);
+                pulse.pressure_delta_q15 = pressure_delta_q15;
+                pulse.active_lane_mask = ensemble.active_lane_mask;
+                pulse.primary_lane = ensemble.primary_lane;
+                pulse.ensemble_k = ensemble.ensemble_k;
+                pulse.active_tag_mask = ensemble.policy_report.active_tag_mask();
+                pulse.taint_restrict_mask = turn_restrict_bits;
+                pulse.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED);
+                pulse.trigger_code = PULSE_TRIGGER_NONE;
+                pulse.headroom_q7 = state.resource_bound.headroom_q7;
+                pulse.deficit_q7 = state.resource_bound.deficit_q7;
+                pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
+                pulse.budget_remaining = policy.step_budget_limit;
+                pulse.pulse_flags =
+                    PULSE_FLAG_CALM_RETURN | PULSE_FLAG_OBSERVED | domain_flag | view_flag;
+                return KernelDecision {
+                    pulse,
+                    ensemble,
+                    seams: SeamResolution::empty(),
+                    turn_taint_vetoed: false,
+                    early_calm_return: true,
+                    emitted_residual_q7: 0,
+                    budget_remaining: policy.step_budget_limit,
+                };
+            }
+            unobserved_gap_mask |= missing_req;
         }
     }
 
-    // Stage 4: Fresh Chain StepBudget -> Ephemeral Contact Imprinting -> 3-Mode Seam Resolution.
+    // Stage 4: Fresh Chain StepBudget -> On-Demand Contact Imprinting (incl. Timeless) ->
+    // 3-Mode Seam Resolution.
     let mut budget = StepBudget::new(policy.step_budget_limit);
     let emitted_trace_view = EnergyTrace::new(emitted_residual_q7, 0);
-    let pool = imprint_contacts(
+    let pool = imprint_contacts_scoped(
         &policy.contact_lens,
         topology,
         &input.observations,
+        active_mask,
         emitted_trace_view,
         &mut budget,
     );
-    let seams = resolve_seams(
+    let mut seams = resolve_seams(
         &pool,
         &policy.seam_policy,
         &mut budget,
         policy.resonance.decay_shift,
     );
 
-    // Stage 5: Union-Safe Top-K Ensemble Selection & BoundaryPulse Assembly.
+    // Stage 5: Verified Seam -> Union-Safe Top-K Ensemble Selection & BoundaryPulse Assembly.
+    let seam_lane_boost_q7 = compute_seam_lane_boost(topology, &seams.port_verified_energy_q7);
     let target_k = state.resource_bound.scale_width(policy.max_k);
     let full_ctx = EnsembleContext {
         scope: input.scope,
+        observed_port_mask,
         eff_tags: &eff_tags,
         eff_restricts: &eff_restricts,
         lane_scores_q7: &input.lane_scores_q7,
+        seam_lane_boost_q7: &seam_lane_boost_q7,
         target_k,
         turn_taint_tags,
         turn_read_taint_blocks_egress: turn_blocks_egress,
     };
     let ensemble = select_safe_ensemble(topology, &full_ctx, clauses);
+
+    // Check whether required temporal ports of the selected primary lane were unobserved.
+    if ensemble.ensemble_k > 0 && (ensemble.primary_lane as usize) < MAX_LANES {
+        let req_temp =
+            topology.lanes[ensemble.primary_lane as usize].required_mask & temporal_port_mask;
+        unobserved_gap_mask |= req_temp & !observed_temporal_mask;
+    } else if !turn_taint_vetoed && ensemble.drop_res.dropped_mask == 0 {
+        let lane_cnt = (topology.lane_count as usize).min(MAX_LANES);
+        let mut l = 0usize;
+        while l < lane_cnt {
+            let lane = topology.lanes[l];
+            if lane.port_mask != 0 {
+                let req_temp = lane.required_mask & temporal_port_mask;
+                unobserved_gap_mask |= req_temp & !observed_temporal_mask;
+            }
+            l += 1;
+        }
+    }
 
     let any_veto = turn_taint_vetoed
         || ensemble.policy_report.is_vetoed()
@@ -447,7 +876,102 @@ pub fn step_kernel(
         || seams.vetoed_pairs > 0;
     let bound_wall = state.resource_bound.is_wall_or_fault();
 
-    let mut pulse_flags = 0u16;
+    // Fail-closed: revoke clearances when the turn itself is taint-vetoed, the final ensemble is
+    // infeasible/vetoed, or a clearance endpoint was blocked by egress confinement. Commit
+    // clearance is additionally revoked unconditionally when turn provenance carries untrusted
+    // input or ephemeral restrictions.
+    let turn_revoked =
+        turn_taint_vetoed || ensemble.policy_report.is_vetoed() || !ensemble.drop_res.feasible;
+    let turn_blocks_commit = turn_taint_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
+        || (turn_restrict_bits & RESTRICT_EPHEMERAL) != 0;
+    let blocked_ports = ensemble.drop_res.egress_blocked_mask;
+    if turn_revoked {
+        seams.primary_action_clearance = None;
+        seams.primary_commit_clearance = None;
+        seams.action_clearances = 0;
+        seams.commit_clearances = 0;
+    } else {
+        if turn_blocks_commit {
+            seams.primary_commit_clearance = None;
+            seams.commit_clearances = 0;
+        }
+        if blocked_ports != 0 {
+            if let Some(ref act) = seams.primary_action_clearance {
+                let info = act.as_ref();
+                let l_blk = (info.left_channel as usize) < MAX_PORTS
+                    && ((blocked_ports >> info.left_channel) & 1) != 0;
+                let r_blk = (info.right_channel as usize) < MAX_PORTS
+                    && ((blocked_ports >> info.right_channel) & 1) != 0;
+                if l_blk || r_blk {
+                    seams.primary_action_clearance = None;
+                    seams.action_clearances = 0;
+                }
+            }
+            if let Some(ref com) = seams.primary_commit_clearance {
+                let info = com.as_ref();
+                let l_blk = (info.left_channel as usize) < MAX_PORTS
+                    && ((blocked_ports >> info.left_channel) & 1) != 0;
+                let r_blk = (info.right_channel as usize) < MAX_PORTS
+                    && ((blocked_ports >> info.right_channel) & 1) != 0;
+                if l_blk || r_blk {
+                    seams.primary_commit_clearance = None;
+                    seams.commit_clearances = 0;
+                }
+            }
+        }
+    }
+
+    // Deterministic non-veto `TensionKind` priority:
+    // `InterTimeless > TemporalTimeless > ClockDrift > UnobservedGap > BranchDivergence > None`.
+    let split_tension =
+        detect_lane_split_tension(topology, &ensemble, timeless_port_mask, temporal_port_mask);
+    let mut final_tension = if any_veto {
+        CrossKindTension::none()
+    } else if matches!(seams.cross_kind_tension.kind, TensionKind::InterTimeless) {
+        seams.cross_kind_tension
+    } else if matches!(split_tension.kind, TensionKind::InterTimeless) {
+        split_tension
+    } else if matches!(seams.cross_kind_tension.kind, TensionKind::TemporalTimeless) {
+        seams.cross_kind_tension
+    } else if matches!(split_tension.kind, TensionKind::TemporalTimeless) {
+        split_tension
+    } else if has_clock_drift {
+        CrossKindTension {
+            kind: TensionKind::ClockDrift,
+            magnitude_q7: if clock_drift_mag_q7 == 0 {
+                1
+            } else {
+                clock_drift_mag_q7
+            },
+            port_mask: clock_drift_mask,
+            ensemble_spread_q7: ensemble.ensemble_spread_q7,
+        }
+    } else if unobserved_gap_mask != 0 {
+        let gap_mag = if peak_confidence_q7 > 0 {
+            peak_confidence_q7.min(Q7_MAX)
+        } else {
+            1
+        };
+        CrossKindTension {
+            kind: TensionKind::UnobservedGap,
+            magnitude_q7: gap_mag,
+            port_mask: unobserved_gap_mask,
+            ensemble_spread_q7: ensemble.ensemble_spread_q7,
+        }
+    } else if ensemble.ensemble_spread_q7 > 0 {
+        CrossKindTension {
+            kind: TensionKind::BranchDivergence,
+            magnitude_q7: ensemble.ensemble_spread_q7,
+            port_mask: ensemble.drop_res.resolved_mask,
+            ensemble_spread_q7: ensemble.ensemble_spread_q7,
+        }
+    } else {
+        CrossKindTension::none()
+    };
+    final_tension.ensemble_spread_q7 = ensemble.ensemble_spread_q7;
+    seams.cross_kind_tension = final_tension;
+
+    let mut pulse_flags = domain_flag | view_flag;
     if any_observed {
         pulse_flags |= PULSE_FLAG_OBSERVED;
     }
@@ -460,11 +984,21 @@ pub fn step_kernel(
     if bound_wall {
         pulse_flags |= PULSE_FLAG_BOUND_WALL;
     }
-    if seams.link_count > 0 {
+    let has_active_seam = seams.link_count > 0 && !turn_revoked;
+    if has_active_seam {
         pulse_flags |= PULSE_FLAG_SEAM_ACTIVE;
     }
     if emitted_residual_q7 > 0 {
         pulse_flags |= PULSE_FLAG_RESIDUAL_EMITTED;
+    }
+    if final_tension.is_active() {
+        pulse_flags |= PULSE_FLAG_CROSS_KIND_TENSION;
+    }
+    if ensemble.ensemble_spread_q7 > 0 {
+        pulse_flags |= PULSE_FLAG_ENSEMBLE_SPLIT;
+    }
+    if has_clock_drift {
+        pulse_flags |= PULSE_FLAG_CLOCK_DRIFT;
     }
 
     let trigger_code = if any_veto {
@@ -473,16 +1007,16 @@ pub fn step_kernel(
         PULSE_TRIGGER_BOUND_CONTRACTED
     } else if emitted_residual_q7 > 0 {
         PULSE_TRIGGER_RESIDUAL_ECHO
-    } else if seams.link_count > 0 {
+    } else if has_active_seam {
         PULSE_TRIGGER_SEAM_RESOLVED
     } else {
         PULSE_TRIGGER_NONE
     };
 
     let lacuna_code = folded_lacuna.code();
-    let clearance_code = if seams.commit_clearances > 0 {
+    let clearance_code = if seams.primary_commit_clearance.is_some() {
         CLEARANCE_CODE_COMMIT
-    } else if seams.action_clearances > 0 {
+    } else if seams.primary_action_clearance.is_some() {
         CLEARANCE_CODE_ACTION
     } else if any_observed {
         CLEARANCE_CODE_OBSERVED
@@ -497,8 +1031,11 @@ pub fn step_kernel(
     pulse.selected_port_mask = ensemble.drop_res.resolved_mask;
     pulse.dropped_port_mask = ensemble.drop_res.dropped_mask;
     pulse.vetoed_clause_mask = ensemble.policy_report.clause_violation_mask();
+    pulse.egress_blocked_mask = ensemble.drop_res.egress_blocked_mask;
     pulse.pressure_q15 = peak_pressure_q15.min(Q15_UNIT);
     pulse.pressure_delta_q15 = pressure_delta_q15;
+    pulse.pulse_flags = pulse_flags;
+    pulse.tension_port_mask = final_tension.port_mask;
     pulse.active_lane_mask = ensemble.active_lane_mask;
     pulse.primary_lane = ensemble.primary_lane;
     pulse.ensemble_k = ensemble.ensemble_k;
@@ -511,15 +1048,14 @@ pub fn step_kernel(
     pulse.deficit_q7 = state.resource_bound.deficit_q7;
     pulse.conflict_q7 = peak_conflict_q7.min(Q7_MAX);
     pulse.residual_q7 = emitted_residual_q7.min(Q7_MAX);
-    pulse.egress_blocked_mask = ensemble.drop_res.egress_blocked_mask;
-    pulse.pulse_flags = pulse_flags;
     pulse.verified_link_count = seams.verified_count;
     pulse.bridged_link_count = seams.bridged_count;
     pulse.latent_echo_count = seams.echo_count;
     pulse.budget_remaining = budget.remaining();
     pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
-    pulse.action_clearance_count = seams.action_clearances;
-    pulse.commit_clearance_count = seams.commit_clearances;
+    pulse.tension_q7 = final_tension.magnitude_q7.min(Q7_MAX);
+    pulse.tension_kind = final_tension.kind.code();
+    pulse.ensemble_spread_q7 = ensemble.ensemble_spread_q7.min(Q7_MAX);
 
     KernelDecision {
         pulse,
@@ -673,5 +1209,707 @@ mod tests {
 
         let dec = step_kernel(&topo, &policy, &mut state, &input);
         assert_eq!(dec.pulse.pressure_delta_q15, i16::MAX);
+    }
+
+    #[test]
+    fn folded_sig_weighted_bit_majority_prevents_xor_cancellation() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // 1. Two active ports with identical locality_sig must preserve it identically (no XOR=0).
+        let mut two_same = KernelInput::empty();
+        two_same.scope = ScopeFrame::new(0b001, 0b011, 0, 0);
+        two_same.observations[0].lacuna_code = Lacuna::Interior.code();
+        two_same.observations[0].confidence_q7 = 80;
+        two_same.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        two_same.observations[1].lacuna_code = Lacuna::Interior.code();
+        two_same.observations[1].confidence_q7 = 80;
+        two_same.observations[1].locality_sig = 0xAA_BB_CC_DD;
+        let dec2 = step_kernel(&topo, &policy, &mut state, &two_same);
+        assert_eq!(dec2.pulse.locality_sig, 0xAA_BB_CC_DD);
+
+        // 2. Three ports with 2-to-1 majority preserve the majority signature bands cleanly.
+        let mut three_maj = two_same;
+        three_maj.scope = ScopeFrame::new(0b001, 0b111, 0, 0);
+        three_maj.observations[2].lacuna_code = Lacuna::Interior.code();
+        three_maj.observations[2].confidence_q7 = 80;
+        three_maj.observations[2].locality_sig = 0x55_44_33_22;
+        let dec3 = step_kernel(&topo, &policy, &mut state, &three_maj);
+        assert_eq!(dec3.pulse.locality_sig, 0xAA_BB_CC_DD);
+    }
+
+    #[test]
+    fn calm_three_state_branching_and_unobserved_gap_trigger_on_demand_timeless() {
+        use crate::invariants::{LENS_FLAG_EXTERIOR_AS_PREDICTED, PORT_ROLE_TIMELESS};
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // (a) Completely idle scope (`active_mask == 0`): no early calm, zero budget consumed.
+        let idle_in = KernelInput::empty();
+        let d_idle = step_kernel(&topo, &policy, &mut state, &idle_in);
+        assert!(!d_idle.early_calm_return);
+        assert_eq!(d_idle.budget_remaining, policy.step_budget_limit);
+        assert_eq!(d_idle.pulse.lacuna(), Lacuna::Unobserved);
+        assert_eq!(d_idle.tension().kind, TensionKind::None);
+
+        // (b) True calm: concrete anchor observed Interior -> skips Timeless projection (budget untouched).
+        let mut calm_in = KernelInput::empty();
+        calm_in.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        calm_in.observations[0].confidence_q7 = 100;
+        calm_in.observations[1].lacuna_code = Lacuna::Interior.code();
+        calm_in.observations[1].confidence_q7 = 100;
+        let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
+        assert!(d_calm.early_calm_return);
+        assert_eq!(d_calm.budget_remaining, policy.step_budget_limit);
+        assert_eq!(d_calm.seams.link_count, 0);
+
+        // (c) UnobservedGap: required concrete port 0 is Unobserved -> NOT calm; enters Stage 4
+        //     on-demand Timeless projection (consuming budget when Exterior Timeless is present).
+        let mut gap_in = KernelInput::empty();
+        gap_in.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        gap_in.observations[1].lacuna_code = Lacuna::Exterior.code();
+        gap_in.observations[1].confidence_q7 = 90;
+        gap_in.observations[1].locality_sig = 0x11_22_33_44;
+        let d_gap = step_kernel(&topo, &policy, &mut state, &gap_in);
+        assert!(!d_gap.early_calm_return);
+        assert!(d_gap.budget_remaining < policy.step_budget_limit);
+        assert_eq!(d_gap.tension().kind, TensionKind::UnobservedGap);
+        assert_eq!(d_gap.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert_ne!(d_gap.pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION, 0);
+        assert!(d_gap.pulse.validate_invariants());
+    }
+
+    #[test]
+    fn timeless_domain_freezes_epoch_and_residual_while_preserving_fault_priority() {
+        use crate::invariants::TOPOLOGY_FLAG_TIMELESS;
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_TIMELESS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 0),
+            contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        state.epoch_id = LogicalEpoch::new(42);
+        state.residual_trace.deposit(30);
+        let frozen_trace = state.residual_trace;
+
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        input.observations[0].lacuna_code = Lacuna::Exterior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].conflict_q7 = 80;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 90;
+
+        let d = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(state.epoch_id, LogicalEpoch::new(42));
+        assert_eq!(state.residual_trace, frozen_trace);
+        assert_eq!(d.emitted_residual_q7, 0);
+        assert_ne!(d.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+        assert!(d.pulse.validate_invariants());
+
+        // External fault remains highest priority even on a Timeless domain.
+        input.external_fault = true;
+        let d_fault = step_kernel(&topo, &policy, &mut state, &input);
+        assert!(d_fault.pulse.is_fault());
+        assert_eq!(d_fault.pulse.trigger_code, PULSE_TRIGGER_FAULT);
+        assert_eq!(state.epoch_id, LogicalEpoch::new(42));
+    }
+
+    #[test]
+    fn cross_kind_tension_six_kinds_alignment_silence_and_policy_veto_separation() {
+        use crate::invariants::{PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW};
+        use liminika_liminal::{
+            AgeEpochs, POLICY_TAG_EGRESS_SINK, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+            TagClause,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 6;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+        topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
+        topo.ports[4] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, PORT_ROLE_ANCHOR);
+        topo.ports[5] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+        topo.recompute_masks();
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+        topo.lane_count = 3;
+        topo.lanes[0] = LaneSpec::new(0b00_0011, 0b00_0001, 50, 0);
+        topo.lanes[1] = LaneSpec::new(0b00_0101, 0b00_0001, 50, 0);
+        topo.lanes[2] = LaneSpec::new(0b11_0000, 0b01_0000, 90, 0);
+        assert!(topo.validate().is_ok());
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x12_34_56_78, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 1,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // 1. Aligned Temporal + 2 Timeless (all Interior, conflict = 0, single lane) -> TensionKind::None.
+        let mut aligned_in = KernelInput::empty();
+        aligned_in.scope = ScopeFrame::new(0b00_0001, 0b00_1111, 0, 0);
+        for obs in aligned_in.observations.iter_mut().take(4) {
+            obs.lacuna_code = Lacuna::Interior.code();
+            obs.confidence_q7 = 100;
+            obs.locality_sig = 0x12_34_56_78;
+        }
+        let d_aligned = step_kernel(&topo, &policy, &mut state, &aligned_in);
+        assert_eq!(d_aligned.tension().kind, TensionKind::None);
+        assert_eq!(d_aligned.pulse.tension_q7, 0);
+        assert_eq!(
+            d_aligned.pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION,
+            0
+        );
+        assert_ne!(d_aligned.pulse.pulse_flags & PULSE_FLAG_TOPOLOGY_VIEW, 0);
+
+        // 2. TemporalTimeless: Temporal port 0 Exterior + single Timeless port 1 -> TemporalTimeless.
+        let mut tt_in = KernelInput::empty();
+        tt_in.scope = ScopeFrame::new(0b00_0001, 0b00_0011, 0, 0);
+        tt_in.observations[0].lacuna_code = Lacuna::Exterior.code();
+        tt_in.observations[0].confidence_q7 = 90;
+        tt_in.observations[0].locality_sig = 0x12_34_56_78;
+        tt_in.observations[1].lacuna_code = Lacuna::Interior.code();
+        tt_in.observations[1].confidence_q7 = 85;
+        tt_in.observations[1].locality_sig = 0x12_34_56_78;
+        let d_tt = step_kernel(&topo, &policy, &mut state, &tt_in);
+        assert_eq!(d_tt.tension().kind, TensionKind::TemporalTimeless);
+        assert!(d_tt.pulse.tension_q7 > 0);
+        assert_eq!(d_tt.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert_ne!(d_tt.pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION, 0);
+
+        // 3. InterTimeless: 2 Timeless abstractions co-projected with conflict on concrete cut -> InterTimeless.
+        let mut it_in = tt_in;
+        it_in.scope = ScopeFrame::new(0b00_0001, 0b00_0111, 0, 0);
+        it_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        it_in.observations[1].conflict_q7 = 60;
+        it_in.observations[2].lacuna_code = Lacuna::Interior.code();
+        it_in.observations[2].confidence_q7 = 80;
+        it_in.observations[2].locality_sig = 0x12_34_56_78;
+        let d_it = step_kernel(&topo, &policy, &mut state, &it_in);
+        assert_eq!(d_it.tension().kind, TensionKind::InterTimeless);
+        assert_eq!(d_it.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert_ne!(d_it.pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION, 0);
+
+        // 4. ClockDrift: Temporal port 0 carries non-zero age_epochs -> ClockDrift (no PolicyVeto).
+        let mut cd_in = KernelInput::empty();
+        cd_in.scope = ScopeFrame::new(0b00_0001, 0b00_0001, 0, 0);
+        cd_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        cd_in.observations[0].confidence_q7 = 100;
+        cd_in.observations[0].age_epochs = AgeEpochs::new(12);
+        let d_cd = step_kernel(&topo, &policy, &mut state, &cd_in);
+        assert_eq!(d_cd.tension().kind, TensionKind::ClockDrift);
+        assert_eq!(d_cd.pulse.tension_q7, 12);
+        assert_ne!(d_cd.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+        assert_eq!(d_cd.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+
+        // 5. BranchDivergence: 2 clean Temporal lanes adopted with max_k = 2 -> BranchDivergence.
+        let mut split_topo = SpaceTopology::empty();
+        split_topo.port_count = 2;
+        split_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        split_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        split_topo.recompute_masks();
+        split_topo.lane_count = 2;
+        split_topo.lanes[0] = LaneSpec::new(0b01, 0b01, 50, 0);
+        split_topo.lanes[1] = LaneSpec::new(0b10, 0b10, 50, 0);
+        let split_policy = KernelPolicy { max_k: 2, ..policy };
+        let mut bd_in = KernelInput::empty();
+        bd_in.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        bd_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        bd_in.observations[0].confidence_q7 = 100;
+        bd_in.observations[1].lacuna_code = Lacuna::Interior.code();
+        bd_in.observations[1].confidence_q7 = 100;
+        let d_bd = step_kernel(&split_topo, &split_policy, &mut state, &bd_in);
+        assert_eq!(d_bd.tension().kind, TensionKind::BranchDivergence);
+        assert_eq!(d_bd.ensemble_spread_q7(), 64);
+        assert_ne!(d_bd.pulse.pulse_flags & PULSE_FLAG_ENSEMBLE_SPLIT, 0);
+        assert_eq!(d_bd.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+
+        // 6. TAINTED_EGRESS_TRIAD PolicyVeto: POLICY_VETO fires and both clearances are revoked.
+        let mut veto_in = KernelInput::empty();
+        veto_in.scope = ScopeFrame::new(0b01_0000, 0b11_0000, 0b10_0000, 0);
+        veto_in.observations[4].lacuna_code = Lacuna::Interior.code();
+        veto_in.observations[4].confidence_q7 = 100;
+        veto_in.observations[4].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+        veto_in.observations[5].lacuna_code = Lacuna::Interior.code();
+        veto_in.observations[5].confidence_q7 = 100;
+        let d_veto = step_kernel(&topo, &policy, &mut state, &veto_in);
+        assert_ne!(d_veto.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+        assert!(d_veto.action_clearance().is_none());
+        assert!(d_veto.commit_clearance().is_none());
+    }
+
+    #[test]
+    fn stage4_verified_seam_drives_stage5_and_commit_clearance_is_one_shot() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        // Lane 0 (port 2) has slightly higher static base priority (55), while Lane 1 (ports 0+1)
+        // has lower base priority (40) but receives strong Stage-4 verified seam evidence.
+        topo.lanes[0] = LaneSpec::new(0b100, 0b100, 55, 0);
+        topo.lanes[1] = LaneSpec::new(0b011, 0b001, 40, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x12_34_56_78, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 6,
+            max_k: 2,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        // Zero external lane_scores_q7: Stage 4 verified seam alone must elevate Lane 1 above Lane 0
+        // while port 2 is observed so Lane 0 satisfies its `required_mask` and forms a 2-lane split.
+        input.scope = ScopeFrame::new(0b001, 0b111, 0, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 110;
+        input.observations[0].locality_sig = 0x12_34_56_78;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 105;
+        input.observations[1].locality_sig = 0x12_34_56_78;
+        input.observations[2].lacuna_code = Lacuna::Interior.code();
+        input.observations[2].confidence_q7 = 10;
+        input.observations[2].locality_sig = 0xAA_BB_CC_DD;
+
+        let mut dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(dec.ensemble.primary_lane, 1);
+        assert_eq!(dec.ensemble.ensemble_k, 2);
+        assert!(dec.ensemble_spread_q7() > 0);
+        assert!(dec.seams.port_verified_energy_q7[0] == 105);
+        assert!(dec.seams.port_verified_energy_q7[1] == 105);
+
+        // Action clearance is borrowable repeatedly; Commit clearance is strictly one-shot.
+        let a1 = dec.action_clearance().unwrap().as_ref().link_energy_q7;
+        let a2 = dec.action_clearance().unwrap().as_ref().link_energy_q7;
+        assert_eq!(a1, 105);
+        assert_eq!(a2, 105);
+        assert!(dec.commit_clearance().is_some());
+        let taken = dec.take_commit_clearance();
+        assert!(taken.is_some());
+        assert!(dec.take_commit_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+    }
+
+    #[test]
+    fn folded_sig_prefers_dynamic_ports_over_anchor_and_falls_back_when_anchor_only() {
+        use crate::invariants::PORT_ROLE_TEMPORAL;
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // 1. Anchor-only calm turn: falls back to anchor signature cleanly.
+        let mut anc_only = KernelInput::empty();
+        anc_only.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        anc_only.observations[0].lacuna_code = Lacuna::Interior.code();
+        anc_only.observations[0].confidence_q7 = Q7_MAX;
+        anc_only.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        let d_anc = step_kernel(&topo, &policy, &mut state, &anc_only);
+        assert_eq!(d_anc.pulse.locality_sig, 0xAA_BB_CC_DD);
+
+        // 2. Anchor (conf=127) + dynamic port (conf=12): dynamic port signature is preserved.
+        let mut with_dyn = anc_only;
+        with_dyn.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+        with_dyn.observations[1].lacuna_code = Lacuna::Exterior.code();
+        with_dyn.observations[1].confidence_q7 = 12;
+        with_dyn.observations[1].locality_sig = 0x11_22_33_44;
+        let d_dyn = step_kernel(&topo, &policy, &mut state, &with_dyn);
+        assert_eq!(d_dyn.pulse.locality_sig, 0x11_22_33_44);
+    }
+
+    #[test]
+    fn untrusted_or_ephemeral_turn_revokes_commit_clearance_while_preserving_action() {
+        use liminika_liminal::{
+            POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY,
+            RESTRICT_NO_EGRESS,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 4;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+            0,
+            crate::invariants::PORT_ROLE_TEMPORAL,
+        );
+        topo.ports[2] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            0,
+        );
+        topo.ports[3] = PortSpec::new(PolicyTag::new(POLICY_TAG_LOCAL_ONLY), RESTRICT_EPHEMERAL, 0);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 8, LANE_FLAG_BYPASS_OK);
+        topo.lanes[1] = LaneSpec::new(1 << 2, 1 << 2, 32, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // Non-egress GuardTrap: PORT_ANCHOR x PORT_SECRET is clean Actual x Actual, but
+        // PORT_USER_INPUT brings POLICY_TAG_UNTRUSTED_IN into the turn -> Action OK, Commit None.
+        let mut guard_in = KernelInput::empty();
+        guard_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 0, 0);
+        guard_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        guard_in.observations[0].confidence_q7 = Q7_MAX;
+        guard_in.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        guard_in.observations[1].lacuna_code = Lacuna::Exterior.code();
+        guard_in.observations[1].confidence_q7 = 80;
+        guard_in.observations[1].conflict_q7 = 50;
+        guard_in.observations[1].locality_sig = 0x11_22_33_44;
+        guard_in.observations[2].lacuna_code = Lacuna::Interior.code();
+        guard_in.observations[2].confidence_q7 = Q7_MAX;
+        guard_in.observations[2].locality_sig = 0x11_22_33_44;
+        let dec_untrusted = step_kernel(&topo, &policy, &mut state, &guard_in);
+        assert!(dec_untrusted.action_clearance().is_some());
+        assert!(dec_untrusted.commit_clearance().is_none());
+        assert_eq!(dec_untrusted.seams.commit_clearances, 0);
+        assert_eq!(dec_untrusted.ensemble.ensemble_k, 1);
+        assert_eq!(dec_untrusted.ensemble.primary_lane, 1);
+
+        // Ephemeral turn (no UNTRUSTED_IN, only RESTRICT_EPHEMERAL on port 3): Action OK, Commit None.
+        let mut eph_in = KernelInput::empty();
+        eph_in.scope = ScopeFrame::new(1 << 2, (1 << 0) | (1 << 2) | (1 << 3), 0, 0);
+        eph_in.observations[0] = guard_in.observations[0];
+        eph_in.observations[2] = guard_in.observations[2];
+        eph_in.observations[3].lacuna_code = Lacuna::Exterior.code();
+        eph_in.observations[3].confidence_q7 = 64;
+        eph_in.observations[3].locality_sig = 0x11_22_33_44;
+        let dec_eph = step_kernel(&topo, &policy, &mut state, &eph_in);
+        assert!(dec_eph.action_clearance().is_some());
+        assert!(dec_eph.commit_clearance().is_none());
+        assert_eq!(dec_eph.seams.commit_clearances, 0);
+    }
+
+    #[test]
+    fn timeless_and_zero_weight_control_ports_do_not_pollute_folded_sig() {
+        use crate::invariants::{PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS};
+        use liminika_liminal::PORT_OBS_FLAG_TIMELESS_SOURCE;
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 4;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, RESTRICT_PINNED, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+        topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+
+        // 1. High-weight Timeless observation must not override focal dynamic port signature.
+        let mut tl_in = KernelInput::empty();
+        tl_in.scope = ScopeFrame::new(1 << 1, 0b0111, 0, 0);
+        tl_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        tl_in.observations[0].confidence_q7 = Q7_MAX;
+        tl_in.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        tl_in.observations[1].lacuna_code = Lacuna::Exterior.code();
+        tl_in.observations[1].confidence_q7 = 16;
+        tl_in.observations[1].locality_sig = 0x11_22_33_44;
+        tl_in.observations[2].lacuna_code = Lacuna::Exterior.code();
+        tl_in.observations[2].confidence_q7 = Q7_MAX;
+        tl_in.observations[2].locality_sig = 0xEE_FF_EE_FF;
+        tl_in.observations[2].obs_flags = PORT_OBS_FLAG_TIMELESS_SOURCE;
+        let d_tl = step_kernel(&topo, &policy, &mut state, &tl_in);
+        assert_eq!(d_tl.pulse.locality_sig, 0x11_22_33_44);
+
+        // 2. Zero-weight unhashed dynamic control port (conf=0, conflict=0, sig=0) falls back to anchor.
+        let mut zero_in = KernelInput::empty();
+        zero_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 3), 0, 0);
+        zero_in.observations[0].lacuna_code = Lacuna::Interior.code();
+        zero_in.observations[0].confidence_q7 = Q7_MAX;
+        zero_in.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        zero_in.observations[3].lacuna_code = Lacuna::Interior.code();
+        zero_in.observations[3].confidence_q7 = 0;
+        zero_in.observations[3].conflict_q7 = 0;
+        zero_in.observations[3].locality_sig = 0;
+        let d_zero = step_kernel(&topo, &policy, &mut state, &zero_in);
+        assert_eq!(d_zero.pulse.locality_sig, 0xAA_BB_CC_DD);
+    }
+
+    #[test]
+    fn empty_ensemble_reports_unobserved_gap_and_clears_seam_active_flags() {
+        use crate::invariants::PORT_ROLE_TEMPORAL;
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        // Lane 0 requires temporal port 2, which will remain unobserved.
+        topo.lanes[0] = LaneSpec::new(0b111, 1 << 2, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 2,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b001, 0b011, 0, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0x11_22_33_44;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 100;
+        input.observations[1].locality_sig = 0x11_22_33_44;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(dec.ensemble.ensemble_k, 0);
+        assert!(dec.action_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+        assert_eq!(dec.pulse.pulse_flags & PULSE_FLAG_SEAM_ACTIVE, 0);
+        assert_ne!(dec.pulse.trigger_code, PULSE_TRIGGER_SEAM_RESOLVED);
+        assert_eq!(dec.tension().kind, TensionKind::UnobservedGap);
+        assert_ne!(dec.tension().port_mask & (1 << 2), 0);
+    }
+
+    #[test]
+    fn two_port_sig_bucket_short_circuit_matches_full_weighted_bit_majority() {
+        let cases = [
+            (
+                0xAA_55_FF_00u32,
+                80u8,
+                0x0F_F0_12_34u32,
+                40u8,
+                0x0F_F0_12_34u32,
+            ),
+            (
+                0xAA_55_FF_00u32,
+                40u8,
+                0x0F_F0_12_34u32,
+                80u8,
+                0xAA_55_FF_00u32,
+            ),
+            (
+                0xAA_55_FF_00u32,
+                64u8,
+                0x0F_F0_12_34u32,
+                64u8,
+                0xAA_55_FF_00u32,
+            ),
+            (
+                0xAA_55_FF_00u32,
+                64u8,
+                0x0F_F0_12_34u32,
+                64u8,
+                0x0F_F0_12_34u32,
+            ),
+            (
+                0xDE_AD_BE_EFu32,
+                0u8,
+                0xCA_FE_BA_BEu32,
+                0u8,
+                0x12_34_56_78u32,
+            ),
+        ];
+        for (s0, w0, s1, w1, tie_sig) in cases {
+            let mut obs = [PortObservation::unobserved(); MAX_PORTS];
+            obs[0].locality_sig = s0;
+            obs[0].confidence_q7 = w0;
+            obs[1].locality_sig = s1;
+            obs[1].confidence_q7 = w1;
+            let expected = fold_locality_signatures_many(0b11, &obs, tie_sig);
+            let mut bucket = SigBucket::empty();
+            bucket.push(1 << 0, s0, observation_sig_weight(&obs[0]), 1);
+            bucket.push(1 << 1, s1, observation_sig_weight(&obs[1]), 1);
+            bucket.tie_sig = tie_sig;
+            assert_eq!(bucket.fold(&obs), expected);
+        }
+    }
+
+    #[test]
+    fn out_of_scope_observations_never_imprint_or_mint_clearances() {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 16, 0);
+        topo.lanes[1] = LaneSpec::new((1 << 1) | (1 << 2), 1 << 1, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        // Scope covers ONLY Port 0; Ports 1 and 2 are out-of-scope despite high-confidence
+        // observations and untrusted taint placed in `input.observations[1..=2]`.
+        input.scope = ScopeFrame::new(1 << 0, 1 << 0, 0, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 120;
+        input.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+        input.observations[1].locality_sig = 0xAA_BB_CC_DD;
+        input.observations[2].lacuna_code = Lacuna::Interior.code();
+        input.observations[2].confidence_q7 = 120;
+        input.observations[2].locality_sig = 0xAA_BB_CC_DD;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_eq!(dec.seams.link_count, 0);
+        assert_eq!(dec.seams.action_clearances, 0);
+        assert_eq!(dec.seams.commit_clearances, 0);
+        assert!(dec.action_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+        assert_eq!(dec.seams.port_verified_energy_q7[1], 0);
+        assert_eq!(dec.seams.port_verified_energy_q7[2], 0);
+        assert_eq!(dec.pulse.primary_lane, 0);
+        assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
+    }
+
+    #[test]
+    fn blocked_egress_port_revokes_clearance_counts_in_lockstep_with_pulse() {
+        use liminika_liminal::{
+            POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, RESTRICT_LOCAL_ONLY,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 3;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+        topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(1 << 0, 1 << 0, 24, 0);
+        topo.lanes[1] = LaneSpec::new((1 << 0) | (1 << 1), 1 << 0, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 4,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        // Port 0 (`LOCAL_ONLY`) and Port 1 (`EGRESS_SINK`) both active & observed.
+        // Lane 1 is dropped by egress confinement (blocked_ports = 1 << 1), while Lane 0 stays
+        // feasible so `turn_revoked == false` yet `blocked_ports != 0`.
+        input.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 1, 0);
+        input.observations[0].lacuna_code = Lacuna::Interior.code();
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0x11_22_33_44;
+        input.observations[1].lacuna_code = Lacuna::Interior.code();
+        input.observations[1].confidence_q7 = 100;
+        input.observations[1].locality_sig = 0x11_22_33_44;
+
+        let dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert!(!dec.turn_taint_vetoed);
+        assert_ne!(dec.ensemble.drop_res.egress_blocked_mask & (1 << 1), 0);
+        assert!(dec.action_clearance().is_none());
+        assert!(dec.commit_clearance().is_none());
+        assert_eq!(dec.seams.action_clearances, 0);
+        assert_eq!(dec.seams.commit_clearances, 0);
+        assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
     }
 }

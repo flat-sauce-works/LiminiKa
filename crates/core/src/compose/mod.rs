@@ -2,17 +2,51 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic non-saturating 16-slot x 64-element signed Q0.7/Q0.15 vector composer
-//! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_from_decision`]).
+//! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_authorized`]).
 //!
 //! Normalizes by `max(W_source, W_active)` via loop-hoisted integer restoring division (`0 fdiv`,
 //! `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under `+avx2,+fma`.
+//!
+//! # Compile-Time Clearance Enforcement
+//!
+//! 1. An [`liminika_liminal::Observed`] clearance cannot authorize [`compose_authorized`] (`E0308`):
+//!
+//! ```compile_fail,E0308
+//! use liminika_core::{VECTOR_LEN, compose_authorized};
+//! use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+//! use liminika_liminal::{Clearance, Observed};
+//!
+//! fn deny_observed(
+//!     obs: &Clearance<Observed, SeamMatchInfo>,
+//!     dec: &KernelDecision,
+//!     vecs: &[[i8; VECTOR_LEN]; MAX_LANES],
+//! ) {
+//!     let _ = compose_authorized(obs, dec, vecs);
+//! }
+//! ```
+//!
+//! 2. A raw [`liminika_kernel::SeamLink`] cannot bypass [`liminika_liminal::Clearance`] into
+//! [`compose_authorized`] (`E0308`):
+//!
+//! ```compile_fail,E0308
+//! use liminika_core::{VECTOR_LEN, compose_authorized};
+//! use liminika_kernel::{KernelDecision, MAX_LANES, SeamLink, VerifiedLink};
+//!
+//! fn deny_raw_link(
+//!     link: &SeamLink<VerifiedLink>,
+//!     dec: &KernelDecision,
+//!     vecs: &[[i8; VECTOR_LEN]; MAX_LANES],
+//! ) {
+//!     let _ = compose_authorized(link, dec, vecs);
+//! }
+//! ```
 
 #![deny(missing_docs)]
 
 use core::mem::{align_of, size_of};
 
-use liminika_kernel::{KernelDecision, MAX_LANES};
-use liminika_liminal::ATOMIC_FRAME_BYTES;
+use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+use liminika_liminal::{ATOMIC_FRAME_BYTES, Action, Clearance};
 
 use crate::invariants::{ALL_SLOTS_MASK, POD_SIZE_COMPOSED_VECTOR64, SLOT_COUNT, VECTOR_LEN};
 
@@ -153,22 +187,13 @@ pub const fn compose_signed_slots_16x64(
     scalar::compose_signed_slots_16x64_scalar_core(slots, &signed_weights, mult_q22)
 }
 
-/// Direct `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors directly from a
-/// [`KernelDecision`]:
-/// - **Calm early return** (`decision.early_calm_return == true`): returns `None` immediately
-///   (zero composition compute).
-/// - **Fail-closed safety**: faulted or `ensemble_k == 0` decisions return `None`.
-/// - **Zero union-veto leakage**: only lanes present in `decision.ensemble.active_lane_mask`
-///   receive their normalized `lane_weights_q7` (vetoed/dropped lanes receive weight `0` and bit
-///   `0` in `pull_mask`).
-/// - **Monotonic contraction**: output scales smoothly by `decision.pulse.headroom_q7`.
 #[inline]
-#[must_use]
-pub const fn compose_from_decision(
+const fn compose_decision_inner(
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
 ) -> Option<ComposedVector64> {
     if decision.early_calm_return
+        || decision.turn_taint_vetoed
         || decision.pulse.is_fault()
         || decision.ensemble.ensemble_k == 0
         || decision.ensemble.active_lane_mask == 0
@@ -198,6 +223,24 @@ pub const fn compose_from_decision(
         global_scale_q7: decision.pulse.headroom_q7,
     };
     Some(compose_signed_slots_16x64(&slots, &req))
+}
+
+/// Clearance-gated `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors strictly when a
+/// live `Lv.1`-minted [`Clearance<Action, SeamMatchInfo>`] witness is presented.
+///
+/// Rejects fail-closed (`None`) if the witness carries zero energy, or if `decision` is calm,
+/// faulted, turn-taint vetoed, or has zero active lanes.
+#[inline]
+#[must_use]
+pub const fn compose_authorized(
+    clearance: &Clearance<Action, SeamMatchInfo>,
+    decision: &KernelDecision,
+    lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
+) -> Option<ComposedVector64> {
+    if clearance.as_ref().link_energy_q7 == 0 {
+        return None;
+    }
+    compose_decision_inner(decision, lane_vectors)
 }
 
 const _: () = {

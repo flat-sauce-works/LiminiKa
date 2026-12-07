@@ -257,7 +257,7 @@ pub const CONTAINER_ERR_INVALID_ARGUMENT: u8 = 4;
 pub const CONTAINER_ERR_LOCAL_CONTAMINATION: u8 = 5;
 
 // ===================================================================
-// 4. Macro Organ Flags & Compile-Time POD Byte Sizes
+// 4. Fixed-Capacity Bank Flags & Compile-Time POD Byte Sizes
 // ===================================================================
 
 /// Trace slot flag bit `0`: slot is occupied by a live or pinned entry (`0x01`).
@@ -280,6 +280,9 @@ pub const POD_SIZE_TRACE_SLOT: usize = 16;
 
 /// Exact byte size of `BoundSummary` (`8` bytes, `align(1)`).
 pub const POD_SIZE_BOUND_SUMMARY: usize = 8;
+
+/// Exact byte size of `RetentionVessel` (`8` bytes, `align(4)`).
+pub const POD_SIZE_RETENTION_VESSEL: usize = 8;
 
 /// Exact byte size of `HorizonEntry` (`28` bytes, `align(4)`).
 pub const POD_SIZE_HORIZON_ENTRY: usize = 28;

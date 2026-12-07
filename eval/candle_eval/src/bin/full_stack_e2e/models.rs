@@ -305,7 +305,7 @@ impl LiveBackend {
                     model,
                     tokenizer,
                     gguf_path,
-                    default_cache_path: repo_root.join("target/v07_prebake_phi4.lmnkc"),
+                    default_cache_path: repo_root.join("target/prebake_phi4.lmnkc"),
                 })
             }
             ModelKind::Ministral => {
@@ -320,7 +320,7 @@ impl LiveBackend {
                     model,
                     tokenizer,
                     model_dir,
-                    default_cache_path: repo_root.join("target/v07_prebake_ministral3.lmnkc"),
+                    default_cache_path: repo_root.join("target/prebake_ministral3.lmnkc"),
                 })
             }
         }
@@ -509,17 +509,12 @@ impl LiveBackend {
                     }
                     None => None,
                 };
-                let mask = if steer.is_some() {
-                    prebake.layer_mask
-                } else {
-                    0
-                };
+                let steer_arg = steer.as_ref().map(|s| (s, prebake.layer_mask));
                 let (rep, first_logits) = model.generate_greedy_with_offset(
                     tokenizer,
                     formatted_prompt,
                     offset,
-                    steer.as_ref(),
-                    mask,
+                    steer_arg,
                     max_tokens,
                     capture_first_logits,
                 )?;
@@ -543,17 +538,12 @@ impl LiveBackend {
                     }
                     None => None,
                 };
-                let mask = if steer.is_some() {
-                    prebake.layer_mask
-                } else {
-                    0
-                };
+                let steer_arg = steer.as_ref().map(|s| (s, prebake.layer_mask));
                 let (rep, first_logits) = model.generate_greedy_with_offset(
                     tokenizer,
                     formatted_prompt,
                     offset,
-                    steer.as_ref(),
-                    mask,
+                    steer_arg,
                     max_tokens,
                     capture_first_logits,
                 )?;

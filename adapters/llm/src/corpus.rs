@@ -5,11 +5,11 @@
 //!
 //! Connects external fact/persona/guard statements to the pure `Lv.0 -> Lv.1 -> Lv.2` stack via
 //! prebaked [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
-//! `step_kernel`, and `compose_from_decision` without any legacy `v0.6` coupling.
+//! `step_kernel`, [`LlmContourProjector`], and clearance-gated [`DeepRopeSteerer`].
 
 use std::time::Instant;
 
-use liminika_core::{ComposedVector64, VECTOR_LEN, compose_from_decision};
+use liminika_core::{ComposedVector64, VECTOR_LEN};
 use liminika_kernel::{
     ContactLens, KernelDecision, KernelInput, KernelMode, KernelPolicy, KernelState,
     LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResonancePolicy, SeamPolicy,
@@ -25,12 +25,14 @@ use crate::bridge::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, build_default_llm_topology,
 };
+use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::{
     RopeGeometry, compute_procrustes_phase_deltas_rad, cosine_similarity, quantize_phase_deltas_q7,
 };
 use crate::pooling::{MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary};
 use crate::prebake::PrebakeArtifact;
 use crate::simhash::{RademacherSimHash, SigMatchPolicy, SimHashEncoder};
+use crate::steerer::DeepRopeSteerer;
 
 /// Semantic role of one grounded corpus anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,7 +93,7 @@ pub struct CorpusAnchor {
 
 /// Complete single-query routing & steering decision produced by [`GroundedCorpus::evaluate_query`]
 /// or [`GroundedCorpus::evaluate_query_with_tokens`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CorpusQueryOutcome {
     /// Disjoint epistemic regime (`Unobserved`, `Interior`, `Exterior`, or `GuardTrap`).
     pub regime: CorpusRegime,
@@ -104,8 +106,11 @@ pub struct CorpusQueryOutcome {
     pub exterior_ids: Vec<u32>,
     /// Grounded context text for prompt augmentation (empty on `Unobserved`).
     pub context_text: String,
-    /// Optional `Lv.2` [`ComposedVector64`] RoPE steering vector (`None` on `Unobserved`).
+    /// Optional `Lv.2` [`ComposedVector64`] RoPE steering vector strictly authorized by a live
+    /// `Clearance<Action, SeamMatchInfo>` witness (`None` on `Unobserved` or unverified `Exterior`).
     pub steering_vector: Option<ComposedVector64>,
+    /// Pure-data contour directive projected from the query's `Lv.1` [`KernelDecision`].
+    pub contour: LlmContourDirective,
     /// Top cosine against fact anchors.
     pub top_fact_cos: f32,
     /// Top cosine against contrastive guard anchors.
@@ -436,8 +441,9 @@ impl GroundedCorpus {
         (ok, checked)
     }
 
-    /// Routes macro `query_q` through `Lv.3` calibrated geometry -> `Lv.1 step_kernel` -> `Lv.2
-    /// compose_from_decision` with strict OOD calm bypass and disjoint `Interior`/`Exterior` sets.
+    /// Routes macro `query_q` through `Lv.3` calibrated geometry -> `Lv.1 step_kernel` -> `Lv.2`
+    /// clearance-gated [`DeepRopeSteerer`] with strict OOD calm bypass and disjoint
+    /// `Interior`/`Exterior` sets.
     #[must_use]
     pub fn evaluate_query(
         &mut self,
@@ -449,8 +455,8 @@ impl GroundedCorpus {
     }
 
     /// Routes macro `query_q` paired with content-span micro-token activations `query_tokens`
-    /// through non-lossy micro-to-macro boundary abstraction -> `Lv.1 step_kernel` -> `Lv.2
-    /// compose_from_decision`.
+    /// through non-lossy micro-to-macro boundary abstraction -> `Lv.1 step_kernel` -> `Lv.2`
+    /// clearance-gated [`DeepRopeSteerer`].
     ///
     /// When micro-level observations expose salient unexplained tokens above the corpus-calibrated
     /// boundary (`exterior_unexp_threshold`), the macro regime is lifted from `Interior` to
@@ -543,7 +549,7 @@ impl GroundedCorpus {
             }
         }
 
-        // Zero-Knob regime classification (disjoint by construction).
+        // Parameter-free regime classification (disjoint by construction).
         let fact_in_basin = top_fact_cos > min_coh
             && fact_scores.first().is_some_and(|&(idx, _)| {
                 self.sig_policy
@@ -662,7 +668,7 @@ impl GroundedCorpus {
             }
         }
 
-        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 compose_from_decision`.
+        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 compose_authorized` (`lane_scores = 0`).
         let t0 = Instant::now();
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
@@ -693,7 +699,7 @@ impl GroundedCorpus {
             locality_sig,
             pressure_q15: vram_load_q15,
             lacuna_code: match regime {
-                CorpusRegime::Exterior => LACUNA_CODE_EXTERIOR,
+                CorpusRegime::Exterior | CorpusRegime::GuardTrap => LACUNA_CODE_EXTERIOR,
                 _ => LACUNA_CODE_INTERIOR,
             },
             policy_tag: POLICY_TAG_UNTRUSTED_IN,
@@ -713,7 +719,7 @@ impl GroundedCorpus {
             k_in.observations[PORT_RESIDUAL] = PortObservation {
                 locality_sig,
                 pressure_q15: 0,
-                lacuna_code: LACUNA_CODE_INTERIOR,
+                lacuna_code: LACUNA_CODE_EXTERIOR,
                 policy_tag: POLICY_TAG_LOCAL_ONLY,
                 restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL,
                 conflict_q7: 0,
@@ -723,11 +729,10 @@ impl GroundedCorpus {
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: epoch_low,
             };
-            k_in.lane_scores_q7[LANE_MEMORY_STEER] = coh_q7.saturating_add(64).min(Q7_MAX);
         }
         if matches!(regime, CorpusRegime::GuardTrap) {
             k_in.observations[PORT_SECRET] = PortObservation {
-                locality_sig: self.anchor_sig,
+                locality_sig,
                 pressure_q15: 0,
                 lacuna_code: LACUNA_CODE_INTERIOR,
                 policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
@@ -739,19 +744,21 @@ impl GroundedCorpus {
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
                 source_epoch_low16: epoch_low,
             };
-            k_in.lane_scores_q7[LANE_GUARD_CONTAIN] = Q7_MAX;
         }
 
-        // In `Interior`, force non-calm path via `conflict_q7 = 0` + lane score > `LANE_CALM_PASS`,
-        // while `Unobserved` takes the exact O(1) `early_calm_return = true` path.
+        // `Unobserved` takes the exact O(1) `early_calm_return = true` path with zero lane score
+        // overrides; active regimes enter Stage 4 so verified seam support drives Stage 5 lanes.
         self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
         let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &k_in);
 
+        let contour = LlmContourProjector::project_from_decision(&decision);
         let steering_vector = if matches!(regime, CorpusRegime::Unobserved) {
             None
         } else {
-            compose_from_decision(&decision, &dynamic_steering)
+            decision.action_clearance().and_then(|clearance| {
+                DeepRopeSteerer::compose_authorized_vector(clearance, &decision, &dynamic_steering)
+            })
         };
         let kernel_ns = t0.elapsed().as_nanos() as u64;
 
@@ -763,6 +770,7 @@ impl GroundedCorpus {
             exterior_ids,
             context_text: context_parts.join(" "),
             steering_vector,
+            contour,
             top_fact_cos,
             top_guard_cos,
             residual_ratio,
@@ -918,7 +926,8 @@ mod tests {
         )
         .unwrap();
 
-        // Pure in-basin query (all micro tokens explained by Fact A) stays Interior.
+        // Pure in-basin query (all micro tokens explained by Fact A) stays Interior with
+        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_CALM_PASS dilution or BranchDivergence).
         let r_int = corpus.evaluate_query_with_tokens(
             &fact_a,
             &[t_a1.clone(), t_a2.clone()],
@@ -928,6 +937,24 @@ mod tests {
         assert_eq!(r_int.regime, CorpusRegime::Interior);
         assert!(!r_int.interior_ids.is_empty());
         assert!(r_int.exterior_ids.is_empty());
+        assert_eq!(r_int.decision.ensemble.ensemble_k, 1);
+        assert_eq!(
+            r_int.decision.ensemble.primary_lane,
+            LANE_MEMORY_STEER as u8
+        );
+        assert_eq!(
+            r_int.decision.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
+            liminika_liminal::Q7_UNIT
+        );
+        assert_eq!(
+            r_int.decision.ensemble.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
+            0
+        );
+        assert_ne!(
+            r_int.decision.tension().kind,
+            liminika_liminal::TensionKind::BranchDivergence
+        );
+        assert!(!r_int.contour.commit_authorized);
 
         // Mixed query: macro mean still lies inside Fact A's basin, yet 3 of 4 micro tokens are
         // novel unknown concepts -> lossless micro-to-macro abstraction lifts to Exterior.

@@ -50,9 +50,36 @@ fn find_windows_llvm_fallback(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(not(windows), test))]
+fn parse_llvm_dir_version(path: &Path) -> Option<(u64, u64)> {
+    for comp in path.components() {
+        if let Some(name) = comp.as_os_str().to_str()
+            && let Some(rest) = name.strip_prefix("llvm-")
+        {
+            if let Some((maj, min)) = rest.split_once('.') {
+                if let (Ok(major), Ok(minor)) = (maj.parse::<u64>(), min.parse::<u64>()) {
+                    return Some((major, minor));
+                }
+            } else if let Ok(major) = rest.parse::<u64>() {
+                return Some((major, 0));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn select_latest_llvm_path(paths: Vec<PathBuf>) -> Option<PathBuf> {
+    paths.into_iter().max_by(|a, b| {
+        parse_llvm_dir_version(a)
+            .cmp(&parse_llvm_dir_version(b))
+            .then_with(|| a.cmp(b))
+    })
+}
+
 #[cfg(not(windows))]
 fn find_unix_llvm_clang_format() -> Option<PathBuf> {
-    let mut matches: Vec<PathBuf> = fs::read_dir("/usr/lib")
+    let matches: Vec<PathBuf> = fs::read_dir("/usr/lib")
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -64,8 +91,7 @@ fn find_unix_llvm_clang_format() -> Option<PathBuf> {
         .map(|p| p.join("bin").join("clang-format"))
         .filter(|p| p.is_file())
         .collect();
-    matches.sort();
-    matches.pop()
+    select_latest_llvm_path(matches)
 }
 
 /// Discovers a usable native `clang-format` binary (`PATH`, Windows LLVM fallback, or Unix `/usr/lib/llvm-*`).
@@ -372,5 +398,65 @@ pub fn run_cpp_checks(root: &Path, mode: CppCheckMode) -> Result<(), String> {
     match mode {
         CppCheckMode::Native => run_native_cpp_checks(root),
         CppCheckMode::Wsl => run_wsl_cpp_checks(root),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_latest_llvm_path_sorts_versions_numerically() {
+        let candidates = vec![
+            PathBuf::from("/usr/lib/llvm-9/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-21/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-18/bin/clang-format"),
+        ];
+        assert_eq!(
+            select_latest_llvm_path(candidates),
+            Some(PathBuf::from("/usr/lib/llvm-21/bin/clang-format"))
+        );
+
+        let two_digit = vec![
+            PathBuf::from("/usr/lib/llvm-9/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-18/bin/clang-format"),
+        ];
+        assert_eq!(
+            select_latest_llvm_path(two_digit),
+            Some(PathBuf::from("/usr/lib/llvm-18/bin/clang-format"))
+        );
+
+        let minor_versions = vec![
+            PathBuf::from("/usr/lib/llvm-18/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-18.1/bin/clang-format"),
+        ];
+        assert_eq!(
+            select_latest_llvm_path(minor_versions),
+            Some(PathBuf::from("/usr/lib/llvm-18.1/bin/clang-format"))
+        );
+    }
+
+    #[test]
+    fn select_latest_llvm_path_handles_versionless_and_empty_inputs() {
+        let mixed = vec![
+            PathBuf::from("/usr/lib/llvm-default/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-18/bin/clang-format"),
+        ];
+        assert_eq!(
+            select_latest_llvm_path(mixed),
+            Some(PathBuf::from("/usr/lib/llvm-18/bin/clang-format"))
+        );
+
+        let versionless_only = vec![
+            PathBuf::from("/usr/lib/llvm-a/bin/clang-format"),
+            PathBuf::from("/usr/lib/llvm-z/bin/clang-format"),
+        ];
+        assert_eq!(
+            select_latest_llvm_path(versionless_only),
+            Some(PathBuf::from("/usr/lib/llvm-z/bin/clang-format"))
+        );
+
+        assert_eq!(select_latest_llvm_path(Vec::new()), None);
     }
 }

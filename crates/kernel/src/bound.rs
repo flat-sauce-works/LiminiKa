@@ -208,7 +208,7 @@ impl ResourceBound {
         }
     }
 
-    /// Returns `true` iff this bound permits an irreversible action (no fault, no wall breach,
+    /// Returns `true` iff this bound permits an irreversible action (no fault, no ceiling breach,
     /// and headroom at or above `spec.min_headroom_q7`).
     #[inline(always)]
     #[must_use]
@@ -218,7 +218,7 @@ impl ResourceBound {
             && self.headroom_q7 >= spec.min_headroom_q7
     }
 
-    /// Returns `true` when an upper wall breach or fault is active.
+    /// Returns `true` when an upper ceiling breach or fault is active.
     #[inline(always)]
     #[must_use]
     pub const fn is_wall_or_fault(self) -> bool {

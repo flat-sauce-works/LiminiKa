@@ -1,7 +1,7 @@
 // name: crates/core/src/trace_bank.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Generic long-term consumptive decay memory organ ([`TraceBank`], [`TraceSlot`]) built directly
+//! Generic long-term consumptive decay memory bank ([`TraceBank`], [`TraceSlot`]) built directly
 //! from `Lv.1` [`liminika_kernel::EnergyTrace`] (`#![no_std]`, `0 alloc`, `0 float`, `0 unsafe`).
 
 #![deny(missing_docs)]

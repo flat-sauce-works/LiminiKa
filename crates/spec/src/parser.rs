@@ -1,14 +1,14 @@
 // name: crates/spec/src/parser.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Zero-dependency deterministic recursive-descent lexer and parser for universal zero-knob
+//! Zero-dependency deterministic recursive-descent lexer and parser for universal structure-only
 //! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
 
 use std::fmt;
 
 use crate::ast::{
     LaneDecl, ParentPortRef, PortDecl, ResourceDecl, SpaceDecl, Span, SpecDocument, SpecHash,
-    SpecPolicyTag, SpecPortRole, SpecRestrict,
+    SpecPolicyTag, SpecPortRole, SpecRestrict, SpecTemporalKind,
 };
 
 /// Hard upper bound on `.lmnk` input UTF-8 byte size (`1 MiB`).
@@ -33,7 +33,7 @@ pub const LMNK_SPEC_MAX_LANES_PER_SPACE: usize = 8;
 pub enum SpecErrorKind {
     /// Input exceeded a DoS cap (bytes, lexemes, identifier length, spaces, resources, depth).
     LimitExceeded,
-    /// Lexical error (control character, unterminated string, invalid integer, floating-point knob).
+    /// Lexical error (control character, unterminated string, invalid integer, floating-point literal).
     LexError,
     /// Grammar or unexpected lexeme error.
     SyntaxError,
@@ -249,7 +249,9 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                     return Err(SpecError::new(
                         SpecErrorKind::LexError,
                         span,
-                        format!("floating-point literal `{raw}` is forbidden in zero-knob .lmnk"),
+                        format!(
+                            "floating-point literal `{raw}` is forbidden in structure-only .lmnk"
+                        ),
                     ));
                 }
                 let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
@@ -576,6 +578,7 @@ impl<'a> Parser<'a> {
             name: name.to_string(),
             parent: enclosing_parent.map(str::to_string),
             parent_port: None,
+            kind: SpecTemporalKind::Temporal,
             roles: Vec::new(),
             tags: Vec::new(),
             restricts: Vec::new(),
@@ -585,6 +588,8 @@ impl<'a> Parser<'a> {
             state_path: None,
             sig_hint: 0,
             evaporation_unit_sec: None,
+            parent_evap_epochs: None,
+            observes: Vec::new(),
             uses: Vec::new(),
             ports: Vec::new(),
             lanes: Vec::new(),
@@ -679,6 +684,10 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            "kind" => {
+                let (tok, span) = self.expect_ident()?;
+                sp.kind = parse_temporal_kind(tok, span)?;
+            }
             "role" => {
                 for (tok, span) in self.parse_pipe_idents()? {
                     sp.roles.push(parse_role(tok, span)?);
@@ -715,6 +724,15 @@ impl<'a> Parser<'a> {
                 let (v, _) = self.expect_int()?;
                 sp.evaporation_unit_sec = Some(v);
             }
+            "parent_evap_epochs" => {
+                let (v, _) = self.expect_int()?;
+                sp.parent_evap_epochs = Some(v);
+            }
+            "observes" => {
+                for (target, _) in self.parse_pipe_idents()? {
+                    sp.observes.push(target.to_string());
+                }
+            }
             "uses" => {
                 for (r, _) in self.parse_pipe_idents()? {
                     sp.uses.push(r.to_string());
@@ -724,7 +742,9 @@ impl<'a> Parser<'a> {
                 return Err(SpecError::new(
                     SpecErrorKind::SyntaxError,
                     kspan,
-                    format!("unknown or disallowed property `{other}` in zero-knob .lmnk space"),
+                    format!(
+                        "unknown or disallowed property `{other}` in structure-only .lmnk space"
+                    ),
                 ));
             }
         }
@@ -741,6 +761,7 @@ impl<'a> Parser<'a> {
             roles: Vec::new(),
             tags: Vec::new(),
             restricts: Vec::new(),
+            observes: None,
             span: kw_span,
         };
         loop {
@@ -779,6 +800,10 @@ impl<'a> Parser<'a> {
                     for (t, s) in self.parse_pipe_idents()? {
                         decl.restricts.push(parse_restrict(t, s)?);
                     }
+                }
+                "observes" => {
+                    let (target, _) = self.expect_ident()?;
+                    decl.observes = Some(target.to_string());
                 }
                 other => {
                     return Err(SpecError::new(
@@ -846,6 +871,18 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn parse_temporal_kind(ident: &str, span: Span) -> Result<SpecTemporalKind, SpecError> {
+    match ident {
+        "temporal" => Ok(SpecTemporalKind::Temporal),
+        "timeless" => Ok(SpecTemporalKind::Timeless),
+        other => Err(SpecError::new(
+            SpecErrorKind::SyntaxError,
+            span,
+            format!("unknown temporal kind `{other}`, expected `temporal` or `timeless`"),
+        )),
+    }
+}
+
 fn parse_role(ident: &str, span: Span) -> Result<SpecPortRole, SpecError> {
     match ident {
         "anchor" => Ok(SpecPortRole::Anchor),
@@ -854,6 +891,8 @@ fn parse_role(ident: &str, span: Span) -> Result<SpecPortRole, SpecError> {
         "read_only" => Ok(SpecPortRole::ReadOnly),
         "residual" => Ok(SpecPortRole::Residual),
         "temporal" => Ok(SpecPortRole::Temporal),
+        "timeless" => Ok(SpecPortRole::Timeless),
+        "topology_view" => Ok(SpecPortRole::TopologyView),
         other => Err(SpecError::new(
             SpecErrorKind::SyntaxError,
             span,

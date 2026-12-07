@@ -15,7 +15,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use liminika_host::{PathGuardError, TopologyAtlas};
 use liminika_spec::parse_and_validate_lmnk;
@@ -43,8 +43,8 @@ pub enum CliCommand {
         /// Strip `local_only` subtrees and `.lmnkl` bindings before auditing.
         detach_local: bool,
     },
-    /// Pack a `.lmnk` blueprint into a 64B-aligned Store-only `.lmnkp` package with triple
-    /// hard-reject enforcement and optional Ed25519 signing.
+    /// Pack a `.lmnk` blueprint into a 64B-aligned Store-only `.lmnkp` package with three-stage
+    /// validation and optional Ed25519 signing.
     Pack {
         /// Path to the input `.lmnk` blueprint file.
         input: PathBuf,
@@ -59,7 +59,7 @@ pub enum CliCommand {
         /// Optional directory root for resolving relative `resource` paths (defaults to input dir).
         asset_root: Option<PathBuf>,
     },
-    /// Verify a `.lmnkp` package fail-closed (64B Store-ZIP framing, triple hard-reject,
+    /// Verify a `.lmnkp` package fail-closed (64B Store-ZIP framing, three-stage validation,
     /// SHA-256/BLAKE3 digest, optional strict Ed25519 signature, immutable resources, and Atlas).
     Verify {
         /// Path to the `.lmnkp` package file.
@@ -419,8 +419,8 @@ where
 /// Executes a parsed [`CliCommand`], writing deterministic output to `out`.
 ///
 /// # Errors
-/// Returns [`CliError`] on path guard violations, `.lmnk` spec or Atlas validation failures, package border
-/// rejections, cryptographic verification errors, or I/O failures.
+/// Returns [`CliError`] on path guard violations, `.lmnk` spec or Atlas validation failures,
+/// package validation-gate rejections, cryptographic verification errors, or I/O failures.
 pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), CliError> {
     match cmd {
         CliCommand::Help => write_usage(out),
@@ -715,12 +715,145 @@ fn cmd_inspect<W: Write>(
     Ok(())
 }
 
-fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Result<(), CliError> {
-    if secret_out == public_out {
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => {
+                normalized.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                normalized.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    normalized.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    normalized
+}
+
+fn resolve_path_identity(path: &Path) -> Result<PathBuf, CliError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CliError::Io(format!("failed to resolve current directory: {e}")))?
+            .join(path)
+    };
+
+    // Stage 1: Exact canonical path when target already exists (resolving symlinks).
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+
+    // Stage 2: Canonicalize existing parent + file name when target does not yet exist.
+    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return Ok(canon_parent.join(file_name));
+    }
+
+    // Stage 3: Lexically normalize `.` / `..`, canonicalize the deepest existing ancestor, and
+    // re-attach the remaining non-existent components.
+    let lex = lexical_normalize_path(&abs);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lex.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Ok(resolved);
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(lex);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Ok(lex);
+        };
+        if parent.as_os_str().is_empty() || parent == cursor {
+            return Ok(lex);
+        }
+        cursor = parent;
+    }
+}
+
+#[cfg(windows)]
+fn normalize_identity_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    stripped.to_lowercase()
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_identity_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn normalize_identity_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_existing_file_identity(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+fn ensure_distinct_output_paths(secret_out: &Path, public_out: &Path) -> Result<(), CliError> {
+    if secret_out == public_out || same_existing_file_identity(secret_out, public_out) {
         return Err(CliError::Usage(
             "`--secret` and `--public` must refer to distinct paths".to_string(),
         ));
     }
+    let secret_id = normalize_identity_key(&resolve_path_identity(secret_out)?);
+    let public_id = normalize_identity_key(&resolve_path_identity(public_out)?);
+    if secret_id == public_id {
+        return Err(CliError::Usage(
+            "`--secret` and `--public` must refer to distinct paths".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Result<(), CliError> {
+    validate_local_output_path(secret_out)?;
+    validate_local_output_path(public_out)?;
+    ensure_distinct_output_paths(secret_out, public_out)?;
     let kp = SigningKeyPair::generate()?;
     kp.save_raw_file(secret_out)?;
     let pk = kp.verifying_key();

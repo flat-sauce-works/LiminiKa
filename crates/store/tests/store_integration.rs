@@ -5,8 +5,8 @@
 //! 1. 100-generation evaporation + Ed25519-signed `.lmnkl` restart roundtrip via `LocalStateStore`
 //!    + wall-clock absence evaporation + clock-rollback safety + `.corrupt` quarantine.
 //! 2. `LocalStateStore` ephemeral persistence hard-denial.
-//! 3. 4-organ epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
-//! 4. End-to-end `PageManager` wired to `Box::new(LocalStateStore)` restart roundtrip.
+//! 3. 4-section epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
+//! 4. End-to-end `DomainRuntime` wired to `Box::new(LocalStateStore)` restart roundtrip.
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AtlasBlueprint, DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP,
-    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator, PageManager, PersistenceMode,
-    SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec, compute_topology_crc32,
+    AtlasBlueprint, DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec,
+    HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator,
+    PersistenceMode, SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec,
+    compute_topology_crc32,
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
@@ -154,6 +155,8 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             evaporation_unit_sec: EvaporationUnitSec::new(60),
             topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
         kernel_state: kstate,
@@ -216,6 +219,8 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             evaporation_unit_sec: EvaporationUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
         },
         kernel_state: KernelState::new(0, 0),
@@ -230,7 +235,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         StateIoError::EphemeralPersistDenied
     );
 
-    // 2. 4-organ epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
+    // 2. 4-section epoch mismatch (HostMeta vs KernelState) fails closed on `.lmnkl` decode.
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
     let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
     assert!(matches!(
@@ -245,8 +250,10 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             parent: None,
             parent_port: 0,
             role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: true,
             locality_sig_hint: 0xAA_BB_CC_DD,
+            domain_tag: 0,
             topology: topo,
             bound_specs: bounds,
             resonance: default_resonance(),
@@ -255,8 +262,11 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
                 state_rel: Some("local/root.lmnkl".to_string()),
             },
             executor_slot: None,
-            evaporation_unit_sec: Some(EvaporationUnitSec::new(60)),
+            absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
+                EvaporationUnitSec::new(60),
+            )),
         }],
+        cross_links: Vec::new(),
     };
     let kp = SigningKeyPair::generate().expect("keygen");
     let vk = kp.verifying_key();
@@ -266,26 +276,34 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         IntegrityPolicy::RequireSignature(vk),
     )
     .with_signing_key(kp);
-    let mut pager1 =
-        PageManager::from_blueprint(&bp, Box::new(store1), 4, EvaporationUnitSec::new(60))
-            .expect("pager1");
+    let mut runtime1 = DomainRuntime::new(
+        &bp,
+        Box::new(store1),
+        4,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_000),
+    )
+    .expect("runtime1");
     let telemetry = StaticTelemetrySource::new([5_000, 4_000]);
     let mut input = KernelInput::empty();
     input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     let mut budget = StepBudget::new(2);
-    let _ = pager1
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_DD,
-            &telemetry,
-            &mut budget,
-            WallClockSec::new(1_700_000_000),
+    let _ = runtime1
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(1_700_000_000),
+            },
+            None,
         )
         .expect("step1");
-    assert_eq!(pager1.flush_all().expect("flush"), 1);
+    assert_eq!(runtime1.flush_all().expect("flush"), 1);
     assert!(root_dir.join("local/root.lmnkl").exists());
 
     let store2 = LocalStateStore::new(
@@ -293,21 +311,29 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireSignature(vk),
     );
-    let mut pager2 =
-        PageManager::from_blueprint(&bp, Box::new(store2), 4, EvaporationUnitSec::new(60))
-            .expect("pager2");
+    let mut runtime2 = DomainRuntime::new(
+        &bp,
+        Box::new(store2),
+        4,
+        EvaporationUnitSec::new(60),
+        WallClockSec::new(1_700_000_120),
+    )
+    .expect("runtime2");
     let mut budget2 = StepBudget::new(2);
-    let rep2 = pager2
-        .step_space(
-            SpaceId(0),
-            &input,
-            0xAA_BB_CC_DD,
-            &telemetry,
-            &mut budget2,
-            WallClockSec::new(1_700_000_120),
+    let rep2 = runtime2
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut budget2,
+                now_unix_sec: WallClockSec::new(1_700_000_120),
+            },
+            None,
         )
         .expect("step2 after disk reload");
-    assert_eq!(rep2.root_decision.pulse.epoch_id, LogicalEpoch::new(2));
+    assert_eq!(rep2.pulse.epoch_id, LogicalEpoch::new(2));
 
     let _ = fs::remove_dir_all(&root_dir);
 }
@@ -334,6 +360,8 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 evaporation_unit_sec: EvaporationUnitSec::DISABLED,
                 topology_crc32: topo_crc,
+                last_seen_parent_epoch: LogicalEpoch::ZERO,
+                phase_window_bits: 0,
                 last_pulse: pulse,
             },
             kernel_state: ks,
@@ -387,6 +415,114 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         ));
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         let _ = fs::remove_file(&tmp_path);
+    }
+
+    let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
+    let root_dir = unique_temp_dir("corrupt_symlink_guard");
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let mut ks = KernelState::new(0, 0);
+    ks.epoch_id = LogicalEpoch::new(3);
+    let mut pulse = BoundaryPulse::zeroed();
+    pulse.epoch_id = LogicalEpoch::new(3);
+    let state = DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(3),
+            last_active_unix_sec: WallClockSec::new(1_700_000_000),
+            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
+            last_pulse: pulse,
+        },
+        kernel_state: ks,
+        trace_bank: TraceBank::empty(),
+        bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
+        horizon_map: HorizonMap::empty(),
+    };
+
+    // 1. Pre-existing directory at `.corrupt` is never removed or overwritten on quarantine.
+    let dir_target = store
+        .save_state_file("local/dir_case.lmnkl", &state)
+        .expect("save dir_case");
+    let dir_corrupt = root_dir.join("local/dir_case.lmnkl.corrupt");
+    fs::create_dir_all(&dir_corrupt).expect("mkdir .corrupt");
+    let marker = dir_corrupt.join("keep.txt");
+    fs::write(&marker, b"keep").expect("write marker");
+    let err = store.load_state_file("local/dir_case.lmnkl", topo_crc ^ 0xFFFF);
+    assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+    assert!(
+        dir_target.exists(),
+        "target must stay intact when .corrupt is a dir"
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+
+    // 2. Unix symlink at `.corrupt` is refused without overwriting the symlink target.
+    #[cfg(unix)]
+    {
+        let sym_target = store
+            .save_state_file("local/sym_case.lmnkl", &state)
+            .expect("save sym_case");
+        let victim = root_dir.join("local/corrupt_victim.bin");
+        fs::write(&victim, b"victim-untouched").expect("write victim");
+        let sym_corrupt = root_dir.join("local/sym_case.lmnkl.corrupt");
+        std::os::unix::fs::symlink(&victim, &sym_corrupt).expect("symlink .corrupt");
+        let err = store.load_state_file("local/sym_case.lmnkl", topo_crc ^ 0xFFFF);
+        assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
+        assert!(
+            sym_target.exists(),
+            "quarantine must refuse to rename over a .corrupt symlink"
+        );
+        assert!(
+            fs::symlink_metadata(&sym_corrupt)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = fs::remove_file(&sym_corrupt);
+    }
+
+    // 3. Windows junction at `.corrupt` (when permitted by the host environment) is refused.
+    #[cfg(windows)]
+    {
+        let junc_target = store
+            .save_state_file("local/junc_case.lmnkl", &state)
+            .expect("save junc_case");
+        let victim_dir = root_dir.join("local/junc_victim_dir");
+        fs::create_dir_all(&victim_dir).expect("mkdir victim_dir");
+        let victim_file = victim_dir.join("sentinel.txt");
+        fs::write(&victim_file, b"junction-untouched").expect("write sentinel");
+        let junc_corrupt = root_dir.join("local/junc_case.lmnkl.corrupt");
+        let mklink = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_corrupt.to_string_lossy(),
+                &victim_dir.to_string_lossy(),
+            ])
+            .output();
+        if mklink.is_ok_and(|o| o.status.success()) {
+            let err = store.load_state_file("local/junc_case.lmnkl", topo_crc ^ 0xFFFF);
+            assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
+            assert_eq!(fs::read(&victim_file).unwrap(), b"junction-untouched");
+            assert!(
+                junc_target.exists(),
+                "quarantine must refuse to rename over a .corrupt junction"
+            );
+            let _ = fs::remove_dir(&junc_corrupt);
+        }
     }
 
     let _ = fs::remove_dir_all(&root_dir);
