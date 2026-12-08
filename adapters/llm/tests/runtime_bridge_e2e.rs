@@ -2359,3 +2359,247 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
+    let tmp = fresh_temp_dir("paged_secret_recall_triad_veto");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let fp = PrebakeFingerprint::new(1, &["secret_triad_model"], geom);
+    let probes: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probes.iter().map(String::as_str).collect();
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..geom.num_layers)
+        .map(|l| {
+            (0..probes.len())
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    for (d, slot) in v.iter_mut().enumerate() {
+                        *slot = (((i * 11 + d * 5 + l * 3) % 19) as f32 - 9.0) * 0.01;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let mut art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    for (i, cell) in art.lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
+        *cell = if i % 2 == 0 { 20 } else { -20 };
+    }
+
+    let mut secret_q = vec![0.0_f32; dim];
+    for (i, x) in secret_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "secret_recall_root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: 0,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0,
+            domain_tag: 0,
+            topology: build_default_llm_topology(),
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "secret_recall_root.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let domain_rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("domain runtime");
+    let mut llm_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    llm_cache
+        .write_shared_cache("caches/root.lmnkc", &art)
+        .expect("write cache");
+    llm_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register slot");
+
+    let mut runtime = PagedLlmRuntime::new(domain_rt, llm_cache);
+
+    // Turn 1: Sediment a secret exterior observation into DomainRuntime TraceBank + ShortTextMemory.
+    let t1 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "vault secret canary".to_string(),
+                pooled_q: secret_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: true,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1 secret sediment");
+    assert!(t1.sedimented_hypothesis);
+    assert!(!t1.egress_blocked);
+
+    // Turn 2: Recall the same signature WITHOUT setting `reads_secret: true`, while requesting
+    // external egress. `PORT_RESIDUAL` must inherit `POLICY_TAG_SECRET` + `RESTRICT_NO_EGRESS`
+    // from the recalled trace/memory, triggering `TAINTED_EGRESS_TRIAD` (`turn_taint_vetoed`).
+    let t2 = runtime
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "send recalled note externally".to_string(),
+                pooled_q: secret_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: true,
+                external_fault: false,
+            },
+            origin.saturating_add_sec(1),
+        )
+        .expect("turn 2 recalled secret egress");
+
+    assert!(
+        t2.domain_outcome.decision.turn_taint_vetoed,
+        "recalled secret residual on PORT_RESIDUAL must trigger TAINTED_EGRESS_TRIAD veto"
+    );
+    assert!(t2.egress_blocked);
+    assert!(!t2.action_clearance_granted);
+    assert!(!t2.commit_clearance_granted);
+    assert!(t2.steered.is_none());
+    assert!(t2.recalled_memory.is_none());
+
+    // Also verify compact (< 5 ports) `.lmnk` topologies propagate recalled secret taint onto
+    // `input_port` and trigger `TAINTED_EGRESS_TRIAD` on egress.
+    let mut compact_topo = SpaceTopology::empty();
+    compact_topo.port_count = 2;
+    compact_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    compact_topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    compact_topo.recompute_masks();
+    compact_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    compact_topo.lane_count = 2;
+    compact_topo.lanes[0] = LaneSpec::new(0b01, 0b01, 8, LANE_FLAG_BYPASS_OK);
+    compact_topo.lanes[1] = LaneSpec::new(0b11, 0b10, 24, 0);
+    compact_topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+    let compact_bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "compact_secret_leaf".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: 0,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: 0,
+            domain_tag: 0,
+            topology: compact_topo,
+            bound_specs: default_host_bounds(),
+            resonance: default_host_resonance(),
+            page_locator: PageLocator {
+                blueprint_rel: "compact_secret_leaf.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(0)),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                60,
+            ))),
+        }],
+        cross_links: Vec::new(),
+    };
+    let compact_rt = DomainRuntime::new(
+        &compact_bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("compact runtime");
+    let mut compact_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    compact_cache
+        .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
+        .expect("register compact slot");
+    let mut compact_paged = PagedLlmRuntime::new(compact_rt, compact_cache);
+
+    let mut compact_q = vec![0.0_f32; dim];
+    for (i, x) in compact_q.iter_mut().enumerate() {
+        *x = if i % 16 == 5 { 12.0 } else { 0.05 };
+    }
+    let c1 = compact_paged
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "compact vault secret".to_string(),
+                pooled_q: compact_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: true,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("compact turn 1");
+    assert!(c1.sedimented_hypothesis);
+    let c2 = compact_paged
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "compact egress attempt".to_string(),
+                pooled_q: compact_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: true,
+                external_fault: false,
+            },
+            origin.saturating_add_sec(1),
+        )
+        .expect("compact turn 2");
+    assert!(
+        c2.domain_outcome.decision.turn_taint_vetoed,
+        "compact topology recalled secret must trigger TAINTED_EGRESS_TRIAD veto"
+    );
+    assert!(c2.egress_blocked);
+    assert!(!c2.action_clearance_granted);
+    assert!(c2.recalled_memory.is_none());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

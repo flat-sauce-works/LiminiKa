@@ -1150,8 +1150,8 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
 
 #[test]
 fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_on_resume() {
-    use liminika_host::MapTelemetryIndex;
-    use liminika_liminal::{BoundaryPulse, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_host::{MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope};
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
 
     let mut idx = MapTelemetryIndex::new(4);
     let root = SpaceId(0);
@@ -1165,7 +1165,16 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     p_a.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
     p_a.ensemble_spread_q7 = 40;
     p_a.parent_delta_epochs = 20;
-    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_a, 40);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_a,
+        macro_spread_q7: 40,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
 
     // 2. child_b spikes lower tension=30, spread=10 and wakes after parent_delta=10.
     let mut p_b = BoundaryPulse::zeroed();
@@ -1174,9 +1183,18 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     p_b.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
     p_b.ensemble_spread_q7 = 10;
     p_b.parent_delta_epochs = 10;
-    idx.record_pulse(child_b, root, TemporalKind::Temporal, &p_b, 10);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_b,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_b,
+        macro_spread_q7: 10,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
 
-    let snap1 = idx.live_snapshot();
+    let snap1 = idx.live_snapshot(TelemetryScope::PublicOnly);
     assert_eq!(snap1.longest_frozen_space, Some(child_a));
     assert_eq!(snap1.longest_frozen_delta, 20);
     assert_eq!(snap1.active_subtrees()[0].tension_count, 2);
@@ -1187,9 +1205,18 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     let mut p_a_calm = BoundaryPulse::zeroed();
     p_a_calm.epoch_id = LogicalEpoch::new(2);
     p_a_calm.parent_delta_epochs = 1;
-    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_a_calm, 0);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_a_calm,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
 
-    let snap2 = idx.live_snapshot();
+    let snap2 = idx.live_snapshot(TelemetryScope::PublicOnly);
     assert_eq!(snap2.longest_frozen_space, Some(child_b));
     assert_eq!(snap2.longest_frozen_delta, 10);
     assert_eq!(snap2.active_subtrees()[0].tension_count, 1);
@@ -1200,10 +1227,28 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     let mut p_zero = BoundaryPulse::zeroed();
     p_zero.epoch_id = LogicalEpoch::new(3);
     p_zero.parent_delta_epochs = 0;
-    idx.record_pulse(child_a, root, TemporalKind::Temporal, &p_zero, 0);
-    idx.record_pulse(child_b, root, TemporalKind::Temporal, &p_zero, 0);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_zero,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_b,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_zero,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
 
-    let snap3 = idx.live_snapshot();
+    let snap3 = idx.live_snapshot(TelemetryScope::PublicOnly);
     assert_eq!(snap3.longest_frozen_space, None);
     assert_eq!(snap3.longest_frozen_delta, 0);
     assert_eq!(snap3.active_subtrees()[0].tension_count, 0);
@@ -1213,8 +1258,8 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
 
 #[test]
 fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtrees() {
-    use liminika_host::MapTelemetryIndex;
-    use liminika_liminal::{BoundaryPulse, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_host::{MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope};
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
 
     let mut idx = MapTelemetryIndex::new(32);
     let sub_a = SpaceId(0);
@@ -1230,12 +1275,22 @@ fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtr
         p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
         p.ensemble_spread_q7 = 5 + (i as u8);
         p.parent_delta_epochs = 5 + i * 2;
-        idx.record_pulse(sid, sub, TemporalKind::Temporal, &p, p.ensemble_spread_q7);
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: sid,
+            subtree_root: sub,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &p,
+            macro_spread_q7: p.ensemble_spread_q7,
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
     }
     idx.commit_epoch(LogicalEpoch::new(1));
 
     // Self-exclusion on longest frozen peer (SpaceId(21), delta=43) falls back to runner-up (41).
-    let view_from_top = idx.project_topology_view_observation(SpaceId(21));
+    let view_from_top =
+        idx.project_topology_view_observation(SpaceId(21), TelemetryScope::PublicOnly);
     assert_eq!(view_from_top.pressure_q15, 41u16 * 512);
 
     // Clear the top 16 spaces (indices 4..20 -> SpaceId(6..22)): spaces 0..4 (SpaceId(2..6)) remain.
@@ -1244,10 +1299,19 @@ fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtr
     for i in 4..20u32 {
         let sid = SpaceId(i + 2);
         let sub = if i < 10 { sub_a } else { sub_b };
-        idx.record_pulse(sid, sub, TemporalKind::Temporal, &calm, 0);
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: sid,
+            subtree_root: sub,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &calm,
+            macro_spread_q7: 0,
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
     }
 
-    let snap = idx.live_snapshot();
+    let snap = idx.live_snapshot(TelemetryScope::PublicOnly);
     // SpaceId(5) (i=3) has frozen_delta = 5 + 3*2 = 11 and tension = 16, spread = 8.
     assert_eq!(snap.longest_frozen_space, Some(SpaceId(5)));
     assert_eq!(snap.longest_frozen_delta, 11);
@@ -2105,8 +2169,11 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
 
 #[test]
 fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() {
-    use liminika_host::{MapTelemetryIndex, TELEMETRY_TOP_TENSION_CAP};
-    use liminika_liminal::{BoundaryPulse, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_host::{
+        MapTelemetryIndex, PulseVisibility, TELEMETRY_TOP_TENSION_CAP, TelemetryPulseUpdate,
+        TelemetryScope,
+    };
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
 
     let mut idx = MapTelemetryIndex::new(20);
     let root = SpaceId(0);
@@ -2117,7 +2184,16 @@ fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() 
         p.epoch_id = LogicalEpoch::new(1);
         p.tension_q7 = 40;
         p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-        idx.record_pulse(SpaceId(raw), root, TemporalKind::Temporal, &p, 0);
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: SpaceId(raw),
+            subtree_root: root,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &p,
+            macro_spread_q7: 0,
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
     }
 
     // Insert SpaceId(17) with higher tension=80 -> must evict the highest tied SpaceId(16), NOT
@@ -2126,10 +2202,19 @@ fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() 
     p_hi.epoch_id = LogicalEpoch::new(1);
     p_hi.tension_q7 = 80;
     p_hi.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-    idx.record_pulse(SpaceId(17), root, TemporalKind::Temporal, &p_hi, 0);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: SpaceId(17),
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_hi,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
 
     let after_insert: Vec<SpaceId> = idx
-        .live_snapshot()
+        .live_snapshot(TelemetryScope::PublicOnly)
         .active_tensions()
         .iter()
         .map(|e| e.space_id)
@@ -2145,9 +2230,18 @@ fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() 
 
     // Lower SpaceId(17) to 50 (still > 40) to trigger rebuild_top_tensions and verify 100% parity.
     p_hi.tension_q7 = 50;
-    idx.record_pulse(SpaceId(17), root, TemporalKind::Temporal, &p_hi, 0);
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: SpaceId(17),
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_hi,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
     let after_rebuild: Vec<SpaceId> = idx
-        .live_snapshot()
+        .live_snapshot(TelemetryScope::PublicOnly)
         .active_tensions()
         .iter()
         .map(|e| e.space_id)

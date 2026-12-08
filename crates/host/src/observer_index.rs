@@ -9,10 +9,12 @@
 //! - **Tier 1 (L1-friendly dense worldline header, `16 B` / space)**: `local_epoch: LogicalEpoch`
 //!   (`4 B`), `last_seen_parent_epoch: LogicalEpoch` (`4 B`), `phase_window_bits: u32` (`4 B`),
 //!   `observer_mask: u16` (`2 B`), and `warm_slot: u16` (`2 B`). At `4,096` spaces this occupies
-//!   exactly `64 KiB` (`0 B` VRAM delta).
+//!   exactly `64 KiB` (`0 B` device-memory delta).
 //! - **Tier 2 (L2-friendly sparse warm pool, `256..=512` slots x `64 B` cache lines)**: holds
 //!   per-channel `[LogicalEpoch; 16]` frozen epochs (`16–32 KiB`) paired with a reverse
-//!   `owner_space_id: Box<[u32]>` table (`1–2 KiB`).
+//!   `owner_space_id: Box<[u32]>` table (`1–2 KiB`), partitioned into disjoint public
+//!   (`[0..public_warm_cap]`) and confined (`[public_warm_cap..cap]`) ranges so local/secret
+//!   activity can never evict public spaces' Tier 2 slots.
 //! - **Flagless freeze**: unstepped spaces incur zero background mutation; `effective_phase_window`
 //!   computes lazy non-mutating phase shifts in `O(1)`, and `local_epoch == LogicalEpoch::ZERO`
 //!   distinguishes cold birth from post-birth silence.
@@ -29,7 +31,8 @@ use std::mem::{align_of, size_of};
 
 use liminika_liminal::LogicalEpoch;
 
-use crate::atlas::SpaceId;
+use crate::atlas::{SpaceId, TopologyAtlas};
+use crate::domain_map::is_space_public_eligible;
 
 /// Maximum number of independent observer channels tracked per space (`16`, bit width of `u16`).
 pub const MAX_OBSERVER_CHANNELS: usize = 16;
@@ -86,7 +89,7 @@ pub const PHASE_WINDOW_BITS: u32 = 32;
 ///
 /// Unifies discrete space-local cut-turn tracking (`local_epoch`, `last_seen_parent_epoch`,
 /// `phase_window_bits`) with multi-observer Tier 2 warm-slot bookkeeping in `16 B` / space
-/// (`64 KiB` at `4,096` spaces, `0 B` VRAM growth).
+/// (`64 KiB` at `4,096` spaces, `0 B` device-memory growth).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpaceWorldlineHeader {
@@ -169,34 +172,115 @@ impl WarmObserverSlot {
 }
 
 /// Two-tier B x C hybrid multi-observer temporal index (`liminika-host` only).
+///
+/// When confined (`local_only` or `SECRET`) spaces are present, the fixed Tier 2 warm pool is
+/// partitioned into disjoint `[0..public_warm_cap]` (public) and `[public_warm_cap..cap]`
+/// (confined) slices with separate eviction counters so confined churn never evicts public slots.
 #[derive(Debug, Clone)]
 pub struct ObserverIndex {
     headers: Box<[SpaceWorldlineHeader]>,
     last_active_macro_epochs: Box<[LogicalEpoch]>,
+    confined_bitmap: Box<[u64]>,
     warm_pool: Box<[WarmObserverSlot]>,
     owner_space_id: Box<[u32]>,
-    warm_evictions: u64,
+    public_warm_cap: usize,
+    public_warm_evictions: u64,
+    confined_warm_evictions: u64,
 }
 
 impl ObserverIndex {
-    /// Allocates a clean [`ObserverIndex`] for `space_count` spaces with `warm_capacity` Tier 2
-    /// slots (clamped to `1..=MAX_WARM_POOL_CAPACITY`).
+    /// Allocates a clean [`ObserverIndex`] for `space_count` public spaces with `warm_capacity`
+    /// Tier 2 slots (clamped to `1..=MAX_WARM_POOL_CAPACITY`).
     #[must_use]
     pub fn new(space_count: usize, warm_capacity: usize) -> Self {
+        Self::with_confined_spaces(space_count, warm_capacity, &[])
+    }
+
+    /// Allocates a visibility-partitioned [`ObserverIndex`] for `space_count` spaces, isolating
+    /// `confined_spaces` (`local_only` / `SECRET`) into a disjoint Tier 2 warm-pool partition.
+    ///
+    /// Guarantees `public_warm_capacity() >= 1` even at the minimum `warm_capacity == 1` (in which
+    /// case confined spaces remain on Tier 1 fail-closed fallback without touching public slots).
+    #[must_use]
+    pub fn with_confined_spaces(
+        space_count: usize,
+        warm_capacity: usize,
+        confined_spaces: &[SpaceId],
+    ) -> Self {
         let cap = warm_capacity.clamp(1, MAX_WARM_POOL_CAPACITY);
+        let mut any_confined = false;
+        for &sid in confined_spaces {
+            if sid.index() < space_count {
+                any_confined = true;
+                break;
+            }
+        }
+        let confined_bitmap = if any_confined {
+            let words = space_count.div_ceil(64);
+            let mut bits = vec![0u64; words];
+            for &sid in confined_spaces {
+                let idx = sid.index();
+                if idx < space_count {
+                    bits[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            bits.into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        let public_warm_cap = compute_public_warm_cap(cap, any_confined);
         Self {
             headers: vec![SpaceWorldlineHeader::empty(); space_count].into_boxed_slice(),
             last_active_macro_epochs: vec![LogicalEpoch::ZERO; space_count].into_boxed_slice(),
+            confined_bitmap,
             warm_pool: vec![WarmObserverSlot::zeroed(); cap].into_boxed_slice(),
             owner_space_id: vec![OWNER_SPACE_NONE; cap].into_boxed_slice(),
-            warm_evictions: 0,
+            public_warm_cap,
+            public_warm_evictions: 0,
+            confined_warm_evictions: 0,
         }
+    }
+
+    /// Allocates a visibility-partitioned [`ObserverIndex`] directly from an immutable
+    /// [`TopologyAtlas`], isolating every statically non-public space into the confined Tier 2
+    /// partition.
+    #[must_use]
+    pub fn for_atlas(atlas: &TopologyAtlas, warm_capacity: usize) -> Self {
+        let space_count = atlas.len();
+        let confined: Vec<SpaceId> = (0..space_count)
+            .filter_map(|i| {
+                let id = SpaceId(i as u32);
+                let node = atlas.node(id)?;
+                if is_space_public_eligible(
+                    node.is_local_only,
+                    node.transitive_tags,
+                    node.transitive_restrict,
+                ) {
+                    None
+                } else {
+                    Some(id)
+                }
+            })
+            .collect();
+        Self::with_confined_spaces(space_count, warm_capacity, &confined)
     }
 
     /// Allocates an [`ObserverIndex`] using [`DEFAULT_WARM_POOL_CAPACITY`] (`256` slots).
     #[must_use]
     pub fn with_default_pool(space_count: usize) -> Self {
         Self::new(space_count, DEFAULT_WARM_POOL_CAPACITY)
+    }
+
+    /// Returns `true` when `space_id` is assigned to the confined (`local_only` / `SECRET`)
+    /// Tier 2 warm-pool partition.
+    #[inline(always)]
+    #[must_use]
+    pub fn is_confined_space(&self, space_id: SpaceId) -> bool {
+        let idx = space_id.index();
+        let word_idx = idx / 64;
+        self.confined_bitmap
+            .get(word_idx)
+            .is_some_and(|&word| (word & (1u64 << (idx % 64))) != 0)
     }
 
     /// Returns total number of indexed spaces.
@@ -213,7 +297,22 @@ impl ObserverIndex {
         self.warm_pool.len()
     }
 
-    /// Returns the number of currently occupied Tier 2 warm pool slots.
+    /// Returns Tier 2 warm pool slots reserved strictly for public spaces (`>= 1`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_warm_capacity(&self) -> usize {
+        self.public_warm_cap
+    }
+
+    /// Returns Tier 2 warm pool slots reserved strictly for confined spaces (`0` when unpartitioned
+    /// or `warm_capacity == 1`).
+    #[inline(always)]
+    #[must_use]
+    pub fn confined_warm_capacity(&self) -> usize {
+        self.warm_pool.len().saturating_sub(self.public_warm_cap)
+    }
+
+    /// Returns the number of currently occupied Tier 2 warm pool slots across both partitions.
     #[must_use]
     pub fn warm_occupied_count(&self) -> usize {
         self.owner_space_id
@@ -222,20 +321,56 @@ impl ObserverIndex {
             .count()
     }
 
-    /// Returns cumulative Tier 2 warm slot reuse evictions.
+    /// Returns the number of currently occupied Tier 2 warm pool slots in the public partition.
+    #[must_use]
+    pub fn public_warm_occupied_count(&self) -> usize {
+        self.owner_space_id[..self.public_warm_cap]
+            .iter()
+            .filter(|&&owner| owner != OWNER_SPACE_NONE)
+            .count()
+    }
+
+    /// Returns the number of currently occupied Tier 2 warm pool slots in the confined partition.
+    #[must_use]
+    pub fn confined_warm_occupied_count(&self) -> usize {
+        self.owner_space_id[self.public_warm_cap..]
+            .iter()
+            .filter(|&&owner| owner != OWNER_SPACE_NONE)
+            .count()
+    }
+
+    /// Returns cumulative Tier 2 warm slot reuse evictions across both partitions.
     #[inline(always)]
     #[must_use]
     pub const fn warm_evictions(&self) -> u64 {
-        self.warm_evictions
+        self.public_warm_evictions
+            .saturating_add(self.confined_warm_evictions)
+    }
+
+    /// Returns cumulative Tier 2 warm slot reuse evictions strictly within the public partition
+    /// (invariant under confined space activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_warm_evictions(&self) -> u64 {
+        self.public_warm_evictions
+    }
+
+    /// Returns cumulative Tier 2 warm slot reuse evictions strictly within the confined partition.
+    #[inline(always)]
+    #[must_use]
+    pub const fn confined_warm_evictions(&self) -> u64 {
+        self.confined_warm_evictions
     }
 
     /// Returns the exact resident byte footprint of Tier 1 worldline headers, parallel global
-    /// macro-activity epochs, Tier 2 warm pool, and reverse ownership index (`99,328 B` at
-    /// `4,096` spaces / `256` slots; `116,736 B` at `512` slots).
+    /// macro-activity epochs, optional confined space bitmap, Tier 2 warm pool, and reverse
+    /// ownership index (`99,328 B` unpartitioned / `99,840 B` partitioned at `4,096` spaces and
+    /// `256` slots; `116,736 B` / `117,248 B` at `512` slots).
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
         size_of_val(self.headers.as_ref())
             + size_of_val(self.last_active_macro_epochs.as_ref())
+            + size_of_val(self.confined_bitmap.as_ref())
             + size_of_val(self.warm_pool.as_ref())
             + size_of_val(self.owner_space_id.as_ref())
     }
@@ -446,11 +581,12 @@ impl ObserverIndex {
             return true;
         }
 
-        // Multi-observer path: reuse owned Tier 2 slot or promote into a newly claimed slot.
+        // Multi-observer path: reuse owned Tier 2 slot or promote into the space's authorized
+        // visibility partition. When a confined space has zero Tier 2 partition capacity (e.g.,
+        // `warm_capacity == 1`), stay fail-closed in Tier 1 without touching public slots.
         let slot_idx = if let Some(owned) = self.verified_warm_slot_index(space_id, prev_header) {
             owned
-        } else {
-            let claimed = self.claim_warm_slot(space_id);
+        } else if let Some(claimed) = self.claim_warm_slot(space_id) {
             let mut fresh_slot = WarmObserverSlot::zeroed();
             // Transfer frozen Tier 1 epoch(s) into Tier 2 for previously recorded channels.
             let mut prior_bits = prev_header.observer_mask;
@@ -462,6 +598,11 @@ impl ObserverIndex {
             self.warm_pool[claimed] = fresh_slot;
             self.owner_space_id[claimed] = space_id.0;
             claimed
+        } else {
+            self.headers[idx].local_epoch = next_main;
+            self.headers[idx].observer_mask = next_mask;
+            self.headers[idx].warm_slot = WARM_SLOT_NONE;
+            return true;
         };
 
         let ch_idx = channel.index();
@@ -553,6 +694,16 @@ impl ObserverIndex {
     }
 
     #[inline(always)]
+    fn partition_range(&self, space_id: SpaceId) -> (usize, usize, bool) {
+        let confined = self.is_confined_space(space_id);
+        if confined {
+            (self.public_warm_cap, self.warm_pool.len(), true)
+        } else {
+            (0, self.public_warm_cap, false)
+        }
+    }
+
+    #[inline(always)]
     fn verified_warm_slot_index(
         &self,
         space_id: SpaceId,
@@ -562,30 +713,35 @@ impl ObserverIndex {
             return None;
         }
         let slot_idx = usize::from(header.warm_slot);
-        if slot_idx < self.warm_pool.len() && self.owner_space_id[slot_idx] == space_id.0 {
+        let (start, end, _) = self.partition_range(space_id);
+        if slot_idx >= start && slot_idx < end && self.owner_space_id[slot_idx] == space_id.0 {
             Some(slot_idx)
         } else {
             None
         }
     }
 
-    /// Claims a free Tier 2 slot or deterministically evicts the stalest (lowest `last_main_epoch`)
-    /// warm slot. Does NOT rely on clearing the evicted header for correctness: read-time
-    /// `owner_space_id` verification remains the sole truth barrier.
-    fn claim_warm_slot(&mut self, incoming: SpaceId) -> usize {
-        if let Some(free) = self
-            .owner_space_id
+    /// Claims a free Tier 2 slot or deterministically evicts the stalest (lowest
+    /// `last_active_macro_epoch`) warm slot strictly inside `incoming`'s visibility partition.
+    /// Returns `None` when `incoming` is confined and `confined_warm_capacity() == 0`.
+    fn claim_warm_slot(&mut self, incoming: SpaceId) -> Option<usize> {
+        let (start, end, is_confined) = self.partition_range(incoming);
+        if start >= end {
+            return None;
+        }
+        if let Some(rel_free) = self.owner_space_id[start..end]
             .iter()
             .position(|&owner| owner == OWNER_SPACE_NONE)
         {
-            return free;
+            return Some(start + rel_free);
         }
 
-        let mut victim_slot = 0usize;
+        let mut victim_slot = start;
         let mut oldest_epoch = LogicalEpoch::MAX;
-        for (slot_idx, &owner_raw) in self.owner_space_id.iter().enumerate() {
+        for (rel_idx, &owner_raw) in self.owner_space_id[start..end].iter().enumerate() {
+            let slot_idx = start + rel_idx;
             if owner_raw == incoming.0 {
-                return slot_idx;
+                return Some(slot_idx);
             }
             let owner_epoch = self
                 .last_active_macro_epochs
@@ -597,9 +753,23 @@ impl ObserverIndex {
                 victim_slot = slot_idx;
             }
         }
-        self.warm_evictions = self.warm_evictions.saturating_add(1);
-        victim_slot
+        if is_confined {
+            self.confined_warm_evictions = self.confined_warm_evictions.saturating_add(1);
+        } else {
+            self.public_warm_evictions = self.public_warm_evictions.saturating_add(1);
+        }
+        Some(victim_slot)
     }
+}
+
+#[inline(always)]
+const fn compute_public_warm_cap(total_cap: usize, has_confined: bool) -> usize {
+    if !has_confined || total_cap <= 1 {
+        return total_cap;
+    }
+    let quarter = total_cap / 4;
+    let confined = if quarter == 0 { 1 } else { quarter };
+    total_cap - confined
 }
 
 #[inline(always)]

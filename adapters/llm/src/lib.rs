@@ -107,8 +107,9 @@ pub mod prelude {
         DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
         DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
         HostTelemetrySource, MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator,
-        PageManager, PersistenceMode, ResourceBroker, SlotHookError, SlotHookErrorKind,
-        SpaceBlueprint, SpaceId, SpaceStateStore, TopologyAtlas, WallClockSec,
+        PageManager, PersistenceMode, PulseVisibility, ResourceBroker, SlotHookError,
+        SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, TelemetryScope, TopologyAtlas,
+        WallClockSec,
     };
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;

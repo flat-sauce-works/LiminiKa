@@ -29,10 +29,10 @@ use std::sync::Arc;
 use liminika_host::{
     AtlasBlueprint, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
     DomainStepRequest, EXT_CACHE, EvaporationUnitSec, ExecutorSlotId, MapTelemetrySnapshot,
-    PageManager, PagerError, PathGuardError, SpaceId, TopologyAtlas, WallClockSec,
+    PageManager, PagerError, PathGuardError, SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{SeamMatchInfo, StepBudget};
-use liminika_liminal::{Clearance, Commit, Lacuna, PolicyTag, Q15_UNIT};
+use liminika_liminal::{Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT};
 
 use crate::bridge::{LlmTurnInput, ShortTextEntry};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
@@ -296,24 +296,77 @@ impl PagedLlmRuntime {
         self.runtime.render_live_domain_map_mermaid(filter)
     }
 
+    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` and `scope` (`O(K)`).
+    #[must_use]
+    pub fn render_live_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        self.runtime
+            .render_live_domain_map_mermaid_scoped(filter, scope)
+    }
+
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` (`O(K)`).
     #[must_use]
     pub fn render_static_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
         self.runtime.render_static_domain_map_mermaid(filter)
     }
 
-    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`].
+    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` and `scope` (`O(K)`).
+    #[must_use]
+    pub fn render_static_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        self.runtime
+            .render_static_domain_map_mermaid_scoped(filter, scope)
+    }
+
+    /// Borrows the live (in-progress) full-host typed [`MapTelemetrySnapshot`].
     #[inline]
     #[must_use]
     pub const fn telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
         self.runtime.telemetry_snapshot()
     }
 
-    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`].
+    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for `scope`.
+    #[inline]
+    #[must_use]
+    pub const fn telemetry_snapshot_for(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+        self.runtime.telemetry_snapshot_for(scope)
+    }
+
+    /// Borrows the live (in-progress) strictly public typed [`MapTelemetrySnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.runtime.public_telemetry_snapshot()
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) full-host typed [`MapTelemetrySnapshot`].
     #[inline]
     #[must_use]
     pub const fn prior_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
         self.runtime.prior_telemetry_snapshot()
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for `scope`.
+    #[inline]
+    #[must_use]
+    pub const fn prior_telemetry_snapshot_for(
+        &self,
+        scope: TelemetryScope,
+    ) -> &MapTelemetrySnapshot {
+        self.runtime.prior_telemetry_snapshot_for(scope)
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) strictly public typed [`MapTelemetrySnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn prior_public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.runtime.prior_public_telemetry_snapshot()
     }
 
     /// Atomically replaces the active [`TopologyAtlas`] inside [`DomainRuntime`] strictly after
@@ -558,13 +611,16 @@ impl PagedLlmRuntime {
                     .filter(|entry| !(entry.is_secret && input.requests_egress));
             }
             if should_sediment {
+                let turn_touched_secret = input.reads_secret
+                    || (step_out.domain_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
+                    || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET);
                 slot.text_memory_mut().insert(ShortTextEntry {
                     id: record_id,
                     locality_sig: prep.locality_sig,
                     residual: prep.residual,
                     text: input.prompt_text.clone(),
                     born_epoch: record_epoch,
-                    is_secret: input.reads_secret,
+                    is_secret: turn_touched_secret,
                 });
             }
             if let Some(state) = self.runtime.resident_state(space_id) {

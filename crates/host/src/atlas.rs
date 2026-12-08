@@ -27,7 +27,10 @@ use liminika_liminal::{
 };
 
 use crate::clock::AbsenceClockMode;
-use crate::domain_map::{DomainMapFilter, render_static_domain_map_mermaid};
+use crate::domain_map::{
+    DomainMapFilter, TelemetryScope, is_space_public_eligible, render_static_domain_map_mermaid,
+    render_static_domain_map_mermaid_scoped,
+};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
 
@@ -886,7 +889,21 @@ impl TopologyAtlas {
     /// returned spaces.
     #[must_use]
     pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
-        match filter {
+        self.filter_spaces_scoped(filter, TelemetryScope::LocalInclusive)
+    }
+
+    /// Extracts space IDs matching `filter` and visibility `scope` in `O(K)` time.
+    ///
+    /// Under [`TelemetryScope::PublicOnly`], spaces that are statically `local_only`, carry
+    /// `POLICY_TAG_SECRET`/`POLICY_TAG_LOCAL_ONLY`, or carry egress-blocking restrictions are
+    /// excluded.
+    #[must_use]
+    pub fn filter_spaces_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> Vec<SpaceId> {
+        let raw = match filter {
             DomainMapFilter::All => self.dfs_order.to_vec(),
             DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
             DomainMapFilter::BoundedSubtree { root, max_depth } => {
@@ -910,6 +927,21 @@ impl TopologyAtlas {
                 }
                 out
             }
+        };
+        match scope {
+            TelemetryScope::LocalInclusive => raw,
+            TelemetryScope::PublicOnly => raw
+                .into_iter()
+                .filter(|&id| {
+                    self.node(id).is_some_and(|n| {
+                        is_space_public_eligible(
+                            n.is_local_only,
+                            n.transitive_tags,
+                            n.transitive_restrict,
+                        )
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -919,6 +951,17 @@ impl TopologyAtlas {
     #[must_use]
     pub fn render_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
         render_static_domain_map_mermaid(self, filter)
+    }
+
+    /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter` and
+    /// visibility `scope`.
+    #[must_use]
+    pub fn render_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        render_static_domain_map_mermaid_scoped(self, filter, scope)
     }
 
     /// Borrows the deduplicated shared [`SpaceTopology`] template assigned to `id`.

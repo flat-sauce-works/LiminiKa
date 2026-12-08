@@ -80,6 +80,7 @@ const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
     "chatml",
     "cuda",
     "cublas",
+    "vram",
     "tensor",
     "tensors",
     "onnx",

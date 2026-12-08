@@ -1,23 +1,31 @@
 // name: crates/host/src/domain_map.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Time-aware self-cognition domain map SSOT ([`MapTelemetryIndex`], [`DomainMapFilter`]) and
-//! two-mode escaped Mermaid view projection (Mode 1 static blueprint, Mode 2 live runtime state).
+//! Time-aware self-cognition domain map SSOT ([`MapTelemetryIndex`], [`DomainMapFilter`],
+//! [`TelemetryScope`]) and two-mode escaped Mermaid view projection (Mode 1 static blueprint,
+//! Mode 2 live runtime state).
 //!
-//! Strictly separates machine-readable typed binary SSOT from human-readable Mermaid views:
-//! - Runtime self-cognition reads **only** the prior-epoch (`t - 1`) latched
-//!   [`MapTelemetrySnapshot`], excludes the observing space's own pulse, and injects a read-only
-//!   [`liminika_liminal::PortObservation`] through `PORT_ROLE_TOPOLOGY_VIEW` without ever parsing
-//!   Mermaid text.
-//! - Mermaid projection is strictly one-way (write-only view) and escapes every label through
-//!   `escape_mermaid_label`.
+//! Strictly separates machine-readable typed binary SSOT from human-readable Mermaid views and
+//! enforces visibility partitioning at the data-structure boundary:
+//! - **Public partition (`public_plane` + `public_macro_epoch`)**: records strictly spaces and
+//!   turns that satisfy both static and dynamic public eligibility (non-`local_only`, zero
+//!   `POLICY_TAG_SECRET`, zero `POLICY_TAG_LOCAL_ONLY`, and zero egress-blocking restrictions).
+//!   Portable spaces read **only** this partition through `PORT_ROLE_TOPOLOGY_VIEW`, guaranteeing
+//!   bit-exact non-interference from confidential or local-only activity.
+//! - **Local partition (`local_plane`)**: records all spaces for local-only observers and host
+//!   diagnostics while propagating monotonic upward `PolicyTag` and `RESTRICT_*` taint onto every
+//!   projected `PortObservation` (zero hardcoded zero-taint laundering).
+//! - Mermaid projection is strictly one-way (write-only view), honors [`TelemetryScope`], and
+//!   escapes every label through `escape_mermaid_label`.
 
 use std::collections::BTreeSet;
 
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, EpochLow16, LACUNA_CODE_EXTERIOR, LogicalEpoch,
+    POLICY_TAG_DESTRUCTIVE, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_ENSEMBLE_SPLIT,
-    PortObservation, Q7_UNIT, Q15_UNIT, TemporalKind, TensionKind,
+    PolicyTag, PortObservation, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    TemporalKind, TensionKind, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::atlas::{DynamicSpaceTable, SpaceId, TopologyAtlas, escape_mermaid_label};
@@ -29,6 +37,57 @@ pub const TELEMETRY_TOP_TENSION_CAP: usize = 16;
 
 /// Fixed L1-friendly capacity for depth-1 subtree telemetry summaries (`32`).
 pub const TELEMETRY_SUBTREE_SUMMARY_CAP: usize = 32;
+
+/// Read-only hazard and confinement tag subset propagated through `PORT_ROLE_TOPOLOGY_VIEW`.
+///
+/// Excludes `POLICY_TAG_EGRESS_SINK` because `PORT_ROLE_TOPOLOGY_VIEW` is strictly a read-only
+/// telemetry port rather than an outbound sink.
+const TOPOLOGY_VIEW_PROPAGATED_TAG_MASK: u8 =
+    POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_DESTRUCTIVE | POLICY_TAG_LOCAL_ONLY;
+
+/// Visibility partition selecting which domain telemetry plane or Mermaid view is exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TelemetryScope {
+    /// Strictly portable, non-secret, egress-safe spaces and turns (`public_macro_epoch`).
+    PublicOnly,
+    /// Complete local-host view including `local_only` and `SECRET` spaces and turns.
+    LocalInclusive,
+}
+
+/// Visibility classification of a single space pulse entering [`MapTelemetryIndex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PulseVisibility {
+    /// Eligible for both the public and local telemetry partitions (subject to tag/restriction
+    /// verification inside [`MapTelemetryIndex::record_pulse`]).
+    Public,
+    /// Confined strictly to the local telemetry partition (never mutates the public plane or
+    /// `public_macro_epoch`).
+    LocalOnly,
+}
+
+/// Returns `true` when a space's static atlas attributes permit its telemetry to enter the
+/// public visibility partition.
+#[inline(always)]
+#[must_use]
+pub const fn is_space_public_eligible(
+    is_local_only: bool,
+    transitive_tags: PolicyTag,
+    transitive_restrict: u8,
+) -> bool {
+    !is_local_only
+        && !transitive_tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+        && !restrict_blocks_egress(transitive_restrict)
+}
+
+/// Returns `true` when a runtime [`BoundaryPulse`] carries zero secret, local-only, or
+/// egress-blocking taint bits.
+#[inline(always)]
+#[must_use]
+pub const fn is_pulse_public_eligible(pulse: &BoundaryPulse) -> bool {
+    let pulse_tags = PolicyTag::new(pulse.active_tag_mask);
+    !pulse_tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+        && !restrict_blocks_egress(pulse.taint_restrict_mask)
+}
 
 /// `O(K)` spatial slice filter over an immutable [`TopologyAtlas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +103,28 @@ pub enum DomainMapFilter {
         /// Maximum descendant hop distance below `root` (`0` = `root` only).
         max_depth: u8,
     },
+}
+
+/// Borrowed descriptor passed to [`MapTelemetryIndex::record_pulse`] carrying both pulse metrics
+/// and explicit visibility/taint metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryPulseUpdate<'a> {
+    /// Emitting space identifier.
+    pub space_id: SpaceId,
+    /// Depth-1 subtree root ancestor of `space_id`.
+    pub subtree_root: SpaceId,
+    /// Temporal ontology of `space_id`.
+    pub temporal_kind: TemporalKind,
+    /// Stamped `64 B` [`BoundaryPulse`] emitted by `space_id`.
+    pub pulse: &'a BoundaryPulse,
+    /// Macro ensemble spread in Q0.7 folded across resonant child subspaces (`0..=127`).
+    pub macro_spread_q7: u8,
+    /// Declared visibility partition for this pulse.
+    pub visibility: PulseVisibility,
+    /// Static or turn-input propagated [`PolicyTag`] union for `space_id`.
+    pub policy_tag: PolicyTag,
+    /// Static or turn-input upward-propagated `RESTRICT_*` mask for `space_id`.
+    pub restrict_mask: u8,
 }
 
 /// Compact active tension summary entry retained in [`MapTelemetrySnapshot::top_tensions`].
@@ -63,6 +144,10 @@ pub struct TensionEntry {
     pub ensemble_spread_q7: u8,
     /// Space-local epoch when this tension was recorded.
     pub epoch_id: LogicalEpoch,
+    /// Propagated hazard/confinement [`PolicyTag`] carried by this entry.
+    pub policy_tag: PolicyTag,
+    /// Upward-propagated `RESTRICT_*` confinement mask carried by this entry.
+    pub restrict_mask: u8,
 }
 
 impl TensionEntry {
@@ -78,6 +163,8 @@ impl TensionEntry {
             tension_kind: TensionKind::None,
             ensemble_spread_q7: 0,
             epoch_id: LogicalEpoch::ZERO,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
         }
     }
 
@@ -124,7 +211,7 @@ impl SubtreeSummary {
 pub struct MapTelemetrySnapshot {
     /// Last committed macro turn epoch (`t - 1` inside the prior-epoch latch).
     pub completed_epoch: LogicalEpoch,
-    /// Total distinct `Temporal` spaces stepped at least once.
+    /// Total distinct `Temporal` spaces stepped at least once in this visibility partition.
     pub total_active_temporal: u32,
     /// Number of populated entries in [`Self::top_tensions`] (`0..=16`).
     pub active_tension_count: u8,
@@ -182,6 +269,8 @@ struct SpaceTelemetryRecord {
     tension_q7: u8,
     spread_q7: u8,
     tension_kind: TensionKind,
+    policy_tag: PolicyTag,
+    restrict_mask: u8,
     ever_active: bool,
 }
 
@@ -195,6 +284,8 @@ impl SpaceTelemetryRecord {
             tension_q7: 0,
             spread_q7: 0,
             tension_kind: TensionKind::None,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
             ever_active: false,
         }
     }
@@ -214,69 +305,74 @@ impl SpaceTelemetryRecord {
             tension_kind: self.tension_kind,
             ensemble_spread_q7: self.spread_q7,
             epoch_id: self.epoch_id,
+            policy_tag: self.policy_tag,
+            restrict_mask: self.restrict_mask,
         }
     }
 }
 
-/// Incrementally maintained domain telemetry index with per-space exact backing and prior-epoch
-/// (`t - 1`) latching.
+#[derive(Debug, Clone, Copy)]
+struct FrozenPeakRecord {
+    space_id: Option<SpaceId>,
+    delta: u32,
+    policy_tag: PolicyTag,
+    restrict_mask: u8,
+}
+
+impl FrozenPeakRecord {
+    const EMPTY: Self = Self {
+        space_id: None,
+        delta: 0,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    };
+}
+
+/// One self-contained visibility partition of [`MapTelemetryIndex`].
 #[derive(Debug, Clone)]
-pub struct MapTelemetryIndex {
+struct TelemetryPlane {
     live: MapTelemetrySnapshot,
     prior_epoch_latch: MapTelemetrySnapshot,
-    live_second_frozen: (Option<SpaceId>, u32),
-    prior_second_frozen: (Option<SpaceId>, u32),
+    live_best_frozen: FrozenPeakRecord,
+    prior_best_frozen: FrozenPeakRecord,
+    live_second_frozen: FrozenPeakRecord,
+    prior_second_frozen: FrozenPeakRecord,
     records: Box<[SpaceTelemetryRecord]>,
     total_active_tensions: usize,
 }
 
-impl MapTelemetryIndex {
-    /// Allocates a clean [`MapTelemetryIndex`] sized for `space_count` spaces.
-    #[must_use]
-    pub fn new(space_count: usize) -> Self {
+impl TelemetryPlane {
+    fn new(space_count: usize) -> Self {
         Self {
             live: MapTelemetrySnapshot::empty(),
             prior_epoch_latch: MapTelemetrySnapshot::empty(),
-            live_second_frozen: (None, 0),
-            prior_second_frozen: (None, 0),
+            live_best_frozen: FrozenPeakRecord::EMPTY,
+            prior_best_frozen: FrozenPeakRecord::EMPTY,
+            live_second_frozen: FrozenPeakRecord::EMPTY,
+            prior_second_frozen: FrozenPeakRecord::EMPTY,
             records: vec![SpaceTelemetryRecord::empty(); space_count].into_boxed_slice(),
             total_active_tensions: 0,
         }
     }
 
-    /// Borrows the live (in-progress turn `t`) telemetry snapshot.
-    #[inline(always)]
-    #[must_use]
-    pub const fn live_snapshot(&self) -> &MapTelemetrySnapshot {
-        &self.live
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) latched telemetry snapshot.
-    #[inline(always)]
-    #[must_use]
-    pub const fn prior_epoch_snapshot(&self) -> &MapTelemetrySnapshot {
-        &self.prior_epoch_latch
-    }
-
-    /// Latches the current live telemetry state as the committed snapshot for `completed_epoch`
-    /// so the subsequent turn (`t + 1`) reads strictly non-recursive prior-epoch (`t`) data.
-    pub fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
+    fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
         self.live.completed_epoch = completed_epoch;
         self.prior_epoch_latch = self.live;
+        self.prior_best_frozen = self.live_best_frozen;
         self.prior_second_frozen = self.live_second_frozen;
     }
 
-    /// Incrementally updates live telemetry after a space emits a stamped [`BoundaryPulse`],
-    /// preserving exact peaks and backfilling bounded Top-K rings from per-space backing records
-    /// whenever more than 16 spaces carry simultaneous tension or silence deltas.
-    pub fn record_pulse(
+    fn record_pulse(
         &mut self,
-        space_id: SpaceId,
-        subtree_root: SpaceId,
-        temporal_kind: TemporalKind,
-        pulse: &BoundaryPulse,
-        macro_spread_q7: u8,
+        upd: &TelemetryPulseUpdate<'_>,
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
     ) {
+        let space_id = upd.space_id;
+        let subtree_root = upd.subtree_root;
+        let temporal_kind = upd.temporal_kind;
+        let pulse = upd.pulse;
+        let macro_spread_q7 = upd.macro_spread_q7;
         let idx = space_id.index();
         if idx >= self.records.len() {
             return;
@@ -299,6 +395,8 @@ impl MapTelemetryIndex {
         rec.tension_q7 = eff_tension;
         rec.spread_q7 = eff_spread;
         rec.tension_kind = tension_kind;
+        rec.policy_tag = policy_tag;
+        rec.restrict_mask = restrict_mask;
         if newly_active {
             rec.ever_active = true;
             self.live.total_active_temporal = self.live.total_active_temporal.saturating_add(1);
@@ -312,10 +410,14 @@ impl MapTelemetryIndex {
             _ => {}
         }
 
-        // Update longest & runner-up observed parent silence gaps without 16-slot overflow loss.
-        self.update_frozen_peaks(space_id, prev_frozen, pulse.parent_delta_epochs);
+        self.update_frozen_peaks(
+            space_id,
+            prev_frozen,
+            pulse.parent_delta_epochs,
+            policy_tag,
+            restrict_mask,
+        );
 
-        // Update bounded Top-K tension ring with exact backfill from per-space backing records.
         self.update_top_tensions(TensionEntry {
             space_id,
             subtree_root,
@@ -324,9 +426,10 @@ impl MapTelemetryIndex {
             tension_kind,
             ensemble_spread_q7: eff_spread,
             epoch_id: pulse.epoch_id,
+            policy_tag,
+            restrict_mask,
         });
 
-        // Update bounded per-subtree summary with exact peak preservation across overflows.
         self.update_subtree_summary(SubtreePulseUpdate {
             subtree_root,
             newly_active,
@@ -339,17 +442,7 @@ impl MapTelemetryIndex {
         });
     }
 
-    /// Projects the prior-epoch (`t - 1`) latched SSOT into a read-only, self-excluded
-    /// [`PortObservation`] for a `PORT_ROLE_TOPOLOGY_VIEW` port.
-    ///
-    /// Triple barrier:
-    /// 1. Reads strictly from `self.prior_epoch_latch` (`t - 1`), never the live in-progress turn.
-    /// 2. Excludes every entry belonging to `observer_id` (zero self-amplification).
-    /// 3. Emits `PortObservation::unobserved()` when no peer tension/spread exists so calm fast
-    ///    paths remain completely unblocked, and demotes active peer alerts strictly to
-    ///    `Lacuna::Exterior` with zero privilege tags or restrictions.
-    #[must_use]
-    pub fn project_topology_view_observation(&self, observer_id: SpaceId) -> PortObservation {
+    fn project_observation(&self, observer_id: SpaceId) -> PortObservation {
         let latch = &self.prior_epoch_latch;
         if latch.completed_epoch == LogicalEpoch::ZERO {
             return PortObservation::unobserved();
@@ -359,12 +452,16 @@ impl MapTelemetryIndex {
         let mut peak_spread_q7 = 0u8;
         let mut peak_sig = 0u32;
         let mut peer_signal_found = false;
+        let mut agg_tags = PolicyTag::NONE;
+        let mut agg_restrict = 0u8;
 
         for entry in latch.active_tensions() {
             if entry.space_id == observer_id || !entry.is_active() {
                 continue;
             }
             peer_signal_found = true;
+            agg_tags = agg_tags.union(entry.policy_tag);
+            agg_restrict = propagate_upward(agg_restrict, entry.restrict_mask);
             if entry.tension_q7 > peak_tension_q7
                 || (entry.tension_q7 == peak_tension_q7
                     && entry.ensemble_spread_q7 > peak_spread_q7)
@@ -383,16 +480,21 @@ impl MapTelemetryIndex {
             return PortObservation::unobserved();
         }
 
-        let peer_frozen_delta = match latch.longest_frozen_space {
-            Some(id) if id != observer_id => latch.longest_frozen_delta,
-            Some(_) => match self.prior_second_frozen.0 {
-                Some(sec_id) if sec_id != observer_id => self.prior_second_frozen.1,
-                _ => 0,
+        let frozen_peer = match self.prior_best_frozen.space_id {
+            Some(id) if id != observer_id => self.prior_best_frozen,
+            Some(_) => match self.prior_second_frozen.space_id {
+                Some(sec_id) if sec_id != observer_id => self.prior_second_frozen,
+                _ => FrozenPeakRecord::EMPTY,
             },
-            None => 0,
+            None => FrozenPeakRecord::EMPTY,
         };
+        if frozen_peer.delta > 0 {
+            agg_tags = agg_tags.union(frozen_peer.policy_tag);
+            agg_restrict = propagate_upward(agg_restrict, frozen_peer.restrict_mask);
+        }
+
         let pressure_q15 = ((u32::from(peak_tension_q7) * 256)
-            .max(peer_frozen_delta.saturating_mul(512)))
+            .max(frozen_peer.delta.saturating_mul(512)))
         .min(u32::from(Q15_UNIT)) as u16;
 
         let mut obs_flags = PORT_OBS_FLAG_CROSS_SPACE;
@@ -408,8 +510,8 @@ impl MapTelemetryIndex {
             pressure_q15,
             source_epoch_low16: EpochLow16::new(latch.completed_epoch.raw() as u16),
             lacuna_code: LACUNA_CODE_EXTERIOR,
-            policy_tag: 0,
-            restrict_mask: 0,
+            policy_tag: agg_tags.raw(),
+            restrict_mask: agg_restrict,
             conflict_q7: peak_tension_q7,
             deficit_q7: peak_spread_q7,
             confidence_q7: Q7_UNIT,
@@ -596,13 +698,19 @@ impl MapTelemetryIndex {
         }
     }
 
-    fn update_frozen_peaks(&mut self, space_id: SpaceId, prev_delta: u32, new_delta: u32) {
-        let cur_best_id = self.live.longest_frozen_space;
-        let cur_best_val = self.live.longest_frozen_delta;
-        let cur_sec_id = self.live_second_frozen.0;
-        let cur_sec_val = self.live_second_frozen.1;
+    fn update_frozen_peaks(
+        &mut self,
+        space_id: SpaceId,
+        prev_delta: u32,
+        new_delta: u32,
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
+    ) {
+        let cur_best = self.live_best_frozen;
+        let cur_sec = self.live_second_frozen;
 
-        let touched_top2 = cur_best_id == Some(space_id) || cur_sec_id == Some(space_id);
+        let touched_top2 =
+            cur_best.space_id == Some(space_id) || cur_sec.space_id == Some(space_id);
         let lowered_top2 = touched_top2 && new_delta < prev_delta;
         if lowered_top2 {
             self.rebuild_frozen_peaks();
@@ -613,43 +721,182 @@ impl MapTelemetryIndex {
             return;
         }
 
-        if cur_best_id == Some(space_id) {
-            self.live.longest_frozen_delta = new_delta;
-        } else if new_delta > cur_best_val
-            || (new_delta == cur_best_val && cur_best_id.is_none_or(|b| space_id < b))
-        {
-            if cur_best_val > 0 {
-                self.live_second_frozen = (cur_best_id, cur_best_val);
-            }
+        let incoming = FrozenPeakRecord {
+            space_id: Some(space_id),
+            delta: new_delta,
+            policy_tag,
+            restrict_mask,
+        };
+
+        if cur_best.space_id == Some(space_id) {
+            self.live_best_frozen = incoming;
             self.live.longest_frozen_space = Some(space_id);
             self.live.longest_frozen_delta = new_delta;
-        } else if cur_sec_id == Some(space_id)
-            || new_delta > cur_sec_val
-            || (new_delta == cur_sec_val && cur_sec_id.is_none_or(|s| space_id < s))
+        } else if new_delta > cur_best.delta
+            || (new_delta == cur_best.delta && cur_best.space_id.is_none_or(|b| space_id < b))
         {
-            self.live_second_frozen = (Some(space_id), new_delta);
+            if cur_best.delta > 0 {
+                self.live_second_frozen = cur_best;
+            }
+            self.live_best_frozen = incoming;
+            self.live.longest_frozen_space = Some(space_id);
+            self.live.longest_frozen_delta = new_delta;
+        } else if cur_sec.space_id == Some(space_id)
+            || new_delta > cur_sec.delta
+            || (new_delta == cur_sec.delta && cur_sec.space_id.is_none_or(|s| space_id < s))
+        {
+            self.live_second_frozen = incoming;
         }
     }
 
     fn rebuild_frozen_peaks(&mut self) {
-        let mut best: (Option<SpaceId>, u32) = (None, 0);
-        let mut second: (Option<SpaceId>, u32) = (None, 0);
+        let mut best = FrozenPeakRecord::EMPTY;
+        let mut second = FrozenPeakRecord::EMPTY;
         for (raw_id, rec) in self.records.iter().enumerate() {
             let d = rec.frozen_delta;
             if d == 0 {
                 continue;
             }
             let id = SpaceId(raw_id as u32);
-            if d > best.1 || (d == best.1 && best.0.is_none_or(|b| id < b)) {
+            let cand = FrozenPeakRecord {
+                space_id: Some(id),
+                delta: d,
+                policy_tag: rec.policy_tag,
+                restrict_mask: rec.restrict_mask,
+            };
+            if d > best.delta || (d == best.delta && best.space_id.is_none_or(|b| id < b)) {
                 second = best;
-                best = (Some(id), d);
-            } else if d > second.1 || (d == second.1 && second.0.is_none_or(|s| id < s)) {
-                second = (Some(id), d);
+                best = cand;
+            } else if d > second.delta
+                || (d == second.delta && second.space_id.is_none_or(|s| id < s))
+            {
+                second = cand;
             }
         }
-        self.live.longest_frozen_space = best.0;
-        self.live.longest_frozen_delta = best.1;
+        self.live_best_frozen = best;
+        self.live.longest_frozen_space = best.space_id;
+        self.live.longest_frozen_delta = best.delta;
         self.live_second_frozen = second;
+    }
+}
+
+/// Visibility-partitioned, incrementally maintained domain telemetry SSOT with per-space exact
+/// backing and prior-epoch (`t - 1`) latching.
+///
+/// Structurally isolates `public_plane` (indexed strictly by `public_macro_epoch`) from
+/// `local_plane` so confidential or `local_only` activity never perturbs portable observers.
+#[derive(Debug, Clone)]
+pub struct MapTelemetryIndex {
+    public_plane: TelemetryPlane,
+    local_plane: TelemetryPlane,
+    public_macro_epoch: LogicalEpoch,
+    public_dirty_since_commit: bool,
+}
+
+impl MapTelemetryIndex {
+    /// Allocates a clean visibility-partitioned [`MapTelemetryIndex`] sized for `space_count`
+    /// spaces.
+    #[must_use]
+    pub fn new(space_count: usize) -> Self {
+        Self {
+            public_plane: TelemetryPlane::new(space_count),
+            local_plane: TelemetryPlane::new(space_count),
+            public_macro_epoch: LogicalEpoch::ZERO,
+            public_dirty_since_commit: false,
+        }
+    }
+
+    /// Returns the committed public-only macro epoch (advances strictly on turns containing
+    /// public-eligible pulses; invariant under purely local or secret turns).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_macro_epoch(&self) -> LogicalEpoch {
+        self.public_macro_epoch
+    }
+
+    /// Borrows the live (in-progress turn `t`) telemetry snapshot for `scope`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn live_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+        match scope {
+            TelemetryScope::PublicOnly => &self.public_plane.live,
+            TelemetryScope::LocalInclusive => &self.local_plane.live,
+        }
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) latched telemetry snapshot for `scope`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_epoch_snapshot(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+        match scope {
+            TelemetryScope::PublicOnly => &self.public_plane.prior_epoch_latch,
+            TelemetryScope::LocalInclusive => &self.local_plane.prior_epoch_latch,
+        }
+    }
+
+    /// Latches the current live telemetry state for `completed_epoch`.
+    ///
+    /// - `local_plane` always latches at `completed_epoch`.
+    /// - `public_plane` and `public_macro_epoch` advance **only** when at least one
+    ///   public-eligible pulse was recorded since the previous commit, guaranteeing zero
+    ///   epoch-clock side channels from confidential or local-only turns.
+    pub fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
+        self.local_plane.commit_epoch(completed_epoch);
+        if self.public_dirty_since_commit {
+            self.public_macro_epoch = self.public_macro_epoch.next();
+            self.public_plane.commit_epoch(self.public_macro_epoch);
+            self.public_dirty_since_commit = false;
+        }
+    }
+
+    /// Incrementally updates live telemetry after a space emits a stamped [`BoundaryPulse`],
+    /// enforcing defense-in-depth visibility filtering and monotonic taint recording.
+    pub fn record_pulse(&mut self, upd: TelemetryPulseUpdate<'_>) {
+        let mut raw_tags =
+            (upd.policy_tag.raw() | upd.pulse.active_tag_mask) & TOPOLOGY_VIEW_PROPAGATED_TAG_MASK;
+        let mut eff_restrict = propagate_upward(upd.restrict_mask, upd.pulse.taint_restrict_mask);
+        if upd.visibility == PulseVisibility::LocalOnly {
+            raw_tags |= POLICY_TAG_LOCAL_ONLY;
+            eff_restrict = propagate_upward(eff_restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+        }
+        if (raw_tags & (POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)) != 0 {
+            eff_restrict = propagate_upward(eff_restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+        }
+        let eff_tags = PolicyTag::new(raw_tags);
+
+        self.local_plane.record_pulse(&upd, eff_tags, eff_restrict);
+
+        let public_eligible = upd.visibility == PulseVisibility::Public
+            && is_pulse_public_eligible(upd.pulse)
+            && !eff_tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+            && !restrict_blocks_egress(eff_restrict);
+
+        if public_eligible {
+            self.public_plane.record_pulse(&upd, eff_tags, eff_restrict);
+            self.public_dirty_since_commit = true;
+        }
+    }
+
+    /// Projects the prior-epoch (`t - 1`) latched SSOT for `scope` into a read-only, self-excluded
+    /// [`PortObservation`] for a `PORT_ROLE_TOPOLOGY_VIEW` port.
+    ///
+    /// Four-stage barrier:
+    /// 1. Selects strictly the visibility partition authorized by `scope` (`PublicOnly` never
+    ///    reads `local_plane` or the global macro clock).
+    /// 2. Reads strictly from the prior-epoch (`t - 1`) latch, never live turn `t`.
+    /// 3. Excludes every entry belonging to `observer_id` (zero self-amplification).
+    /// 4. Aggregates `PolicyTag` and `RESTRICT_*` monotonically across all contributing peers
+    ///    (zero hardcoded zero-taint laundering).
+    #[must_use]
+    pub fn project_topology_view_observation(
+        &self,
+        observer_id: SpaceId,
+        scope: TelemetryScope,
+    ) -> PortObservation {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_plane.project_observation(observer_id),
+            TelemetryScope::LocalInclusive => self.local_plane.project_observation(observer_id),
+        }
     }
 }
 
@@ -670,14 +917,24 @@ const fn tension_sort_key(entry: TensionEntry) -> u16 {
     ((entry.tension_q7 as u16) << 8) | (entry.ensemble_spread_q7 as u16)
 }
 
-/// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` in `O(K)`.
-///
-/// Separates `Temporal` time-owning trees from `Timeless` passive abstract spaces, escapes every
-/// label via `escape_mermaid_label`, draws parent-child ownership edges as solid arrows, and
-/// draws non-unfolding [`crate::atlas::CrossBoundaryLink`] edges as dashed arrows.
+/// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` in `O(K)` (full local
+/// host view).
 #[must_use]
 pub fn render_static_domain_map_mermaid(atlas: &TopologyAtlas, filter: DomainMapFilter) -> String {
-    let selected = atlas.filter_spaces(filter);
+    render_static_domain_map_mermaid_scoped(atlas, filter, TelemetryScope::LocalInclusive)
+}
+
+/// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` and `scope` in `O(K)`.
+///
+/// Under [`TelemetryScope::PublicOnly`], statically local-only or secret-tainted spaces and any
+/// edges touching them are omitted directly from the single SSOT.
+#[must_use]
+pub fn render_static_domain_map_mermaid_scoped(
+    atlas: &TopologyAtlas,
+    filter: DomainMapFilter,
+    scope: TelemetryScope,
+) -> String {
+    let selected = atlas.filter_spaces_scoped(filter, scope);
     let selected_set: BTreeSet<SpaceId> = selected.iter().copied().collect();
 
     let mut temporal_ids = Vec::new();
@@ -711,11 +968,8 @@ pub fn render_static_domain_map_mermaid(atlas: &TopologyAtlas, filter: DomainMap
     out
 }
 
-/// Renders Mode 2 (Live Runtime Telemetry) Mermaid `flowchart TD` over `filter` in `O(K)`.
-///
-/// Overlays live `ACTIVE` / `FROZEN dt_p=...` / `COLD` / `TIMELESS` badges, lazy non-mutating
-/// `effective_phase_window`, active `CrossKindTension`, and ensemble spread onto the filtered
-/// domain topology. Strictly write-only view (never parsed back by runtime logic).
+/// Renders Mode 2 (Live Runtime Telemetry) Mermaid `flowchart TD` over `filter` in `O(K)` (full
+/// local host view).
 #[must_use]
 pub fn render_live_domain_map_mermaid(
     atlas: &TopologyAtlas,
@@ -723,7 +977,31 @@ pub fn render_live_domain_map_mermaid(
     observer_index: &ObserverIndex,
     filter: DomainMapFilter,
 ) -> String {
-    let selected = atlas.filter_spaces(filter);
+    render_live_domain_map_mermaid_scoped(
+        atlas,
+        dynamic,
+        observer_index,
+        filter,
+        TelemetryScope::LocalInclusive,
+    )
+}
+
+/// Renders Mode 2 (Live Runtime Telemetry) Mermaid `flowchart TD` over `filter` and `scope` in
+/// `O(K)`.
+///
+/// Overlays live `ACTIVE` / `FROZEN dt_p=...` / `COLD` / `TIMELESS` badges, lazy non-mutating
+/// `effective_phase_window`, active `CrossKindTension`, and ensemble spread onto the visibility-
+/// filtered domain topology. Under [`TelemetryScope::PublicOnly`], confidential/local spaces and
+/// dynamically confidential pulse badges are omitted. Strictly write-only view.
+#[must_use]
+pub fn render_live_domain_map_mermaid_scoped(
+    atlas: &TopologyAtlas,
+    dynamic: &DynamicSpaceTable,
+    observer_index: &ObserverIndex,
+    filter: DomainMapFilter,
+    scope: TelemetryScope,
+) -> String {
+    let selected = atlas.filter_spaces_scoped(filter, scope);
     let selected_set: BTreeSet<SpaceId> = selected.iter().copied().collect();
 
     let mut temporal_ids = Vec::new();
@@ -741,14 +1019,14 @@ pub fn render_live_domain_map_mermaid(
     if !temporal_ids.is_empty() {
         out.push_str("  subgraph Temporal[\"Temporal Domain Tree (Live)\"]\n");
         for id in &temporal_ids {
-            append_live_node_line(&mut out, atlas, dynamic, observer_index, *id);
+            append_live_node_line(&mut out, atlas, dynamic, observer_index, *id, scope);
         }
         out.push_str("  end\n");
     }
     if !timeless_ids.is_empty() {
         out.push_str("  subgraph Timeless[\"Timeless Abstract Spaces (Live)\"]\n");
         for id in &timeless_ids {
-            append_live_node_line(&mut out, atlas, dynamic, observer_index, *id);
+            append_live_node_line(&mut out, atlas, dynamic, observer_index, *id, scope);
         }
         out.push_str("  end\n");
     }
@@ -791,12 +1069,15 @@ fn append_live_node_line(
     dynamic: &DynamicSpaceTable,
     observer_index: &ObserverIndex,
     id: SpaceId,
+    scope: TelemetryScope,
 ) {
     let Some(node) = atlas.node(id) else {
         return;
     };
     let label = escape_mermaid_label(atlas.name(id).unwrap_or("space"));
-    let pulse = dynamic.pulse(id);
+    let pulse = dynamic
+        .pulse(id)
+        .filter(|p| scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p));
 
     let status = match node.temporal_kind {
         TemporalKind::Timeless => String::from("TIMELESS"),

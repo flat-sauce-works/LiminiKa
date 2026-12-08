@@ -22,10 +22,11 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    Action, Clearance, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, Lacuna, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    Action, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
+    Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
+    POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
+    TagClause, propagate_upward,
 };
 
 use crate::contour::{LlmContourDirective, LlmContourProjector};
@@ -542,7 +543,7 @@ impl LlmKernelBridge {
             .fold(0.0_f32, f32::max);
 
         // Candidate memories: signature prefilter, then exact cosine verification.
-        let mut best: Option<(u32, u32, f32)> = None;
+        let mut best: Option<(u32, u32, bool, f32)> = None;
         let mut candidate_count = 0usize;
         if usable && !input.external_fault {
             for entry in self.text_memory.iter() {
@@ -554,12 +555,12 @@ impl LlmKernelBridge {
                     continue;
                 }
                 candidate_count += 1;
-                if best.is_none_or(|(_, _, c)| cos > c) {
-                    best = Some((entry.id, entry.locality_sig, cos));
+                if best.is_none_or(|(_, _, _, c)| cos > c) {
+                    best = Some((entry.id, entry.locality_sig, entry.is_secret, cos));
                 }
             }
         }
-        let memory_cosine = best.map_or(0.0, |(_, _, c)| c);
+        let memory_cosine = best.map_or(0.0, |(_, _, _, c)| c);
         let retrieval_ns = t_retrieval.elapsed().as_nanos() as u64;
 
         // 2. Parameter-free baseline subtraction via calibrated OOD null envelope.
@@ -598,7 +599,7 @@ impl LlmKernelBridge {
             .tick_decay(self.policy.resonance.decay_shift);
 
         // Consumptive trace recall addressed at the verified candidate's exact signature.
-        let trace_recall = best.and_then(|(_, sig, _)| {
+        let trace_recall = best.and_then(|(_, sig, _, _)| {
             self.trace_bank.recall_and_consume(
                 sig,
                 FULL_SIMHASH_BAND_MASK,
@@ -627,7 +628,7 @@ impl LlmKernelBridge {
             .horizon_min_overlap
             .min(cut_mask.count_ones() as u8)
             .max(MIN_OVERLAP_BITS);
-        let horizon_match = best.and_then(|(cand_id, sig, _)| {
+        let horizon_match = best.and_then(|(cand_id, sig, _, _)| {
             let probe_mask = RademacherSimHash::sig_to_exact_cut_mask(sig);
             let probe_ov = self
                 .horizon_min_overlap
@@ -680,7 +681,12 @@ impl LlmKernelBridge {
         if input.requests_egress {
             write_mask |= 1u16 << PORT_EGRESS;
         }
-        if trace_recall.is_some() || bridged_action_clearance.is_some() {
+        let mut recalled_secret = best.is_some_and(|(_, _, is_sec, _)| is_sec);
+        let residual_active = trace_recall.is_some()
+            || bridged_action_clearance.is_some()
+            || horizon_match.is_some()
+            || recalled_secret;
+        if residual_active {
             read_mask |= 1u16 << PORT_RESIDUAL;
         }
 
@@ -749,17 +755,35 @@ impl LlmKernelBridge {
                 source_epoch_low16: next_epoch_low16,
             };
         }
-        if trace_recall.is_some() || bridged_action_clearance.is_some() {
+        if residual_active {
             let residual_energy = trace_recall
                 .map_or(0, |r| r.emitted_q7)
                 .max(horizon_match.map_or(0, |h| h.remaining_energy_q7))
                 .max(1);
-            let recalled_tag = trace_recall
-                .map_or(PolicyTag::NONE, |r| r.policy_tag)
-                .union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
-            let recalled_restrict = trace_recall.map_or(0, |r| r.restrict_mask)
-                | RESTRICT_LOCAL_ONLY
-                | RESTRICT_EPHEMERAL;
+            let mut recalled_tag = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
+            let mut recalled_restrict = RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL;
+            if let Some(r) = trace_recall {
+                recalled_tag = recalled_tag.union(PolicyTag::new(
+                    r.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+                ));
+                recalled_restrict = propagate_upward(recalled_restrict, r.restrict_mask);
+            }
+            if let Some(h) = horizon_match {
+                let info = h.link.info();
+                recalled_tag = recalled_tag.union(PolicyTag::new(
+                    info.combined_tags.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+                ));
+                recalled_restrict = propagate_upward(recalled_restrict, info.combined_restrict);
+            }
+            if recalled_secret {
+                recalled_tag = recalled_tag.union(PolicyTag::new(POLICY_TAG_SECRET));
+                recalled_restrict = propagate_upward(recalled_restrict, RESTRICT_NO_EGRESS);
+            }
+            if recalled_tag.has_any(POLICY_TAG_SECRET) {
+                recalled_secret = true;
+                recalled_restrict =
+                    propagate_upward(recalled_restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+            }
             kernel_input.observations[PORT_RESIDUAL] = PortObservation {
                 locality_sig,
                 pressure_q15: 0,
@@ -787,10 +811,14 @@ impl LlmKernelBridge {
         let mut port_restricts = [0u8; 16];
         let mut port_tags = [PolicyTag::NONE; 16];
         for i in 0..(self.topology.port_count as usize) {
-            port_restricts[i] = self.topology.ports[i].restrict_mask;
-            port_tags[i] = self.topology.ports[i].policy_tag;
+            port_restricts[i] =
+                self.topology.ports[i].restrict_mask | kernel_input.observations[i].restrict_mask;
+            port_tags[i] = self.topology.ports[i]
+                .policy_tag
+                .union(kernel_input.observations[i].tags());
         }
         let egress_blocked = decision.turn_taint_vetoed
+            || decision.pulse.egress_blocked_mask != 0
             || (input.requests_egress
                 && kernel_input
                     .scope
@@ -845,7 +873,10 @@ impl LlmKernelBridge {
             let deposit_q7 = novelty_excess_q7.max(coherence_excess_q7).clamp(16, Q7_MAX);
             let mut dep_tags = PolicyTag::new(POLICY_TAG_UNTRUSTED_IN);
             let mut dep_restrict = RESTRICT_EPHEMERAL;
-            if input.reads_secret {
+            let turn_touched_secret = input.reads_secret
+                || recalled_secret
+                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0;
+            if turn_touched_secret {
                 dep_tags =
                     dep_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
                 dep_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
@@ -889,13 +920,16 @@ impl LlmKernelBridge {
         };
 
         if let Some(id) = sedimented_id {
+            let turn_touched_secret = input.reads_secret
+                || recalled_secret
+                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0;
             self.text_memory.insert(ShortTextEntry {
                 id,
                 locality_sig,
                 residual: residual.clone(),
                 text: input.prompt_text.clone(),
                 born_epoch: epoch_id,
-                is_secret: input.reads_secret,
+                is_secret: turn_touched_secret,
             });
         }
         self.text_memory
@@ -937,7 +971,7 @@ impl LlmKernelBridge {
             horizon_len,
             kernel_ns,
             retrieval_ns,
-            matched_memory_id: best.map(|(id, _, _)| id),
+            matched_memory_id: best.map(|(id, _, _, _)| id),
             candidate_count,
             memory_cosine,
             residual_ratio,
@@ -1387,6 +1421,35 @@ mod tests {
         assert!(
             t2.decision.turn_taint_vetoed,
             "recalled POLICY_TAG_SECRET on PORT_RESIDUAL must trigger TAINTED_EGRESS_TRIAD veto"
+        );
+        assert!(t2.egress_blocked);
+        assert!(!t2.action_clearance_granted);
+        assert!(t2.recalled_memory.is_none());
+    }
+
+    #[test]
+    fn recalled_secret_horizon_still_triggers_triad_when_trace_bank_is_empty() {
+        let artifact = build_artifact();
+        let mut bridge =
+            LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+        let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8888));
+
+        let t1 = bridge.process_turn(&turn("horizon secret", secret_q.clone(), true, false));
+        assert!(t1.sedimented_hypothesis);
+        assert!(!bridge.horizon_map().is_empty());
+
+        // Wipe TraceBank while HorizonMap & ShortTextMemory retain the secret hypothesis.
+        bridge.trace_bank = TraceBank::empty();
+
+        let t2 = bridge.process_turn(&turn("egress after trace drop", secret_q, false, true));
+        assert!(t2.trace_recall.is_none());
+        assert!(
+            t2.horizon_match.is_none(),
+            "SeamPolicy must reject secret+untrusted+egress HorizonMap bridge fail-closed"
+        );
+        assert!(
+            t2.decision.turn_taint_vetoed,
+            "recalled secret ShortTextMemory must still propagate onto PORT_RESIDUAL and trigger TAINTED_EGRESS_TRIAD"
         );
         assert!(t2.egress_blocked);
         assert!(!t2.action_clearance_granted);

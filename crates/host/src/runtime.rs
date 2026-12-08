@@ -32,11 +32,12 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR,
-    Lacuna, LogicalEpoch, MAX_PORTS, PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CALM_RETURN,
-    PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag,
-    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
-    TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, pack_pulse_state,
+    Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT,
+    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_OBSERVED,
+    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
+    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_CLOCK_DRIFT, TemporalKind,
+    TensionKind, pack_pulse_state, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::atlas::{
@@ -47,8 +48,10 @@ use crate::clock::{
     AbsenceClockMode, EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec,
 };
 use crate::domain_map::{
-    DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, render_live_domain_map_mermaid,
-    render_static_domain_map_mermaid,
+    DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, PulseVisibility,
+    TelemetryPulseUpdate, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
+    render_live_domain_map_mermaid, render_live_domain_map_mermaid_scoped,
+    render_static_domain_map_mermaid, render_static_domain_map_mermaid_scoped,
 };
 use crate::observer_index::{
     DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceWorldlineHeader,
@@ -187,7 +190,7 @@ impl DomainRuntime {
     ) -> Result<Self, DomainRuntimeError> {
         let mut pager = PageManager::from_blueprint(blueprint, store, lru_capacity, default_evap)?;
         let space_count = pager.atlas().len();
-        let observer_index = ObserverIndex::new(space_count, DEFAULT_WARM_POOL_CAPACITY);
+        let observer_index = ObserverIndex::for_atlas(pager.atlas(), DEFAULT_WARM_POOL_CAPACITY);
         let default_broker_policy = BrokerPolicy {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 64,
@@ -278,6 +281,7 @@ impl DomainRuntime {
         let prev_clock = self.physical_clock;
         let (physical_sec_epoch, _delta_phys) = self.physical_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = self.macro_epoch.next();
+        let turn_input_confidential = input_has_confidential_observation(req.base_input);
         let mut ctx = DomainStepCtx {
             base_input: req.base_input,
             query_sig: req.query_sig,
@@ -285,6 +289,7 @@ impl DomainRuntime {
             hop_budget: req.hop_budget,
             now_unix_sec: req.now_unix_sec,
             turn_macro_epoch,
+            turn_input_confidential,
             pending_parent_epochs: Vec::new(),
             protected_spaces: Vec::new(),
             unfolded: Vec::new(),
@@ -323,13 +328,16 @@ impl DomainRuntime {
         // Commit turn `t` telemetry & macro clock atomically only after the entire recursive step
         // succeeded, then latch into the prior-epoch (`t - 1`) snapshot for turn `t + 1`.
         for upd in ctx.pending_telemetry {
-            self.telemetry_index.record_pulse(
-                upd.space_id,
-                upd.subtree_root,
-                upd.temporal_kind,
-                &upd.pulse,
-                upd.macro_spread_q7,
-            );
+            self.telemetry_index.record_pulse(TelemetryPulseUpdate {
+                space_id: upd.space_id,
+                subtree_root: upd.subtree_root,
+                temporal_kind: upd.temporal_kind,
+                pulse: &upd.pulse,
+                macro_spread_q7: upd.macro_spread_q7,
+                visibility: upd.visibility,
+                policy_tag: upd.policy_tag,
+                restrict_mask: upd.restrict_mask,
+            });
         }
         self.macro_epoch = turn_macro_epoch;
         self.telemetry_index.commit_epoch(self.macro_epoch);
@@ -375,7 +383,8 @@ impl DomainRuntime {
         self.pager
             .commit_atlas_mutation_impl(clearance, next_blueprint, default_evap, hook)?;
         let space_count = self.pager.atlas().len();
-        self.observer_index = ObserverIndex::new(space_count, DEFAULT_WARM_POOL_CAPACITY);
+        self.observer_index =
+            ObserverIndex::for_atlas(self.pager.atlas(), DEFAULT_WARM_POOL_CAPACITY);
         self.telemetry_index = MapTelemetryIndex::new(space_count);
         seed_all_timeless_anchors(&mut self.pager);
         Ok(())
@@ -411,10 +420,38 @@ impl DomainRuntime {
         )
     }
 
+    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` and visibility
+    /// `scope` (`O(K)`).
+    #[must_use]
+    pub fn render_live_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        render_live_domain_map_mermaid_scoped(
+            self.pager.atlas(),
+            self.pager.dynamic(),
+            &self.observer_index,
+            filter,
+            scope,
+        )
+    }
+
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` (`O(K)`).
     #[must_use]
     pub fn render_static_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
         render_static_domain_map_mermaid(self.pager.atlas(), filter)
+    }
+
+    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` and visibility `scope`
+    /// (`O(K)`).
+    #[must_use]
+    pub fn render_static_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        render_static_domain_map_mermaid_scoped(self.pager.atlas(), filter, scope)
     }
 
     /// Borrows the immutable structural [`TopologyAtlas`].
@@ -438,18 +475,53 @@ impl DomainRuntime {
         &self.observer_index
     }
 
-    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`].
+    /// Borrows the live (in-progress) full-host typed [`MapTelemetrySnapshot`].
     #[inline(always)]
     #[must_use]
     pub const fn telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index.live_snapshot()
+        self.telemetry_index
+            .live_snapshot(TelemetryScope::LocalInclusive)
     }
 
-    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`].
+    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for `scope`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn telemetry_snapshot_for(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
+        self.telemetry_index.live_snapshot(scope)
+    }
+
+    /// Borrows the live (in-progress) strictly public typed [`MapTelemetrySnapshot`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.telemetry_index
+            .live_snapshot(TelemetryScope::PublicOnly)
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) full-host typed [`MapTelemetrySnapshot`].
     #[inline(always)]
     #[must_use]
     pub const fn prior_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index.prior_epoch_snapshot()
+        self.telemetry_index
+            .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for `scope`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_telemetry_snapshot_for(
+        &self,
+        scope: TelemetryScope,
+    ) -> &MapTelemetrySnapshot {
+        self.telemetry_index.prior_epoch_snapshot(scope)
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) strictly public typed [`MapTelemetrySnapshot`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
+        self.telemetry_index
+            .prior_epoch_snapshot(TelemetryScope::PublicOnly)
     }
 
     /// Returns the depth-0 [`HostPhysicalClock`] snapshot.
@@ -459,11 +531,18 @@ impl DomainRuntime {
         self.physical_clock
     }
 
-    /// Returns the current completed macro turn epoch.
+    /// Returns the current completed global macro turn epoch.
     #[inline(always)]
     #[must_use]
     pub const fn macro_epoch(&self) -> LogicalEpoch {
         self.macro_epoch
+    }
+
+    /// Returns the committed public-only macro epoch (invariant under purely local/secret turns).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_macro_epoch(&self) -> LogicalEpoch {
+        self.telemetry_index.public_macro_epoch()
     }
 
     /// Borrows the owned [`PageManager`] read-only.
@@ -833,11 +912,20 @@ impl DomainRuntime {
         live_input.load_sample_q15 = live_input.load_sample_q15.max(peak_load).min(Q15_UNIT);
         live_input.external_fault = live_input.external_fault || faults[0] || faults[1];
 
-        // Inject prior-epoch (`t - 1`), self-excluded topology self-map into PORT_ROLE_TOPOLOGY_VIEW.
+        // Inject prior-epoch (`t - 1`), self-excluded, visibility-partitioned topology self-map
+        // into PORT_ROLE_TOPOLOGY_VIEW. Portable spaces structurally read `PublicOnly` only;
+        // local-only spaces read `LocalInclusive` with monotonic taint propagation.
+        let view_scope = if node.is_local_only {
+            TelemetryScope::LocalInclusive
+        } else {
+            TelemetryScope::PublicOnly
+        };
         let p_limit = (topology.port_count as usize).min(MAX_PORTS);
         for p in 0..p_limit {
             if topology.ports[p].is_topology_view() {
-                let view_obs = self.telemetry_index.project_topology_view_observation(id);
+                let view_obs = self
+                    .telemetry_index
+                    .project_topology_view_observation(id, view_scope);
                 live_input.observations[p] = view_obs;
                 if view_obs.lacuna().observed() {
                     live_input.scope.read_mask |= 1u16 << p;
@@ -908,7 +996,7 @@ impl DomainRuntime {
                         && target_pulse.epoch_id == LogicalEpoch::ZERO
                         && (target_pulse.pulse_flags & PULSE_FLAG_OBSERVED) == 0
                     {
-                        if let Ok(Some(persisted)) = self.pager.peek_persisted_state(link.target)
+                        if let Some(persisted) = self.pager.peek_persisted_state(link.target)?
                             && persisted.meta.last_pulse.epoch_id != LogicalEpoch::ZERO
                         {
                             target_pulse = persisted.meta.last_pulse;
@@ -1078,12 +1166,28 @@ impl DomainRuntime {
         }
 
         self.pager.dynamic_mut().record_pulse(id, decision.pulse);
+        let (obs_tags, obs_restrict) = collect_active_input_taint(&live_input, p_limit);
+        let combined_tags = node.transitive_tags.union(obs_tags);
+        let combined_restrict = propagate_upward(node.transitive_restrict, obs_restrict);
+        let space_public =
+            is_space_public_eligible(node.is_local_only, combined_tags, combined_restrict);
+        let visibility = if !ctx.turn_input_confidential
+            && space_public
+            && is_pulse_public_eligible(&decision.pulse)
+        {
+            PulseVisibility::Public
+        } else {
+            PulseVisibility::LocalOnly
+        };
         ctx.pending_telemetry.push(PendingTelemetryUpdate {
             space_id: id,
             subtree_root: node.subtree_root,
             temporal_kind: node.temporal_kind,
             pulse: decision.pulse,
             macro_spread_q7,
+            visibility,
+            policy_tag: combined_tags,
+            restrict_mask: combined_restrict,
         });
 
         Ok(SingleSpaceExec {
@@ -1122,12 +1226,35 @@ fn seed_all_timeless_anchors(pager: &mut PageManager) {
     }
 }
 
+fn collect_active_input_taint(input: &KernelInput, port_limit: usize) -> (PolicyTag, u8) {
+    let mut tags = PolicyTag::NONE;
+    let mut restrict = 0u8;
+    let mut scan = input.scope.active_mask();
+    while scan != 0 {
+        let p = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        if p < port_limit {
+            tags = tags.union(input.observations[p].tags());
+            restrict = propagate_upward(restrict, input.observations[p].restrict_mask);
+        }
+    }
+    (tags, restrict)
+}
+
+fn input_has_confidential_observation(input: &KernelInput) -> bool {
+    let (tags, restrict) = collect_active_input_taint(input, MAX_PORTS);
+    tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY) || restrict_blocks_egress(restrict)
+}
+
 struct PendingTelemetryUpdate {
     space_id: SpaceId,
     subtree_root: SpaceId,
     temporal_kind: TemporalKind,
     pulse: BoundaryPulse,
     macro_spread_q7: u8,
+    visibility: PulseVisibility,
+    policy_tag: PolicyTag,
+    restrict_mask: u8,
 }
 
 struct SpaceRollbackSnapshot {
@@ -1147,6 +1274,7 @@ struct DomainStepCtx<'a, 'h> {
     hop_budget: &'a mut StepBudget,
     now_unix_sec: WallClockSec,
     turn_macro_epoch: LogicalEpoch,
+    turn_input_confidential: bool,
     pending_parent_epochs: Vec<(SpaceId, LogicalEpoch)>,
     protected_spaces: Vec<SpaceId>,
     unfolded: Vec<UnfoldedChildOutcome>,

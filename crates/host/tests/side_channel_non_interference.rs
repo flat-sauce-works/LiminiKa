@@ -1,0 +1,759 @@
+// name: crates/host/tests/side_channel_non_interference.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Adversarial non-interference and taint-propagation tests for `MapTelemetryIndex`,
+//! `DomainRuntime`, and `ObserverIndex` Tier-2 warm-pool partitioning.
+
+use liminika_host::{
+    AtlasBlueprint, DomainMapFilter, DomainRuntime, DomainStepRequest, EvaporationUnitSec,
+    ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource, MapTelemetryIndex, NoopStateStore,
+    ObserverChannel, ObserverIndex, PageLocator, PulseVisibility, SlotHookError, SlotHookErrorKind,
+    SpaceBlueprint, SpaceId, TelemetryPulseUpdate, TelemetryScope, WallClockSec,
+};
+use liminika_kernel::{
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+    PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology,
+    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use liminika_liminal::{
+    AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
+    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+};
+
+struct StaticTelemetrySource([u16; 2]);
+
+impl HostTelemetrySource for StaticTelemetrySource {
+    fn sample_q15(&self) -> [u16; 2] {
+        self.0
+    }
+
+    fn faults(&self) -> [bool; 2] {
+        [false, false]
+    }
+}
+
+fn default_bounds() -> [PhysicalBoundSpec; 2] {
+    [
+        PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
+        PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
+    ]
+}
+
+fn default_resonance() -> ResonancePolicy {
+    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+}
+
+fn make_portable_egress_view_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 4;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
+    topo.ports[3] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.recompute_masks();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.lane_count = 4;
+    topo.lanes[0] = LaneSpec::new(0b0011, 0b0011, 16, LANE_FLAG_BYPASS_OK);
+    topo.lanes[1] = LaneSpec::new(0b0111, 0b0010, 32, 0);
+    topo.lanes[2] = LaneSpec::new(0b0111, 0b0001, 30, 0);
+    topo.lanes[3] = LaneSpec::new(0b1111, 0b0010, 28, 0);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_secret_vault_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.recompute_masks();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.lane_count = 2;
+    topo.lanes[0] = LaneSpec::new(0b0011, 0b0001, 28, 0);
+    topo.lanes[1] = LaneSpec::new(0b0011, 0b0010, 24, 0);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_space(
+    name: &str,
+    is_local_only: bool,
+    topology: SpaceTopology,
+    sig_hint: u32,
+) -> SpaceBlueprint {
+    SpaceBlueprint {
+        name: name.to_string(),
+        parent: None,
+        parent_port: 0,
+        role_flags: 0,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only,
+        locality_sig_hint: sig_hint,
+        domain_tag: 0,
+        topology,
+        bound_specs: default_bounds(),
+        resonance: default_resonance(),
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode: None,
+    }
+}
+
+fn calm_portable_input(sig: u32) -> KernelInput {
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b0010, 0b0011, 0, 0);
+    inp.observations[0] = PortObservation {
+        locality_sig: sig,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_INTERIOR,
+        policy_tag: POLICY_TAG_PINNED_GUARD,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: Q7_MAX,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    inp.observations[1] = PortObservation {
+        locality_sig: sig,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_INTERIOR,
+        policy_tag: POLICY_TAG_UNTRUSTED_IN,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: 100,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    inp
+}
+
+fn secret_tension_input(sig: u32) -> KernelInput {
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b0001, 0b0011, 0, 0);
+    inp.observations[0] = PortObservation {
+        locality_sig: sig,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+        restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        conflict_q7: 110,
+        deficit_q7: 0,
+        confidence_q7: 120,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    inp.observations[1] = PortObservation {
+        locality_sig: sig,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_EXTERIOR,
+        policy_tag: POLICY_TAG_UNTRUSTED_IN,
+        restrict_mask: 0,
+        conflict_q7: 110,
+        deficit_q7: 0,
+        confidence_q7: 120,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+    inp
+}
+
+#[test]
+fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() {
+    let origin = WallClockSec::new(1_760_000_000);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_space(
+                "portable_egress_observer",
+                false,
+                make_portable_egress_view_topo(),
+                0x1122_3344,
+            ),
+            make_space(
+                "secret_local_vault",
+                true,
+                make_secret_vault_topo(),
+                0xDEAD_BEEF,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+
+    // World A (control): step portable observer without ever touching secret_local_vault.
+    let mut rt_control = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("control runtime");
+    let mut b_ctrl = StepBudget::new(8);
+    let out_control = rt_control
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b_ctrl,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("control step");
+
+    // World B (adversarial): aggressively step secret_local_vault with high tension first, then
+    // step portable observer calmly. Every bit of portable observer's pulse must stay identical.
+    let mut rt_adv = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("adversarial runtime");
+    let mut b_sec = StepBudget::new(8);
+    let sec_out = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &secret_tension_input(0xDEAD_BEEF),
+                query_sig: 0xDEAD_BEEF,
+                telemetry: &telemetry,
+                hop_budget: &mut b_sec,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("secret vault step");
+    assert!(
+        sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0,
+        "positive control: secret vault must emit active tension/spread signal"
+    );
+
+    let mut b_obs = StepBudget::new(8);
+    let out_adv = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b_obs,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("portable observer step");
+
+    assert_eq!(
+        out_adv.pulse, out_control.pulse,
+        "secret/local_only space activity leaked into portable PORT_ROLE_TOPOLOGY_VIEW pulse"
+    );
+    assert_eq!(
+        rt_adv.public_macro_epoch(),
+        rt_control.public_macro_epoch(),
+        "secret/local_only space step must never advance public_macro_epoch"
+    );
+    assert_eq!(
+        rt_adv.public_telemetry_snapshot(),
+        rt_control.public_telemetry_snapshot(),
+        "public live telemetry snapshot must remain bit-exact under secret activity"
+    );
+    assert_eq!(
+        rt_adv.prior_public_telemetry_snapshot(),
+        rt_control.prior_public_telemetry_snapshot(),
+        "public prior-epoch latch must remain bit-exact under secret activity"
+    );
+}
+
+#[test]
+fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
+    let origin = WallClockSec::new(1_760_000_000);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_space(
+                "portable_peer_a",
+                false,
+                make_portable_egress_view_topo(),
+                0x1111_2222,
+            ),
+            make_space(
+                "portable_peer_b",
+                false,
+                make_portable_egress_view_topo(),
+                0x3333_4444,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+
+    let mut rt_control = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("control runtime");
+    let mut b_ctrl = StepBudget::new(8);
+    let out_control = rt_control
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &calm_portable_input(0x3333_4444),
+                query_sig: 0x3333_4444,
+                telemetry: &telemetry,
+                hop_budget: &mut b_ctrl,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("control step");
+
+    // World B: portable_peer_a runs a turn carrying dynamic POLICY_TAG_SECRET + RESTRICT_NO_EGRESS.
+    let mut rt_adv = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("adversarial runtime");
+    let mut dyn_secret = calm_portable_input(0xCAFE_BABE);
+    dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    dyn_secret.observations[1].conflict_q7 = 100;
+    dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
+    dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
+
+    let mut b_dyn = StepBudget::new(8);
+    let dyn_out = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &dyn_secret,
+                query_sig: 0xCAFE_BABE,
+                telemetry: &telemetry,
+                hop_budget: &mut b_dyn,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("dynamic secret step");
+    assert!(
+        dyn_out.pulse.tension_q7 > 0 || dyn_out.pulse.ensemble_spread_q7 > 0,
+        "positive control: dynamic secret turn must emit active tension/spread signal"
+    );
+
+    let mut b_obs = StepBudget::new(8);
+    let out_adv = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &calm_portable_input(0x3333_4444),
+                query_sig: 0x3333_4444,
+                telemetry: &telemetry,
+                hop_budget: &mut b_obs,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("portable peer_b step");
+
+    assert_eq!(
+        out_adv.pulse, out_control.pulse,
+        "dynamic SECRET/NO_EGRESS turn leaked into peer portable PORT_ROLE_TOPOLOGY_VIEW pulse"
+    );
+    assert_eq!(
+        rt_adv.public_macro_epoch(),
+        rt_control.public_macro_epoch(),
+        "dynamic secret turn must not advance public_macro_epoch"
+    );
+}
+
+#[test]
+fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
+    let origin = WallClockSec::new(1_760_000_000);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_space(
+                "local_observer_with_egress",
+                true,
+                make_portable_egress_view_topo(),
+                0x1122_3344,
+            ),
+            make_space(
+                "secret_local_vault",
+                true,
+                make_secret_vault_topo(),
+                0xDEAD_BEEF,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    // Turn 1: secret_local_vault emits active tension.
+    let mut b1 = StepBudget::new(8);
+    let sec_out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &secret_tension_input(0xDEAD_BEEF),
+                query_sig: 0xDEAD_BEEF,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("secret step");
+    assert!(
+        sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0,
+        "positive control: secret vault must emit active tension/spread signal"
+    );
+
+    // Turn 2: local_observer_with_egress reads PORT_ROLE_TOPOLOGY_VIEW (port 2) + UNTRUSTED_IN
+    // (port 1) while requesting write to EGRESS_SINK (port 3). Because port 2 receives secret
+    // telemetry from local_latch, TAINTED_EGRESS_TRIAD and RESTRICT_NO_EGRESS must veto egress.
+    let mut egress_inp = calm_portable_input(0x1122_3344);
+    egress_inp.scope = ScopeFrame::new(0b0010, 0b0011, 0b1000, 0);
+    egress_inp.observations[3] = PortObservation {
+        locality_sig: 0x1122_3344,
+        pressure_q15: 0,
+        lacuna_code: LACUNA_CODE_INTERIOR,
+        policy_tag: POLICY_TAG_EGRESS_SINK,
+        restrict_mask: 0,
+        conflict_q7: 0,
+        deficit_q7: 0,
+        confidence_q7: Q7_MAX,
+        obs_flags: 0,
+        age_epochs: AgeEpochs::ZERO,
+        source_epoch_low16: EpochLow16::ZERO,
+    };
+
+    let mut b2 = StepBudget::new(8);
+    let out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &egress_inp,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("local observer egress step");
+
+    assert!(
+        out.decision.turn_taint_vetoed,
+        "SECRET taint carried via local PORT_ROLE_TOPOLOGY_VIEW must trigger TAINTED_EGRESS_TRIAD"
+    );
+    assert_ne!(
+        out.pulse.egress_blocked_mask, 0,
+        "RESTRICT_NO_EGRESS carried via local PORT_ROLE_TOPOLOGY_VIEW must block write egress"
+    );
+}
+
+#[test]
+fn observer_index_partitioned_tier2_blocks_confined_eviction_and_bounds_ram() {
+    // 1. Minimum warm_capacity = 2 with confined spaces: [0..1] public, [1..2] confined.
+    let mut idx = ObserverIndex::with_confined_spaces(8, 2, &[SpaceId(1), SpaceId(2)]);
+    assert_eq!(idx.public_warm_capacity(), 1);
+    assert_eq!(idx.confined_warm_capacity(), 1);
+    assert!(!idx.is_confined_space(SpaceId(0)));
+    assert!(idx.is_confined_space(SpaceId(1)));
+    assert!(idx.is_confined_space(SpaceId(2)));
+
+    let ch0 = ObserverChannel::new(0).unwrap();
+    let ch1 = ObserverChannel::new(1).unwrap();
+    let pub_space = SpaceId(0);
+    let sec_a = SpaceId(1);
+    let sec_b = SpaceId(2);
+
+    idx.record_observation(pub_space, ch0, LogicalEpoch::new(10));
+    idx.record_observation(pub_space, ch1, LogicalEpoch::new(20));
+    assert_eq!(
+        idx.channel_epoch(pub_space, ch0),
+        Some(LogicalEpoch::new(10))
+    );
+    assert_eq!(idx.public_warm_occupied_count(), 1);
+
+    // Flood confined partition so confined evictions happen repeatedly.
+    idx.record_observation(sec_a, ch0, LogicalEpoch::new(30));
+    idx.record_observation(sec_a, ch1, LogicalEpoch::new(40));
+    idx.record_observation(sec_b, ch0, LogicalEpoch::new(50));
+    idx.record_observation(sec_b, ch1, LogicalEpoch::new(60));
+    assert_eq!(idx.confined_warm_evictions(), 1);
+    assert_eq!(idx.public_warm_evictions(), 0);
+    assert_eq!(idx.public_warm_occupied_count(), 1);
+
+    // Public space's Tier-2 slot & exact per-channel epoch remain 100% intact.
+    assert_eq!(
+        idx.channel_epoch(pub_space, ch0),
+        Some(LogicalEpoch::new(10)),
+        "confined multi-observer churn must never evict a public space's Tier-2 warm slot"
+    );
+    assert_eq!(
+        idx.channel_epoch(pub_space, ch1),
+        Some(LogicalEpoch::new(20))
+    );
+
+    // 2. Boundary warm_capacity = 1: public keeps 1 slot, confined degrades cleanly to Tier-1.
+    let mut tiny = ObserverIndex::with_confined_spaces(4, 1, &[SpaceId(1)]);
+    assert_eq!(tiny.public_warm_capacity(), 1);
+    assert_eq!(tiny.confined_warm_capacity(), 0);
+    tiny.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
+    tiny.record_observation(SpaceId(0), ch1, LogicalEpoch::new(20));
+    tiny.record_observation(SpaceId(1), ch0, LogicalEpoch::new(90));
+    tiny.record_observation(SpaceId(1), ch1, LogicalEpoch::new(95));
+    assert_eq!(
+        tiny.channel_epoch(SpaceId(0), ch0),
+        Some(LogicalEpoch::new(10))
+    );
+    assert_eq!(
+        tiny.channel_epoch(SpaceId(1), ch0),
+        Some(LogicalEpoch::new(95))
+    );
+    assert_eq!(tiny.public_warm_evictions(), 0);
+
+    // 3. 4,096-space partitioned RAM footprint stays within the ~97-115 KiB budget (+512 B bitmap).
+    let big_256 = ObserverIndex::with_confined_spaces(4_096, 256, &[SpaceId(4_095)]);
+    assert_eq!(big_256.public_warm_capacity(), 192);
+    assert_eq!(big_256.confined_warm_capacity(), 64);
+    assert_eq!(big_256.estimated_ram_bytes(), 99_328 + 512);
+
+    let big_512 = ObserverIndex::with_confined_spaces(4_096, 512, &[SpaceId(4_095)]);
+    assert_eq!(big_512.public_warm_capacity(), 384);
+    assert_eq!(big_512.confined_warm_capacity(), 128);
+    assert_eq!(big_512.estimated_ram_bytes(), 116_736 + 512);
+}
+
+#[test]
+fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
+    struct FailSlotHook(ExecutorSlotId);
+    impl ExecutorSlotHook for FailSlotHook {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if slot == self.0 {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Unavailable,
+                    space_id,
+                    slot,
+                    "injected rollback failure",
+                ));
+            }
+            Ok(())
+        }
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let mut pub_space = make_space(
+        "portable_hub",
+        false,
+        make_portable_egress_view_topo(),
+        0x1122_3344,
+    );
+    pub_space.executor_slot = Some(ExecutorSlotId(1));
+
+    let sec_space = make_space("secret_vault", true, make_secret_vault_topo(), 0xDEAD_BEEF);
+
+    let bp = AtlasBlueprint {
+        spaces: vec![pub_space, sec_space],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    // Verify DomainRuntime wired ObserverIndex::for_atlas partitioning.
+    assert!(!rt.observer_index().is_confined_space(SpaceId(0)));
+    assert!(rt.observer_index().is_confined_space(SpaceId(1)));
+    assert_eq!(rt.observer_index().public_warm_capacity(), 192);
+    assert_eq!(rt.observer_index().confined_warm_capacity(), 64);
+
+    // PublicOnly Mermaid hides secret_vault while LocalInclusive includes it.
+    let m_pub_static = rt
+        .render_static_domain_map_mermaid_scoped(DomainMapFilter::All, TelemetryScope::PublicOnly);
+    let m_loc_static = rt.render_static_domain_map_mermaid_scoped(
+        DomainMapFilter::All,
+        TelemetryScope::LocalInclusive,
+    );
+    assert!(m_pub_static.contains("portable_hub"));
+    assert!(!m_pub_static.contains("secret_vault"));
+    assert!(m_loc_static.contains("secret_vault"));
+
+    // Step public once, then fail on second turn -> public_macro_epoch & latches roll back cleanly.
+    let mut b1 = StepBudget::new(8);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("turn 1");
+    let pub_ep_before = rt.public_macro_epoch();
+    let pub_snap_before = *rt.public_telemetry_snapshot();
+    let pub_prior_before = *rt.prior_public_telemetry_snapshot();
+    assert_eq!(pub_ep_before, LogicalEpoch::new(1));
+
+    let mut fail_hook = FailSlotHook(ExecutorSlotId(1));
+    let mut b2 = StepBudget::new(8);
+    let err = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(10),
+            },
+            Some(&mut fail_hook),
+        )
+        .expect_err("injected hook error must fail turn");
+    let _ = err;
+
+    assert_eq!(rt.public_macro_epoch(), pub_ep_before);
+    assert_eq!(*rt.public_telemetry_snapshot(), pub_snap_before);
+    assert_eq!(*rt.prior_public_telemetry_snapshot(), pub_prior_before);
+
+    // PublicOnly live Mermaid must also redact dynamically confidential pulse badges.
+    let mut dyn_secret = calm_portable_input(0x1122_3344);
+    dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    dyn_secret.observations[1].conflict_q7 = 100;
+    dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
+    dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
+    let mut b3 = StepBudget::new(8);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &dyn_secret,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b3,
+                now_unix_sec: origin.saturating_add_sec(20),
+            },
+            None,
+        )
+        .expect("dynamic secret step");
+    let m_pub_live =
+        rt.render_live_domain_map_mermaid_scoped(DomainMapFilter::All, TelemetryScope::PublicOnly);
+    assert!(!m_pub_live.contains("secret_vault"));
+    assert!(
+        !m_pub_live.contains("T:"),
+        "PublicOnly live Mermaid must not display tension badges from dynamic secret pulses"
+    );
+}
+
+#[test]
+fn frozen_peak_secret_peer_propagates_taint_into_local_topology_view() {
+    let mut idx = MapTelemetryIndex::new(4);
+    let root = SpaceId(0);
+    let non_secret_peer = SpaceId(1);
+    let secret_frozen_peer = SpaceId(2);
+    let local_observer = SpaceId(3);
+
+    // Non-secret peer emits tension only (frozen_delta = 0).
+    let mut p_pub = liminika_liminal::BoundaryPulse::zeroed();
+    p_pub.epoch_id = LogicalEpoch::new(1);
+    p_pub.tension_q7 = 32;
+    p_pub.tension_kind = liminika_liminal::TENSION_KIND_TEMPORAL_TIMELESS;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: non_secret_peer,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_pub,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    // Secret peer emits zero tension but huge parent_delta_epochs (contributes to pressure_q15).
+    let mut p_sec = liminika_liminal::BoundaryPulse::zeroed();
+    p_sec.epoch_id = LogicalEpoch::new(1);
+    p_sec.parent_delta_epochs = 40;
+    p_sec.active_tag_mask = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    p_sec.taint_restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: secret_frozen_peer,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_sec,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::LocalOnly,
+        policy_tag: PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+    });
+    idx.commit_epoch(LogicalEpoch::new(1));
+
+    // Public view sees only non_secret_peer (pressure from tension=32*256=8192, zero secret taint).
+    let pub_obs = idx.project_topology_view_observation(local_observer, TelemetryScope::PublicOnly);
+    assert_eq!(pub_obs.pressure_q15, 32 * 256);
+    assert_eq!(pub_obs.policy_tag & POLICY_TAG_SECRET, 0);
+    assert_eq!(pub_obs.restrict_mask & RESTRICT_NO_EGRESS, 0);
+
+    // Local view incorporates secret_frozen_peer's delta into pressure_q15 AND inherits its taint.
+    let loc_obs =
+        idx.project_topology_view_observation(local_observer, TelemetryScope::LocalInclusive);
+    assert_eq!(loc_obs.pressure_q15, 40 * 512);
+    assert_ne!(loc_obs.policy_tag & POLICY_TAG_SECRET, 0);
+    assert_ne!(loc_obs.restrict_mask & RESTRICT_NO_EGRESS, 0);
+}
