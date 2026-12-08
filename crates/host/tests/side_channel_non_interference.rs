@@ -5,10 +5,11 @@
 //! `DomainRuntime`, and `ObserverIndex` Tier-2 warm-pool partitioning.
 
 use liminika_host::{
-    AtlasBlueprint, DomainMapFilter, DomainRuntime, DomainStepRequest, EvaporationUnitSec,
-    ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource, MapTelemetryIndex, NoopStateStore,
-    ObserverChannel, ObserverIndex, PageLocator, PulseVisibility, SlotHookError, SlotHookErrorKind,
-    SpaceBlueprint, SpaceId, TelemetryPulseUpdate, TelemetryScope, WallClockSec,
+    AtlasBlueprint, AxisId, AxisReading, BrokerDomain, DomainId, DomainMapFilter, DomainRuntime,
+    DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource,
+    MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator,
+    PulseVisibility, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
+    TelemetryPulseUpdate, TelemetryScope, WallClockSec,
 };
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
@@ -756,4 +757,265 @@ fn frozen_peak_secret_peer_propagates_taint_into_local_topology_view() {
     assert_eq!(loc_obs.pressure_q15, 40 * 512);
     assert_ne!(loc_obs.policy_tag & POLICY_TAG_SECRET, 0);
     assert_ne!(loc_obs.restrict_mask & RESTRICT_NO_EGRESS, 0);
+}
+
+#[test]
+fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_headroom() {
+    struct InertDomain {
+        id: DomainId,
+        space: SpaceId,
+        mask: u8,
+    }
+    impl BrokerDomain for InertDomain {
+        fn domain_id(&self) -> DomainId {
+            self.id
+        }
+        fn space_id(&self) -> SpaceId {
+            self.space
+        }
+        fn axis_mask(&self) -> u8 {
+            self.mask
+        }
+        fn current_tier(&self) -> OffloadTier {
+            OffloadTier::Tier0
+        }
+        fn is_focused(&self) -> bool {
+            true
+        }
+        fn is_sleeping(&self) -> bool {
+            false
+        }
+        fn reclaim_one(&mut self, _axis: AxisId) -> ReclaimResult {
+            ReclaimResult::AlreadyAtFloor
+        }
+        fn sleep_domain(&mut self) -> bool {
+            false
+        }
+        fn restore_one(&mut self, _axis: AxisId) -> bool {
+            false
+        }
+    }
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_space(
+                "portable_hub",
+                false,
+                make_portable_egress_view_topo(),
+                0x1122_3344,
+            ),
+            make_space(
+                "portable_peer",
+                false,
+                make_portable_egress_view_topo(),
+                0x5566_7788,
+            ),
+            make_space(
+                "secret_local_vault",
+                true,
+                make_secret_vault_topo(),
+                0xDEAD_BEEF,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+    let axis0 = AxisId::new(0).unwrap();
+    let axis1 = AxisId::new(1).unwrap();
+    let axis2 = AxisId::new(2).unwrap();
+    let axis_readings = [
+        AxisReading::new(axis0, 16, false),
+        AxisReading::new(axis1, 96, false),
+        AxisReading::new(axis2, 120, false),
+    ];
+
+    // World A (control): portable hub step + broker axis tick only.
+    let mut rt_control = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("control runtime");
+    assert_eq!(rt_control.public_whole_view().tightest_axis(), None);
+    let mut b_ctrl = StepBudget::new(8);
+    let _ = rt_control
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b_ctrl,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("control public step");
+    let mut dom_ctrl = [InertDomain {
+        id: DomainId(1),
+        space: SpaceId(0),
+        mask: axis0.bit() | axis1.bit(),
+    }];
+    let _ = rt_control.arbitrate_resources(&axis_readings, &mut dom_ctrl);
+
+    // World B (adversarial): identical public hub step + identical broker tick, PLUS aggressive
+    // secret vault activity at a later wall clock AND a dynamic-secret turn on portable_peer.
+    let mut rt_adv = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("adversarial runtime");
+    let mut b_sec = StepBudget::new(8);
+    let sec_out = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &secret_tension_input(0xDEAD_BEEF),
+                query_sig: 0xDEAD_BEEF,
+                telemetry: &telemetry,
+                hop_budget: &mut b_sec,
+                now_unix_sec: origin.saturating_add_sec(500),
+            },
+            None,
+        )
+        .expect("secret vault step");
+    assert!(sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0);
+
+    let mut dyn_secret = calm_portable_input(0x5566_7788);
+    dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    dyn_secret.observations[1].conflict_q7 = 100;
+    dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
+    dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
+    let mut b_dyn = StepBudget::new(8);
+    let _ = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &dyn_secret,
+                query_sig: 0x5566_7788,
+                telemetry: &telemetry,
+                hop_budget: &mut b_dyn,
+                now_unix_sec: origin.saturating_add_sec(510),
+            },
+            None,
+        )
+        .expect("dynamic secret peer step");
+
+    let mut b_pub = StepBudget::new(8);
+    let _ = rt_adv
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_portable_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b_pub,
+                now_unix_sec: origin.saturating_add_sec(520),
+            },
+            None,
+        )
+        .expect("adversarial public step");
+    let mut dom_adv = [InertDomain {
+        id: DomainId(1),
+        space: SpaceId(0),
+        mask: axis0.bit() | axis1.bit(),
+    }];
+    let _ = rt_adv.arbitrate_resources(&axis_readings, &mut dom_adv);
+
+    // Positive control: LocalInclusive whole view sees secret_local_vault, local epoch, clock,
+    // and physical axis headroom.
+    let loc_adv = rt_adv.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(loc_adv.visible_space_count(), 3);
+    assert_eq!(loc_adv.space_name(SpaceId(2)), Some("secret_local_vault"));
+    assert_eq!(
+        loc_adv.space_worldline(SpaceId(2)).unwrap().local_epoch,
+        LogicalEpoch::new(1)
+    );
+    assert!(loc_adv.space_pulse(SpaceId(2)).is_some());
+    assert!(loc_adv.physical_clock().is_some());
+    assert_eq!(loc_adv.effective_macro_epoch(), LogicalEpoch::new(3));
+    assert_eq!(
+        loc_adv.space_last_active_macro_epoch(SpaceId(0)),
+        Some(LogicalEpoch::new(3))
+    );
+    let loc_mermaid = loc_adv.render_live_mermaid_with_axes(DomainMapFilter::All);
+    assert!(loc_mermaid.contains("secret_local_vault"));
+    assert!(loc_mermaid.contains("PhysicalAxes"));
+    assert!(loc_mermaid.contains("Axis 0"));
+
+    // PublicOnly whole view must have ZERO leakage of secret_local_vault, global macro_epoch,
+    // wall-clock high-water, or dynamic-secret pulses, while surfacing shared physical headroom.
+    let pub_ctrl = rt_control.public_whole_view();
+    let pub_adv = rt_adv.public_whole_view();
+    assert_eq!(pub_adv.scope(), TelemetryScope::PublicOnly);
+    assert_eq!(
+        pub_adv.effective_macro_epoch(),
+        pub_ctrl.effective_macro_epoch()
+    );
+    assert_eq!(pub_adv.physical_clock(), None);
+    assert_eq!(pub_adv.live_telemetry(), pub_ctrl.live_telemetry());
+    assert_eq!(pub_adv.prior_telemetry(), pub_ctrl.prior_telemetry());
+    assert_eq!(pub_adv.warm_pool_stats(), pub_ctrl.warm_pool_stats());
+    assert_eq!(pub_adv.visible_space_count(), 2);
+    assert_eq!(
+        pub_adv.filter_spaces(DomainMapFilter::All),
+        vec![SpaceId(0), SpaceId(1)]
+    );
+    assert_eq!(pub_adv.space_name(SpaceId(2)), None);
+    assert_eq!(pub_adv.space_node(SpaceId(2)), None);
+    assert_eq!(pub_adv.space_pulse(SpaceId(2)), None);
+    assert_eq!(pub_adv.space_worldline(SpaceId(2)), None);
+    assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(0)), None);
+    assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(2)), None);
+    // Dynamic secret turn on portable_peer (SpaceId(1)) must also be redacted from PublicOnly pulse.
+    assert_eq!(pub_adv.space_pulse(SpaceId(1)), None);
+    assert_eq!(
+        pub_adv.space_pulse(SpaceId(0)),
+        pub_ctrl.space_pulse(SpaceId(0))
+    );
+    assert_eq!(
+        pub_adv.space_worldline(SpaceId(0)),
+        pub_ctrl.space_worldline(SpaceId(0))
+    );
+
+    // Shared anonymous physical axis telemetry is identical and surfaces tightest axis per mask.
+    assert_eq!(pub_adv.axis_telemetry(), pub_ctrl.axis_telemetry());
+    assert_eq!(pub_adv.tightest_axis(), Some(axis0));
+    assert_eq!(
+        pub_adv.tightest_axis_for_mask(axis0.bit() | axis1.bit()),
+        Some(axis0)
+    );
+    assert_eq!(
+        pub_adv.tightest_axis_for_mask(axis1.bit() | axis2.bit()),
+        Some(axis1)
+    );
+
+    let pub_mermaid_root_ctrl =
+        pub_ctrl.render_live_mermaid_with_axes(DomainMapFilter::Subtree(SpaceId(0)));
+    let pub_mermaid_root_adv =
+        pub_adv.render_live_mermaid_with_axes(DomainMapFilter::Subtree(SpaceId(0)));
+    assert_eq!(
+        pub_mermaid_root_adv, pub_mermaid_root_ctrl,
+        "PublicOnly live Mermaid + PhysicalAxes for portable_hub must stay byte-exact under secret activity"
+    );
+
+    let pub_mermaid = pub_adv.render_live_mermaid_with_axes(DomainMapFilter::All);
+    assert!(pub_mermaid.contains("portable_hub"));
+    assert!(pub_mermaid.contains("PhysicalAxes"));
+    assert!(pub_mermaid.contains("Axis 0 [PRESSURE TIGHTEST, hr=16/128"));
+    assert!(!pub_mermaid.contains("secret_local_vault"));
+    let peer_line = pub_mermaid
+        .lines()
+        .find(|line| line.contains("S1[\"portable_peer"))
+        .expect("portable_peer node present in PublicOnly Mermaid");
+    assert!(
+        !peer_line.contains("T:") && !peer_line.contains("spr="),
+        "PublicOnly live Mermaid must redact tension/spread badges from dynamic secret pulse: {peer_line}"
+    );
 }

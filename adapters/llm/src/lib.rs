@@ -61,8 +61,9 @@ pub use self::pooling::*;
 pub use self::prebake::*;
 #[cfg(feature = "runtime")]
 pub use self::runtime_bridge::{
-    GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
-    MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
+    LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
+    MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
     RuntimeBridgeError, SlotMatchConfig,
 };
 pub use self::simhash::*;
@@ -95,21 +96,23 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::runtime_bridge::{
-        GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot, LlmSlotCache, LlmSlotStats,
-        MAX_FOCUS_FLOOR_SLOTS, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
+        LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
+        MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
         RuntimeBridgeError, SlotMatchConfig,
     };
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     pub use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
     #[cfg(feature = "runtime")]
     pub use liminika_host::{
-        AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerDomain, BrokerPolicy,
-        DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
-        DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
-        HostTelemetrySource, MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator,
-        PageManager, PersistenceMode, PulseVisibility, ResourceBroker, SlotHookError,
-        SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, TelemetryScope, TopologyAtlas,
-        WallClockSec,
+        AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, AxisTelemetryEntry,
+        AxisTelemetrySnapshot, BrokerDomain, BrokerPolicy, DomainId, DomainMapFilter,
+        DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest, DomainWholeView,
+        EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks, HostTelemetrySource,
+        MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator, PageManager,
+        PersistenceMode, PulseVisibility, ResourceBroker, SlotHookError, SlotHookErrorKind,
+        SpaceBlueprint, SpaceId, SpaceStateStore, TelemetryScope, TopologyAtlas, WallClockSec,
+        WarmPoolViewStats,
     };
     pub use liminika_kernel::StepBudget;
     pub use liminika_liminal::LogicalEpoch;

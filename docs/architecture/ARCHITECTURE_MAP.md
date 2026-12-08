@@ -12,13 +12,13 @@ flowchart TD
     Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 4664 prod LOC)"]
     Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2367 prod LOC)"]
     Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 1909 prod LOC)"]
-    Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 6746 prod LOC)"]
+    Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 7401 prod LOC)"]
     Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 4393 prod LOC)"]
     Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 917 prod LOC)"]
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 ext deps, 2584 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Official Minimal Adapters)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6838 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6986 prod LOC)"]
   end
   Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 4263 prod LOC)"]
   Lv1 --> Lv0
@@ -54,10 +54,10 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.1 | `liminika-kernel` | `crates/kernel` | 4664 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | Lv.2 | `liminika-core` | `crates/core` | 2367 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | Lv.3 Spec | `liminika-spec` | `crates/spec` | 1909 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Core Runtime (`crates/`) | Lv.3 Host | `liminika-host` | `crates/host` | 6746 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Core Runtime (`crates/`) | Lv.3 Host | `liminika-host` | `crates/host` | 7401 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 4393 | 5 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 917 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2584 | 0 | `std`, `audited FFI unsafe`, `0 float` |
-| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6838 | 0 | `std`, `0 unsafe` |
+| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6986 | 0 | `std`, `0 unsafe` |
 | Tooling | Tooling | `xtask` | `xtask` | 4263 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **10 crates** | — | **36804** | — | Unidirectional 2-tier DAG verified |
+| **Total** | — | **10 crates** | — | **37607** | — | Unidirectional 2-tier DAG verified |

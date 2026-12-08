@@ -1,0 +1,326 @@
+// name: crates/host/src/whole_view.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Visibility-scoped, zero-copy read-only whole-view projection ([`DomainWholeView`]) unifying
+//! structural topology, temporal/tension telemetry, worldline headers, and physical resource axis
+//! headroom under one single source of truth owned by [`crate::DomainRuntime`].
+//!
+//! Security boundary:
+//! - Inner runtime references remain strictly private so callers holding a
+//!   [`TelemetryScope::PublicOnly`] view have zero escape hatch to read raw [`ObserverIndex`],
+//!   [`TopologyAtlas`], [`DynamicSpaceTable`], or local-plane telemetry for confined spaces.
+//! - Shared physical resource headroom ([`AxisTelemetrySnapshot`]) carries only anonymous
+//!   `AxisId(0..8)` headroom and hysteresis counters (never space names, focus flags, or eviction
+//!   identities), so both visibility scopes may inspect physical axis headroom safely.
+
+use liminika_liminal::{BoundaryPulse, LogicalEpoch, Q7_UNIT};
+
+use crate::atlas::{DynamicSpaceTable, SpaceId, SpaceNode, TopologyAtlas};
+use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
+use crate::clock::HostPhysicalClock;
+use crate::domain_map::{
+    DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
+    is_pulse_public_eligible, is_space_public_eligible, render_live_domain_map_mermaid_scoped,
+    render_static_domain_map_mermaid_scoped,
+};
+use crate::observer_index::{ObserverIndex, SpaceWorldlineHeader};
+
+/// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
+///
+/// Under [`TelemetryScope::PublicOnly`], every counter reflects strictly the isolated public
+/// warm-pool partition (`[0..public_warm_cap]`), guaranteeing invariance under confined churn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmPoolViewStats {
+    /// Available Tier-2 warm-pool slots visible in this scope.
+    pub capacity: usize,
+    /// Currently occupied Tier-2 warm-pool slots visible in this scope.
+    pub occupied: usize,
+    /// Cumulative Tier-2 warm-pool reuse evictions visible in this scope.
+    pub evictions: u64,
+}
+
+/// Zero-copy, visibility-enforced read-only whole-view projection over [`crate::DomainRuntime`].
+///
+/// Composes structural topology, prior/live domain telemetry, worldline headers, and anonymous
+/// physical axis headroom without allocating or exposing unfiltered references.
+#[derive(Debug, Clone, Copy)]
+pub struct DomainWholeView<'a> {
+    scope: TelemetryScope,
+    atlas: &'a TopologyAtlas,
+    dynamic: &'a DynamicSpaceTable,
+    observer_index: &'a ObserverIndex,
+    telemetry_index: &'a MapTelemetryIndex,
+    axis_telemetry: &'a AxisTelemetrySnapshot,
+    macro_epoch: LogicalEpoch,
+    physical_clock: HostPhysicalClock,
+}
+
+pub(crate) struct WholeViewSources<'a> {
+    pub(crate) atlas: &'a TopologyAtlas,
+    pub(crate) dynamic: &'a DynamicSpaceTable,
+    pub(crate) observer_index: &'a ObserverIndex,
+    pub(crate) telemetry_index: &'a MapTelemetryIndex,
+    pub(crate) axis_telemetry: &'a AxisTelemetrySnapshot,
+    pub(crate) macro_epoch: LogicalEpoch,
+    pub(crate) physical_clock: HostPhysicalClock,
+}
+
+impl<'a> DomainWholeView<'a> {
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn new(scope: TelemetryScope, src: WholeViewSources<'a>) -> Self {
+        Self {
+            scope,
+            atlas: src.atlas,
+            dynamic: src.dynamic,
+            observer_index: src.observer_index,
+            telemetry_index: src.telemetry_index,
+            axis_telemetry: src.axis_telemetry,
+            macro_epoch: src.macro_epoch,
+            physical_clock: src.physical_clock,
+        }
+    }
+
+    /// Returns the visibility partition enforced by this projection.
+    #[inline(always)]
+    #[must_use]
+    pub const fn scope(&self) -> TelemetryScope {
+        self.scope
+    }
+
+    /// Returns the completed macro epoch visible in this scope (`public_macro_epoch` under
+    /// [`TelemetryScope::PublicOnly`]; global `macro_epoch` under
+    /// [`TelemetryScope::LocalInclusive`]).
+    #[inline(always)]
+    #[must_use]
+    pub const fn effective_macro_epoch(&self) -> LogicalEpoch {
+        match self.scope {
+            TelemetryScope::PublicOnly => self.telemetry_index.public_macro_epoch(),
+            TelemetryScope::LocalInclusive => self.macro_epoch,
+        }
+    }
+
+    /// Returns the host-global [`HostPhysicalClock`] strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] so
+    /// confidential wall-clock high-water advances cannot leak to portable observers).
+    #[inline(always)]
+    #[must_use]
+    pub const fn physical_clock(&self) -> Option<HostPhysicalClock> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.physical_clock),
+        }
+    }
+
+    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for [`Self::scope`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn live_telemetry(&self) -> &'a MapTelemetrySnapshot {
+        self.telemetry_index.live_snapshot(self.scope)
+    }
+
+    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for
+    /// [`Self::scope`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_telemetry(&self) -> &'a MapTelemetrySnapshot {
+        self.telemetry_index.prior_epoch_snapshot(self.scope)
+    }
+
+    /// Borrows the shared anonymous physical axis headroom snapshot (`AxisId(0..8)`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn axis_telemetry(&self) -> &'a AxisTelemetrySnapshot {
+        self.axis_telemetry
+    }
+
+    /// Returns the globally tightest observed anonymous [`AxisId`] (`None` before first broker
+    /// arbitration tick).
+    #[inline(always)]
+    #[must_use]
+    pub const fn tightest_axis(&self) -> Option<AxisId> {
+        self.axis_telemetry.tightest_axis
+    }
+
+    /// Returns the tightest observed anonymous [`AxisId`] among the axes selected by `axis_mask`
+    /// in `O(1)` (`None` when no axis in `axis_mask` has been observed yet).
+    #[inline(always)]
+    #[must_use]
+    pub const fn tightest_axis_for_mask(&self, axis_mask: u8) -> Option<AxisId> {
+        self.axis_telemetry.tightest_axis_for_mask(axis_mask)
+    }
+
+    /// Returns visibility-partitioned Tier-2 warm-pool statistics (`PublicOnly` exposes strictly
+    /// the public partition, invariant under confined multi-observer churn).
+    #[must_use]
+    pub fn warm_pool_stats(&self) -> WarmPoolViewStats {
+        match self.scope {
+            TelemetryScope::PublicOnly => WarmPoolViewStats {
+                capacity: self.observer_index.public_warm_capacity(),
+                occupied: self.observer_index.public_warm_occupied_count(),
+                evictions: self.observer_index.public_warm_evictions(),
+            },
+            TelemetryScope::LocalInclusive => WarmPoolViewStats {
+                capacity: self.observer_index.warm_capacity(),
+                occupied: self.observer_index.warm_occupied_count(),
+                evictions: self.observer_index.warm_evictions(),
+            },
+        }
+    }
+
+    /// Returns `true` when `id` exists in the atlas and is authorized for [`Self::scope`].
+    #[inline]
+    #[must_use]
+    pub fn is_space_visible(&self, id: SpaceId) -> bool {
+        let Some(node) = self.atlas.node(id) else {
+            return false;
+        };
+        match self.scope {
+            TelemetryScope::LocalInclusive => true,
+            TelemetryScope::PublicOnly => is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            ),
+        }
+    }
+
+    /// Returns the count of spaces visible under [`Self::scope`] (never leaks confined space
+    /// counts under [`TelemetryScope::PublicOnly`]).
+    #[must_use]
+    pub fn visible_space_count(&self) -> usize {
+        match self.scope {
+            TelemetryScope::LocalInclusive => self.atlas.len(),
+            TelemetryScope::PublicOnly => (0..self.atlas.len())
+                .filter(|&i| self.is_space_visible(SpaceId(i as u32)))
+                .count(),
+        }
+    }
+
+    /// Selects space identifiers matching `filter` strictly within [`Self::scope`] (`O(K)`).
+    #[must_use]
+    pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
+        self.atlas.filter_spaces_scoped(filter, self.scope)
+    }
+
+    /// Borrows the registered name of `id` when visible in [`Self::scope`] (`None` for confined
+    /// spaces under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_name(&self, id: SpaceId) -> Option<&'a str> {
+        if self.is_space_visible(id) {
+            self.atlas.name(id)
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the immutable [`SpaceNode`] metadata of `id` when visible in [`Self::scope`]
+    /// (`None` for confined spaces under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_node(&self, id: SpaceId) -> Option<&'a SpaceNode> {
+        if self.is_space_visible(id) {
+            self.atlas.node(id)
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the latest [`BoundaryPulse`] of `id` when both the space and pulse satisfy
+    /// [`Self::scope`] (`None` for confined spaces or dynamically confidential pulses under
+    /// [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_pulse(&self, id: SpaceId) -> Option<&'a BoundaryPulse> {
+        if !self.is_space_visible(id) {
+            return None;
+        }
+        self.dynamic
+            .pulse(id)
+            .filter(|p| self.scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p))
+    }
+
+    /// Returns a copy of the Tier-1 [`SpaceWorldlineHeader`] for `id` when `id` is visible in
+    /// [`Self::scope`] (`None` for confined spaces under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_worldline(&self, id: SpaceId) -> Option<SpaceWorldlineHeader> {
+        if !self.is_space_visible(id) {
+            return None;
+        }
+        self.observer_index.header(id).copied()
+    }
+
+    /// Returns the global last-active macro epoch for `id` strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] so global
+    /// epoch advances from confidential turns never leak).
+    #[inline]
+    #[must_use]
+    pub fn space_last_active_macro_epoch(&self, id: SpaceId) -> Option<LogicalEpoch> {
+        if self.scope != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
+            return None;
+        }
+        Some(self.observer_index.last_active_macro_epoch(id))
+    }
+
+    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` honoring [`Self::scope`].
+    #[must_use]
+    pub fn render_static_mermaid(&self, filter: DomainMapFilter) -> String {
+        render_static_domain_map_mermaid_scoped(self.atlas, filter, self.scope)
+    }
+
+    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` honoring
+    /// [`Self::scope`].
+    #[must_use]
+    pub fn render_live_mermaid(&self, filter: DomainMapFilter) -> String {
+        render_live_domain_map_mermaid_scoped(
+            self.atlas,
+            self.dynamic,
+            self.observer_index,
+            filter,
+            self.scope,
+        )
+    }
+
+    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` honoring
+    /// [`Self::scope`], appending a non-secret anonymous physical-axis headroom subgraph whenever
+    /// at least one broker axis has been observed.
+    #[must_use]
+    pub fn render_live_mermaid_with_axes(&self, filter: DomainMapFilter) -> String {
+        let mut out = self.render_live_mermaid(filter);
+        if self.axis_telemetry.observed_mask == 0 {
+            return out;
+        }
+        out.push_str("  subgraph PhysicalAxes[\"Physical Resource Axes\"]\n");
+        for idx in 0..MAX_BROKER_AXES {
+            if ((self.axis_telemetry.observed_mask >> idx) & 1) == 0 {
+                continue;
+            }
+            let entry = self.axis_telemetry.axes[idx];
+            let status = if entry.wall_or_fault {
+                "WALL_OR_FAULT"
+            } else if entry.under_pressure {
+                "PRESSURE"
+            } else {
+                "CALM"
+            };
+            let hold = if entry.under_pressure {
+                format!("p_hold={}", entry.pressure_hold.raw())
+            } else {
+                format!("c_hold={}", entry.calm_hold.raw())
+            };
+            let tight = if self.axis_telemetry.tightest_axis.map(AxisId::index) == Some(idx) {
+                " TIGHTEST"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "    AX{idx}[\"Axis {idx} [{status}{tight}, hr={}/{Q7_UNIT}, {hold}]\"]\n",
+                entry.headroom_q7
+            ));
+        }
+        out.push_str("  end\n");
+        out
+    }
+}

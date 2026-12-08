@@ -43,7 +43,9 @@ use liminika_liminal::{
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
-use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
+use crate::broker::{
+    AxisReading, AxisTelemetrySnapshot, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker,
+};
 use crate::clock::{
     AbsenceClockMode, EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec,
 };
@@ -64,6 +66,7 @@ use crate::state_store::{
     DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
 };
 use crate::telemetry::HostTelemetrySource;
+use crate::whole_view::{DomainWholeView, WholeViewSources};
 
 /// Borrowed request packet for one [`DomainRuntime::step_domain`] execution turn.
 pub struct DomainStepRequest<'a> {
@@ -626,6 +629,39 @@ impl DomainRuntime {
     #[must_use]
     pub fn broker_mut(&mut self) -> &mut ResourceBroker {
         &mut self.broker
+    }
+
+    /// Borrows the latched anonymous physical axis headroom snapshot (`AxisId(0..8)`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn axis_telemetry_snapshot(&self) -> &AxisTelemetrySnapshot {
+        self.broker.telemetry_snapshot()
+    }
+
+    /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
+    /// topology, temporal/tension telemetry, worldline headers, and physical axis headroom.
+    #[inline(always)]
+    #[must_use]
+    pub fn whole_view(&self, scope: TelemetryScope) -> DomainWholeView<'_> {
+        DomainWholeView::new(
+            scope,
+            WholeViewSources {
+                atlas: self.pager.atlas(),
+                dynamic: self.pager.dynamic(),
+                observer_index: &self.observer_index,
+                telemetry_index: &self.telemetry_index,
+                axis_telemetry: self.broker.telemetry_snapshot(),
+                macro_epoch: self.macro_epoch,
+                physical_clock: self.physical_clock,
+            },
+        )
+    }
+
+    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`DomainWholeView`].
+    #[inline(always)]
+    #[must_use]
+    pub fn public_whole_view(&self) -> DomainWholeView<'_> {
+        self.whole_view(TelemetryScope::PublicOnly)
     }
 
     fn resolve_temporal_local_epoch(

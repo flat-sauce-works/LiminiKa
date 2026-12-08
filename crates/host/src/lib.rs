@@ -22,6 +22,8 @@
 //!   and two-mode escaped Mermaid view projection.
 //! - [`runtime`]: Single authoritative [`DomainRuntime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
+//! - [`whole_view`]: Visibility-scoped, zero-copy read-only whole-view projection
+//!   ([`DomainWholeView`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -46,6 +48,8 @@ pub mod runtime;
 pub mod state_store;
 /// Domain-agnostic host physical telemetry source trait.
 pub mod telemetry;
+/// Visibility-scoped, zero-copy read-only whole-view projection (`DomainWholeView`).
+pub mod whole_view;
 
 /// Universal 4-extension model: portable UTF-8 boundary blueprint extension (`"lmnk"`).
 pub const EXT_BLUEPRINT: &str = "lmnk";
@@ -66,3 +70,4 @@ pub use self::path_policy::*;
 pub use self::runtime::*;
 pub use self::state_store::*;
 pub use self::telemetry::*;
+pub use self::whole_view::*;

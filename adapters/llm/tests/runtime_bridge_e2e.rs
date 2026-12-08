@@ -2603,3 +2603,274 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
+    let tmp = fresh_temp_dir("broker_phantom_wake_tick7");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "phantom probe 0",
+        "phantom probe 1",
+        "phantom probe 2",
+        "phantom probe 3",
+        "phantom probe 4",
+        "phantom probe 5",
+        "phantom probe 6",
+        "phantom probe 7",
+    ];
+    let model_hash: u64 = 0x5048_414E_544F_4D01;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0xFACE);
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+    cache
+        .register_slot(ExecutorSlotId(0), "slots/s0.lmnkc")
+        .expect("register slot 0");
+    let cache_path = cache
+        .write_slot_cache(ExecutorSlotId(0), &art)
+        .expect("write slot 0");
+    let _ = cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
+        .expect("load slot 0");
+
+    let axis0 = AxisId::new(0).unwrap();
+    let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
+    assert!(dom.sleep_domain());
+    assert!(dom.is_sleeping());
+    assert_eq!(dom.current_tier(), OffloadTier::Tier2);
+    assert_eq!(dom.queued_restore_count(), 1);
+
+    // Corrupt `.lmnkc` on disk so every restore fails.
+    fs::write(&cache_path, b"CORRUPTED_LMNKC").expect("corrupt cache");
+
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut broker = ResourceBroker::new(policy).expect("broker");
+    let obs = ObserverIndex::new(4, 4);
+    let mut domains = [dom];
+
+    // Ticks 1..=6: 3 failed restore windows -> slot 0 moves into quarantine.
+    for tick in 1..=6u32 {
+        let dec = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 120, false)],
+            &mut domains,
+            &obs,
+            LogicalEpoch::new(tick),
+        );
+        assert!(
+            dec.actions.is_empty(),
+            "tick {tick}: failed restore must never emit RestoredOneSlot"
+        );
+    }
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 1);
+    assert!(domains[0].is_sleeping());
+
+    // Ticks 7..=20: queue is empty and the only slot is quarantined; broker must NOT emit
+    // phantom RestoredOneSlot or falsely wake the sleeping domain.
+    for tick in 7..=20u32 {
+        let dec = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 120, false)],
+            &mut domains,
+            &obs,
+            LogicalEpoch::new(tick),
+        );
+        assert!(
+            dec.actions.is_empty(),
+            "tick {tick}: quarantined sleeping domain must never phantom-wake with {:?}",
+            dec.actions
+        );
+        assert!(
+            domains[0].is_sleeping(),
+            "tick {tick}: domain must remain sleeping while all slots are quarantined"
+        );
+        assert_eq!(
+            domains[0].current_tier(),
+            OffloadTier::Tier2,
+            "tick {tick}: domain must remain at Tier2 while all slots are quarantined"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_clear() {
+    use liminika_llm::runtime_bridge::{
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, MAX_RESTORE_RETRIES,
+    };
+
+    let tmp = fresh_temp_dir("broker_quarantine_cap_clear");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 32,
+        rotary_dim: 32,
+        num_q_heads: 2,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    geom.validate().expect("valid geometry");
+    let probe_texts = [
+        "qcap probe 0",
+        "qcap probe 1",
+        "qcap probe 2",
+        "qcap probe 3",
+        "qcap probe 4",
+        "qcap probe 5",
+        "qcap probe 6",
+        "qcap probe 7",
+    ];
+    let model_hash: u64 = 0x5143_4150_0000_0001;
+    let fp = PrebakeFingerprint::new(model_hash, &probe_texts, geom);
+    let art = bake_space_artifact(model_hash, geom, &probe_texts, 0x7711);
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 8);
+    let mut paths = Vec::new();
+    for idx in 0..4u32 {
+        let slot = ExecutorSlotId(idx);
+        cache
+            .register_slot(slot, format!("q/s{idx}.lmnkc"))
+            .expect("register");
+        let p = cache.write_slot_cache(slot, &art).expect("write");
+        paths.push(p);
+        let _ = cache.ensure_loaded(SpaceId(idx), slot).expect("load");
+    }
+
+    let axis0 = AxisId::new(0).unwrap();
+    let default_dom =
+        LlmBrokerDomain::new(DomainId(99), SpaceId(0), axis0.bit(), false, &mut cache);
+    assert_eq!(
+        default_dom.quarantine_capacity(),
+        DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS
+    );
+    drop(default_dom);
+
+    // Configure small bounded quarantine capacity = 2; put 4 slots to sleep.
+    // Slot 0 stays healthy (partial restore); slots 1, 2, 3 are corrupted (exceeding cap = 2).
+    let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache)
+        .with_quarantine_capacity(2);
+    assert_eq!(dom.quarantine_capacity(), 2);
+    assert!(dom.sleep_domain());
+    assert_eq!(dom.queued_restore_count(), 4);
+
+    for path in &paths[1..4] {
+        fs::write(path, b"CORRUPTED").expect("corrupt slot cache");
+    }
+
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(1),
+    };
+    let mut broker = ResourceBroker::new(policy).expect("broker");
+    let obs = ObserverIndex::new(8, 8);
+    let mut domains = [dom];
+
+    // Drive calm ticks until queue drains completely:
+    // - 1 healthy slot (slot 0) restores cleanly -> domain wakes to Tier1 (still degraded).
+    // - 3 broken slots each fail MAX_RESTORE_RETRIES (3) times -> bounded quarantine holds 2
+    //   latest broken slots and records 1 overflow eviction without infinite retry spin.
+    let mut restored_events = 0usize;
+    let total_ticks = 1 + 3 * u32::from(MAX_RESTORE_RETRIES) + 12;
+    for tick in 1..=total_ticks {
+        let dec = broker.arbitrate_tick(
+            &[AxisReading::new(axis0, 120, false)],
+            &mut domains,
+            &obs,
+            LogicalEpoch::new(tick),
+        );
+        if !dec.actions.is_empty() {
+            assert_eq!(
+                dec.actions,
+                vec![BrokerAction::RestoredOneSlot {
+                    axis: axis0,
+                    domain_id: DomainId(1),
+                }]
+            );
+            restored_events += 1;
+        }
+        assert!(
+            domains[0].quarantined_restore_count() <= 2,
+            "quarantine table must never exceed configured capacity 2"
+        );
+    }
+
+    // Strictly ONE slot (slot 0) restored; zero phantom restores after queue drained.
+    assert_eq!(restored_events, 1);
+    assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
+    assert!(!domains[0].is_sleeping());
+    assert_eq!(domains[0].current_tier(), OffloadTier::Tier1);
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 2);
+    assert_eq!(domains[0].quarantine_overflow_evictions(), 1);
+
+    let retained: Vec<ExecutorSlotId> = domains[0]
+        .quarantined_slots()
+        .iter()
+        .map(|&(_, slot)| slot)
+        .collect();
+    assert_eq!(retained.len(), 2);
+    let first_retained = retained[0];
+    let second_retained = retained[1];
+
+    // Clearing a still-corrupted slot MUST reset its retry counter so it receives a full
+    // MAX_RESTORE_RETRIES (3) attempts before re-entering quarantine.
+    assert!(domains[0].clear_quarantine_slot(first_retained));
+    assert!(!domains[0].clear_quarantine_slot(ExecutorSlotId(99)));
+    assert_eq!(domains[0].queued_restore_count(), 1);
+    assert_eq!(domains[0].quarantined_restore_count(), 1);
+    for attempt in 1..MAX_RESTORE_RETRIES {
+        assert!(!domains[0].restore_one(axis0));
+        assert_eq!(
+            domains[0].queued_restore_count(),
+            1,
+            "attempt {attempt}/{MAX_RESTORE_RETRIES} must keep slot queued until budget expires"
+        );
+    }
+    // Final attempt re-quarantines the still-broken slot cleanly.
+    assert!(!domains[0].restore_one(axis0));
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert_eq!(domains[0].quarantined_restore_count(), 2);
+
+    // Repair both retained slots on disk, clear all quarantine -> both restore and domain
+    // returns cleanly to Tier0 with zero overflow degradation.
+    domains[0]
+        .cache()
+        .write_slot_cache(first_retained, &art)
+        .expect("repair first retained");
+    domains[0]
+        .cache()
+        .write_slot_cache(second_retained, &art)
+        .expect("repair second retained");
+    let released = domains[0].clear_all_quarantine();
+    assert_eq!(released, 2);
+    assert_eq!(domains[0].quarantined_restore_count(), 0);
+    assert_eq!(domains[0].quarantine_overflow_evictions(), 0);
+    assert_eq!(domains[0].queued_restore_count(), 2);
+
+    assert!(domains[0].restore_one(axis0));
+    assert_eq!(domains[0].current_tier(), OffloadTier::Tier1);
+    assert!(domains[0].restore_one(axis0));
+    assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
+    assert_eq!(domains[0].queued_restore_count(), 0);
+    assert!(!domains[0].restore_one(axis0));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

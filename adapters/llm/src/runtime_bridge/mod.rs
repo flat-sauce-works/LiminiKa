@@ -27,9 +27,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AtlasBlueprint, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
-    DomainStepRequest, EXT_CACHE, EvaporationUnitSec, ExecutorSlotId, MapTelemetrySnapshot,
-    PageManager, PagerError, PathGuardError, SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
+    AtlasBlueprint, AxisTelemetrySnapshot, DomainMapFilter, DomainRuntime, DomainRuntimeError,
+    DomainStepOutcome, DomainStepRequest, DomainWholeView, EXT_CACHE, EvaporationUnitSec,
+    ExecutorSlotId, MapTelemetrySnapshot, PageManager, PagerError, PathGuardError, SpaceId,
+    TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{SeamMatchInfo, StepBudget};
 use liminika_liminal::{Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT};
@@ -39,7 +40,10 @@ use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
 
-pub use self::broker_domain::LlmBrokerDomain;
+pub use self::broker_domain::{
+    DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, LlmBrokerDomain, MAX_QUARANTINED_RESTORE_SLOTS,
+    MAX_RESTORE_RETRIES,
+};
 pub use self::slot_cache::{LlmSlot, LlmSlotCache, LlmSlotStats, SlotMatchConfig};
 
 use self::turn_bridge::{
@@ -367,6 +371,28 @@ impl PagedLlmRuntime {
     #[must_use]
     pub const fn prior_public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
         self.runtime.prior_public_telemetry_snapshot()
+    }
+
+    /// Borrows the latched anonymous physical axis headroom snapshot (`AxisId(0..8)`).
+    #[inline]
+    #[must_use]
+    pub const fn axis_telemetry_snapshot(&self) -> &AxisTelemetrySnapshot {
+        self.runtime.axis_telemetry_snapshot()
+    }
+
+    /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] over the owned
+    /// [`DomainRuntime`].
+    #[inline]
+    #[must_use]
+    pub fn whole_view(&self, scope: TelemetryScope) -> DomainWholeView<'_> {
+        self.runtime.whole_view(scope)
+    }
+
+    /// Projects a strictly [`TelemetryScope::PublicOnly`] zero-copy read-only [`DomainWholeView`].
+    #[inline]
+    #[must_use]
+    pub fn public_whole_view(&self) -> DomainWholeView<'_> {
+        self.runtime.public_whole_view()
     }
 
     /// Atomically replaces the active [`TopologyAtlas`] inside [`DomainRuntime`] strictly after
