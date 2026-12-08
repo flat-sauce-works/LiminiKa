@@ -225,7 +225,12 @@ jobs:
             echo "Error: Required deny.toml is missing."
             exit 1
           fi
-          cargo deny check advisories bans licenses sources
+          cargo deny --locked check advisories bans licenses sources
+          if [ ! -f "eval/candle_eval/deny.toml" ]; then
+            echo "Error: Required eval/candle_eval/deny.toml is missing."
+            exit 1
+          fi
+          cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
 
       - name: Scan Copyleft & Non-Permissive License Keywords
         run: |
@@ -313,23 +318,24 @@ jobs:
                   sys.exit(1)
               return m
 
-          ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("Cargo.toml"), "Cargo.toml version").group(1)
-          internal_dep_checks = [
-              ("crates/kernel/Cargo.toml", ["liminika-liminal"]),
-              ("crates/core/Cargo.toml", ["liminika-liminal", "liminika-kernel"]),
-              ("crates/host/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
-              ("crates/store/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host"]),
-              ("crates/cli/Cargo.toml", ["liminika-spec", "liminika-host", "liminika-store"]),
-              ("crates/ffi/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
-              ("adapters/llm/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host", "liminika-store"]),
-          ]
+          root_toml = read("Cargo.toml")
+          ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', root_toml, "Cargo.toml version").group(1)
+          members_block = must_match(r'(?s)\[workspace\].*?members\s*=\s*\[(.*?)\]', root_toml, "Cargo.toml members").group(1)
+          members = re.findall(r'"([^"]+)"', members_block)
+          if not members:
+              print("Error: No workspace members discovered in Cargo.toml.")
+              sys.exit(1)
           checks = []
-          for manifest, dep_names in internal_dep_checks:
+          for member in members:
+              manifest = f"{member}/Cargo.toml"
               text = read(manifest)
-              for dep in dep_names:
+              for m in re.finditer(r'(?m)^(liminika-[a-z0-9_-]+)\s*=\s*\{([^}]*)\}', text):
+                  dep, body = m.group(1), m.group(2)
+                  if "path" not in body:
+                      continue
                   dep_ver = must_match(
-                      rf'(?m)^{re.escape(dep)}\s*=\s*\{{[^}}]*version\s*=\s*"([^"]+)"',
-                      text,
+                      r'version\s*=\s*"([^"]+)"',
+                      body,
                       f"{manifest} {dep} version",
                   ).group(1)
                   checks.append((f"{manifest} {dep}", dep_ver == ver))
@@ -429,7 +435,7 @@ jobs:
             }
           }
 
-      - name: Install Build Dependencies & Cache Tools (Linux)
+      - name: Install Build Dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           PKGS=()
@@ -437,7 +443,6 @@ jobs:
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
           command -v clang >/dev/null 2>&1 || PKGS+=(clang)
           command -v clang-format >/dev/null 2>&1 || PKGS+=(clang-format)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             if ! sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update; then
               if [ -f /etc/apt/apt-mirrors.txt ]; then
@@ -451,23 +456,21 @@ jobs:
             python3 -m pip install --quiet --retries 1 --timeout 10 cmake ninja 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 cmake ninja 2>/dev/null || true
           fi
 
-      - name: Install Build Dependencies & Cache Tools (macOS)
+      - name: Install Build Dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
           PKGS=()
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
           command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install "${PKGS[@]}" || true
           fi
 
-      - name: Install Build Dependencies & Cache Tools (Windows)
+      - name: Install Build Dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
           PKGS=()
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             choco install "${PKGS[@]}" --no-progress || true
           fi
@@ -482,14 +485,6 @@ jobs:
           fi
           echo "Checking C/C++ formatting with $("$CLANG_FORMAT_BIN" --version)..."
           git ls-files -z -- '*.h' '*.hpp' '*.inl' '*.c' '*.cpp' '*.cc' '*.cxx' | xargs -0 -r "$CLANG_FORMAT_BIN" --dry-run --Werror -style=file
-
-      - name: Setup Compiler Cache
-        if: runner.os != 'Linux' || hashFiles('/usr/bin/ccache', '/usr/local/bin/ccache') != ''
-        continue-on-error: true
-        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2
-        with:
-          key: ${{ runner.os }}-cpp-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-cpp-
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -567,9 +562,6 @@ jobs:
             if command -v ninja >/dev/null 2>&1; then
               CMAKE_EXTRA_ARGS+=(-GNinja)
             fi
-            if command -v ccache >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-            fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
               -DLIMINIKA_ENABLE_AVX2=ON \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -584,17 +576,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           if ((Test-Path "ffi/CMakeLists.txt") -and (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            $cmakeArgs = @()
+            $cmakeArgs = @(
+              "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+              "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+            )
             if (Get-Command ninja -ErrorAction SilentlyContinue) {
               $cmakeArgs += "-GNinja"
-            }
-            if (Get-Command ccache -ErrorAction SilentlyContinue) {
-              $cmakeArgs += @(
-                "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
-                "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-              )
             }
             cmake -B build -S ffi @cmakeArgs -DLIMINIKA_ENABLE_AVX2=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -609,9 +596,6 @@ jobs:
             CMAKE_EXTRA_ARGS=()
             if command -v ninja >/dev/null 2>&1; then
               CMAKE_EXTRA_ARGS+=(-GNinja)
-            fi
-            if command -v ccache >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
             fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
               -DLIMINIKA_ENABLE_NEON=ON \
@@ -660,11 +644,7 @@ jobs:
       - name: Build & Run C/C++ Smoke Tests with ASan + UBSan (Linux)
         if: runner.os == 'Linux'
         run: |
-          CMAKE_EXTRA_ARGS=()
-          if command -v ccache >/dev/null 2>&1; then
-            CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-          fi
-          cmake -B build-asan -S ffi -GNinja "${CMAKE_EXTRA_ARGS[@]}" \
+          cmake -B build-asan -S ffi -GNinja \
             -DLIMINIKA_ENABLE_AVX2=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \

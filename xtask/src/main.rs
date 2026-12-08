@@ -49,7 +49,7 @@ fn print_help() {
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active workspace crates (10-crate workspace) (default).\n\
+           --check              Verify active workspace crates (default).\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\

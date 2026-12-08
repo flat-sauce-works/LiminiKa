@@ -1,10 +1,10 @@
 // name: xtask/src/gates/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Workspace 3-tier architecture, unidirectional 10-crate DAG, zero-float,
-//! zero-`std::fs` (`crates/spec`, `crates/host`), domain-agnostic vocabulary across all
+//! Workspace 3-tier architecture, data-driven unidirectional crate DAG, zero-float,
+//! zero-`std::fs` (`crates/spec`, `crates/host`), multi-domain vocabulary isolation across all
 //! `crates/*`, single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation,
-//! unconditional `#![forbid(unsafe_code)]` across all 9 non-FFI crates, audited FFI boundary gate
+//! unconditional `#![forbid(unsafe_code)]` across non-FFI crates, audited FFI boundary gate
 //! on `crates/ffi`, clearance grant confinement, and file-hygiene gates.
 
 mod dag;
@@ -18,76 +18,359 @@ use self::mermaid::check_architecture_map_freshness;
 pub use self::mermaid::{format_hotspots, render_architecture_map_md, render_mermaid_workspace};
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
 
-/// Active workspace crate directories subject to `xtask --check` (10 crates).
-pub const ACTIVE_CRATES: &[&str] = &[
-    "crates/liminal",
-    "crates/kernel",
-    "crates/core",
-    "crates/spec",
-    "crates/host",
-    "crates/store",
-    "crates/cli",
-    "crates/ffi",
-    "adapters/llm",
-    "xtask",
-];
+/// Architectural tier of an active workspace crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTier {
+    /// Domain-agnostic core runtime under `crates/`.
+    CoreRuntime,
+    /// Official upper-tier adapter under `adapters/`.
+    Adapter,
+    /// Repository verification and automation tooling.
+    Tooling,
+}
 
-/// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
-pub const PURE_NO_STD_CRATES: &[&str] = &["crates/liminal", "crates/kernel", "crates/core"];
+impl WorkspaceTier {
+    /// Human-readable Markdown inventory label for this tier.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoreRuntime => "Core Runtime (`crates/`)",
+            Self::Adapter => "Official Adapter (`adapters/`)",
+            Self::Tooling => "Tooling",
+        }
+    }
+}
 
-/// Structure-only declarative `.lmnk` specification parser crates (`std`, zero `unsafe`, zero float,
-/// zero external deps, zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
-pub const SPEC_CRATES: &[&str] = &["crates/spec"];
+/// `unsafe` code policy enforced for a workspace crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsafePolicy {
+    /// Unconditional `#![forbid(unsafe_code)]` with zero `unsafe` keywords or overrides.
+    Forbid,
+    /// Audited FFI boundary (`#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`,
+    /// `catch_unwind`, `// SAFETY:` comments, zero `c_void`, zero crate-wide overrides).
+    AuditedFfi,
+}
 
-/// Pure in-memory domain-agnostic host runtime crates (`std`, zero `unsafe`, zero external deps,
-/// zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
-pub const HOST_CRATES: &[&str] = &["crates/host"];
+/// Vocabulary isolation policy enforced for a workspace crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VocabPolicy {
+    /// Strictly domain-agnostic: blocks global banned terms and all external domain vocabularies
+    /// (LLM/ML, network/web, DB/storage, GUI/game/media, cloud/async).
+    CoreDomainAgnostic,
+    /// Adapter-level: blocks global banned terms and spatial `field`/`fields` while permitting
+    /// legitimate domain vocabulary.
+    AdapterGlobalOnly,
+    /// Tooling crate exempt from production vocabulary scanning (e.g., defines the word lists).
+    ToolingExempt,
+}
 
-/// Cold-path persistence & cryptography crates (`std`, zero `unsafe`, audited crypto allowlist
-/// only, domain-agnostic vocabulary).
-pub const STORE_CRATES: &[&str] = &["crates/store"];
+/// Feature-gate isolation specification for adapters supporting `--no-default-features`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeFeatureIsolation {
+    /// Feature name guarding runtime re-exports in `src/lib.rs` (e.g., `"runtime"`).
+    pub feature_name: &'static str,
+    /// Subdirectory under `src/` where runtime-gated modules reside (e.g., `"runtime_bridge"`).
+    pub bridge_subdir: &'static str,
+    /// Crate/module identifiers that must carry `#[cfg(feature = "<feature_name>")]` in `src/lib.rs`.
+    pub lib_guarded_idents: &'static [&'static str],
+    /// Crate identifiers forbidden inside non-bridge `src/` modules.
+    pub non_bridge_forbidden_idents: &'static [&'static str],
+}
 
-/// Thin core-runtime CLI dispatcher crates (`std`, zero `unsafe`, zero direct ext deps, zero adapter
-/// deps, domain-agnostic vocabulary).
-pub const CLI_CRATES: &[&str] = &["crates/cli"];
-
-/// Isolated pure-kernel C-ABI boundary crates (`std`, `#![deny(unsafe_code)]`,
-/// `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `0 c_void`, `0 float`,
-/// `0 ext deps`, domain-agnostic vocabulary).
-pub const FFI_BOUNDARY_CRATES: &[&str] = &["crates/ffi"];
-
-/// Official upper-tier domain adapter crates (`std`, zero `unsafe`, zero direct external deps).
-pub const ADAPTER_CRATES: &[&str] = &["adapters/llm"];
-
-/// `std` crates forbidden from importing or calling `std::fs` anywhere (including tests).
-pub const ZERO_FS_CRATES: &[&str] = &["crates/spec", "crates/host"];
-
-/// Crates requiring `#![forbid(unsafe_code)]` unconditionally.
-pub const FORBID_UNSAFE_CRATES: &[&str] = &[
-    "crates/liminal",
-    "crates/kernel",
-    "crates/core",
-    "crates/spec",
-    "crates/host",
-    "crates/store",
-    "crates/cli",
-    "adapters/llm",
-];
-
-/// Workspace crates required to maintain strictly zero external dependencies in `Cargo.lock`.
-pub const ZERO_EXTERNAL_DEP_PACKAGES: &[&str] = &[
-    "liminika-liminal",
-    "liminika-kernel",
-    "liminika-core",
-    "liminika-spec",
-    "liminika-host",
-    "liminika-ffi",
-    "xtask",
-];
+/// Single-source-of-truth specification for an active workspace crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrateSpec {
+    /// Repository-relative directory path (e.g., `"crates/liminal"`).
+    pub dir: &'static str,
+    /// Cargo package name (e.g., `"liminika-liminal"`).
+    pub pkg_name: &'static str,
+    /// Rust crate identifier (e.g., `"liminika_liminal"`).
+    pub ident_name: &'static str,
+    /// Architectural tier (`CoreRuntime`, `Adapter`, or `Tooling`).
+    pub tier: WorkspaceTier,
+    /// Stable Mermaid node identifier.
+    pub node_id: &'static str,
+    /// Human-readable layer label for diagrams and inventory tables.
+    pub level: &'static str,
+    /// Exact set of allowed internal workspace package dependencies.
+    pub allowed_internal_deps: &'static [&'static str],
+    /// Exact set of allowed direct external crates.io dependencies.
+    pub allowed_external_deps: &'static [&'static str],
+    /// When `true`, `Cargo.lock` must contain strictly zero direct or transitive external deps.
+    pub zero_external_deps_transitive: bool,
+    /// When `true`, `src/lib.rs` must declare `#![no_std]` and avoid `std`/`alloc` references.
+    pub no_std: bool,
+    /// Enforced `unsafe` code policy.
+    pub unsafe_policy: UnsafePolicy,
+    /// When `true`, all floating-point types and literals are forbidden in production code.
+    pub zero_float: bool,
+    /// When `true`, `std::fs` is forbidden across `src/` and `tests/` (including `#[cfg(test)]`).
+    pub zero_fs: bool,
+    /// When `true`, crate targets `wasm32-unknown-unknown` cleanly.
+    pub wasm_compatible: bool,
+    /// When `true`, requires single `src/invariants.rs` ledger and forbids raw literals `>= 2`.
+    pub single_invariants_ledger: bool,
+    /// Enforced vocabulary gate policy.
+    pub vocab_policy: VocabPolicy,
+    /// Whether the crate has a `src/lib.rs` target.
+    pub has_lib: bool,
+    /// Whether the crate has a `src/main.rs` target.
+    pub has_bin: bool,
+    /// Optional `--no-default-features` runtime-bridge isolation rules.
+    pub runtime_feature_isolation: Option<RuntimeFeatureIsolation>,
+}
 
 /// Audited permissive external cryptographic crates permitted exclusively in `liminika-store`.
 pub const ALLOWED_STORE_EXTERNAL_DEPS: &[&str] =
     &["blake3", "ed25519-dalek", "getrandom", "sha2", "zeroize"];
+
+const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolation {
+    feature_name: "runtime",
+    bridge_subdir: "runtime_bridge",
+    lib_guarded_idents: &[
+        "runtime_bridge",
+        "liminika_host",
+        "liminika_spec",
+        "liminika_store",
+    ],
+    non_bridge_forbidden_idents: &[
+        "liminika_spec",
+        "liminika_host",
+        "liminika_store",
+        "liminika_cli",
+        "liminika_ffi",
+    ],
+};
+
+/// Single-source-of-truth table of all active workspace crates.
+///
+/// Adding a new adapter or core crate requires adding one [`CrateSpec`] entry here; all DAG,
+/// lockfile, purity, attribute, zero-`std::fs`, hotspot, and Mermaid diagram gates derive
+/// automatically from this table.
+pub const WORKSPACE_CRATES: &[CrateSpec] = &[
+    CrateSpec {
+        dir: "crates/liminal",
+        pkg_name: "liminika-liminal",
+        ident_name: "liminika_liminal",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Lv0",
+        level: "Lv.0",
+        allowed_internal_deps: &[],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: true,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: true,
+        zero_fs: false,
+        wasm_compatible: true,
+        single_invariants_ledger: true,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/kernel",
+        pkg_name: "liminika-kernel",
+        ident_name: "liminika_kernel",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Lv1",
+        level: "Lv.1",
+        allowed_internal_deps: &["liminika-liminal"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: true,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: true,
+        zero_fs: false,
+        wasm_compatible: true,
+        single_invariants_ledger: true,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/core",
+        pkg_name: "liminika-core",
+        ident_name: "liminika_core",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Lv2",
+        level: "Lv.2",
+        allowed_internal_deps: &["liminika-liminal", "liminika-kernel"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: true,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: true,
+        zero_fs: false,
+        wasm_compatible: true,
+        single_invariants_ledger: true,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/spec",
+        pkg_name: "liminika-spec",
+        ident_name: "liminika_spec",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Spec",
+        level: "Lv.3 Spec",
+        allowed_internal_deps: &[],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: true,
+        zero_fs: true,
+        wasm_compatible: true,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/host",
+        pkg_name: "liminika-host",
+        ident_name: "liminika_host",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Host",
+        level: "Lv.3 Host",
+        allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: true,
+        wasm_compatible: true,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/store",
+        pkg_name: "liminika-store",
+        ident_name: "liminika_store",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Store",
+        level: "Lv.3 Store",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-spec",
+            "liminika-host",
+        ],
+        allowed_external_deps: ALLOWED_STORE_EXTERNAL_DEPS,
+        zero_external_deps_transitive: false,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/cli",
+        pkg_name: "liminika-cli",
+        ident_name: "liminika_cli",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Cli",
+        level: "Lv.3 CLI",
+        allowed_internal_deps: &["liminika-spec", "liminika-host", "liminika-store"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: false,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: true,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "crates/ffi",
+        pkg_name: "liminika-ffi",
+        ident_name: "liminika_ffi",
+        tier: WorkspaceTier::CoreRuntime,
+        node_id: "Ffi",
+        level: "Lv.3 FFI",
+        allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::AuditedFfi,
+        zero_float: true,
+        zero_fs: false,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::CoreDomainAgnostic,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
+        dir: "adapters/llm",
+        pkg_name: "liminika-llm",
+        ident_name: "liminika_llm",
+        tier: WorkspaceTier::Adapter,
+        node_id: "AdapterLlm",
+        level: "Adapter LLM",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-spec",
+            "liminika-host",
+            "liminika-store",
+        ],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: false,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::AdapterGlobalOnly,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: Some(LLM_RUNTIME_ISOLATION),
+    },
+    CrateSpec {
+        dir: "xtask",
+        pkg_name: "xtask",
+        ident_name: "xtask",
+        tier: WorkspaceTier::Tooling,
+        node_id: "Xtask",
+        level: "Tooling",
+        allowed_internal_deps: &[],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::ToolingExempt,
+        has_lib: false,
+        has_bin: true,
+        runtime_feature_isolation: None,
+    },
+];
 
 /// Canonical path of the auto-generated workspace architecture map checked for staleness.
 pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/architecture/ARCHITECTURE_MAP.md";
@@ -101,9 +384,8 @@ pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] =
 /// forbidding any `fn` definitions, floats, or `unsafe` blocks.
 pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["crates/core/src/crc32_lut.rs"];
 
-/// Runs the full verification suite across all 10 active workspace crates (`crates/{liminal,
-/// kernel,core,spec,host,store,cli,ffi}`, `adapters/llm`, `xtask`) and checks
-/// `docs/architecture/ARCHITECTURE_MAP.md` freshness.
+/// Runs the full verification suite across all active workspace crates defined in
+/// [`WORKSPACE_CRATES`] and checks `docs/architecture/ARCHITECTURE_MAP.md` freshness.
 pub fn run_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
@@ -122,7 +404,7 @@ mod tests {
     use crate::scanner::is_test_path;
 
     use super::dag::{scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source};
-    use super::mermaid::check_architecture_map_freshness;
+    use super::mermaid::{check_architecture_map_freshness, parse_workspace_version};
     use super::purity::{
         has_non_test_code_compact, scan_adapter_vocabulary_in_source,
         scan_disallowed_clearance_grant_in_source, scan_disallowed_clippy_allow_in_source,
@@ -131,6 +413,45 @@ mod tests {
         scan_magic_numbers_in_source, scan_pure_lut_source, scan_pure_vocabulary_in_source,
         scan_raw_cjk_in_source,
     };
+    use super::{LLM_RUNTIME_ISOLATION, WORKSPACE_CRATES, WorkspaceTier};
+
+    #[test]
+    fn workspace_crate_specs_have_unique_ids_and_valid_dag_references() {
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut pkgs = std::collections::BTreeSet::new();
+        let mut nodes = std::collections::BTreeSet::new();
+        for spec in WORKSPACE_CRATES {
+            assert!(dirs.insert(spec.dir), "duplicate dir {}", spec.dir);
+            assert!(
+                pkgs.insert(spec.pkg_name),
+                "duplicate pkg {}",
+                spec.pkg_name
+            );
+            assert!(
+                nodes.insert(spec.node_id),
+                "duplicate node {}",
+                spec.node_id
+            );
+            assert!(spec.has_lib || spec.has_bin, "{} needs target", spec.dir);
+        }
+        for spec in WORKSPACE_CRATES {
+            for &dep in spec.allowed_internal_deps {
+                let target = WORKSPACE_CRATES
+                    .iter()
+                    .find(|c| c.pkg_name == dep)
+                    .unwrap_or_else(|| panic!("unknown internal dep `{dep}` in {}", spec.dir));
+                if spec.tier == WorkspaceTier::CoreRuntime {
+                    assert_eq!(
+                        target.tier,
+                        WorkspaceTier::CoreRuntime,
+                        "core crate {} must never depend on non-core crate {}",
+                        spec.dir,
+                        target.dir
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn magic_number_gate_rejects_raw_literals_numeric_consts_and_floats() {
@@ -212,9 +533,19 @@ mod tests {
         let hits = scan_disallowed_unsafe_in_source(bad_block, "crates/core/src/container.rs");
         assert!(hits.iter().any(|h| h.contains("Unsafe prohibition gate")));
 
-        let bad_allow = "#![allow(unsafe_code)]\npub fn f() {}\n";
-        let ahits = scan_disallowed_unsafe_in_source(bad_allow, "crates/core/src/container.rs");
-        assert!(ahits.iter().any(|h| h.contains("allow(unsafe_code)")));
+        for bad_attr in [
+            "#![allow(unsafe_code)]\npub fn f() {}\n",
+            "#[allow(dead_code, unsafe_code)]\npub fn f() {}\n",
+            "#[expect(unsafe_code)]\npub fn f() {}\n",
+            "#[expect(dead_code, rustc::unsafe_code)]\npub fn f() {}\n",
+            "#[cfg_attr(all(), allow(dead_code, unsafe_code))]\npub fn f() {}\n",
+        ] {
+            let ahits = scan_disallowed_unsafe_in_source(bad_attr, "crates/core/src/container.rs");
+            assert!(
+                ahits.iter().any(|h| h.contains("unsafe_code")),
+                "expected unsafe_code override violation for `{bad_attr}`, got: {ahits:?}"
+            );
+        }
 
         let good_forbid = "#![forbid(unsafe_code)]\npub fn f() {}\n";
         assert!(scan_disallowed_unsafe_in_source(good_forbid, "crates/core/src/lib.rs").is_empty());
@@ -260,12 +591,17 @@ mod tests {
     }
 
     #[test]
-    fn vocabulary_gate_blocks_llm_head_dim_and_forbidden_terms() {
+    fn vocabulary_gate_blocks_multi_domain_terms_and_allows_os_core_terms() {
         let bad = concat!(
             "// Computes next token probability for persona prompt with head_dim.\n",
             "pub struct ActionToken;\n",
             "pub fn apply_rope(logits: &[u8]) {}\n",
             "// Avoid gold pheromone hallucination in Meta-OS kv_cache.\n",
+            "// Reject cuda tensor onnx lora finetune perplexity chatml.\n",
+            "// Reject websocket grpc graphql tcp udp tls dns oauth jwt socket rest_api.\n",
+            "// Reject sqlite postgres mysql redis mongodb rocksdb lmdb duckdb parquet.\n",
+            "// Reject tauri electron webview webgl wgpu vulkan opengl vrm gltf sprite shader mascot.\n",
+            "// Reject docker kubernetes kafka rabbitmq tokio async_std reqwest.\n",
         );
         let hits = scan_pure_vocabulary_in_source(bad, "crates/core/src/bad.rs");
         for expected in [
@@ -280,6 +616,52 @@ mod tests {
             "hallucination",
             "meta-os",
             "kv_cache",
+            "cuda",
+            "tensor",
+            "onnx",
+            "lora",
+            "finetune",
+            "perplexity",
+            "chatml",
+            "websocket",
+            "grpc",
+            "graphql",
+            "tcp",
+            "udp",
+            "tls",
+            "dns",
+            "oauth",
+            "jwt",
+            "socket",
+            "rest_api",
+            "sqlite",
+            "postgres",
+            "mysql",
+            "redis",
+            "mongodb",
+            "rocksdb",
+            "lmdb",
+            "duckdb",
+            "parquet",
+            "tauri",
+            "electron",
+            "webview",
+            "webgl",
+            "wgpu",
+            "vulkan",
+            "opengl",
+            "vrm",
+            "gltf",
+            "sprite",
+            "shader",
+            "mascot",
+            "docker",
+            "kubernetes",
+            "kafka",
+            "rabbitmq",
+            "tokio",
+            "async_std",
+            "reqwest",
         ] {
             assert!(
                 hits.iter().any(|h| h.contains(expected)),
@@ -287,9 +669,16 @@ mod tests {
             );
         }
 
-        let clean = "// Pure domain-agnostic boundary witness and vector composer.\n\
-                     pub fn compose_slots(sig: u32) -> u32 { sig }\n";
-        assert!(scan_pure_vocabulary_in_source(clean, "crates/core/src/ok.rs").is_empty());
+        // Legitimate OS/core/stdlib terms must never trigger false positives.
+        let clean = concat!(
+            "// Pure domain-agnostic host port channel table index store frame window.\n",
+            "// Handles manifest.json, Mermaid/HTML escaping, and BTreeSet stream reaction with unity gain.\n",
+            "pub fn compose_slots(sig: u32) -> u32 { sig }\n",
+        );
+        assert!(
+            scan_pure_vocabulary_in_source(clean, "crates/core/src/ok.rs").is_empty(),
+            "unexpected false positive on clean OS core vocabulary"
+        );
     }
 
     #[test]
@@ -327,9 +716,12 @@ mod tests {
         let hits = scan_ffi_boundary_source(bad, "crates/ffi/src/bad.rs");
         assert!(hits.iter().any(|h| h.contains("c_void")));
         assert!(hits.iter().any(|h| h.contains("#![allow(unsafe_code)]")));
-        assert!(hits.iter().any(|h| h.contains("allow(clippy::")));
         assert!(hits.iter().any(|h| h.contains("SAFETY:")));
         assert!(hits.iter().any(|h| h.contains("Zero-float gate")));
+
+        // Clippy allow/expect gate applies uniformly to crates/ffi as well.
+        let clippy_hits = scan_disallowed_clippy_allow_in_source(bad, "crates/ffi/src/bad.rs");
+        assert!(clippy_hits.iter().any(|h| h.contains("allow(clippy::")));
     }
 
     #[test]
@@ -367,7 +759,6 @@ mod tests {
 
     #[test]
     fn lexical_hardening_catches_clippy_allow_comment_spoof_multiline_unsafe_and_block_comments() {
-        // 1. Workspace-wide clippy allow prohibition (single-line, multiline, cfg_attr, inner).
         for bad in [
             "#[allow(clippy::too_many_arguments)]\npub fn f() {}\n",
             "#![allow(clippy::all)]\npub fn f() {}\n",
@@ -380,7 +771,6 @@ mod tests {
                 "expected clippy allow violation for `{bad}`"
             );
         }
-        // Comments, string literals, #[deny(clippy::...)], and #[cfg(test)] stay allowed.
         let ok_clippy = concat!(
             "// #[allow(clippy::all)]\n",
             "#[deny(clippy::all)]\n",
@@ -391,7 +781,6 @@ mod tests {
             scan_disallowed_clippy_allow_in_source(ok_clippy, "crates/host/src/ok.rs").is_empty()
         );
 
-        // 2. Comment-spoofed `#![no_std]` must NOT pass.
         assert!(!has_non_test_code_compact(
             "// #![no_std]\npub fn f() {}\n",
             "#![no_std]"
@@ -405,7 +794,6 @@ mod tests {
             "#![no_std]"
         ));
 
-        // 3. Multiline `unsafe\n{` without `// SAFETY:` must be caught in FFI boundary gate.
         let multiline_unsafe = concat!(
             "#[allow(unsafe_code)]\n",
             "pub unsafe fn bad(p: *const u32) -> u32 {\n",
@@ -418,7 +806,6 @@ mod tests {
         let uhits = scan_ffi_boundary_source(multiline_unsafe, "crates/ffi/src/bad.rs");
         assert!(uhits.iter().any(|h| h.contains("SAFETY:")));
 
-        // 4. Block-comment `/* */ pub const` and `/* doc */` must NOT satisfy `///` ledger rule.
         let block_spoof = concat!(
             "/* sneaky */ pub const HIDDEN: u8 = 5;\n",
             "/* block doc */\n",
@@ -431,7 +818,6 @@ mod tests {
 
     #[test]
     fn lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map() {
-        // 1. `"phase field"` allows only that phrase, not a second spatial `field` on the same line.
         let ok_phase = "// Computes phase field delta cleanly.\npub fn f() {}\n";
         assert!(scan_pure_vocabulary_in_source(ok_phase, "crates/core/src/ok.rs").is_empty());
         assert!(scan_adapter_vocabulary_in_source(ok_phase, "adapters/llm/src/ok.rs").is_empty());
@@ -447,7 +833,6 @@ mod tests {
             1
         );
 
-        // 2. Braced `use std::{fs};` and multiline `std::{io, fs::File}` caught by zero-fs gate.
         for bad_fs in [
             "use std::{fs};\n",
             "use std::{io, fs::File};\n",
@@ -470,8 +855,6 @@ mod tests {
             .is_empty()
         );
 
-        // 3. `src/tests.rs` is not a test path, and external ancestor `.../tests/LiminiKa/` must
-        //    never cause repo production files to be skipped as test paths.
         let fake_root = Path::new("/tmp/tests/LiminiKa");
         assert!(!is_test_path(
             fake_root,
@@ -486,18 +869,28 @@ mod tests {
             &fake_root.join("crates/kernel/tests/unit.rs")
         ));
 
-        // 4. `adapters/llm/src/lib.rs` runtime feature gate normalization (`feature="runtime"`)
-        //    must not cross a completed prior statement (`;`).
         let ok_lib = concat!(
             "#[cfg(feature=\"runtime\")]\n",
             "pub mod runtime_bridge;\n",
             "#[cfg(feature = \"runtime\")]\n",
             "pub use liminika_host as host;\n",
         );
-        assert!(scan_adapter_lib_feature_gates(ok_lib, "adapters/llm/src/lib.rs").is_empty());
+        assert!(
+            scan_adapter_lib_feature_gates(
+                ok_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .is_empty()
+        );
         let bad_lib = "pub mod runtime_bridge;\npub use liminika_host as host;\n";
         assert_eq!(
-            scan_adapter_lib_feature_gates(bad_lib, "adapters/llm/src/lib.rs").len(),
+            scan_adapter_lib_feature_gates(
+                bad_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .len(),
             2
         );
         let crossed_lib = concat!(
@@ -506,19 +899,21 @@ mod tests {
             "pub use liminika_host as host;\n",
         );
         assert_eq!(
-            scan_adapter_lib_feature_gates(crossed_lib, "adapters/llm/src/lib.rs").len(),
+            scan_adapter_lib_feature_gates(
+                crossed_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .len(),
             1
         );
 
-        // 5. Missing `docs/architecture/ARCHITECTURE_MAP.md` fails closed.
         let missing_hits = check_architecture_map_freshness(Path::new(
             "nonexistent_dir_for_missing_arch_map_test",
         ));
         assert_eq!(missing_hits.len(), 1);
         assert!(missing_hits[0].contains("missing"));
 
-        // 6. `#[expect(clippy::...)]`, multi-item `#![allow(..., unsafe_code)]`, and multiline
-        //    attributes in `invariants.rs` are properly handled.
         let expect_clippy = "#[expect(clippy::too_many_arguments)]\npub fn f() {}\n";
         assert_eq!(
             scan_disallowed_clippy_allow_in_source(expect_clippy, "crates/core/src/bad.rs").len(),
@@ -541,6 +936,13 @@ mod tests {
         assert!(
             scan_invariants_ledger_source(multiline_attr_const, "crates/kernel/src/invariants.rs")
                 .is_empty()
+        );
+
+        // Workspace version extraction reads [workspace.package] without hardcoding releases.
+        let sample_toml = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.9.0\"\n";
+        assert_eq!(
+            parse_workspace_version(sample_toml).as_deref(),
+            Some("0.9.0")
         );
     }
 }

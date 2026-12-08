@@ -5,32 +5,78 @@
 
 use libfuzzer_sys::fuzz_target;
 use liminika_host::TopologyAtlas;
-use liminika_spec::parse_and_validate_lmnk;
+use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{compile_spec_to_blueprint, default_host_bounds, default_host_resonance};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = core::str::from_utf8(data)
         && let Ok(doc) = parse_and_validate_lmnk(text)
     {
-        let detached = doc.detach_local();
-        let rendered = detached.render_canonical();
-        let _ = parse_and_validate_lmnk(&rendered);
+        // Canonical rendering of any valid document must round-trip idempotently whenever the
+        // expanded pretty-printed text stays within the 1 MiB lexer DoS cap.
+        let canonical = doc.render_canonical();
+        if canonical.len() <= LMNK_SPEC_MAX_INPUT_BYTES {
+            let reparsed_doc = parse_and_validate_lmnk(&canonical)
+                .expect("canonical render of a valid .lmnk document must re-parse and validate");
+            assert_eq!(
+                reparsed_doc.render_canonical(),
+                canonical,
+                "canonical rendering must be idempotent"
+            );
+        }
 
-        if let Ok(bp) = compile_spec_to_blueprint(
+        // `detach_local()` must strip all local elements and remain strictly idempotent.
+        let detached = doc.detach_local();
+        assert!(
+            !detached.has_local_elements(),
+            "detach_local() must strip all local_only spaces and state paths"
+        );
+        assert_eq!(
+            detached.detach_local(),
+            detached,
+            "detach_local() must be idempotent"
+        );
+
+        let rendered = detached.render_canonical();
+        if !detached.spaces.is_empty() && rendered.len() <= LMNK_SPEC_MAX_INPUT_BYTES {
+            let reparsed = parse_and_validate_lmnk(&rendered).expect(
+                "canonical render of a non-empty detached .lmnk document must re-parse and validate",
+            );
+            assert!(
+                !reparsed.has_local_elements(),
+                "re-parsed detached .lmnk document must remain strictly portable"
+            );
+            assert_eq!(
+                reparsed.render_canonical(),
+                rendered,
+                "canonical rendering of detached .lmnk must be idempotent"
+            );
+        }
+
+        let full_atlas = compile_spec_to_blueprint(
             &doc,
             "fuzz.lmnk",
             default_host_bounds(),
             default_host_resonance(),
-        ) {
-            let _ = TopologyAtlas::from_blueprint(&bp);
-        }
-        if let Ok(detached_bp) = compile_spec_to_blueprint(
+        )
+        .ok()
+        .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());
+
+        let detached_atlas = compile_spec_to_blueprint(
             &detached,
             "fuzz.lmnk",
             default_host_bounds(),
             default_host_resonance(),
-        ) {
-            let _ = TopologyAtlas::from_blueprint(&detached_bp);
+        )
+        .ok()
+        .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());
+
+        if let (Some(full), Some(det)) = (full_atlas, detached_atlas) {
+            assert_eq!(
+                full.public_base_crc32(),
+                det.public_base_crc32(),
+                "detach_local() must preserve public_base_crc32 bit-for-bit"
+            );
         }
     }
 });

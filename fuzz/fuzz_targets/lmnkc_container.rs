@@ -6,16 +6,48 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_core::ContainerView;
-use liminika_llm::{PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout};
+use liminika_core::{
+    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, ContainerView, SectionInput,
+    encode_container, required_container_len,
+};
+use liminika_host::WallClockSec;
+use liminika_llm::{
+    PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout, SECTION_PREBAKE_ENVELOPE,
+    SECTION_PREBAKE_META, SECTION_PREBAKE_PRIOR, SECTION_PREBAKE_REFS, SECTION_PREBAKE_SIMHASH,
+    SECTION_PREBAKE_STEER,
+};
 use liminika_store::{
-    IntegrityPolicy, SigningKeyPair, VerifyingPublicKey, verify_container_integrity,
+    HashAlgorithm, IntegrityPolicy, SigningKeyPair, VerifyingPublicKey,
+    seal_container_sections_with_hash, verify_container_integrity,
 };
 
+static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
+    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]));
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
-    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).verifying_key());
+    LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
+
+const PREBAKE_SECTION_KINDS: [u16; 6] = [
+    SECTION_PREBAKE_META,
+    SECTION_PREBAKE_PRIOR,
+    SECTION_PREBAKE_ENVELOPE,
+    SECTION_PREBAKE_REFS,
+    SECTION_PREBAKE_STEER,
+    SECTION_PREBAKE_SIMHASH,
+];
+
+fn write_fingerprint_prefix(fp: &PrebakeFingerprint, out: &mut Vec<u8>) {
+    out.extend_from_slice(&fp.model_hash.to_le_bytes());
+    out.extend_from_slice(&fp.probe_set_hash.to_le_bytes());
+    out.extend_from_slice(&fp.activation_dim.to_le_bytes());
+    out.extend_from_slice(&fp.num_layers.to_le_bytes());
+    out.extend_from_slice(&fp.num_q_heads.to_le_bytes());
+    out.extend_from_slice(&fp.rotary_dim.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&fp.schema_version.to_le_bytes());
+}
 
 fuzz_target!(|data: &[u8]| {
+    // 1. Raw byte path (tests magic, alignment, span, and CRC32 rejection).
     let _ = ContainerView::parse(data);
     let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
     let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);
@@ -23,6 +55,7 @@ fuzz_target!(|data: &[u8]| {
         data,
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
     );
+
     let geom = RopeGeometry {
         layout: RopeLayout::HalfSplit,
         head_dim: 32,
@@ -33,4 +66,112 @@ fuzz_target!(|data: &[u8]| {
     };
     let fp = PrebakeFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
     let _ = PrebakeArtifact::decode(data, &fp);
+
+    // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path (punches through
+    //    framing/CRC32 gates directly into generic container verification and inner `.lmnkc`
+    //    PrebakeArtifact decoders).
+    let Some((&mode, body)) = data.split_first() else {
+        return;
+    };
+    if body.len() < 6 {
+        return;
+    }
+
+    let chunk = (body.len() / 6).max(1);
+    let mut meta_buf = Vec::new();
+    let mut slices: [&[u8]; 6] = [&body[..1]; 6];
+    for (idx, slot) in slices.iter_mut().enumerate() {
+        let start = (idx * chunk).min(body.len());
+        let end = if idx == 5 {
+            body.len()
+        } else {
+            ((idx + 1) * chunk).min(body.len())
+        };
+        if start < end {
+            *slot = &body[start..end];
+        } else {
+            *slot = &body[..1];
+        }
+    }
+
+    // When bit 0 is set, prepend a matching 32-byte PrebakeFingerprint to SECTION_PREBAKE_META
+    // so fuzz bytes reach BasePriorProfile, NullCalibrationEnvelope, REFS, STEER, and SimHash.
+    let meta_payload: &[u8] = if (mode & 0x01) != 0 {
+        write_fingerprint_prefix(&fp, &mut meta_buf);
+        meta_buf.extend_from_slice(slices[0]);
+        &meta_buf
+    } else {
+        slices[0]
+    };
+
+    let sections = [
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[0],
+            flags: 0,
+            payload: meta_payload,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[1],
+            flags: 0,
+            payload: slices[1],
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[2],
+            flags: 0,
+            payload: slices[2],
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[3],
+            flags: 0,
+            payload: slices[3],
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[4],
+            flags: 0,
+            payload: slices[4],
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[5],
+            flags: 0,
+            payload: slices[5],
+        },
+    ];
+
+    let cache_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
+    if let Ok(req_len) = required_container_len(&sections) {
+        let mut raw_container = vec![0u8; req_len];
+        if let Ok(written) = encode_container(cache_flags, 0, 0, &sections, &mut raw_container) {
+            raw_container.truncate(written);
+            let _ = ContainerView::parse(&raw_container);
+            let _ = PrebakeArtifact::decode(&raw_container, &fp);
+        }
+    }
+
+    let algo = if (mode & 0x02) != 0 {
+        HashAlgorithm::Sha256
+    } else {
+        HashAlgorithm::Blake3
+    };
+    let signer = if (mode & 0x04) != 0 {
+        Some(&*TEST_SIGNING_KEY)
+    } else {
+        None
+    };
+    if let Ok(sealed) = seal_container_sections_with_hash(
+        algo,
+        cache_flags,
+        0,
+        WallClockSec::ZERO,
+        &sections,
+        signer,
+    ) {
+        let _ = ContainerView::parse(&sealed);
+        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::AllowUnsigned);
+        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::RequireContentHash);
+        let _ = verify_container_integrity(
+            &sealed,
+            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        );
+        let _ = PrebakeArtifact::decode(&sealed, &fp);
+    }
 });

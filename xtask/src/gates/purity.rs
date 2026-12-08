@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Crate attribute, `invariants.rs` single-ledger magic-number prohibition, zero-float, pure LUT,
-//! `unsafe` boundary, clearance confinement, vocabulary, raw-CJK, and active-source hygiene gates.
+//! `unsafe` boundary, clearance confinement, multi-domain vocabulary, raw-CJK, and active-source
+//! hygiene gates driven by [`super::WORKSPACE_CRATES`].
 
 use std::fs;
 use std::path::Path;
@@ -14,9 +15,8 @@ use crate::scanner::{
 };
 
 use super::{
-    ACTIVE_CRATES, ADAPTER_CRATES, ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES,
-    CLI_CRATES, FFI_BOUNDARY_CRATES, FORBID_UNSAFE_CRATES, HOST_CRATES, PURE_NO_STD_CRATES,
-    SPEC_CRATES, STORE_CRATES,
+    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, UnsafePolicy, VocabPolicy,
+    WORKSPACE_CRATES,
 };
 
 const MAX_PROD_LOC_PER_FILE: usize = 2000;
@@ -41,7 +41,12 @@ const GLOBAL_BANNED_WORDS: &[&str] = &[
     "pheromones",
 ];
 
-const LLM_BANNED_WORDS: &[&str] = &[
+const GLOBAL_BANNED_COMPOUNDS: &[&str] = &["meta-os", "meta_os", "self_ref"];
+
+const DOMAIN_BANNED_COMPOUNDS: &[&str] = &["kv_cache", "head_dim", "rest_api", "async_std"];
+
+/// (a) LLM / ML / AI inference vocabulary banned across domain-agnostic `crates/*`.
+const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
     "token",
     "tokens",
     "tokenizer",
@@ -56,20 +61,148 @@ const LLM_BANNED_WORDS: &[&str] = &[
     "personas",
     "vocab",
     "gguf",
+    "ggml",
     "safetensors",
     "candle",
     "llm",
     "llms",
     "attention",
     "transformer",
+    "transformers",
     "embedding",
     "embeddings",
     "cka",
     "rank1",
+    "lora",
+    "finetune",
+    "finetuning",
+    "perplexity",
+    "chatml",
+    "cuda",
+    "cublas",
+    "tensor",
+    "tensors",
+    "onnx",
+    "pytorch",
+    "huggingface",
+    "softmax",
+    "bpe",
 ];
 
-const BANNED_COMPOUND_SUBSTRINGS: &[&str] =
-    &["kv_cache", "head_dim", "meta-os", "meta_os", "self_ref"];
+/// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `crates/*`.
+const DOMAIN_NET_BANNED_WORDS: &[&str] = &[
+    "http",
+    "https",
+    "websocket",
+    "websockets",
+    "grpc",
+    "graphql",
+    "tcp",
+    "udp",
+    "tls",
+    "ssl",
+    "dns",
+    "oauth",
+    "jwt",
+    "libp2p",
+    "socket",
+    "sockets",
+    "webhook",
+    "webhooks",
+    "mqtt",
+    "smtp",
+    "imap",
+];
+
+/// (c) Database / external storage engine vocabulary banned across domain-agnostic `crates/*`.
+const DOMAIN_DB_BANNED_WORDS: &[&str] = &[
+    "sql",
+    "sqlite",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "redis",
+    "mongodb",
+    "rocksdb",
+    "lmdb",
+    "duckdb",
+    "nosql",
+    "parquet",
+    "cassandra",
+    "dynamodb",
+    "clickhouse",
+    "leveldb",
+];
+
+/// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `crates/*`.
+/// Excludes common OS/math words such as `react`, `unity`, `unreal`, `window`, `frame`, `canvas`.
+const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = &[
+    "tauri",
+    "electron",
+    "webview",
+    "html5",
+    "xhtml",
+    "innerhtml",
+    "stylesheet",
+    "css",
+    "reactjs",
+    "webgl",
+    "wgpu",
+    "vulkan",
+    "directx",
+    "opengl",
+    "vrm",
+    "gltf",
+    "live2d",
+    "sprite",
+    "sprites",
+    "shader",
+    "shaders",
+    "mascot",
+    "avatar",
+    "avatars",
+    "steam",
+    "steamworks",
+    "unity3d",
+    "unrealengine",
+    "godot",
+    "ffmpeg",
+    "opencv",
+    "audio",
+    "microphone",
+    "webcam",
+    "pixel",
+    "pixels",
+    "framebuffer",
+];
+
+/// (e) Cloud / external async runtime stack vocabulary banned across domain-agnostic `crates/*`.
+const DOMAIN_CLOUD_ASYNC_BANNED_WORDS: &[&str] = &[
+    "docker",
+    "kubernetes",
+    "k8s",
+    "aws",
+    "gcp",
+    "azure",
+    "kafka",
+    "rabbitmq",
+    "tokio",
+    "smol",
+    "hyper",
+    "axum",
+    "actix",
+    "tonic",
+    "reqwest",
+];
+
+const CORE_DOMAIN_CATEGORIES: &[(&str, &[&str])] = &[
+    ("LLM/ML", DOMAIN_LLM_BANNED_WORDS),
+    ("net/web", DOMAIN_NET_BANNED_WORDS),
+    ("db/storage", DOMAIN_DB_BANNED_WORDS),
+    ("gui/media", DOMAIN_GUI_MEDIA_BANNED_WORDS),
+    ("cloud/async", DOMAIN_CLOUD_ASYNC_BANNED_WORDS),
+];
 
 /// Returns `true` when `raw` contains `needle` in non-test, comment/literal-stripped code
 /// after removing all ASCII whitespace (preventing comment spoofing of `#![no_std]` etc.).
@@ -86,131 +219,90 @@ pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     compact_code.contains(&compact_needle)
 }
 
-/// Checks `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and single
-/// `invariants.rs` ledger presence across `crates/liminal`, `crates/kernel`, and `crates/core`
-/// (plus `#![forbid(unsafe_code)]` on `xtask/src/main.rs`).
+/// Checks mandatory crate-root attributes (`#![no_std]`, `#![forbid(unsafe_code)]`,
+/// `#![deny(missing_docs)]`, FFI boundary guards) and single `invariants.rs` ledger presence
+/// directly from [`WORKSPACE_CRATES`].
 pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    for &crate_dir in PURE_NO_STD_CRATES {
-        let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
-        let rel_lib = rel_posix(repo_root, &lib_rs);
-        let unsafe_attr = if FORBID_UNSAFE_CRATES.contains(&crate_dir) {
-            "#![forbid(unsafe_code)]"
-        } else {
-            "#![deny(unsafe_code)]"
-        };
-        match fs::read_to_string(&lib_rs) {
-            Ok(raw) => {
-                for req in ["#![no_std]", unsafe_attr, "#![deny(missing_docs)]"] {
-                    if !has_non_test_code_compact(&raw, req) {
+    for spec in WORKSPACE_CRATES {
+        let mut entry_files = Vec::new();
+        if spec.has_lib {
+            entry_files.push("src/lib.rs");
+        }
+        if spec.has_bin {
+            entry_files.push("src/main.rs");
+        }
+
+        for entry_rel in entry_files {
+            let entry_path = repo_root.join(spec.dir).join(entry_rel);
+            let rel = rel_posix(repo_root, &entry_path);
+            let Ok(raw) = fs::read_to_string(&entry_path) else {
+                violations.push(format!("Purity gate: missing {rel}"));
+                continue;
+            };
+
+            if spec.no_std
+                && entry_rel == "src/lib.rs"
+                && !has_non_test_code_compact(&raw, "#![no_std]")
+            {
+                violations.push(format!(
+                    "Purity gate: {rel}: missing mandatory crate attribute `#![no_std]`"
+                ));
+            }
+            if !has_non_test_code_compact(&raw, "#![deny(missing_docs)]") {
+                violations.push(format!(
+                    "Purity gate: {rel}: missing mandatory crate attribute `#![deny(missing_docs)]`"
+                ));
+            }
+            match spec.unsafe_policy {
+                UnsafePolicy::Forbid => {
+                    if !has_non_test_code_compact(&raw, "#![forbid(unsafe_code)]") {
                         violations.push(format!(
-                            "Purity gate: {rel_lib}: missing mandatory crate attribute `{req}`"
+                            "Purity gate: {rel}: missing mandatory crate attribute \
+                             `#![forbid(unsafe_code)]`"
                         ));
                     }
                 }
-            }
-            Err(_) => {
-                violations.push(format!("Purity gate: missing {rel_lib}"));
+                UnsafePolicy::AuditedFfi => {
+                    for req in [
+                        "#![deny(unsafe_code)]",
+                        "#![deny(unsafe_op_in_unsafe_fn)]",
+                        "catch_unwind",
+                    ] {
+                        if !has_non_test_code_compact(&raw, req) {
+                            violations.push(format!(
+                                "FFI boundary gate: {rel}: missing mandatory guard `{req}`"
+                            ));
+                        }
+                    }
+                }
             }
         }
 
-        let inv_rs = repo_root.join(crate_dir).join("src/invariants.rs");
-        if !inv_rs.is_file() {
-            violations.push(format!(
-                "Invariants ledger gate: missing single ledger `{crate_dir}/src/invariants.rs`"
-            ));
-        }
-        let legacy_consts = repo_root.join(crate_dir).join("src/constants.rs");
-        if legacy_consts.exists() {
-            violations.push(format!(
-                "Invariants ledger gate: retired `{crate_dir}/src/constants.rs` must be merged \
-                 into `invariants.rs`"
-            ));
-        }
-    }
-    for &crate_dir in SPEC_CRATES
-        .iter()
-        .chain(HOST_CRATES.iter())
-        .chain(STORE_CRATES.iter())
-        .chain(ADAPTER_CRATES.iter())
-        .chain(CLI_CRATES.iter())
-    {
-        let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
-        let rel_lib = rel_posix(repo_root, &lib_rs);
-        match fs::read_to_string(&lib_rs) {
-            Ok(raw) => {
-                for req in ["#![forbid(unsafe_code)]", "#![deny(missing_docs)]"] {
-                    if !has_non_test_code_compact(&raw, req) {
-                        violations.push(format!(
-                            "Lv.3 purity gate: {rel_lib}: missing mandatory attribute `{req}`"
-                        ));
-                    }
-                }
+        if spec.single_invariants_ledger {
+            let inv_rs = repo_root.join(spec.dir).join("src/invariants.rs");
+            if !inv_rs.is_file() {
+                violations.push(format!(
+                    "Invariants ledger gate: missing single ledger `{}/src/invariants.rs`",
+                    spec.dir
+                ));
             }
-            Err(_) => {
-                violations.push(format!("Lv.3 purity gate: missing {rel_lib}"));
+            let legacy_consts = repo_root.join(spec.dir).join("src/constants.rs");
+            if legacy_consts.exists() {
+                violations.push(format!(
+                    "Invariants ledger gate: retired `{}/src/constants.rs` must be merged \
+                     into `invariants.rs`",
+                    spec.dir
+                ));
             }
         }
-    }
-    for &crate_dir in CLI_CRATES {
-        let main_rs = repo_root.join(crate_dir).join("src/main.rs");
-        let rel_main = rel_posix(repo_root, &main_rs);
-        match fs::read_to_string(&main_rs) {
-            Ok(raw) => {
-                for req in ["#![forbid(unsafe_code)]", "#![deny(missing_docs)]"] {
-                    if !has_non_test_code_compact(&raw, req) {
-                        violations.push(format!(
-                            "Lv.3 CLI purity gate: {rel_main}: missing mandatory attribute `{req}`"
-                        ));
-                    }
-                }
-            }
-            Err(_) => {
-                violations.push(format!("Lv.3 CLI purity gate: missing {rel_main}"));
-            }
-        }
-    }
-    for &crate_dir in FFI_BOUNDARY_CRATES {
-        let lib_rs = repo_root.join(crate_dir).join("src/lib.rs");
-        let rel_lib = rel_posix(repo_root, &lib_rs);
-        match fs::read_to_string(&lib_rs) {
-            Ok(raw) => {
-                for req in [
-                    "#![deny(unsafe_code)]",
-                    "#![deny(unsafe_op_in_unsafe_fn)]",
-                    "#![deny(missing_docs)]",
-                    "catch_unwind",
-                ] {
-                    if !has_non_test_code_compact(&raw, req) {
-                        violations.push(format!(
-                            "FFI boundary gate: {rel_lib}: missing mandatory guard `{req}`"
-                        ));
-                    }
-                }
-            }
-            Err(_) => {
-                violations.push(format!("FFI boundary gate: missing {rel_lib}"));
-            }
-        }
-    }
-    let xtask_main = repo_root.join("xtask/src/main.rs");
-    match fs::read_to_string(&xtask_main) {
-        Ok(raw) if !has_non_test_code_compact(&raw, "#![forbid(unsafe_code)]") => {
-            violations.push(
-                "Purity gate: xtask/src/main.rs: missing mandatory `#![forbid(unsafe_code)]`"
-                    .to_string(),
-            );
-        }
-        Err(_) => {
-            violations.push("Purity gate: missing xtask/src/main.rs".to_string());
-        }
-        _ => {}
     }
     violations
 }
 
 /// Scans non-test source inside any `forbid(unsafe_code)` crate and rejects any `unsafe` keyword
-/// or `allow(unsafe_code)` override.
+/// or any `allow`/`expect` attribute mentioning `unsafe_code` (including multi-item and
+/// `cfg_attr` forms).
 pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
@@ -222,16 +314,14 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
                  non-FFI workspace crates"
             ));
         }
-        if ident == "unsafe_code" {
-            let before = code_only[..offset].trim_end();
-            let before_paren = before.strip_suffix('(').unwrap_or(before).trim_end();
-            if before_paren.ends_with("allow") {
-                let lineno = line_number_at(&code_only, offset);
-                violations.push(format!(
-                    "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` is \
-                     forbidden across all non-FFI workspace crates"
-                ));
-            }
+    }
+    for (offset, _, compact) in iter_attributes(&code_only) {
+        if attr_allows_unsafe_code(&compact) {
+            let lineno = line_number_at(&code_only, offset);
+            violations.push(format!(
+                "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` / \
+                 `expect(unsafe_code)` is forbidden across all non-FFI workspace crates"
+            ));
         }
     }
     violations
@@ -334,8 +424,8 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 }
 
 /// Rejects any `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, `#![allow(clippy::...)]`, or
-/// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates and
-/// `eval/candle_eval/`.
+/// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates
+/// (including `crates/ffi`) and `eval/candle_eval/`.
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
@@ -351,9 +441,8 @@ pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) 
     violations
 }
 
-/// Audits production source inside `FFI_BOUNDARY_CRATES` (`crates/ffi`):
-/// - Enforces zero floats (`f32`/`f64`), zero `c_void`, zero `#![allow(unsafe_code)]`, and zero
-///   `#[allow(clippy::...)]`.
+/// Audits production source inside `UnsafePolicy::AuditedFfi` crates (`crates/ffi`):
+/// - Enforces zero floats (`f32`/`f64`), zero `c_void`, and zero crate-wide `#![allow(unsafe_code)]`.
 /// - Enforces an immediately preceding `// SAFETY:` comment before every `unsafe { ... }` block
 ///   (including whitespace and multiline `unsafe\n{` forms).
 pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String> {
@@ -361,7 +450,6 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
     let code_only = extract_non_test_code(raw_source);
     let code_no_attrs = strip_attributes_preserve_lines(&code_only);
     violations.extend(scan_float_usage_in_source(&code_no_attrs, rel_path));
-    violations.extend(scan_disallowed_clippy_allow_in_source(raw_source, rel_path));
 
     for (offset, ident) in iter_idents(&code_only) {
         if ident == "c_void" {
@@ -612,7 +700,6 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
     let bytes = code_no_attrs.as_bytes();
     let n = bytes.len();
 
-    // 1. Reject numeric `const` item definitions outside `invariants.rs` (skip `<const N: usize>`).
     for (offset, ident) in iter_idents(&code_no_attrs) {
         if ident != "const" {
             continue;
@@ -654,7 +741,6 @@ pub fn scan_magic_numbers_in_source(raw_source: &str, rel_path: &str) -> Vec<Str
         }
     }
 
-    // 2. Reject any raw integer literal >= 2 outside `invariants.rs` (0 and 1 are allowed).
     let mut i = 0;
     while i < n {
         if bytes[i].is_ascii_digit()
@@ -752,7 +838,7 @@ pub fn scan_invariants_ledger_source(raw_source: &str, rel_path: &str) -> Vec<St
     violations
 }
 
-/// Rejects any `crate::host` import or reference inside `adapters/llm/src/` core modules so
+/// Rejects any `crate::host` import or reference inside non-bridge adapter core modules so
 /// `--no-default-features` math/prebake stays strictly isolated from host/store substrate.
 pub fn scan_llm_host_isolation_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
@@ -760,7 +846,8 @@ pub fn scan_llm_host_isolation_in_source(raw_source: &str, rel_path: &str) -> Ve
     for (idx, line) in code_only.lines().enumerate() {
         if line.contains("crate::host") {
             violations.push(format!(
-                "Adapter isolation gate: {rel_path}:{}: `crate::host` is forbidden inside `llm/`",
+                "Adapter isolation gate: {rel_path}:{}: `crate::host` is forbidden outside \
+                 runtime-bridge modules",
                 idx + 1
             ));
         }
@@ -783,8 +870,8 @@ fn is_phase_field_phrase(line: &str, word_start: usize, lower_word: &str) -> boo
         .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_')
 }
 
-/// Scans non-test source in `ADAPTER_CRATES` for global banned terms (while allowing legitimate
-/// LLM domain terminology inside `adapters/llm/src/`).
+/// Scans non-test source in `VocabPolicy::AdapterGlobalOnly` crates for global banned terms
+/// (while permitting legitimate domain terminology inside adapters).
 pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let prod_text = blank_cfg_test_modules(raw_source);
     let mut violations = Vec::new();
@@ -795,7 +882,7 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
         }
         let lineno = idx + 1;
         let lower = line.to_ascii_lowercase();
-        for &compound in &["meta-os", "meta_os", "self_ref"] {
+        for &compound in GLOBAL_BANNED_COMPOUNDS {
             if lower.contains(compound) {
                 violations.push(format!(
                     "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
@@ -840,8 +927,9 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
     violations
 }
 
-/// Scans non-test source (including doc and line comments) in pure core crates for forbidden
-/// global vocabulary and domain-leaking LLM terminology.
+/// Scans non-test source (including doc and line comments) in `VocabPolicy::CoreDomainAgnostic`
+/// crates for forbidden global vocabulary and external-domain terminology across LLM/ML,
+/// network/web, DB/storage, GUI/game/media, and cloud/async categories.
 pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let prod_text = blank_cfg_test_modules(raw_source);
     let mut violations = Vec::new();
@@ -852,7 +940,10 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
         }
         let lineno = idx + 1;
         let lower = line.to_ascii_lowercase();
-        for &compound in BANNED_COMPOUND_SUBSTRINGS {
+        for &compound in GLOBAL_BANNED_COMPOUNDS
+            .iter()
+            .chain(DOMAIN_BANNED_COMPOUNDS.iter())
+        {
             if lower.contains(compound) {
                 violations.push(format!(
                     "Vocabulary gate: {rel_path}:{lineno}: disallowed term `{compound}`"
@@ -877,10 +968,13 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
                         violations.push(format!(
                             "Vocabulary gate: {rel_path}:{lineno}: disallowed word `{sub}` in `{word}`"
                         ));
-                    } else if LLM_BANNED_WORDS.contains(&sub.as_str()) {
+                    } else if let Some(category) = CORE_DOMAIN_CATEGORIES
+                        .iter()
+                        .find_map(|&(cat, words)| words.contains(&sub.as_str()).then_some(cat))
+                    {
                         violations.push(format!(
-                            "Domain-agnostic gate: {rel_path}:{lineno}: disallowed LLM word `{sub}` \
-                             in `{word}`"
+                            "Domain-agnostic gate ({category}): {rel_path}:{lineno}: disallowed \
+                             domain word `{sub}` in `{word}`"
                         ));
                     } else if matches!(sub.as_str(), "field" | "fields")
                         && !lower_word.contains("bitfield")
@@ -937,24 +1031,24 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
 }
 
 /// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
-/// single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation, `unsafe` leaf
-/// isolation, and domain-agnostic vocabulary across active workspace crates.
+/// workspace-wide zero `allow`/`expect(clippy::...)`, single-ledger `invariants.rs` magic-number
+/// prohibition, pure LUT isolation, `unsafe` boundary isolation, and multi-domain vocabulary
+/// isolation across all crates in [`WORKSPACE_CRATES`] (plus clippy-allow enforcement on
+/// `eval/candle_eval/src/`).
 pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
-    for &crate_dir in ACTIVE_CRATES {
-        let is_pure = PURE_NO_STD_CRATES.contains(&crate_dir);
-        let is_spec = SPEC_CRATES.contains(&crate_dir);
-        let is_host = HOST_CRATES.contains(&crate_dir);
-        let is_store = STORE_CRATES.contains(&crate_dir);
-        let is_adapter = ADAPTER_CRATES.contains(&crate_dir);
-        let is_cli = CLI_CRATES.contains(&crate_dir);
-        let is_ffi = FFI_BOUNDARY_CRATES.contains(&crate_dir);
-        let crate_root = repo_root.join(crate_dir);
+    for spec in WORKSPACE_CRATES {
+        let crate_root = repo_root.join(spec.dir);
         if !crate_root.is_dir() {
-            violations.push(format!("Active crate gate: missing directory {crate_dir}"));
+            violations.push(format!("Active crate gate: missing directory {}", spec.dir));
             continue;
         }
+        let canonical_invariants = format!("{}/src/invariants.rs", spec.dir);
+        let bridge_prefix = spec
+            .runtime_feature_isolation
+            .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+        let lib_rel = format!("{}/src/lib.rs", spec.dir);
 
         for rs_file in walk_rs_files(&crate_root) {
             let rel = rel_posix(repo_root, &rs_file);
@@ -1001,12 +1095,11 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 ));
             }
 
-            if !is_ffi {
-                violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
-            }
+            // Unconditionally enforce zero clippy allow/expect across every workspace crate
+            // (including `crates/ffi` and `xtask`).
+            violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
 
-            if is_pure {
-                let canonical_invariants = format!("{crate_dir}/src/invariants.rs");
+            if spec.single_invariants_ledger {
                 if rel == canonical_invariants {
                     violations.extend(scan_invariants_ledger_source(&raw, &rel));
                 } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
@@ -1014,33 +1107,43 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 } else {
                     violations.extend(scan_magic_numbers_in_source(&raw, &rel));
                 }
-                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
-                if !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str()) {
-                    violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-                }
-                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
-            } else if is_spec {
+            } else if spec.zero_float && spec.unsafe_policy != UnsafePolicy::AuditedFfi {
                 let code_only = extract_non_test_code(&raw);
                 let code_no_attrs = strip_attributes_preserve_lines(&code_only);
                 violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
-                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+            }
+
+            match spec.unsafe_policy {
+                UnsafePolicy::Forbid => {
+                    violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                }
+                UnsafePolicy::AuditedFfi => {
+                    violations.extend(scan_ffi_boundary_source(&raw, &rel));
+                }
+            }
+
+            if spec.vocab_policy != VocabPolicy::ToolingExempt
+                && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str())
+            {
                 violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
-            } else if is_host || is_store || is_cli {
-                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
-                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
-            } else if is_ffi {
-                violations.extend(scan_ffi_boundary_source(&raw, &rel));
-                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
-            } else if is_adapter {
-                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
-                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-                violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
-                let is_runtime_bridge = rel == "adapters/llm/src/lib.rs"
-                    || rel.starts_with("adapters/llm/src/runtime_bridge/");
-                if !is_runtime_bridge {
+            }
+
+            match spec.vocab_policy {
+                VocabPolicy::CoreDomainAgnostic => {
+                    violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+                }
+                VocabPolicy::AdapterGlobalOnly => {
+                    violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
+                }
+                VocabPolicy::ToolingExempt => {}
+            }
+
+            if spec.runtime_feature_isolation.is_some() {
+                let in_bridge = rel == lib_rel
+                    || bridge_prefix
+                        .as_deref()
+                        .is_some_and(|prefix| rel.starts_with(prefix));
+                if !in_bridge {
                     violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
                 }
             }

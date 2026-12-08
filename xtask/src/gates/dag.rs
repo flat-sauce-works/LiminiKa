@@ -1,10 +1,10 @@
 // name: xtask/src/gates/dag.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unidirectional workspace DAG, lockfile external-dependency policy, adapter feature isolation,
-//! and zero-`std::fs` crate gates.
+//! Data-driven unidirectional workspace DAG, lockfile external-dependency policy, adapter feature
+//! isolation, and zero-`std::fs` crate gates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use crate::scanner::{
     walk_rs_files,
 };
 
-use super::{ALLOWED_STORE_EXTERNAL_DEPS, ZERO_EXTERNAL_DEP_PACKAGES, ZERO_FS_CRATES};
+use super::{CrateSpec, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier};
 
 pub(super) fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
     let mut deps = Vec::new();
@@ -100,13 +100,12 @@ fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
     pkgs
 }
 
-/// Verifies per-crate external dependency policy across `Cargo.lock`:
-/// - `liminika-liminal`, `liminika-kernel`, `liminika-core`, `liminika-spec`, `liminika-host`,
-///   `liminika-ffi`, and `xtask` have strictly zero direct or transitive external dependencies.
-/// - `liminika-store` is the sole crate permitted to depend directly on the 5 audited
-///   cryptographic crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`).
-/// - `liminika-cli` depends directly only on core runtime crates (`spec`, `host`, `store`, 0 LLM).
-/// - `liminika-llm` depends directly only on internal workspace crates (0 direct external deps).
+/// Verifies per-crate external dependency policy across `Cargo.lock` directly from
+/// [`WORKSPACE_CRATES`]:
+/// - Crates with `zero_external_deps_transitive` must depend exclusively on other
+///   `zero_external_deps_transitive` workspace crates (zero direct or transitive external deps).
+/// - All other workspace crates may depend directly only on their declared
+///   `allowed_internal_deps` and `allowed_external_deps`.
 /// - All external packages originate strictly from standard crates.io (zero git/unknown registries).
 pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
@@ -117,30 +116,15 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     };
 
     let pkgs = parse_cargo_lock(&text);
-    let zero_dep_set: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES.iter().copied().collect();
-    let store_allowed_direct: BTreeSet<&str> = [
-        "liminika-liminal",
-        "liminika-kernel",
-        "liminika-core",
-        "liminika-spec",
-        "liminika-host",
-    ]
-    .into_iter()
-    .chain(ALLOWED_STORE_EXTERNAL_DEPS.iter().copied())
-    .collect();
-    let cli_allowed_direct: BTreeSet<&str> = ["liminika-spec", "liminika-host", "liminika-store"]
-        .into_iter()
+    let specs_by_pkg: BTreeMap<&str, &CrateSpec> = WORKSPACE_CRATES
+        .iter()
+        .map(|spec| (spec.pkg_name, spec))
         .collect();
-    let llm_allowed_direct: BTreeSet<&str> = [
-        "liminika-liminal",
-        "liminika-kernel",
-        "liminika-core",
-        "liminika-spec",
-        "liminika-host",
-        "liminika-store",
-    ]
-    .into_iter()
-    .collect();
+    let zero_ext_pkgs: BTreeSet<&str> = WORKSPACE_CRATES
+        .iter()
+        .filter(|spec| spec.zero_external_deps_transitive)
+        .map(|spec| spec.pkg_name)
+        .collect();
     let mut seen_local = BTreeSet::new();
 
     for pkg in &pkgs {
@@ -151,12 +135,7 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
                     pkg.name
                 ));
             }
-            if zero_dep_set.contains(pkg.name.as_str())
-                || matches!(
-                    pkg.name.as_str(),
-                    "liminika-store" | "liminika-cli" | "liminika-llm"
-                )
-            {
+            if specs_by_pkg.contains_key(pkg.name.as_str()) {
                 violations.push(format!(
                     "Lockfile dep gate: local crate `{}` unexpectedly has external source `{src}`",
                     pkg.name
@@ -166,117 +145,58 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
         }
 
         seen_local.insert(pkg.name.as_str());
-        if zero_dep_set.contains(pkg.name.as_str()) {
+        let Some(&spec) = specs_by_pkg.get(pkg.name.as_str()) else {
+            violations.push(format!(
+                "Lockfile dep gate: unexpected local package `{}`",
+                pkg.name
+            ));
+            continue;
+        };
+
+        if spec.zero_external_deps_transitive {
             for dep in &pkg.deps {
-                if !zero_dep_set.contains(dep.as_str()) {
+                if !zero_ext_pkgs.contains(dep.as_str()) {
                     violations.push(format!(
                         "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
                         pkg.name
                     ));
                 }
             }
-        } else if pkg.name == "liminika-store" {
-            for dep in &pkg.deps {
-                if !store_allowed_direct.contains(dep.as_str()) {
-                    violations.push(format!(
-                        "Lockfile store allowlist gate: `liminika-store` depends on disallowed `{dep}`"
-                    ));
-                }
-            }
-        } else if pkg.name == "liminika-cli" {
-            for dep in &pkg.deps {
-                if !cli_allowed_direct.contains(dep.as_str()) {
-                    violations.push(format!(
-                        "Lockfile cli allowlist gate: `liminika-cli` depends on disallowed `{dep}`"
-                    ));
-                }
-            }
-        } else if pkg.name == "liminika-llm" {
-            for dep in &pkg.deps {
-                if !llm_allowed_direct.contains(dep.as_str()) {
-                    violations.push(format!(
-                        "Lockfile adapter allowlist gate: `liminika-llm` depends on disallowed `{dep}`"
-                    ));
-                }
-            }
         } else {
-            violations.push(format!(
-                "Lockfile dep gate: unexpected local package `{}`",
-                pkg.name
-            ));
+            for dep in &pkg.deps {
+                let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
+                    || spec.allowed_external_deps.contains(&dep.as_str());
+                if !allowed {
+                    violations.push(format!(
+                        "Lockfile allowlist gate: `{}` depends on disallowed `{dep}`",
+                        pkg.name
+                    ));
+                }
+            }
         }
     }
 
-    for &req in
-        ZERO_EXTERNAL_DEP_PACKAGES
-            .iter()
-            .chain(&["liminika-store", "liminika-cli", "liminika-llm"])
-    {
-        if !seen_local.contains(req) {
+    for spec in WORKSPACE_CRATES {
+        if !seen_local.contains(spec.pkg_name) {
             violations.push(format!(
-                "Lockfile dep gate: missing required local package `{req}` in Cargo.lock"
+                "Lockfile dep gate: missing required local package `{}` in Cargo.lock",
+                spec.pkg_name
             ));
         }
     }
     violations
 }
 
-/// Enforces unidirectional dependency edges across all 10 active workspace manifests and forbids
-/// any `crates/*` crate from depending on or referencing `adapters/*` (`liminika-llm`) or any
-/// non-FFI crate from depending on `liminika-ffi`.
+/// Enforces unidirectional dependency edges across all active workspace manifests in
+/// [`WORKSPACE_CRATES`], forbids references to non-permitted workspace crates in `src/`, and
+/// enforces `--no-default-features` runtime-bridge isolation for adapters declaring
+/// [`RuntimeFeatureIsolation`].
 pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    let rules: &[(&str, &[&str])] = &[
-        ("crates/liminal/Cargo.toml", &[]),
-        ("crates/kernel/Cargo.toml", &["liminika-liminal"]),
-        (
-            "crates/core/Cargo.toml",
-            &["liminika-liminal", "liminika-kernel"],
-        ),
-        ("crates/spec/Cargo.toml", &[]),
-        (
-            "crates/host/Cargo.toml",
-            &["liminika-liminal", "liminika-kernel", "liminika-core"],
-        ),
-        (
-            "crates/store/Cargo.toml",
-            &[
-                "liminika-liminal",
-                "liminika-kernel",
-                "liminika-core",
-                "liminika-spec",
-                "liminika-host",
-                "blake3",
-                "ed25519-dalek",
-                "getrandom",
-                "sha2",
-                "zeroize",
-            ],
-        ),
-        (
-            "crates/cli/Cargo.toml",
-            &["liminika-spec", "liminika-host", "liminika-store"],
-        ),
-        (
-            "crates/ffi/Cargo.toml",
-            &["liminika-liminal", "liminika-kernel", "liminika-core"],
-        ),
-        (
-            "adapters/llm/Cargo.toml",
-            &[
-                "liminika-liminal",
-                "liminika-kernel",
-                "liminika-core",
-                "liminika-spec",
-                "liminika-host",
-                "liminika-store",
-            ],
-        ),
-        ("xtask/Cargo.toml", &[]),
-    ];
 
-    for &(rel_manifest, allowed_deps) in rules {
-        let full = repo_root.join(rel_manifest);
+    for spec in WORKSPACE_CRATES {
+        let rel_manifest = format!("{}/Cargo.toml", spec.dir);
+        let full = repo_root.join(&rel_manifest);
         let Ok(text) = fs::read_to_string(&full) else {
             violations.push(format!("DAG gate: missing manifest {rel_manifest}"));
             continue;
@@ -284,14 +204,20 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         let deps = parse_manifest_deps(&text);
         let mut seen = BTreeSet::new();
         for (lineno, dep_name, _) in deps {
-            if !allowed_deps.contains(&dep_name.as_str()) {
+            let allowed = spec.allowed_internal_deps.contains(&dep_name.as_str())
+                || spec.allowed_external_deps.contains(&dep_name.as_str());
+            if !allowed {
                 violations.push(format!(
                     "DAG gate ({rel_manifest}:{lineno}): disallowed dependency `{dep_name}`"
                 ));
             }
             seen.insert(dep_name);
         }
-        for &req in allowed_deps {
+        for &req in spec
+            .allowed_internal_deps
+            .iter()
+            .chain(spec.allowed_external_deps.iter())
+        {
             if !seen.contains(req) {
                 violations.push(format!(
                     "DAG gate ({rel_manifest}): missing required dependency `{req}`"
@@ -300,93 +226,39 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    let liminal_forbidden: &[&str] = &[
-        "liminika_kernel",
-        "liminika_core",
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-        "liminika_llm",
-        "std",
-        "alloc",
-    ];
-    let kernel_forbidden: &[&str] = &[
-        "liminika_core",
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-        "liminika_llm",
-        "std",
-        "alloc",
-    ];
-    let core_forbidden: &[&str] = &[
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-        "liminika_llm",
-        "std",
-        "alloc",
-    ];
-    let spec_forbidden: &[&str] = &[
-        "liminika_liminal",
-        "liminika_kernel",
-        "liminika_core",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-        "liminika_llm",
-    ];
-    let host_forbidden: &[&str] = &[
-        "liminika_spec",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-        "liminika_llm",
-    ];
-    let store_forbidden: &[&str] = &["liminika_cli", "liminika_ffi", "liminika_llm"];
-    let cli_forbidden: &[&str] = &["liminika_ffi", "liminika_llm"];
-    let ffi_forbidden: &[&str] = &[
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_llm",
-    ];
-    let adapter_core_forbidden: &[&str] = &[
-        "liminika_spec",
-        "liminika_host",
-        "liminika_store",
-        "liminika_cli",
-        "liminika_ffi",
-    ];
+    for spec in WORKSPACE_CRATES {
+        if spec.tier == WorkspaceTier::Tooling {
+            continue;
+        }
+        let mut forbidden: Vec<&'static str> = WORKSPACE_CRATES
+            .iter()
+            .filter(|other| {
+                other.tier != WorkspaceTier::Tooling
+                    && other.pkg_name != spec.pkg_name
+                    && !spec.allowed_internal_deps.contains(&other.pkg_name)
+            })
+            .map(|other| other.ident_name)
+            .collect();
+        if spec.no_std {
+            forbidden.push("std");
+            forbidden.push("alloc");
+        }
 
-    for (crate_dir, forbidden) in [
-        ("crates/liminal", liminal_forbidden),
-        ("crates/kernel", kernel_forbidden),
-        ("crates/core", core_forbidden),
-        ("crates/spec", spec_forbidden),
-        ("crates/host", host_forbidden),
-        ("crates/store", store_forbidden),
-        ("crates/cli", cli_forbidden),
-        ("crates/ffi", ffi_forbidden),
-    ] {
-        let src_dir = repo_root.join(crate_dir).join("src");
+        let src_dir = repo_root.join(spec.dir).join("src");
         if !src_dir.is_dir() {
             continue;
         }
+        let bridge_prefix = spec
+            .runtime_feature_isolation
+            .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+        let lib_rel = format!("{}/src/lib.rs", spec.dir);
+
         for rs_file in walk_rs_files(&src_dir) {
             if is_test_path(repo_root, &rs_file) {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read pure crate file");
+            let raw = fs::read_to_string(&rs_file).expect("read workspace crate file");
             let code = extract_non_test_code(&raw);
             let bytes = code.as_bytes();
             for (offset, ident) in iter_idents(&code) {
@@ -408,35 +280,27 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
                     "Purity/DAG gate: {rel}:{lineno}: disallowed reference `{ident}`"
                 ));
             }
-        }
-    }
 
-    // Ensure non-runtime core modules inside `adapters/llm/src/` stay strictly isolated from
-    // `liminika_host`, `liminika_store`, and `liminika_spec` (preserving `--no-default-features`),
-    // and ensure `adapters/llm/src/lib.rs` gates runtime re-exports behind `#[cfg(feature="runtime")]`.
-    let llm_src_dir = repo_root.join("adapters/llm/src");
-    if llm_src_dir.is_dir() {
-        for rs_file in walk_rs_files(&llm_src_dir) {
-            if is_test_path(repo_root, &rs_file) {
-                continue;
-            }
-            let rel = rel_posix(repo_root, &rs_file);
-            if rel.starts_with("adapters/llm/src/runtime_bridge/") {
-                continue;
-            }
-            let raw = fs::read_to_string(&rs_file).expect("read adapter core file");
-            if rel == "adapters/llm/src/lib.rs" {
-                violations.extend(scan_adapter_lib_feature_gates(&raw, &rel));
-                continue;
-            }
-            let code = extract_non_test_code(&raw);
-            for (offset, ident) in iter_idents(&code) {
-                if adapter_core_forbidden.contains(&ident) {
-                    let lineno = line_number_at(&code, offset);
-                    violations.push(format!(
-                        "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
-                         allowed in `runtime_bridge/` and feature-gated `lib.rs`"
-                    ));
+            if let Some(iso) = spec.runtime_feature_isolation {
+                let in_bridge = bridge_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| rel.starts_with(prefix));
+                if in_bridge {
+                    continue;
+                }
+                if rel == lib_rel {
+                    violations.extend(scan_adapter_lib_feature_gates(&raw, &rel, &iso));
+                    continue;
+                }
+                for (offset, ident) in iter_idents(&code) {
+                    if iso.non_bridge_forbidden_idents.contains(&ident) {
+                        let lineno = line_number_at(&code, offset);
+                        violations.push(format!(
+                            "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
+                             allowed in `{}/` and feature-gated `lib.rs`",
+                            iso.bridge_subdir
+                        ));
+                    }
                 }
             }
         }
@@ -445,15 +309,20 @@ pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
     violations
 }
 
-fn is_cfg_feature_runtime_attr(text: &str) -> bool {
+fn is_cfg_feature_attr(text: &str, feature_name: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    compact == "#[cfg(feature=\"runtime\")]"
+    let expected = format!("#[cfg(feature=\"{feature_name}\")]");
+    compact == expected
 }
 
-/// Verifies that every runtime-only item (`runtime_bridge`, `liminika_host`, `liminika_spec`,
-/// `liminika_store`) in `adapters/llm/src/lib.rs` is guarded by a `#[cfg(feature = "runtime")]`
-/// attribute (normalized across whitespace variants such as `#[cfg(feature="runtime")]`).
-pub fn scan_adapter_lib_feature_gates(raw_source: &str, rel_path: &str) -> Vec<String> {
+/// Verifies that every runtime-only item declared in `isolation.lib_guarded_idents` inside an
+/// adapter's `src/lib.rs` is guarded by `#[cfg(feature = "<feature_name>")]` (normalized across
+/// whitespace variants).
+pub fn scan_adapter_lib_feature_gates(
+    raw_source: &str,
+    rel_path: &str,
+    isolation: &RuntimeFeatureIsolation,
+) -> Vec<String> {
     let mut violations = Vec::new();
     let prod = blank_cfg_test_modules(raw_source);
     let no_comments = strip_comments_preserve_lines(&prod);
@@ -461,10 +330,7 @@ pub fn scan_adapter_lib_feature_gates(raw_source: &str, rel_path: &str) -> Vec<S
     let attr_lines: Vec<&str> = no_comments.lines().collect();
 
     for (offset, ident) in iter_idents(&code) {
-        if !matches!(
-            ident,
-            "runtime_bridge" | "liminika_host" | "liminika_spec" | "liminika_store"
-        ) {
+        if !isolation.lib_guarded_idents.contains(&ident) {
             continue;
         }
         let lineno = line_number_at(&code, offset);
@@ -480,7 +346,7 @@ pub fn scan_adapter_lib_feature_gates(raw_source: &str, rel_path: &str) -> Vec<S
             if back < idx && (line.ends_with(';') || line.ends_with('}')) {
                 break;
             }
-            if is_cfg_feature_runtime_attr(line) {
+            if is_cfg_feature_attr(line, isolation.feature_name) {
                 has_gate = true;
                 break;
             }
@@ -501,7 +367,8 @@ pub fn scan_adapter_lib_feature_gates(raw_source: &str, rel_path: &str) -> Vec<S
         if !has_gate {
             violations.push(format!(
                 "Adapter feature-isolation gate: {rel_path}:{lineno}: `{ident}` in `lib.rs` \
-                 must be guarded by `#[cfg(feature = \"runtime\")]`"
+                 must be guarded by `#[cfg(feature = \"{}\")]`",
+                isolation.feature_name
             ));
         }
     }
@@ -573,19 +440,19 @@ pub fn scan_disallowed_std_fs_in_source(
     violations
 }
 
-/// Verifies that `ZERO_FS_CRATES` (`crates/spec` and `crates/host`) never import or reference
+/// Verifies that crates with `zero_fs == true` in [`WORKSPACE_CRATES`] never import or reference
 /// `std::fs` anywhere across `src/` OR `tests/` (including `#[cfg(test)]`).
 pub fn check_zero_fs_crates(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    for &crate_dir in ZERO_FS_CRATES {
-        let root = repo_root.join(crate_dir);
+    for spec in WORKSPACE_CRATES.iter().filter(|c| c.zero_fs) {
+        let root = repo_root.join(spec.dir);
         if !root.is_dir() {
             continue;
         }
         for rs_file in walk_rs_files(&root) {
             let rel = rel_posix(repo_root, &rs_file);
             let raw = fs::read_to_string(&rs_file).expect("read zero-fs crate file");
-            violations.extend(scan_disallowed_std_fs_in_source(&raw, &rel, crate_dir));
+            violations.extend(scan_disallowed_std_fs_in_source(&raw, &rel, spec.dir));
         }
     }
     violations

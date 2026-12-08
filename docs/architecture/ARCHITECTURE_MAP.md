@@ -20,7 +20,7 @@ flowchart TD
   subgraph Adapters["adapters/ (Official Minimal Adapters)"]
     AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6689 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 4031 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 4262 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -59,5 +59,5 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 917 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2584 | 0 | `std`, `audited FFI unsafe`, `0 float` |
 | Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6689 | 0 | `std`, `0 unsafe` |
-| Tooling | Tooling | `xtask` | `xtask` | 4031 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **10 crates** | — | **35801** | — | Unidirectional 2-tier DAG verified |
+| Tooling | Tooling | `xtask` | `xtask` | 4262 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **10 crates** | — | **36032** | — | Unidirectional 2-tier DAG verified |

@@ -13,16 +13,45 @@ use crate::scanner::{
 };
 
 use super::dag::parse_manifest_deps;
-use super::{
-    ACTIVE_CRATES, ARCHITECTURE_MAP_REL_PATH, FFI_BOUNDARY_CRATES, PURE_NO_STD_CRATES, SPEC_CRATES,
-    ZERO_EXTERNAL_DEP_PACKAGES, ZERO_FS_CRATES,
-};
+use super::{ARCHITECTURE_MAP_REL_PATH, UnsafePolicy, WORKSPACE_CRATES, WorkspaceTier};
+
+/// Parses `[workspace.package] version = "..."` from a root `Cargo.toml` text.
+pub fn parse_workspace_version(manifest_text: &str) -> Option<String> {
+    let mut section = String::new();
+    for raw_line in manifest_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section == "workspace.package"
+            && let Some(rest) = line.strip_prefix("version")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let trimmed = val.trim();
+            if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_workspace_version(repo_root: &Path) -> String {
+    fs::read_to_string(repo_root.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| parse_workspace_version(&text))
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 /// Formats production LOC hotspot table across active workspace crates.
 pub fn format_hotspots(repo_root: &Path) -> String {
     let mut rows: Vec<(usize, String)> = Vec::new();
-    for &crate_dir in ACTIVE_CRATES {
-        let src_dir = repo_root.join(crate_dir).join("src");
+    for spec in WORKSPACE_CRATES {
+        let src_dir = repo_root.join(spec.dir).join("src");
         if !src_dir.is_dir() {
             continue;
         }
@@ -48,80 +77,29 @@ pub fn format_hotspots(repo_root: &Path) -> String {
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceTier {
-    CoreRuntime,
-    Adapter,
-    Tooling,
-}
-
-impl WorkspaceTier {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::CoreRuntime => "Core Runtime (`crates/`)",
-            Self::Adapter => "Official Adapter (`adapters/`)",
-            Self::Tooling => "Tooling",
-        }
-    }
-}
-
 struct CrateSummary {
     tier: WorkspaceTier,
-    dir: &'static str,
     node_id: &'static str,
     level: &'static str,
+    dir: &'static str,
     pkg_name: String,
     prod_loc: usize,
     internal_deps: Vec<String>,
     external_dep_count: usize,
     is_no_std: bool,
     forbids_unsafe: bool,
+    audited_ffi: bool,
     zero_float: bool,
     zero_fs: bool,
+    wasm_compatible: bool,
 }
 
 fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
-    let specs: &[(WorkspaceTier, &str, &str, &str)] = &[
-        (WorkspaceTier::CoreRuntime, "crates/liminal", "Lv0", "Lv.0"),
-        (WorkspaceTier::CoreRuntime, "crates/kernel", "Lv1", "Lv.1"),
-        (WorkspaceTier::CoreRuntime, "crates/core", "Lv2", "Lv.2"),
-        (
-            WorkspaceTier::CoreRuntime,
-            "crates/spec",
-            "Spec",
-            "Lv.3 Spec",
-        ),
-        (
-            WorkspaceTier::CoreRuntime,
-            "crates/host",
-            "Host",
-            "Lv.3 Host",
-        ),
-        (
-            WorkspaceTier::CoreRuntime,
-            "crates/store",
-            "Store",
-            "Lv.3 Store",
-        ),
-        (WorkspaceTier::CoreRuntime, "crates/cli", "Cli", "Lv.3 CLI"),
-        (WorkspaceTier::CoreRuntime, "crates/ffi", "Ffi", "Lv.3 FFI"),
-        (
-            WorkspaceTier::Adapter,
-            "adapters/llm",
-            "AdapterLlm",
-            "Adapter LLM",
-        ),
-        (WorkspaceTier::Tooling, "xtask", "Xtask", "Tooling"),
-    ];
-    let local_pkg_names: BTreeSet<&str> = ZERO_EXTERNAL_DEP_PACKAGES
-        .iter()
-        .copied()
-        .chain(["liminika-store", "liminika-cli", "liminika-llm"])
-        .collect();
+    let local_pkg_names: BTreeSet<&str> = WORKSPACE_CRATES.iter().map(|s| s.pkg_name).collect();
+    let mut out = Vec::with_capacity(WORKSPACE_CRATES.len());
 
-    let mut out = Vec::with_capacity(specs.len());
-    for &(tier, dir, node_id, level) in specs {
-        let manifest_path = repo_root.join(dir).join("Cargo.toml");
+    for spec in WORKSPACE_CRATES {
+        let manifest_path = repo_root.join(spec.dir).join("Cargo.toml");
         let manifest = fs::read_to_string(&manifest_path).unwrap_or_default();
         let pkg_name = manifest
             .lines()
@@ -131,7 +109,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
                     .and_then(|r| r.strip_suffix('"'))
                     .map(str::to_string)
             })
-            .unwrap_or_else(|| dir.to_string());
+            .unwrap_or_else(|| spec.pkg_name.to_string());
 
         let mut internal_deps = Vec::new();
         let mut external_dep_count = 0usize;
@@ -144,7 +122,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         }
         internal_deps.sort();
 
-        let src_dir = repo_root.join(dir).join("src");
+        let src_dir = repo_root.join(spec.dir).join("src");
         let mut prod_loc = 0usize;
         if src_dir.is_dir() {
             for rs_file in walk_rs_files(&src_dir) {
@@ -169,24 +147,22 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
             .collect();
         let is_no_std = entry_compact.contains("#![no_std]");
         let forbids_unsafe = entry_compact.contains("#![forbid(unsafe_code)]");
-        let zero_float = PURE_NO_STD_CRATES.contains(&dir)
-            || SPEC_CRATES.contains(&dir)
-            || FFI_BOUNDARY_CRATES.contains(&dir);
-        let zero_fs = PURE_NO_STD_CRATES.contains(&dir) || ZERO_FS_CRATES.contains(&dir);
 
         out.push(CrateSummary {
-            tier,
-            dir,
-            node_id,
-            level,
+            tier: spec.tier,
+            node_id: spec.node_id,
+            level: spec.level,
+            dir: spec.dir,
             pkg_name,
             prod_loc,
             internal_deps,
             external_dep_count,
             is_no_std,
             forbids_unsafe,
-            zero_float,
-            zero_fs,
+            audited_ffi: spec.unsafe_policy == UnsafePolicy::AuditedFfi,
+            zero_float: spec.zero_float,
+            zero_fs: spec.no_std || spec.zero_fs,
+            wasm_compatible: spec.wasm_compatible,
         });
     }
     out
@@ -201,7 +177,7 @@ fn format_mermaid_node(s: &CrateSummary) -> String {
     }
     if s.forbids_unsafe {
         badges.push("0 unsafe");
-    } else if FFI_BOUNDARY_CRATES.contains(&s.dir) {
+    } else if s.audited_ffi {
         badges.push("audited FFI unsafe");
     }
     if s.zero_float {
@@ -274,13 +250,14 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
     let summaries = collect_crate_summaries(repo_root);
     let mermaid = render_mermaid_workspace(repo_root);
     let total_loc: usize = summaries.iter().map(|s| s.prod_loc).sum();
+    let version = read_workspace_version(repo_root);
 
-    let mut out = String::from(
-        "# LiminiKa `v0.8.0` Workspace Architecture Map\n\n\
+    let mut out = format!(
+        "# LiminiKa `v{version}` Workspace Architecture Map\n\n\
          > Auto-generated by `cargo xtask --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md`.\n\
          > Verified automatically for staleness by `cargo xtask --check`.\n\n\
          ## Crate Dependency DAG\n\n\
-         ```mermaid\n",
+         ```mermaid\n"
     );
     out.push_str(&mermaid);
     out.push_str(
@@ -294,7 +271,7 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
         badges.push(if s.is_no_std { "`#![no_std]`" } else { "`std`" });
         if s.forbids_unsafe {
             badges.push("`0 unsafe`");
-        } else if FFI_BOUNDARY_CRATES.contains(&s.dir) {
+        } else if s.audited_ffi {
             badges.push("`audited FFI unsafe`");
         }
         if s.zero_float {
@@ -302,6 +279,8 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
         }
         if s.zero_fs {
             badges.push("`0 std::fs`");
+        }
+        if s.wasm_compatible {
             badges.push("`WASM`");
         }
         out.push_str(&format!(
