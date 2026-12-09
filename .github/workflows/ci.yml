@@ -232,18 +232,8 @@ jobs:
           fi
           cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
 
-      - name: Scan Copyleft & Non-Permissive License Keywords
-        run: |
-          echo "Scanning codebase for strict permissive compliance (blocking Copyleft/Non-Commercial)..."
-          FORBIDDEN_PATTERNS="GPL-1.0|GPL-2.0|GPL-3.0|LGPL-2.1|LGPL-3.0|AGPL-3.0|SSPL-1.0|CC-BY-NC|MPL-1.1|MPL-2.0|EPL-1.0|EPL-2.0|CDDL-1.0|EUPL-1.1|EUPL-1.2|PolyForm|CPAL-1.0|Watcom-1.0"
-          FOUND_VIOLATIONS=$(git ls-files -z -- ':!deny.toml' ':!.github/workflows/ci.yml' ':!*.md' | xargs -0 -r grep -I -E -H -n "$FORBIDDEN_PATTERNS" 2>/dev/null || true)
-
-          if [ -n "$FOUND_VIOLATIONS" ]; then
-            echo "Error: Copyleft or non-permissive license keywords detected in codebase:"
-            echo "$FOUND_VIOLATIONS"
-            exit 1
-          fi
-          echo "No non-permissive license keywords detected."
+      - name: Scan Copyleft & Non-Permissive License Keywords (xtask Envelope)
+        run: cargo run --locked -p xtask -- --check-copyleft
 
   # =========================================================================
   # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK
@@ -376,8 +366,11 @@ jobs:
           print(f"Active workspace manifests match {ver}; CMake & C headers match {c_str}.")
           PY
 
-      - name: Verify Workspace DAG, Purity, Invariants Ledger & Hygiene (xtask)
+      - name: Verify Workspace DAG, Purity, Verification Envelope & Hygiene (xtask)
         run: cargo run --locked -p xtask -- --check
+
+      - name: Run xtask Positive-Control Mutation Self-Tests
+        run: cargo test --locked -p xtask
 
   # =========================================================================
   # 3. C/C++ FFI & CTEST BUILD MATRIX

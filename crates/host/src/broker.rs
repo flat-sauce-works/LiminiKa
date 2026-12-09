@@ -151,6 +151,41 @@ pub enum ReclaimResult {
     MustSleep,
 }
 
+/// Scoped read-only recency projection supplied by [`ResourceBroker`] during arbitration callbacks
+/// so [`BrokerDomain::reclaim_one`] can order internal elastic evictions by `max Delta t` without
+/// retaining a long-lived `&ObserverIndex` borrow that conflicts with `&mut DomainRuntime`.
+#[derive(Debug, Clone, Copy)]
+pub struct BrokerRecencyView<'a> {
+    observer_index: &'a ObserverIndex,
+    now: LogicalEpoch,
+}
+
+impl<'a> BrokerRecencyView<'a> {
+    /// Creates a recency view pinned to `observer_index` at logical epoch `now`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(observer_index: &'a ObserverIndex, now: LogicalEpoch) -> Self {
+        Self {
+            observer_index,
+            now,
+        }
+    }
+
+    /// Returns the elapsed logical macro epochs (`Delta t`) since `space_id` was last active.
+    #[inline(always)]
+    #[must_use]
+    pub fn main_elapsed(&self, space_id: SpaceId) -> u32 {
+        self.observer_index.main_elapsed(space_id, self.now)
+    }
+
+    /// Returns the current logical macro epoch for this arbitration tick.
+    #[inline(always)]
+    #[must_use]
+    pub const fn now_epoch(&self) -> LogicalEpoch {
+        self.now
+    }
+}
+
 /// Domain-agnostic participant arbitrated by [`ResourceBroker`].
 pub trait BrokerDomain {
     /// Stable identifier for deterministic tie-breaking and reporting.
@@ -172,7 +207,11 @@ pub trait BrokerDomain {
     fn is_sleeping(&self) -> bool;
 
     /// Attempts to free one elastic slot on `axis` without degrading below accuracy floor.
-    fn reclaim_one(&mut self, axis: AxisId) -> ReclaimResult;
+    ///
+    /// Receives a scoped [`BrokerRecencyView`] so multi-slot adapters can evict their stalest
+    /// unfocused slot (`max Delta t`) without borrowing `&ObserverIndex` across
+    /// `DomainRuntime::arbitrate_resources`.
+    fn reclaim_one(&mut self, axis: AxisId, recency: BrokerRecencyView<'_>) -> ReclaimResult;
 
     /// Transitions an unfocused domain into dormant sleep (`Tier2`), releasing upstream floor
     /// capacity for the focused domain. Returns `true` if the domain entered sleep.
@@ -695,11 +734,13 @@ impl ResourceBroker {
         unfocused.sort_by(order_stale_first);
         focused.sort_by(order_stale_first);
 
+        let recency = BrokerRecencyView::new(observer_index, now);
+
         // Phase 1: Reclaim one elastic slot from the stalest unfocused domain first.
         let mut any_must_sleep = false;
         let mut unfocused_must_sleep: Vec<(usize, DomainId)> = Vec::new();
         for &(idx, _dt, domain_id) in &unfocused {
-            match domains[idx].reclaim_one(axis) {
+            match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
                     return Some(BrokerAction::EvictedElasticSlot { axis, domain_id });
                 }
@@ -740,7 +781,7 @@ impl ResourceBroker {
         // Phase 3: Reclaim one elastic slot from the focused domain only after all eligible
         // unfocused elastic evictions and sleeps have been exhausted.
         for &(idx, _dt, domain_id) in &focused {
-            match domains[idx].reclaim_one(axis) {
+            match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
                     return Some(BrokerAction::EvictedElasticSlot { axis, domain_id });
                 }
@@ -873,7 +914,7 @@ mod tests {
             self.tier == OffloadTier::Tier2
         }
 
-        fn reclaim_one(&mut self, axis: AxisId) -> ReclaimResult {
+        fn reclaim_one(&mut self, axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
             if (self.mask & axis.bit()) == 0 || self.is_sleeping() {
                 return ReclaimResult::AlreadyAtFloor;
             }
@@ -1327,7 +1368,11 @@ mod tests {
             fn is_sleeping(&self) -> bool {
                 self.sleeping
             }
-            fn reclaim_one(&mut self, _axis: AxisId) -> ReclaimResult {
+            fn reclaim_one(
+                &mut self,
+                _axis: AxisId,
+                _recency: BrokerRecencyView<'_>,
+            ) -> ReclaimResult {
                 if self.force_must_sleep {
                     ReclaimResult::MustSleep
                 } else {
@@ -1545,7 +1590,11 @@ mod tests {
             fn is_sleeping(&self) -> bool {
                 self.tier == OffloadTier::Tier2
             }
-            fn reclaim_one(&mut self, axis: AxisId) -> ReclaimResult {
+            fn reclaim_one(
+                &mut self,
+                axis: AxisId,
+                _recency: BrokerRecencyView<'_>,
+            ) -> ReclaimResult {
                 if (self.mask & axis.bit()) == 0 || self.is_sleeping() {
                     return ReclaimResult::AlreadyAtFloor;
                 }

@@ -520,8 +520,9 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wal
     assert!(!runtime.llm_cache().is_resident(foreign_slot));
     assert!(
         !runtime
-            .pager()
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
             .resident_executor_slots()
+            .unwrap()
             .contains(&foreign_slot),
         "PageManager must not keep foreign space resident after slot hook FingerprintMismatch"
     );
@@ -874,10 +875,8 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     let mut broker = ResourceBroker::new(policy).expect("valid broker policy");
 
     let mut domains = [
-        LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), true, &mut cache_a)
-            .with_observer_index(&observer, now_epoch),
-        LlmBrokerDomain::new(DomainId(2), SpaceId(10), axis0.bit(), false, &mut cache_b)
-            .with_observer_index(&observer, now_epoch),
+        LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), true, &mut cache_a),
+        LlmBrokerDomain::new(DomainId(2), SpaceId(10), axis0.bit(), false, &mut cache_b),
     ];
 
     let high_pressure = [AxisReading::new(axis0, 16, false)];
@@ -1007,10 +1006,12 @@ fn broker_domain_requeues_slot_and_holds_tier1_when_tier1_restore_fails() {
     let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
     let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
 
+    let obs = ObserverIndex::new(4, 4);
+    let recency = liminika_host::BrokerRecencyView::new(&obs, LogicalEpoch::ZERO);
     let axis0 = AxisId::new(0).unwrap();
     let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
     assert_eq!(
-        domain.reclaim_one(axis0),
+        domain.reclaim_one(axis0, recency),
         liminika_host::ReclaimResult::Freed
     );
     assert_eq!(domain.current_tier(), OffloadTier::Tier1);
@@ -1168,6 +1169,8 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
     let _ = cache.ensure_loaded(SpaceId(0), ExecutorSlotId(0)).unwrap();
     let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
 
+    let obs = ObserverIndex::new(4, 4);
+    let recency = liminika_host::BrokerRecencyView::new(&obs, LogicalEpoch::ZERO);
     let axis0 = AxisId::new(0).unwrap();
     let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
 
@@ -1175,7 +1178,7 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
     // deduplicated (len == 1, never growing unbounded).
     for _ in 0..5 {
         assert_eq!(
-            domain.reclaim_one(axis0),
+            domain.reclaim_one(axis0, recency),
             liminika_host::ReclaimResult::Freed
         );
         assert_eq!(domain.queued_restore_count(), 1);
@@ -1191,11 +1194,11 @@ fn broker_domain_deduplicates_restore_queue_and_skips_already_resident_entries()
         .ensure_loaded(SpaceId(2), ExecutorSlotId(2))
         .unwrap();
     assert_eq!(
-        domain.reclaim_one(axis0),
+        domain.reclaim_one(axis0, recency),
         liminika_host::ReclaimResult::Freed
     );
     assert_eq!(
-        domain.reclaim_one(axis0),
+        domain.reclaim_one(axis0, recency),
         liminika_host::ReclaimResult::Freed
     );
     assert_eq!(domain.queued_restore_count(), 2);
@@ -1347,15 +1350,17 @@ fn broker_domain_restore_one_rotates_failing_slot_instead_of_livelocking() {
     let _ = cache.ensure_loaded(SpaceId(1), ExecutorSlotId(1)).unwrap();
     let _ = cache.ensure_loaded(SpaceId(2), ExecutorSlotId(2)).unwrap();
 
+    let obs = ObserverIndex::new(4, 4);
+    let recency = liminika_host::BrokerRecencyView::new(&obs, LogicalEpoch::ZERO);
     let axis0 = AxisId::new(0).unwrap();
     let mut domain = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
     // Reclaim slot 1 first (oldest unfocused), then slot 2 (now at top of LIFO restore queue).
     assert_eq!(
-        domain.reclaim_one(axis0),
+        domain.reclaim_one(axis0, recency),
         liminika_host::ReclaimResult::Freed
     );
     assert_eq!(
-        domain.reclaim_one(axis0),
+        domain.reclaim_one(axis0, recency),
         liminika_host::ReclaimResult::Freed
     );
     assert_eq!(domain.queued_restore_count(), 2);
@@ -1608,9 +1613,10 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert!(sidecar_out.contour.surface_tension);
     assert_eq!(
         runtime
-            .domain_runtime()
-            .observer_index()
-            .local_epoch(SpaceId(2)),
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .space_worldline(SpaceId(2))
+            .unwrap()
+            .local_epoch,
         LogicalEpoch::ZERO,
         "passive timeless target clock must never advance on consultation"
     );
@@ -1668,11 +1674,9 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert!(!steered.composed.is_zero());
     assert_eq!(steered.phase_deltas_rad.len(), geom.num_q_heads);
     assert!(deep_out.domain_outcome.trace_deposited);
+    let local_view = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        runtime
-            .domain_runtime()
-            .observer_index()
-            .local_epoch(SpaceId(0)),
+        local_view.space_worldline(SpaceId(0)).unwrap().local_epoch,
         LogicalEpoch::new(1)
     );
     assert!(
@@ -1685,12 +1689,12 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
             > 0
     );
 
-    // 3. Transparent live Mermaid & telemetry access through PagedLlmRuntime.
-    let mermaid = runtime.render_live_domain_map_mermaid(DomainMapFilter::All);
+    // 3. Transparent live Mermaid & telemetry access through DomainWholeView.
+    let mermaid = local_view.render_live_mermaid(DomainMapFilter::All);
     assert!(mermaid.contains("deep_llm_root"));
     assert!(mermaid.contains("sidecar_contour_only"));
     assert!(mermaid.contains("timeless_ethics"));
-    assert!(runtime.telemetry_snapshot().total_active_temporal >= 2);
+    assert!(local_view.live_telemetry().total_active_temporal >= 2);
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -2871,6 +2875,171 @@ fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
     assert_eq!(domains[0].queued_restore_count(), 0);
     assert!(!domains[0].restore_one(axis0));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borrow_conflict() {
+    let tmp = fresh_temp_dir("paged_broker_direct_recency");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let probes = [
+        "direct broker probe 0",
+        "direct broker probe 1",
+        "direct broker probe 2",
+        "direct broker probe 3",
+        "direct broker probe 4",
+        "direct broker probe 5",
+        "direct broker probe 6",
+        "direct broker probe 7",
+    ];
+    let model_hash: u64 = 0x51A7_000D;
+    let fp = PrebakeFingerprint::new(model_hash, &probes, geom);
+    let art = bake_space_artifact(model_hash, geom, &probes, 0x000D);
+
+    let hub_topo = build_hub_topology();
+    let leaf_topo = build_leaf_topology();
+    let bounds = default_host_bounds();
+    let res = default_host_resonance();
+    let make_sp =
+        |name: &str, parent: Option<usize>, parent_port: u8, slot: u32, sig: u32| SpaceBlueprint {
+            name: name.to_string(),
+            parent,
+            parent_port,
+            role_flags: if parent.is_none() {
+                PORT_ROLE_ANCHOR
+            } else {
+                PORT_ROLE_SUBSPACE
+            },
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: sig,
+            domain_tag: 0,
+            topology: if parent.is_none() {
+                hub_topo
+            } else {
+                leaf_topo
+            },
+            bound_specs: bounds,
+            resonance: res,
+            page_locator: PageLocator {
+                blueprint_rel: format!("{name}.lmnk"),
+                state_rel: None,
+            },
+            executor_slot: Some(ExecutorSlotId(slot)),
+            absence_mode: None,
+        };
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_sp("focus_space", None, 0, 0, 0x1111_0001),
+            make_sp("stale_space", Some(0), 1, 1, 0x2222_0002),
+            make_sp("recent_space", Some(0), 2, 2, 0x3333_0003),
+        ],
+        cross_links: Vec::new(),
+    };
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 32,
+        pressure_exit_headroom_q7: 64,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(4),
+        restore_hold: HoldTicks::new(1),
+    };
+    let origin = WallClockSec::new(1_760_000_000);
+    let host_rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("host runtime")
+    .with_broker_policy(policy)
+    .expect("broker policy");
+
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 8);
+    for slot in 0..3u32 {
+        let sid = ExecutorSlotId(slot);
+        cache.register_slot(sid, format!("s{slot}.lmnkc")).unwrap();
+        cache.write_slot_cache(sid, &art).unwrap();
+    }
+    let mut paged = PagedLlmRuntime::new(host_rt, cache);
+    let telemetry = CalmTelemetry;
+
+    let make_calm = |sig: u32| {
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.observations[0].locality_sig = sig;
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp
+    };
+
+    // Step stale_space first (macro epoch 1), then recent_space (macro epoch 2), then focus_space
+    // (macro epoch 3). Also touch stale_space in LlmSlotCache LAST so raw LRU tick would pick
+    // recent_space, proving BrokerRecencyView's live ObserverIndex max-Delta-t ordering wins!
+    for (sid, sig, dt) in [
+        (SpaceId(1), 0x2222_0002, 1u64),
+        (SpaceId(2), 0x3333_0003, 2u64),
+        (SpaceId(0), 0x1111_0001, 3u64),
+    ] {
+        let mut budget = StepBudget::new(1);
+        let _ = paged
+            .step_domain(DomainStepRequest {
+                focus_id: sid,
+                base_input: &make_calm(sig),
+                query_sig: sig,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: origin.saturating_add_sec(dt),
+            })
+            .expect("step space");
+    }
+    // Re-touch stale_space (slot 1) in cache so its LRU tick is newer than slot 2, while its
+    // ObserverIndex macro epoch (1) is strictly older than slot 2's macro epoch (2).
+    let _ = paged
+        .llm_cache_mut()
+        .ensure_loaded(SpaceId(1), ExecutorSlotId(1))
+        .unwrap();
+    paged
+        .llm_cache_mut()
+        .set_focus_floor(Some(ExecutorSlotId(0)), None);
+
+    // Direct split-borrow arbitration through PagedLlmRuntime::parts_mut() + DomainRuntime::arbitrate_resources
+    // with ZERO lifetime/borrow conflict against ObserverIndex!
+    let axis0 = AxisId::new(0).unwrap();
+    let decision = {
+        let (runtime, llm_cache) = paged.parts_mut();
+        let mut domains = [LlmBrokerDomain::new(
+            DomainId(7),
+            SpaceId(0),
+            axis0.bit(),
+            false,
+            llm_cache,
+        )];
+        runtime.arbitrate_resources(&[AxisReading::new(axis0, 8, false)], &mut domains)
+    };
+    assert_eq!(
+        decision.actions,
+        vec![BrokerAction::EvictedElasticSlot {
+            axis: axis0,
+            domain_id: DomainId(7),
+        }]
+    );
+    assert!(
+        !paged.llm_cache().is_resident(ExecutorSlotId(1)),
+        "BrokerRecencyView must evict stale_space (max Delta t) over newer-epoch recent_space"
+    );
+    assert!(paged.llm_cache().is_resident(ExecutorSlotId(2)));
+    assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
+    assert_eq!(paged.public_whole_view().tightest_axis(), Some(axis0));
 
     let _ = fs::remove_dir_all(&tmp);
 }

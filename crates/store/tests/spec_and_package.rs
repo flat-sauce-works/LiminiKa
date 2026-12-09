@@ -667,12 +667,13 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                 .expect("fast_monitor problem");
             assert_eq!(fm_prob.timeless_links_consulted, 1);
             assert_eq!(fm_prob.pulse.epoch_id, LogicalEpoch::new(2));
+            let local_view = rt.whole_view(liminika_host::TelemetryScope::LocalInclusive);
             assert_eq!(
-                rt.observer_index().local_epoch(SpaceId(3)),
+                local_view.space_worldline(SpaceId(3)).unwrap().local_epoch,
                 LogicalEpoch::ZERO
             );
 
-            let live_mmd = rt.render_live_domain_map_mermaid(DomainMapFilter::All);
+            let live_mmd = local_view.render_live_mermaid(DomainMapFilter::All);
             assert!(live_mmd.contains("-.->"));
             assert!(live_mmd.contains("TIMELESS"));
         }
@@ -823,7 +824,10 @@ space root {
                 None,
             )
             .unwrap();
-        let hdr = *rt.observer_index().header(SpaceId(2)).unwrap();
+        let hdr = rt
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .space_worldline(SpaceId(2))
+            .unwrap();
         let st = rt.resident_state(SpaceId(2)).unwrap().clone();
         (out, hdr, st)
     };

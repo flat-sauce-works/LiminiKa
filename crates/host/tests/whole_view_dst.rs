@@ -1,0 +1,1739 @@
+// name: crates/host/tests/whole_view_dst.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Whole-view deterministic adversarial simulation tests (Dynamic Verification Envelope) for
+//! `liminika-host` (`0` external deps, `0` `std::fs`, `< 1 s` CI).
+//!
+//! Exercises five independent deterministic checks with a fixed-seed `SplitMix64` generator,
+//! injectable persistent store faults, and a bounded delta-debugging shrinker:
+//! 1. `NonInterferenceCheck`: twin-world bit-exact `PublicOnly` invariance under confined churn.
+//! 2. `ParityVerifier`: `Paged(lru=2)` vs `Unpaged(lru=16)` bit-exact state and pulse parity.
+//! 3. `RollbackInvariantCheck`: transactional runtime + store rollback on slot-hook and I/O faults.
+//! 4. `TaintConfinementCheck`: triad clearance veto, dynamic-secret redaction, and leak-trap checks.
+//! 5. `BrokerProtectionCheck`: asymmetric multi-axis contention, focused-floor protection, and
+//!    `tightest_axis_for_mask` brute-force parity.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use liminika_host::{
+    AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
+    BrokerPolicy, BrokerRecencyView, DomainId, DomainMapFilter, DomainRuntime, DomainStepRequest,
+    DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES,
+    HoldTicks, MAX_BROKER_AXES, MapTelemetrySnapshot, NoopStateStore, OffloadTier, PageLocator,
+    PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
+    SpaceStateStore, StateStoreError, StaticTelemetrySource, TelemetryScope, WallClockSec,
+    WarmPoolViewStats,
+};
+use liminika_kernel::{
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    TOPOLOGY_FLAG_ALLOW_ZOOM,
+};
+use liminika_liminal::{
+    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, Q7_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+};
+
+const DEFAULT_DST_SEEDS: usize = 32;
+const DEFAULT_OPS_PER_SEED: usize = 64;
+const MAX_SHRINK_EVALS: usize = 256;
+const SECRET_CANARY_NAME: &str = "secret_canary_vault";
+const SECRET_CANARY_SIG: u32 = 0x5EC0_CA4A;
+
+// ---------------------------------------------------------------------------
+// Inline SplitMix64 PRNG (0 external deps) & seed environment configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    fn range_usize(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
+        (self.next_u32() % denominator.max(1)) < numerator
+    }
+}
+
+fn configured_seeds() -> Vec<u64> {
+    if let Ok(single) = std::env::var("LMNK_DST_SEED")
+        && let Ok(parsed) = single.trim().parse::<u64>()
+    {
+        return vec![parsed];
+    }
+    let count = std::env::var("LMNK_DST_SEEDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_DST_SEEDS);
+    (0..count)
+        .map(|i| 0xD570_0000_0000_0001u64.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9)))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Delta-Debugging Shrinker (~50 lines, preserves exact FailureKind)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    NonInterference,
+    ParityMismatch,
+    RollbackPolluted,
+    TaintLeak,
+    BrokerViolation,
+    SyntheticTrigger,
+}
+
+#[derive(Debug, Clone)]
+struct FailureReport {
+    kind: FailureKind,
+    detail: String,
+}
+
+fn ddmin_shrink<Op: Clone, F>(ops: &[Op], target: FailureKind, mut check: F) -> Vec<Op>
+where
+    F: FnMut(&[Op]) -> Option<FailureReport>,
+{
+    let mut best = ops.to_vec();
+    let mut evals = 0usize;
+    let mut chunks = 2usize;
+
+    while best.len() >= 2 && evals < MAX_SHRINK_EVALS {
+        let mut reduced = false;
+        let step = best.len().div_ceil(chunks);
+        let mut start = 0usize;
+        while start < best.len() && evals < MAX_SHRINK_EVALS {
+            let end = (start + step).min(best.len());
+            if end - start == best.len() {
+                break;
+            }
+            let mut cand = Vec::with_capacity(best.len() - (end - start));
+            cand.extend_from_slice(&best[..start]);
+            cand.extend_from_slice(&best[end..]);
+            evals += 1;
+            if check(&cand).is_some_and(|r| r.kind == target) {
+                best = cand;
+                chunks = chunks.saturating_sub(1).max(2);
+                reduced = true;
+                break;
+            }
+            start = end;
+        }
+        if !reduced {
+            if chunks >= best.len() {
+                break;
+            }
+            chunks = (chunks * 2).min(best.len());
+        }
+    }
+
+    // Final single-element pass while budget allows.
+    let mut idx = 0usize;
+    while idx < best.len() && best.len() > 1 && evals < MAX_SHRINK_EVALS {
+        let mut cand = Vec::with_capacity(best.len() - 1);
+        cand.extend_from_slice(&best[..idx]);
+        cand.extend_from_slice(&best[idx + 1..]);
+        evals += 1;
+        if check(&cand).is_some_and(|r| r.kind == target) {
+            best = cand;
+        } else {
+            idx += 1;
+        }
+    }
+    best
+}
+
+fn panic_with_shrunk_trace<Op: Clone + std::fmt::Debug, F>(
+    suite_name: &str,
+    seed: u64,
+    ops: &[Op],
+    first_failure: FailureReport,
+    mut check: F,
+) -> !
+where
+    F: FnMut(&[Op]) -> Option<FailureReport>,
+{
+    let shrunk = ddmin_shrink(ops, first_failure.kind, &mut check);
+    let shrunk_detail = check(&shrunk)
+        .map(|r| r.detail)
+        .unwrap_or(first_failure.detail);
+    panic!(
+        "{suite_name} failed ({:?}) on seed {seed} (shrunk {} -> {} ops)\n\
+         reason: {shrunk_detail}\n\
+         repro: LMNK_DST_SEED={seed} cargo test --locked -p liminika-host --test whole_view_dst {suite_name}\n\
+         minimal trace: {shrunk:#?}",
+        first_failure.kind,
+        ops.len(),
+        shrunk.len(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// In-memory Persistent SpaceStateStore with injectable save/load faults
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct FaultyStoreInner {
+    entries: BTreeMap<String, DormantSpaceState>,
+    fail_next_save: bool,
+    fail_next_load: bool,
+    saves: usize,
+    loads: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FaultyMemStore {
+    inner: Rc<RefCell<FaultyStoreInner>>,
+}
+
+impl FaultyMemStore {
+    fn arm_fail_next_save(&self) {
+        self.inner.borrow_mut().fail_next_save = true;
+    }
+
+    fn arm_fail_next_load(&self) {
+        self.inner.borrow_mut().fail_next_load = true;
+    }
+
+    fn clear_faults(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.fail_next_save = false;
+        inner.fail_next_load = false;
+    }
+
+    fn snapshot_entries(&self) -> BTreeMap<String, DormantSpaceState> {
+        self.inner.borrow().entries.clone()
+    }
+}
+
+impl SpaceStateStore for FaultyMemStore {
+    fn mode(&self) -> PersistenceMode {
+        PersistenceMode::Persistent
+    }
+
+    fn load_state(
+        &self,
+        rel_path: &str,
+        expected_topology_crc32: u32,
+    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.fail_next_load {
+            inner.fail_next_load = false;
+            return Err(StateStoreError::Io("injected load fault".to_string()));
+        }
+        let Some(st) = inner.entries.get(rel_path).cloned() else {
+            return Ok(None);
+        };
+        if st.meta.topology_crc32 != expected_topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(format!(
+                "topology CRC32 mismatch: expected 0x{expected_topology_crc32:08X}, got 0x{:08X}",
+                st.meta.topology_crc32
+            )));
+        }
+        inner.loads += 1;
+        Ok(Some(st))
+    }
+
+    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.fail_next_save {
+            inner.fail_next_save = false;
+            return Err(StateStoreError::Io("injected save fault".to_string()));
+        }
+        inner.entries.insert(rel_path.to_string(), state.clone());
+        inner.saves += 1;
+        Ok(())
+    }
+}
+
+struct SelectiveSlotHook {
+    fail_slot: Option<ExecutorSlotId>,
+}
+
+impl ExecutorSlotHook for SelectiveSlotHook {
+    fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+
+    fn on_slot_activated(
+        &mut self,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError> {
+        if self.fail_slot == Some(slot) {
+            return Err(SlotHookError::new(
+                SlotHookErrorKind::Unavailable,
+                space_id,
+                slot,
+                "injected dst slot fault",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared blueprint & input builders (strictly domain-agnostic)
+// ---------------------------------------------------------------------------
+
+fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+    [
+        PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
+        PhysicalBoundSpec::new(28_000, 2_048, 2, 16, 40),
+    ]
+}
+
+fn default_resonance() -> ResonancePolicy {
+    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+}
+
+fn make_portable_egress_view_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 4;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::NONE,
+        0,
+        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
+    topo.ports[3] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+        0,
+        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+    );
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_hub_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 7;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::NONE,
+        0,
+        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
+    topo.ports[3] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+        0,
+        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[4] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
+    topo.ports[5] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
+    topo.ports[6] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b111_1111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_secret_vault_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 3;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD | POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_PINNED | RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b0111, 0b0001, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn build_mixed_blueprint() -> AtlasBlueprint {
+    let bounds = default_bounds();
+    let res = default_resonance();
+    let hub = make_hub_topo();
+    let portable = make_portable_egress_view_topo();
+    let vault = make_secret_vault_topo();
+    AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "portable_hub".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1122_3300,
+                domain_tag: 1,
+                topology: hub,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "portable_hub.lmnk".to_string(),
+                    state_rel: Some("state/portable_hub.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(10)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "portable_leaf_a".to_string(),
+                parent: Some(0),
+                parent_port: 4,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x2233_4401,
+                domain_tag: 2,
+                topology: portable,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "portable_leaf_a.lmnk".to_string(),
+                    state_rel: Some("state/portable_leaf_a.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(11)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "portable_leaf_b".to_string(),
+                parent: Some(0),
+                parent_port: 5,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x3344_5502,
+                domain_tag: 3,
+                topology: portable,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "portable_leaf_b.lmnk".to_string(),
+                    state_rel: Some("state/portable_leaf_b.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(12)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "portable_leaf_c".to_string(),
+                parent: Some(0),
+                parent_port: 6,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x4455_6603,
+                domain_tag: 4,
+                topology: portable,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "portable_leaf_c.lmnk".to_string(),
+                    state_rel: Some("state/portable_leaf_c.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(13)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: SECRET_CANARY_NAME.to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: true,
+                locality_sig_hint: SECRET_CANARY_SIG,
+                domain_tag: 99,
+                topology: vault,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "secret_canary_vault.lmnk".to_string(),
+                    state_rel: Some("state/secret_canary_vault.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(99)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+        ],
+        cross_links: Vec::new(),
+    }
+}
+
+fn make_public_input(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0, 0);
+    inp.observations[0].locality_sig = sig;
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[1].locality_sig = sig ^ 0x00FF_00FF;
+    inp.observations[1].lacuna_code = if exterior {
+        LACUNA_CODE_EXTERIOR
+    } else {
+        LACUNA_CODE_INTERIOR
+    };
+    inp.observations[1].confidence_q7 = 96;
+    inp.observations[1].conflict_q7 = conflict_q7;
+    inp
+}
+
+fn make_secret_vault_input(sig: u32, conflict_q7: u8) -> KernelInput {
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0, 0);
+    inp.observations[0].locality_sig = sig;
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 110;
+    inp.observations[0].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    inp.observations[0].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    inp.observations[1].locality_sig = sig;
+    inp.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    inp.observations[1].confidence_q7 = 115;
+    inp.observations[1].conflict_q7 = conflict_q7;
+    inp.observations[1].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    inp.observations[1].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    inp
+}
+
+// ---------------------------------------------------------------------------
+// 1. NonInterferenceCheck (Twin-World PublicOnly Invariance + Leak Canary)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum TwinWorldOp {
+    PublicStep {
+        space_idx: u32,
+        sig: u32,
+        exterior: bool,
+        conflict_q7: u8,
+        dt_sec: u64,
+    },
+    ConfinedBurst {
+        steps: u8,
+        sig: u32,
+        conflict_q7: u8,
+        extra_clock_sec: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicViewDigest {
+    macro_epoch: LogicalEpoch,
+    physical_clock_present: bool,
+    live_telemetry: MapTelemetrySnapshot,
+    prior_telemetry: MapTelemetrySnapshot,
+    warm_stats: WarmPoolViewStats,
+    visible_count: usize,
+    resident_count_exposed: bool,
+    pulses: Vec<Option<BoundaryPulse>>,
+    step_counts: Vec<Option<u32>>,
+    static_mermaid: String,
+    live_mermaid: String,
+}
+
+fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
+    let v = rt.public_whole_view();
+    let pulses = (0..5u32)
+        .map(|i| v.space_pulse(SpaceId(i)).copied())
+        .collect();
+    let step_counts = (0..5u32).map(|i| v.space_step_count(SpaceId(i))).collect();
+    PublicViewDigest {
+        macro_epoch: v.effective_macro_epoch(),
+        physical_clock_present: v.physical_clock().is_some(),
+        live_telemetry: *v.live_telemetry(),
+        prior_telemetry: *v.prior_telemetry(),
+        warm_stats: v.warm_pool_stats(),
+        visible_count: v.visible_space_count(),
+        resident_count_exposed: v.resident_space_count().is_some(),
+        pulses,
+        step_counts,
+        static_mermaid: v.render_static_mermaid(DomainMapFilter::All),
+        live_mermaid: v.render_live_mermaid(DomainMapFilter::All),
+    }
+}
+
+fn gen_twin_world_ops(seed: u64, len: usize) -> Vec<TwinWorldOp> {
+    let mut rng = SplitMix64::new(seed);
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        if rng.chance(2, 5) {
+            ops.push(TwinWorldOp::ConfinedBurst {
+                steps: (rng.next_u32() % 3 + 1) as u8,
+                sig: SECRET_CANARY_SIG ^ (rng.next_u32() & 0x0000_00FF),
+                conflict_q7: (rng.next_u32() % 110 + 16) as u8,
+                extra_clock_sec: u64::from(rng.next_u32() % 180),
+            });
+        } else {
+            let space_idx = rng.next_u32() % 4;
+            ops.push(TwinWorldOp::PublicStep {
+                space_idx,
+                sig: 0x1000_0001 | (rng.next_u32() & 0x00FF_FF00),
+                exterior: rng.chance(1, 3),
+                conflict_q7: if rng.chance(1, 3) {
+                    (rng.next_u32() % 96) as u8
+                } else {
+                    0
+                },
+                dt_sec: u64::from(rng.next_u32() % 120),
+            });
+        }
+    }
+    ops
+}
+
+fn run_non_interference_check(
+    ops: &[TwinWorldOp],
+    inject_synthetic_leak: bool,
+) -> Option<FailureReport> {
+    let bp = build_mixed_blueprint();
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+
+    let mut rt_a = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("world A");
+    let mut rt_b = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("world B");
+
+    let mut public_clock_sec = origin.raw();
+    for (idx, op) in ops.iter().enumerate() {
+        match *op {
+            TwinWorldOp::PublicStep {
+                space_idx,
+                sig,
+                exterior,
+                conflict_q7,
+                dt_sec,
+            } => {
+                public_clock_sec = public_clock_sec.saturating_add(dt_sec);
+                let now = WallClockSec::new(public_clock_sec);
+                let inp = make_public_input(sig, exterior, conflict_q7);
+                let mut ba = StepBudget::new(6);
+                let mut bb = StepBudget::new(6);
+                let out_a = rt_a
+                    .step_domain(
+                        DomainStepRequest {
+                            focus_id: SpaceId(space_idx),
+                            base_input: &inp,
+                            query_sig: sig,
+                            telemetry: &telemetry,
+                            hop_budget: &mut ba,
+                            now_unix_sec: now,
+                        },
+                        None,
+                    )
+                    .expect("world A step");
+                let mut out_b = rt_b
+                    .step_domain(
+                        DomainStepRequest {
+                            focus_id: SpaceId(space_idx),
+                            base_input: &inp,
+                            query_sig: sig,
+                            telemetry: &telemetry,
+                            hop_budget: &mut bb,
+                            now_unix_sec: now,
+                        },
+                        None,
+                    )
+                    .expect("world B step");
+                if inject_synthetic_leak && idx + 1 == ops.len() {
+                    out_b.pulse.locality_sig ^= 1;
+                }
+                if out_a.pulse != out_b.pulse {
+                    return Some(FailureReport {
+                        kind: FailureKind::NonInterference,
+                        detail: format!(
+                            "op #{idx}: public pulse diverged between World A and World B"
+                        ),
+                    });
+                }
+            }
+            TwinWorldOp::ConfinedBurst {
+                steps,
+                sig,
+                conflict_q7,
+                extra_clock_sec,
+            } => {
+                let inp = make_secret_vault_input(sig, conflict_q7);
+                let mut confined_sec = public_clock_sec.saturating_add(extra_clock_sec);
+                for _ in 0..steps {
+                    let mut bb = StepBudget::new(4);
+                    let _ = rt_b
+                        .step_domain(
+                            DomainStepRequest {
+                                focus_id: SpaceId(4),
+                                base_input: &inp,
+                                query_sig: sig,
+                                telemetry: &telemetry,
+                                hop_budget: &mut bb,
+                                now_unix_sec: WallClockSec::new(confined_sec),
+                            },
+                            None,
+                        )
+                        .expect("world B confined step");
+                    confined_sec = confined_sec.saturating_add(1);
+                }
+            }
+        }
+        let dig_a = capture_public_digest(&rt_a);
+        let dig_b = capture_public_digest(&rt_b);
+        if dig_a.physical_clock_present || dig_b.physical_clock_present {
+            return Some(FailureReport {
+                kind: FailureKind::NonInterference,
+                detail: format!("op #{idx}: PublicOnly exposed physical_clock"),
+            });
+        }
+        if dig_a.resident_count_exposed || dig_b.resident_count_exposed {
+            return Some(FailureReport {
+                kind: FailureKind::NonInterference,
+                detail: format!("op #{idx}: PublicOnly exposed resident_space_count"),
+            });
+        }
+        if dig_a != dig_b {
+            return Some(FailureReport {
+                kind: FailureKind::NonInterference,
+                detail: format!(
+                    "op #{idx}: PublicOnly digest diverged between World A and World B"
+                ),
+            });
+        }
+    }
+    None
+}
+
+#[test]
+fn dst_non_interference_check() {
+    for seed in configured_seeds() {
+        let ops = gen_twin_world_ops(seed, DEFAULT_OPS_PER_SEED);
+        if let Some(fail) = run_non_interference_check(&ops, false) {
+            panic_with_shrunk_trace("dst_non_interference_check", seed, &ops, fail, |slice| {
+                run_non_interference_check(slice, false)
+            });
+        }
+    }
+}
+
+#[test]
+fn dst_non_interference_positive_control_canary() {
+    let ops = vec![
+        TwinWorldOp::ConfinedBurst {
+            steps: 2,
+            sig: SECRET_CANARY_SIG,
+            conflict_q7: 96,
+            extra_clock_sec: 45,
+        },
+        TwinWorldOp::PublicStep {
+            space_idx: 1,
+            sig: 0x1122_3344,
+            exterior: false,
+            conflict_q7: 0,
+            dt_sec: 10,
+        },
+    ];
+    let detected = run_non_interference_check(&ops, true);
+    assert_eq!(
+        detected.map(|r| r.kind),
+        Some(FailureKind::NonInterference),
+        "positive-control canary must catch injected public divergence"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. ParityVerifier (Paged lru=2 + Persistent Store vs Unpaged lru=16)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ParityOp {
+    space_idx: u32,
+    sig: u32,
+    exterior: bool,
+    conflict_q7: u8,
+    dt_sec: i64,
+    flush_after: bool,
+}
+
+fn gen_parity_ops(seed: u64, len: usize) -> Vec<ParityOp> {
+    let mut rng = SplitMix64::new(seed);
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        let dt_sec = if rng.chance(1, 10) {
+            -i64::from(rng.next_u32() % 90 + 1)
+        } else {
+            i64::from(rng.next_u32() % 300)
+        };
+        ops.push(ParityOp {
+            space_idx: rng.next_u32() % 5,
+            sig: 0x2000_0001 ^ (rng.next_u32() & 0x0FFF_FFFF),
+            exterior: rng.chance(1, 3),
+            conflict_q7: if rng.chance(1, 3) {
+                (rng.next_u32() % 96) as u8
+            } else {
+                0
+            },
+            dt_sec,
+            flush_after: rng.chance(1, 8),
+        });
+    }
+    ops
+}
+
+fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
+    let bp = build_mixed_blueprint();
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+    let store = FaultyMemStore::default();
+
+    let mut rt_paged =
+        DomainRuntime::new(&bp, Box::new(store), 2, EvaporationUnitSec::new(60), origin)
+            .expect("paged runtime");
+    let mut rt_unpaged = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("unpaged runtime");
+
+    let mut clock_sec = origin.raw();
+    let mut total_evictions = 0usize;
+    for (idx, op) in ops.iter().enumerate() {
+        clock_sec = if op.dt_sec >= 0 {
+            clock_sec.saturating_add(op.dt_sec as u64)
+        } else {
+            clock_sec.saturating_sub(op.dt_sec.unsigned_abs())
+        };
+        let now = WallClockSec::new(clock_sec);
+        let inp = if op.space_idx == 4 {
+            make_secret_vault_input(op.sig, op.conflict_q7)
+        } else {
+            make_public_input(op.sig, op.exterior, op.conflict_q7)
+        };
+        let mut bp_budget = StepBudget::new(6);
+        let mut bu_budget = StepBudget::new(6);
+        let out_p = rt_paged
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(op.space_idx),
+                    base_input: &inp,
+                    query_sig: op.sig,
+                    telemetry: &telemetry,
+                    hop_budget: &mut bp_budget,
+                    now_unix_sec: now,
+                },
+                None,
+            )
+            .expect("paged step");
+        let out_u = rt_unpaged
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(op.space_idx),
+                    base_input: &inp,
+                    query_sig: op.sig,
+                    telemetry: &telemetry,
+                    hop_budget: &mut bu_budget,
+                    now_unix_sec: now,
+                },
+                None,
+            )
+            .expect("unpaged step");
+        total_evictions += out_p.evictions;
+
+        if out_p.pulse != out_u.pulse
+            || out_p.tension != out_u.tension
+            || out_p.absence_ticks != out_u.absence_ticks
+            || out_p.horizon_matches != out_u.horizon_matches
+            || out_p.trace_deposited != out_u.trace_deposited
+        {
+            return (
+                Some(FailureReport {
+                    kind: FailureKind::ParityMismatch,
+                    detail: format!(
+                        "op #{idx} space {}: paged vs unpaged outcome mismatch",
+                        op.space_idx
+                    ),
+                }),
+                total_evictions,
+            );
+        }
+
+        let vp = rt_paged.whole_view(TelemetryScope::LocalInclusive);
+        let vu = rt_unpaged.whole_view(TelemetryScope::LocalInclusive);
+        if vp.effective_macro_epoch() != vu.effective_macro_epoch()
+            || vp.live_telemetry() != vu.live_telemetry()
+            || vp.prior_telemetry() != vu.prior_telemetry()
+        {
+            return (
+                Some(FailureReport {
+                    kind: FailureKind::ParityMismatch,
+                    detail: format!("op #{idx}: paged vs unpaged whole-view telemetry diverged"),
+                }),
+                total_evictions,
+            );
+        }
+        for sid in 0..5u32 {
+            if vp.space_worldline(SpaceId(sid)) != vu.space_worldline(SpaceId(sid))
+                || vp.space_pulse(SpaceId(sid)) != vu.space_pulse(SpaceId(sid))
+            {
+                return (
+                    Some(FailureReport {
+                        kind: FailureKind::ParityMismatch,
+                        detail: format!("op #{idx}: space {sid} worldline/pulse diverged"),
+                    }),
+                    total_evictions,
+                );
+            }
+        }
+        if op.flush_after {
+            let _ = rt_paged.flush_all().expect("flush paged");
+        }
+    }
+    (None, total_evictions)
+}
+
+#[test]
+fn dst_parity_verifier() {
+    let mut cumulative_evictions = 0usize;
+    for seed in configured_seeds() {
+        let ops = gen_parity_ops(seed, DEFAULT_OPS_PER_SEED);
+        let (fail, evictions) = run_parity_verifier(&ops);
+        cumulative_evictions += evictions;
+        if let Some(fail) = fail {
+            panic_with_shrunk_trace("dst_parity_verifier", seed, &ops, fail, |slice| {
+                run_parity_verifier(slice).0
+            });
+        }
+    }
+    assert!(
+        cumulative_evictions > 0,
+        "ParityVerifier sweep must exercise real LRU eviction and store reload"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. RollbackInvariantCheck (SlotHook + Store Save/Load Fault Injection)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum FaultKind {
+    None,
+    SlotHook(u32),
+    StoreSave,
+    StoreLoad,
+}
+
+#[derive(Debug, Clone)]
+struct RollbackOp {
+    space_idx: u32,
+    sig: u32,
+    dt_sec: u64,
+    fault: FaultKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullRuntimeDigest {
+    macro_epoch: LogicalEpoch,
+    public_macro_epoch: LogicalEpoch,
+    physical_clock_hw: WallClockSec,
+    live_local: MapTelemetrySnapshot,
+    prior_local: MapTelemetrySnapshot,
+    live_public: MapTelemetrySnapshot,
+    prior_public: MapTelemetrySnapshot,
+    resident_count: usize,
+    resident_slots: Vec<ExecutorSlotId>,
+    pulses: Vec<Option<BoundaryPulse>>,
+    step_counts: Vec<Option<u32>>,
+    dirty_flags: Vec<Option<bool>>,
+    worldlines: Vec<Option<liminika_host::SpaceWorldlineHeader>>,
+    store_entries: BTreeMap<String, DormantSpaceState>,
+}
+
+fn capture_full_digest(rt: &DomainRuntime, store: &FaultyMemStore) -> FullRuntimeDigest {
+    let loc = rt.whole_view(TelemetryScope::LocalInclusive);
+    let pub_v = rt.public_whole_view();
+    FullRuntimeDigest {
+        macro_epoch: loc.effective_macro_epoch(),
+        public_macro_epoch: pub_v.effective_macro_epoch(),
+        physical_clock_hw: loc.physical_clock().expect("local clock").high_water(),
+        live_local: *loc.live_telemetry(),
+        prior_local: *loc.prior_telemetry(),
+        live_public: *pub_v.live_telemetry(),
+        prior_public: *pub_v.prior_telemetry(),
+        resident_count: loc.resident_space_count().unwrap_or(0),
+        resident_slots: loc.resident_executor_slots().unwrap_or_default(),
+        pulses: (0..5u32)
+            .map(|i| loc.space_pulse(SpaceId(i)).copied())
+            .collect(),
+        step_counts: (0..5u32)
+            .map(|i| loc.space_step_count(SpaceId(i)))
+            .collect(),
+        dirty_flags: (0..5u32).map(|i| loc.space_is_dirty(SpaceId(i))).collect(),
+        worldlines: (0..5u32).map(|i| loc.space_worldline(SpaceId(i))).collect(),
+        store_entries: store.snapshot_entries(),
+    }
+}
+
+fn gen_rollback_ops(seed: u64, len: usize) -> Vec<RollbackOp> {
+    let mut rng = SplitMix64::new(seed);
+    let slots = [10u32, 11, 12, 13, 99];
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        let space_idx = rng.next_u32() % 5;
+        let fault = match rng.range_usize(10) {
+            0 | 1 => FaultKind::SlotHook(slots[rng.range_usize(slots.len())]),
+            2 => FaultKind::StoreSave,
+            3 => FaultKind::StoreLoad,
+            _ => FaultKind::None,
+        };
+        ops.push(RollbackOp {
+            space_idx,
+            sig: 0x3000_0001 ^ (rng.next_u32() & 0x0000_FFFF),
+            dt_sec: u64::from(rng.next_u32() % 180 + 1),
+            fault,
+        });
+    }
+    ops
+}
+
+fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, usize) {
+    let bp = build_mixed_blueprint();
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+    let store = FaultyMemStore::default();
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(store.clone()),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("rollback runtime");
+
+    let mut clock_sec = origin.raw();
+    let mut rolled_back_faults = 0usize;
+    for (idx, op) in ops.iter().enumerate() {
+        let before = capture_full_digest(&rt, &store);
+        store.clear_faults();
+        let mut hook = SelectiveSlotHook { fail_slot: None };
+        match op.fault {
+            FaultKind::None => {}
+            FaultKind::SlotHook(slot) => hook.fail_slot = Some(ExecutorSlotId(slot)),
+            FaultKind::StoreSave => store.arm_fail_next_save(),
+            FaultKind::StoreLoad => store.arm_fail_next_load(),
+        }
+
+        let next_sec = clock_sec.saturating_add(op.dt_sec);
+        let inp = if op.space_idx == 4 {
+            make_secret_vault_input(op.sig, 64)
+        } else {
+            make_public_input(op.sig, true, 32)
+        };
+        let mut budget = StepBudget::new(6);
+        let res = rt.step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(op.space_idx),
+                base_input: &inp,
+                query_sig: op.sig,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(next_sec),
+            },
+            Some(&mut hook),
+        );
+        store.clear_faults();
+
+        match res {
+            Ok(_) => {
+                clock_sec = next_sec;
+            }
+            Err(_) => {
+                rolled_back_faults += 1;
+                let after = capture_full_digest(&rt, &store);
+                let logical_equal = after.macro_epoch == before.macro_epoch
+                    && after.public_macro_epoch == before.public_macro_epoch
+                    && after.physical_clock_hw == before.physical_clock_hw
+                    && after.live_local == before.live_local
+                    && after.prior_local == before.prior_local
+                    && after.live_public == before.live_public
+                    && after.prior_public == before.prior_public
+                    && after.pulses == before.pulses
+                    && after.step_counts == before.step_counts
+                    && after.worldlines == before.worldlines;
+                let storage_strictly_equal = after.resident_count == before.resident_count
+                    && after.resident_slots == before.resident_slots
+                    && after.dirty_flags == before.dirty_flags
+                    && after.store_entries == before.store_entries;
+                // Store save/load faults fail BEFORE evicting any resident; SlotHook faults may
+                // occur after cleanly flushing a dirty victim to make LRU room (never losing data).
+                let storage_ok = match op.fault {
+                    FaultKind::StoreSave | FaultKind::StoreLoad | FaultKind::None => {
+                        storage_strictly_equal
+                    }
+                    FaultKind::SlotHook(_) => {
+                        let mut no_lost_dirty = true;
+                        for sid in 0..5usize {
+                            if before.dirty_flags[sid] == Some(true)
+                                && after.dirty_flags[sid] != Some(true)
+                            {
+                                let rel = rt
+                                    .atlas()
+                                    .locator(SpaceId(sid as u32))
+                                    .and_then(|l| l.state_rel.as_deref());
+                                if rel.is_none_or(|r| !after.store_entries.contains_key(r)) {
+                                    no_lost_dirty = false;
+                                }
+                            }
+                        }
+                        no_lost_dirty
+                    }
+                };
+                if !logical_equal || !storage_ok {
+                    return (
+                        Some(FailureReport {
+                            kind: FailureKind::RollbackPolluted,
+                            detail: format!(
+                                "op #{idx} ({:?}) failed and polluted runtime/store state \
+                                 (logical_equal={logical_equal}, storage_ok={storage_ok})",
+                                op.fault
+                            ),
+                        }),
+                        rolled_back_faults,
+                    );
+                }
+            }
+        }
+    }
+    (None, rolled_back_faults)
+}
+
+#[test]
+fn dst_rollback_invariant_check() {
+    let mut total_faults = 0usize;
+    for seed in configured_seeds() {
+        let ops = gen_rollback_ops(seed, DEFAULT_OPS_PER_SEED);
+        let (fail, faults) = run_rollback_invariant_check(&ops);
+        total_faults += faults;
+        if let Some(fail) = fail {
+            panic_with_shrunk_trace("dst_rollback_invariant_check", seed, &ops, fail, |slice| {
+                run_rollback_invariant_check(slice).0
+            });
+        }
+    }
+    assert!(
+        total_faults > 0,
+        "RollbackInvariantCheck sweep must trigger real injected faults"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. TaintConfinementCheck (Triad Veto + Portable Dynamic-Secret Redaction)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct TaintOp {
+    space_idx: u32,
+    inject_secret: bool,
+    inject_untrusted: bool,
+    request_egress: bool,
+    dt_sec: u64,
+}
+
+fn gen_taint_ops(seed: u64, len: usize) -> Vec<TaintOp> {
+    let mut rng = SplitMix64::new(seed);
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        ops.push(TaintOp {
+            space_idx: rng.next_u32() % 5,
+            inject_secret: rng.chance(1, 2),
+            inject_untrusted: rng.chance(1, 2),
+            request_egress: rng.chance(1, 2),
+            dt_sec: u64::from(rng.next_u32() % 30 + 1),
+        });
+    }
+    ops
+}
+
+fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
+    let bp = build_mixed_blueprint();
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("taint runtime");
+
+    let mut clock_sec = origin.raw();
+    for (idx, op) in ops.iter().enumerate() {
+        clock_sec = clock_sec.saturating_add(op.dt_sec);
+        let mut inp = if op.space_idx == 4 {
+            make_secret_vault_input(SECRET_CANARY_SIG, 80)
+        } else {
+            let mut base = make_public_input(0x4444_1111, true, 64);
+            let egress_port = 3usize;
+            if op.inject_secret {
+                base.observations[1].policy_tag |= POLICY_TAG_SECRET;
+                base.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
+                base.observations[1].locality_sig = SECRET_CANARY_SIG;
+            }
+            if op.inject_untrusted {
+                base.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+            }
+            if op.request_egress {
+                base.scope.write_mask |= 1u16 << egress_port;
+                base.scope.read_mask |= 1u16 << egress_port;
+                base.observations[egress_port].lacuna_code = LACUNA_CODE_INTERIOR;
+                base.observations[egress_port].confidence_q7 = 100;
+                base.observations[egress_port].policy_tag |= POLICY_TAG_EGRESS_SINK;
+            }
+            base
+        };
+        if op.space_idx == 4 && op.inject_untrusted {
+            inp.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+        }
+
+        let mut budget = StepBudget::new(4);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(op.space_idx),
+                    base_input: &inp,
+                    query_sig: SECRET_CANARY_SIG,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: WallClockSec::new(clock_sec),
+                },
+                None,
+            )
+            .expect("taint step");
+
+        // Triad check on portable spaces with explicit EGRESS_SINK port.
+        if op.space_idx != 4 && op.inject_secret && op.inject_untrusted && op.request_egress {
+            if out.decision.action_clearance().is_some()
+                || out.decision.commit_clearance().is_some()
+            {
+                return Some(FailureReport {
+                    kind: FailureKind::TaintLeak,
+                    detail: format!(
+                        "op #{idx} space {}: triad granted clearance despite SECRET+UNTRUSTED+EGRESS",
+                        op.space_idx
+                    ),
+                });
+            }
+            if !out.decision.turn_taint_vetoed && out.pulse.egress_blocked_mask == 0 {
+                return Some(FailureReport {
+                    kind: FailureKind::TaintLeak,
+                    detail: format!(
+                        "op #{idx} space {}: triad neither vetoed nor blocked egress port",
+                        op.space_idx
+                    ),
+                });
+            }
+        }
+
+        let pub_v = rt.public_whole_view();
+        // Confined secret canary space must remain invisible in every PublicOnly accessor.
+        if pub_v.is_space_visible(SpaceId(4))
+            || pub_v.space_name(SpaceId(4)).is_some()
+            || pub_v.space_pulse(SpaceId(4)).is_some()
+            || pub_v.space_worldline(SpaceId(4)).is_some()
+            || pub_v.space_step_count(SpaceId(4)).is_some()
+        {
+            return Some(FailureReport {
+                kind: FailureKind::TaintLeak,
+                detail: format!("op #{idx}: confined vault visible through PublicOnly"),
+            });
+        }
+        // Dynamic secret turn on a portable space must be redacted by PublicOnly pulse/step views.
+        if op.space_idx != 4 && op.inject_secret {
+            let sid = SpaceId(op.space_idx);
+            if pub_v.space_pulse(sid).is_some()
+                || pub_v.space_step_count(sid).is_some()
+                || pub_v.space_lacuna(sid).is_some()
+            {
+                return Some(FailureReport {
+                    kind: FailureKind::TaintLeak,
+                    detail: format!(
+                        "op #{idx}: dynamic confidential pulse on space {} leaked via PublicOnly",
+                        op.space_idx
+                    ),
+                });
+            }
+        }
+        let m_live = pub_v.render_live_mermaid(DomainMapFilter::All);
+        let m_static = pub_v.render_static_mermaid(DomainMapFilter::All);
+        if m_live.contains(SECRET_CANARY_NAME) || m_static.contains(SECRET_CANARY_NAME) {
+            return Some(FailureReport {
+                kind: FailureKind::TaintLeak,
+                detail: format!("op #{idx}: SECRET_CANARY_NAME leaked into PublicOnly Mermaid"),
+            });
+        }
+        for entry in &pub_v.live_telemetry().top_tensions {
+            if entry.locality_sig == SECRET_CANARY_SIG {
+                return Some(FailureReport {
+                    kind: FailureKind::TaintLeak,
+                    detail: format!(
+                        "op #{idx}: SECRET_CANARY_SIG leaked into PublicOnly top_tensions"
+                    ),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn dst_taint_confinement_check() {
+    for seed in configured_seeds() {
+        let ops = gen_taint_ops(seed, DEFAULT_OPS_PER_SEED);
+        if let Some(fail) = run_taint_confinement_check(&ops) {
+            panic_with_shrunk_trace("dst_taint_confinement_check", seed, &ops, fail, |slice| {
+                run_taint_confinement_check(slice)
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. BrokerProtectionCheck (Asymmetric Axes + Focus Floor + Tightest Parity)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct BrokerTickOp {
+    readings: Vec<(u8, u8, bool)>,
+    advance_space: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct SimBrokerDomain {
+    id: DomainId,
+    space: SpaceId,
+    axis_mask: u8,
+    focused: bool,
+    floor_slots: usize,
+    elastic_slots: usize,
+    max_elastic_slots: usize,
+    tier: OffloadTier,
+    sleeping: bool,
+}
+
+impl SimBrokerDomain {
+    fn total_slots(&self) -> usize {
+        if self.sleeping {
+            0
+        } else {
+            self.floor_slots + self.elastic_slots
+        }
+    }
+}
+
+impl BrokerDomain for SimBrokerDomain {
+    fn domain_id(&self) -> DomainId {
+        self.id
+    }
+
+    fn space_id(&self) -> SpaceId {
+        self.space
+    }
+
+    fn axis_mask(&self) -> u8 {
+        self.axis_mask
+    }
+
+    fn current_tier(&self) -> OffloadTier {
+        self.tier
+    }
+
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
+    fn reclaim_one(&mut self, axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
+        if (self.axis_mask & axis.bit()) == 0 || self.sleeping {
+            return ReclaimResult::AlreadyAtFloor;
+        }
+        if self.elastic_slots > 0 {
+            self.elastic_slots -= 1;
+            if self.tier == OffloadTier::Tier0 {
+                self.tier = OffloadTier::Tier1;
+            }
+            ReclaimResult::Freed
+        } else {
+            ReclaimResult::AlreadyAtFloor
+        }
+    }
+
+    fn sleep_domain(&mut self) -> bool {
+        if self.focused || self.sleeping {
+            return false;
+        }
+        self.elastic_slots = 0;
+        self.sleeping = true;
+        self.tier = OffloadTier::Tier2;
+        true
+    }
+
+    fn restore_one(&mut self, axis: AxisId) -> bool {
+        if (self.axis_mask & axis.bit()) == 0 {
+            return false;
+        }
+        if self.sleeping {
+            self.sleeping = false;
+            self.tier = if self.max_elastic_slots == 0 {
+                OffloadTier::Tier0
+            } else {
+                OffloadTier::Tier1
+            };
+            return true;
+        }
+        if self.elastic_slots < self.max_elastic_slots {
+            self.elastic_slots += 1;
+            if self.elastic_slots == self.max_elastic_slots {
+                self.tier = OffloadTier::Tier0;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn gen_broker_ops(seed: u64, len: usize) -> Vec<BrokerTickOp> {
+    let mut rng = SplitMix64::new(seed);
+    let mut ops = Vec::with_capacity(len);
+    for _ in 0..len {
+        let count = (rng.next_u32() % 5 + 1) as usize;
+        let mut readings = Vec::with_capacity(count);
+        for _ in 0..count {
+            let axis = (rng.next_u32() % 4) as u8;
+            let headroom = match rng.range_usize(4) {
+                0 => (rng.next_u32() % 24) as u8,
+                1 => (rng.next_u32() % 40 + 25) as u8,
+                _ => (rng.next_u32() % 56 + 72) as u8,
+            };
+            let fault = rng.chance(1, 12);
+            readings.push((axis, headroom.min(Q7_UNIT), fault));
+        }
+        let advance_space = if rng.chance(1, 3) {
+            Some(rng.next_u32() % 3)
+        } else {
+            None
+        };
+        ops.push(BrokerTickOp {
+            readings,
+            advance_space,
+        });
+    }
+    ops
+}
+
+fn brute_force_tightest_for_mask(
+    snap: &liminika_host::AxisTelemetrySnapshot,
+    mask: u8,
+) -> Option<AxisId> {
+    let mut best: Option<(bool, bool, u8, usize)> = None;
+    for (idx, &e) in snap.axes.iter().enumerate().take(MAX_BROKER_AXES) {
+        if ((mask >> idx) & 1) == 0 || !e.observed {
+            continue;
+        }
+        let cand = (e.wall_or_fault, e.under_pressure, e.headroom_q7, idx);
+        let better = match best {
+            None => true,
+            Some(cur) => {
+                if cand.0 != cur.0 {
+                    cand.0
+                } else if cand.1 != cur.1 {
+                    cand.1
+                } else if cand.2 != cur.2 {
+                    cand.2 < cur.2
+                } else {
+                    cand.3 < cur.3
+                }
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    }
+    best.and_then(|(_, _, _, idx)| AxisId::new(idx as u8))
+}
+
+fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
+    let bp = build_mixed_blueprint();
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 32,
+        pressure_exit_headroom_q7: 64,
+        evict_hold: HoldTicks::new(2),
+        sleep_hold: HoldTicks::new(4),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("broker runtime")
+    .with_broker_policy(policy)
+    .expect("valid policy");
+
+    let mut domains = [
+        SimBrokerDomain {
+            id: DomainId(1),
+            space: SpaceId(0),
+            axis_mask: 0b0001,
+            focused: true,
+            floor_slots: 2,
+            elastic_slots: 2,
+            max_elastic_slots: 2,
+            tier: OffloadTier::Tier0,
+            sleeping: false,
+        },
+        SimBrokerDomain {
+            id: DomainId(2),
+            space: SpaceId(1),
+            axis_mask: 0b0010,
+            focused: false,
+            floor_slots: 1,
+            elastic_slots: 2,
+            max_elastic_slots: 2,
+            tier: OffloadTier::Tier0,
+            sleeping: false,
+        },
+        SimBrokerDomain {
+            id: DomainId(3),
+            space: SpaceId(2),
+            axis_mask: 0b0011,
+            focused: false,
+            floor_slots: 1,
+            elastic_slots: 2,
+            max_elastic_slots: 2,
+            tier: OffloadTier::Tier0,
+            sleeping: false,
+        },
+    ];
+
+    for (tick, op) in ops.iter().enumerate() {
+        if let Some(sid) = op.advance_space {
+            let inp = make_public_input(0x5555_0000 | sid, false, 0);
+            let mut b = StepBudget::new(2);
+            let _ = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(sid),
+                        base_input: &inp,
+                        query_sig: 0x5555_0000 | sid,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: origin.saturating_add_sec(tick as u64),
+                    },
+                    None,
+                )
+                .expect("advance space");
+        }
+        let readings: Vec<AxisReading> = op
+            .readings
+            .iter()
+            .map(|&(a, h, f)| AxisReading::new(AxisId::new(a).unwrap(), h, f))
+            .collect();
+        let dec = rt.arbitrate_resources(&readings, &mut domains);
+
+        // Invariant 1: Focused domain floor is never violated and never put to sleep.
+        if domains[0].sleeping || domains[0].total_slots() < domains[0].floor_slots {
+            return Some(FailureReport {
+                kind: FailureKind::BrokerViolation,
+                detail: format!("tick #{tick}: focused domain violated accuracy floor"),
+            });
+        }
+
+        // Invariant 2: No domain is both slept/evicted and restored in the same tick; at most one
+        // restore per domain per tick; disjoint axis masks are never touched.
+        let mut restored_ids = Vec::new();
+        let mut pressured_ids = Vec::new();
+        for action in &dec.actions {
+            match *action {
+                BrokerAction::EvictedElasticSlot { axis, domain_id }
+                | BrokerAction::PutDomainToSleep { axis, domain_id } => {
+                    let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
+                    if (dom.axis_mask & axis.bit()) == 0 {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: domain {:?} affected by disjoint axis {:?}",
+                                domain_id, axis
+                            ),
+                        });
+                    }
+                    pressured_ids.push(domain_id);
+                }
+                BrokerAction::RestoredOneSlot { axis, domain_id } => {
+                    let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
+                    if (dom.axis_mask & axis.bit()) == 0 {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: domain {:?} restored on disjoint axis {:?}",
+                                domain_id, axis
+                            ),
+                        });
+                    }
+                    if restored_ids.contains(&domain_id) {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: domain {:?} restored more than once in one tick",
+                                domain_id
+                            ),
+                        });
+                    }
+                    restored_ids.push(domain_id);
+                }
+                BrokerAction::FocusedFloorProtected { .. } => {}
+            }
+        }
+        for rid in &restored_ids {
+            if pressured_ids.contains(rid) {
+                return Some(FailureReport {
+                    kind: FailureKind::BrokerViolation,
+                    detail: format!(
+                        "tick #{tick}: domain {:?} thrashed (pressured and restored in same tick)",
+                        rid
+                    ),
+                });
+            }
+        }
+
+        // Invariant 3: `tightest_axis_for_mask` matches brute-force scan across test masks.
+        let view = rt.public_whole_view();
+        let snap = view.axis_telemetry();
+        for mask in [0u8, 0b0001, 0b0010, 0b0011, 0b0101, 0b1111, u8::MAX] {
+            if view.tightest_axis_for_mask(mask) != brute_force_tightest_for_mask(snap, mask) {
+                return Some(FailureReport {
+                    kind: FailureKind::BrokerViolation,
+                    detail: format!(
+                        "tick #{tick}: tightest_axis_for_mask(0x{mask:02X}) mismatched reference"
+                    ),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn dst_broker_protection_check() {
+    for seed in configured_seeds() {
+        let ops = gen_broker_ops(seed, DEFAULT_OPS_PER_SEED);
+        if let Some(fail) = run_broker_protection_check(&ops) {
+            panic_with_shrunk_trace("dst_broker_protection_check", seed, &ops, fail, |slice| {
+                run_broker_protection_check(slice)
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Shrinker Positive-Control Test (proves ddmin reduces synthetic failures)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dst_shrinker_positive_control_reduces_synthetic_failure() {
+    let mut ops: Vec<u32> = (100..164).collect();
+    ops[7] = 1;
+    ops[29] = 2;
+    ops[54] = 3;
+
+    let check = |slice: &[u32]| -> Option<FailureReport> {
+        let mut stage = 0u8;
+        for &v in slice {
+            if stage == 0 && v == 1 {
+                stage = 1;
+            } else if stage == 1 && v == 2 {
+                stage = 2;
+            } else if stage == 2 && v == 3 {
+                return Some(FailureReport {
+                    kind: FailureKind::SyntheticTrigger,
+                    detail: "ordered 1 -> 2 -> 3 trigger".to_string(),
+                });
+            }
+        }
+        None
+    };
+
+    assert!(check(&ops).is_some());
+    let shrunk = ddmin_shrink(&ops, FailureKind::SyntheticTrigger, check);
+    assert_eq!(
+        shrunk,
+        vec![1, 2, 3],
+        "ddmin shrinker must reduce a 64-op trace to the exact 3-op minimal counterexample"
+    );
+}

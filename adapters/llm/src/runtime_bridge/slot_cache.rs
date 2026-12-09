@@ -14,9 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::compute_crc32_ieee;
 use liminika_host::{
-    EXT_CACHE, ExecutorSlotId, ObserverIndex, SpaceId, validate_archive_relative_path,
+    BrokerRecencyView, EXT_CACHE, ExecutorSlotId, SpaceId, validate_archive_relative_path,
 };
-use liminika_liminal::LogicalEpoch;
 use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_path};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, ShortTextMemory};
@@ -637,8 +636,8 @@ impl LlmSlotCache {
 
         while self.resident.len() >= self.lru_capacity {
             let victim = self
-                .select_oldest_slot(true, None, LogicalEpoch::ZERO)
-                .or_else(|| self.select_oldest_slot(false, None, LogicalEpoch::ZERO));
+                .select_oldest_slot(true, None)
+                .or_else(|| self.select_oldest_slot(false, None));
             let Some((_, victim_id)) = victim else {
                 break;
             };
@@ -648,8 +647,7 @@ impl LlmSlotCache {
         }
 
         while self.resident_ram_bytes().saturating_add(new_private_bytes) > self.ram_byte_budget {
-            let Some((_, victim_id)) = self.select_oldest_slot(true, None, LogicalEpoch::ZERO)
-            else {
+            let Some((_, victim_id)) = self.select_oldest_slot(true, None) else {
                 break;
             };
             self.resident.remove(&victim_id);
@@ -669,16 +667,14 @@ impl LlmSlotCache {
     fn select_oldest_slot(
         &self,
         skip_focused: bool,
-        observer_index: Option<&ObserverIndex>,
-        now_epoch: LogicalEpoch,
+        recency: Option<BrokerRecencyView<'_>>,
     ) -> Option<(SpaceId, ExecutorSlotId)> {
         let mut best: Option<(u32, u64, ExecutorSlotId, SpaceId)> = None;
         for (&slot_id, entry) in &self.resident {
             if skip_focused && self.is_focus_protected(slot_id) {
                 continue;
             }
-            let elapsed =
-                observer_index.map_or(0, |idx| idx.main_elapsed(entry.space_id, now_epoch));
+            let elapsed = recency.map_or(0, |view| view.main_elapsed(entry.space_id));
             let better = match best {
                 None => true,
                 Some((best_elapsed, best_tick, best_slot, _)) => {
@@ -699,10 +695,9 @@ impl LlmSlotCache {
     /// ever crossing the protected focus accuracy floor.
     pub fn evict_oldest_unfocused(
         &mut self,
-        observer_index: Option<&ObserverIndex>,
-        now_epoch: LogicalEpoch,
+        recency: Option<BrokerRecencyView<'_>>,
     ) -> Option<(SpaceId, ExecutorSlotId)> {
-        let (space_id, victim_id) = self.select_oldest_slot(true, observer_index, now_epoch)?;
+        let (space_id, victim_id) = self.select_oldest_slot(true, recency)?;
         if self.resident.remove(&victim_id).is_some() {
             let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;

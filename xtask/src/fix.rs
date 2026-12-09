@@ -15,6 +15,10 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::cpp_check;
+use crate::envelope::{
+    BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, FIX_EXCLUDED_DIRS,
+    FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTS, HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
+};
 
 /// Execution mode for repository hygiene fixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,83 +57,10 @@ pub enum FileHygieneOutcome {
     SkippedBinaryOrNonUtf8,
 }
 
-const CANONICAL_SPDX_TOKEN: &str = "SPDX-License-Identifier: MIT OR Apache-2.0";
-
-const EXCLUDED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "build",
-    "_build",
-    ".cargo",
-    ".venv",
-    ".scratch",
-    "node_modules",
-    "vendor",
-    "third_party",
-    "3rdparty",
-    "__pycache__",
-    ".cache",
-    "models",
-    ".agent",
-    ".agents",
-    ".antigravity",
-    ".gemini",
-    ".idx",
-    ".vscode",
-    ".idea",
-];
-
-const BINARY_OR_NON_LF_EXTS: &[&str] = &[
-    "lmnkc",
-    "lmnkl",
-    "lmnkp",
-    "safetensors",
-    "gguf",
-    "bin",
-    "spv",
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "ico",
-    "pdf",
-    "zip",
-    "tar",
-    "gz",
-    "wasm",
-    "a",
-    "lib",
-    "so",
-    "dll",
-    "dylib",
-    "exe",
-    "o",
-    "obj",
-    "pdb",
-    "bat",
-    "cmd",
-];
-
-const SLASH_HEADER_EXTS: &[&str] = &[
-    "rs", "c", "cpp", "cc", "cxx", "h", "hpp", "inl", "cu", "cuh", "metal", "mm", "comp", "vert",
-    "frag", "glsl", "hlsl", "wgsl", "slang", "hip", "cl", "lmnk",
-];
-
-const HASH_HEADER_EXTS: &[&str] = &["py", "sh", "cmake", "yml", "yaml"];
-
-const HASH_HEADER_NAMES: &[&str] = &[
-    "Cargo.toml",
-    "CMakeLists.txt",
-    ".clang-format",
-    ".editorconfig",
-    ".gitignore",
-    ".gitattributes",
-];
-
-const CPP_FORMAT_EXTS: &[&str] = &["h", "hpp", "inl", "c", "cpp", "cc", "cxx"];
-
 fn is_excluded_dir_name(name: &str) -> bool {
-    EXCLUDED_DIRS.contains(&name) || name.starts_with("build-") || name.starts_with("cmake-build")
+    FIX_EXCLUDED_DIRS.contains(&name)
+        || name.starts_with("build-")
+        || name.starts_with("cmake-build")
 }
 
 /// Returns `true` when `rel_posix` must never be modified by hygiene normalization.
@@ -139,9 +70,13 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
         return true;
     }
     if trimmed == "deny.toml"
-        || trimmed.starts_with("docs/paper/")
-        || trimmed.starts_with("tests/fixtures/")
-        || trimmed == "CITATION.cff"
+        || FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
+            if p.ends_with('/') {
+                trimmed.starts_with(p)
+            } else {
+                trimmed == p
+            }
+        })
     {
         return true;
     }

@@ -24,7 +24,8 @@ use liminika_host::{
     DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
     ExecutorSlotId, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
     PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
-    StaticTelemetrySource, TopologyAtlas, WallClockSec, validate_archive_relative_path,
+    StaticTelemetrySource, TelemetryScope, TopologyAtlas, WallClockSec,
+    validate_archive_relative_path,
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS,
@@ -478,7 +479,10 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
             )
             .unwrap();
         let state = rt.resident_state(SpaceId(1)).unwrap().clone();
-        let hdr = *rt.observer_index().header(SpaceId(1)).unwrap();
+        let hdr = rt
+            .whole_view(TelemetryScope::LocalInclusive)
+            .space_worldline(SpaceId(1))
+            .unwrap();
         (out, state, hdr)
     };
 
@@ -728,7 +732,10 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
     .expect("runtime");
 
     // Verify Timeless initial anchor pulse was seeded at construction with epoch 0.
-    let anchor = rt.dynamic().pulse(SpaceId(3)).unwrap();
+    let anchor = *rt
+        .whole_view(TelemetryScope::LocalInclusive)
+        .space_pulse(SpaceId(3))
+        .unwrap();
     assert_eq!(anchor.epoch_id, LogicalEpoch::ZERO);
     assert_eq!(anchor.locality_sig, 0x5566_7788);
     assert_ne!(
@@ -791,7 +798,10 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
         "re-cut must roll back KernelState so local_epoch advances by strictly +1"
     );
     assert_eq!(
-        rt.observer_index().local_epoch(SpaceId(3)),
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .space_worldline(SpaceId(3))
+            .unwrap()
+            .local_epoch,
         LogicalEpoch::ZERO,
         "Timeless target local_epoch must never advance"
     );
@@ -861,8 +871,9 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
 
     // 4. Mode 1 & Mode 2 Mermaid outputs escape malicious characters, separate Temporal vs
     //    Timeless, draw solid ownership arrows and dashed cross-links, and show live badges.
-    let m1 = rt.render_static_domain_map_mermaid(DomainMapFilter::All);
-    let m2 = rt.render_live_domain_map_mermaid(DomainMapFilter::All);
+    let local_view = rt.whole_view(TelemetryScope::LocalInclusive);
+    let m1 = local_view.render_static_mermaid(DomainMapFilter::All);
+    let m2 = local_view.render_live_mermaid(DomainMapFilter::All);
     for mmd in [&m1, &m2] {
         assert!(mmd.starts_with("flowchart TD\n"));
         assert!(mmd.contains("subgraph Temporal"));
@@ -1361,7 +1372,11 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         fn is_sleeping(&self) -> bool {
             false
         }
-        fn reclaim_one(&mut self, _axis: AxisId) -> ReclaimResult {
+        fn reclaim_one(
+            &mut self,
+            _axis: AxisId,
+            _recency: liminika_host::BrokerRecencyView<'_>,
+        ) -> ReclaimResult {
             if self.slots > 0 {
                 self.slots -= 1;
                 ReclaimResult::Freed
@@ -1477,13 +1492,14 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         )
         .unwrap();
 
-    assert_eq!(rt.macro_epoch(), LogicalEpoch::new(200));
+    let view = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view.effective_macro_epoch(), LogicalEpoch::new(200));
     assert_eq!(
-        rt.observer_index().local_epoch(SpaceId(1)),
+        view.space_worldline(SpaceId(1)).unwrap().local_epoch,
         LogicalEpoch::new(100)
     );
     assert_eq!(
-        rt.observer_index().local_epoch(SpaceId(2)),
+        view.space_worldline(SpaceId(2)).unwrap().local_epoch,
         LogicalEpoch::new(1)
     );
 
@@ -1580,7 +1596,9 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
             )
             .expect("unfold");
         assert_eq!(out.unfolded_children.len(), 2);
-        let live_map = rt.render_live_domain_map_mermaid(DomainMapFilter::All);
+        let live_map = rt
+            .whole_view(TelemetryScope::LocalInclusive)
+            .render_live_mermaid(DomainMapFilter::All);
         assert!(
             !live_map.contains("FROZEN"),
             "active unfolded children must not show spurious FROZEN lag:\n{live_map}"
@@ -1635,7 +1653,12 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
     assert_eq!(out_leaf.tension.kind, TensionKind::ClockDrift);
     assert_eq!(out_leaf.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
     assert!(!out_leaf.decision.early_calm_return);
-    assert_eq!(rt_restart.pager().resident_count(), 1);
+    assert_eq!(
+        rt_restart
+            .whole_view(TelemetryScope::LocalInclusive)
+            .resident_space_count(),
+        Some(1)
+    );
 }
 
 #[test]
@@ -1945,11 +1968,14 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
         )
         .expect("turn 1");
     assert_eq!(out1.unfolded_children.len(), 2);
-    assert_eq!(rt.macro_epoch(), LogicalEpoch::new(1));
-    let a_hdr_before = *rt.observer_index().header(SpaceId(1)).unwrap();
-    let a_macro_before = rt.observer_index().last_active_macro_epoch(SpaceId(1));
-    let a_step_before = rt.dynamic().step_count(SpaceId(1));
-    let live_before = *rt.telemetry_snapshot();
+    let view_before = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view_before.effective_macro_epoch(), LogicalEpoch::new(1));
+    let a_hdr_before = view_before.space_worldline(SpaceId(1)).unwrap();
+    let a_macro_before = view_before
+        .space_last_active_macro_epoch(SpaceId(1))
+        .unwrap();
+    let a_step_before = view_before.space_step_count(SpaceId(1)).unwrap();
+    let live_before = *view_before.live_telemetry();
 
     // Turn 2 fails when activating child_b (slot 3) AFTER child_a has already stepped.
     let mut fail_hook = FailOnSlotHook {
@@ -1973,22 +1999,28 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
 
     // Macro epoch, physical clock, child_a worldline/macro/dynamic state, and live telemetry
     // must all be rolled back cleanly to turn 1 state.
-    assert_eq!(rt.macro_epoch(), LogicalEpoch::new(1));
-    assert_eq!(rt.physical_clock().high_water(), origin);
+    let view_after = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view_after.effective_macro_epoch(), LogicalEpoch::new(1));
+    assert_eq!(view_after.physical_clock().unwrap().high_water(), origin);
     assert_eq!(
-        *rt.observer_index().header(SpaceId(1)).unwrap(),
+        view_after.space_worldline(SpaceId(1)).unwrap(),
         a_hdr_before
     );
     assert_eq!(
-        rt.observer_index().last_active_macro_epoch(SpaceId(1)),
+        view_after
+            .space_last_active_macro_epoch(SpaceId(1))
+            .unwrap(),
         a_macro_before
     );
-    assert_eq!(rt.dynamic().step_count(SpaceId(1)), a_step_before);
+    assert_eq!(
+        view_after.space_step_count(SpaceId(1)).unwrap(),
+        a_step_before
+    );
     assert_eq!(
         rt.resident_state(SpaceId(1)).unwrap().meta.logical_epoch_id,
         LogicalEpoch::new(1)
     );
-    assert_eq!(*rt.telemetry_snapshot(), live_before);
+    assert_eq!(*view_after.live_telemetry(), live_before);
 }
 
 #[test]
@@ -2145,7 +2177,10 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         .expect_err("transient parent load failure must error");
     assert!(matches!(err, liminika_host::DomainRuntimeError::Pager(_)));
     assert_eq!(
-        rt2.observer_index().local_epoch(SpaceId(0)),
+        rt2.whole_view(TelemetryScope::LocalInclusive)
+            .space_worldline(SpaceId(0))
+            .unwrap()
+            .local_epoch,
         LogicalEpoch::ZERO,
         "parent must remain unloaded in ObserverIndex"
     );

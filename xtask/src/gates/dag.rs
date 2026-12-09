@@ -8,40 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use crate::envelope::{CrateSpec, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier};
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, is_test_path, iter_idents, line_number_at,
-    read_ident, rel_posix, skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
-    walk_rs_files,
+    parse_manifest_deps, read_ident, rel_posix, skip_ws, strip_comments_preserve_lines,
+    strip_literals_preserve_lines, walk_rs_files,
 };
-
-use super::{CrateSpec, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier};
-
-pub(super) fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
-    let mut deps = Vec::new();
-    let mut section = String::new();
-    for (idx, raw_line) in manifest_text.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        let in_deps = matches!(
-            section.as_str(),
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        ) || section.ends_with(".dependencies")
-            || section.ends_with(".dev-dependencies")
-            || section.ends_with(".build-dependencies");
-        if in_deps && let Some((raw_key, val)) = line.split_once('=') {
-            let key = raw_key.trim();
-            let base_key = key.split('.').next().unwrap_or(key).trim();
-            deps.push((idx + 1, base_key.to_string(), val.trim().to_string()));
-        }
-    }
-    deps
-}
 
 struct LockPackage {
     name: String,

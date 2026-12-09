@@ -13,9 +13,11 @@
 //!   `AxisId(0..8)` headroom and hysteresis counters (never space names, focus flags, or eviction
 //!   identities), so both visibility scopes may inspect physical axis headroom safely.
 
-use liminika_liminal::{BoundaryPulse, LogicalEpoch, Q7_UNIT};
+use std::fmt;
 
-use crate::atlas::{DynamicSpaceTable, SpaceId, SpaceNode, TopologyAtlas};
+use liminika_liminal::{BoundaryPulse, Lacuna, LogicalEpoch, Q7_UNIT};
+
+use crate::atlas::{ExecutorSlotId, SpaceId, SpaceNode};
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
 use crate::clock::HostPhysicalClock;
 use crate::domain_map::{
@@ -24,6 +26,7 @@ use crate::domain_map::{
     render_static_domain_map_mermaid_scoped,
 };
 use crate::observer_index::{ObserverIndex, SpaceWorldlineHeader};
+use crate::pager::PageManager;
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
 ///
@@ -41,13 +44,14 @@ pub struct WarmPoolViewStats {
 
 /// Zero-copy, visibility-enforced read-only whole-view projection over [`crate::DomainRuntime`].
 ///
-/// Composes structural topology, prior/live domain telemetry, worldline headers, and anonymous
-/// physical axis headroom without allocating or exposing unfiltered references.
-#[derive(Debug, Clone, Copy)]
+/// Composes structural topology, prior/live domain telemetry, worldline headers, residency state,
+/// and anonymous physical axis headroom without allocating or exposing unfiltered references.
+/// Custom [`fmt::Debug`] formatting emits strictly scope-safe summary members so formatting a
+/// [`TelemetryScope::PublicOnly`] view never prints private local-plane internals.
+#[derive(Clone, Copy)]
 pub struct DomainWholeView<'a> {
     scope: TelemetryScope,
-    atlas: &'a TopologyAtlas,
-    dynamic: &'a DynamicSpaceTable,
+    pager: &'a PageManager,
     observer_index: &'a ObserverIndex,
     telemetry_index: &'a MapTelemetryIndex,
     axis_telemetry: &'a AxisTelemetrySnapshot,
@@ -55,9 +59,22 @@ pub struct DomainWholeView<'a> {
     physical_clock: HostPhysicalClock,
 }
 
+impl fmt::Debug for DomainWholeView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "DomainWholeView {{ scope: {:?}, effective_macro_epoch: {:?}, \
+             visible_space_count: {}, tightest_axis: {:?} }}",
+            self.scope,
+            self.effective_macro_epoch(),
+            self.visible_space_count(),
+            self.tightest_axis()
+        )
+    }
+}
+
 pub(crate) struct WholeViewSources<'a> {
-    pub(crate) atlas: &'a TopologyAtlas,
-    pub(crate) dynamic: &'a DynamicSpaceTable,
+    pub(crate) pager: &'a PageManager,
     pub(crate) observer_index: &'a ObserverIndex,
     pub(crate) telemetry_index: &'a MapTelemetryIndex,
     pub(crate) axis_telemetry: &'a AxisTelemetrySnapshot,
@@ -71,8 +88,7 @@ impl<'a> DomainWholeView<'a> {
     pub(crate) const fn new(scope: TelemetryScope, src: WholeViewSources<'a>) -> Self {
         Self {
             scope,
-            atlas: src.atlas,
-            dynamic: src.dynamic,
+            pager: src.pager,
             observer_index: src.observer_index,
             telemetry_index: src.telemetry_index,
             axis_telemetry: src.axis_telemetry,
@@ -172,7 +188,7 @@ impl<'a> DomainWholeView<'a> {
     #[inline]
     #[must_use]
     pub fn is_space_visible(&self, id: SpaceId) -> bool {
-        let Some(node) = self.atlas.node(id) else {
+        let Some(node) = self.pager.atlas().node(id) else {
             return false;
         };
         match self.scope {
@@ -190,8 +206,8 @@ impl<'a> DomainWholeView<'a> {
     #[must_use]
     pub fn visible_space_count(&self) -> usize {
         match self.scope {
-            TelemetryScope::LocalInclusive => self.atlas.len(),
-            TelemetryScope::PublicOnly => (0..self.atlas.len())
+            TelemetryScope::LocalInclusive => self.pager.atlas().len(),
+            TelemetryScope::PublicOnly => (0..self.pager.atlas().len())
                 .filter(|&i| self.is_space_visible(SpaceId(i as u32)))
                 .count(),
         }
@@ -200,7 +216,7 @@ impl<'a> DomainWholeView<'a> {
     /// Selects space identifiers matching `filter` strictly within [`Self::scope`] (`O(K)`).
     #[must_use]
     pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
-        self.atlas.filter_spaces_scoped(filter, self.scope)
+        self.pager.atlas().filter_spaces_scoped(filter, self.scope)
     }
 
     /// Borrows the registered name of `id` when visible in [`Self::scope`] (`None` for confined
@@ -209,7 +225,7 @@ impl<'a> DomainWholeView<'a> {
     #[must_use]
     pub fn space_name(&self, id: SpaceId) -> Option<&'a str> {
         if self.is_space_visible(id) {
-            self.atlas.name(id)
+            self.pager.atlas().name(id)
         } else {
             None
         }
@@ -221,7 +237,7 @@ impl<'a> DomainWholeView<'a> {
     #[must_use]
     pub fn space_node(&self, id: SpaceId) -> Option<&'a SpaceNode> {
         if self.is_space_visible(id) {
-            self.atlas.node(id)
+            self.pager.atlas().node(id)
         } else {
             None
         }
@@ -236,9 +252,100 @@ impl<'a> DomainWholeView<'a> {
         if !self.is_space_visible(id) {
             return None;
         }
-        self.dynamic
+        self.pager
+            .dynamic()
             .pulse(id)
             .filter(|p| self.scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p))
+    }
+
+    /// Returns the recorded [`Lacuna`] classification of `id` when both the space and its latest
+    /// pulse satisfy [`Self::scope`] (`None` for confined spaces or dynamically confidential
+    /// pulses under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_lacuna(&self, id: SpaceId) -> Option<Lacuna> {
+        if !self.is_space_visible(id) {
+            return None;
+        }
+        if self.scope == TelemetryScope::PublicOnly
+            && self
+                .pager
+                .dynamic()
+                .pulse(id)
+                .is_some_and(|p| !is_pulse_public_eligible(p))
+        {
+            return None;
+        }
+        Some(self.pager.dynamic().space_lacuna(id))
+    }
+
+    /// Returns the cumulative step count of `id` when both the space and its latest pulse satisfy
+    /// [`Self::scope`] (`None` for confined spaces or dynamically confidential pulses under
+    /// [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_step_count(&self, id: SpaceId) -> Option<u32> {
+        if !self.is_space_visible(id) {
+            return None;
+        }
+        if self.scope == TelemetryScope::PublicOnly
+            && self
+                .pager
+                .dynamic()
+                .pulse(id)
+                .is_some_and(|p| !is_pulse_public_eligible(p))
+        {
+            return None;
+        }
+        Some(self.pager.dynamic().step_count(id))
+    }
+
+    /// Returns whether `id` has unflushed dirty resident state strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] or for
+    /// unknown spaces).
+    #[inline]
+    #[must_use]
+    pub fn space_is_dirty(&self, id: SpaceId) -> Option<bool> {
+        if self.scope != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
+            return None;
+        }
+        Some(self.pager.dynamic().is_dirty(id))
+    }
+
+    /// Returns the total count of spaces currently resident in the LRU pager strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] so confined
+    /// paging occupancy cannot leak).
+    #[inline]
+    #[must_use]
+    pub fn resident_space_count(&self) -> Option<usize> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.pager.resident_count()),
+        }
+    }
+
+    /// Returns the executor slot handles currently resident in the LRU pager strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`]).
+    #[must_use]
+    pub fn resident_executor_slots(&self) -> Option<Vec<ExecutorSlotId>> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.pager.resident_executor_slots()),
+        }
+    }
+
+    /// Returns the combined estimated RAM bytes of the immutable atlas and dynamic pulse table
+    /// strictly under [`TelemetryScope::LocalInclusive`] (`None` under
+    /// [`TelemetryScope::PublicOnly`]).
+    #[must_use]
+    pub fn estimated_index_ram_bytes(&self) -> Option<usize> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(
+                self.pager.atlas().estimated_ram_bytes()
+                    + self.pager.dynamic().estimated_ram_bytes(),
+            ),
+        }
     }
 
     /// Returns a copy of the Tier-1 [`SpaceWorldlineHeader`] for `id` when `id` is visible in
@@ -267,7 +374,7 @@ impl<'a> DomainWholeView<'a> {
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` honoring [`Self::scope`].
     #[must_use]
     pub fn render_static_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_static_domain_map_mermaid_scoped(self.atlas, filter, self.scope)
+        render_static_domain_map_mermaid_scoped(self.pager.atlas(), filter, self.scope)
     }
 
     /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` honoring
@@ -275,8 +382,8 @@ impl<'a> DomainWholeView<'a> {
     #[must_use]
     pub fn render_live_mermaid(&self, filter: DomainMapFilter) -> String {
         render_live_domain_map_mermaid_scoped(
-            self.atlas,
-            self.dynamic,
+            self.pager.atlas(),
+            self.pager.dynamic(),
             self.observer_index,
             filter,
             self.scope,

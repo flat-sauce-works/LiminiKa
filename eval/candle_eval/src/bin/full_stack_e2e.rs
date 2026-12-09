@@ -776,13 +776,13 @@ fn run_proof1_paired_accuracy(
         },
     )?;
 
-    let en_sid = find_space_id(runtime.pager().atlas(), "domain_en_primary")?;
-    let ja_sid = find_space_id(runtime.pager().atlas(), "domain_ja_primary")?;
+    let en_sid = find_space_id(runtime.atlas(), "domain_en_primary")?;
+    let ja_sid = find_space_id(runtime.atlas(), "domain_ja_primary")?;
     let aux_spaces = [
-        find_space_id(runtime.pager().atlas(), "aux_space_a")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_b")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_c")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_d")?,
+        find_space_id(runtime.atlas(), "aux_space_a")?,
+        find_space_id(runtime.atlas(), "aux_space_b")?,
+        find_space_id(runtime.atlas(), "aux_space_c")?,
+        find_space_id(runtime.atlas(), "aux_space_d")?,
     ];
     let en_slot = ExecutorSlotId(en_sid.0);
     let ja_slot = ExecutorSlotId(ja_sid.0);

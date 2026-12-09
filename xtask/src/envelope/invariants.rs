@@ -1,0 +1,817 @@
+// name: xtask/src/envelope/invariants.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Top-level architectural invariant ledger (`INVARIANT_OBLIGATIONS`) driving `xtask` anchor
+//! verification and `docs/architecture/VERIFICATION_MAP.md` generation.
+//!
+//! Tracks the 20 load-bearing system invariants (not every individual unit test), pairing each
+//! obligation with a one-line `failure_symptom` for rapid fault triage, typed verification anchors,
+//! execution cadence, and an explicit 6-column coverage matrix distinguishing `COVERED`, `N/A`,
+//! and `GAP` (`Lacuna`).
+
+/// Where and when an invariant obligation is verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionCadence {
+    /// Enforced automatically on every PR/push in GitHub Actions CI.
+    EveryCi,
+    /// Enforced in CI plus continuous or manual fuzzing.
+    CiAndFuzz,
+    /// Enforced in CI for pure-CPU proofs plus manual local GPU hardware E2E verification.
+    CiPlusLocalGpu,
+}
+
+impl ExecutionCadence {
+    /// Human-readable Markdown badge label for this cadence.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EveryCi => "Every CI",
+            Self::CiAndFuzz => "CI + Fuzz",
+            Self::CiPlusLocalGpu => "CI + Local GPU E2E",
+        }
+    }
+}
+
+/// Coverage classification for one verification dimension in the 6-column matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageState {
+    /// Backed by at least one live, verified anchor.
+    Covered,
+    /// Structurally inapplicable for this invariant (e.g., Miri on `std::fs` or C-ABI on host).
+    NotApplicable,
+    /// Known verification gap (`Lacuna`) tracked explicitly for future closure.
+    Gap,
+}
+
+/// Explicit 6-column verification coverage matrix for an invariant obligation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageMatrix {
+    /// Deterministic unit or integration tests (`cargo test`).
+    pub unit_integ: CoverageState,
+    /// Randomized deterministic simulation tests (`whole_view_dst.rs` + shrinker).
+    pub dst: CoverageState,
+    /// Structure-aware or raw `cargo-fuzz` harness (`fuzz/fuzz_targets/`).
+    pub fuzz: CoverageState,
+    /// Strict-provenance Miri check (`liminal`/`kernel`/`core`/`ffi`).
+    pub miri: CoverageState,
+    /// Native C11/C++20 C-ABI header check and CTest smoke suite.
+    pub c_abi: CoverageState,
+    /// Static `xtask` envelope gate or GitHub Actions CI workflow gate.
+    pub ci_static: CoverageState,
+}
+
+/// Typed, machine-verifiable anchor linking an invariant to a concrete repository artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationAnchor {
+    /// Rust `#[test]` function verified by file existence, symbol match, and non-ignored status.
+    RustTest {
+        /// Repository-relative POSIX path to the `.rs` file.
+        file: &'static str,
+        /// Exact test function name (`fn <fn_name>(`).
+        fn_name: &'static str,
+        /// Whether `#[ignore]` is explicitly permitted on this anchor (default `false`).
+        allow_ignored: bool,
+    },
+    /// Named static gate inside `xtask`.
+    XtaskGate {
+        /// Gate identifier verified against `xtask`'s registered gate set.
+        gate_id: &'static str,
+        /// Implementing source file for relative Markdown linking.
+        file: &'static str,
+    },
+    /// Named CI job ID inside `.github/workflows/ci.yml`.
+    CiJob {
+        /// Exact YAML job key under `jobs:` in `.github/workflows/ci.yml`.
+        job_id: &'static str,
+    },
+    /// `cargo-fuzz` target file under `fuzz/fuzz_targets/`.
+    FuzzTarget {
+        /// Repository-relative POSIX path to the fuzz target `.rs` file.
+        file: &'static str,
+    },
+    /// CTest `add_test(NAME <name> ...)` target inside a `CMakeLists.txt`.
+    CTest {
+        /// Repository-relative POSIX path to the `CMakeLists.txt`.
+        cmake_file: &'static str,
+        /// Exact CTest test name.
+        test_name: &'static str,
+    },
+    /// Local GPU/hardware E2E benchmark harness (verified for file existence; manual execution).
+    LocalHardwareE2E {
+        /// Repository-relative POSIX path to the harness source file.
+        file: &'static str,
+        /// Concise description of the hardware proof.
+        proof_label: &'static str,
+    },
+}
+
+/// One top-level architectural invariant obligation in the Static Verification Envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvariantObligation {
+    /// Stable short identifier (`INV-01`..`INV-20`).
+    pub id: &'static str,
+    /// Concise title of the invariant.
+    pub title: &'static str,
+    /// Owning layer or scope label.
+    pub scope: &'static str,
+    /// One-line observable symptom when this invariant breaks (for rapid fault reverse-lookup).
+    pub failure_symptom: &'static str,
+    /// Execution cadence separating automated CI from manual hardware proofs.
+    pub cadence: ExecutionCadence,
+    /// Explicit 6-column coverage state (`COVERED` / `N/A` / `GAP`).
+    pub coverage: CoverageMatrix,
+    /// Typed anchors machine-checked by `xtask/src/gates/verification.rs`.
+    pub anchors: &'static [VerificationAnchor],
+}
+
+/// Top-level invariant obligation ledger (`20` obligations).
+pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
+    InvariantObligation {
+        id: "INV-01",
+        title: "Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity",
+        scope: "Workspace",
+        failure_symptom: concat!(
+            "Core crate depends on adapter/external crate, or reverse layer edge appears in ",
+            "Cargo.toml/Cargo.lock."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "dag",
+                file: "xtask/src/gates/dag.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "hygiene-and-arch-check",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "license-ip-gate",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-02",
+        title: "Strict Permissive Licensing & Copyleft Prohibition",
+        scope: "Supply Chain",
+        failure_symptom: concat!(
+            "Copyleft license token, unapproved crates.io dependency, or RustSec advisory ",
+            "enters root or eval lockfiles."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "copyleft",
+                file: "xtask/src/gates/verification.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "license-ip-gate",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-03",
+        title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, tests/fixtures/)",
+        scope: "Repository",
+        failure_symptom: "Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/.",
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::NotApplicable,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::CiJob {
+                job_id: "license-ip-gate",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "meta-citation-check",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-04",
+        title: "#![no_std], Zero-Float, Zero-std::fs, and 5-Crate WASM Portability",
+        scope: "Lv.0..=Lv.3 Core",
+        failure_symptom: concat!(
+            "Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host ",
+            "crates."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "purity",
+                file: "xtask/src/gates/purity.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "rust-check-matrix",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "msrv-check",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-05",
+        title: "9/10 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance",
+        scope: "Workspace + FFI",
+        failure_symptom: concat!(
+            "Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing ",
+            "under Miri."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::Covered,
+            c_abi: CoverageState::Covered,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "unsafe_boundary",
+                file: "xtask/src/gates/purity.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
+                fn_name: "uninit_outputs_and_overlapping_pointers_are_sound_under_miri",
+                allow_ignored: false,
+            },
+            VerificationAnchor::CiJob { job_id: "miri" },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-06",
+        title: "Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path",
+        scope: "Lv.0..=Lv.2 + FFI",
+        failure_symptom: concat!(
+            "BoundaryPulse/POD layout drifts or hot-path kernel/core/FFI performs any heap ",
+            "allocation."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::Covered,
+            c_abi: CoverageState::Covered,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/liminal/src/pulse.rs",
+                fn_name: "boundary_pulse_layout_has_zero_implicit_padding_and_tail_reserve",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/kernel/tests/zero_alloc.rs",
+                fn_name: "scenario_d_step_kernel_performs_strictly_zero_heap_allocations",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/core/tests/zero_alloc_and_bench.rs",
+                fn_name: "test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/ffi/tests/zero_alloc.rs",
+                fn_name: "all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-07",
+        title: "Lossless Lacuna Semilattice & Affine Clearance Mint Confinement",
+        scope: "Lv.0..=Lv.1",
+        failure_symptom: concat!(
+            "Lacuna folding loses exterior/fault state or Clearance::mint_verified is invoked ",
+            "outside axiom/seam."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::Covered,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "clearance_confinement",
+                file: "xtask/src/gates/purity.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/liminal/src/axiom.rs",
+                fn_name: "lacuna_fold_lossless_satisfies_bounded_join_semilattice_laws",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/liminal/src/axiom.rs",
+                fn_name: "contact_proof_gating_and_downward_relaxation_preserve_invariants",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-08",
+        title: "Three-Way Turn-Taint Triad & Monotonic Egress Confinement",
+        scope: "Lv.1 + Host + FFI + LLM",
+        failure_symptom: concat!(
+            "SECRET + UNTRUSTED_IN + EGRESS_SINK grants Action/Commit clearance or bypasses ",
+            "recall taint."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::Gap,
+            miri: CoverageState::Covered,
+            c_abi: CoverageState::Covered,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/kernel/tests/non_llm_domains.rs",
+                fn_name: "scenario_a_system_control_secret_isolation_and_egress_guard",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_taint_confinement_check",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/ffi/tests/ffi_error_matrix.rs",
+                fn_name: "category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-09",
+        title: "PublicOnly Side-Channel Non-Interference (Telemetry, Warm-Pool, WholeView)",
+        scope: "Lv.3 Host",
+        failure_symptom: concat!(
+            "Confined/secret space churn alters any bit of PublicOnly DomainWholeView, ",
+            "public_macro_epoch, or portable pulses."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/side_channel_non_interference.rs",
+                fn_name: "static_secret_and_local_only_space_must_not_leak_to_portable_topology_view",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/side_channel_non_interference.rs",
+                fn_name: "public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_headroom",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_non_interference_check",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_non_interference_positive_control_canary",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-10",
+        title: "Bit-Exact Paged vs Unpaged State & Worldline Parity (0.000000 Drift)",
+        scope: "Host + Store + LLM",
+        failure_symptom: concat!(
+            "Cold eviction/reload diverges from RAM LRU hit in pulses, absence ticks, ",
+            "worldlines, or GPU logits."
+        ),
+        cadence: ExecutionCadence::CiPlusLocalGpu,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/domain_runtime_integration.rs",
+                fn_name: "flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_parity_verifier",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/spec_and_package.rs",
+                fn_name: "real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact",
+                allow_ignored: false,
+            },
+            VerificationAnchor::LocalHardwareE2E {
+                file: "eval/candle_eval/src/bin/full_stack_e2e.rs",
+                proof_label: "Proof 1 Paged vs Unpaged 0.000000 parity",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-11",
+        title: "Transactional Turn Rollback on Slot-Hook & Store I/O Faults",
+        scope: "Lv.3 Host",
+        failure_symptom: concat!(
+            "Failed turn leaves partial child epochs, clock advances, telemetry latches, or ",
+            "lost dirty state."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/domain_runtime_integration.rs",
+                fn_name: "partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/host_integration.rs",
+                fn_name: "pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_rollback_invariant_check",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-12",
+        title: "Two-Axis Worldline Clocks, NTP Rollback Safety & Timeless Immutability",
+        scope: "Lv.3 Host",
+        failure_symptom: concat!(
+            "Timeless epoch advances, backward wall-clock panics/underflows, or calm turn ",
+            "double-steps local_epoch."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/domain_runtime_integration.rs",
+                fn_name: "two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/domain_runtime_integration.rs",
+                fn_name: "domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/host_integration.rs",
+                fn_name: "test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-13",
+        title: "Single-Broker Asymmetric Contention, Focus Floor & Bounded Quarantine",
+        scope: "Host + LLM Adapter",
+        failure_symptom: concat!(
+            "Focused accuracy floor degrades before unfocused sleep, cross-axis thrashing ",
+            "occurs, or broken slot phantom-wakes."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/src/broker.rs",
+                fn_name: "unfocused_must_sleep_takes_priority_over_focused_elastic_eviction",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_broker_protection_check",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borrow_conflict",
+                allow_ignored: false,
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-14",
+        title: "Canonical .lmnk Detach-Local Idempotence & public_base_crc32 Invariance",
+        scope: "Spec + Store + Fuzz",
+        failure_symptom: concat!(
+            "Canonical re-render changes AST/CRC32 or detach_local leaks local_only nodes ",
+            "into portable blueprint."
+        ),
+        cadence: ExecutionCadence::CiAndFuzz,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::Covered,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/spec_and_package.rs",
+                fn_name: "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources",
+                allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/lmnk_spec.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "spec-validation",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-15",
+        title: "Confined Local .lmnkl/.lmnkc Integrity, Symlink Rejection & Atomic Writes",
+        scope: "Store + LLM + Fuzz",
+        failure_symptom: concat!(
+            "Path traversal/symlink escapes confinement, torn write corrupts target, or ",
+            "corrupt .lmnkl/.lmnkc loads without failing closed."
+        ),
+        cadence: ExecutionCadence::CiAndFuzz,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::Covered,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/store_integration.rs",
+                fn_name: "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/store_integration.rs",
+                fn_name: "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination",
+                allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/lmnkl_state.rs",
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/lmnkc_container.rs",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-16",
+        title: "Portable .lmnkp Three-Stage Rejection & Cryptographic Sealing",
+        scope: "Store + CLI + Fuzz",
+        failure_symptom: concat!(
+            "Local-only state smuggles into .lmnkp, ZIP flags mismatch, or tampered payload ",
+            "passes BLAKE3/Ed25519 verify."
+        ),
+        cadence: ExecutionCadence::CiAndFuzz,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::Covered,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/spec_and_package.rs",
+                fn_name: "test_lmnkp_triple_hard_reject_and_path_guard_walls",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/cli/tests/cli_e2e.rs",
+                fn_name: "cli_check_inspect_pack_verify_across_all_example_blueprints",
+                allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/lmnkp_package.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "spec-validation",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-17",
+        title: "14-Export C11/C++20 C-ABI (0x0000_0800) Rust Parity & UB Freedom",
+        scope: "Lv.3 FFI + C/C++",
+        failure_symptom: concat!(
+            "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",
+            "kernel, or sanitizer/CTest fails."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::Gap,
+            miri: CoverageState::Covered,
+            c_abi: CoverageState::Covered,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
+                fn_name: "kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs",
+                allow_ignored: false,
+            },
+            VerificationAnchor::CTest {
+                cmake_file: "ffi/tests/CMakeLists.txt",
+                test_name: "liminika_c_abi_smoke_test",
+            },
+            VerificationAnchor::CTest {
+                cmake_file: "ffi/examples/CMakeLists.txt",
+                test_name: "lmnk_minimal_kernel_example_test",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "cpp-build-matrix",
+            },
+            VerificationAnchor::CiJob { job_id: "miri" },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-18",
+        title: "Adapter --no-default-features Isolation & .lmnkc-Free Sidecar Path",
+        scope: "Adapter LLM",
+        failure_symptom: concat!(
+            "Host/store symbols leak into feature-off liminika-llm build or sidecar contour ",
+            "requires prebake cache."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "adapter_feature_isolation",
+                file: "xtask/src/gates/dag.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/src/contour.rs",
+                fn_name: "projects_calm_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer",
+                allow_ignored: false,
+            },
+            VerificationAnchor::CiJob {
+                job_id: "rust-check-matrix",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-19",
+        title: "Zero-VRAM Space Scaling & Shared-Model RAM Deduplication",
+        scope: "Host + LLM Adapter",
+        failure_symptom: concat!(
+            "Additional spaces grow GPU device-memory footprint or duplicate ",
+            "Arc<PrebakeArtifact> profiles in RAM."
+        ),
+        cadence: ExecutionCadence::CiPlusLocalGpu,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/host_integration.rs",
+                fn_name: "test1_4096_space_on_demand_paging_budget_and_trust_boundary",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "shared_arc_prebake_deduplicates_model_profile_across_512_spaces",
+                allow_ignored: false,
+            },
+            VerificationAnchor::LocalHardwareE2E {
+                file: "eval/candle_eval/src/bin/full_stack_e2e.rs",
+                proof_label: "Proof 2 flat +0 MiB GPU memory delta and 3.94x RAM dedup",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-20",
+        title: "Verification Envelope Self-Integrity (Zero Unauthorized #[ignore] & Tool Contracts)",
+        scope: "Envelope (xtask + CI)",
+        failure_symptom: concat!(
+            "Test silently skipped via #[ignore], anchor rots, map goes stale, or CI drops ",
+            "cargo-deny/miri/lychee."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "verification_envelope",
+                file: "xtask/src/gates/verification.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_shrinker_positive_control_reduces_synthetic_failure",
+                allow_ignored: false,
+            },
+            VerificationAnchor::CiJob {
+                job_id: "hygiene-and-arch-check",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "docs-check",
+            },
+        ],
+    },
+];

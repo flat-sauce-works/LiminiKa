@@ -40,20 +40,14 @@ use liminika_liminal::{
     TensionKind, pack_pulse_state, propagate_upward, restrict_blocks_egress,
 };
 
-use crate::atlas::{
-    AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
-};
-use crate::broker::{
-    AxisReading, AxisTelemetrySnapshot, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker,
-};
+use crate::atlas::{AtlasBlueprint, AtlasError, ExecutorSlotId, SpaceId, TopologyAtlas};
+use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
 use crate::clock::{
     AbsenceClockMode, EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec,
 };
 use crate::domain_map::{
-    DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, PulseVisibility,
-    TelemetryPulseUpdate, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
-    render_live_domain_map_mermaid, render_live_domain_map_mermaid_scoped,
-    render_static_domain_map_mermaid, render_static_domain_map_mermaid_scoped,
+    MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
+    is_pulse_public_eligible, is_space_public_eligible,
 };
 use crate::observer_index::{
     DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceWorldlineHeader,
@@ -412,147 +406,14 @@ impl DomainRuntime {
         Ok(self.pager.flush_all()?)
     }
 
-    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` (`O(K)`).
-    #[must_use]
-    pub fn render_live_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_live_domain_map_mermaid(
-            self.pager.atlas(),
-            self.pager.dynamic(),
-            &self.observer_index,
-            filter,
-        )
-    }
-
-    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` and visibility
-    /// `scope` (`O(K)`).
-    #[must_use]
-    pub fn render_live_domain_map_mermaid_scoped(
-        &self,
-        filter: DomainMapFilter,
-        scope: TelemetryScope,
-    ) -> String {
-        render_live_domain_map_mermaid_scoped(
-            self.pager.atlas(),
-            self.pager.dynamic(),
-            &self.observer_index,
-            filter,
-            scope,
-        )
-    }
-
-    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` (`O(K)`).
-    #[must_use]
-    pub fn render_static_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_static_domain_map_mermaid(self.pager.atlas(), filter)
-    }
-
-    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` and visibility `scope`
-    /// (`O(K)`).
-    #[must_use]
-    pub fn render_static_domain_map_mermaid_scoped(
-        &self,
-        filter: DomainMapFilter,
-        scope: TelemetryScope,
-    ) -> String {
-        render_static_domain_map_mermaid_scoped(self.pager.atlas(), filter, scope)
-    }
-
-    /// Borrows the immutable structural [`TopologyAtlas`].
+    /// Borrows the immutable structural [`TopologyAtlas`] for trusted host/adapter wiring.
+    ///
+    /// All telemetry, worldline, pulse, pager occupancy, clock, and Mermaid inspection must route
+    /// strictly through [`Self::whole_view`] or [`Self::public_whole_view`].
     #[inline(always)]
     #[must_use]
     pub fn atlas(&self) -> &Arc<TopologyAtlas> {
         self.pager.atlas()
-    }
-
-    /// Borrows the separated mutable [`DynamicSpaceTable`].
-    #[inline(always)]
-    #[must_use]
-    pub fn dynamic(&self) -> &DynamicSpaceTable {
-        self.pager.dynamic()
-    }
-
-    /// Borrows the unified 16 B worldline [`ObserverIndex`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn observer_index(&self) -> &ObserverIndex {
-        &self.observer_index
-    }
-
-    /// Borrows the live (in-progress) full-host typed [`MapTelemetrySnapshot`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index
-            .live_snapshot(TelemetryScope::LocalInclusive)
-    }
-
-    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for `scope`.
-    #[inline(always)]
-    #[must_use]
-    pub const fn telemetry_snapshot_for(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
-        self.telemetry_index.live_snapshot(scope)
-    }
-
-    /// Borrows the live (in-progress) strictly public typed [`MapTelemetrySnapshot`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index
-            .live_snapshot(TelemetryScope::PublicOnly)
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) full-host typed [`MapTelemetrySnapshot`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn prior_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index
-            .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for `scope`.
-    #[inline(always)]
-    #[must_use]
-    pub const fn prior_telemetry_snapshot_for(
-        &self,
-        scope: TelemetryScope,
-    ) -> &MapTelemetrySnapshot {
-        self.telemetry_index.prior_epoch_snapshot(scope)
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) strictly public typed [`MapTelemetrySnapshot`].
-    #[inline(always)]
-    #[must_use]
-    pub const fn prior_public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.telemetry_index
-            .prior_epoch_snapshot(TelemetryScope::PublicOnly)
-    }
-
-    /// Returns the depth-0 [`HostPhysicalClock`] snapshot.
-    #[inline(always)]
-    #[must_use]
-    pub const fn physical_clock(&self) -> HostPhysicalClock {
-        self.physical_clock
-    }
-
-    /// Returns the current completed global macro turn epoch.
-    #[inline(always)]
-    #[must_use]
-    pub const fn macro_epoch(&self) -> LogicalEpoch {
-        self.macro_epoch
-    }
-
-    /// Returns the committed public-only macro epoch (invariant under purely local/secret turns).
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_macro_epoch(&self) -> LogicalEpoch {
-        self.telemetry_index.public_macro_epoch()
-    }
-
-    /// Borrows the owned [`PageManager`] read-only.
-    #[inline(always)]
-    #[must_use]
-    pub const fn pager(&self) -> &PageManager {
-        &self.pager
     }
 
     /// Borrows the live [`crate::state_store::DormantSpaceState`] of `id` when currently resident
@@ -617,37 +478,16 @@ impl DomainRuntime {
         Some((trace_bank, horizon_map))
     }
 
-    /// Borrows the owned [`ResourceBroker`] read-only.
-    #[inline(always)]
-    #[must_use]
-    pub const fn broker(&self) -> &ResourceBroker {
-        &self.broker
-    }
-
-    /// Mutably borrows the owned [`ResourceBroker`].
-    #[inline(always)]
-    #[must_use]
-    pub fn broker_mut(&mut self) -> &mut ResourceBroker {
-        &mut self.broker
-    }
-
-    /// Borrows the latched anonymous physical axis headroom snapshot (`AxisId(0..8)`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn axis_telemetry_snapshot(&self) -> &AxisTelemetrySnapshot {
-        self.broker.telemetry_snapshot()
-    }
-
     /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
-    /// topology, temporal/tension telemetry, worldline headers, and physical axis headroom.
+    /// topology, temporal/tension telemetry, worldline headers, residency state, and physical axis
+    /// headroom.
     #[inline(always)]
     #[must_use]
     pub fn whole_view(&self, scope: TelemetryScope) -> DomainWholeView<'_> {
         DomainWholeView::new(
             scope,
             WholeViewSources {
-                atlas: self.pager.atlas(),
-                dynamic: self.pager.dynamic(),
+                pager: &self.pager,
                 observer_index: &self.observer_index,
                 telemetry_index: &self.telemetry_index,
                 axis_telemetry: self.broker.telemetry_snapshot(),

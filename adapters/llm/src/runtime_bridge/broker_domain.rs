@@ -5,10 +5,9 @@
 //! [`liminika_host::ResourceBroker`].
 
 use liminika_host::{
-    AxisId, BrokerDomain, DomainId, ExecutorSlotId, ObserverIndex, OffloadTier, ReclaimResult,
+    AxisId, BrokerDomain, BrokerRecencyView, DomainId, ExecutorSlotId, OffloadTier, ReclaimResult,
     SpaceId,
 };
-use liminika_liminal::LogicalEpoch;
 
 use super::slot_cache::LlmSlotCache;
 
@@ -33,8 +32,6 @@ pub struct LlmBrokerDomain<'a> {
     focused: bool,
     sleeping: bool,
     cache: &'a mut LlmSlotCache,
-    observer_index: Option<&'a ObserverIndex>,
-    now_epoch: LogicalEpoch,
     dormant_restore_queue: Vec<(SpaceId, ExecutorSlotId)>,
     restore_failures: Vec<(ExecutorSlotId, u8)>,
     quarantined_restore_slots: Vec<(SpaceId, ExecutorSlotId)>,
@@ -60,8 +57,6 @@ impl<'a> LlmBrokerDomain<'a> {
             focused,
             sleeping: false,
             cache,
-            observer_index: None,
-            now_epoch: LogicalEpoch::ZERO,
             dormant_restore_queue: Vec::new(),
             restore_failures: Vec::new(),
             quarantined_restore_slots: Vec::new(),
@@ -88,27 +83,9 @@ impl<'a> LlmBrokerDomain<'a> {
         self
     }
 
-    /// Attaches an [`ObserverIndex`] and current [`LogicalEpoch`] so single-slot evictions follow
-    /// exact `max Delta t` ([`ObserverIndex::main_elapsed`]) ordering.
-    #[must_use]
-    pub const fn with_observer_index(
-        mut self,
-        observer_index: &'a ObserverIndex,
-        now_epoch: LogicalEpoch,
-    ) -> Self {
-        self.observer_index = Some(observer_index);
-        self.now_epoch = now_epoch;
-        self
-    }
-
     /// Updates the foreground focus flag (protecting the focus accuracy floor when `true`).
     pub const fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
-    }
-
-    /// Advances the logical epoch used when querying `ObserverIndex::main_elapsed`.
-    pub const fn set_now_epoch(&mut self, now_epoch: LogicalEpoch) {
-        self.now_epoch = now_epoch;
     }
 
     /// Borrows the underlying [`LlmSlotCache`].
@@ -284,14 +261,11 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         self.sleeping
     }
 
-    fn reclaim_one(&mut self, axis: AxisId) -> ReclaimResult {
+    fn reclaim_one(&mut self, axis: AxisId, recency: BrokerRecencyView<'_>) -> ReclaimResult {
         if (self.axis_mask & axis.bit()) == 0 || self.sleeping {
             return ReclaimResult::AlreadyAtFloor;
         }
-        if let Some((sid, slot_id)) = self
-            .cache
-            .evict_oldest_unfocused(self.observer_index, self.now_epoch)
-        {
+        if let Some((sid, slot_id)) = self.cache.evict_oldest_unfocused(Some(recency)) {
             self.enqueue_dormant_restore(sid, slot_id);
             if self.tier == OffloadTier::Tier0 {
                 self.tier = OffloadTier::Tier1;

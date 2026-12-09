@@ -8,8 +8,10 @@
 #![deny(missing_docs)]
 
 mod cpp_check;
+mod envelope;
 mod fix;
 mod gates;
+mod render;
 mod scanner;
 
 use std::env;
@@ -18,18 +20,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crate::cpp_check::CppCheckMode;
+use crate::envelope::UNIX_CHECK_TARGET;
 use crate::fix::FixMode;
-
-const UNIX_CHECK_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 #[derive(Default)]
 struct CliArgs {
     check: bool,
+    check_copyleft: bool,
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
     fix: bool,
     hotspots: bool,
     mermaid_workspace: bool,
+    verification_map: bool,
     output: Option<PathBuf>,
     help: bool,
 }
@@ -49,14 +52,16 @@ fn print_help() {
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active workspace crates (default).\n\
+           --check              Verify active workspace crates & verification envelope (default).\n\
+           --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
            --hotspots           Print active workspace production LOC per file.\n\
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
-           --output <PATH>      Optional output path for `--mermaid-workspace`.\n\
+           --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
+           --output <PATH>      Optional output path for `--mermaid-workspace` / `--verification-map`.\n\
            -h, --help           Show this help message."
     );
 }
@@ -67,6 +72,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
+            "--check-copyleft" => args.check_copyleft = true,
             "--fix" => args.fix = true,
             "--check-cpp" | "--check-cpp=native" => args.check_cpp = Some(CppCheckMode::Native),
             "--check-cpp=wsl" => args.check_cpp = Some(CppCheckMode::Wsl),
@@ -78,6 +84,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--check-unix" => args.check_unix = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
+            "--verification-map" => args.verification_map = true,
             "--output" => {
                 let Some(path) = it.next() else {
                     return Err("missing value for `--output`".to_string());
@@ -90,11 +97,13 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     }
     if !args.help
         && !(args.check
+            || args.check_copyleft
             || args.fix
             || args.check_cpp.is_some()
             || args.check_unix
             || args.hotspots
-            || args.mermaid_workspace)
+            || args.mermaid_workspace
+            || args.verification_map)
     {
         args.check = true;
     }
@@ -217,10 +226,26 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
-    if args.check && !args.fix {
-        let violations = gates::run_checks(&root);
+    if args.check_copyleft {
+        let violations = gates::check_copyleft_keywords(&root);
         if !violations.is_empty() {
-            println!("Error: architecture, purity, invariants ledger, or hygiene violation:");
+            println!("Error: copyleft or non-permissive license keyword detected:");
+            for v in violations {
+                println!("  {v}");
+            }
+            exit_code = ExitCode::FAILURE;
+        } else {
+            println!("No copyleft or non-permissive license keywords detected (0 violations).");
+        }
+        printed_any = true;
+    }
+
+    if args.check && !args.fix {
+        let mut violations = gates::run_checks(&root);
+        violations.extend(render::check_architecture_map_freshness(&root));
+        violations.extend(render::check_verification_map_freshness(&root));
+        if !violations.is_empty() {
+            println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
                 println!("  {v}");
             }
@@ -228,7 +253,7 @@ fn main() -> ExitCode {
         } else {
             println!(
                 "All workspace DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic \
-                 purity, single-ledger invariants.rs magic-number, and file hygiene gates passed \
+                 purity, verification envelope, map freshness, and file hygiene gates passed \
                  (0 violations)."
             );
         }
@@ -261,7 +286,7 @@ fn main() -> ExitCode {
         if printed_any {
             println!();
         }
-        print!("{}", gates::format_hotspots(&root));
+        print!("{}", render::format_hotspots(&root));
         printed_any = true;
     }
 
@@ -272,14 +297,28 @@ fn main() -> ExitCode {
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
         let rendered = if is_markdown {
-            gates::render_architecture_map_md(&root)
+            render::render_architecture_map_md(&root)
         } else {
-            gates::render_mermaid_workspace(&root)
+            render::render_mermaid_workspace(&root)
         };
         if let Err(e) = emit_diagram(
             &rendered,
             args.output.as_deref(),
             "workspace Mermaid diagram",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.verification_map {
+        let rendered = render::render_verification_map_md(&root);
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "verification envelope map",
             printed_any,
         ) {
             eprintln!("Error: {e}");
@@ -357,6 +396,14 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let check_unix = parse_args(vec!["--check-unix".to_string()]).unwrap();
         assert!(check_unix.check_unix);
         assert!(!check_unix.check);
+
+        let ver_map = parse_args(vec!["--verification-map".to_string()]).unwrap();
+        assert!(ver_map.verification_map);
+        assert!(!ver_map.check);
+
+        let copyleft = parse_args(vec!["--check-copyleft".to_string()]).unwrap();
+        assert!(copyleft.check_copyleft);
+        assert!(!copyleft.check);
 
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }

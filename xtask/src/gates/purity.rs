@@ -3,24 +3,21 @@
 
 //! Crate attribute, `invariants.rs` single-ledger magic-number prohibition, zero-float, pure LUT,
 //! `unsafe` boundary, clearance confinement, multi-domain vocabulary, raw-CJK, and active-source
-//! hygiene gates driven by [`super::WORKSPACE_CRATES`].
+//! hygiene gates driven by [`crate::envelope`].
 
 use std::fs;
 use std::path::Path;
 
+use crate::envelope::{
+    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CORE_DOMAIN_CATEGORIES,
+    DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS, GLOBAL_BANNED_WORDS, MAX_LINE_COLS,
+    MAX_PROD_LOC_PER_FILE, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
+};
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path, iter_idents,
     line_number_at, read_ident, rel_posix, skip_ws, split_ident_tokens,
     strip_attributes_preserve_lines, strip_cfg_test_tail, walk_rs_files,
 };
-
-use super::{
-    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, UnsafePolicy, VocabPolicy,
-    WORKSPACE_CRATES,
-};
-
-const MAX_PROD_LOC_PER_FILE: usize = 2000;
-const MAX_LINE_COLS: usize = 120;
 
 const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32",
@@ -29,180 +26,6 @@ const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
 
 const INTEGER_SUFFIXES: &[&str] = &[
     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-];
-
-const GLOBAL_BANNED_WORDS: &[&str] = &[
-    "gold",
-    "moe",
-    "hallucination",
-    "hallucinations",
-    "paranoia",
-    "pheromone",
-    "pheromones",
-];
-
-const GLOBAL_BANNED_COMPOUNDS: &[&str] = &["meta-os", "meta_os", "self_ref"];
-
-const DOMAIN_BANNED_COMPOUNDS: &[&str] = &["kv_cache", "head_dim", "rest_api", "async_std"];
-
-/// (a) LLM / ML / AI inference vocabulary banned across domain-agnostic `crates/*`.
-const DOMAIN_LLM_BANNED_WORDS: &[&str] = &[
-    "token",
-    "tokens",
-    "tokenizer",
-    "tokenizers",
-    "prompt",
-    "prompts",
-    "logit",
-    "logits",
-    "rope",
-    "rotary",
-    "persona",
-    "personas",
-    "vocab",
-    "gguf",
-    "ggml",
-    "safetensors",
-    "candle",
-    "llm",
-    "llms",
-    "attention",
-    "transformer",
-    "transformers",
-    "embedding",
-    "embeddings",
-    "cka",
-    "rank1",
-    "lora",
-    "finetune",
-    "finetuning",
-    "perplexity",
-    "chatml",
-    "cuda",
-    "cublas",
-    "vram",
-    "tensor",
-    "tensors",
-    "onnx",
-    "pytorch",
-    "huggingface",
-    "softmax",
-    "bpe",
-];
-
-/// (b) Network / Web / RPC / P2P vocabulary banned across domain-agnostic `crates/*`.
-const DOMAIN_NET_BANNED_WORDS: &[&str] = &[
-    "http",
-    "https",
-    "websocket",
-    "websockets",
-    "grpc",
-    "graphql",
-    "tcp",
-    "udp",
-    "tls",
-    "ssl",
-    "dns",
-    "oauth",
-    "jwt",
-    "libp2p",
-    "socket",
-    "sockets",
-    "webhook",
-    "webhooks",
-    "mqtt",
-    "smtp",
-    "imap",
-];
-
-/// (c) Database / external storage engine vocabulary banned across domain-agnostic `crates/*`.
-const DOMAIN_DB_BANNED_WORDS: &[&str] = &[
-    "sql",
-    "sqlite",
-    "postgres",
-    "postgresql",
-    "mysql",
-    "mariadb",
-    "redis",
-    "mongodb",
-    "rocksdb",
-    "lmdb",
-    "duckdb",
-    "nosql",
-    "parquet",
-    "cassandra",
-    "dynamodb",
-    "clickhouse",
-    "leveldb",
-];
-
-/// (d) GUI / desktop / game / media vocabulary banned across domain-agnostic `crates/*`.
-/// Excludes common OS/math words such as `react`, `unity`, `unreal`, `window`, `frame`, `canvas`.
-const DOMAIN_GUI_MEDIA_BANNED_WORDS: &[&str] = &[
-    "tauri",
-    "electron",
-    "webview",
-    "html5",
-    "xhtml",
-    "innerhtml",
-    "stylesheet",
-    "css",
-    "reactjs",
-    "webgl",
-    "wgpu",
-    "vulkan",
-    "directx",
-    "opengl",
-    "vrm",
-    "gltf",
-    "live2d",
-    "sprite",
-    "sprites",
-    "shader",
-    "shaders",
-    "mascot",
-    "avatar",
-    "avatars",
-    "steam",
-    "steamworks",
-    "unity3d",
-    "unrealengine",
-    "godot",
-    "ffmpeg",
-    "opencv",
-    "audio",
-    "microphone",
-    "webcam",
-    "pixel",
-    "pixels",
-    "framebuffer",
-];
-
-/// (e) Cloud / external async runtime stack vocabulary banned across domain-agnostic `crates/*`.
-const DOMAIN_CLOUD_ASYNC_BANNED_WORDS: &[&str] = &[
-    "docker",
-    "kubernetes",
-    "k8s",
-    "aws",
-    "gcp",
-    "azure",
-    "kafka",
-    "rabbitmq",
-    "tokio",
-    "smol",
-    "hyper",
-    "axum",
-    "actix",
-    "tonic",
-    "reqwest",
-];
-
-const CORE_DOMAIN_CATEGORIES: &[(&str, &[&str])] = &[
-    ("LLM/ML", DOMAIN_LLM_BANNED_WORDS),
-    ("net/web", DOMAIN_NET_BANNED_WORDS),
-    ("db/storage", DOMAIN_DB_BANNED_WORDS),
-    ("gui/media", DOMAIN_GUI_MEDIA_BANNED_WORDS),
-    ("cloud/async", DOMAIN_CLOUD_ASYNC_BANNED_WORDS),
 ];
 
 /// Returns `true` when `raw` contains `needle` in non-test, comment/literal-stripped code

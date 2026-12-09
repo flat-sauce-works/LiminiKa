@@ -27,10 +27,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AtlasBlueprint, AxisTelemetrySnapshot, DomainMapFilter, DomainRuntime, DomainRuntimeError,
-    DomainStepOutcome, DomainStepRequest, DomainWholeView, EXT_CACHE, EvaporationUnitSec,
-    ExecutorSlotId, MapTelemetrySnapshot, PageManager, PagerError, PathGuardError, SpaceId,
-    TelemetryScope, TopologyAtlas, WallClockSec,
+    AtlasBlueprint, DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest,
+    DomainWholeView, EXT_CACHE, EvaporationUnitSec, ExecutorSlotId, PagerError, PathGuardError,
+    SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{SeamMatchInfo, StepBudget};
 use liminika_liminal::{Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT};
@@ -272,18 +271,20 @@ impl PagedLlmRuntime {
         &mut self.runtime
     }
 
+    /// Mutably borrows both the owned [`DomainRuntime`] and [`LlmSlotCache`] via a disjoint split
+    /// borrow so callers can wire [`LlmBrokerDomain`] directly into
+    /// [`DomainRuntime::arbitrate_resources`] with zero borrow conflicts.
+    #[inline]
+    #[must_use]
+    pub fn parts_mut(&mut self) -> (&mut DomainRuntime, &mut LlmSlotCache) {
+        (&mut self.runtime, &mut self.llm_cache)
+    }
+
     /// Borrows the immutable structural [`TopologyAtlas`] owned by [`DomainRuntime`].
     #[inline]
     #[must_use]
     pub fn atlas(&self) -> &Arc<TopologyAtlas> {
         self.runtime.atlas()
-    }
-
-    /// Borrows the underlying [`PageManager`] read-only through [`DomainRuntime`].
-    #[inline]
-    #[must_use]
-    pub const fn pager(&self) -> &PageManager {
-        self.runtime.pager()
     }
 
     /// Flushes all dirty persistent spaces in [`DomainRuntime`] to the backing state store.
@@ -292,92 +293,6 @@ impl PagedLlmRuntime {
     /// Returns [`RuntimeBridgeError`] in ephemeral mode or on backing store I/O failure.
     pub fn flush_all(&mut self) -> Result<usize, RuntimeBridgeError> {
         Ok(self.runtime.flush_all()?)
-    }
-
-    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` (`O(K)`).
-    #[must_use]
-    pub fn render_live_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
-        self.runtime.render_live_domain_map_mermaid(filter)
-    }
-
-    /// Renders a Mode-2 live runtime telemetry Mermaid diagram over `filter` and `scope` (`O(K)`).
-    #[must_use]
-    pub fn render_live_domain_map_mermaid_scoped(
-        &self,
-        filter: DomainMapFilter,
-        scope: TelemetryScope,
-    ) -> String {
-        self.runtime
-            .render_live_domain_map_mermaid_scoped(filter, scope)
-    }
-
-    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` (`O(K)`).
-    #[must_use]
-    pub fn render_static_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
-        self.runtime.render_static_domain_map_mermaid(filter)
-    }
-
-    /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` and `scope` (`O(K)`).
-    #[must_use]
-    pub fn render_static_domain_map_mermaid_scoped(
-        &self,
-        filter: DomainMapFilter,
-        scope: TelemetryScope,
-    ) -> String {
-        self.runtime
-            .render_static_domain_map_mermaid_scoped(filter, scope)
-    }
-
-    /// Borrows the live (in-progress) full-host typed [`MapTelemetrySnapshot`].
-    #[inline]
-    #[must_use]
-    pub const fn telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.runtime.telemetry_snapshot()
-    }
-
-    /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for `scope`.
-    #[inline]
-    #[must_use]
-    pub const fn telemetry_snapshot_for(&self, scope: TelemetryScope) -> &MapTelemetrySnapshot {
-        self.runtime.telemetry_snapshot_for(scope)
-    }
-
-    /// Borrows the live (in-progress) strictly public typed [`MapTelemetrySnapshot`].
-    #[inline]
-    #[must_use]
-    pub const fn public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.runtime.public_telemetry_snapshot()
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) full-host typed [`MapTelemetrySnapshot`].
-    #[inline]
-    #[must_use]
-    pub const fn prior_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.runtime.prior_telemetry_snapshot()
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) typed [`MapTelemetrySnapshot`] for `scope`.
-    #[inline]
-    #[must_use]
-    pub const fn prior_telemetry_snapshot_for(
-        &self,
-        scope: TelemetryScope,
-    ) -> &MapTelemetrySnapshot {
-        self.runtime.prior_telemetry_snapshot_for(scope)
-    }
-
-    /// Borrows the committed prior-epoch (`t - 1`) strictly public typed [`MapTelemetrySnapshot`].
-    #[inline]
-    #[must_use]
-    pub const fn prior_public_telemetry_snapshot(&self) -> &MapTelemetrySnapshot {
-        self.runtime.prior_public_telemetry_snapshot()
-    }
-
-    /// Borrows the latched anonymous physical axis headroom snapshot (`AxisId(0..8)`).
-    #[inline]
-    #[must_use]
-    pub const fn axis_telemetry_snapshot(&self) -> &AxisTelemetrySnapshot {
-        self.runtime.axis_telemetry_snapshot()
     }
 
     /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] over the owned
@@ -497,7 +412,11 @@ impl PagedLlmRuntime {
             domain_outcome,
             contour,
             steered,
-            resident_spaces: self.runtime.pager().resident_count(),
+            resident_spaces: self
+                .runtime
+                .whole_view(TelemetryScope::LocalInclusive)
+                .resident_space_count()
+                .unwrap_or(0),
             resident_llm_slots: self.llm_cache.resident_count(),
             shared_model_count: self.llm_cache.shared_model_count(),
             resident_llm_ram_bytes: self.llm_cache.resident_ram_bytes(),

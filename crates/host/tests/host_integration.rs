@@ -287,8 +287,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert_eq!(runtime.atlas().topology_template_count(), 2);
     assert_eq!(topo_bytes, 2 * 216 + 4_096 * 2);
     assert!(topo_bytes < 16_384);
-    let ram_total =
-        runtime.atlas().estimated_ram_bytes() + runtime.pager().dynamic().estimated_ram_bytes();
+    let ram_total = runtime
+        .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+        .estimated_index_ram_bytes()
+        .unwrap();
     assert!(
         ram_total < 1_048_576,
         "4,096-space index+pulse RAM {ram_total} B exceeded 1 MiB ceiling"
@@ -319,13 +321,14 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert!(elapsed_us < 100_000);
     assert_eq!(rep_int.unfolded_children.len(), 2);
     assert_eq!(rep_int.dormant_skipped, 43);
-    assert!(runtime.pager().resident_count() <= 8);
+    let view = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert!(view.resident_space_count().unwrap() <= 8);
 
     let child_out = rep_int.unfolded_children[0];
     assert_eq!(child_out.child_internal_lacuna, Lacuna::Interior);
     assert_eq!(
-        runtime.pager().dynamic().space_lacuna(child_out.child_id),
-        Lacuna::Interior
+        view.space_lacuna(child_out.child_id),
+        Some(Lacuna::Interior)
     );
     assert_eq!(child_out.folded_observation.lacuna(), Lacuna::Exterior);
     assert_ne!(
@@ -334,7 +337,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     );
 
     let touched: usize = (0..4_096u32)
-        .filter(|&i| runtime.pager().dynamic().step_count(SpaceId(i)) > 0)
+        .filter(|&i| view.space_step_count(SpaceId(i)).unwrap_or(0) > 0)
         .count();
     assert_eq!(touched, 3);
 
@@ -499,7 +502,12 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
         )
         .expect("step 2 after reload");
     assert_eq!(rep2.unfolded_children.len(), 1);
-    assert_eq!(runtime2.pager().resident_count(), 2);
+    assert_eq!(
+        runtime2
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_space_count(),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1044,7 +1052,13 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     assert_eq!(outcome_2.unfolded_children[0].hop_depth, 1);
     assert_eq!(outcome_2.unfolded_children[1].hop_depth, 2);
 
-    assert!(runtime.pager().resident_count() <= 4);
+    assert!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_space_count()
+            .unwrap()
+            <= 4
+    );
 }
 
 #[test]
@@ -1217,8 +1231,9 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             None,
         )
         .expect("load s0");
-    assert_eq!(runtime.pager().resident_count(), 1);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    let v_load = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_load.resident_space_count(), Some(1));
+    assert_eq!(v_load.space_is_dirty(SpaceId(0)), Some(true));
 
     let mut b1 = StepBudget::new(2);
     let err = runtime
@@ -1238,12 +1253,13 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         err,
         DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
     ));
-    assert_eq!(runtime.pager().resident_count(), 1);
+    let v_after = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_after.resident_space_count(), Some(1));
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(0)]
+        v_after.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(0)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_after.space_is_dirty(SpaceId(0)), Some(true));
 }
 
 #[test]
@@ -1380,12 +1396,13 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(runtime.pager().resident_count(), 0);
+    let v_cold = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_cold.resident_space_count(), Some(0));
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
+        v_cold.space_pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
-    assert!(!runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_cold.space_is_dirty(SpaceId(0)), Some(false));
     assert!(cold_fail_hook.activated.is_empty());
 
     // 2. Populate s0 (LRU tick 1) and s1 (LRU tick 2) cleanly.
@@ -1414,13 +1431,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             )
             .expect("load space");
     }
-    assert_eq!(runtime.pager().resident_count(), 2);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
-    let s0_pulse_before = *runtime
-        .pager()
-        .dynamic()
-        .pulse(SpaceId(0))
-        .expect("s0 pulse");
+    let v_pop = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_pop.resident_space_count(), Some(2));
+    assert_eq!(v_pop.space_is_dirty(SpaceId(0)), Some(true));
+    let s0_pulse_before = *v_pop.space_pulse(SpaceId(0)).expect("s0 pulse");
     assert_eq!(s0_pulse_before.epoch_id, LogicalEpoch::new(1));
 
     // 3. Cache-hit hook failure on dirty s0 must preserve s0 resident + dirty state and MUST NOT
@@ -1452,12 +1466,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(runtime.pager().resident_count(), 2);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
-    assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
-        Some(&s0_pulse_before)
-    );
+    let v_hit = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_hit.resident_space_count(), Some(2));
+    assert_eq!(v_hit.space_is_dirty(SpaceId(0)), Some(true));
+    assert_eq!(v_hit.space_pulse(SpaceId(0)), Some(&s0_pulse_before));
     assert!(hit_fail_hook.activated.is_empty());
 
     // 4. Stepping s2 must evict s0 (NOT s1), proving s0's lru_tick was not bumped on failed hit,
@@ -1595,13 +1607,14 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 && e.space_id() == SpaceId(1)
                 && e.slot() == ExecutorSlotId(1)
     ));
-    assert_eq!(runtime.pager().resident_count(), 0);
+    let v_abort = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_abort.resident_space_count(), Some(0));
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
+        v_abort.space_pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(1)),
+        v_abort.space_pulse(SpaceId(1)),
         Some(&BoundaryPulse::zeroed())
     );
 }
@@ -1784,7 +1797,10 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             Some(&mut tracker),
         )
         .expect("step root");
-    let before_slots = runtime.pager().resident_executor_slots();
+    let before_slots = runtime
+        .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+        .resident_executor_slots()
+        .unwrap();
     assert!(!before_slots.is_empty());
 
     let policy = SeamPolicy::with_egress_triad();
@@ -1811,7 +1827,13 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             .is_err()
     );
     assert!(tracker.evicted.is_empty());
-    assert_eq!(runtime.pager().resident_executor_slots(), before_slots);
+    assert_eq!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_executor_slots()
+            .unwrap(),
+        before_slots
+    );
 
     // Valid swap notifies on_slot_evicted for every bound resident slot before clearing.
     let bp2 = AtlasBlueprint {
@@ -1846,7 +1868,13 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         )
         .expect("commit with hook");
     assert_eq!(runtime.atlas().len(), 1);
-    assert!(runtime.pager().resident_executor_slots().is_empty());
+    assert!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_executor_slots()
+            .unwrap()
+            .is_empty()
+    );
     let evicted_slots: Vec<ExecutorSlotId> = tracker.evicted.iter().map(|(_, s)| *s).collect();
     assert_eq!(evicted_slots, before_slots);
 }
@@ -1986,11 +2014,12 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             Some(&mut recorder),
         )
         .expect("step root");
+    let v_slots = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(1)]
+        v_slots.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(1)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_slots.space_is_dirty(SpaceId(0)), Some(true));
 
     // Cold-miss load failure on corrupt_child must NOT evict the healthy dirty root resident.
     let mut budget2 = StepBudget::new(4);
@@ -2012,9 +2041,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         DomainRuntimeError::Pager(PagerError::StateStore(_))
     ));
     assert!(recorder.evicted.is_empty());
+    let v_slots = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(1)]
+        v_slots.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(1)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_slots.space_is_dirty(SpaceId(0)), Some(true));
 }

@@ -3,7 +3,7 @@
 
 //! Zero-dependency Rust lexical scanner, path walkers, and non-test source extraction utilities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -566,6 +566,122 @@ pub fn extract_non_test_code(source: &str) -> String {
     let truncated = blank_cfg_test_modules(source);
     let clean = strip_comments_preserve_lines(&truncated);
     strip_literals_preserve_lines(&clean)
+}
+
+/// Strips comments and string/char literals while preserving `#[cfg(test)]` modules and 1-based
+/// line numbers. Used by test-attribute and `#[ignore]` scanners that must inspect unit tests.
+pub fn strip_comments_and_literals_preserve_tests(source: &str) -> String {
+    let clean = strip_comments_preserve_lines(source);
+    strip_literals_preserve_lines(&clean)
+}
+
+/// Parses dependency entries `(1-based lineno, dep_name, raw_value)` from a `Cargo.toml` manifest.
+pub fn parse_manifest_deps(manifest_text: &str) -> Vec<(usize, String, String)> {
+    let mut deps = Vec::new();
+    let mut section = String::new();
+    for (idx, raw_line) in manifest_text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        let in_deps = matches!(
+            section.as_str(),
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        ) || section.ends_with(".dependencies")
+            || section.ends_with(".dev-dependencies")
+            || section.ends_with(".build-dependencies");
+        if in_deps && let Some((raw_key, val)) = line.split_once('=') {
+            let key = raw_key.trim();
+            let base_key = key.split('.').next().unwrap_or(key).trim();
+            deps.push((idx + 1, base_key.to_string(), val.trim().to_string()));
+        }
+    }
+    deps
+}
+
+/// Parses `[workspace.package] version = "..."` from a root `Cargo.toml` text.
+pub fn parse_workspace_version(manifest_text: &str) -> Option<String> {
+    let mut section = String::new();
+    for raw_line in manifest_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section == "workspace.package"
+            && let Some(rest) = line.strip_prefix("version")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let trimmed = val.trim();
+            if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses top-level workflow jobs under `jobs:` in a GitHub Actions YAML file into a deterministic
+/// map of `job_id -> job_block_text`.
+pub fn parse_ci_job_blocks(ci_yaml: &str) -> BTreeMap<String, String> {
+    let mut jobs: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+    let mut current_buf = String::new();
+
+    for line in ci_yaml.lines() {
+        let trimmed = line.trim();
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() {
+            if trimmed.starts_with('#') {
+                if let Some(ref mut buf) = current_job.as_ref().map(|_| &mut current_buf) {
+                    buf.push_str(line);
+                    buf.push('\n');
+                }
+                continue;
+            }
+            if let Some(prev) = current_job.take() {
+                jobs.insert(prev, std::mem::take(&mut current_buf));
+            }
+            in_jobs = trimmed == "jobs:";
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if let Some(after_two) = line.strip_prefix("  ")
+            && !after_two.starts_with(' ')
+            && !after_two.starts_with('\t')
+            && !after_two.starts_with('#')
+            && let Some(job_id) = after_two.trim_end().strip_suffix(':')
+            && !job_id.is_empty()
+            && job_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            if let Some(prev) = current_job.take() {
+                jobs.insert(prev, std::mem::take(&mut current_buf));
+            }
+            current_job = Some(job_id.to_string());
+            current_buf.push_str(line);
+            current_buf.push('\n');
+            continue;
+        }
+        if current_job.is_some() {
+            current_buf.push_str(line);
+            current_buf.push('\n');
+        }
+    }
+    if let Some(prev) = current_job.take() {
+        jobs.insert(prev, current_buf);
+    }
+    jobs
 }
 
 /// Returns all `(byte_offset, ident)` occurrences in `text`.

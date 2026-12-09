@@ -279,19 +279,21 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
         out_adv.pulse, out_control.pulse,
         "secret/local_only space activity leaked into portable PORT_ROLE_TOPOLOGY_VIEW pulse"
     );
+    let pub_adv = rt_adv.public_whole_view();
+    let pub_ctrl = rt_control.public_whole_view();
     assert_eq!(
-        rt_adv.public_macro_epoch(),
-        rt_control.public_macro_epoch(),
+        pub_adv.effective_macro_epoch(),
+        pub_ctrl.effective_macro_epoch(),
         "secret/local_only space step must never advance public_macro_epoch"
     );
     assert_eq!(
-        rt_adv.public_telemetry_snapshot(),
-        rt_control.public_telemetry_snapshot(),
+        pub_adv.live_telemetry(),
+        pub_ctrl.live_telemetry(),
         "public live telemetry snapshot must remain bit-exact under secret activity"
     );
     assert_eq!(
-        rt_adv.prior_public_telemetry_snapshot(),
-        rt_control.prior_public_telemetry_snapshot(),
+        pub_adv.prior_telemetry(),
+        pub_ctrl.prior_telemetry(),
         "public prior-epoch latch must remain bit-exact under secret activity"
     );
 }
@@ -395,8 +397,8 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         "dynamic SECRET/NO_EGRESS turn leaked into peer portable PORT_ROLE_TOPOLOGY_VIEW pulse"
     );
     assert_eq!(
-        rt_adv.public_macro_epoch(),
-        rt_control.public_macro_epoch(),
+        rt_adv.public_whole_view().effective_macro_epoch(),
+        rt_control.public_whole_view().effective_macro_epoch(),
         "dynamic secret turn must not advance public_macro_epoch"
     );
 }
@@ -616,19 +618,17 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     )
     .expect("runtime");
 
-    // Verify DomainRuntime wired ObserverIndex::for_atlas partitioning.
-    assert!(!rt.observer_index().is_confined_space(SpaceId(0)));
-    assert!(rt.observer_index().is_confined_space(SpaceId(1)));
-    assert_eq!(rt.observer_index().public_warm_capacity(), 192);
-    assert_eq!(rt.observer_index().confined_warm_capacity(), 64);
+    // Verify DomainRuntime wired ObserverIndex::for_atlas partitioning through DomainWholeView.
+    let pub_init = rt.public_whole_view();
+    let loc_init = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert!(pub_init.is_space_visible(SpaceId(0)));
+    assert!(!pub_init.is_space_visible(SpaceId(1)));
+    assert_eq!(pub_init.warm_pool_stats().capacity, 192);
+    assert_eq!(loc_init.warm_pool_stats().capacity, 256);
 
     // PublicOnly Mermaid hides secret_vault while LocalInclusive includes it.
-    let m_pub_static = rt
-        .render_static_domain_map_mermaid_scoped(DomainMapFilter::All, TelemetryScope::PublicOnly);
-    let m_loc_static = rt.render_static_domain_map_mermaid_scoped(
-        DomainMapFilter::All,
-        TelemetryScope::LocalInclusive,
-    );
+    let m_pub_static = pub_init.render_static_mermaid(DomainMapFilter::All);
+    let m_loc_static = loc_init.render_static_mermaid(DomainMapFilter::All);
     assert!(m_pub_static.contains("portable_hub"));
     assert!(!m_pub_static.contains("secret_vault"));
     assert!(m_loc_static.contains("secret_vault"));
@@ -648,9 +648,10 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
             None,
         )
         .expect("turn 1");
-    let pub_ep_before = rt.public_macro_epoch();
-    let pub_snap_before = *rt.public_telemetry_snapshot();
-    let pub_prior_before = *rt.prior_public_telemetry_snapshot();
+    let pub_before = rt.public_whole_view();
+    let pub_ep_before = pub_before.effective_macro_epoch();
+    let pub_snap_before = *pub_before.live_telemetry();
+    let pub_prior_before = *pub_before.prior_telemetry();
     assert_eq!(pub_ep_before, LogicalEpoch::new(1));
 
     let mut fail_hook = FailSlotHook(ExecutorSlotId(1));
@@ -670,9 +671,10 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
         .expect_err("injected hook error must fail turn");
     let _ = err;
 
-    assert_eq!(rt.public_macro_epoch(), pub_ep_before);
-    assert_eq!(*rt.public_telemetry_snapshot(), pub_snap_before);
-    assert_eq!(*rt.prior_public_telemetry_snapshot(), pub_prior_before);
+    let pub_after = rt.public_whole_view();
+    assert_eq!(pub_after.effective_macro_epoch(), pub_ep_before);
+    assert_eq!(*pub_after.live_telemetry(), pub_snap_before);
+    assert_eq!(*pub_after.prior_telemetry(), pub_prior_before);
 
     // PublicOnly live Mermaid must also redact dynamically confidential pulse badges.
     let mut dyn_secret = calm_portable_input(0x1122_3344);
@@ -694,8 +696,9 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
             None,
         )
         .expect("dynamic secret step");
-    let m_pub_live =
-        rt.render_live_domain_map_mermaid_scoped(DomainMapFilter::All, TelemetryScope::PublicOnly);
+    let m_pub_live = rt
+        .public_whole_view()
+        .render_live_mermaid(DomainMapFilter::All);
     assert!(!m_pub_live.contains("secret_vault"));
     assert!(
         !m_pub_live.contains("T:"),
@@ -785,7 +788,11 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         fn is_sleeping(&self) -> bool {
             false
         }
-        fn reclaim_one(&mut self, _axis: AxisId) -> ReclaimResult {
+        fn reclaim_one(
+            &mut self,
+            _axis: AxisId,
+            _recency: liminika_host::BrokerRecencyView<'_>,
+        ) -> ReclaimResult {
             ReclaimResult::AlreadyAtFloor
         }
         fn sleep_domain(&mut self) -> bool {
