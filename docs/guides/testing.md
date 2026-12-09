@@ -40,16 +40,16 @@ cargo xtask --verification-map --output docs/architecture/VERIFICATION_MAP.md
 
 `--check` enforces hard errors for:
 
-- **10-crate unidirectional DAG**: `crates/*` forbidden from depending on `adapters/*` or `xtask`; `crates/ffi` restricted strictly to `crates/{liminal,kernel,core}` with zero reverse deps; `crates/store` sole crate with external crypto crates; `adapters/llm` core (`--no-default-features`) isolated from `host`/`store`/`spec`.
-- **Zero-`std::fs` purity**: `crates/spec` and `crates/host` (including tests) contain zero `std::fs` usage.
-- **Unsafe & FFI boundary**: All 9 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `catch_unwind`, `0 c_void`, and `0 float`.
+- **11-crate unidirectional DAG**: `crates/*` forbidden from depending on `adapters/*` or `xtask`; `crates/ffi` restricted strictly to `crates/{liminal,kernel,core}` with zero reverse deps; `crates/store` sole crate with external crypto crates; `adapters/projection` keeps `0` internal/external deps and domain-agnostic vocabulary; `adapters/llm` core (`--no-default-features`) isolated from `host`/`store`/`spec`.
+- **Zero-`std::fs` purity**: `crates/spec`, `crates/host`, and `adapters/projection` (including tests) contain zero `std::fs` usage.
+- **Unsafe & FFI boundary**: All 10 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `catch_unwind`, `0 c_void`, and `0 float`.
 - **Single-ledger constants & multi-domain purity**: `invariants.rs` magic-number bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and 5-category external-domain vocabulary purity across `crates/*`.
 - **Verification Envelope integrity**: All 20 top-level `INVARIANT_OBLIGATIONS` (`INV-01..20 [slug]`) anchors verified (symbol existence, preceding `#[test]`, non-ignored status, fuzz targets, CTests, CI jobs), workspace-wide unauthorized `#[ignore]` / `#[cfg_attr(..., ignore)]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and positive-control mutation self-tests in `cargo test --locked -p xtask`.
 - **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md) and [`docs/architecture/VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md).
 
 ---
 
-## 3. Core Targets (`#![no_std]` & 5-Crate `wasm32`), Clippy & Rustdoc
+## 3. Core Targets (`#![no_std]` & 6-Crate `wasm32`), Clippy & Rustdoc
 
 Unset `RUSTFLAGS` before `wasm32-unknown-unknown` builds so x86-64 target features do not leak:
 
@@ -59,12 +59,13 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# 5-crate WebAssembly portability (liminal, kernel, core, spec, host)
+# 6-crate WebAssembly portability (liminal, kernel, core, spec, host, projection)
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-liminal --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
 cargo rustc --locked --target wasm32-unknown-unknown -p liminika-host --lib --crate-type rlib -- -D warnings
+cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
 
 # Clippy (-D warnings) across default, all-features, minimal adapter, and isolated eval
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -178,6 +179,6 @@ cd fuzz && cargo +nightly fuzz run lmnkc_container
 ### Three-Layer GitHub Actions CI (`.github/workflows/`)
 
 - **Layer 1 (`ci.yml` — `license-ip-gate`)**: Mandatory on every PR (frozen archive path diff gate for `CITATION.cff` / `docs/paper/` / `tests/fixtures/`, fail-closed `cargo deny --locked` across both root `deny.toml` and isolated `eval/candle_eval/deny.toml`, and `cargo run --locked -p xtask -- --check-copyleft`).
-- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, dynamic workspace + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 5-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval` clippy & offline tests + Linux `fuzz/` compile check), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
+- **Layer 2 (`ci.yml` — path-filtered read-only jobs, `contents: read`)**: `hygiene-and-arch-check` (git index LF check, `xtask --fix --check`, dynamic workspace + `eval/candle_eval` + `fuzz` + `ffi/` version parity, `xtask --check`, and `cargo test --locked -p xtask`), `cpp-build-matrix` (Linux/macOS/Windows on `liminika-ffi` + `ffi/` + Linux ASan/UBSan), `rust-check-matrix` (3 OS + 6-crate `wasm32` + `liminika-llm --no-default-features` + AVX2/FMA + rustdoc + `eval/candle_eval` clippy & offline tests + Linux `fuzz/` compile check), `miri` (4 crates), `msrv-check` (`1.100.0` incl. `liminika-llm --no-default-features`), `spec-validation` (`examples/spec/`, BLAKE3 default + SHA-256 compat + Ed25519), `python-check`, `meta-citation-check`, and `docs-check` (`lychee --offline` across `**/*.md` and `.github/SECURITY.md`).
 - **Layer 3 (`autofix.yml` — standalone workflow)**: On-demand `cargo xtask --fix` + `ARCHITECTURE_MAP.md` refresh committing directly for same-repo branches or uploading an `autofix.patch` artifact for external forks.
 - **Supply-Chain Pinning**: Every third-party GitHub Action across `.github/workflows/` is pinned to an immutable 40-character commit SHA (with version tag comments); when upgrading an action, update it to a verified full commit SHA rather than a mutable tag.

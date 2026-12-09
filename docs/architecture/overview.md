@@ -11,7 +11,7 @@ LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (pagin
 ```text
 [External App Repos]     Companion apps, game AI, embedded controllers
           |
-[LiminiKa / adapters/]   Minimal official domain adapters (`adapters/llm` -> `liminika-llm`)
+[LiminiKa / adapters/]   Official adapters (`adapters/projection` -> `liminika-projection`, `adapters/llm` -> `liminika-llm`)
           |
 [LiminiKa / crates/]     100% domain-agnostic core runtime (`0` lines of LLM/DB/network code)
 ```
@@ -19,11 +19,11 @@ LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (pagin
 - **Accuracy-First Hardware Trade-Off Hierarchy**:
   > **1. Accuracy & Fidelity (Non-Negotiable) > 2. GPU VRAM Conservation > 3. CPU L1/L2 Cache Locality > 4. System RAM, NVMe SSD & Spare CPU**
   Keeping GPU VRAM overhead minimal is a practical guideline to leave mainstream and mid-range local GPUs comfortable headroom—never a rule that sacrifices accuracy. Multi-space indices, dormant states, and calibration caches live in system RAM and NVMe SSD (`0 B` GPU VRAM delta across space scaling).
-- **Core Runtime Boundary**: `crates/*` is statically forbidden from depending on `adapters/*` or importing LLM-domain vocabulary. **9 of 10** workspace crates enforce `#![forbid(unsafe_code)]`, **7 of 10** carry zero external dependencies, and **5 of 10** compile cleanly to `wasm32-unknown-unknown`.
+- **Core Runtime Boundary**: `crates/*` is statically forbidden from depending on `adapters/*` or importing LLM-domain vocabulary. **10 of 11** workspace crates enforce `#![forbid(unsafe_code)]`, **8 of 11** carry zero external dependencies, and **6 of 11** compile cleanly to `wasm32-unknown-unknown`.
 
 ---
 
-## 2. Ten-Crate Unidirectional Architecture
+## 2. Eleven-Crate Unidirectional Architecture
 
 | Tier | Layer | Crate | Path | Purity & Key Responsibilities |
 | :--- | :--- | :--- | :--- | :--- |
@@ -35,7 +35,8 @@ LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (pagin
 | Core Runtime | Lv.3 Store | `liminika-store` | `crates/store` | `std`, `0 unsafe`, sole crate with 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Track B path & symlink confinement guard, BLAKE3/SHA-256/Ed25519 sealing, bounded `.lmnkl` v2 (`96 B` `HostMeta`) codec + `LocalStateStore`, `.lmnk -> TopologyAtlas` bridge, and `.lmnkp` Store-ZIP packaging. |
 | Core Runtime | Lv.3 CLI | `liminika-cli` | `crates/cli` | `std`, `0 unsafe`, `0 direct ext`, `0 LLM`. Thin `liminika` binary (`check`, `pack`, `verify`, `inspect`, `keygen`). |
 | Core Runtime | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | `std`, audited FFI `unsafe`, `0 float`, `0 alloc`, `0 ext`, `cdylib`+`staticlib`+`rlib`. Minimal 14-function `0x0000_0800` C-ABI strictly over `Lv.0..=Lv.2` with zero `void*` and zero opaque handles. |
-| Official Adapter | Adapter LLM | `liminika-llm` | `adapters/llm` | `std`, `0 unsafe`, `0 direct ext`, `default = ["runtime"]` + `prelude`. Two-layer hybrid boundary: `.lmnkc`-free `LlmContourProjector`, clearance-gated `DeepRopeSteerer`, floating-point geometry, CKA layer selection, covariance-PCA `BasePriorProfile`, 2-fold `NullCalibrationEnvelope`, 4x8-bit Rademacher SimHash, `.lmnkc` prebake v2, and single-SSOT `runtime_bridge/`. `--no-default-features` builds zero-host/store/spec core. |
+| Official Adapter | Adapter Projection | `liminika-projection` | `adapters/projection` | `std`, `0 unsafe`, `0 fs/WASM`, `0 internal/external deps`, domain-agnostic vocabulary. Pure continuous geometry, covariance PCA (`BasePriorProfile`), stratified OOD null calibration (`NullCalibrationEnvelope`, `GeometricDeviation`), 4x8-bit Rademacher/orthogonal SimHash, 2D Procrustes phase estimation, and normalized Gram alignment. |
+| Official Adapter | Adapter LLM | `liminika-llm` | `adapters/llm` | `std`, `0 unsafe`, `0 direct ext`, `default = ["runtime"]` + `prelude`. Two-layer hybrid boundary: `.lmnkc`-free `LlmContourProjector` & `PagedLlmRuntime::process_sidecar_turn`, clearance-gated `DeepRopeSteerer`, RoPE steering, script-stratified probes, `.lmnkc` prebake v2, and single-SSOT `runtime_bridge/`. `--no-default-features` builds zero-host/store/spec core. |
 | Tooling | Tooling | `xtask` | `xtask` | `std`, `0 unsafe`, `0 ext`, `0` workspace deps. Static Verification Envelope (`envelope/`, `gates/{dag,purity,verification}.rs`, `render/`, `scanner.rs`): DAG, purity, copyleft scan, global `#[ignore]` allowlist, CI external-tool contracts, hygiene `--fix`, `--check-cpp`, and `ARCHITECTURE_MAP.md` / `VERIFICATION_MAP.md` renderers. |
 
 ---

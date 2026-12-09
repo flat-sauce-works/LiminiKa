@@ -1044,7 +1044,7 @@ impl LlmKernelBridge {
 mod tests {
     use super::*;
     use crate::math::{RopeGeometry, RopeLayout};
-    use crate::pooling::{NullCalibrationEnvelope, NullProbeSample, ScriptGroup};
+    use crate::pooling::{NullProbeSample, ScriptGroup, fit_null_envelope_from_probes};
     use crate::prebake::{PrebakeArtifact, PrebakeFingerprint, bake_from_probes};
     use liminika_core::VECTOR_LEN;
     use liminika_kernel::MAX_LANES;
@@ -1091,7 +1091,7 @@ mod tests {
                 guard_margin: -0.50 + (k as f32) * 0.002,
             })
             .collect();
-        let mut envelope = NullCalibrationEnvelope::fit_from_samples(&samples).unwrap();
+        let mut envelope = fit_null_envelope_from_probes(&samples).unwrap();
         // Random vectors have residual ratio ~1 and neutral cosine ~0: force a clean regime.
         envelope.calibrated_max_unexplained = 0.6;
         envelope.calibrated_min_coherence = 0.5;

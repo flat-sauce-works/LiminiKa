@@ -20,7 +20,7 @@ use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_pa
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, ShortTextMemory};
 use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::prebake::{PrebakeArtifact, PrebakeError, PrebakeFingerprint};
+use crate::prebake::{PREBAKE_SCHEMA_VERSION, PrebakeArtifact, PrebakeError, PrebakeFingerprint};
 use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 
 use super::{GPU_VRAM_DELTA_BYTES, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES, RuntimeBridgeError};
@@ -275,6 +275,25 @@ impl LlmSlotCache {
             resident: BTreeMap::new(),
             stats: LlmSlotStats::default(),
         }
+    }
+
+    /// Creates an empty `.lmnkc`-free sidecar cache with zero registered slots and zero disk I/O.
+    #[must_use]
+    pub fn empty_sidecar() -> Self {
+        Self::new(
+            PathBuf::new(),
+            PrebakeFingerprint {
+                model_hash: 0,
+                probe_set_hash: 0,
+                activation_dim: 0,
+                num_layers: 0,
+                num_q_heads: 0,
+                rotary_dim: 0,
+                schema_version: PREBAKE_SCHEMA_VERSION,
+            },
+            SlotMatchConfig::default(),
+            1,
+        )
     }
 
     /// Configures a soft CPU RAM byte budget for the resident working set.

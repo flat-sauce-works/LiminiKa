@@ -962,9 +962,14 @@ dependencies = [
  "liminika-host",
  "liminika-kernel",
  "liminika-liminal",
+ "liminika-projection",
  "liminika-spec",
  "liminika-store",
 ]
+
+[[package]]
+name = "liminika-projection"
+version = "0.8.0"
 
 [[package]]
 name = "liminika-spec"

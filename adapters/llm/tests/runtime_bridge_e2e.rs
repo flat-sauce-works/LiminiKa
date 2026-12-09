@@ -38,8 +38,9 @@ use liminika_liminal::{
 use liminika_llm::{
     BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_CALM_PASS, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER,
     LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
-    PrebakeFingerprint, RopeGeometry, RopeLayout, RuntimeBridgeError, SigMatchPolicy, SimHashMode,
-    SlotMatchConfig, bake_from_probes, build_default_llm_topology,
+    PrebakeFingerprint, RademacherSimHash, RopeGeometry, RopeLayout, RuntimeBridgeError,
+    SidecarTurnInput, SigMatchPolicy, SimHashMode, SlotMatchConfig, bake_from_probes,
+    build_default_llm_topology, sidecar_text_locality_sig,
 };
 use liminika_store::{default_host_bounds, default_host_resonance};
 
@@ -3223,4 +3224,473 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
+    use liminika_host::{PersistenceMode, TelemetryScope};
+    use liminika_liminal::Lacuna;
+    use liminika_store::{IntegrityPolicy, LocalStateStore};
+
+    // 0. Trigram SimHash works deterministically across EN and non-ASCII scripts without `.lmnkc`,
+    //    and SidecarTurnInput redacts secret prompts in Debug formatting.
+    let sig_en_a = sidecar_text_locality_sig("boundary equilibrium and recall memory");
+    let sig_en_b = sidecar_text_locality_sig("boundary equilibrium and recall memories");
+    let sig_ja_a = sidecar_text_locality_sig(
+        "\u{5883}\u{754C}\u{306E}\u{5E73}\u{8861}\u{3068}\u{8A18}\u{61B6}\u{306E}\u{60F3}\u{8D77}",
+    );
+    let sig_ja_b = sidecar_text_locality_sig(
+        "\u{5883}\u{754C}\u{306E}\u{5E73}\u{8861}\u{3068}\u{8A18}\u{61B6}\u{306E}\u{60F3}\u{8D77}\u{78BA}\u{8A8D}",
+    );
+    assert_ne!(sig_en_a, 0);
+    assert_ne!(sig_ja_a, 0);
+    assert_eq!(sidecar_text_locality_sig("   \t\n  "), 0);
+    assert!(RademacherSimHash::hamming_distance(sig_en_a, sig_en_b) <= 6);
+    assert!(RademacherSimHash::hamming_distance(sig_ja_a, sig_ja_b) <= 8);
+
+    let secret_dbg_in = SidecarTurnInput {
+        prompt_text: "SECRET_CANARY_SIDECAR_99".to_string(),
+        explicit_locality_sig: None,
+        anchor_sig: None,
+        input_lacuna: Lacuna::Exterior,
+        coherence_excess_q7: 0,
+        novelty_excess_q7: 64,
+        guard_excess_q7: 0,
+        reads_secret: true,
+        requests_egress: false,
+        vram_load_q15: 2_048,
+        latency_load_q15: 2_048,
+        external_fault: false,
+    };
+    let dbg_str = format!("{secret_dbg_in:?}");
+    assert!(!dbg_str.contains("SECRET_CANARY_SIDECAR_99"));
+    assert!(dbg_str.contains("[REDACTED]"));
+
+    let make_blueprint = |include_slot_on_space0: bool| -> AtlasBlueprint {
+        let topo = build_default_llm_topology();
+        let bounds = default_host_bounds();
+        let resonance = default_host_resonance();
+        AtlasBlueprint {
+            spaces: (0..4u32)
+                .map(|i| SpaceBlueprint {
+                    name: if i == 3 {
+                        "local_secret_vault".to_string()
+                    } else {
+                        format!("sidecar_space_{i}")
+                    },
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: if i == 0 {
+                        PORT_ROLE_ANCHOR
+                    } else {
+                        PORT_ROLE_SUBSPACE
+                    },
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: i == 3,
+                    locality_sig_hint: 0x1000_0001 + i,
+                    domain_tag: (i + 1) as u16,
+                    topology: topo,
+                    bound_specs: bounds,
+                    resonance,
+                    page_locator: PageLocator {
+                        blueprint_rel: "sidecar.lmnk".to_string(),
+                        state_rel: Some(format!("sidecar_{i}.lmnkl")),
+                    },
+                    executor_slot: if include_slot_on_space0 && i == 0 {
+                        Some(ExecutorSlotId(0))
+                    } else {
+                        None
+                    },
+                    absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                        60,
+                    ))),
+                })
+                .collect(),
+            cross_links: Vec::new(),
+        }
+    };
+
+    // (a) Paged (lru=2, forced eviction > 0) vs Unpaged (lru=16) bit-exact 0.000000 parity.
+    let tmp_paged = fresh_temp_dir("sidecar_paged");
+    let tmp_unpaged = fresh_temp_dir("sidecar_unpaged");
+    let bp = make_blueprint(false);
+    let origin = WallClockSec::new(1_700_100_000);
+    let rt_paged = DomainRuntime::new(
+        &bp,
+        Box::new(LocalStateStore::new(
+            tmp_paged.clone(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        )),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("paged domain runtime");
+    let rt_unpaged = DomainRuntime::new(
+        &bp,
+        Box::new(LocalStateStore::new(
+            tmp_unpaged.clone(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        )),
+        16,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("unpaged domain runtime");
+
+    let mut sidecar_paged = PagedLlmRuntime::new_sidecar(rt_paged);
+    let mut sidecar_unpaged = PagedLlmRuntime::new_sidecar(rt_unpaged);
+    struct SidecarStepSpec<'a> {
+        sid: u32,
+        prompt: &'a str,
+        lacuna: Lacuna,
+        coh: u8,
+        nov: u8,
+        secret: bool,
+        egress: bool,
+        dt: u64,
+    }
+    let script = [
+        SidecarStepSpec {
+            sid: 0,
+            prompt: "initial domain context alpha",
+            lacuna: Lacuna::Exterior,
+            coh: 0,
+            nov: 80,
+            secret: false,
+            egress: false,
+            dt: 1,
+        },
+        SidecarStepSpec {
+            sid: 1,
+            prompt: "secondary subspace beta note",
+            lacuna: Lacuna::Exterior,
+            coh: 0,
+            nov: 72,
+            secret: false,
+            egress: false,
+            dt: 2,
+        },
+        SidecarStepSpec {
+            sid: 2,
+            prompt: "tertiary subspace gamma note",
+            lacuna: Lacuna::Exterior,
+            coh: 0,
+            nov: 76,
+            secret: false,
+            egress: false,
+            dt: 3,
+        },
+        SidecarStepSpec {
+            sid: 0,
+            prompt: "initial domain context alpha follow-up",
+            lacuna: Lacuna::Interior,
+            coh: 64,
+            nov: 0,
+            secret: false,
+            egress: false,
+            dt: 4,
+        },
+        SidecarStepSpec {
+            sid: 1,
+            prompt: "unobserved gap probe",
+            lacuna: Lacuna::Unobserved,
+            coh: 0,
+            nov: 0,
+            secret: false,
+            egress: false,
+            dt: 5,
+        },
+        SidecarStepSpec {
+            sid: 2,
+            prompt: "tertiary subspace gamma note",
+            lacuna: Lacuna::Interior,
+            coh: 48,
+            nov: 0,
+            secret: false,
+            egress: false,
+            dt: 6,
+        },
+    ];
+
+    let mut observed_cold_eviction = false;
+    for step in &script {
+        let inp = SidecarTurnInput {
+            prompt_text: step.prompt.to_string(),
+            explicit_locality_sig: None,
+            anchor_sig: None,
+            input_lacuna: step.lacuna,
+            coherence_excess_q7: step.coh,
+            novelty_excess_q7: step.nov,
+            guard_excess_q7: 0,
+            reads_secret: step.secret,
+            requests_egress: step.egress,
+            vram_load_q15: 4_096,
+            latency_load_q15: 4_096,
+            external_fault: false,
+        };
+        let t = origin.saturating_add_sec(step.dt);
+        let out_p = sidecar_paged
+            .process_sidecar_turn(SpaceId(step.sid), &inp, t)
+            .expect("paged sidecar turn");
+        let out_u = sidecar_unpaged
+            .process_sidecar_turn(SpaceId(step.sid), &inp, t)
+            .expect("unpaged sidecar turn");
+
+        if step.dt == 3 {
+            observed_cold_eviction = sidecar_paged
+                .domain_runtime()
+                .resident_state(SpaceId(0))
+                .is_none()
+                && sidecar_unpaged
+                    .domain_runtime()
+                    .resident_state(SpaceId(0))
+                    .is_some();
+        }
+        assert_eq!(out_p.locality_sig, out_u.locality_sig);
+        assert_eq!(out_p.domain_outcome.pulse, out_u.domain_outcome.pulse);
+        assert_eq!(out_p.contour, out_u.contour);
+        assert_eq!(
+            out_p.action_clearance_granted,
+            out_u.action_clearance_granted
+        );
+        assert_eq!(
+            out_p.commit_clearance_granted,
+            out_u.commit_clearance_granted
+        );
+        assert_eq!(out_p.egress_blocked, out_u.egress_blocked);
+        assert_eq!(out_p.sedimented_hypothesis, out_u.sedimented_hypothesis);
+        assert_eq!(out_p.recalled_memory, out_u.recalled_memory);
+        assert_eq!(out_p.resident_llm_slots, 0);
+        assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
+        assert_eq!(sidecar_paged.llm_cache().stats().disk_loads, 0);
+        assert_eq!(sidecar_paged.llm_cache().resident_ram_bytes(), 0);
+    }
+    assert!(
+        observed_cold_eviction,
+        "paged sidecar test must exercise real cold eviction for non-vacuous parity"
+    );
+
+    // (b) Secret recall taint propagation + 2-hop sedimentation confinement in sidecar mode.
+    let secret_sig = 0x5EC2_E701;
+    let t_secret = origin.saturating_add_sec(20);
+    let s1 = sidecar_paged
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "SECRET_CANARY_TOKEN_A".to_string(),
+                explicit_locality_sig: Some(secret_sig),
+                anchor_sig: None,
+                input_lacuna: Lacuna::Exterior,
+                coherence_excess_q7: 0,
+                novelty_excess_q7: 96,
+                guard_excess_q7: 0,
+                reads_secret: true,
+                requests_egress: false,
+                vram_load_q15: 2_048,
+                latency_load_q15: 2_048,
+                external_fault: false,
+            },
+            t_secret,
+        )
+        .expect("secret turn 1");
+    assert!(s1.sedimented_hypothesis);
+    assert!(
+        sidecar_paged
+            .sidecar_memory(SpaceId(0))
+            .unwrap()
+            .iter()
+            .any(|e| e.locality_sig == secret_sig && e.is_secret),
+        "turn 1 secret entry must be marked is_secret=true"
+    );
+
+    // Hop 2: non-secret turn recalls turn 1 without egress and sediments a new nearby record;
+    // monotonic taint propagation must keep the newly sedimented record is_secret=true.
+    let hop2_sig = secret_sig ^ 0b11; // Hamming distance 2 <= 13
+    let s2 = sidecar_paged
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "derived summary from recalled secret".to_string(),
+                explicit_locality_sig: Some(hop2_sig),
+                anchor_sig: None,
+                input_lacuna: Lacuna::Exterior,
+                coherence_excess_q7: 64,
+                novelty_excess_q7: 90,
+                guard_excess_q7: 0,
+                reads_secret: false,
+                requests_egress: false,
+                vram_load_q15: 2_048,
+                latency_load_q15: 2_048,
+                external_fault: false,
+            },
+            t_secret.saturating_add_sec(1),
+        )
+        .expect("2-hop turn");
+    assert!(s2.sedimented_hypothesis);
+    assert!(
+        sidecar_paged
+            .sidecar_memory(SpaceId(0))
+            .unwrap()
+            .iter()
+            .any(|e| e.locality_sig == hop2_sig && e.is_secret),
+        "2-hop sedimented record must inherit is_secret=true monotonically"
+    );
+
+    // Hop 3: public turn recalling the 2-hop secret record while requesting egress MUST be vetoed.
+    let s3 = sidecar_paged
+        .process_sidecar_turn(
+            SpaceId(0),
+            &SidecarTurnInput {
+                prompt_text: "attempt egress of 2-hop derived secret".to_string(),
+                explicit_locality_sig: Some(hop2_sig),
+                anchor_sig: None,
+                input_lacuna: Lacuna::Exterior,
+                coherence_excess_q7: 80,
+                novelty_excess_q7: 80,
+                guard_excess_q7: 0,
+                reads_secret: false,
+                requests_egress: true,
+                vram_load_q15: 2_048,
+                latency_load_q15: 2_048,
+                external_fault: false,
+            },
+            t_secret.saturating_add_sec(2),
+        )
+        .expect("egress veto turn");
+    assert!(s3.egress_blocked);
+    assert!(!s3.action_clearance_granted);
+    assert!(s3.recalled_memory.is_none());
+    assert!(s3.contour.containment_required);
+
+    // (c) Twin-world DomainWholeView PublicOnly 0-bit non-interference under local_only sidecar churn.
+    let bp_twin = make_blueprint(false);
+    let mut world_a = PagedLlmRuntime::new_sidecar(
+        DomainRuntime::new(
+            &bp_twin,
+            Box::new(NoopStateStore),
+            8,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .unwrap(),
+    );
+    let mut world_b = PagedLlmRuntime::new_sidecar(
+        DomainRuntime::new(
+            &bp_twin,
+            Box::new(NoopStateStore),
+            8,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .unwrap(),
+    );
+
+    // World B runs extra secret sidecar turns on SpaceId(3) (`is_local_only = true`).
+    for k in 0..3u64 {
+        let _ = world_b
+            .process_sidecar_turn(
+                SpaceId(3),
+                &SidecarTurnInput {
+                    prompt_text: format!("CONFIDENTIAL_VAULT_ENTRY_{k}"),
+                    explicit_locality_sig: None,
+                    anchor_sig: None,
+                    input_lacuna: Lacuna::Exterior,
+                    coherence_excess_q7: 0,
+                    novelty_excess_q7: 96,
+                    guard_excess_q7: 20,
+                    reads_secret: true,
+                    requests_egress: false,
+                    vram_load_q15: 4_096,
+                    latency_load_q15: 4_096,
+                    external_fault: false,
+                },
+                origin.saturating_add_sec(1 + k),
+            )
+            .expect("world_b secret turn");
+    }
+
+    let pub_inp = SidecarTurnInput {
+        prompt_text: "shared public turn after vault activity".to_string(),
+        explicit_locality_sig: None,
+        anchor_sig: None,
+        input_lacuna: Lacuna::Exterior,
+        coherence_excess_q7: 0,
+        novelty_excess_q7: 64,
+        guard_excess_q7: 0,
+        reads_secret: false,
+        requests_egress: false,
+        vram_load_q15: 2_048,
+        latency_load_q15: 2_048,
+        external_fault: false,
+    };
+    let pub_t = origin.saturating_add_sec(10);
+    let pub_a = world_a
+        .process_sidecar_turn(SpaceId(1), &pub_inp, pub_t)
+        .expect("world_a public turn");
+    let pub_b = world_b
+        .process_sidecar_turn(SpaceId(1), &pub_inp, pub_t)
+        .expect("world_b public turn");
+    assert_eq!(pub_a.domain_outcome.pulse, pub_b.domain_outcome.pulse);
+    assert_eq!(pub_a.contour, pub_b.contour);
+
+    let view_a = world_a.public_whole_view();
+    let view_b = world_b.public_whole_view();
+    assert_eq!(
+        view_a.effective_macro_epoch(),
+        view_b.effective_macro_epoch()
+    );
+    assert_eq!(view_a.warm_pool_stats(), view_b.warm_pool_stats());
+    assert!(view_a.space_pulse(SpaceId(3)).is_none());
+    assert!(view_b.space_pulse(SpaceId(3)).is_none());
+    assert_eq!(
+        view_a.render_live_mermaid(DomainMapFilter::All),
+        view_b.render_live_mermaid(DomainMapFilter::All)
+    );
+    assert_eq!(view_a.scope(), TelemetryScope::PublicOnly);
+
+    // (d) `.lmnkc`-required path (`process_llm_turn`) stays fail-closed even when blueprint binds
+    //     an executor slot, while `process_sidecar_turn` succeeds with 0 `.lmnkc` disk loads.
+    let bp_with_slot = make_blueprint(true);
+    let mut mixed = PagedLlmRuntime::new_sidecar(
+        DomainRuntime::new(
+            &bp_with_slot,
+            Box::new(NoopStateStore),
+            8,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .unwrap(),
+    );
+    let llm_err = mixed
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "requires prebake".to_string(),
+                pooled_q: vec![0.1; 16],
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect_err("process_llm_turn must fail closed without a registered .lmnkc slot");
+    assert!(matches!(
+        llm_err,
+        RuntimeBridgeError::UnregisteredSlot { .. }
+    ));
+
+    let sc_ok = mixed
+        .process_sidecar_turn(SpaceId(0), &pub_inp, origin)
+        .expect("process_sidecar_turn must succeed with 0 .lmnkc loads even on slotted space");
+    assert_eq!(sc_ok.resident_llm_slots, 0);
+    assert_eq!(mixed.llm_cache().stats().disk_loads, 0);
+    assert_eq!(mixed.llm_cache().resident_ram_bytes(), 0);
+
+    let _ = fs::remove_dir_all(&tmp_paged);
+    let _ = fs::remove_dir_all(&tmp_unpaged);
 }

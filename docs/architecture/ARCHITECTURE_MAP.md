@@ -19,9 +19,10 @@ flowchart TD
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 ext deps, 2584 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Official Minimal Adapters)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6961 prod LOC)"]
+    AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1453 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6288 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 6396 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 6438 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -43,6 +44,7 @@ flowchart TD
   AdapterLlm --> Host
   AdapterLlm --> Lv1
   AdapterLlm --> Lv0
+  AdapterLlm --> AdapterProjection
   AdapterLlm --> Spec
   AdapterLlm --> Store
 ```
@@ -59,6 +61,7 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 4497 | 5 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 911 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2584 | 0 | `std`, `audited FFI unsafe`, `0 float` |
-| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6961 | 0 | `std`, `0 unsafe` |
-| Tooling | Tooling | `xtask` | `xtask` | 6396 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **10 crates** | — | **39854** | — | Unidirectional 2-tier DAG verified |
+| Official Adapter (`adapters/`) | Adapter Projection | `liminika-projection` | `adapters/projection` | 1453 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6288 | 0 | `std`, `0 unsafe` |
+| Tooling | Tooling | `xtask` | `xtask` | 6438 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **11 crates** | — | **40676** | — | Unidirectional 2-tier DAG verified |

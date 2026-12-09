@@ -47,6 +47,7 @@ pub mod steerer;
 
 #[cfg(feature = "runtime")]
 pub use liminika_host as host;
+pub use liminika_projection as projection;
 #[cfg(feature = "runtime")]
 pub use liminika_spec as spec;
 #[cfg(feature = "runtime")]
@@ -63,8 +64,9 @@ pub use self::prebake::*;
 pub use self::runtime_bridge::{
     DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
     LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
-    MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
-    RuntimeBridgeError, SlotMatchConfig,
+    MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
+    PagedLlmTurnOutcome, RuntimeBridgeError, SidecarTurnInput, SlotMatchConfig,
+    sidecar_text_locality_sig,
 };
 pub use self::simhash::*;
 pub use self::steerer::*;
@@ -89,7 +91,8 @@ pub mod prelude {
         RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, composed_vector_phase_deltas_rad,
     };
     pub use crate::pooling::{
-        BasePriorProfile, NullCalibrationEnvelope, default_startup_prior_probes,
+        BasePriorProfile, CalibrationSample, GeometricDeviation, NullCalibrationEnvelope,
+        default_startup_prior_probes, fit_null_envelope_from_probes,
     };
     pub use crate::prebake::{
         BakeConfig, PrebakeArtifact, PrebakeError, PrebakeFingerprint, bake_from_probes,
@@ -98,8 +101,9 @@ pub mod prelude {
     pub use crate::runtime_bridge::{
         DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS, GPU_VRAM_DELTA_BYTES, LlmBrokerDomain, LlmSlot,
         LlmSlotCache, LlmSlotStats, MAX_FOCUS_FLOOR_SLOTS, MAX_QUARANTINED_RESTORE_SLOTS,
-        MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmStepOutcome, PagedLlmTurnOutcome,
-        RuntimeBridgeError, SlotMatchConfig,
+        MAX_RESTORE_RETRIES, PagedLlmRuntime, PagedLlmSidecarOutcome, PagedLlmStepOutcome,
+        PagedLlmTurnOutcome, RuntimeBridgeError, SidecarTurnInput, SlotMatchConfig,
+        sidecar_text_locality_sig,
     };
     pub use crate::simhash::{SigMatchPolicy, SimHashEncoder, SimHashMode};
     pub use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};

@@ -177,12 +177,12 @@ See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and 
 
 ## Architecture & Documentation
 
-LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic core runtime from official adapters (live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md); invariant coverage lives in [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)):
+LiminiKa uses a **3-tier, 11-crate workspace** separating the domain-agnostic core runtime from official adapters (live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md); invariant coverage lives in [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)):
 
 ```text
 [External Applications]  (desktop companions, game AI, embedded controllers)
           |
-[adapters/]              Official minimal domain adapters (`adapters/llm` -> `liminika-llm`)
+[adapters/]              Official adapters (`adapters/projection` -> `liminika-projection` [0 deps, WASM]; `adapters/llm` -> `liminika-llm`)
           |
 [crates/]                100% domain-agnostic core runtime (`0` lines of LLM/DB/network code)
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
@@ -194,10 +194,10 @@ LiminiKa uses a **3-tier, 10-crate workspace** separating the domain-agnostic co
                                                                                               +-> Lv.3 CLI liminika-cli (0 LLM)
 ```
 
-- **Safety, portability, & verification**: **9 of 10** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **7/10** crates carry zero external dependencies, **5/10** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes **`2/2`**, the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)) tracks 20 load-bearing invariants, and all **41** GitHub Actions references are pinned to full 40-character commit SHAs.
+- **Safety, portability, & verification**: **10 of 11** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **8/11** crates carry zero external dependencies, **6/11** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes **`2/2`**, the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)) tracks 20 load-bearing invariants, and all **41** GitHub Actions references are pinned to full 40-character commit SHAs.
 - **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) calm early return, and 3-mode seam resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
 - **In-memory vs. disk separation**: `crates/host` exposes `DomainRuntime` as the single host execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway and `BrokerRecencyView` for borrow-free arbitration—over `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, visibility-partitioned `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` v2) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
-- **Two-layer LLM adapter**: `adapters/llm` separates a `.lmnkc`-free `LlmContourProjector` (usable with `--no-default-features` for sidecar runtimes) from clearance-gated `DeepRopeSteerer` (`compose_authorized`) and single-SSOT `PagedLlmRuntime`.
+- **Two-layer LLM adapter & domain-agnostic projection**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates pure continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment, while `adapters/llm` separates `.lmnkc`-free `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` from clearance-gated `DeepRopeSteerer` (`compose_authorized`).
 - **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **14** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
 
 ### Documentation Map

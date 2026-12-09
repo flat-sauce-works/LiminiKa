@@ -16,7 +16,7 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The root workspace contains **10 crates** organized into three tiers (see [`ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md)):
+The root workspace contains **11 crates** organized into three tiers (see [`ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md)):
 
 - **Core Runtime (`crates/`, 100% domain-agnostic, zero LLM code)**:
   - `crates/liminal` (`liminika-liminal`), `crates/kernel` (`liminika-kernel`), `crates/core` (`liminika-core`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
@@ -25,8 +25,9 @@ The root workspace contains **10 crates** organized into three tiers (see [`ARCH
   - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
   - `crates/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
   - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0800` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
-- **Official Adapter (`adapters/`)**:
-  - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).
+- **Official Adapters (`adapters/`)**:
+  - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM domain-agnostic continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
+  - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core; includes `.lmnkc`-free `process_sidecar_turn`).
 - **Tooling**: `xtask/` (zero-dep Static Verification Envelope, hygiene fixer, copyleft & C/C++ checks, `ARCHITECTURE_MAP.md` & `VERIFICATION_MAP.md` renderers).
 
 ```bash
@@ -40,7 +41,7 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 10-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
+# Verify 11-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 

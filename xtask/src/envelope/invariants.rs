@@ -223,11 +223,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-04",
         slug: "no-std-zero-float-wasm",
-        title: "#![no_std], Zero-Float, Zero-std::fs, and 5-Crate WASM Portability",
-        scope: "Lv.0..=Lv.3 Core",
+        title: "#![no_std], Zero-Float, Zero-std::fs, and 6-Crate WASM Portability",
+        scope: "Lv.0..=Lv.3 + Projection",
         failure_symptom: concat!(
-            "Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host ",
-            "crates."
+            "Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host/",
+            "projection crates."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
@@ -259,7 +259,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-05",
         slug: "forbid-unsafe-ffi-miri",
-        title: "9/10 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance",
+        title: "10/11 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
             "Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing ",
@@ -324,6 +324,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/zero_alloc.rs",
                 fn_name: "all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/resource_budget_checks.rs",
+                fn_name: "pod_wire_and_telemetry_size_budgets",
                 allow_ignored: false,
             },
         ],
@@ -775,6 +780,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_deep_steerer",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/runtime_bridge_e2e.rs",
+                fn_name: "sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "rust-check-matrix",
             },
@@ -807,6 +817,16 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_bridge_e2e.rs",
                 fn_name: "shared_arc_prebake_deduplicates_model_profile_across_512_spaces",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/resource_budget_checks.rs",
+                fn_name: "scale_4096_spaces_atlas_and_observer_index_ram_budgets",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/resource_budget_checks.rs",
+                fn_name: "sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta",
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {

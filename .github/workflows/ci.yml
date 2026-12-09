@@ -733,7 +733,7 @@ jobs:
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
           fi
 
-      - name: Verify wasm32-unknown-unknown core runtime build (Linux)
+      - name: Verify wasm32-unknown-unknown 6-crate build (Linux)
         if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown
@@ -742,6 +742,7 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-host --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
 
       - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Unix)
         if: runner.os != 'Windows'

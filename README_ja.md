@@ -177,12 +177,12 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa はドメイン非依存コア基盤と公式アダプタを分離する **3 段エコシステム・10 クレート構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)、不変量カバレッジ地図は [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) を参照）：
+LiminiKa はドメイン非依存コア基盤と公式アダプタを分離する **3 段エコシステム・11 クレート構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)、不変量カバレッジ地図は [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) を参照）：
 
 ```text
 [外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
           |
-[adapters/]              最小限の公式ドメインアダプタ（`adapters/llm` -> `liminika-llm`）
+[adapters/]              公式アダプタ群（`adapters/projection` -> `liminika-projection`［依存 0・WASM］、`adapters/llm` -> `liminika-llm`）
           |
 [crates/]                100% ドメイン非依存のコア基盤（LLM / DB / ネットワークコード 0 行）
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
@@ -194,10 +194,10 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
                                                                                               +-> Lv.3 CLI liminika-cli（0 LLM）
 ```
 
-- **安全性・移植性・検証**：10 クレート中 **9** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）のみに限定しています。**7/10** クレートが外部依存ゼロ、**5/10** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`UB = 0`**、ネイティブ C11/C++20 CTest **`2/2`** 通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で 20 件の主要不変量を自動検証し、CI の全 **41** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
+- **安全性・移植性・検証**：11 クレート中 **10** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）のみに限定しています。**8/11** クレートが外部依存ゼロ、**6/11** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`UB = 0`**、ネイティブ C11/C++20 CTest **`2/2`** 通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で 20 件の主要不変量を自動検証し、CI の全 **41** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
 - **インメモリ処理とディスク I/O の分離**：`crates/host` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView` および調停用 `BrokerRecencyView` を含む）の下に `TopologyAtlas`・`DynamicSpaceTable`・`PageManager`・可視性分離型 `ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` v2）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
-- **2 層ハイブリッド LLM アダプタ**：`adapters/llm` は `.lmnkc` 非依存の `LlmContourProjector`（`--no-default-features` でサイドカー向け利用可）と、`Clearance<Action>` 必須の `DeepRopeSteerer`（`compose_authorized`）、および単一 SSOT の `PagedLlmRuntime` を明確に分離しています。
+- **2 層ハイブリッド LLM アダプタ ＆ ドメイン非依存射影基盤**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学（PCA・層化帰無較正・SimHash・2D Procrustes・Gram 整列）を分離し、`adapters/llm` では `.lmnkc` 非依存の `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` と `Clearance<Action>` 必須の `DeepRopeSteerer`（`compose_authorized`）を明確に分離しています。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **14 関数** C-ABI を提供します。
 
 ### ドキュメント一覧

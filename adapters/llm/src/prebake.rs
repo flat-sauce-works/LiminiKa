@@ -27,6 +27,7 @@ use crate::math::{
 use crate::model_adapter::select_layers_by_cka;
 use crate::pooling::{
     BasePriorProfile, NullCalibrationEnvelope, NullProbeSample, classify_script_group,
+    fit_null_envelope_from_probes,
 };
 use crate::simhash::{
     DEFAULT_SIMHASH_SEED, SIMHASH_BITS, SigMatchPolicy, SimHashMode, SimHashProjection,
@@ -729,7 +730,7 @@ pub fn bake_from_probes(
             guard_margin: -max_coh,
         });
     }
-    let envelope = NullCalibrationEnvelope::fit_from_samples(&samples)?;
+    let envelope = fit_null_envelope_from_probes(&samples)?;
     let base_prior = BasePriorProfile::fit(&pooled, cfg.prior_rank);
     if base_prior.sample_count == 0 {
         return None;

@@ -140,7 +140,9 @@ mod tests {
     use super::*;
     use crate::bridge::{LANE_MEMORY_STEER, build_default_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
-    use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope, NullProbeSample, ScriptGroup};
+    use crate::pooling::{
+        BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+    };
     use crate::prebake::PrebakeFingerprint;
     use crate::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
     use liminika_kernel::{
@@ -180,7 +182,7 @@ mod tests {
                 guard_margin: -0.4 + (k as f32) * 0.01,
             })
             .collect();
-        let envelope = NullCalibrationEnvelope::fit_from_samples(&samples).unwrap();
+        let envelope = fit_null_envelope_from_probes(&samples).unwrap();
         let mut lane_steering = [[0i8; VECTOR_LEN]; MAX_LANES];
         for (i, slot) in lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
             *slot = if i % 2 == 0 { 64 } else { -48 };
