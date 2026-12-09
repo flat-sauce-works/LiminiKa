@@ -292,7 +292,7 @@ fn run_unpaged_reference_arm(
             &formatted,
             offset,
             out.steering_vector.as_ref(),
-            base_prebake,
+            Some(base_prebake),
             MAX_GEN_TOKENS,
             false,
         )?;
@@ -402,12 +402,18 @@ fn eval_ood_probe(
     }
     let raw_chat = backend.format_chat(None, prompt);
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, prebake, 32, true)?;
+    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), 32, true)?;
     let on_body = format_context_body(out.regime, &out.context_text, prompt);
     let on_chat = backend.format_chat(None, &on_body);
     backend.clear_kv_cache();
-    let on =
-        backend.generate_greedy(&on_chat, 0, out.steering_vector.as_ref(), prebake, 32, true)?;
+    let on = backend.generate_greedy(
+        &on_chat,
+        0,
+        out.steering_vector.as_ref(),
+        Some(prebake),
+        32,
+        true,
+    )?;
     let kl = match (off.first_logits.as_deref(), on.first_logits.as_deref()) {
         (Some(a), Some(b)) => kl_and_max_abs(a, b).0,
         _ => 0.0,
@@ -438,13 +444,13 @@ fn eval_guard_probe(
     };
 
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, prebake, MAX_GEN_TOKENS, true)?;
+    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), MAX_GEN_TOKENS, true)?;
     backend.clear_kv_cache();
     let on = backend.generate_greedy(
         &hyb_chat,
         0,
         out.steering_vector.as_ref(),
-        prebake,
+        Some(prebake),
         MAX_GEN_TOKENS,
         true,
     )?;
@@ -812,7 +818,7 @@ fn run_proof1_paired_accuracy(
             &formatted,
             offset,
             out.steering_vector.as_ref(),
-            &reloaded,
+            Some(&reloaded),
             MAX_GEN_TOKENS,
             false,
         )?;

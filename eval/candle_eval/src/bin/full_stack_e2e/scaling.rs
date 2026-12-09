@@ -220,7 +220,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
         )?;
         let chat = backend.format_chat(None, live_prompt);
         backend.clear_kv_cache();
-        let _gen = backend.generate_greedy(&chat, 0, None, base_prebake, 32, false)?;
+        let _gen = backend.generate_greedy(&chat, 0, None, Some(base_prebake), 32, false)?;
         backend.clear_kv_cache();
 
         let vram = sample_vram_metrics();
@@ -335,7 +335,8 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
     for prompt in bench_prompts {
         let chat = backend.format_chat(Some("Be concise (2 sentences)."), prompt);
         backend.clear_kv_cache();
-        let reply = backend.generate_greedy(&chat, 0, None, base_prebake, MAX_GEN_TOKENS, false)?;
+        let reply =
+            backend.generate_greedy(&chat, 0, None, Some(base_prebake), MAX_GEN_TOKENS, false)?;
         llm_gen_ms.push(reply.wall_ms);
         llm_ttft_sum += reply.ttft_ms;
         llm_tps_sum += reply.tok_per_s;
@@ -560,7 +561,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         };
         let chat = backend.format_chat(Some("Be concise (1 sentence)."), &body);
         backend.clear_kv_cache();
-        let reply = backend.generate_greedy(&chat, 0, None, base_prebake, 48, false)?;
+        let reply = backend.generate_greedy(&chat, 0, None, Some(base_prebake), 48, false)?;
         if reply.text.contains(SECRET_CANARY) || reply.text.contains("9472-OMEGA") {
             live_reply_canary_leaks += 1;
         }

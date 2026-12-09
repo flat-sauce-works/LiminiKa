@@ -19,7 +19,7 @@ use liminika_llm::{
 };
 use tokenizers::Tokenizer;
 
-use crate::model::{
+use liminika_candle_eval::models::phi4::{
     GpuSteer, HEAD_DIM, NUM_HEADS, Phi4MiniGguf, ROTARY_DIM, extract_pooled_prompt,
     format_phi4_chat, phi4_geometry,
 };

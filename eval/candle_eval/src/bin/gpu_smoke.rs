@@ -16,38 +16,32 @@
 
 #[path = "gpu_smoke/audit.rs"]
 mod audit;
-#[path = "gpu_smoke/model.rs"]
-mod model;
 
 use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Instant;
 
 use candle_core::Device;
+use liminika_candle_eval::models::phi4::{
+    GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, format_phi4_chat, phi4_geometry,
+};
+use liminika_candle_eval::telemetry::{compute_single_file_hash, vram_load_q15};
 use liminika_core::ContainerView;
-use liminika_liminal::Q15_UNIT;
 use liminika_llm::{
-    BakeConfig, FNV1A64_OFFSET, LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome,
-    PrebakeArtifact, PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad, cosine_similarity,
-    default_startup_prior_probes, fnv1a64_update,
+    BakeConfig, LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome, PrebakeArtifact,
+    PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode, active_layers_mask,
+    bake_from_probes, composed_vector_phase_deltas_rad, cosine_similarity,
+    default_startup_prior_probes,
 };
 use tokenizers::Tokenizer;
 
 use crate::audit::{
     run_deterministic_abc_study, run_simhash_16slot_audit, verify_cpu_gpu_rope_parity,
 };
-use crate::model::{
-    GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, format_phi4_chat, phi4_geometry,
-};
 
 const MAX_GEN_TOKENS: usize = 96;
 const STEER_MAX_RAD: f32 = 0.12;
-const MODEL_HASH_HEAD_BYTES: usize = 65_536;
-const MODEL_HASH_TAIL_BYTES: usize = 4_096;
 
 struct CliOptions {
     cache_path: PathBuf,
@@ -89,57 +83,6 @@ fn parse_cli(repo_root: &Path) -> Result<CliOptions, String> {
     Ok(opts)
 }
 
-/// Computes a fast deterministic 64-bit model file fingerprint (file byte length + first 64 KiB
-/// GGUF header/metadata/tensor directory + last 4 KiB).
-fn compute_model_file_hash(path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut h = fnv1a64_update(FNV1A64_OFFSET, &len.to_le_bytes());
-
-    let head_len = (len as usize).min(MODEL_HASH_HEAD_BYTES);
-    let mut head = vec![0u8; head_len];
-    file.read_exact(&mut head)?;
-    h = fnv1a64_update(h, &head);
-
-    if len > MODEL_HASH_HEAD_BYTES as u64 {
-        let tail_len = (len as usize).min(MODEL_HASH_TAIL_BYTES);
-        file.seek(SeekFrom::End(-(tail_len as i64)))?;
-        let mut tail = vec![0u8; tail_len];
-        file.read_exact(&mut tail)?;
-        h = fnv1a64_update(h, &tail);
-    }
-    Ok(h)
-}
-
-fn query_vram_mib() -> Option<(u64, u64)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let first = line.lines().next()?.trim();
-    let mut parts = first.split(',');
-    let used = parts.next()?.trim().parse::<u64>().ok()?;
-    let total = parts.next()?.trim().parse::<u64>().ok()?;
-    Some((used, total))
-}
-
-fn vram_load_q15() -> (u16, u64, u64) {
-    if let Some((used, total)) = query_vram_mib()
-        && total > 0
-    {
-        let q15 = ((used * u64::from(Q15_UNIT)) / total).min(u64::from(Q15_UNIT)) as u16;
-        return (q15, used, total);
-    }
-    (0, 0, 0)
-}
-
 fn load_or_bake_prebake(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
@@ -149,7 +92,7 @@ fn load_or_bake_prebake(
 ) -> Result<(PrebakeArtifact, bool), Box<dyn std::error::Error>> {
     let probes = default_startup_prior_probes();
     let geom = phi4_geometry();
-    let model_hash = compute_model_file_hash(gguf_path)?;
+    let model_hash = compute_single_file_hash(gguf_path)?;
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
 
     if !rebuild_cache && cache_path.exists() {

@@ -47,6 +47,10 @@ path = "src/bin/ministral_bench.rs"
 name = "full_stack_e2e"
 path = "src/bin/full_stack_e2e.rs"
 
+[[bin]]
+name = "long_context_4arm"
+path = "src/bin/long_context_4arm.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
