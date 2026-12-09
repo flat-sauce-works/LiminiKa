@@ -38,7 +38,7 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 1. Parse and compile a `.lmnk` topology into an `AtlasBlueprint` with `compile_spec_to_blueprint(...)`.
 2. Mount a single-SSOT `DomainRuntime` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) and bind it to an `LlmSlotCache` (configured with explicit `SlotMatchConfig`) inside `PagedLlmRuntime`.
 3. `DomainRuntime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<PrebakeArtifact>` + `Arc<SimHashEncoder>` per `PrebakeFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
-4. Drive turns through `PagedLlmRuntime::step_domain` (supporting both `.lmnkc`-free sidecar spaces and `.lmnkc`-backed steering spaces) or `PagedLlmRuntime::process_llm_turn`, inspect live telemetry via `render_live_domain_map_mermaid` / `telemetry_snapshot`, and optionally couple `ResourceBroker` + `LlmBrokerDomain` for elastic contention arbitration.
+4. Drive turns through `PagedLlmRuntime::step_domain` (supporting both `.lmnkc`-free sidecar spaces and `.lmnkc`-backed steering spaces) or `PagedLlmRuntime::process_llm_turn`, inspect visibility-scoped live telemetry and write-only Mermaid diagrams strictly through `PagedLlmRuntime::whole_view(scope)` / `public_whole_view()` (`DomainWholeView::render_live_mermaid`, `render_live_mermaid_with_axes`, `live_telemetry()`, `axis_telemetry()`), and optionally couple `ResourceBroker` + `LlmBrokerDomain` via `PagedLlmRuntime::parts_mut()` and `DomainRuntime::arbitrate_resources` for borrow-free elastic contention arbitration.
 
 ### 1.2 Minimal Core Mode (`--no-default-features`)
 
@@ -71,7 +71,7 @@ Custom adapters integrate cleanly by implementing four domain-agnostic traits in
 - **`SpaceStateStore`**: Persists and restores serialized `.lmnkl` dormant state bytes (use `NoopStateStore` for pure in-memory/WASM hosts or `liminika_store::LocalStateStore` for atomic filesystem persistence).
 - **`ExecutorSlotHook`**: Receives `on_slot_activated(&mut self, space_id, slot) -> Result<(), SlotHookError>` (aborting activation without inserting cold entries or dropping existing dirty residents on `Err`) and infallible `on_slot_evicted` (for RAM/handle reclamation only) from `PageManager` to manage domain-specific executor payloads (e.g., physics snapshots, audio graphs, or model caches).
 - **`HostTelemetrySource`**: Supplies normalized Q0.15 (`0..=32768`) host load samples (`sample_q15`) and per-axis external fault latches (`faults`) across `HOST_BOUND_AXES` (`2`) axes feeding `Lv.2` `BoundBank` and `PageManager` loops (distinct from `ResourceBroker`, which consumes `AxisReading` headroom snapshots across `AxisId(0..8)`, optionally derived from `BoundBank` via `AxisReading::from_bound_bank`).
-- **`BrokerDomain`**: Receives `reclaim_one`, `sleep_domain`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration.
+- **`BrokerDomain`**: Receives `reclaim_one(&mut self, axis, recency: BrokerRecencyView<'_>)`, `sleep_domain`, and `restore_one` commands from `ResourceBroker` so each adapter domain participates in single-broker contention arbitration with live `max Delta t` ordering and zero `&ObserverIndex` borrow conflicts.
 
 ### Heavy Third-Party Dependencies
 
@@ -91,7 +91,7 @@ For C, C++, or embedded hosts that cannot call Rust directly, link against `limi
 
 ## 4. Related Documents
 
-- [Architecture Overview](../architecture/overview.md) & [Live Workspace Map](../architecture/ARCHITECTURE_MAP.md)
+- [Architecture Overview](../architecture/overview.md) | [Live Workspace Map](../architecture/ARCHITECTURE_MAP.md) | [Verification Envelope Map](../architecture/VERIFICATION_MAP.md)
 - [Declarative `.lmnk` Specification](../specs/lmnk_spec.md)
 - [Container & Package Specification](../specs/container_spec.md)
 - [Getting Started](./getting_started.md) & [Testing & Verification](./testing.md)

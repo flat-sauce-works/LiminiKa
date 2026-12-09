@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Generic telemetry-driven pressure gradient and single-broker contention arbiter
-//! ([`ResourceBroker`], [`BrokerDomain`], [`BrokerPolicy`], [`OffloadTier`]).
+//! ([`ResourceBroker`], [`BrokerDomain`], [`BrokerPolicy`], [`OffloadTier`],
+//! [`BrokerRecencyView`], [`AxisTelemetrySnapshot`]).
 //!
 //! Strictly domain-agnostic and hardware-name-free (`liminika-host` only, no weight parameters):
 //! - Observes anonymous `BoundBank`-compatible resource axes (`0..8`, `headroom_q7` in `0..=128`).
@@ -16,6 +17,7 @@
 //! - Under sustained exogenous load exceeding combined accuracy floors, puts the stalest unfocused
 //!   domain cleanly to sleep (`Tier2`) so the focused domain preserves its 100% accuracy floor.
 
+use std::fmt;
 use std::mem::size_of;
 
 use liminika_core::BoundBank;
@@ -154,10 +156,24 @@ pub enum ReclaimResult {
 /// Scoped read-only recency projection supplied by [`ResourceBroker`] during arbitration callbacks
 /// so [`BrokerDomain::reclaim_one`] can order internal elastic evictions by `max Delta t` without
 /// retaining a long-lived `&ObserverIndex` borrow that conflicts with `&mut DomainRuntime`.
-#[derive(Debug, Clone, Copy)]
+///
+/// Custom [`fmt::Debug`] emits only summary metadata (`now`, `space_count`) so formatting never
+/// dumps raw [`ObserverIndex`] headers, confined bitmaps, or warm-pool internals.
+#[derive(Clone, Copy)]
 pub struct BrokerRecencyView<'a> {
     observer_index: &'a ObserverIndex,
     now: LogicalEpoch,
+}
+
+impl fmt::Debug for BrokerRecencyView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BrokerRecencyView {{ now: {:?}, space_count: {} }}",
+            self.now,
+            self.observer_index.space_count()
+        )
+    }
 }
 
 impl<'a> BrokerRecencyView<'a> {
@@ -567,6 +583,8 @@ impl ResourceBroker {
     /// - At most one elastic reclamation or sleep action executes per contended axis per tick.
     /// - Momentary spikes shorter than `evict_hold` produce zero evictions.
     /// - Focused domains never silently degrade below their accuracy floor.
+    /// - Axes omitted from `readings` in a tick conservatively retain their prior `under_pressure`
+    ///   latch and [`AxisTelemetryEntry`] (never silently clearing pressure on missing telemetry).
     pub fn arbitrate_tick<D: BrokerDomain>(
         &mut self,
         readings: &[AxisReading],
@@ -1956,6 +1974,31 @@ mod tests {
         assert_eq!(
             snap2.tightest_axis_for_mask(axis1.bit() | axis2.bit()),
             Some(axis1)
+        );
+    }
+
+    #[test]
+    fn broker_recency_view_debug_redacts_observer_index_internals() {
+        let mut obs = ObserverIndex::with_confined_spaces(4, 8, &[SpaceId(3)]);
+        let now = LogicalEpoch::new(10);
+        let ch0 = crate::observer_index::ObserverChannel::new(0).unwrap();
+        let ch1 = crate::observer_index::ObserverChannel::new(1).unwrap();
+        let _ = obs.record_step(SpaceId(3), None);
+        let _ = obs.record_observation(SpaceId(3), ch0, now);
+        let _ = obs.record_observation(SpaceId(3), ch1, now);
+
+        let view = BrokerRecencyView::new(&obs, now);
+        let dbg = format!("{view:?}");
+        assert!(dbg.contains("BrokerRecencyView"));
+        assert!(
+            !dbg.contains("confined_bitmap"),
+            "Debug leaked bitmap: {dbg}"
+        );
+        assert!(!dbg.contains("warm_pool"), "Debug leaked warm_pool: {dbg}");
+        assert!(!dbg.contains("headers"), "Debug leaked headers: {dbg}");
+        assert!(
+            !dbg.contains("confined_warm_evictions"),
+            "Debug leaked confined evictions: {dbg}"
         );
     }
 }

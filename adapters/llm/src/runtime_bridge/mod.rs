@@ -499,9 +499,9 @@ impl PagedLlmRuntime {
             }
         };
 
-        let mut port_restricts = [0u8; 16];
-        let mut port_tags = [PolicyTag::NONE; 16];
-        for i in 0..(topology.port_count as usize).min(16) {
+        let mut port_restricts = [0u8; liminika_liminal::MAX_PORTS];
+        let mut port_tags = [PolicyTag::NONE; liminika_liminal::MAX_PORTS];
+        for i in 0..(topology.port_count as usize).min(liminika_liminal::MAX_PORTS) {
             port_restricts[i] =
                 topology.ports[i].restrict_mask | kernel_input.observations[i].restrict_mask;
             port_tags[i] = topology.ports[i]

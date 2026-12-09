@@ -91,7 +91,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         assert!(chk_out.contains("public_base_crc32=0x"));
         assert!(chk_out.contains("active_map_crc32=0x"));
 
-        // 3. `inspect --mermaid` emits valid SSOT flowchart TD.
+        // 3. `inspect --mermaid` emits valid write-only flowchart TD.
         let insp = run_bin(&["inspect", lmnk_str, "--mermaid"]);
         assert!(
             insp.status.success(),

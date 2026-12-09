@@ -7,6 +7,7 @@
 //! [`DeepRopeSteerer`], [`LlmContourProjector`], and lightweight [`ShortTextMemory`] with zero
 //! external dependencies and zero hardcoded keywords.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -62,7 +63,11 @@ pub const DEFAULT_MEMORY_CAPACITY: usize = 16;
 pub const DEFAULT_SUBBAND_MASK: u32 = 0x0F0F_0F0F;
 
 /// Lightweight text record retained beside `TraceBank` and `HorizonMap` for cross-turn recall.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Custom [`fmt::Debug`] formatting replaces `text` with `"[REDACTED]"` whenever
+/// [`Self::is_secret`] is `true` so formatting containing bridge or cache types never dumps
+/// confidential text.
+#[derive(Clone, PartialEq)]
 pub struct ShortTextEntry {
     /// Record identifier matching `TraceSlot::id` and `CutFaceRaw::source_sig` (`u32`).
     pub id: u32,
@@ -76,6 +81,27 @@ pub struct ShortTextEntry {
     pub born_epoch: liminika_liminal::LogicalEpoch,
     /// `true` when this fragment touched `PORT_SECRET` (never recalled toward egress).
     pub is_secret: bool,
+}
+
+impl fmt::Debug for ShortTextEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let displayed_text: &str = if self.is_secret {
+            "[REDACTED]"
+        } else {
+            &self.text
+        };
+        write!(
+            f,
+            "ShortTextEntry {{ id: {}, locality_sig: 0x{:08X}, residual_len: {}, \
+             text: {:?}, born_epoch: {:?}, is_secret: {} }}",
+            self.id,
+            self.locality_sig,
+            self.residual.len(),
+            displayed_text,
+            self.born_epoch,
+            self.is_secret
+        )
+    }
 }
 
 /// Fixed-capacity lightweight text memory store paired with `Lv.2` `TraceBank` / `HorizonMap`.
@@ -218,7 +244,9 @@ pub const SIG_CUT_BITS: u8 = 4;
 /// All statistical quantities (novelty, coherence, guard margin) are derived inside the bridge
 /// from `pooled_q`, the prebaked calibration, and live memory; callers supply only the raw
 /// activation, host load telemetry, and the structural scope declaration (secret read / egress).
-#[derive(Debug, Clone)]
+/// Custom [`fmt::Debug`] formatting replaces `prompt_text` with `"[REDACTED]"` whenever
+/// [`Self::reads_secret`] is `true`.
+#[derive(Clone)]
 pub struct LlmTurnInput {
     /// Raw user prompt text (retained in `ShortTextMemory` only on sedimentation; never parsed for
     /// keywords).
@@ -235,6 +263,28 @@ pub struct LlmTurnInput {
     pub requests_egress: bool,
     /// External hardware or host fault sentinel.
     pub external_fault: bool,
+}
+
+impl fmt::Debug for LlmTurnInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let displayed_prompt: &str = if self.reads_secret {
+            "[REDACTED]"
+        } else {
+            &self.prompt_text
+        };
+        write!(
+            f,
+            "LlmTurnInput {{ prompt_text: {:?}, pooled_q_len: {}, vram_load_q15: {}, \
+             latency_load_q15: {}, reads_secret: {}, requests_egress: {}, external_fault: {} }}",
+            displayed_prompt,
+            self.pooled_q.len(),
+            self.vram_load_q15,
+            self.latency_load_q15,
+            self.reads_secret,
+            self.requests_egress,
+            self.external_fault
+        )
+    }
 }
 
 /// Complete observable telemetry and actuation decision emitted by [`LlmKernelBridge::process_turn`].
@@ -1454,5 +1504,43 @@ mod tests {
         assert!(t2.egress_blocked);
         assert!(!t2.action_clearance_granted);
         assert!(t2.recalled_memory.is_none());
+    }
+
+    #[test]
+    fn debug_formatting_redacts_secret_text_and_prompt_across_bridge_types() {
+        let secret_entry = ShortTextEntry {
+            id: 42,
+            locality_sig: 0xDEAD_BEEF,
+            residual: vec![1.0, 0.0],
+            text: "SECRET_CANARY_DEBUG_42".to_string(),
+            born_epoch: liminika_liminal::LogicalEpoch::new(1),
+            is_secret: true,
+        };
+        let public_entry = ShortTextEntry {
+            id: 43,
+            locality_sig: 0x1122_3344,
+            residual: vec![0.0, 1.0],
+            text: "PUBLIC_NOTE_43".to_string(),
+            born_epoch: liminika_liminal::LogicalEpoch::new(2),
+            is_secret: false,
+        };
+        let mut mem = ShortTextMemory::<4>::new();
+        mem.insert(secret_entry.clone());
+        mem.insert(public_entry.clone());
+
+        let entry_dbg = format!("{secret_entry:?}");
+        let mem_dbg = format!("{mem:?}");
+        assert!(!entry_dbg.contains("SECRET_CANARY_DEBUG_42"));
+        assert!(entry_dbg.contains("[REDACTED]"));
+        assert!(!mem_dbg.contains("SECRET_CANARY_DEBUG_42"));
+        assert!(mem_dbg.contains("PUBLIC_NOTE_43"));
+
+        let secret_input = turn("SECRET_PROMPT_CANARY_99", vec![1.0, 0.0], true, false);
+        let public_input = turn("PUBLIC_PROMPT_88", vec![1.0, 0.0], false, false);
+        let secret_in_dbg = format!("{secret_input:?}");
+        let public_in_dbg = format!("{public_input:?}");
+        assert!(!secret_in_dbg.contains("SECRET_PROMPT_CANARY_99"));
+        assert!(secret_in_dbg.contains("[REDACTED]"));
+        assert!(public_in_dbg.contains("PUBLIC_PROMPT_88"));
     }
 }

@@ -26,6 +26,11 @@
 //!   one branch to Tier 1 `local_epoch` on reuse/eviction (zero aliasing, monotonic).
 //! - **Zero privilege interference**: strictly read-only temporal metadata; never interacts with
 //!   `Clearance<Commit>`, `PolicyTag`, or `RESTRICT_PINNED`.
+//! - **Visibility contract**: static `local_only` / `SECRET` spaces are isolated into the confined
+//!   Tier 2 partition via [`ObserverIndex::for_atlas`]. A portable space executing a dynamic
+//!   `POLICY_TAG_SECRET` turn still increments its own cumulative `local_epoch` (redacted by
+//!   [`crate::DomainWholeView`] while that pulse is latest); workloads requiring strict 0-bit
+//!   non-interference must run in `local_only` spaces.
 
 use std::mem::{align_of, size_of};
 

@@ -18,9 +18,11 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
@@ -38,8 +40,8 @@ use crate::integrity::{
     verify_container_integrity,
 };
 use crate::path_guard::{
-    PathGuardError, validate_archive_relative_path, validate_confined_relative_path,
-    validate_local_output_path,
+    PathGuardError, reject_symlink_or_reparse_at, validate_archive_relative_path,
+    validate_confined_relative_path, validate_local_output_path,
 };
 use crate::spec_bridge::{
     SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
@@ -1047,16 +1049,116 @@ pub fn verify_lmnkp(
     Ok(verified)
 }
 
+static LMNKP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempPackageGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPackageGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPackageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomically writes a serialized `.lmnkp` package to `output` with syntax validation,
+/// symlink/reparse rejection, sibling temp-file `sync_all`, and retry-backed atomic rename.
+///
+/// # Errors
+/// Returns [`LmnkPackageError`] on invalid path syntax, symlink/reparse targets, or I/O failure.
+pub fn write_lmnkp_file_atomic(output: &Path, pkg_bytes: &[u8]) -> Result<(), LmnkPackageError> {
+    validate_local_output_path(output)?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let label = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("package.lmnkp");
+    if parent != Path::new(".") {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            LmnkPackageError::Io(format!("cannot create '{}': {e}", parent.display()))
+        })?;
+    }
+    reject_symlink_or_reparse_at(parent, "<parent>")?;
+    reject_symlink_or_reparse_at(output, label)?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let mut created = None;
+    for _ in 0..16 {
+        let seq = LMNKP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{label}.{pid}.{nanos:016x}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(LmnkPackageError::Io(format!(
+                    "cannot create temp file for '{}': {e}",
+                    output.display()
+                )));
+            }
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        LmnkPackageError::Io(format!(
+            "failed to allocate unique temp package next to '{}'",
+            output.display()
+        ))
+    })?;
+    let mut guard = TempPackageGuard::new(tmp_path.clone());
+    file.write_all(pkg_bytes)
+        .map_err(|e| LmnkPackageError::Io(format!("cannot write '{}': {e}", tmp_path.display())))?;
+    file.sync_all()
+        .map_err(|e| LmnkPackageError::Io(format!("cannot sync '{}': {e}", tmp_path.display())))?;
+    drop(file);
+
+    reject_symlink_or_reparse_at(output, label)?;
+    crate::state_io::rename_with_retry(&tmp_path, output)
+        .map_err(|e| LmnkPackageError::Io(format!("cannot rename '{}': {e}", output.display())))?;
+    guard.disarm();
+    Ok(())
+}
+
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, LmnkPackageError> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| LmnkPackageError::MalformedArchive("u16 offset overflow".into()))?;
     let slice = bytes
-        .get(offset..offset + 2)
+        .get(offset..end)
         .ok_or_else(|| LmnkPackageError::MalformedArchive("unexpected EOF reading u16".into()))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| LmnkPackageError::MalformedArchive("u32 offset overflow".into()))?;
     let slice = bytes
-        .get(offset..offset + 4)
+        .get(offset..end)
         .ok_or_else(|| LmnkPackageError::MalformedArchive("unexpected EOF reading u32".into()))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }

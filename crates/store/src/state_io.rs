@@ -484,7 +484,7 @@ fn next_temp_state_path(parent_dir: &Path) -> PathBuf {
     parent_dir.join(file_name)
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         const MAX_ATTEMPTS: usize = 5;

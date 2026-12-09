@@ -285,16 +285,37 @@ pub const CORE_DOMAIN_CATEGORIES: &[(&str, &[&str])] = &[
     ("cloud/async", DOMAIN_CLOUD_ASYNC_BANNED_WORDS),
 ];
 
-/// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files.
+/// Relative path to the GitHub Actions CI workflow audited by external-tool contracts.
+pub const CI_WORKFLOW_REL_PATH: &str = ".github/workflows/ci.yml";
+
+/// Directory name prefixes skipped alongside [`FIX_EXCLUDED_DIRS`] during repository walks.
+pub const EXCLUDED_DIR_PREFIXES: &[&str] = &["build-", "cmake-build"];
+
+/// Registered static gate identifiers referenceable by `VerificationAnchor::XtaskGate`.
+pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
+    "dag",
+    "copyleft",
+    "purity",
+    "unsafe_boundary",
+    "clearance_confinement",
+    "adapter_feature_isolation",
+    "verification_envelope",
+];
+
+/// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
+/// (matched case-insensitively).
 pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = &[
     "GPL-1.0",
     "GPL-2.0",
     "GPL-3.0",
+    "GPLv2",
+    "GPLv3",
     "LGPL-2.1",
     "LGPL-3.0",
     "AGPL-3.0",
     "SSPL-1.0",
     "CC-BY-NC",
+    "CC-BY-SA",
     "MPL-1.1",
     "MPL-2.0",
     "EPL-1.0",
@@ -305,6 +326,8 @@ pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = &[
     "PolyForm",
     "CPAL-1.0",
     "Watcom-1.0",
+    "BUSL-1.1",
+    "BSL-1.1",
 ];
 
 /// Repository-relative paths excluded from the copyleft keyword scanner (policy/deny SSOTs only).

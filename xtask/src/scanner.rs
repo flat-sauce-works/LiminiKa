@@ -628,6 +628,57 @@ pub fn parse_workspace_version(manifest_text: &str) -> Option<String> {
     None
 }
 
+/// Returns `true` when directory `name` matches an exact excluded name or excluded prefix.
+pub fn is_excluded_dir_name(name: &str, exact: &[&str], prefixes: &[&str]) -> bool {
+    exact.contains(&name) || prefixes.iter().any(|&p| name.starts_with(p))
+}
+
+/// Reads `[workspace.package].version` from `Cargo.toml` under `repo_root`.
+pub fn read_workspace_version(repo_root: &Path) -> String {
+    fs::read_to_string(repo_root.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| parse_workspace_version(&text))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Strips `# ...` comments outside single/double quotes (for YAML and CMake verification scans)
+/// while preserving line structure.
+pub fn strip_hash_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let bytes = line.as_bytes();
+        let mut cut = bytes.len();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+            } else if in_single {
+                if b == b'\'' {
+                    in_single = false;
+                }
+            } else if b == b'"' {
+                in_double = true;
+            } else if b == b'\'' {
+                in_single = true;
+            } else if b == b'#' {
+                cut = idx;
+                break;
+            }
+        }
+        out.push_str(&line[..cut]);
+        out.push('\n');
+    }
+    out
+}
+
 /// Parses top-level workflow jobs under `jobs:` in a GitHub Actions YAML file into a deterministic
 /// map of `job_id -> job_block_text`.
 pub fn parse_ci_job_blocks(ci_yaml: &str) -> BTreeMap<String, String> {

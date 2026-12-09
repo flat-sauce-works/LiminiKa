@@ -198,7 +198,11 @@ pub trait ExecutorSlotHook {
     /// Returning `Err(SlotHookError)` aborts activation before [`PageManager`] commits resident
     /// or LRU updates for the space:
     /// - On a cold miss, the space is not inserted into the resident working set and its dormant
-    ///   pulse entry is left unchanged.
+    ///   pulse entry is left unchanged. When LRU was already at `lru_capacity`, the victim slot
+    ///   has already been flushed (in [`PersistenceMode::Persistent`]) and evicted prior to this
+    ///   callback so peak slot residency never exceeds `lru_capacity`; in
+    ///   [`PersistenceMode::Persistent`] zero persisted state is lost, whereas in
+    ///   [`PersistenceMode::Ephemeral`] the unbacked victim state is dropped on eviction.
     /// - On a cache hit, the existing resident entry (including any unflushed dirty state) is
     ///   preserved intact while its LRU timestamp is not advanced.
     ///

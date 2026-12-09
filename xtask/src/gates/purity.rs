@@ -9,9 +9,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CORE_DOMAIN_CATEGORIES,
-    DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS, GLOBAL_BANNED_WORDS, MAX_LINE_COLS,
-    MAX_PROD_LOC_PER_FILE, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
+    ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
+    CORE_DOMAIN_CATEGORIES, DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS, GLOBAL_BANNED_WORDS,
+    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
 };
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path, iter_idents,
@@ -348,9 +348,10 @@ pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &st
     for (offset, ident) in iter_idents(&code_only) {
         if ident == "mint_verified" {
             let lineno = line_number_at(&code_only, offset);
+            let allowed_list = ALLOWED_CLEARANCE_GRANT_FILES.join("` and `");
             violations.push(format!(
                 "Clearance confinement gate: {rel_path}:{lineno}: `mint_verified` is confined to \
-                 `crates/liminal/src/axiom.rs` and `crates/kernel/src/seam.rs`"
+                 `{allowed_list}`"
             ));
         }
     }
@@ -884,13 +885,13 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
 
             let lines: Vec<&str> = raw.lines().collect();
             let expected_l1 = format!("// name: {rel}");
-            let expected_l2 = "// SPDX-License-Identifier: MIT OR Apache-2.0";
+            let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
             if lines.first().copied() != Some(expected_l1.as_str()) {
                 violations.push(format!(
                     "Hygiene gate (header): {rel}:1: expected `{expected_l1}`"
                 ));
             }
-            if lines.get(1).copied() != Some(expected_l2) {
+            if lines.get(1).copied() != Some(expected_l2.as_str()) {
                 violations.push(format!(
                     "Hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
                 ));

@@ -28,7 +28,7 @@ LiminiKa's security-critical boundaries include:
 - **C-ABI FFI boundary (`crates/ffi`, `ffi/include/liminika/`)**: raw pointer validation, alignment, overlap rejection, zero-allocation guarantees, and `catch_unwind` isolation.
 - **Persistence & cryptography (`crates/store`)**: `.lmnkl` / `.lmnkp` / `LMNK` container verification, BLAKE3/SHA-256/Ed25519 integrity checks, key-file permissions, and atomic write safety.
 - **Path confinement (`crates/host/src/path_policy.rs`, `crates/store/src/path_guard.rs`)**: archive traversal, symlink/NTFS reparse-point rejection, and Windows reserved device name guards.
-- **Policy & taint confinement (`crates/liminal`, `crates/kernel`, `crates/host`, `adapters/llm`)**: `TAINTED_EGRESS_TRIAD`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`, affine `Clearance` enforcement, and `--detach-local` package boundary validation.
+- **Policy & taint confinement (`crates/liminal`, `crates/kernel`, `crates/host`, `adapters/llm`)**: `TAINTED_EGRESS_TRIAD`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`, affine `Clearance` enforcement, `DomainWholeView` `PublicOnly` side-channel non-interference (visibility-partitioned `MapTelemetryIndex` and `ObserverIndex` warm pool), redacted secret `Debug` formatting, and `--detach-local` package boundary validation.
 
 ## Response Expectations
 

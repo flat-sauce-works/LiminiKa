@@ -37,7 +37,9 @@ use liminika_llm::{
 };
 use tokenizers::Tokenizer;
 
-use crate::audit::{run_simhash_16slot_audit, run_turn3a_abc_study, verify_cpu_gpu_rope_parity};
+use crate::audit::{
+    run_deterministic_abc_study, run_simhash_16slot_audit, verify_cpu_gpu_rope_parity,
+};
 use crate::model::{
     GpuSteer, NUM_LAYERS, Phi4MiniGguf, extract_pooled_prompt, format_phi4_chat, phi4_geometry,
 };
@@ -250,7 +252,7 @@ fn print_outcome(
         outcome.retrieval_ns
     );
     println!(
-        "  raw: rho={:.4} neutral_coh={:.4} mem_cos={:.4} cands={} | tare_q7: coh={} nov={} guard={} | headroom_q7={}",
+        "  raw: rho={:.4} neutral_coh={:.4} mem_cos={:.4} cands={} | excess_q7: coh={} nov={} guard={} | headroom_q7={}",
         outcome.residual_ratio,
         outcome.neutral_coherence,
         outcome.memory_cosine,
@@ -541,16 +543,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Optional Task 3A: 16-slot SimHash collision audit + continuous-turn bridge test.
+    // Optional 16-slot SimHash collision audit + continuous-turn bridge test.
     if opts.run_audit {
         run_simhash_16slot_audit(&model, &tokenizer, &artifact)?;
     }
 
-    // Optional Task 3B: Turn 3A deterministic greedy A/B/C study.
+    // Optional deterministic greedy A/B/C controlled study.
     if opts.run_ab_test
         && let Some(ref composed) = out_t3.steering_vector
     {
-        run_turn3a_abc_study(
+        run_deterministic_abc_study(
             &mut model,
             &tokenizer,
             &artifact,

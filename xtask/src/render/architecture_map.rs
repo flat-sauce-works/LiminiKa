@@ -10,16 +10,9 @@ use std::path::Path;
 
 use crate::envelope::{ARCHITECTURE_MAP_REL_PATH, UnsafePolicy, WORKSPACE_CRATES, WorkspaceTier};
 use crate::scanner::{
-    extract_non_test_code, is_test_path, parse_manifest_deps, parse_workspace_version, rel_posix,
+    extract_non_test_code, is_test_path, parse_manifest_deps, read_workspace_version, rel_posix,
     strip_cfg_test_tail, walk_rs_files,
 };
-
-fn read_workspace_version(repo_root: &Path) -> String {
-    fs::read_to_string(repo_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| parse_workspace_version(&text))
-        .unwrap_or_else(|| "unknown".to_string())
-}
 
 /// Formats production LOC hotspot table across active workspace crates.
 pub fn format_hotspots(repo_root: &Path) -> String {

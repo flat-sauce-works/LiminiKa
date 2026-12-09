@@ -27,7 +27,7 @@ use super::{GPU_VRAM_DELTA_BYTES, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES, Runtim
 
 /// Explicit candidate-matching configuration for [`LlmSlotCache`].
 ///
-/// Carries strictly the two matching knobs actually consumed by [`LlmSlot`] lookup (avoiding
+/// Carries strictly the two matching parameters actually consumed by [`LlmSlot`] lookup (avoiding
 /// silently ignored members from [`LlmBridgeConfig`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotMatchConfig {
@@ -831,8 +831,45 @@ fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBri
     }
 
     reject_symlink_or_reparse_at(target, label)?;
-    fs::rename(&tmp_path, target)
+    rename_cache_with_retry(&tmp_path, target)
         .map_err(|e| RuntimeBridgeError::Io(format!("rename '{}': {e}", target.display())))?;
     guard.disarm();
     Ok(())
+}
+
+fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ))
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename retry exhausted",
+            )
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
 }

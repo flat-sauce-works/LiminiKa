@@ -2283,3 +2283,89 @@ fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() 
         .collect();
     assert_eq!(after_insert, after_rebuild);
 }
+
+#[test]
+fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_taint_bypass() {
+    // Parent has 6 ports (`0..=5`); resonant Temporal child has 4 ports (`0..=3`, with egress on
+    // port 3). Setting bit 4 in `base_input.scope` (carrying secret taint on port 4) must fail
+    // closed inside the narrower child (`PULSE_FLAG_FAULT`, zero clearances) rather than silently
+    // truncating upper-port taint.
+    let parent_topo = make_temporal_topo(6, false);
+    let mut child_topo = make_temporal_topo(4, false);
+    child_topo.ports[3] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+        0,
+        PORT_ROLE_SUBSPACE,
+    );
+    child_topo.recompute_masks();
+
+    let mut parent = make_space(
+        "wide_parent",
+        None,
+        0,
+        TemporalKind::Temporal,
+        parent_topo,
+        None,
+    );
+    parent.locality_sig_hint = 0x1122_3344;
+    let mut child = make_space(
+        "narrow_child",
+        Some(0),
+        5,
+        TemporalKind::Temporal,
+        child_topo,
+        None,
+    );
+    child.locality_sig_hint = 0x1122_3344;
+
+    let bp = AtlasBlueprint {
+        spaces: vec![parent, child],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b00_0001, 0b01_0001, 0b00_1000, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0x1122_3344;
+    inp.observations[4].lacuna_code = LACUNA_CODE_EXTERIOR;
+    inp.observations[4].confidence_q7 = 100;
+    inp.observations[4].policy_tag = liminika_liminal::POLICY_TAG_SECRET;
+    inp.observations[4].restrict_mask = RESTRICT_NO_EGRESS;
+
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut budget = StepBudget::new(4);
+    let out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("step domain");
+
+    assert_eq!(out.unfolded_children.len(), 1);
+    let child_out = &out.unfolded_children[0];
+    assert!(
+        child_out.child_pulse.is_fault(),
+        "narrower resonant child must fail closed with PULSE_FLAG_FAULT when upper parent scope bits are set"
+    );
+    assert!(
+        out.decision.action_clearance().is_none() && out.decision.commit_clearance().is_none(),
+        "faulted child cascade + secret upper port must grant zero clearances"
+    );
+}

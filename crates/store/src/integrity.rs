@@ -529,7 +529,8 @@ fn write_public_key_atomic(
             .map_err(|e| IntegrityError::Io(e.to_string()))?;
     }
     reject_symlink_or_reparse_at(path, label)?;
-    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    crate::state_io::rename_with_retry(&tmp_path, path)
+        .map_err(|e| IntegrityError::Io(e.to_string()))?;
     guard.disarm();
     Ok(())
 }
@@ -737,7 +738,8 @@ fn write_secret_seed_atomic(
     }
 
     reject_symlink_or_reparse_at(path, label)?;
-    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
+    crate::state_io::rename_with_retry(&tmp_path, path)
+        .map_err(|e| IntegrityError::Io(e.to_string()))?;
     guard.disarm();
     Ok(())
 }

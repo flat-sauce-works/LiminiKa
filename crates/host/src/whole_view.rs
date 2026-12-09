@@ -258,22 +258,23 @@ impl<'a> DomainWholeView<'a> {
             .filter(|p| self.scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p))
     }
 
+    #[inline]
+    fn is_dynamic_pulse_public_redacted(&self, id: SpaceId) -> bool {
+        self.scope == TelemetryScope::PublicOnly
+            && self
+                .pager
+                .dynamic()
+                .pulse(id)
+                .is_some_and(|p| !is_pulse_public_eligible(p))
+    }
+
     /// Returns the recorded [`Lacuna`] classification of `id` when both the space and its latest
     /// pulse satisfy [`Self::scope`] (`None` for confined spaces or dynamically confidential
     /// pulses under [`TelemetryScope::PublicOnly`]).
     #[inline]
     #[must_use]
     pub fn space_lacuna(&self, id: SpaceId) -> Option<Lacuna> {
-        if !self.is_space_visible(id) {
-            return None;
-        }
-        if self.scope == TelemetryScope::PublicOnly
-            && self
-                .pager
-                .dynamic()
-                .pulse(id)
-                .is_some_and(|p| !is_pulse_public_eligible(p))
-        {
+        if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
         Some(self.pager.dynamic().space_lacuna(id))
@@ -285,16 +286,7 @@ impl<'a> DomainWholeView<'a> {
     #[inline]
     #[must_use]
     pub fn space_step_count(&self, id: SpaceId) -> Option<u32> {
-        if !self.is_space_visible(id) {
-            return None;
-        }
-        if self.scope == TelemetryScope::PublicOnly
-            && self
-                .pager
-                .dynamic()
-                .pulse(id)
-                .is_some_and(|p| !is_pulse_public_eligible(p))
-        {
+        if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
         Some(self.pager.dynamic().step_count(id))
@@ -348,12 +340,19 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
-    /// Returns a copy of the Tier-1 [`SpaceWorldlineHeader`] for `id` when `id` is visible in
-    /// [`Self::scope`] (`None` for confined spaces under [`TelemetryScope::PublicOnly`]).
+    /// Returns a copy of the Tier-1 [`SpaceWorldlineHeader`] for `id` when both `id` and its
+    /// latest pulse satisfy [`Self::scope`] (`None` for confined spaces or dynamically
+    /// confidential pulses under [`TelemetryScope::PublicOnly`]).
+    ///
+    /// Contract note: a portable space executing a dynamic `POLICY_TAG_SECRET` turn has its
+    /// worldline redacted while that pulse is latest, but still increments its own cumulative
+    /// [`SpaceWorldlineHeader::local_epoch`] (observable once superseded by a subsequent public
+    /// turn). Confidential workloads requiring strict 0-bit non-interference must reside in
+    /// `local_only` spaces.
     #[inline]
     #[must_use]
     pub fn space_worldline(&self, id: SpaceId) -> Option<SpaceWorldlineHeader> {
-        if !self.is_space_visible(id) {
+        if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
         self.observer_index.header(id).copied()

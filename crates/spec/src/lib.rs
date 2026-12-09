@@ -124,7 +124,7 @@ space root {{
     }
 
     #[test]
-    fn rejects_portable_child_under_local_only_parent_and_float_knobs() {
+    fn rejects_portable_child_under_local_only_parent_and_float_literals() {
         let bad_tree = r#"
 space root {
     local_only = true
@@ -139,12 +139,12 @@ space root {
         let err = parse_and_validate_lmnk(bad_tree).unwrap_err();
         assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
-        let float_knob = r#"
+        let float_literal = r#"
 space root {
     weight = 0.85
 }
 "#;
-        let err2 = parse_and_validate_lmnk(float_knob).unwrap_err();
+        let err2 = parse_and_validate_lmnk(float_literal).unwrap_err();
         assert_eq!(err2.kind, SpecErrorKind::LexError);
 
         let bad_digest = r#"

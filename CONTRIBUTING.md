@@ -2,7 +2,7 @@
 
 LiminiKa is a personal, experimental playground exploring domain-agnostic boundary control runtimes and local LLM steering. Code is dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** and documentation under **[CC BY 4.0](LICENSE-CC-BY-4.0)** so that anyone can freely explore, reuse, or take the ideas in their own direction.
 
-For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md) and [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md).
+For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md), [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md), and [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md).
 
 ## Fork-First Approach
 
@@ -26,7 +26,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
   - **Ambiguous origins** (code with unclear or missing license terms)
 - **Original or permissive only**: All submitted code must be original or sourced strictly from permissively licensed projects (MIT, Apache-2.0, BSD, ISC, Zlib).
-- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` and a copyleft keyword scan) in CI.
+- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across both root `deny.toml` and `eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
 
 ---
 
@@ -63,8 +63,10 @@ Normalizes text files to LF, repairs two-line file + SPDX headers on non-frozen 
 
 ```bash
 cargo fmt --all -- --check
-cargo deny check advisories bans licenses sources
+cargo deny --locked check advisories bans licenses sources
+cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
 cargo xtask --check --hotspots
+cargo xtask --check-copyleft
 cargo xtask --check-cpp
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings

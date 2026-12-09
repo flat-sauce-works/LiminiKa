@@ -16,9 +16,11 @@ use std::process::Command;
 
 use crate::cpp_check;
 use crate::envelope::{
-    BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, FIX_EXCLUDED_DIRS,
-    FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTS, HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
+    BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, EXCLUDED_DIR_PREFIXES,
+    FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTS, HASH_HEADER_NAMES,
+    SLASH_HEADER_EXTS,
 };
+use crate::scanner::is_excluded_dir_name;
 
 /// Execution mode for repository hygiene fixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,10 +59,8 @@ pub enum FileHygieneOutcome {
     SkippedBinaryOrNonUtf8,
 }
 
-fn is_excluded_dir_name(name: &str) -> bool {
-    FIX_EXCLUDED_DIRS.contains(&name)
-        || name.starts_with("build-")
-        || name.starts_with("cmake-build")
+fn is_fix_excluded_dir(name: &str) -> bool {
+    is_excluded_dir_name(name, FIX_EXCLUDED_DIRS, EXCLUDED_DIR_PREFIXES)
 }
 
 /// Returns `true` when `rel_posix` must never be modified by hygiene normalization.
@@ -84,7 +84,7 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if parts
         .iter()
         .take(parts.len().saturating_sub(1))
-        .any(|part| is_excluded_dir_name(part))
+        .any(|part| is_fix_excluded_dir(part))
     {
         return true;
     }
@@ -293,7 +293,7 @@ fn walk_fallback(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
         let path = entry.path();
         if path.is_dir() {
             let name = entry.file_name();
-            if name.to_str().is_some_and(is_excluded_dir_name) {
+            if name.to_str().is_some_and(is_fix_excluded_dir) {
                 continue;
             }
             walk_fallback(root, &path, out);
@@ -622,7 +622,7 @@ mod tests {
         assert!(should_skip_rel_path("pkg/out.lmnkp"));
         assert!(!should_skip_rel_path("examples/spec/demo.lmnk"));
         assert!(should_skip_rel_path("scripts/run.bat"));
-        assert!(should_skip_rel_path(".agent/skills/liminika-dev/SKILL.md"));
+        assert!(should_skip_rel_path(".agent/local_notes.md"));
         assert!(!should_skip_rel_path("xtask/src/fix.rs"));
         assert!(!should_skip_rel_path(".github/workflows/autofix.yml"));
         assert!(!should_skip_rel_path("CONTRIBUTING.md"));

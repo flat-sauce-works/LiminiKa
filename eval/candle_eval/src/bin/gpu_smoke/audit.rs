@@ -214,7 +214,7 @@ pub fn run_simhash_16slot_audit(
     artifact: &PrebakeArtifact,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
-    println!("[TASK 1] 3-Way SimHash Hyperplane Comparison & 16-Slot Audit (Phi-4-mini)");
+    println!("[AUDIT] 3-Way SimHash Hyperplane Comparison & 16-Slot Audit (Phi-4-mini)");
     println!("========================================================================");
 
     let dim = artifact.fingerprint.activation_dim as usize;
@@ -705,18 +705,18 @@ fn detect_phrase_repetitions(text: &str) -> Vec<String> {
     hits
 }
 
-/// Runs the deterministic greedy Turn 3A A/B/C (+ mild steering C2) controlled study on RTX 4070.
-pub fn run_turn3a_abc_study(
+/// Runs the deterministic greedy A/B/C (+ mild steering C2) controlled study on RTX 4070.
+pub fn run_deterministic_abc_study(
     model: &mut Phi4MiniGguf,
     tokenizer: &Tokenizer,
     artifact: &PrebakeArtifact,
     composed: &ComposedVector64,
     turn1_memory: &str,
-    turn3a_prompt: &str,
+    recall_prompt: &str,
     max_tokens: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n========================================================================");
-    println!("[TASK 3B] Turn 3A Deterministic Greedy A/B/C Controlled Study");
+    println!("[AB-STUDY] Deterministic Greedy A/B/C Controlled Study");
     println!("========================================================================");
 
     let geom = phi4_geometry();
@@ -728,8 +728,8 @@ pub fn run_turn3a_abc_study(
     let sys_raw = "Be concise (3 bullet points).";
     let sys_mem =
         format!("Be concise (3 bullet points). Verified prior session context: \"{turn1_memory}\"");
-    let chat_raw = format_phi4_chat(Some(sys_raw), turn3a_prompt);
-    let chat_mem = format_phi4_chat(Some(&sys_mem), turn3a_prompt);
+    let chat_raw = format_phi4_chat(Some(sys_raw), recall_prompt);
+    let chat_mem = format_phi4_chat(Some(&sys_mem), recall_prompt);
 
     let arm_a = model.generate_greedy(tokenizer, &chat_raw, None, 0, max_tokens)?;
     let arm_b = model.generate_greedy(tokenizer, &chat_mem, None, 0, max_tokens)?;

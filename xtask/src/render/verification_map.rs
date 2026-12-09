@@ -11,14 +11,7 @@ use crate::envelope::{
     CoverageState, EXTERNAL_TOOL_CONTRACTS, GLOBAL_IGNORE_ALLOWLIST, INVARIANT_OBLIGATIONS,
     VERIFICATION_MAP_REL_PATH, VerificationAnchor,
 };
-use crate::scanner::parse_workspace_version;
-
-fn read_workspace_version(repo_root: &Path) -> String {
-    fs::read_to_string(repo_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| parse_workspace_version(&text))
-        .unwrap_or_else(|| "unknown".to_string())
-}
+use crate::scanner::read_workspace_version;
 
 fn format_anchor_link(anchor: &VerificationAnchor) -> String {
     match *anchor {
@@ -117,8 +110,9 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
 
     for ob in INVARIANT_OBLIGATIONS {
         out.push_str(&format!(
-            "| `{}` | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+            "| `{}` `[{}]` | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
             ob.id,
+            ob.slug,
             ob.title,
             ob.cadence.label(),
             format_coverage_cell(ob.coverage.unit_integ),
@@ -143,8 +137,8 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "| `{}` | {} | {} | {} |\n",
-            ob.id, ob.scope, ob.failure_symptom, anchors_joined
+            "| `{}` `[{}]` | {} | {} | {} |\n",
+            ob.id, ob.slug, ob.scope, ob.failure_symptom, anchors_joined
         ));
     }
 

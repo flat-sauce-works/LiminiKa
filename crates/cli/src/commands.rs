@@ -23,7 +23,7 @@ use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
     SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
     default_host_bounds, default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp,
-    validate_local_output_path, verify_lmnkp,
+    validate_local_output_path, verify_lmnkp, write_lmnkp_file_atomic,
 };
 
 /// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
@@ -67,7 +67,8 @@ pub enum CliCommand {
         /// Optional path to a raw 32-byte Ed25519 verifying public key file.
         pubkey: Option<PathBuf>,
     },
-    /// Inspect a `.lmnk` blueprint and emit either SSOT Mermaid (`--mermaid`) or a space summary.
+    /// Inspect a `.lmnk` blueprint and emit either a write-only Mermaid graph (`--mermaid`) or a
+    /// space summary.
     Inspect {
         /// Path to the `.lmnk` blueprint file.
         input: PathBuf,
@@ -594,14 +595,7 @@ fn cmd_pack<W: Write>(
         hash,
         signing_key.as_ref(),
     )?;
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| CliError::Io(format!("cannot create '{}': {e}", parent.display())))?;
-    }
-    std::fs::write(output, &pkg_bytes)
-        .map_err(|e| CliError::Io(format!("cannot write '{}': {e}", output.display())))?;
+    write_lmnkp_file_atomic(output, &pkg_bytes)?;
 
     write_line(
         out,

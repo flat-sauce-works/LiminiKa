@@ -14,7 +14,7 @@
 //!   bit-exact non-interference from confidential or local-only activity.
 //! - **Local partition (`local_plane`)**: records all spaces for local-only observers and host
 //!   diagnostics while propagating monotonic upward `PolicyTag` and `RESTRICT_*` taint onto every
-//!   projected `PortObservation` (zero hardcoded zero-taint laundering).
+//!   projected `PortObservation` (never stripping or zeroing propagated taint).
 //! - Mermaid projection is strictly one-way (write-only view), honors [`TelemetryScope`], and
 //!   escapes every label through `escape_mermaid_label`.
 
@@ -206,7 +206,7 @@ impl SubtreeSummary {
     }
 }
 
-/// Fixed-size L1-friendly typed binary domain telemetry snapshot (machine-readable SSOT).
+/// Fixed-size L1-friendly typed binary domain telemetry snapshot (latched read-only view).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapTelemetrySnapshot {
     /// Last committed macro turn epoch (`t - 1` inside the prior-epoch latch).
@@ -877,8 +877,8 @@ impl MapTelemetryIndex {
         }
     }
 
-    /// Projects the prior-epoch (`t - 1`) latched SSOT for `scope` into a read-only, self-excluded
-    /// [`PortObservation`] for a `PORT_ROLE_TOPOLOGY_VIEW` port.
+    /// Projects the prior-epoch (`t - 1`) latched telemetry state for `scope` into a read-only,
+    /// self-excluded [`PortObservation`] for a `PORT_ROLE_TOPOLOGY_VIEW` port.
     ///
     /// Four-stage barrier:
     /// 1. Selects strictly the visibility partition authorized by `scope` (`PublicOnly` never
@@ -886,7 +886,7 @@ impl MapTelemetryIndex {
     /// 2. Reads strictly from the prior-epoch (`t - 1`) latch, never live turn `t`.
     /// 3. Excludes every entry belonging to `observer_id` (zero self-amplification).
     /// 4. Aggregates `PolicyTag` and `RESTRICT_*` monotonically across all contributing peers
-    ///    (zero hardcoded zero-taint laundering).
+    ///    (never stripping or zeroing propagated taint).
     #[must_use]
     pub fn project_topology_view_observation(
         &self,
@@ -927,7 +927,7 @@ pub fn render_static_domain_map_mermaid(atlas: &TopologyAtlas, filter: DomainMap
 /// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` and `scope` in `O(K)`.
 ///
 /// Under [`TelemetryScope::PublicOnly`], statically local-only or secret-tainted spaces and any
-/// edges touching them are omitted directly from the single SSOT.
+/// edges touching them are omitted when projecting from the structural [`TopologyAtlas`].
 #[must_use]
 pub fn render_static_domain_map_mermaid_scoped(
     atlas: &TopologyAtlas,
@@ -1075,12 +1075,14 @@ fn append_live_node_line(
         return;
     };
     let label = escape_mermaid_label(atlas.name(id).unwrap_or("space"));
-    let pulse = dynamic
-        .pulse(id)
-        .filter(|p| scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p));
+    let raw_pulse = dynamic.pulse(id);
+    let dynamic_redacted = scope == TelemetryScope::PublicOnly
+        && raw_pulse.is_some_and(|p| !is_pulse_public_eligible(p));
+    let pulse = if dynamic_redacted { None } else { raw_pulse };
 
     let status = match node.temporal_kind {
         TemporalKind::Timeless => String::from("TIMELESS"),
+        TemporalKind::Temporal if dynamic_redacted => String::from("TEMPORAL"),
         TemporalKind::Temporal => {
             let hdr = observer_index.header(id).copied().unwrap_or_default();
             if hdr.is_cold_birth() {

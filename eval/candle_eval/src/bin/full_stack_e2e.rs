@@ -49,8 +49,9 @@ use liminika_store::{
 
 use crate::fixtures::{
     CorpusFixture, LiveHostTelemetry, PartitionClass, PartitionProbe, RepulsionProbe,
-    active_kernel_input, calm_kernel_input, generate_phase4d_lmnk, load_gcso_corpus, load_ja_suite,
-    load_ood_probes, load_physics_probes, select_balanced_partition_probes, space_sig,
+    active_kernel_input, calm_kernel_input, generate_full_stack_lmnk, load_gcso_corpus,
+    load_ja_suite, load_ood_probes, load_physics_probes, select_balanced_partition_probes,
+    space_sig,
 };
 use crate::models::{
     LiveBackend, ModelKind, count_expected_hits, count_semantic_forbid_hits, delta_log_prob,
@@ -111,8 +112,7 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
         repo_root
             .join(".scratch")
             .join("bench")
-            .join("v0.8.0")
-            .join("phase4d")
+            .join("full_stack_e2e")
             .join(format!("work_{}", model.slug()))
     });
     Ok(CliConfig {
@@ -680,14 +680,14 @@ fn run_proof1_paired_accuracy(
     fs::create_dir_all(&key_dir)?;
     fs::create_dir_all(&pkg_dir)?;
 
-    let lmnk_src = generate_phase4d_lmnk();
-    let lmnk_path = bp_dir.join("phase4d_e2e.lmnk");
+    let lmnk_src = generate_full_stack_lmnk();
+    let lmnk_path = bp_dir.join("full_stack_e2e.lmnk");
     fs::write(&lmnk_path, &lmnk_src)?;
 
     let full_doc = parse_and_validate_lmnk(&lmnk_src)?;
     let full_bp = compile_spec_to_blueprint(
         &full_doc,
-        "phase4d_e2e.lmnk",
+        "full_stack_e2e.lmnk",
         default_host_bounds(),
         default_host_resonance(),
     )?;

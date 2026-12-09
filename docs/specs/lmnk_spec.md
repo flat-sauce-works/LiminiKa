@@ -126,7 +126,7 @@ Three canonical specifications live in [`examples/spec/`](../../examples/spec/):
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk --detach-local
 
-# 2. Emit SSOT Mermaid diagram or space summary
+# 2. Emit write-only Mermaid diagram from TopologyAtlas or space summary
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
 # 3. Generate Ed25519 keys, pack (BLAKE3 default, or --hash sha256), and verify

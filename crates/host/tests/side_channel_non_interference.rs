@@ -699,10 +699,18 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     let m_pub_live = rt
         .public_whole_view()
         .render_live_mermaid(DomainMapFilter::All);
+    assert!(
+        rt.public_whole_view().space_worldline(SpaceId(0)).is_none(),
+        "PublicOnly space_worldline must redact dynamically confidential turns"
+    );
     assert!(!m_pub_live.contains("secret_vault"));
     assert!(
         !m_pub_live.contains("T:"),
         "PublicOnly live Mermaid must not display tension badges from dynamic secret pulses"
+    );
+    assert!(
+        !m_pub_live.contains("e=") && !m_pub_live.contains("w=0x"),
+        "PublicOnly live Mermaid must not expose worldline epoch/window for dynamic secret turns: {m_pub_live}"
     );
 }
 
@@ -980,8 +988,10 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(pub_adv.space_worldline(SpaceId(2)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(0)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(2)), None);
-    // Dynamic secret turn on portable_peer (SpaceId(1)) must also be redacted from PublicOnly pulse.
+    // Dynamic secret turn on portable_peer (SpaceId(1)) must also be redacted from PublicOnly
+    // pulse and worldline views.
     assert_eq!(pub_adv.space_pulse(SpaceId(1)), None);
+    assert_eq!(pub_adv.space_worldline(SpaceId(1)), None);
     assert_eq!(
         pub_adv.space_pulse(SpaceId(0)),
         pub_ctrl.space_pulse(SpaceId(0))
@@ -1022,7 +1032,10 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         .find(|line| line.contains("S1[\"portable_peer"))
         .expect("portable_peer node present in PublicOnly Mermaid");
     assert!(
-        !peer_line.contains("T:") && !peer_line.contains("spr="),
-        "PublicOnly live Mermaid must redact tension/spread badges from dynamic secret pulse: {peer_line}"
+        !peer_line.contains("T:")
+            && !peer_line.contains("spr=")
+            && !peer_line.contains("e=")
+            && !peer_line.contains("w=0x"),
+        "PublicOnly live Mermaid must redact tension/spread/worldline badges from dynamic secret pulse: {peer_line}"
     );
 }

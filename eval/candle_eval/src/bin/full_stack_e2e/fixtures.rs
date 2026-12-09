@@ -234,12 +234,13 @@ pub fn select_balanced_partition_probes(
 /// Generates a structure-only `.lmnk` blueprint exercising:
 /// - Portable multi-space paging (`domain_en_primary`, `domain_ja_primary`, `aux_a..aux_d`)
 /// - External egress space (`egress_gateway`) isolated from the `local_only` secret vault
-/// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for border rejection & isolation.
-pub fn generate_phase4d_lmnk() -> String {
-    "// name: phase4d_e2e.lmnk\n\
+/// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for confinement rejection &
+///   isolation.
+pub fn generate_full_stack_lmnk() -> String {
+    "// name: full_stack_e2e.lmnk\n\
      // SPDX-License-Identifier: MIT OR Apache-2.0\n\
      \n\
-     space phase4d_hub {\n\
+     space eval_hub {\n\
          role = anchor\n\
          allow_bypass = true\n\
          allow_zoom = true\n\

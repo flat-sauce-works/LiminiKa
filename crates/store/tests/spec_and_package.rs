@@ -36,7 +36,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "liminika_phase4b_{label}_{}_{nanos}",
+        "liminika_store_pkg_{label}_{}_{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -275,16 +275,16 @@ space local_parent {
 }
 
 #[test]
-fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
+fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     let mut builder = LmnkPackageBuilder::new();
 
-    // Wall 1: `.lmnkl` extension hard-rejected (case-insensitive).
+    // Stage 1: `.lmnkl` extension hard-rejected (case-insensitive).
     assert!(matches!(
         builder.add_entry("state/private.LMNKL", b"anything".to_vec(), false),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
+    // Stage 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
     let sec = SectionInput {
         kind: SECTION_KIND_TRACE_BANK,
         flags: 0,
@@ -304,14 +304,14 @@ fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
+    // Stage 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
     let local_spec = b"space s { local_only = true }".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", local_spec, false),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
+    // Stage 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
     let ephemeral_spec = b"space s { restrict = ephemeral }".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", ephemeral_spec, false),
@@ -410,7 +410,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
 }
 
 #[test]
-fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
+fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     let portable_container = seal_container_sections(
         CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
         0x1122_3344,
@@ -451,7 +451,7 @@ fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
         .unwrap_err();
     assert!(
         matches!(err, LmnkPackageError::MalformedArchive(_)),
-        "expected Wall 2 to reject smuggled trailing bytes, got {err:?}"
+        "expected Stage 2 to reject smuggled trailing bytes, got {err:?}"
     );
 }
 

@@ -275,7 +275,7 @@ fn calm_kernel_input(query_sig: u32) -> KernelInput {
 }
 
 #[test]
-fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_wall() {
+fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_guard() {
     let tmp = fresh_temp_dir("32_spaces");
     let cache_dir = tmp.join("cache");
     fs::create_dir_all(&cache_dir).unwrap();
@@ -3040,6 +3040,187 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
     assert!(paged.llm_cache().is_resident(ExecutorSlotId(2)));
     assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
     assert_eq!(paged.public_whole_view().tightest_axis(), Some(axis0));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_slot_cache_is_warm()
+{
+    let tmp = fresh_temp_dir("cold_pager_warm_slot_cache");
+    let state_root = tmp.join("state");
+    let cache_root = tmp.join("cache");
+    fs::create_dir_all(&state_root).unwrap();
+    fs::create_dir_all(&cache_root).unwrap();
+
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let dim = geom.q_rot_len();
+    let fp = PrebakeFingerprint::new(0xC01D_CAFE_0001, &["cold_pager_model"], geom);
+    let probes: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+    let probe_refs: Vec<&str> = probes.iter().map(String::as_str).collect();
+    let per_layer: Vec<Vec<Vec<f32>>> = (0..geom.num_layers)
+        .map(|l| {
+            (0..probes.len())
+                .map(|i| {
+                    let mut v = vec![0.0_f32; dim];
+                    for (d, slot) in v.iter_mut().enumerate() {
+                        *slot = (((i * 11 + d * 5 + l * 3) % 19) as f32 - 9.0) * 0.01;
+                    }
+                    v[0] += 8.0 + (i as f32) * 0.25;
+                    v[1] += 2.0 + ((i % 3) as f32 - 1.0) * 0.8 + (l as f32) * 0.05;
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let cfg = BakeConfig {
+        cka_target_layers: 2,
+        prior_rank: 2,
+        steer_max_rad: 0.25,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        simhash_mode: SimHashMode::AlignedRademacher,
+    };
+    let art = bake_from_probes(&per_layer, &probe_refs, fp, geom, cfg).expect("bake");
+    let make_sp = |name: &str, state_rel: &str, slot: u32| SpaceBlueprint {
+        name: name.to_string(),
+        parent: None,
+        parent_port: 0,
+        role_flags: 0,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: false,
+        locality_sig_hint: 0,
+        domain_tag: 0,
+        topology: build_default_llm_topology(),
+        bound_specs: default_host_bounds(),
+        resonance: default_host_resonance(),
+        page_locator: PageLocator {
+            blueprint_rel: format!("{name}.lmnk"),
+            state_rel: Some(state_rel.to_string()),
+        },
+        executor_slot: Some(ExecutorSlotId(slot)),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+            10,
+        ))),
+    };
+    let bp = AtlasBlueprint {
+        spaces: vec![
+            make_sp("space_a", "space_a.lmnkl", 0),
+            make_sp("space_b", "space_b.lmnkl", 1),
+        ],
+        cross_links: Vec::new(),
+    };
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let store = liminika_store::LocalStateStore::new(
+        state_root,
+        liminika_host::PersistenceMode::Persistent,
+        liminika_store::IntegrityPolicy::RequireContentHash,
+    );
+    // PageManager holds only 1 resident space; LlmSlotCache holds 2 warm slots.
+    let domain_rt =
+        DomainRuntime::new(&bp, Box::new(store), 1, EvaporationUnitSec::new(10), origin)
+            .expect("domain runtime");
+    let mut llm_cache = LlmSlotCache::new(&cache_root, fp, SlotMatchConfig::default(), 2);
+    llm_cache
+        .write_shared_cache("caches/shared.lmnkc", &art)
+        .expect("write shared cache");
+    llm_cache
+        .register_slot(ExecutorSlotId(0), "caches/shared.lmnkc")
+        .expect("register slot 0");
+    llm_cache
+        .register_slot(ExecutorSlotId(1), "caches/shared.lmnkc")
+        .expect("register slot 1");
+
+    let mut paged = PagedLlmRuntime::new(domain_rt, llm_cache);
+    let dim = geom.q_rot_len();
+    let mut secret_q = vec![0.0_f32; dim];
+    for (i, x) in secret_q.iter_mut().enumerate() {
+        *x = if i % 8 == 3 { 12.0 } else { 0.05 };
+    }
+
+    // Turn 1: Sediment a secret fragment into SpaceId(0) (both PageManager + LlmSlotCache).
+    let t1 = paged
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "vault secret cold pager".to_string(),
+                pooled_q: secret_q.clone(),
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: true,
+                requests_egress: false,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect("turn 1");
+    assert!(t1.sedimented_hypothesis);
+    let _ = paged.flush_all().expect("flush");
+
+    // Evict SpaceId(0) from PageManager by stepping SpaceId(1) directly on DomainRuntime
+    // (simulating LlmBrokerDomain::restore_one or direct runtime step where LlmSlotCache stays
+    // warm for slot 0 while PageManager is cold for SpaceId(0)).
+    let mut calm_inp = KernelInput::empty();
+    calm_inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    calm_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    calm_inp.observations[0].confidence_q7 = 100;
+    let telemetry = CalmTelemetry;
+    let mut budget = StepBudget::new(1);
+    let _ = paged
+        .domain_runtime_mut()
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &calm_inp,
+                query_sig: 0x2222_3333,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("step space 1");
+    assert!(paged.domain_runtime().resident_state(SpaceId(0)).is_none());
+    assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
+
+    // 1. preview_surviving_banks MUST fall back to persisted state instead of returning None!
+    assert!(
+        paged
+            .domain_runtime()
+            .preview_surviving_banks(SpaceId(0), origin.saturating_add_sec(2))
+            .is_some(),
+        "preview_surviving_banks must consult persisted state when space is cold in PageManager"
+    );
+
+    // 2. After long absence (evaporation of all TraceBank/HorizonMap entries), process_llm_turn
+    //    must NOT fail-open recall the stale ShortTextMemory entry from warm LlmSlotCache.
+    let far_future = origin.saturating_add_sec(100_000);
+    let t2 = paged
+        .process_llm_turn(
+            SpaceId(0),
+            &LlmTurnInput {
+                prompt_text: "re-query long after evaporation".to_string(),
+                pooled_q: secret_q,
+                vram_load_q15: 4_096,
+                latency_load_q15: 4_096,
+                reads_secret: false,
+                requests_egress: false,
+                external_fault: false,
+            },
+            far_future,
+        )
+        .expect("turn 2");
+    assert!(
+        t2.recalled_memory.is_none(),
+        "evaporated ShortTextMemory entry must be rejected even when PageManager started cold"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

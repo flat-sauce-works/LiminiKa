@@ -1122,10 +1122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // =======================================================================
-    // 5. Step 2 Eval Probes (20 Probes: Raw OFF vs v0.8.0 Hybrid ON)
+    // 5. 20-Probe Grounding & Speed Comparison (Raw OFF vs Hybrid ON)
     // =======================================================================
-    println!("\n=== [STEP 2] 20-Probe Grounding & Speed Showdown (Raw OFF vs v0.8.0 Hybrid) ===");
-    for &(label, is_on) in &[("Raw Model (OFF)", false), ("v0.8.0 Hybrid (ON)", true)] {
+    println!("\n=== [EVAL] 20-Probe Grounding & Speed Comparison (Raw OFF vs Hybrid ON) ===");
+    for &(label, is_on) in &[("Raw Model (OFF)", false), ("Hybrid (ON)", true)] {
         corpus.reset_state();
         let mut hit = 0usize;
         let mut hit_tot = 0usize;

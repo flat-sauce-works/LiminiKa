@@ -109,6 +109,8 @@ pub enum VerificationAnchor {
 pub struct InvariantObligation {
     /// Stable short identifier (`INV-01`..`INV-20`).
     pub id: &'static str,
+    /// Stable short kebab-case ASCII slug for human readability alongside [`Self::id`].
+    pub slug: &'static str,
     /// Concise title of the invariant.
     pub title: &'static str,
     /// Owning layer or scope label.
@@ -127,6 +129,7 @@ pub struct InvariantObligation {
 pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-01",
+        slug: "dag-zero-dep",
         title: "Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity",
         scope: "Workspace",
         failure_symptom: concat!(
@@ -147,6 +150,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "dag",
                 file: "xtask/src/gates/dag.rs",
             },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/mod.rs",
+                fn_name: "workspace_crate_specs_have_unique_ids_and_valid_dag_references",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "hygiene-and-arch-check",
             },
@@ -157,6 +165,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-02",
+        slug: "permissive-no-copyleft",
         title: "Strict Permissive Licensing & Copyleft Prohibition",
         scope: "Supply Chain",
         failure_symptom: concat!(
@@ -177,6 +186,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "copyleft",
                 file: "xtask/src/gates/verification.rs",
             },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/verification.rs",
+                fn_name: "positive_control_copyleft_scanner_rejects_injected_non_permissive_keywords",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "license-ip-gate",
             },
@@ -184,6 +198,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-03",
+        slug: "frozen-archives",
         title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, tests/fixtures/)",
         scope: "Repository",
         failure_symptom: "Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/.",
@@ -207,6 +222,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-04",
+        slug: "no-std-zero-float-wasm",
         title: "#![no_std], Zero-Float, Zero-std::fs, and 5-Crate WASM Portability",
         scope: "Lv.0..=Lv.3 Core",
         failure_symptom: concat!(
@@ -227,6 +243,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "purity",
                 file: "xtask/src/gates/purity.rs",
             },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/mod.rs",
+                fn_name: "lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "rust-check-matrix",
             },
@@ -237,6 +258,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-05",
+        slug: "forbid-unsafe-ffi-miri",
         title: "9/10 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
@@ -267,6 +289,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-06",
+        slug: "wire-pod-zero-alloc",
         title: "Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path",
         scope: "Lv.0..=Lv.2 + FFI",
         failure_symptom: concat!(
@@ -307,6 +330,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-07",
+        slug: "lacuna-clearance-mint",
         title: "Lossless Lacuna Semilattice & Affine Clearance Mint Confinement",
         scope: "Lv.0..=Lv.1",
         failure_symptom: concat!(
@@ -341,6 +365,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-08",
+        slug: "taint-triad-confinement",
         title: "Three-Way Turn-Taint Triad & Monotonic Egress Confinement",
         scope: "Lv.1 + Host + FFI + LLM",
         failure_symptom: concat!(
@@ -381,6 +406,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-09",
+        slug: "public-non-interference",
         title: "PublicOnly Side-Channel Non-Interference (Telemetry, Warm-Pool, WholeView)",
         scope: "Lv.3 Host",
         failure_symptom: concat!(
@@ -421,6 +447,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-10",
+        slug: "paged-unpaged-parity",
         title: "Bit-Exact Paged vs Unpaged State & Worldline Parity (0.000000 Drift)",
         scope: "Host + Store + LLM",
         failure_symptom: concat!(
@@ -460,6 +487,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-11",
+        slug: "turn-rollback-atomicity",
         title: "Transactional Turn Rollback on Slot-Hook & Store I/O Faults",
         scope: "Lv.3 Host",
         failure_symptom: concat!(
@@ -495,6 +523,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-12",
+        slug: "worldline-clock-timeless",
         title: "Two-Axis Worldline Clocks, NTP Rollback Safety & Timeless Immutability",
         scope: "Lv.3 Host",
         failure_symptom: concat!(
@@ -530,6 +559,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-13",
+        slug: "broker-focus-quarantine",
         title: "Single-Broker Asymmetric Contention, Focus Floor & Bounded Quarantine",
         scope: "Host + LLM Adapter",
         failure_symptom: concat!(
@@ -570,6 +600,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-14",
+        slug: "lmnk-detach-idempotence",
         title: "Canonical .lmnk Detach-Local Idempotence & public_base_crc32 Invariance",
         scope: "Spec + Store + Fuzz",
         failure_symptom: concat!(
@@ -601,6 +632,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-15",
+        slug: "local-store-integrity",
         title: "Confined Local .lmnkl/.lmnkc Integrity, Symlink Rejection & Atomic Writes",
         scope: "Store + LLM + Fuzz",
         failure_symptom: concat!(
@@ -637,6 +669,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-16",
+        slug: "lmnkp-package-sealing",
         title: "Portable .lmnkp Three-Stage Rejection & Cryptographic Sealing",
         scope: "Store + CLI + Fuzz",
         failure_symptom: concat!(
@@ -655,7 +688,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::RustTest {
                 file: "crates/store/tests/spec_and_package.rs",
-                fn_name: "test_lmnkp_triple_hard_reject_and_path_guard_walls",
+                fn_name: "test_lmnkp_three_stage_hard_reject_and_path_guard",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -673,6 +706,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-17",
+        slug: "ffi-c-abi-parity",
         title: "14-Export C11/C++20 C-ABI (0x0000_0800) Rust Parity & UB Freedom",
         scope: "Lv.3 FFI + C/C++",
         failure_symptom: concat!(
@@ -710,6 +744,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-18",
+        slug: "adapter-feature-sidecar",
         title: "Adapter --no-default-features Isolation & .lmnkc-Free Sidecar Path",
         scope: "Adapter LLM",
         failure_symptom: concat!(
@@ -747,6 +782,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-19",
+        slug: "zero-vram-ram-dedup",
         title: "Zero-VRAM Space Scaling & Shared-Model RAM Deduplication",
         scope: "Host + LLM Adapter",
         failure_symptom: concat!(
@@ -781,6 +817,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-20",
+        slug: "envelope-self-integrity",
         title: "Verification Envelope Self-Integrity (Zero Unauthorized #[ignore] & Tool Contracts)",
         scope: "Envelope (xtask + CI)",
         failure_symptom: concat!(

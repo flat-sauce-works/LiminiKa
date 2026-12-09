@@ -16,7 +16,7 @@ This guide covers building LiminiKa locally, running `liminika-cli`, `cargo xtas
 
 ## 2. Workspace Layout & First Build
 
-The root workspace contains **10 crates** organized into three tiers (see [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md)):
+The root workspace contains **10 crates** organized into three tiers (see [`ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md) and [`VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md)):
 
 - **Core Runtime (`crates/`, 100% domain-agnostic, zero LLM code)**:
   - `crates/liminal` (`liminika-liminal`), `crates/kernel` (`liminika-kernel`), `crates/core` (`liminika-core`): `#![no_std]`, `0 unsafe`, `0 float`, `0 ext`, WASM.
@@ -27,7 +27,7 @@ The root workspace contains **10 crates** organized into three tiers (see [`docs
   - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0800` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
 - **Official Adapter (`adapters/`)**:
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core).
-- **Tooling**: `xtask/` (zero-dep architecture gate, hygiene fixer, C/C++ check, Mermaid map generator).
+- **Tooling**: `xtask/` (zero-dep Static Verification Envelope, hygiene fixer, copyleft & C/C++ checks, `ARCHITECTURE_MAP.md` & `VERIFICATION_MAP.md` renderers).
 
 ```bash
 # Run all workspace unit, integration, and doc tests
@@ -40,8 +40,9 @@ cargo rustc --locked -p liminika-liminal --no-default-features --lib --crate-typ
 cargo rustc --locked -p liminika-kernel --no-default-features --lib --crate-type rlib -- -D warnings
 cargo rustc --locked -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
 
-# Verify 10-crate DAG, purity gates, invariants ledger, and file hygiene
+# Verify 10-crate DAG, purity gates, verification envelope, copyleft scan, and file hygiene
 cargo xtask --check --hotspots
+cargo xtask --check-copyleft
 
 # One-command LF / SPDX / rustfmt / clang-format normalizer (read-only: `--fix --check`)
 cargo xtask --fix
@@ -51,10 +52,10 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`crates/cli`) validates `.lmnk` blueprints, renders SSOT Mermaid graphs, packs `.lmnkp` archives (BLAKE3 default or `--hash sha256`), generates Ed25519 keys, and verifies packages fail-closed:
+The `liminika` binary (`crates/cli`) validates `.lmnk` blueprints, renders write-only Mermaid graphs from `TopologyAtlas`, packs `.lmnkp` archives (BLAKE3 default or `--hash sha256`), generates Ed25519 keys, and verifies packages fail-closed:
 
 ```bash
-# Validate a .lmnk blueprint and render its SSOT Mermaid diagram
+# Validate a .lmnk blueprint and render its write-only Mermaid diagram
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 

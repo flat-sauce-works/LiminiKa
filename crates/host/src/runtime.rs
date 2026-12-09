@@ -20,6 +20,10 @@
 //! 5. **Prior-epoch (`t - 1`) self-cognition & affine `Clearance<Commit>`**: projects self-excluded
 //!    `t - 1` telemetry into `PORT_ROLE_TOPOLOGY_VIEW` ports and requires moving an affine
 //!    `Clearance<Commit, SeamMatchInfo>` for structural topology mutations.
+//! 6. **Single read-only observation gateway ([`DomainWholeView`])**: all external inspection of
+//!    pulses, worldlines, telemetry snapshots, pager residency, clocks, physical axis headroom,
+//!    and write-only Mermaid diagrams routes strictly through [`DomainRuntime::whole_view`] or
+//!    [`DomainRuntime::public_whole_view`].
 
 use std::fmt;
 use std::sync::Arc;
@@ -67,6 +71,12 @@ pub struct DomainStepRequest<'a> {
     /// Focal space identifier to step.
     pub focus_id: SpaceId,
     /// Base `Lv.1` kernel observation packet.
+    ///
+    /// Fail-closed scope contract: `base_input.scope` is forwarded verbatim to resonant `Temporal`
+    /// children during recursive unfolding so upper-port taint and `RESTRICT_*` assertions are
+    /// never silently truncated. If `base_input.scope.active_mask()` sets any port bit
+    /// `>= child.port_count`, `step_kernel` rejects the child fail-closed with `PULSE_FLAG_FAULT`
+    /// and zero clearances. `Timeless` children never unfold and are unaffected.
     pub base_input: &'a KernelInput,
     /// Query 4x8-bit locality signature for zero-unfold child resonance discovery.
     pub query_sig: u32,
@@ -425,14 +435,25 @@ impl DomainRuntime {
 
     /// Non-mutating preview of `id`'s surviving `TraceBank` and `HorizonMap` after applying the
     /// exact absence catch-up and active-turn evaporation ticks that `step_domain` will execute at
-    /// `now_unix_sec` (`None` when `id` is not currently resident in RAM).
+    /// `now_unix_sec`.
+    ///
+    /// Consults resident RAM state first and falls back read-only to persisted cold state
+    /// (`PersistenceMode::Persistent`) without mutating LRU residency (`None` only when `id` is
+    /// unknown, cold-born with no persisted snapshot, or unbacked in `PersistenceMode::Ephemeral`).
     #[must_use]
     pub fn preview_surviving_banks(
         &self,
         id: SpaceId,
         now_unix_sec: WallClockSec,
     ) -> Option<(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)> {
-        let res = self.pager.resident_state(id)?;
+        let persisted_fallback;
+        let res = match self.pager.resident_state(id) {
+            Some(r) => r,
+            None => {
+                persisted_fallback = self.pager.peek_persisted_state(id).ok().flatten()?;
+                &persisted_fallback
+            }
+        };
         let node = self.pager.atlas().node(id)?;
         let cold = self.pager.cold_spec(id)?;
         let mut trace_bank = res.trace_bank;
@@ -454,7 +475,11 @@ impl DomainRuntime {
                     LogicalEpoch::ZERO
                 }
             });
-            let parent_delta = self.observer_index.parent_delta_preview(id, parent_epoch);
+            let parent_delta = if self.observer_index.local_epoch(id) != LogicalEpoch::ZERO {
+                self.observer_index.parent_delta_preview(id, parent_epoch)
+            } else {
+                parent_epoch.map_or(0, |pe| pe.elapsed_since(res.meta.last_seen_parent_epoch))
+            };
             let absence_ticks = if cold.absence_mode.is_disabled() {
                 0
             } else {
