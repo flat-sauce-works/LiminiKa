@@ -302,6 +302,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "verification_envelope",
     "frozen_archive_integrity",
     "corrosion_and_docs",
+    "tree_audit",
+    "c_header_parity",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
@@ -605,6 +607,7 @@ pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = &[
     "revolutionary",
     "blazingly",
     "game-changing",
+    "magic",
     "magical",
     "unprecedented",
     "mind-blowing",
@@ -624,3 +627,116 @@ pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
 pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
 /// Isolated standalone manifests checked for toolchain and version parity with root `Cargo.toml`.
 pub const ISOLATED_MANIFEST_PATHS: &[&str] = &["eval/candle_eval/Cargo.toml", "fuzz/Cargo.toml"];
+
+/// Maximum permitted total byte size across all non-ignored repository files (`16 MiB`; baseline
+/// is ~3.6 MiB — catches accidental `target/`, dataset, or model weight `.gitignore` leaks).
+pub const MAX_REPO_TREE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum permitted byte size for any single non-ignored repository file (`512 KiB`; baseline max
+/// is ~135 KiB — catches stray binaries, logs, or unignored model shards).
+pub const MAX_REPO_SINGLE_FILE_BYTES: u64 = 512 * 1024;
+
+/// Exact basenames permitted anywhere in the non-ignored repository tree regardless of extension.
+pub const ALLOWED_REPO_EXACT_FILENAMES: &[&str] = &[
+    ".clang-format",
+    ".editorconfig",
+    ".gitattributes",
+    ".gitignore",
+    ".gitkeep",
+    "CMakeLists.txt",
+    "CITATION.cff",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
+    "LICENSE-MIT",
+    "deny.toml",
+];
+
+/// Lowercase file extensions explicitly permitted in the non-ignored repository tree.
+pub const ALLOWED_REPO_EXTENSIONS: &[&str] = &[
+    "c", "cff", "cmake", "cpp", "h", "hpp", "lmnk", "lock", "md", "py", "rs", "sh", "toml", "txt",
+    "yaml", "yml",
+];
+
+/// Lowercase dangerous, secret, temporary, container, or compiled artifact extensions strictly
+/// forbidden inside the non-ignored repository tree (checked across both final and compound
+/// segments such as `.lmnkl.corrupt`, `.tmp.1234`, or `.rs.bk`).
+pub const FORBIDDEN_REPO_EXTENSIONS: &[&str] = &[
+    "a",
+    "bak",
+    "bin",
+    "bk",
+    "ckpt",
+    "corrupt",
+    "crt",
+    "dll",
+    "dylib",
+    "exe",
+    "ggml",
+    "gguf",
+    "gz",
+    "key",
+    "lcov",
+    "lib",
+    "lmnkc",
+    "lmnkl",
+    "lmnkp",
+    "log",
+    "o",
+    "obj",
+    "onnx",
+    "p12",
+    "pdb",
+    "pem",
+    "pfx",
+    "profdata",
+    "profraw",
+    "pt",
+    "pth",
+    "pub",
+    "safetensors",
+    "so",
+    "swo",
+    "swp",
+    "tar",
+    "tmp",
+    "zip",
+];
+
+/// Exact set of permitted top-level entries (files and directories) in the non-ignored repository
+/// tree; checked bidirectionally so stray root artifacts and stale allowlist entries fail closed.
+pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
+    ".cargo",
+    ".clang-format",
+    ".editorconfig",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "AGENTS.md",
+    "CITATION.cff",
+    "CONTRIBUTING.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
+    "LICENSE-MIT",
+    "LICENSE.md",
+    "README.md",
+    "README_ja.md",
+    "adapters",
+    "crates",
+    "deny.toml",
+    "docs",
+    "eval",
+    "examples",
+    "ffi",
+    "fuzz",
+    "models",
+    "tests",
+    "xtask",
+];
+
+/// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents
+/// accidental creation of `fuzz/Cargo.lock` or stray lockfiles).
+pub const ALLOWED_REPO_LOCKFILES: &[&str] = &["Cargo.lock", "eval/candle_eval/Cargo.lock"];

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use crate::envelope::{ARCHITECTURE_MAP_REL_PATH, UnsafePolicy, WORKSPACE_CRATES, WorkspaceTier};
 use crate::scanner::{
@@ -14,7 +15,35 @@ use crate::scanner::{
     strip_cfg_test_tail, walk_rs_files,
 };
 
-/// Formats production LOC hotspot table across active workspace crates.
+fn collect_recent_git_churn(
+    repo_root: &Path,
+    commit_window: usize,
+) -> Option<BTreeMap<String, usize>> {
+    if !repo_root.join(".git").exists() {
+        return None;
+    }
+    let limit = format!("-n{commit_window}");
+    let output = Command::new("git")
+        .args(["log", &limit, "--name-only", "--pretty=format:"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let norm = trimmed.replace('\\', "/");
+            *counts.entry(norm).or_insert(0) += 1;
+        }
+    }
+    Some(counts)
+}
+
+/// Formats production LOC hotspot table across active workspace crates plus optional Git
+/// churn x LOC instability diagnostics (last 50 commits) when `.git` is available.
 pub fn format_hotspots(repo_root: &Path) -> String {
     let mut rows: Vec<(usize, String)> = Vec::new();
     for spec in WORKSPACE_CRATES {
@@ -41,6 +70,25 @@ pub fn format_hotspots(repo_root: &Path) -> String {
         out.push_str(&format!("  {loc:5}  {rel}\n"));
     }
     out.push_str(&format!("  {total:5}  TOTAL\n"));
+
+    if let Some(churn_map) = collect_recent_git_churn(repo_root, 50) {
+        let mut churn_rows: Vec<(usize, usize, usize, &str)> = rows
+            .iter()
+            .filter_map(|(loc, rel)| {
+                let commits = churn_map.get(rel).copied().unwrap_or(0);
+                (commits > 0).then_some((commits.saturating_mul(*loc), commits, *loc, rel.as_str()))
+            })
+            .collect();
+        churn_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(b.3)));
+        if !churn_rows.is_empty() {
+            out.push_str("\nTop Git Churn x Prod LOC hotspots (last 50 commits):\n");
+            for (score, commits, loc, rel) in churn_rows.iter().take(15) {
+                out.push_str(&format!(
+                    "  score={score:6}  commits={commits:2}  loc={loc:5}  {rel}\n"
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -169,10 +217,7 @@ fn format_mermaid_node(s: &CrateSummary) -> String {
     )
 }
 
-/// Dynamically renders a 2-tier Mermaid `flowchart TD` separating Core Runtime (`crates/`) from
-/// Official Adapters (`adapters/`) directly from live workspace manifests and production LOC.
-pub fn render_mermaid_workspace(repo_root: &Path) -> String {
-    let summaries = collect_crate_summaries(repo_root);
+fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
     let id_by_pkg: BTreeMap<&str, &str> = summaries
         .iter()
         .map(|s| (s.pkg_name.as_str(), s.node_id))
@@ -201,7 +246,7 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     {
         out.push_str(&format!("  {}\n", format_mermaid_node(s)));
     }
-    for s in &summaries {
+    for s in summaries {
         for dep in &s.internal_deps {
             if let Some(&target_id) = id_by_pkg.get(dep.as_str()) {
                 out.push_str(&format!("  {} --> {}\n", s.node_id, target_id));
@@ -211,11 +256,18 @@ pub fn render_mermaid_workspace(repo_root: &Path) -> String {
     out
 }
 
+/// Dynamically renders a 2-tier Mermaid `flowchart TD` separating Core Runtime (`crates/`) from
+/// Official Adapters (`adapters/`) directly from live workspace manifests and production LOC.
+pub fn render_mermaid_workspace(repo_root: &Path) -> String {
+    let summaries = collect_crate_summaries(repo_root);
+    render_mermaid_from_summaries(&summaries)
+}
+
 /// Renders the auto-generated `docs/architecture/ARCHITECTURE_MAP.md` Markdown report directly
 /// from live workspace manifests, source files, and `Cargo.lock`.
 pub fn render_architecture_map_md(repo_root: &Path) -> String {
     let summaries = collect_crate_summaries(repo_root);
-    let mermaid = render_mermaid_workspace(repo_root);
+    let mermaid = render_mermaid_from_summaries(&summaries);
     let total_loc: usize = summaries.iter().map(|s| s.prod_loc).sum();
     let version = read_workspace_version(repo_root);
 

@@ -74,7 +74,7 @@ Rust exports (`crates/ffi/src/{lib,kernel,compose,state_banks,container}.rs`) an
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
 | `lmnk_container_write` | `(const lmnk_container_write_params_t*, const lmnk_section_input_t*, size_t section_count, uint8_t* out_buf, size_t out_capacity, size_t* out_written) -> lmnk_status_t` | Encodes typed sections into a 64 B-aligned `LMNK` `0x0000_0700` container. On `LMNK_ERR_BUFFER_TOO_SMALL`, writes exact required byte length to `*out_written`. |
-| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies magic, version, flags, local-vs-portable isolation, 64 B alignment, namespaces, and all header/section CRC32s. |
+| `lmnk_container_verify` | `(const uint8_t* bytes, size_t byte_len, lmnk_container_verify_report_t* report_out) -> lmnk_status_t` | Exhaustively verifies format signature, version, flags, local-vs-portable isolation, 64 B alignment, namespaces, and all header/section CRC32s. |
 | `lmnk_container_find_section` | `(const uint8_t* bytes, size_t byte_len, uint16_t kind, lmnk_container_section_view_t* view_out) -> lmnk_status_t` | Verifies container and returns a zero-copy typed view (`payload_ptr` / `payload_len`) of section `kind`, or `LMNK_ERR_NOT_FOUND` if absent. |
 
 ---
@@ -154,7 +154,7 @@ All sizes and alignments below are enforced at compile time on both sides (`LMNK
 | `-8` | `LMNK_ERR_ALIGNMENT` | Pointer did not satisfy required alignment |
 | `-10` | `LMNK_ERR_CAPACITY_EXHAUSTED` | Fixed-capacity state bank saturated (e.g., all slots pinned) |
 | `-20` | `LMNK_ERR_NOT_FOUND` | Requested container section or entry absent |
-| `-50` | `LMNK_ERR_CONTAINER_CORRUPTED` | Container magic, alignment, span, reserved bytes, or CRC32 failed |
+| `-50` | `LMNK_ERR_CONTAINER_CORRUPTED` | Container format signature, alignment, span, reserved bytes, or CRC32 failed |
 | `-52` | `LMNK_ERR_TOPOLOGY_INVALID` | `SpaceTopology` failed structural, mask, or TCAM validation |
 | `-101` | `LMNK_ERR_EGRESS_BLOCKED` | Blocked by egress confinement rules |
 | `-102` | `LMNK_ERR_LOCAL_CONTAMINATION` | `CONTAINER_FLAG_LOCAL` contaminated a portable container |

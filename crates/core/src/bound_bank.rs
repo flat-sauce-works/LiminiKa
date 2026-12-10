@@ -52,7 +52,7 @@ impl BoundSummary {
     }
 
     /// Linearly scales ensemble width `max_k` (`1..=MAX_ENSEMBLE_K`) from `min_headroom_q7`
-    /// without magic thresholds.
+    /// without empirical threshold ladders.
     #[inline(always)]
     #[must_use]
     pub const fn scale_width(self, max_k: u8) -> u8 {

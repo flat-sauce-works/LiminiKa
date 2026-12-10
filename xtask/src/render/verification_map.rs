@@ -82,11 +82,13 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
            subgraph StaticEnvelope[\"Static Verification Envelope (xtask/src/envelope/)\"]\n\
              EnvData[\"envelope/{{workspace,policy,invariants}}.rs<br/>\
              ({total_obligations} invariants, {total_anchors} typed anchors)\"]\n\
-             Gates[\"gates/{{dag,purity,verification,corrosion}}.rs<br/>(Read-Only Checks + Positive Controls)\"]\n\
+             Gates[\"gates/{{dag,purity,verification,tree_audit,c_header_parity,\
+             unsafe_constitution,code_corrosion,doc_tone}}.rs<br/>\
+             (Read-Only Checks + Positive Controls)\"]\n\
              Render[\"render/{{architecture_map,verification_map}}.rs<br/>(Write-Only Sinks)\"]\n\
            end\n\
            subgraph DynamicEnvelope[\"Dynamic Verification Envelope (crates/host/tests/whole_view_dst.rs)\"]\n\
-             Dst[\"5 Deterministic Checks + ddmin Shrinker<br/>(0 ext deps, < 1 s CI)\"]\n\
+             Dst[\"6 Deterministic Checks + ddmin Shrinker<br/>(0 ext deps, < 1 s CI)\"]\n\
            end\n\
            subgraph ExternalTools[\"Complementary External Tools (CI Defense in Depth)\"]\n\
              Ext[\"cargo-deny, Miri, CMake/CTest, cargo-fuzz, lychee\"]\n\

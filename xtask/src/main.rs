@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod ci_local;
 mod cpp_check;
 mod envelope;
 mod fix;
@@ -19,6 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
 use crate::envelope::UNIX_CHECK_TARGET;
 use crate::fix::FixMode;
@@ -29,6 +31,13 @@ struct CliArgs {
     check_copyleft: bool,
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
+    ci_local: bool,
+    verify_diff: bool,
+    verify_diff_base: Option<String>,
+    full: bool,
+    skip_deny: bool,
+    cuda: bool,
+    dry_run: bool,
     fix: bool,
     hotspots: bool,
     mermaid_workspace: bool,
@@ -54,11 +63,17 @@ fn print_help() {
          Options:\n\
            --check              Verify active workspace crates & verification envelope (default).\n\
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
-           --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
+           --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
+           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--cuda`).\n\
+           --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
+           --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
+           --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
+           --cuda               Include CUDA Clippy on `eval/candle_eval` inside `--ci-local`.\n\
+           --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
-           --hotspots           Print active workspace production LOC per file.\n\
+           --hotspots           Print active workspace production LOC & Git churn hotspots.\n\
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
            --output <PATH>      Optional output path for `--mermaid-workspace` / `--verification-map`.\n\
@@ -68,7 +83,7 @@ fn print_help() {
 
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
-    let mut it = iter.into_iter();
+    let mut it = iter.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
@@ -82,6 +97,17 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                 ));
             }
             "--check-unix" => args.check_unix = true,
+            "--ci-local" => args.ci_local = true,
+            "--verify-diff" => {
+                args.verify_diff = true;
+                if it.peek().is_some_and(|next| !next.starts_with('-')) {
+                    args.verify_diff_base = it.next();
+                }
+            }
+            "--full" => args.full = true,
+            "--skip-deny" => args.skip_deny = true,
+            "--cuda" => args.cuda = true,
+            "--dry-run" => args.dry_run = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
             "--verification-map" => args.verification_map = true,
@@ -101,6 +127,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.fix
             || args.check_cpp.is_some()
             || args.check_unix
+            || args.ci_local
+            || args.verify_diff
             || args.hotspots
             || args.mermaid_workspace
             || args.verification_map)
@@ -205,6 +233,37 @@ fn main() -> ExitCode {
     let root = repo_root();
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
+
+    if args.ci_local {
+        let opts = CiLocalOptions {
+            full: args.full,
+            skip_deny: args.skip_deny,
+            cuda: args.cuda,
+        };
+        if let Err(err) = ci_local::run_ci_local(&root, opts) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.verify_diff {
+        if printed_any {
+            println!();
+        }
+        let opts = CiLocalOptions {
+            full: args.full,
+            skip_deny: args.skip_deny,
+            cuda: args.cuda,
+        };
+        if let Err(err) =
+            ci_local::run_verify_diff(&root, args.verify_diff_base.as_deref(), args.dry_run, opts)
+        {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
 
     if args.fix {
         let mode = if args.check {
@@ -404,6 +463,31 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         let copyleft = parse_args(vec!["--check-copyleft".to_string()]).unwrap();
         assert!(copyleft.check_copyleft);
         assert!(!copyleft.check);
+
+        let ci_local = parse_args(vec![
+            "--ci-local".to_string(),
+            "--full".to_string(),
+            "--skip-deny".to_string(),
+            "--cuda".to_string(),
+        ])
+        .unwrap();
+        assert!(ci_local.ci_local && ci_local.full && ci_local.skip_deny && ci_local.cuda);
+        assert!(!ci_local.check);
+
+        let vdiff = parse_args(vec![
+            "--verify-diff".to_string(),
+            "main".to_string(),
+            "--dry-run".to_string(),
+        ])
+        .unwrap();
+        assert!(vdiff.verify_diff && vdiff.dry_run);
+        assert_eq!(vdiff.verify_diff_base.as_deref(), Some("main"));
+        assert!(!vdiff.check);
+
+        let vdiff_no_ref =
+            parse_args(vec!["--verify-diff".to_string(), "--dry-run".to_string()]).unwrap();
+        assert!(vdiff_no_ref.verify_diff && vdiff_no_ref.dry_run);
+        assert!(vdiff_no_ref.verify_diff_base.is_none());
 
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }

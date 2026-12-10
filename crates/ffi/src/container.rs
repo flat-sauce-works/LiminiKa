@@ -215,9 +215,9 @@ pub unsafe extern "C" fn lmnk_container_write(
     })
 }
 
-/// Exhaustively verifies a `LMNK` `0x0000_0700` binary container buffer (magic, version, flags,
-/// `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces, and all header/section CRC32s) and
-/// populates `report_out` (`0 alloc`, `0 void*`).
+/// Exhaustively verifies a `LMNK` `0x0000_0700` binary container buffer (format signature, version,
+/// flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces, and all header/section CRC32s)
+/// and populates `report_out` (`0 alloc`, `0 void*`).
 ///
 /// # Safety
 /// `bytes` must reference `byte_len` readable bytes and `report_out` must be aligned, writable

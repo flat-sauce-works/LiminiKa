@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
-    HorizonEntry, HorizonMap, MAX_CONTAINER_BYTES, SECTION_KIND_BOUND_BANK,
+    HorizonEntry, HorizonMap, MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
     SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
     TraceBank, TraceSlot,
 };
@@ -29,7 +29,8 @@ use liminika_host::{
     StateStoreError, WallClockSec,
 };
 use liminika_kernel::{
-    CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, PhysicalBoundSpec, ResourceBound,
+    CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
+    PhysicalBoundSpec, ResourceBound,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag, Predicted,
@@ -44,8 +45,8 @@ use crate::path_guard::{
 };
 
 const HOST_META_BYTES: usize = 96;
-const KERNEL_STATE_BYTES: usize = 20;
-const TRACE_SLOT_BYTES: usize = 16;
+const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
+const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
 const HORIZON_RECORD_BYTES: usize = 30;
 

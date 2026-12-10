@@ -21,14 +21,14 @@ use std::fmt;
 use std::mem::size_of;
 
 use liminika_core::BoundBank;
-use liminika_liminal::{LogicalEpoch, Q7_UNIT};
+use liminika_liminal::{BOUND_BANK_MAX_AXES, LogicalEpoch, Q7_UNIT};
 
 use crate::atlas::SpaceId;
 use crate::clock::HoldTicks;
 use crate::observer_index::ObserverIndex;
 
-/// Maximum anonymous telemetry axes arbitrated by [`ResourceBroker`] (`8`, bit width of `u8`).
-pub const MAX_BROKER_AXES: usize = 8;
+/// Maximum anonymous telemetry axes arbitrated by [`ResourceBroker`] (`BOUND_BANK_MAX_AXES = 8`).
+pub const MAX_BROKER_AXES: usize = BOUND_BANK_MAX_AXES;
 
 /// Validated anonymous resource axis identifier (`0..8`).
 #[repr(transparent)]

@@ -18,7 +18,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use liminika_host::{PathGuardError, TopologyAtlas};
-use liminika_spec::parse_and_validate_lmnk;
+use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
     SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
@@ -27,7 +27,7 @@ use liminika_store::{
 };
 
 /// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
-const MAX_LMNK_READ_BYTES: u64 = 1024 * 1024;
+const MAX_LMNK_READ_BYTES: u64 = LMNK_SPEC_MAX_INPUT_BYTES as u64;
 
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]

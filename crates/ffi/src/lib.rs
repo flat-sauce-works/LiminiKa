@@ -22,9 +22,11 @@ use core::ffi::{CStr, c_char};
 use core::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use liminika_core::{CONTAINER_MAGIC, CONTAINER_VERSION_V07, ComposedVector64};
+use liminika_core::ComposedVector64;
 use liminika_kernel::{KernelState, SpaceTopology};
-use liminika_liminal::{BoundaryPulse, PortObservation};
+use liminika_liminal::{
+    BoundaryPulse, CONTAINER_SIGNATURE, CONTAINER_VERSION_V07, PortObservation,
+};
 
 /// 16-slot x 64-element signed vector composer FFI export.
 pub mod compose;
@@ -316,7 +318,7 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             struct_size: size_of::<LmnkAbiInfo>() as u32,
             abi_version_hex: LMNK_ABI_VERSION_HEX,
             capability_flags: compiled_capability_flags(),
-            container_magic: CONTAINER_MAGIC,
+            container_magic: CONTAINER_SIGNATURE,
             container_version_hex: CONTAINER_VERSION_V07,
             size_port_observation: size_of::<PortObservation>() as u32,
             size_boundary_pulse: size_of::<BoundaryPulse>() as u32,

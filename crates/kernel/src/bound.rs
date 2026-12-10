@@ -226,7 +226,7 @@ impl ResourceBound {
     }
 
     /// Proportionally scales ensemble width `max_k` (`1..=MAX_ENSEMBLE_K`) strictly from linear
-    /// Q0.7 headroom (`(headroom_q7 * cap) >> Q7_SHIFT`, clamped to `1..=cap`; zero magic ladders).
+    /// Q0.7 headroom (`(headroom_q7 * cap) >> Q7_SHIFT`, clamped to `1..=cap`; zero empirical ladders).
     #[inline(always)]
     #[must_use]
     pub const fn scale_width(self, max_k: u8) -> u8 {

@@ -26,7 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    ContainerError, ContainerHeader, ContainerView, SectionInput, compute_crc32_ieee,
+    CONTAINER_SIGNATURE_BYTES, ContainerError, ContainerHeader, ContainerView, MAX_CONTAINER_BYTES,
+    SectionInput, compute_crc32_ieee,
 };
 use liminika_host::{AtlasBlueprint, HOST_BOUND_AXES, TopologyAtlas, WallClockSec};
 use liminika_kernel::{PhysicalBoundSpec, ResonancePolicy};
@@ -47,8 +48,8 @@ use crate::spec_bridge::{
     SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
 };
 
-/// Hard upper byte limit (`64 MiB`) enforced for any `.lmnkp` package.
-pub const LMNKP_MAX_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Hard upper byte limit (`MAX_CONTAINER_BYTES = 64 MiB`) enforced for any `.lmnkp` package.
+pub const LMNKP_MAX_PACKAGE_BYTES: usize = MAX_CONTAINER_BYTES;
 
 /// Maximum number of entries allowed inside a `.lmnkp` package (`64`).
 pub const LMNKP_MAX_ENTRIES: usize = 64;
@@ -207,8 +208,8 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
 
 /// Enforces the **three-stage validation check** on every `.lmnkp` entry (both on pack and load):
 /// 1. Extension check: rejects any `.lmnkl` entry name (case-insensitive).
-/// 2. Binary flag check: inspects every entry bearing `"LMNK"` magic regardless of filename,
-///    rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
+/// 2. Binary flag check: inspects every entry bearing `"LMNK"` format signature regardless of
+///    filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
 /// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
 fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
@@ -219,7 +220,10 @@ fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), Lmn
         )));
     }
 
-    if payload.len() >= 4 && payload.get(0..4) == Some(b"LMNK".as_slice()) {
+    if payload.len() >= CONTAINER_SIGNATURE_BYTES.len()
+        && payload.get(0..CONTAINER_SIGNATURE_BYTES.len())
+            == Some(CONTAINER_SIGNATURE_BYTES.as_slice())
+    {
         if let Ok(hdr) = ContainerHeader::from_le_bytes(payload)
             && (hdr.container_flags & CONTAINER_FLAG_LOCAL) != 0
         {
@@ -242,7 +246,7 @@ fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), Lmn
             }
             Err(err) => {
                 return Err(LmnkPackageError::MalformedArchive(format!(
-                    "entry '{name}' has LMNK magic but failed container verification: {err:?}"
+                    "entry '{name}' has LMNK format signature but failed container verification: {err:?}"
                 )));
             }
         }

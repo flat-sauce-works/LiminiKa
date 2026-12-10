@@ -92,7 +92,7 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 - **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.bin` (64 B-aligned `PORTABLE_PACKAGE | IMMUTABLE` containers), `integrity.blake3` (default) or `integrity.sha256`, and optional `signature.ed25519`.
 - **Three-Stage Validation Check** (enforced on both packing and loading):
   1. **Extension check**: Rejects any `.lmnkl` entry name (case-insensitive).
-  2. **Binary flag check**: Inspects every entry beginning with `"LMNK"` magic regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
+  2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
   3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `local_only` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
 - **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyAtlas::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
 

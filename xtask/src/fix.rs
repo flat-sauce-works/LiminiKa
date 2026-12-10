@@ -9,7 +9,6 @@
 //! unchanged), preserving shebangs, never overwriting non-standard SPDX identifiers, and
 //! invoking `cargo fmt`, `rustfmt`, and `clang-format` in apply mode.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -20,7 +19,7 @@ use crate::envelope::{
     FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTRA_REL_PATHS, HASH_HEADER_EXTS,
     HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
 };
-use crate::scanner::is_excluded_dir_name;
+use crate::scanner::{RepoTree, is_excluded_dir_name};
 
 /// Execution mode for repository hygiene fixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,59 +255,12 @@ pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome
 }
 
 fn enumerate_repo_files(root: &Path) -> Vec<String> {
-    if let Ok(output) = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .output()
-        && output.status.success()
-    {
-        let mut set = BTreeSet::new();
-        for raw in output.stdout.split(|&b| b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            if let Ok(rel) = std::str::from_utf8(raw) {
-                let norm = rel.replace('\\', "/");
-                if !should_skip_rel_path(&norm) && root.join(&norm).is_file() {
-                    set.insert(norm);
-                }
-            }
-        }
-        return set.into_iter().collect();
-    }
-
-    let mut out = BTreeSet::new();
-    walk_fallback(root, root, &mut out);
-    out.into_iter().collect()
-}
-
-fn walk_fallback(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(is_fix_excluded_dir) {
-                continue;
-            }
-            walk_fallback(root, &path, out);
-        } else if path.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let norm = rel.to_string_lossy().replace('\\', "/");
-            if !should_skip_rel_path(&norm) {
-                out.insert(norm);
-            }
-        }
-    }
+    let tree = RepoTree::scan(root).unwrap_or_else(|_| RepoTree::scan_fallback(root));
+    tree.files
+        .into_iter()
+        .map(|f| f.rel)
+        .filter(|norm| !should_skip_rel_path(norm))
+        .collect()
 }
 
 /// Runs the pure-Rust LF + two-line file/SPDX hygiene pass in either apply or read-only check mode.

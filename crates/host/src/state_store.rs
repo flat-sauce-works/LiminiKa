@@ -14,7 +14,7 @@ use std::fmt;
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank};
 use liminika_kernel::KernelState;
-use liminika_liminal::{BoundaryPulse, LogicalEpoch};
+use liminika_liminal::{BoundaryPulse, HORIZON_MAP_CAPACITY, LogicalEpoch, TRACE_BANK_CAPACITY};
 
 use crate::clock::{AbsenceClockMode, EvaporationUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
@@ -26,11 +26,11 @@ pub const SECTION_HOST_META: u16 = 0x0100;
 /// Current `.lmnkl` host metadata schema version (`2`).
 pub const LMNKL_SCHEMA_VERSION: u32 = 2;
 
-/// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`16`).
-pub const HOST_TRACE_CAP: usize = 16;
+/// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`TRACE_BANK_CAPACITY = 16`).
+pub const HOST_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
 
-/// Default stack capacity of [`HorizonMap`] persisted inside `.lmnkl` (`16`).
-pub const HOST_HORIZON_CAP: usize = 16;
+/// Default stack capacity of [`HorizonMap`] persisted inside `.lmnkl` (`HORIZON_MAP_CAPACITY = 16`).
+pub const HOST_HORIZON_CAP: usize = HORIZON_MAP_CAPACITY;
 
 /// Upper cap on absence evaporation ticks applied on reload (`255`).
 pub const MAX_ABSENCE_TICKS: u32 = 255;

@@ -13,17 +13,16 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::envelope::{
     BINARY_OR_NON_LF_EXTS, CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS,
-    COPYLEFT_SCAN_EXCLUDED_PATHS, CoverageState, EXCLUDED_DIR_PREFIXES, EXTERNAL_TOOL_CONTRACTS,
-    ExternalToolContract, FIX_EXCLUDED_DIRS, GLOBAL_IGNORE_ALLOWLIST, IGNORE_SCAN_ROOTS,
-    INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry, InvariantObligation, REGISTERED_XTASK_GATE_IDS,
-    VerificationAnchor,
+    COPYLEFT_SCAN_EXCLUDED_PATHS, CoverageState, EXTERNAL_TOOL_CONTRACTS, ExternalToolContract,
+    GLOBAL_IGNORE_ALLOWLIST, IGNORE_SCAN_ROOTS, INVARIANT_OBLIGATIONS, IgnoredTestAllowEntry,
+    InvariantObligation, REGISTERED_XTASK_GATE_IDS, VerificationAnchor,
 };
 use crate::scanner::{
-    is_excluded_dir_name, line_number_at, parse_ci_job_blocks, read_ident, rel_posix, skip_ws,
+    RepoTree, line_number_at, parse_ci_job_blocks, read_ident, rel_posix, skip_ws,
     strip_comments_and_literals_preserve_tests, strip_hash_comments, walk_rs_files,
 };
 
@@ -46,44 +45,23 @@ pub fn scan_copyleft_keywords_in_text(text: &str, rel_path: &str) -> Vec<String>
     violations
 }
 
-fn walk_copyleft_candidates(repo_root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !is_excluded_dir_name(name, FIX_EXCLUDED_DIRS, EXCLUDED_DIR_PREFIXES) {
-                walk_copyleft_candidates(repo_root, &path, out);
-            }
+/// Scans all non-Markdown repository text files in `tree` (excluding declared policy SSOTs) for
+/// copyleft or non-permissive license keywords defined in [`COPYLEFT_FORBIDDEN_TOKENS`].
+pub fn check_copyleft_keywords_in_tree(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in &tree.files {
+        let rel = file.rel.as_str();
+        if COPYLEFT_SCAN_EXCLUDED_PATHS.contains(&rel) {
             continue;
         }
-        let rel = rel_posix(repo_root, &path);
-        if COPYLEFT_SCAN_EXCLUDED_PATHS.contains(&rel.as_str()) {
-            continue;
-        }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some((_, ext)) = rel.rsplit_once('.') {
             let lower = ext.to_ascii_lowercase();
             if lower == "md" || BINARY_OR_NON_LF_EXTS.contains(&lower.as_str()) {
                 continue;
             }
         }
-        out.push(path);
-    }
-}
-
-/// Scans all non-Markdown repository text files (excluding declared policy SSOTs) for copyleft or
-/// non-permissive license keywords defined in [`COPYLEFT_FORBIDDEN_TOKENS`].
-pub fn check_copyleft_keywords(repo_root: &Path) -> Vec<String> {
-    let mut files = Vec::new();
-    walk_copyleft_candidates(repo_root, repo_root, &mut files);
-    files.sort_by_key(|p| rel_posix(repo_root, p));
-
-    let mut violations = Vec::new();
-    for path in files {
-        let rel = rel_posix(repo_root, &path);
-        let bytes = match fs::read(&path) {
+        let full = repo_root.join(rel);
+        let bytes = match fs::read(&full) {
             Ok(b) => b,
             Err(e) => {
                 violations.push(format!("Copyleft gate: failed to read `{rel}`: {e}"));
@@ -96,9 +74,20 @@ pub fn check_copyleft_keywords(repo_root: &Path) -> Vec<String> {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        violations.extend(scan_copyleft_keywords_in_text(text, &rel));
+        violations.extend(scan_copyleft_keywords_in_text(text, rel));
     }
     violations
+}
+
+/// Scans all non-Markdown repository text files (driven by `.gitignore` [`RepoTree`]) for copyleft
+/// or non-permissive license keywords defined in [`COPYLEFT_FORBIDDEN_TOKENS`].
+pub fn check_copyleft_keywords(repo_root: &Path) -> Vec<String> {
+    match RepoTree::scan(repo_root) {
+        Ok(tree) => check_copyleft_keywords_in_tree(repo_root, &tree),
+        Err(e) => vec![format!(
+            "Copyleft gate: failed to scan repository tree: {e}"
+        )],
+    }
 }
 
 /// Extracts all outer attribute blocks `(start_byte, end_byte, compact_text)` from
@@ -662,10 +651,10 @@ pub fn check_invariant_obligations(
     violations
 }
 
-/// Runs all verification-envelope gates across the repository.
-pub fn run_verification_envelope_checks(repo_root: &Path) -> Vec<String> {
+/// Runs all verification-envelope gates across the repository using a shared [`RepoTree`].
+pub fn run_verification_envelope_checks(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
-    violations.extend(check_copyleft_keywords(repo_root));
+    violations.extend(check_copyleft_keywords_in_tree(repo_root, tree));
     violations.extend(check_global_ignore_allowlist(
         repo_root,
         GLOBAL_IGNORE_ALLOWLIST,

@@ -14,11 +14,48 @@
 /// Maximum number of ports in one flat space (exact bit width of a `u16` port mask).
 pub const MAX_PORTS: usize = 16;
 
+/// Maximum number of candidate routing lanes in one topology (exact bit width of `u8`).
+pub const MAX_LANES: usize = 8;
+
+/// Maximum simultaneous ensemble width (`4` lanes = half of `MAX_LANES`, exact cache packing).
+pub const MAX_ENSEMBLE_K: u8 = 4;
+
 /// Maximum number of 16-bit member-mask clauses evaluated in one batch (matches `u16` result).
 pub const MAX_POLICY_CLAUSES: usize = 16;
 
 /// Maximum number of 8-bit tag-union clauses evaluated in one batch (matches `u8` result).
 pub const MAX_TAG_CLAUSES: usize = 8;
+
+/// Sentinel lane index indicating no legal routing lane was selected (`u8::MAX = 0xFF`).
+pub const NO_LANE_SELECTED: u8 = 0xFF;
+
+/// Discrete safety invariant: minimum overlapping channel bits required for a seam coupling (`2`,
+/// preventing accidental 1-bit single-channel collisions).
+pub const MIN_OVERLAP_BITS: u8 = 2;
+
+/// All-bits-set 16-bit channel exposure mask (`0xFFFF`).
+pub const FULL_CHANNEL_MASK: u16 = 0xFFFF;
+
+/// All-bits-set 32-bit signature band participation mask (`0xFFFF_FFFF`).
+pub const FULL_SIG_MASK: u32 = 0xFFFF_FFFF;
+
+/// Fixed slot capacity of the standard `TraceBank` (`MAX_PORTS = 16` slots = `256` bytes).
+pub const TRACE_BANK_CAPACITY: usize = MAX_PORTS;
+
+/// Maximum number of anonymous physical telemetry axes (`8`, exact bit width of `u8` axis masks).
+pub const BOUND_BANK_MAX_AXES: usize = 8;
+
+/// Fixed slot capacity of the standard `HorizonMap` (`MAX_PORTS = 16` slots = `512` bytes).
+pub const HORIZON_MAP_CAPACITY: usize = MAX_PORTS;
+
+/// Byte width of a little-endian `u16` (`2`).
+pub const U16_BYTES: usize = 2;
+
+/// Byte width of a little-endian `u32` (`4`).
+pub const U32_BYTES: usize = 4;
+
+/// Byte width of a little-endian `u64` (`8`).
+pub const U64_BYTES: usize = 8;
 
 /// Unit scale (`1.0`) in unsigned Q0.7 fixed-point arithmetic (`2^7 = 128`).
 pub const Q7_UNIT: u8 = 128;
@@ -61,6 +98,117 @@ pub const SPACE_CLUSTER_BYTES: usize = 1024;
 /// Minimum common virtual-memory page granule (`4096` bytes); larger OS pages are multiples.
 pub const PAGE_GRANULE_BYTES: usize = 4096;
 
+/// Fixed element count per composed signed vector (`ATOMIC_FRAME_BYTES = 64` bytes of `i8`).
+pub const VECTOR_LEN: usize = ATOMIC_FRAME_BYTES;
+
+// ===================================================================
+// 2B. Generic 64B-Aligned Binary Container & C-ABI Wire Protocol SSOT
+// ===================================================================
+
+/// Four-byte ASCII binary container format signature (`b"LMNK"`).
+pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
+
+/// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
+pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
+
+/// Clean-slate `v0.7` generic container format version (`0x0000_0700`).
+pub const CONTAINER_VERSION_V07: u32 = 0x0000_0700;
+
+/// Fixed byte size of `ContainerHeader` (`ATOMIC_FRAME_BYTES = 64` bytes = 1 cache line).
+pub const CONTAINER_HEADER_BYTES: usize = ATOMIC_FRAME_BYTES;
+
+/// Byte span covered by `header_crc32` (`bytes 0..60` before trailing 4-byte CRC32).
+pub const CONTAINER_HEADER_CRC_SPAN: usize = CONTAINER_HEADER_BYTES - U32_BYTES;
+
+/// Fixed byte size of each `SectionEntry` (`ATOMIC_OBSERVATION_BYTES = 16` bytes, 4 per 64 B).
+pub const SECTION_ENTRY_BYTES: usize = ATOMIC_OBSERVATION_BYTES;
+
+/// Hard alignment boundary for container headers, section tables, and payloads (`64` bytes).
+pub const CONTAINER_ALIGN: usize = ATOMIC_FRAME_BYTES;
+
+/// Bitmask for 64-byte alignment rounding (`CONTAINER_ALIGN - 1 = 63`).
+pub const CONTAINER_ALIGN_MASK: usize = CONTAINER_ALIGN - 1;
+
+/// Maximum number of sections permitted in one container (`32`).
+pub const MAX_CONTAINER_SECTIONS: u16 = 32;
+
+/// Hard upper byte ceiling enforced fail-closed by container parsing (`64 MiB`).
+pub const MAX_CONTAINER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reserved tail bytes inside `ContainerHeader` (`20` bytes).
+pub const CONTAINER_RESERVED_LEN: usize = 20;
+
+/// Container flag bit `0`: generic runtime state snapshot (`0x01`).
+pub const CONTAINER_FLAG_SNAPSHOT: u32 = 1 << 0;
+
+/// Container flag bit `1`: compiled cache container (`0x02`).
+pub const CONTAINER_FLAG_COMPILED_CACHE: u32 = 1 << 1;
+
+/// Container flag bit `2`: portable package container (`0x04`).
+pub const CONTAINER_FLAG_PORTABLE_PACKAGE: u32 = 1 << 2;
+
+/// Container flag bit `3`: immutable base data container (`0x08`).
+pub const CONTAINER_FLAG_IMMUTABLE: u32 = 1 << 3;
+
+/// Container flag bit `4`: strictly local/private differential container (`0x10`).
+pub const CONTAINER_FLAG_LOCAL: u32 = 1 << 4;
+
+/// Bitmask of all defined `CONTAINER_FLAG_*` bits (`0x1F`).
+pub const CONTAINER_KNOWN_FLAGS: u32 = CONTAINER_FLAG_SNAPSHOT
+    | CONTAINER_FLAG_COMPILED_CACHE
+    | CONTAINER_FLAG_PORTABLE_PACKAGE
+    | CONTAINER_FLAG_IMMUTABLE
+    | CONTAINER_FLAG_LOCAL;
+
+/// Strict core section namespace upper bound (`0x0000..=0x00FF`).
+pub const SECTION_NS_STRICT_MAX: u16 = 0x00FF;
+
+/// Security section namespace lower bound (`0xFF00..=0xFFFF`).
+pub const SECTION_NS_SECURITY_MIN: u16 = 0xFF00;
+
+/// Canonical `v0.7` section ID `1`: serialized `TraceBank` state.
+pub const SECTION_KIND_TRACE_BANK: u16 = 1;
+
+/// Canonical `v0.7` section ID `2`: serialized `BoundBank` state.
+pub const SECTION_KIND_BOUND_BANK: u16 = 2;
+
+/// Canonical `v0.7` section ID `3`: serialized `HorizonMap` state.
+pub const SECTION_KIND_HORIZON_MAP: u16 = 3;
+
+/// Canonical `v0.7` section ID `4`: serialized `SpaceTopology` descriptor.
+pub const SECTION_KIND_TOPOLOGY: u16 = 4;
+
+/// Canonical `v0.7` section ID `5`: serialized 16x64 signed vector bank.
+pub const SECTION_KIND_VECTOR_BANK: u16 = 5;
+
+/// Canonical `v0.7` section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
+pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
+
+/// Reserved security section ID `0xFF01`: cryptographic content hash.
+pub const SECTION_KIND_CONTENT_HASH: u16 = 0xFF01;
+
+/// Reserved security section ID `0xFF02`: detached container signature.
+pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
+
+/// Reserved security section ID `0xFF03`: cryptographic BLAKE3 content hash (`32` bytes).
+pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF03;
+
+/// Major version of the LiminiKa `0x0000_0800` C-ABI (`0`).
+pub const ABI_VERSION_MAJOR: u32 = 0;
+
+/// Minor version of the LiminiKa `0x0000_0800` C-ABI (`8`).
+pub const ABI_VERSION_MINOR: u32 = 8;
+
+/// Patch version of the LiminiKa `0x0000_0800` C-ABI (`0`).
+pub const ABI_VERSION_PATCH: u32 = 0;
+
+/// Packed hexadecimal C-ABI version (`0x0000_0800`).
+pub const ABI_VERSION_HEX: u32 =
+    (ABI_VERSION_MAJOR << 16) | (ABI_VERSION_MINOR << 8) | ABI_VERSION_PATCH;
+
+/// Compatibility mask matching major and minor C-ABI version bytes (`0xFFFF_FF00`).
+pub const ABI_COMPAT_MASK: u32 = 0xFFFF_FF00;
+
 const _: () = {
     assert!(ATOMIC_FRAME_BYTES == ATOMIC_OBSERVATION_BYTES * NESTING_FANOUT);
     assert!(SPACE_WINDOW_BYTES == ATOMIC_FRAME_BYTES * NESTING_FANOUT);
@@ -69,8 +217,16 @@ const _: () = {
     assert!(SPACE_WINDOW_BYTES == MAX_PORTS * ATOMIC_OBSERVATION_BYTES);
     assert!(SPACE_CLUSTER_BYTES == MAX_PORTS * ATOMIC_FRAME_BYTES);
     assert!(MAX_PORTS == u16::BITS as usize);
+    assert!(MAX_LANES == u8::BITS as usize);
+    assert!(BOUND_BANK_MAX_AXES == u8::BITS as usize);
+    assert!(TRACE_BANK_CAPACITY == MAX_PORTS);
+    assert!(HORIZON_MAP_CAPACITY == MAX_PORTS);
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
+    assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
+    assert!(ABI_VERSION_HEX == 0x0000_0800);
+    assert!(CONTAINER_HEADER_BYTES == ATOMIC_FRAME_BYTES);
+    assert!(SECTION_ENTRY_BYTES == ATOMIC_OBSERVATION_BYTES);
     assert!(ATOMIC_OBSERVATION_BYTES.is_power_of_two());
     assert!(ATOMIC_FRAME_BYTES.is_power_of_two());
     assert!(SPACE_WINDOW_BYTES.is_power_of_two());

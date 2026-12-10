@@ -16,8 +16,10 @@ use liminika_kernel::{
     PhysicalBoundSpec, PortSpec, ResourceBound, SeamMatchInfo, SeamPolicy, SpaceTopology,
 };
 use liminika_liminal::{
-    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BoundaryPulse, MAX_PORTS, PolicyClause,
-    PortObservation, ScopeFrame, TagClause,
+    ABI_COMPAT_MASK, ABI_VERSION_HEX, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH,
+    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BOUND_BANK_MAX_AXES, BoundaryPulse,
+    HORIZON_MAP_CAPACITY, MAX_PORTS, PolicyClause, PortObservation, ScopeFrame,
+    TRACE_BANK_CAPACITY, TagClause,
 };
 
 // ===================================================================
@@ -25,19 +27,19 @@ use liminika_liminal::{
 // ===================================================================
 
 /// Major version of the LiminiKa `0x0000_0800` C-ABI.
-pub const LMNK_ABI_VERSION_MAJOR: u32 = 0;
+pub const LMNK_ABI_VERSION_MAJOR: u32 = ABI_VERSION_MAJOR;
 
 /// Minor version of the LiminiKa `0x0000_0800` C-ABI.
-pub const LMNK_ABI_VERSION_MINOR: u32 = 8;
+pub const LMNK_ABI_VERSION_MINOR: u32 = ABI_VERSION_MINOR;
 
 /// Patch version of the LiminiKa `0x0000_0800` C-ABI.
-pub const LMNK_ABI_VERSION_PATCH: u32 = 0;
+pub const LMNK_ABI_VERSION_PATCH: u32 = ABI_VERSION_PATCH;
 
 /// Packed hexadecimal ABI version (`0x0000_0800`).
-pub const LMNK_ABI_VERSION_HEX: u32 = 0x0000_0800;
+pub const LMNK_ABI_VERSION_HEX: u32 = ABI_VERSION_HEX;
 
 /// Compatibility mask matching major and minor ABI version bytes (`0xFFFF_FF00`).
-pub const LMNK_ABI_COMPAT_MASK: u32 = 0xFFFF_FF00;
+pub const LMNK_ABI_COMPAT_MASK: u32 = ABI_COMPAT_MASK;
 
 /// Capability bit `0`: portable scalar / SWAR baseline is always available.
 pub const LMNK_CAP_SWAR_BASELINE: u64 = 1 << 0;
@@ -97,7 +99,7 @@ pub const LMNK_ERR_CAPACITY_EXHAUSTED: LmnkStatus = -10;
 /// Requested section or entry was not present.
 pub const LMNK_ERR_NOT_FOUND: LmnkStatus = -20;
 
-/// Binary container failed magic, alignment, span, reserved-byte, or CRC32 verification.
+/// Binary container failed format signature, alignment, span, reserved-byte, or CRC32 check.
 pub const LMNK_ERR_CONTAINER_CORRUPTED: LmnkStatus = -50;
 
 /// `SpaceTopology` failed fail-closed structural, mask, flag, or TCAM clause validation.
@@ -117,13 +119,13 @@ pub const LMNK_ERR_STRUCT_SIZE: LmnkStatus = -110;
 // ===================================================================
 
 /// Fixed slot capacity of [`LmnkTraceBank`] (`16` slots = `256` bytes).
-pub const LMNK_TRACE_BANK_CAPACITY: usize = 16;
+pub const LMNK_TRACE_BANK_CAPACITY: usize = TRACE_BANK_CAPACITY;
 
 /// Fixed maximum axis capacity of [`LmnkBoundBank`] (`8` physical axes).
-pub const LMNK_BOUND_BANK_MAX_AXES: usize = 8;
+pub const LMNK_BOUND_BANK_MAX_AXES: usize = BOUND_BANK_MAX_AXES;
 
 /// Fixed slot capacity of [`LmnkHorizonMap`] (`16` entries = `512` bytes).
-pub const LMNK_HORIZON_MAP_CAPACITY: usize = 16;
+pub const LMNK_HORIZON_MAP_CAPACITY: usize = HORIZON_MAP_CAPACITY;
 
 /// `lmnk_trace_bank_step` operation `0`: zero-initialize all 16 trace slots.
 pub const LMNK_TRACE_OP_INIT: u32 = 0;
@@ -152,6 +154,9 @@ pub const LMNK_HORIZON_OP_RETAIN: u32 = 1;
 /// `lmnk_horizon_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
 pub const LMNK_HORIZON_OP_PROBE: u32 = 2;
 
+/// `lmnk_horizon_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
+pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
+
 /// Decision flag bit `0`: single pipeline exited via calm stationary early return (`0x01`).
 pub const LMNK_DECISION_FLAG_EARLY_CALM_RETURN: u8 = 1 << 0;
 
@@ -163,9 +168,6 @@ pub const LMNK_DECISION_FLAG_UNION_VETOED: u8 = 1 << 2;
 
 /// Decision flag bit `3`: winning single lane carried `LANE_FLAG_BYPASS_OK` (`0x08`).
 pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 3;
-
-/// `lmnk_horizon_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
-pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
 
 // ===================================================================
 // 4. Versioned Handshake, Kernel, Composer, State-Bank & Container PODs
@@ -181,7 +183,7 @@ pub struct LmnkAbiInfo {
     pub abi_version_hex: u32,
     /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags.
     pub capability_flags: u64,
-    /// Binary container magic (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian).
+    /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian).
     pub container_magic: u32,
     /// Binary container format version (`0x0000_0700`).
     pub container_version_hex: u32,
@@ -556,7 +558,7 @@ pub struct LmnkContainerWriteParams {
 pub struct LmnkContainerVerifyReport {
     /// Caller must initialize to `sizeof(lmnk_container_verify_report_t)` (`64`).
     pub struct_size: u32,
-    /// Validated container magic (`0x4B4E_4D4C`).
+    /// Validated container format signature (`0x4B4E_4D4C`).
     pub magic: u32,
     /// Validated container format version (`0x0000_0700`).
     pub version: u32,

@@ -9,29 +9,57 @@
 //! prohibition, global `#[ignore]` allowlist, external-tool CI contracts, and invariant anchor
 //! integrity. Strictly independent of [`crate::render`].
 
-mod corrosion;
+mod c_header_parity;
+mod code_corrosion;
 mod dag;
+mod doc_tone;
 mod purity;
+mod tree_audit;
+mod unsafe_constitution;
 mod verification;
 
 use std::path::Path;
 
-use self::corrosion::run_corrosion_and_constitution_checks;
+pub use self::c_header_parity::check_c_header_constant_parity;
+use self::code_corrosion::{
+    check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
+};
 use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
+use self::doc_tone::check_public_docs_terminology_and_tone;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
+use self::tree_audit::{
+    check_bidirectional_tree_envelope_parity, check_workspace_metadata_and_ci_parity,
+};
+use self::unsafe_constitution::check_unsafe_constitution;
 pub use self::verification::check_copyleft_keywords;
 use self::verification::run_verification_envelope_checks;
+use crate::scanner::RepoTree;
 
-/// Runs all read-only Static Verification Envelope gates across the workspace.
+/// Runs all read-only Static Verification Envelope gates across the workspace using a single
+/// shared `.gitignore`-driven [`RepoTree`] snapshot.
 pub fn run_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
+    let tree = match RepoTree::scan(repo_root) {
+        Ok(t) => t,
+        Err(e) => {
+            violations.push(format!("Tree scan gate: failed to scan repository: {e}"));
+            return violations;
+        }
+    };
+    violations.extend(check_bidirectional_tree_envelope_parity(repo_root, &tree));
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
     violations.extend(check_dependency_dag(repo_root));
     violations.extend(check_zero_fs_crates(repo_root));
     violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
     violations.extend(check_active_sources(repo_root));
-    violations.extend(run_verification_envelope_checks(repo_root));
-    violations.extend(run_corrosion_and_constitution_checks(repo_root));
+    violations.extend(run_verification_envelope_checks(repo_root, &tree));
+    violations.extend(check_frozen_archive_integrity(repo_root));
+    violations.extend(check_unsafe_constitution(repo_root));
+    violations.extend(check_isolated_crate_hygiene(repo_root));
+    violations.extend(check_long_term_corrosion(repo_root));
+    violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));
+    violations.extend(check_workspace_metadata_and_ci_parity(repo_root));
+    violations.extend(check_c_header_constant_parity(repo_root));
     violations
 }
 

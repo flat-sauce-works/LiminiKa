@@ -6,7 +6,7 @@
 //! [`encode_container`]).
 //!
 //! Preserves canonical `v0.7` security and framing invariants:
-//! - Magic `"LMNK"`, format version `0x0000_0700`, 64-byte header and section payload alignment
+//! - Format signature `"LMNK"`, version `0x0000_0700`, 64-byte header and section payload alignment
 //! - Checked integer arithmetic and bounds validation on every span
 //! - Duplicate section `kind` hard-reject
 //! - Strict namespace enforcement (`0x0000..=0x00FF` known core IDs, `0x0100..=0xFEFF` custom
@@ -23,16 +23,16 @@ use crate::invariants::{
     CONTAINER_ALIGN_MASK, CONTAINER_ERR_BUFFER_TOO_SMALL, CONTAINER_ERR_CORRUPTED,
     CONTAINER_ERR_INVALID_ARGUMENT, CONTAINER_ERR_LOCAL_CONTAMINATION,
     CONTAINER_ERR_VERSION_MISMATCH, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS, CONTAINER_MAGIC,
-    CONTAINER_RESERVED_LEN, CONTAINER_VERSION_V07, HDR_OFF_FLAGS, HDR_OFF_HEADER_CRC32,
-    HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_TABLE_OFFSET,
-    HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION,
-    MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH,
-    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY, SECTION_KIND_TRACE_BANK,
-    SECTION_KIND_VECTOR_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
-    U64_BYTES,
+    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
+    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_VERSION_V07, HDR_OFF_FLAGS,
+    HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT,
+    HDR_OFF_TABLE_OFFSET, HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE,
+    HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS,
+    SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST,
+    SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY,
+    SECTION_KIND_TRACE_BANK, SECTION_KIND_VECTOR_BANK, SECTION_NS_SECURITY_MIN,
+    SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
@@ -41,7 +41,7 @@ use crate::invariants::{
 pub enum ContainerError {
     /// Destination or source byte slice is too small.
     BufferTooSmall = CONTAINER_ERR_BUFFER_TOO_SMALL,
-    /// Invalid magic, alignment, span overlap/OOB, or CRC32 mismatch.
+    /// Invalid format signature, alignment, span overlap/OOB, or CRC32 mismatch.
     Corrupted = CONTAINER_ERR_CORRUPTED,
     /// Container format version does not match `CONTAINER_VERSION_V07`.
     VersionMismatch = CONTAINER_ERR_VERSION_MISMATCH,
@@ -55,7 +55,7 @@ pub enum ContainerError {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerHeader {
-    /// Format magic (`CONTAINER_MAGIC` = `"LMNK"`).
+    /// Format signature (`CONTAINER_SIGNATURE` = `"LMNK"` little-endian).
     pub magic: u32,
     /// Format version (`CONTAINER_VERSION_V07`).
     pub version: u32,
@@ -372,7 +372,7 @@ pub fn encode_container(
     }
 
     let mut hdr = ContainerHeader {
-        magic: CONTAINER_MAGIC,
+        magic: CONTAINER_SIGNATURE,
         version: CONTAINER_VERSION_V07,
         topology_crc32,
         container_flags,
@@ -394,7 +394,7 @@ pub fn encode_container(
 
 impl<'a> ContainerView<'a> {
     /// Parses and exhaustively validates a `.lmnk` container buffer fail-closed (`0 alloc`,
-    /// `0 unsafe`): verifies magic, version, flags, local-portable isolation, header CRC32,
+    /// `0 unsafe`): verifies format signature, version, flags, local-portable isolation, header CRC32,
     /// section alignment, monotonic non-overlapping spans, duplicate kinds, namespaces, and
     /// per-section payload CRC32.
     ///
@@ -406,7 +406,7 @@ impl<'a> ContainerView<'a> {
             return Err(ContainerError::BufferTooSmall);
         }
         let hdr = ContainerHeader::from_le_bytes(bytes)?;
-        if hdr.magic != CONTAINER_MAGIC {
+        if hdr.magic != CONTAINER_SIGNATURE {
             return Err(ContainerError::Corrupted);
         }
         if hdr.version != CONTAINER_VERSION_V07 {

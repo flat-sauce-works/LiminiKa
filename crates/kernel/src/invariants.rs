@@ -11,16 +11,13 @@
 #![deny(missing_docs)]
 
 use liminika_liminal::MAX_PORTS;
+pub use liminika_liminal::{
+    FULL_CHANNEL_MASK, FULL_SIG_MASK, MAX_ENSEMBLE_K, MAX_LANES, MIN_OVERLAP_BITS, NO_LANE_SELECTED,
+};
 
 // ===================================================================
 // 1. Structural Capacities & Discrete Safety Invariants
 // ===================================================================
-
-/// Maximum number of candidate routing lanes in one topology (exact bit width of `u8`).
-pub const MAX_LANES: usize = 8;
-
-/// Maximum simultaneous ensemble width (`4` lanes = half of `MAX_LANES`, exact cache packing).
-pub const MAX_ENSEMBLE_K: u8 = 4;
 
 /// Maximum extra synthesized or residual descriptors alongside the `MAX_PORTS` port slots (`4`).
 pub const MAX_AUX_SEAMS: usize = 4;
@@ -31,18 +28,11 @@ pub const MAX_SEAMS: usize = MAX_PORTS + MAX_AUX_SEAMS;
 /// Fixed stack capacity of recorded seam links resolved in one turn (`32`).
 pub const MAX_SEAM_LINKS: usize = 32;
 
-/// Sentinel lane index indicating no legal routing lane was selected (`u8::MAX = 0xFF`).
-pub const NO_LANE_SELECTED: u8 = 0xFF;
-
 /// Reserved synthetic domain identifier for an emitted residual energy trace (`0x00FF`).
 pub const RESIDUAL_DOMAIN_ID: u16 = 0x00FF;
 
 /// High-bit tag applied to synthesized `LatentEcho` descriptors so they never alias physical ports.
 pub const SYNTH_DOMAIN_BIT: u16 = 1 << 15;
-
-/// Discrete safety invariant: minimum overlapping channel bits required for a seam coupling (`2`,
-/// preventing accidental 1-bit single-channel collisions).
-pub const MIN_OVERLAP_BITS: u8 = 2;
 
 /// Number of 8-bit locality signature bands packed inside a 32-bit `locality_sig` (`4`).
 pub const SIG_BAND_COUNT: usize = 4;
@@ -85,12 +75,6 @@ pub const HALF_LIFE_SHIFT_MAX: u8 = 6;
 
 /// Halving count at which any Q0.7 value (`<= 128`) strictly reaches zero (`128 >> 8 == 0`).
 pub const HALVING_ZERO_CAP: u32 = 8;
-
-/// All-bits-set 16-bit channel exposure mask (`0xFFFF`).
-pub const FULL_CHANNEL_MASK: u16 = 0xFFFF;
-
-/// All-bits-set 32-bit signature band participation mask (`0xFFFF_FFFF`).
-pub const FULL_SIG_MASK: u32 = 0xFFFF_FFFF;
 
 // ===================================================================
 // 2. Topology, Port Role, Lane & Mode Flags

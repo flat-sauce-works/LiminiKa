@@ -214,11 +214,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::XtaskGate {
                 gate_id: "frozen_archive_integrity",
-                file: "xtask/src/gates/corrosion.rs",
+                file: "xtask/src/gates/code_corrosion.rs",
             },
             VerificationAnchor::RustTest {
-                file: "xtask/src/gates/corrosion.rs",
-                fn_name: "positive_and_negative_controls_for_frozen_sha256_and_metadata_gates",
+                file: "xtask/src/gates/code_corrosion.rs",
+                fn_name: "positive_and_negative_controls_for_frozen_sha256_vectors",
                 allow_ignored: false,
             },
             VerificationAnchor::CiJob {
@@ -737,6 +737,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             ci_static: CoverageState::Covered,
         },
         anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "c_header_parity",
+                file: "xtask/src/gates/c_header_parity.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/c_header_parity.rs",
+                fn_name: "live_c_header_matches_rust_wire_consts_1_to_1_and_catches_drift",
+                allow_ignored: false,
+            },
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
                 fn_name: "kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs",
@@ -866,6 +875,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "verification_envelope",
                 file: "xtask/src/gates/verification.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "tree_audit",
+                file: "xtask/src/gates/tree_audit.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/tree_audit.rs",
+                fn_name: "positive_and_negative_controls_for_tree_size_ext_git_and_root_audits",
+                allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "crates/host/tests/whole_view_dst.rs",

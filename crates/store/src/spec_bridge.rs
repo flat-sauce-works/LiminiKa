@@ -95,7 +95,7 @@ pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-/// Canonical domain-agnostic default resonance policy (`Strict` mode, zero magic floats).
+/// Canonical domain-agnostic default resonance policy (`Strict` mode, zero empirical floats).
 #[must_use]
 pub const fn default_host_resonance() -> ResonancePolicy {
     ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)

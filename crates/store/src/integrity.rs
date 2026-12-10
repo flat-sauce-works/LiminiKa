@@ -985,7 +985,7 @@ pub fn seal_container_sections_with_hash(
     }
     let timestamp_epoch_sec = timestamp.raw();
     let pseudo_header = ContainerHeader {
-        magic: liminika_core::CONTAINER_MAGIC,
+        magic: liminika_core::CONTAINER_SIGNATURE,
         version: liminika_core::CONTAINER_VERSION_V07,
         topology_crc32,
         container_flags,
@@ -1648,7 +1648,7 @@ mod tests {
             .collect();
 
         let hdr = ContainerHeader {
-            magic: liminika_core::CONTAINER_MAGIC,
+            magic: liminika_core::CONTAINER_SIGNATURE,
             version: liminika_core::CONTAINER_VERSION_V07,
             topology_crc32: 0x1234_ABCD,
             container_flags: CONTAINER_FLAG_SNAPSHOT,

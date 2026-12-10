@@ -189,7 +189,7 @@ fn calibrate_micro_thresholds(facts: &[CorpusAnchor], fallback_tau: f32) -> (f32
     }
 
     // Cross-fact leave-one-out token max-cosine distribution: calibrates `tau_tok` strictly from
-    // the model's own token geometry without hardcoded magic constants or lexical rules.
+    // the model's own token geometry without hardcoded empirical constants or lexical rules.
     let mut per_fact_loo: Vec<Vec<f32>> = Vec::with_capacity(facts.len());
     let mut all_loo = Vec::new();
     for (i, anchor) in facts.iter().enumerate() {
