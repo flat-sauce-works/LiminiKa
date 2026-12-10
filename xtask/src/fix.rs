@@ -17,8 +17,8 @@ use std::process::Command;
 use crate::cpp_check;
 use crate::envelope::{
     BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, EXCLUDED_DIR_PREFIXES,
-    FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTS, HASH_HEADER_NAMES,
-    SLASH_HEADER_EXTS,
+    FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTRA_REL_PATHS, HASH_HEADER_EXTS,
+    HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
 };
 use crate::scanner::is_excluded_dir_name;
 
@@ -107,6 +107,9 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
 /// Returns the mandatory two-line header comment prefix (`"//"` or `"#"`) for `rel_posix`,
 /// or `None` for files that do not carry code/config headers (such as Markdown or `.txt`).
 pub fn header_prefix_for_rel_path(rel_posix: &str) -> Option<&'static str> {
+    if HASH_HEADER_EXTRA_REL_PATHS.contains(&rel_posix) {
+        return Some("#");
+    }
     let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
     if HASH_HEADER_NAMES.contains(&file_name) {
         return Some("#");

@@ -204,7 +204,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         failure_symptom: "Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/.",
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
-            unit_integ: CoverageState::NotApplicable,
+            unit_integ: CoverageState::Covered,
             dst: CoverageState::NotApplicable,
             fuzz: CoverageState::NotApplicable,
             miri: CoverageState::NotApplicable,
@@ -212,6 +212,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             ci_static: CoverageState::Covered,
         },
         anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "frozen_archive_integrity",
+                file: "xtask/src/gates/corrosion.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/corrosion.rs",
+                fn_name: "positive_and_negative_controls_for_frozen_sha256_and_metadata_gates",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "license-ip-gate",
             },
@@ -223,7 +232,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-04",
         slug: "no-std-zero-float-wasm",
-        title: "#![no_std], Zero-Float, Zero-std::fs, and 6-Crate WASM Portability",
+        title: "`#![no_std]`, Zero-Float, Zero-std::fs, and 6-Crate WASM Portability",
         scope: "Lv.0..=Lv.3 + Projection",
         failure_symptom: concat!(
             "Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host/",
@@ -259,7 +268,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-05",
         slug: "forbid-unsafe-ffi-miri",
-        title: "10/11 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance",
+        title: "10/11 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
             "Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing ",

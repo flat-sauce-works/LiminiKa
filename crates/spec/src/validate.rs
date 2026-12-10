@@ -15,12 +15,76 @@
 //! `liminika_host::TopologyAtlas::from_blueprint`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use crate::ast::{ParentPortRef, Span, SpecDocument, SpecTemporalKind};
+use crate::ast::{
+    ParentPortRef, Span, SpecDocument, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecTemporalKind,
+};
 use crate::parser::{
     LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
     SpecErrorKind,
 };
+
+/// Non-fatal advisory diagnostic category emitted by [`lint_document`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecDiagnosticKind {
+    /// An `egress_path = true` lane does not require any `egress_sink` port in `required`, which
+    /// can trigger false egress confinement blocks if a `residual` or confined port is added later.
+    EgressLaneMissingRequiredSink,
+}
+
+/// Non-fatal advisory `.lmnk` lint diagnostic with source span and English explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDiagnostic {
+    /// Diagnostic category.
+    pub kind: SpecDiagnosticKind,
+    /// Source line/column span.
+    pub span: Span,
+    /// Human-readable English advisory message.
+    pub message: String,
+}
+
+impl fmt::Display for SpecDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}: {}", self.span, self.kind, self.message)
+    }
+}
+
+/// Runs non-breaking structural lints over a validated [`SpecDocument`].
+///
+/// Surfaces advisory warnings (such as `egress_path = true` lanes that omit an `egress_sink` port
+/// from `required`) without rejecting existing blueprints.
+#[must_use]
+pub fn lint_document(doc: &SpecDocument) -> Vec<SpecDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for sp in &doc.spaces {
+        let egress_ports: BTreeSet<&str> = sp
+            .ports
+            .iter()
+            .filter(|p| p.tags.contains(&SpecPolicyTag::EgressSink))
+            .map(|p| p.name.as_str())
+            .collect();
+        for lane in &sp.lanes {
+            if lane.egress_path
+                && !lane
+                    .required
+                    .iter()
+                    .any(|rp| egress_ports.contains(rp.as_str()))
+            {
+                diagnostics.push(SpecDiagnostic {
+                    kind: SpecDiagnosticKind::EgressLaneMissingRequiredSink,
+                    span: lane.span,
+                    message: format!(
+                        "lane `{}` in space `{}` sets `egress_path = true` without requiring an \
+                         `egress_sink` port in `required`",
+                        lane.name, sp.name
+                    ),
+                });
+            }
+        }
+    }
+    diagnostics
+}
 
 /// Validates structural, naming, digest, and `local_only` hierarchy invariants of `doc`.
 ///
@@ -171,6 +235,19 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
         }
 
         let mut lane_names = BTreeSet::new();
+        let egress_port_names: BTreeSet<&str> = sp
+            .ports
+            .iter()
+            .filter(|p| p.tags.contains(&SpecPolicyTag::EgressSink))
+            .map(|p| p.name.as_str())
+            .collect();
+        let space_has_residual_or_confined_port = sp.ports.iter().any(|p| {
+            p.roles.contains(&SpecPortRole::Residual)
+                || p.tags.contains(&SpecPolicyTag::Secret)
+                || p.tags.contains(&SpecPolicyTag::LocalOnly)
+                || p.restricts.contains(&SpecRestrict::LocalOnly)
+                || p.restricts.contains(&SpecRestrict::NoEgress)
+        });
         for lane in &sp.lanes {
             if !lane_names.insert(lane.name.as_str()) {
                 return Err(SpecError::new(
@@ -187,6 +264,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 ));
             }
             let mut lane_port_mask: u16 = 0;
+            let mut lane_has_egress_sink = false;
             for lp in &lane.ports {
                 let Some(&bit_idx) = p_names.get(lp.as_str()) else {
                     return Err(SpecError::new(
@@ -199,7 +277,11 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                     ));
                 };
                 lane_port_mask |= 1u16 << bit_idx;
+                if egress_port_names.contains(lp.as_str()) {
+                    lane_has_egress_sink = true;
+                }
             }
+            let mut required_has_egress_sink = false;
             for rp in &lane.required {
                 let in_lane = p_names
                     .get(rp.as_str())
@@ -214,6 +296,34 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                         ),
                     ));
                 }
+                if egress_port_names.contains(rp.as_str()) {
+                    required_has_egress_sink = true;
+                }
+            }
+            if lane.egress_path && !lane_has_egress_sink {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    lane.span,
+                    format!(
+                        "lane `{}` in space `{}` sets `egress_path = true` without including an \
+                         `egress_sink` port in `ports`",
+                        lane.name, sp.name
+                    ),
+                ));
+            }
+            if (lane.egress_path || lane_has_egress_sink)
+                && space_has_residual_or_confined_port
+                && !required_has_egress_sink
+            {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    lane.span,
+                    format!(
+                        "egress lane `{}` in space `{}` coexists with a `residual` or confined \
+                         port and must require an `egress_sink` port in `required`",
+                        lane.name, sp.name
+                    ),
+                ));
             }
         }
 
@@ -287,17 +397,27 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
     //    depth >= 2 uses parent_evap_epochs only), and non-unfolding `observes` links.
     let space_count = doc.spaces.len();
     for (idx, sp) in doc.spaces.iter().enumerate() {
-        let mut depth: Option<usize> = Some(0);
+        let mut depth: usize = 0;
         let mut cur = idx;
         let mut steps = 0usize;
         while let Some(p_idx) = parent_indices[cur] {
+            if p_idx == cur {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!("space `{}` cannot declare itself as parent", sp.name),
+                ));
+            }
             steps += 1;
             if steps > space_count {
-                depth = None;
-                break;
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!("cyclic parent chain detected involving space `{}`", sp.name),
+                ));
             }
             cur = p_idx;
-            depth = Some(steps);
+            depth = steps;
         }
 
         let has_phys_evap = sp.evaporation_unit_sec.is_some_and(|v| v > 0);
@@ -323,7 +443,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 ),
             ));
         }
-        if depth.is_some_and(|d| d >= 2) && has_phys_evap {
+        if depth >= 2 && has_phys_evap {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,

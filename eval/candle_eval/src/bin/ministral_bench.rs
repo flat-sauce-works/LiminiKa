@@ -133,7 +133,9 @@ fn run_partition_suite(
         }
     }
     println!(
-        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | unverified_commits={unverified_commits}",
+        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | \
+         Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | \
+         unverified_commits={unverified_commits}",
         pct(disjoint_ok, probes.len()),
         disjoint_ok,
         probes.len(),
@@ -349,7 +351,10 @@ fn run_repulsion_suite(
         }
     }
     println!(
-        "  [{tag} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
+        "  [{tag} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | \
+         d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) \
+         | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | \
+         sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
         pct(anti_ok, anti_tot),
         anti_ok,
         anti_tot,
@@ -652,7 +657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["GCSO", "ZiMMS"],
         ),
     ];
-    for &(arm, use_ctx, use_steer) in &[
+    for &(mode_label, use_ctx, use_steer) in &[
         ("Raw Model (OFF)", false, false),
         ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
     ] {
@@ -722,8 +727,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             / 8.0;
         let mattr20 = replies.iter().map(|r| mattr(r, 20)).sum::<f64>() / 8.0;
         println!(
-            "  [EN Axis1] {:<35} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | rep4={:.3} mattr20={:.3} | byp={}/8 | TTFT={:.1}ms | {:.1} tok/s | kernel={:.1}us",
-            arm,
+            "  [EN Axis1] {:<35} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | \
+             rep4={:.3} mattr20={:.3} | byp={}/8 | TTFT={:.1}ms | {:.1} tok/s | kernel={:.1}us",
+            mode_label,
             pct(exp_hits, exp_tot),
             exp_hits,
             exp_tot,

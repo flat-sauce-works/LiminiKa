@@ -281,6 +281,7 @@ impl VerifyingPublicKey {
         let parent_dir = parent_dir_for_save(path);
         if parent_dir != Path::new(".") {
             std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
+            reject_symlink_or_reparse_at(parent_dir, "<parent>")?;
         }
         write_public_key_atomic(parent_dir, path, label, &self.0)
     }
@@ -390,6 +391,7 @@ impl SigningKeyPair {
         let parent_dir = parent_dir_for_save(path);
         if parent_dir != Path::new(".") {
             std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
+            reject_symlink_or_reparse_at(parent_dir, "<parent>")?;
         }
         write_secret_seed_atomic(parent_dir, path, label, self.seed.as_slice())
     }
@@ -1044,6 +1046,7 @@ pub fn verify_container_integrity(
     let mut embedded_blake3: Option<[u8; CONTENT_HASH_BYTES]> = None;
     let mut embedded_signature: Option<[u8; SIGNATURE_BYTES]> = None;
 
+    let mut seen_security_section = false;
     for idx in 0..view.section_count() {
         let entry_off = CONTAINER_HEADER_BYTES + idx * SECTION_ENTRY_BYTES;
         let rec = bytes
@@ -1066,6 +1069,12 @@ pub fn verify_container_integrity(
         let end = start.checked_add(len).ok_or(ContainerError::Corrupted)?;
         let payload = bytes.get(start..end).ok_or(ContainerError::Corrupted)?;
         if kind == SECTION_KIND_CONTENT_HASH {
+            if flags != 0 {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "non-zero flags 0x{flags:04X} on security section 0xFF01"
+                )));
+            }
+            seen_security_section = true;
             let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {CONTENT_HASH_BYTES} bytes for 0xFF01, got {}",
@@ -1074,6 +1083,12 @@ pub fn verify_container_integrity(
             })?;
             embedded_sha256 = Some(arr);
         } else if kind == SECTION_KIND_BLAKE3_DIGEST {
+            if flags != 0 {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "non-zero flags 0x{flags:04X} on security section 0xFF03"
+                )));
+            }
+            seen_security_section = true;
             let arr: [u8; CONTENT_HASH_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {CONTENT_HASH_BYTES} bytes for 0xFF03, got {}",
@@ -1082,6 +1097,12 @@ pub fn verify_container_integrity(
             })?;
             embedded_blake3 = Some(arr);
         } else if kind == SECTION_KIND_SIGNATURE {
+            if flags != 0 {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "non-zero flags 0x{flags:04X} on security section 0xFF02"
+                )));
+            }
+            seen_security_section = true;
             let arr: [u8; SIGNATURE_BYTES] = payload.try_into().map_err(|_| {
                 IntegrityError::MalformedPayload(format!(
                     "expected {SIGNATURE_BYTES} bytes for 0xFF02, got {}",
@@ -1090,6 +1111,11 @@ pub fn verify_container_integrity(
             })?;
             embedded_signature = Some(arr);
         } else {
+            if seen_security_section {
+                return Err(IntegrityError::MalformedPayload(format!(
+                    "non-security section 0x{kind:04X} placed after security section"
+                )));
+            }
             non_security.push(SectionInput {
                 kind,
                 flags,
@@ -1174,6 +1200,13 @@ pub fn verify_archive_entries_integrity(
                 ))
             })?;
             embedded_signature = Some(arr);
+        } else if name.eq_ignore_ascii_case(ARCHIVE_ENTRY_SHA256)
+            || name.eq_ignore_ascii_case(ARCHIVE_ENTRY_BLAKE3)
+            || name.eq_ignore_ascii_case(ARCHIVE_ENTRY_SIGNATURE)
+        {
+            return Err(IntegrityError::MalformedPayload(format!(
+                "non-canonical casing for reserved integrity entry '{name}'"
+            )));
         }
     }
 

@@ -65,27 +65,34 @@ pub unsafe extern "C" fn lmnk_container_write(
         if out_capacity > (isize::MAX as usize) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-
         let out_addr = out_buf.addr();
         let written_addr = out_written.addr();
         let written_size = size_of::<usize>();
         let params_addr = params.addr();
-        let params_size = size_of::<LmnkContainerWriteParams>();
+        let params_size_full = size_of::<LmnkContainerWriteParams>();
         if ptr_util::ranges_overlap(out_addr, out_capacity, written_addr, written_size)
-            || ptr_util::ranges_overlap(out_addr, out_capacity, params_addr, params_size)
-            || ptr_util::ranges_overlap(written_addr, written_size, params_addr, params_size)
+            || ptr_util::ranges_overlap(out_addr, out_capacity, params_addr, params_size_full)
+            || ptr_util::ranges_overlap(written_addr, written_size, params_addr, params_size_full)
         {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkContainerWriteParams` so undersized caller structs
+        // fail closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if let Err(code) = validate_struct_size::<LmnkContainerWriteParams>(params_size) {
+            return code;
+        }
 
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness from mutable outputs
+        // verified above.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkContainerWriteParams>(p.struct_size) {
-            return code;
-        }
         if p.reserved != 0 || section_count > (MAX_CONTAINER_SECTIONS as usize) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
@@ -237,13 +244,8 @@ pub unsafe extern "C" fn lmnk_container_verify(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: `read_slice` validates non-null, alignment, and length bounds.
-        let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        // SAFETY: Non-null, alignment, and disjointness from `bytes` verified above; reads only
-        // the leading `struct_size` member initialized by caller.
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` initialized by caller.
         let report_size = match unsafe { ptr_util::read_leading_struct_size(report_out) } {
             Ok(v) => v,
             Err(code) => return code,
@@ -251,6 +253,11 @@ pub unsafe extern "C" fn lmnk_container_verify(
         if let Err(code) = validate_struct_size::<LmnkContainerVerifyReport>(report_size) {
             return code;
         }
+        // SAFETY: Non-null, alignment, disjointness, and length bounds verified above.
+        let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
 
         let view = match ContainerView::parse(slice) {
             Ok(v) => v,
@@ -314,13 +321,8 @@ pub unsafe extern "C" fn lmnk_container_find_section(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: `read_slice` validates non-null, alignment, and length bounds.
-        let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        // SAFETY: Non-null, alignment, and disjointness from `bytes` verified above; reads only
-        // the leading `struct_size` member initialized by caller.
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` initialized by caller.
         let view_size = match unsafe { ptr_util::read_leading_struct_size(view_out) } {
             Ok(v) => v,
             Err(code) => return code,
@@ -328,6 +330,11 @@ pub unsafe extern "C" fn lmnk_container_find_section(
         if let Err(code) = validate_struct_size::<LmnkContainerSectionView>(view_size) {
             return code;
         }
+        // SAFETY: Non-null, alignment, disjointness, and length bounds verified above.
+        let slice = match unsafe { ptr_util::read_slice(bytes, byte_len) } {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
 
         let view = match ContainerView::parse(slice) {
             Ok(v) => v,

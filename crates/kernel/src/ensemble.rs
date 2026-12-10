@@ -8,8 +8,9 @@
 #![deny(missing_docs)]
 
 use liminika_liminal::{
-    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, PolicyEvalReport,
-    PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, eval_policy_masked, restrict_blocks_egress,
+    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
+    PolicyEvalReport, PolicyTag, Q7_MAX, Q7_UNIT, ScopeFrame, eval_policy_masked,
+    restrict_blocks_egress,
 };
 
 use crate::invariants::{
@@ -111,6 +112,10 @@ pub struct EnsembleSelection {
     pub bypass_ok: bool,
     /// `true` when an individually legal lane was rejected by union TCAM or cross-lane egress.
     pub union_vetoed: bool,
+    /// Union of `PolicyClause` bitmasks violated across any solo-vetoed or union-vetoed lanes.
+    pub dropped_clause_mask: u16,
+    /// Union of `TagClause` bitmasks violated across any solo-vetoed or union-vetoed lanes.
+    pub dropped_tag_violation_mask: u8,
     /// Multi-lane ensemble divergence spread in Q0.7 (`0` when `ensemble_k <= 1`, else
     /// `min(127, 128 - w_primary)`).
     pub ensemble_spread_q7: u8,
@@ -137,6 +142,8 @@ impl EnsembleSelection {
             policy_report: PolicyEvalReport::unverified(),
             bypass_ok: false,
             union_vetoed: false,
+            dropped_clause_mask: 0,
+            dropped_tag_violation_mask: 0,
             ensemble_spread_q7: 0,
         }
     }
@@ -159,7 +166,7 @@ pub const fn violates_egress_confinement(
     while w != 0 {
         let i = w.trailing_zeros() as usize;
         w &= w - 1;
-        if restrict_blocks_egress(eff_restricts[i]) {
+        if restrict_blocks_egress(eff_restricts[i]) || eff_tags[i].has_any(POLICY_TAG_LOCAL_ONLY) {
             wiring_blocks = true;
         }
         if eff_tags[i].has_any(POLICY_TAG_EGRESS_SINK) {
@@ -167,6 +174,16 @@ pub const fn violates_egress_confinement(
         }
     }
     let scope_blocks = scope.blocks_write_egress(eff_restricts, eff_tags);
+    if scope_blocks {
+        let mut sw = scope.write_mask;
+        while sw != 0 {
+            let i = sw.trailing_zeros() as usize;
+            sw &= sw - 1;
+            if eff_tags[i].has_any(POLICY_TAG_EGRESS_SINK) {
+                egress_ports |= 1u16 << i;
+            }
+        }
+    }
     let blocked = (wiring_blocks && egress_ports != 0) || scope_blocks;
     (blocked, if blocked { egress_ports } else { 0 })
 }
@@ -449,6 +466,8 @@ pub const fn select_safe_ensemble(
             sel.candidate_mask |= lane.port_mask;
             sel.drop_res.dropped_mask |= lane.port_mask;
             sel.drop_res.egress_blocked_mask |= solo_egress_mask;
+            sel.dropped_clause_mask |= solo_rep.clause_violation_mask();
+            sel.dropped_tag_violation_mask |= solo_rep.tag_violation_mask();
             if sel.ensemble_k == 0 {
                 last_report = solo_rep;
             }
@@ -483,6 +502,8 @@ pub const fn select_safe_ensemble(
             sel.union_vetoed = true;
             sel.drop_res.dropped_mask |= lane.port_mask;
             sel.drop_res.egress_blocked_mask |= union_egress_mask;
+            sel.dropped_clause_mask |= union_rep.clause_violation_mask();
+            sel.dropped_tag_violation_mask |= union_rep.tag_violation_mask();
             step += 1;
             continue;
         }

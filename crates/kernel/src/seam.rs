@@ -177,7 +177,8 @@ const fn confine_predicted(tags: PolicyTag, restrict_mask: u8) -> (PolicyTag, u8
 
 #[inline(always)]
 const fn has_egress_conflict(info: SeamMatchInfo) -> bool {
-    restrict_blocks_egress(info.combined_restrict)
+    (restrict_blocks_egress(info.combined_restrict)
+        || info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY))
         && info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK)
 }
 

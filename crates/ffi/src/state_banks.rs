@@ -98,24 +98,30 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
-        let p = match unsafe { ptr_util::read_ref(params) } {
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkTraceBankStepParams` so undersized caller structs
+        // fail closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
+        if let Err(code) = validate_struct_size::<LmnkTraceBankStepParams>(params_size) {
+            return code;
+        }
         // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
         // `struct_size` initialized by caller.
         let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-
-        if let Err(code) = validate_struct_size::<LmnkTraceBankStepParams>(p.struct_size) {
-            return code;
-        }
         if let Err(code) = validate_struct_size::<LmnkTraceBankStepResult>(res_size) {
             return code;
         }
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
+        let p = match unsafe { ptr_util::read_ref(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
         if p.reserved != [0; 5] {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
@@ -152,13 +158,6 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
             };
         }
 
-        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
-        // initialized `LmnkTraceBank`.
-        let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-
         match p.op {
             LMNK_TRACE_OP_DEPOSIT => {
                 if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
@@ -167,6 +166,12 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
+                // SAFETY: Non-null, alignment, disjointness, and valid DEPOSIT arguments verified
+                // above; DEPOSIT requires an initialized `LmnkTraceBank`.
+                let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 let mut bank = match load_trace_bank(bank_pod) {
                     Ok(b) => b,
                     Err(code) => return code,
@@ -193,6 +198,12 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 if p.threshold_q7 > Q7_MAX || p.emit_cost_q7 > Q7_MAX {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
+                // SAFETY: Non-null, alignment, disjointness, and valid RECALL arguments verified
+                // above; RECALL requires an initialized `LmnkTraceBank`.
+                let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 let mut bank = match load_trace_bank(bank_pod) {
                     Ok(b) => b,
                     Err(code) => return code,
@@ -219,6 +230,12 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
+                // SAFETY: Non-null, alignment, disjointness, and valid EVAPORATE arguments
+                // verified above; EVAPORATE requires an initialized `LmnkTraceBank`.
+                let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 let mut bank = match load_trace_bank(bank_pod) {
                     Ok(b) => b,
                     Err(code) => return code,
@@ -369,15 +386,21 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkBoundBankObserveParams` so undersized caller structs
+        // fail closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if let Err(code) = validate_struct_size::<LmnkBoundBankObserveParams>(params_size) {
+            return code;
+        }
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-
-        if let Err(code) = validate_struct_size::<LmnkBoundBankObserveParams>(p.struct_size) {
-            return code;
-        }
         if p.reserved != [0; 3] || p.reserved_tail != [0; 3] {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
@@ -568,24 +591,30 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
-        let p = match unsafe { ptr_util::read_ref(params) } {
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkHorizonMapStepParams` so undersized caller structs
+        // fail closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
+        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepParams>(params_size) {
+            return code;
+        }
         // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
         // `struct_size` initialized by caller.
         let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepParams>(p.struct_size) {
-            return code;
-        }
         if let Err(code) = validate_struct_size::<LmnkHorizonMapStepResult>(res_size) {
             return code;
         }
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
+        let p = match unsafe { ptr_util::read_ref(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
         if p.reserved != [0; 3] {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
@@ -619,13 +648,6 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
             };
         }
 
-        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
-        // initialized `LmnkHorizonMap`.
-        let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-
         match p.op {
             LMNK_HORIZON_OP_RETAIN => {
                 if p.face.polarity != SEAM_POLARITY_PREDICTED
@@ -635,6 +657,12 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 }
                 let Some(pred) = CutFace::<Predicted>::from_raw_verified(p.face) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
+                };
+                // SAFETY: Non-null, alignment, disjointness, and valid RETAIN arguments verified
+                // above; RETAIN requires an initialized `LmnkHorizonMap`.
+                let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
                 };
                 let mut map = match load_horizon_map(map_pod) {
                     Ok(m) => m,
@@ -676,6 +704,12 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 ) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
+                // SAFETY: Non-null, alignment, disjointness, and valid PROBE arguments verified
+                // above; PROBE requires an initialized `LmnkHorizonMap`.
+                let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 let mut map = match load_horizon_map(map_pod) {
                     Ok(m) => m,
                     Err(code) => return code,
@@ -693,6 +727,12 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
+                // SAFETY: Non-null, alignment, disjointness, and valid DECAY arguments verified
+                // above; DECAY requires an initialized `LmnkHorizonMap`.
+                let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
+                    Ok(v) => v,
+                    Err(code) => return code,
+                };
                 let mut map = match load_horizon_map(map_pod) {
                     Ok(m) => m,
                     Err(code) => return code,

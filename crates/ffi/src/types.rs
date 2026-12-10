@@ -613,31 +613,47 @@ pub struct LmnkContainerSectionView {
 // ===================================================================
 
 const _: () = {
-    // Re-exported Lv.0..Lv.2 wire structs.
+    // Re-exported Lv.0..Lv.2 wire structs (all 23 size + align assertions).
     assert!(size_of::<PolicyClause>() == 4);
+    assert!(align_of::<PolicyClause>() == 2);
     assert!(size_of::<TagClause>() == 2);
+    assert!(align_of::<TagClause>() == 1);
     assert!(size_of::<ScopeFrame>() == 8);
+    assert!(align_of::<ScopeFrame>() == 2);
     assert!(size_of::<PortObservation>() == ATOMIC_OBSERVATION_BYTES);
     assert!(align_of::<PortObservation>() == 4);
     assert!(size_of::<BoundaryPulse>() == ATOMIC_FRAME_BYTES);
     assert!(align_of::<BoundaryPulse>() == ATOMIC_FRAME_BYTES);
     assert!(size_of::<PortSpec>() == 4);
+    assert!(align_of::<PortSpec>() == 1);
     assert!(size_of::<LaneSpec>() == 8);
+    assert!(align_of::<LaneSpec>() == 2);
     assert!(size_of::<SpaceTopology>() == 216);
+    assert!(align_of::<SpaceTopology>() == 2);
     assert!(size_of::<PhysicalBoundSpec>() == 8);
+    assert!(align_of::<PhysicalBoundSpec>() == 2);
     assert!(size_of::<ResourceBound>() == 8);
+    assert!(align_of::<ResourceBound>() == 2);
     assert!(size_of::<EnergyTrace>() == 4);
+    assert!(align_of::<EnergyTrace>() == 1);
     assert!(size_of::<KernelState>() == 20);
+    assert!(align_of::<KernelState>() == 4);
     assert!(size_of::<ContactLens>() == 16);
     assert!(align_of::<ContactLens>() == 4);
     assert!(size_of::<SeamPolicy>() == 16);
+    assert!(align_of::<SeamPolicy>() == 1);
     assert!(size_of::<CutShape>() == 8);
+    assert!(align_of::<CutShape>() == 2);
     assert!(size_of::<CutFaceRaw>() == 20);
+    assert!(align_of::<CutFaceRaw>() == 4);
     assert!(size_of::<SeamMatchInfo>() == 16);
+    assert!(align_of::<SeamMatchInfo>() == 4);
     assert!(size_of::<ComposedVector64>() == 192);
     assert!(align_of::<ComposedVector64>() == 64);
     assert!(size_of::<TraceSlot>() == 16);
+    assert!(align_of::<TraceSlot>() == 4);
     assert!(size_of::<BoundSummary>() == 8);
+    assert!(align_of::<BoundSummary>() == 1);
     assert!(size_of::<ContainerHeader>() == 64);
     assert!(align_of::<ContainerHeader>() == 64);
     assert!(size_of::<SectionEntry>() == 16);
@@ -745,14 +761,16 @@ const _: () = {
     assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 48);
     assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 50);
 
-    // Pointer-carrying transient descriptors: exact zero-padding check across pointer widths.
+    // Pointer-carrying transient descriptors: exact zero-padding and alignment across pointer widths.
     assert!(size_of::<LmnkSectionInput>() == size_of::<*const u8>() + size_of::<usize>() + 8);
+    assert!(align_of::<LmnkSectionInput>() == align_of::<*const u8>());
     assert!(offset_of!(LmnkSectionInput, payload_len) == size_of::<*const u8>());
     assert!(offset_of!(LmnkSectionInput, kind) == size_of::<*const u8>() + size_of::<usize>());
 
     assert!(
         size_of::<LmnkContainerSectionView>() == 24 + size_of::<*const u8>() + size_of::<usize>()
     );
+    assert!(align_of::<LmnkContainerSectionView>() == align_of::<*const u8>());
     assert!(offset_of!(LmnkContainerSectionView, payload_ptr) == 24);
     assert!(offset_of!(LmnkContainerSectionView, payload_len) == 24 + size_of::<*const u8>());
 };

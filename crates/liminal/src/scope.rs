@@ -16,7 +16,7 @@ use crate::invariants::{
     PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
     PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT,
     PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_SEAM_ACTIVE,
-    PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    PULSE_FLAG_TIMELESS_DOMAIN, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
@@ -100,6 +100,9 @@ impl ScopeFrame {
         while i < MAX_PORTS {
             if ((self.read_mask >> i) & 1) != 0 {
                 read_taint = propagate_upward(read_taint, port_restricts[i]);
+                if port_tags[i].has_any(POLICY_TAG_LOCAL_ONLY) {
+                    read_taint |= RESTRICT_LOCAL_ONLY;
+                }
             }
             if ((self.write_mask >> i) & 1) != 0 {
                 write_tags |= port_tags[i].raw();
@@ -206,8 +209,9 @@ impl PortObservation {
         emitted_tags: PolicyTag,
         age_epochs: AgeEpochs,
     ) -> Self {
-        let has_fault = pulse.is_fault();
-        let is_observed = (pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0;
+        let has_fault = pulse.is_fault() || !pulse.validate_invariants();
+        let is_observed =
+            ((pulse.pulse_flags & PULSE_FLAG_OBSERVED) != 0) || pulse.lacuna().observed();
         let lacuna_code = if has_fault {
             LACUNA_CODE_UNDEFINED
         } else if is_observed {
@@ -215,7 +219,8 @@ impl PortObservation {
         } else {
             LACUNA_CODE_UNOBSERVED
         };
-        let propagated_tags = emitted_tags.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK;
+        let propagated_tags =
+            (emitted_tags.raw() | pulse.active_tag_mask) & CROSS_SPACE_PROPAGATED_TAG_MASK;
         let local_taint = if (propagated_tags & POLICY_TAG_LOCAL_ONLY) != 0 {
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS
         } else {
@@ -240,20 +245,40 @@ impl PortObservation {
         if (pulse.pulse_flags & PULSE_FLAG_ENSEMBLE_SPLIT) != 0 {
             obs_flags |= PORT_OBS_FLAG_ENSEMBLE_SPLIT;
         }
+        let pressure_q15 = if pulse.pressure_q15 > Q15_UNIT {
+            Q15_UNIT
+        } else {
+            pulse.pressure_q15
+        };
+        let conflict_q7 = if pulse.conflict_q7 > Q7_MAX {
+            Q7_MAX
+        } else {
+            pulse.conflict_q7
+        };
+        let deficit_q7 = if pulse.deficit_q7 > Q7_UNIT {
+            Q7_UNIT
+        } else {
+            pulse.deficit_q7
+        };
+        let confidence_q7 = if is_observed && !has_fault {
+            if pulse.confidence_q7 > Q7_UNIT {
+                Q7_UNIT
+            } else {
+                pulse.confidence_q7
+            }
+        } else {
+            0
+        };
         Self {
             locality_sig: pulse.locality_sig,
-            pressure_q15: pulse.pressure_q15,
+            pressure_q15,
             source_epoch_low16: pulse.epoch_id.low16(),
             lacuna_code,
             policy_tag: propagated_tags,
             restrict_mask: propagate_upward(pulse.taint_restrict_mask, local_taint),
-            conflict_q7: pulse.conflict_q7,
-            deficit_q7: pulse.deficit_q7,
-            confidence_q7: if is_observed && !has_fault {
-                pulse.confidence_q7
-            } else {
-                0
-            },
+            conflict_q7,
+            deficit_q7,
+            confidence_q7,
             obs_flags,
             age_epochs,
         }
@@ -349,5 +374,39 @@ mod tests {
         assert!(fault.is_fault());
         assert_eq!(fault.confidence_q7, 0);
         assert_eq!(fault.restrict_mask & RESTRICT_PINNED, 0);
+    }
+
+    #[test]
+    fn cross_space_folding_propagates_pulse_active_tags_and_rejects_invalid_pulses() {
+        // Hazard tags present on `pulse.active_tag_mask` must propagate even when `emitted_tags` is NONE.
+        let mut pulse = BoundaryPulse::zeroed();
+        pulse.pulse_flags = PULSE_FLAG_OBSERVED;
+        pulse.active_tag_mask = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY | POLICY_TAG_PINNED_GUARD;
+        pulse.confidence_q7 = 64;
+        let obs =
+            PortObservation::from_cross_space_pulse(&pulse, PolicyTag::NONE, AgeEpochs::new(1));
+        assert_eq!(obs.lacuna(), Lacuna::Exterior);
+        assert_eq!(obs.policy_tag, POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY);
+        assert_eq!(obs.restrict_mask, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+
+        // Corrupted pulse (invalid numeric bound or reserved flag) must fail closed as fault.
+        let mut bad_pulse = BoundaryPulse::zeroed();
+        bad_pulse.pulse_flags = PULSE_FLAG_OBSERVED | (1 << 13);
+        bad_pulse.pressure_q15 = Q15_UNIT + 1;
+        bad_pulse.confidence_q7 = 100;
+        let fault =
+            PortObservation::from_cross_space_pulse(&bad_pulse, PolicyTag::NONE, AgeEpochs::ZERO);
+        assert!(fault.is_fault());
+        assert_eq!(fault.lacuna(), Lacuna::Undefined);
+        assert_eq!(fault.confidence_q7, 0);
+        assert_eq!(fault.pressure_q15, Q15_UNIT);
+
+        // `POLICY_TAG_LOCAL_ONLY` on a read port must block write egress even with `restrict_mask == 0`.
+        let restricts = [0u8; MAX_PORTS];
+        let mut tags = [PolicyTag::NONE; MAX_PORTS];
+        tags[0] = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
+        tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
+        let scope = ScopeFrame::new(1, 0b01, 0b100, 0);
+        assert!(scope.blocks_write_egress(&restricts, &tags));
     }
 }

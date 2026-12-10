@@ -159,13 +159,13 @@ pub fn validate_confined_relative_path(
     }
     validate_local_output_path(&precheck)?;
 
-    let normalized_root = root.components().as_path();
+    let normalized_root: PathBuf = root.components().collect();
     let root_label = normalized_root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("<root>");
-    reject_symlink_or_reparse_at(normalized_root, root_label)?;
-    let mut cur = root.to_path_buf();
+    reject_symlink_or_reparse_at(&normalized_root, root_label)?;
+    let mut cur = normalized_root;
     for segment in relative.split('/') {
         cur.push(segment);
         reject_symlink_or_reparse_at(&cur, segment)?;
@@ -375,6 +375,18 @@ mod tests {
             let err_sep = validate_confined_relative_path(&with_sep, "spaces/root.lmnkl")
                 .expect_err("trailing-separator symlink/junction root must be rejected");
             assert!(matches!(err_sep, PathGuardError::SymlinkComponent(_)));
+
+            // Trailing `/.` (`CurDir`) on junction/symlink root must also be rejected (Store-P1-4).
+            let with_dot = link_root.join(".");
+            let err_dot = validate_confined_relative_path(&with_dot, "spaces/root.lmnkl")
+                .expect_err("trailing-CurDir symlink/junction root must be rejected");
+            assert!(matches!(err_dot, PathGuardError::SymlinkComponent(_)));
+
+            // Direct parent-directory reparse guard (Store-P1-5).
+            assert!(matches!(
+                reject_symlink_or_reparse_at(&link_root, "<parent>"),
+                Err(PathGuardError::SymlinkComponent(_))
+            ));
             let _ = fs::remove_dir(&link_root);
         }
 

@@ -9,12 +9,14 @@
 //! prohibition, global `#[ignore]` allowlist, external-tool CI contracts, and invariant anchor
 //! integrity. Strictly independent of [`crate::render`].
 
+mod corrosion;
 mod dag;
 mod purity;
 mod verification;
 
 use std::path::Path;
 
+use self::corrosion::run_corrosion_and_constitution_checks;
 use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
 pub use self::verification::check_copyleft_keywords;
@@ -29,6 +31,7 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
     violations.extend(check_active_sources(repo_root));
     violations.extend(run_verification_envelope_checks(repo_root));
+    violations.extend(run_corrosion_and_constitution_checks(repo_root));
     violations
 }
 

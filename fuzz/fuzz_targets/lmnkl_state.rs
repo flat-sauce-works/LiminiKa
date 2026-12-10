@@ -22,6 +22,18 @@ static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
 
 const HOST_META_BYTES: usize = 96;
 const KERNEL_STATE_BYTES: usize = 20;
+const TRACE_BANK_BYTES: usize = 256;
+const BOUND_BANK_BYTES: usize = 32;
+
+fn fill_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    if *cursor < src.len() {
+        let take = (src.len() - *cursor).min(N);
+        out[..take].copy_from_slice(&src[*cursor..*cursor + take]);
+        *cursor += take;
+    }
+    out
+}
 
 fuzz_target!(|data: &[u8]| {
     // 1. Raw byte path with decoupled 4-byte expected topology CRC32.
@@ -42,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
     );
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl`
-    //    SSOT decoders (HostMeta, KernelState, TraceBank, BoundBank, HorizonMap).
+    //    SSOT decoders (HostMeta 96B, KernelState 20B, TraceBank 256B, BoundBank 32B, HorizonMap).
     let Some((&mode, body)) = payload.split_first() else {
         return;
     };
@@ -50,28 +62,18 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let chunk = (body.len() / 5).max(1);
-    let mut parts: [&[u8]; 5] = [&body[..1]; 5];
-    for (idx, slot) in parts.iter_mut().enumerate() {
-        let start = (idx * chunk).min(body.len());
-        let end = if idx == 4 {
-            body.len()
-        } else {
-            ((idx + 1) * chunk).min(body.len())
-        };
-        if start < end {
-            *slot = &body[start..end];
-        } else {
-            *slot = &body[..1];
-        }
-    }
+    let mut cursor = 0usize;
+    let mut meta_buf = fill_fixed::<HOST_META_BYTES>(body, &mut cursor);
+    let mut kstate_buf = fill_fixed::<KERNEL_STATE_BYTES>(body, &mut cursor);
+    let trace_buf = fill_fixed::<TRACE_BANK_BYTES>(body, &mut cursor);
+    let bound_buf = fill_fixed::<BOUND_BANK_BYTES>(body, &mut cursor);
+    let horizon_rem = if cursor < body.len() {
+        &body[cursor..]
+    } else {
+        &[0u8, 0u8]
+    };
 
-    let mut meta_buf = [0u8; HOST_META_BYTES];
-    let mut kstate_buf = [0u8; KERNEL_STATE_BYTES];
-
-    let meta_slice: &[u8] = if (mode & 0x01) != 0 {
-        let copy_len = parts[0].len().min(HOST_META_BYTES);
-        meta_buf[..copy_len].copy_from_slice(&parts[0][..copy_len]);
+    if (mode & 0x01) != 0 {
         // Stamp valid schema version and matching topology_crc32 to pass outer HostMeta guards.
         meta_buf[0..4].copy_from_slice(&LMNKL_SCHEMA_VERSION.to_le_bytes());
         meta_buf[20..24].copy_from_slice(&expected_crc.to_le_bytes());
@@ -79,49 +81,38 @@ fuzz_target!(|data: &[u8]| {
             // Zero the 64-byte embedded BoundaryPulse so fuzzing reaches the 4 state banks.
             meta_buf[32..96].fill(0);
         }
-        &meta_buf
-    } else {
-        parts[0]
-    };
-
-    let kstate_slice: &[u8] = if (mode & 0x01) != 0 {
-        let copy_len = parts[1].len().min(KERNEL_STATE_BYTES);
-        kstate_buf[..copy_len].copy_from_slice(&parts[1][..copy_len]);
         // Synchronize kernel_state.epoch_id with HostMeta.logical_epoch_id and zero reserved.
         kstate_buf[0..4].copy_from_slice(&meta_buf[4..8]);
         if (mode & 0x02) != 0 {
             kstate_buf[18..20].fill(0);
         }
-        &kstate_buf
-    } else {
-        parts[1]
-    };
+    }
 
     let sections = [
         SectionInput {
             kind: SECTION_HOST_META,
             flags: 0,
-            payload: meta_slice,
+            payload: &meta_buf,
         },
         SectionInput {
             kind: SECTION_KIND_KERNEL_STATE,
             flags: 0,
-            payload: kstate_slice,
+            payload: &kstate_buf,
         },
         SectionInput {
             kind: SECTION_KIND_TRACE_BANK,
             flags: 0,
-            payload: parts[2],
+            payload: &trace_buf,
         },
         SectionInput {
             kind: SECTION_KIND_BOUND_BANK,
             flags: 0,
-            payload: parts[3],
+            payload: &bound_buf,
         },
         SectionInput {
             kind: SECTION_KIND_HORIZON_MAP,
             flags: 0,
-            payload: parts[4],
+            payload: horizon_rem,
         },
     ];
 
@@ -137,12 +128,11 @@ fuzz_target!(|data: &[u8]| {
         &sections,
         signer,
     ) {
-        let _ = decode_lmnkl(&sealed, expected_crc, &IntegrityPolicy::AllowUnsigned);
-        let _ = decode_lmnkl(&sealed, expected_crc, &IntegrityPolicy::RequireContentHash);
-        let _ = decode_lmnkl(
-            &sealed,
-            expected_crc,
-            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
-        );
+        let policy = if signer.is_some() {
+            IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY)
+        } else {
+            IntegrityPolicy::RequireContentHash
+        };
+        let _ = decode_lmnkl(&sealed, expected_crc, &policy);
     }
 });

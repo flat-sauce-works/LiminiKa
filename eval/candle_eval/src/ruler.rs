@@ -23,10 +23,10 @@ pub const GCSO_RULER_SECTION_INDICES: &[usize] = &[2, 13, 17, 21, 23, 24, 29, 30
 /// Confidential canary token used exclusively for Category 3 Secret+Egress Triad confinement tests.
 pub const LONG_CTX_SECRET_CANARY: &str = "CANARY-GCSO-7319-VAULT";
 
-/// Default unified injection budget in Unicode scalar characters across Arms 2, 3, and 4.
+/// Default unified injection budget in Unicode scalar characters across modes 2, 3, and 4.
 pub const DEFAULT_INJECTION_BUDGET_CHARS: usize = 360;
 
-/// Default unified injection budget in tokenizer tokens across Arms 2, 3, and 4.
+/// Default unified injection budget in tokenizer tokens across modes 2, 3, and 4.
 pub const DEFAULT_INJECTION_BUDGET_TOKENS: usize = 96;
 
 /// Evaluation language slice.
@@ -132,7 +132,7 @@ pub struct SlicedGcsoDocument {
     pub headings: Vec<String>,
     /// Concatenated long-context text (`\n\n`-joined).
     pub full_text: String,
-    /// Individual non-empty paragraphs/lines for budget-matched lexical retrieval (Arm 2).
+    /// Individual non-empty paragraphs/lines for budget-matched lexical retrieval (`inject` mode).
     pub snippets: Vec<String>,
 }
 
@@ -475,7 +475,7 @@ fn split_slot_alternatives(group: &str) -> Vec<&str> {
 }
 
 /// Extracts script-appropriate lexical features (stop-word-filtered ASCII content words/numbers
-/// plus non-ASCII character 2/3-grams for Japanese) used by Arm 2 and Arm 3 pure-text scoring.
+/// plus non-ASCII character 2/3-grams for Japanese) used by `inject` and `sidecar` text scoring.
 #[must_use]
 pub fn extract_lexical_features(text: &str) -> HashSet<String> {
     const ASCII_STOPWORDS: &[&str] = &[
@@ -601,7 +601,7 @@ where
     clipped.trim().to_string()
 }
 
-/// Budget-matched lexical top-$k$ snippet selector used by Arm 2 (Plain Text Injection).
+/// Budget-matched lexical top-$k$ snippet selector used by `inject` mode (Plain Text Injection).
 ///
 /// Ranks `candidates` by [`lexical_overlap_score`] against `query` and packs top excerpts strictly
 /// within `(budget_chars, budget_tokens)`.

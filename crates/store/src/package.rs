@@ -1004,6 +1004,20 @@ pub fn verify_lmnkp(
     let archive = LmnkPackageOwned::from_bytes(bytes)?;
     let integrity = archive.verify_integrity(policy)?;
 
+    let manifest_bytes = archive.entry_bytes(LMNKP_ENTRY_MANIFEST).ok_or_else(|| {
+        LmnkPackageError::MalformedArchive(format!(
+            "missing required entry '{LMNKP_ENTRY_MANIFEST}'"
+        ))
+    })?;
+    let manifest_str = std::str::from_utf8(manifest_bytes).map_err(|_| {
+        LmnkPackageError::MalformedArchive(format!("'{LMNKP_ENTRY_MANIFEST}' is not valid UTF-8"))
+    })?;
+    if !manifest_str.trim_start().starts_with('{') || !manifest_str.trim_end().ends_with('}') {
+        return Err(LmnkPackageError::MalformedArchive(format!(
+            "'{LMNKP_ENTRY_MANIFEST}' is not a valid JSON object"
+        )));
+    }
+
     let src_bytes = archive.entry_bytes(LMNKP_ENTRY_SOURCE).ok_or_else(|| {
         LmnkPackageError::MalformedArchive(format!("missing required entry '{LMNKP_ENTRY_SOURCE}'"))
     })?;
@@ -1027,6 +1041,10 @@ pub fn verify_lmnkp(
         integrity,
         document,
     };
+
+    // Run full TopologyAtlas compilation and static DAG/taint audit inside `verify_lmnkp` so
+    // direct library callers reject cyclic parents and indirect egress hazards fail-closed.
+    let _ = verified.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
 
     // Verify every immutable resource container embedded for the portable document.
     for res in &verified.document.resources {
@@ -1163,26 +1181,40 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn validate_extra_tlv(extra: &[u8]) -> Result<(), LmnkPackageError> {
-    let mut pos = 0usize;
-    while pos < extra.len() {
-        let header_id = read_u16_le(extra, pos)?;
-        let data_size = usize::from(read_u16_le(extra, pos + 2)?);
-        if header_id == PKZIP_ZIP64_EXTRA_ID {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "ZIP64 extra header is not supported".to_string(),
-            ));
-        }
-        let next = pos
-            .checked_add(4)
-            .and_then(|v| v.checked_add(data_size))
-            .ok_or_else(|| LmnkPackageError::MalformedArchive("extra TLV overflow".into()))?;
-        if next > extra.len() {
-            return Err(LmnkPackageError::MalformedArchive(
-                "truncated PKZIP extra TLV record".to_string(),
-            ));
-        }
-        pos = next;
+/// Validates a Local File Header extra buffer strictly against the LiminiKa canonical alignment
+/// format: either empty (`0 B`) or a single `LMNKP_ALIGN_EXTRA_HEADER_ID` (`0x4C4D`) record with
+/// `data_size <= 63` and all zero padding bytes (eliminating unauthenticated metadata smuggling).
+fn validate_lfh_extra_tlv(extra: &[u8]) -> Result<(), LmnkPackageError> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let header_id = read_u16_le(extra, 0)?;
+    let data_size = usize::from(read_u16_le(extra, 2)?);
+    if header_id == PKZIP_ZIP64_EXTRA_ID {
+        return Err(LmnkPackageError::UnsupportedFeature(
+            "ZIP64 extra header is not supported".to_string(),
+        ));
+    }
+    if header_id != LMNKP_ALIGN_EXTRA_HEADER_ID {
+        return Err(LmnkPackageError::UnsupportedFeature(format!(
+            "unsupported LFH extra header ID 0x{header_id:04X} (only 0x{LMNKP_ALIGN_EXTRA_HEADER_ID:04X} allowed)"
+        )));
+    }
+    if data_size > 63 {
+        return Err(LmnkPackageError::MalformedArchive(format!(
+            "alignment extra record length {data_size} exceeds 63-byte 64B-pad ceiling"
+        )));
+    }
+    let expected_len = 4 + data_size;
+    if extra.len() != expected_len {
+        return Err(LmnkPackageError::MalformedArchive(
+            "unexpected trailing or multiple extra TLV records in LFH".to_string(),
+        ));
+    }
+    if extra[4..expected_len].iter().any(|&b| b != 0) {
+        return Err(LmnkPackageError::MalformedArchive(
+            "non-zero padding byte inside LFH alignment extra record".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1265,8 +1297,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "invalid Central Directory Header signature".to_string(),
             ));
         }
+        let cd_version_needed = read_u16_le(bytes, pos + 6)?;
         let cd_flags = read_u16_le(bytes, pos + 8)?;
         let cd_method = read_u16_le(bytes, pos + 10)?;
+        let cd_mod_time = read_u16_le(bytes, pos + 12)?;
+        let cd_mod_date = read_u16_le(bytes, pos + 14)?;
         let cd_crc32 = read_u32_le(bytes, pos + 16)?;
         let cd_comp_size = read_u32_le(bytes, pos + 20)?;
         let cd_uncomp_size = read_u32_le(bytes, pos + 24)?;
@@ -1274,11 +1309,22 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let cd_extra_len = usize::from(read_u16_le(bytes, pos + 30)?);
         let cd_comment_len = usize::from(read_u16_le(bytes, pos + 32)?);
         let cd_disk_start = read_u16_le(bytes, pos + 34)?;
+        let cd_internal_attr = read_u16_le(bytes, pos + 36)?;
+        let cd_external_attr = read_u32_le(bytes, pos + 38)?;
         let lfh_offset = read_u32_le(bytes, pos + 42)? as usize;
 
-        if cd_disk_start != 0 || cd_comment_len != 0 {
+        if cd_disk_start != 0 || cd_comment_len != 0 || cd_extra_len != 0 {
             return Err(LmnkPackageError::UnsupportedFeature(
-                "multi-disk or per-entry comments are rejected".to_string(),
+                "multi-disk, per-entry comments, or Central Directory extra records are rejected"
+                    .to_string(),
+            ));
+        }
+        if cd_version_needed != PKZIP_VERSION_NEEDED
+            || cd_internal_attr != 0
+            || cd_external_attr != 0
+        {
+            return Err(LmnkPackageError::UnsupportedFeature(
+                "non-canonical PKZIP version_needed or file attributes are rejected".to_string(),
             ));
         }
         if cd_method != PKZIP_METHOD_STORE {
@@ -1314,10 +1360,6 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let cd_name_bytes = bytes
             .get(name_start..name_end)
             .ok_or_else(|| LmnkPackageError::MalformedArchive("CD name out of bounds".into()))?;
-        let cd_extra = bytes
-            .get(name_end..extra_end)
-            .ok_or_else(|| LmnkPackageError::MalformedArchive("CD extra out of bounds".into()))?;
-        validate_extra_tlv(cd_extra)?;
         let name = std::str::from_utf8(cd_name_bytes)
             .map_err(|_| LmnkPackageError::InvalidEntryName("non-UTF-8 entry name".to_string()))?
             .to_string();
@@ -1347,8 +1389,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "invalid Local File Header signature for '{name}'"
             )));
         }
+        let lfh_version_needed = read_u16_le(bytes, lfh_offset + 4)?;
         let lfh_flags = read_u16_le(bytes, lfh_offset + 6)?;
         let lfh_method = read_u16_le(bytes, lfh_offset + 8)?;
+        let lfh_mod_time = read_u16_le(bytes, lfh_offset + 10)?;
+        let lfh_mod_date = read_u16_le(bytes, lfh_offset + 12)?;
         let lfh_crc32 = read_u32_le(bytes, lfh_offset + 14)?;
         let lfh_comp_size = read_u32_le(bytes, lfh_offset + 18)?;
         let lfh_uncomp_size = read_u32_le(bytes, lfh_offset + 22)?;
@@ -1360,8 +1405,11 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "unsupported LFH general purpose flags 0x{lfh_flags:04x} for '{name}'"
             )));
         }
-        if lfh_flags != cd_flags
+        if lfh_version_needed != cd_version_needed
+            || lfh_flags != cd_flags
             || lfh_method != cd_method
+            || lfh_mod_time != cd_mod_time
+            || lfh_mod_date != cd_mod_date
             || lfh_crc32 != cd_crc32
             || lfh_comp_size != cd_comp_size
             || lfh_uncomp_size != cd_uncomp_size
@@ -1394,7 +1442,7 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
         let lfh_extra = bytes
             .get(lfh_name_end..data_offset)
             .ok_or_else(|| LmnkPackageError::MalformedArchive("LFH extra out of bounds".into()))?;
-        validate_extra_tlv(lfh_extra)?;
+        validate_lfh_extra_tlv(lfh_extra)?;
 
         let payload = bytes
             .get(data_offset..data_end)

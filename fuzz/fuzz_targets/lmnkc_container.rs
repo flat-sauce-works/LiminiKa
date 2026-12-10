@@ -46,6 +46,30 @@ fn write_fingerprint_prefix(fp: &PrebakeFingerprint, out: &mut Vec<u8>) {
     out.extend_from_slice(&fp.schema_version.to_le_bytes());
 }
 
+const PREBAKE_META_TAIL_BYTES: usize = 28;
+const PREBAKE_ENVELOPE_BYTES: usize = 40;
+const PREBAKE_STEER_BYTES: usize = 512;
+
+fn take_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    if *cursor < src.len() {
+        let take = (src.len() - *cursor).min(N);
+        out[..take].copy_from_slice(&src[*cursor..*cursor + take]);
+        *cursor += take;
+    }
+    out
+}
+
+fn take_slice<'a>(src: &'a [u8], cursor: &mut usize, max_len: usize) -> &'a [u8] {
+    if *cursor >= src.len() {
+        return &[0u8; 4];
+    }
+    let take = (src.len() - *cursor).min(max_len).max(1);
+    let out = &src[*cursor..*cursor + take];
+    *cursor += take;
+    out
+}
+
 fuzz_target!(|data: &[u8]| {
     // 1. Raw byte path (tests magic, alignment, span, and CRC32 rejection).
     let _ = ContainerView::parse(data);
@@ -67,9 +91,8 @@ fuzz_target!(|data: &[u8]| {
     let fp = PrebakeFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
     let _ = PrebakeArtifact::decode(data, &fp);
 
-    // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path (punches through
-    //    framing/CRC32 gates directly into generic container verification and inner `.lmnkc`
-    //    PrebakeArtifact decoders).
+    // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path carving exact-length
+    //    section payloads (META 60B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).
     let Some((&mode, body)) = data.split_first() else {
         return;
     };
@@ -77,31 +100,26 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let chunk = (body.len() / 6).max(1);
-    let mut meta_buf = Vec::new();
-    let mut slices: [&[u8]; 6] = [&body[..1]; 6];
-    for (idx, slot) in slices.iter_mut().enumerate() {
-        let start = (idx * chunk).min(body.len());
-        let end = if idx == 5 {
-            body.len()
-        } else {
-            ((idx + 1) * chunk).min(body.len())
-        };
-        if start < end {
-            *slot = &body[start..end];
-        } else {
-            *slot = &body[..1];
-        }
-    }
+    let mut cursor = 0usize;
+    let meta_tail = take_fixed::<PREBAKE_META_TAIL_BYTES>(body, &mut cursor);
+    let envelope_buf = take_fixed::<PREBAKE_ENVELOPE_BYTES>(body, &mut cursor);
+    let steer_buf = take_fixed::<PREBAKE_STEER_BYTES>(body, &mut cursor);
+    let rem = body.len().saturating_sub(cursor);
+    let prior_slice = take_slice(body, &mut cursor, (rem / 2).max(264));
+    let refs_slice = take_slice(body, &mut cursor, (rem / 4).max(260));
+    let simhash_slice = if cursor < body.len() {
+        &body[cursor..]
+    } else {
+        &[0u8; 4]
+    };
 
-    // When bit 0 is set, prepend a matching 32-byte PrebakeFingerprint to SECTION_PREBAKE_META
-    // so fuzz bytes reach BasePriorProfile, NullCalibrationEnvelope, REFS, STEER, and SimHash.
+    let mut meta_buf = Vec::with_capacity(32 + PREBAKE_META_TAIL_BYTES);
     let meta_payload: &[u8] = if (mode & 0x01) != 0 {
         write_fingerprint_prefix(&fp, &mut meta_buf);
-        meta_buf.extend_from_slice(slices[0]);
+        meta_buf.extend_from_slice(&meta_tail);
         &meta_buf
     } else {
-        slices[0]
+        &meta_tail
     };
 
     let sections = [
@@ -113,27 +131,27 @@ fuzz_target!(|data: &[u8]| {
         SectionInput {
             kind: PREBAKE_SECTION_KINDS[1],
             flags: 0,
-            payload: slices[1],
+            payload: prior_slice,
         },
         SectionInput {
             kind: PREBAKE_SECTION_KINDS[2],
             flags: 0,
-            payload: slices[2],
+            payload: &envelope_buf,
         },
         SectionInput {
             kind: PREBAKE_SECTION_KINDS[3],
             flags: 0,
-            payload: slices[3],
+            payload: refs_slice,
         },
         SectionInput {
             kind: PREBAKE_SECTION_KINDS[4],
             flags: 0,
-            payload: slices[4],
+            payload: &steer_buf,
         },
         SectionInput {
             kind: PREBAKE_SECTION_KINDS[5],
             flags: 0,
-            payload: slices[5],
+            payload: simhash_slice,
         },
     ];
 

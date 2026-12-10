@@ -1273,3 +1273,239 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
     let view = unsafe { view_uninit.assume_init() };
     assert_eq!(view.payload_len, payload.len());
 }
+
+#[test]
+fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
+    use liminika_kernel::MAX_LANES;
+    use liminika_liminal::{MAX_PORTS, PortObservation};
+
+    // FFI-P1-1: Genuinely undersized 8-byte legacy struct header (smaller than every versioned
+    // input struct) must fail with `LMNK_ERR_STRUCT_SIZE` without any OOB read under Strict
+    // Provenance Miri.
+    #[repr(C, align(8))]
+    struct LegacyUndersizedHeader {
+        struct_size: u32,
+        _pad: u32,
+    }
+    // Heap-allocate the 8-byte legacy header so its allocation size is strictly 8 bytes under Miri
+    // and its address is disjoint from stack locals (preventing phantom overlap with full-sized
+    // `size_of::<T>()` range checks).
+    let tiny = Box::new(LegacyUndersizedHeader {
+        struct_size: size_of::<LegacyUndersizedHeader>() as u32,
+        _pad: 0,
+    });
+    let tiny_ptr = ptr::from_ref(tiny.as_ref());
+
+    let topo = build_test_topology();
+    let (ffi_policy, _) = build_test_policy();
+    let mut kstate = KernelState::new(8_192, 0);
+    let mut pulse = BoundaryPulse::zeroed();
+    let mut dec = LmnkKernelStepDecision {
+        struct_size: size_of::<LmnkKernelStepDecision>() as u32,
+        ..Default::default()
+    };
+    let valid_step_params = LmnkKernelStepParams {
+        struct_size: size_of::<LmnkKernelStepParams>() as u32,
+        scope: ScopeFrame::new(1, 1, 0, 0),
+        observations: [PortObservation::unobserved(); MAX_PORTS],
+        load_sample_q15: 0,
+        external_fault: 0,
+        reserved: 0,
+        lane_scores_q7: [0; MAX_LANES],
+    };
+
+    // 1a. Undersized LmnkKernelPolicy.
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                tiny_ptr.cast::<LmnkKernelPolicy>(),
+                &mut kstate,
+                &valid_step_params,
+                &mut pulse,
+                &mut dec,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 1b. Undersized LmnkKernelStepParams.
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &ffi_policy,
+                &mut kstate,
+                tiny_ptr.cast::<LmnkKernelStepParams>(),
+                &mut pulse,
+                &mut dec,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 2. Undersized LmnkComposeSlotsParams.
+    let slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
+    let mut composed = ComposedVector64::zeroed();
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_compose_signed_slots_16x64(
+                slots.as_ptr().cast::<i8>(),
+                SLOT_COUNT * VECTOR_LEN,
+                tiny_ptr.cast::<LmnkComposeSlotsParams>(),
+                &mut composed,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 3. Undersized LmnkBoundBankObserveParams.
+    let mut bbank_uninit = MaybeUninit::<LmnkBoundBank>::uninit();
+    let mut bsum = BoundSummary::default();
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_bound_bank_observe(
+                bbank_uninit.as_mut_ptr(),
+                tiny_ptr.cast::<LmnkBoundBankObserveParams>(),
+                &mut bsum,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 4. Undersized LmnkTraceBankStepParams.
+    let mut tbank_uninit = MaybeUninit::<LmnkTraceBank>::uninit();
+    let mut tres = LmnkTraceBankStepResult {
+        struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_trace_bank_step(
+                tbank_uninit.as_mut_ptr(),
+                tiny_ptr.cast::<LmnkTraceBankStepParams>(),
+                &mut tres,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 5. Undersized LmnkHorizonMapStepParams.
+    let mut hmap_uninit = MaybeUninit::<LmnkHorizonMap>::uninit();
+    let mut hres = LmnkHorizonMapStepResult {
+        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_horizon_map_step(
+                hmap_uninit.as_mut_ptr(),
+                tiny_ptr.cast::<LmnkHorizonMapStepParams>(),
+                &mut hres,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+    // 6. Undersized LmnkContainerWriteParams.
+    let mut cbuf = [0u8; 128];
+    let mut written = 0usize;
+    assert_eq!(
+        // SAFETY: `tiny_ptr` is 8-byte aligned and readable for 4-byte leading `struct_size`.
+        unsafe {
+            lmnk_container_write(
+                tiny_ptr.cast::<LmnkContainerWriteParams>(),
+                ptr::null(),
+                0,
+                cbuf.as_mut_ptr(),
+                cbuf.len(),
+                &mut written,
+            )
+        },
+        LMNK_ERR_STRUCT_SIZE
+    );
+
+    // FFI-P1-2: Uninitialized `LmnkTraceBank` and `LmnkHorizonMap` passed with invalid op or
+    // invalid op-specific arguments must fail before creating `&mut` references (zero Miri UB).
+    let bad_trace_op = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: 99,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Testing fail-closed rejection on invalid op before dereferencing `tbank_uninit`.
+        unsafe { lmnk_trace_bank_step(tbank_uninit.as_mut_ptr(), &bad_trace_op, &mut tres) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    let bad_trace_arg = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_DEPOSIT,
+        amount_q7: 200, // > Q7_UNIT
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Testing fail-closed rejection on invalid deposit amount before deref.
+        unsafe { lmnk_trace_bank_step(tbank_uninit.as_mut_ptr(), &bad_trace_arg, &mut tres) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    let bad_horizon_op = LmnkHorizonMapStepParams {
+        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
+        op: 99,
+        epoch_id: 0,
+        face: CutFaceRaw::empty(),
+        seam_policy: SeamPolicy::with_egress_triad(),
+        decay_shift: 1,
+        reserved: [0; 3],
+    };
+    assert_eq!(
+        // SAFETY: Testing fail-closed rejection on invalid op before dereferencing `hmap_uninit`.
+        unsafe { lmnk_horizon_map_step(hmap_uninit.as_mut_ptr(), &bad_horizon_op, &mut hres) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    let mut bad_face = CutFaceRaw::empty();
+    bad_face.polarity = 0xFF; // invalid polarity discriminant
+    let bad_horizon_arg = LmnkHorizonMapStepParams {
+        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
+        op: LMNK_HORIZON_OP_RETAIN,
+        epoch_id: 1,
+        face: bad_face,
+        seam_policy: SeamPolicy::with_egress_triad(),
+        decay_shift: 1,
+        reserved: [0; 3],
+    };
+    assert_eq!(
+        // SAFETY: Testing fail-closed rejection on invalid CutFaceRaw polarity before deref.
+        unsafe { lmnk_horizon_map_step(hmap_uninit.as_mut_ptr(), &bad_horizon_arg, &mut hres) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // Full 8-axis `lmnk_bound_bank_observe` sweep verifying `LMNK_BOUND_BANK_MAX_AXES == 8`.
+    let mut bbank8 = MaybeUninit::<LmnkBoundBank>::uninit();
+    let mut bp8 = LmnkBoundBankObserveParams {
+        struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+        op: LMNK_BOUND_OP_INIT,
+        axis_count: LMNK_BOUND_BANK_MAX_AXES as u8,
+        reserved: [0; 3],
+        specs: [PhysicalBoundSpec::new(24_576, 2_048, 2, 8, 32); LMNK_BOUND_BANK_MAX_AXES],
+        samples_q15: [0; LMNK_BOUND_BANK_MAX_AXES],
+        fault_mask: 0,
+        reserved_tail: [0; 3],
+    };
+    for (i, sample) in bp8.samples_q15.iter_mut().enumerate() {
+        *sample = (i as u16) * 2_000;
+    }
+    bp8.samples_q15[7] = 28_000;
+    assert_eq!(
+        // SAFETY: Valid uninit `bbank8` initialized by `LMNK_BOUND_OP_INIT` with 8 axes.
+        unsafe { lmnk_bound_bank_observe(bbank8.as_mut_ptr(), &bp8, &mut bsum) },
+        LMNK_OK
+    );
+    bp8.op = LMNK_BOUND_OP_OBSERVE;
+    assert_eq!(
+        // SAFETY: `bbank8` was initialized above.
+        unsafe { lmnk_bound_bank_observe(bbank8.as_mut_ptr(), &bp8, &mut bsum) },
+        LMNK_OK
+    );
+    assert_eq!(bsum.bottleneck_axis, 7);
+}

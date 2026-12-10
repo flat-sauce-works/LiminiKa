@@ -783,7 +783,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
 
       - name: Check & test standalone eval/candle_eval workspace (Windows)
         if: runner.os == 'Windows'
@@ -793,7 +793,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify fuzz target compilation (Linux)

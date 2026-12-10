@@ -10,7 +10,7 @@
 //! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::SeamMatchInfo`]`>`
 //! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -695,7 +695,7 @@ impl TopologyAtlas {
         let mut locators = Vec::with_capacity(n);
         let mut topology_templates: Vec<SpaceTopology> = Vec::new();
         let mut topology_indices: Vec<u16> = Vec::with_capacity(n);
-        let mut crc_buckets: HashMap<u32, Vec<u16>> = HashMap::new();
+        let mut crc_buckets: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
 
         for (idx, sp) in blueprint.spaces.iter().enumerate() {
             let topo_crc = topo_crcs[idx];

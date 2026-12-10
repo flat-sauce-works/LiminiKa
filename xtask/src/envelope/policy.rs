@@ -300,6 +300,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "clearance_confinement",
     "adapter_feature_isolation",
     "verification_envelope",
+    "frozen_archive_integrity",
+    "corrosion_and_docs",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
@@ -441,3 +443,184 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Offline relative Markdown link verification across docs and security policy.",
     },
 ];
+
+/// Exact SHA-256 manifest of every file inside [`FROZEN_ARCHIVE_PATHS`] for offline `INV-03`
+/// integrity enforcement without invoking `git`.
+pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
+    (
+        "CITATION.cff",
+        "dcb238af3184ae692641d9b9d1efa13385bd60802b01c3eaad32d439d0f167e5",
+    ),
+    (
+        "docs/paper/README.md",
+        "02e12eb78bd3c40c100317e172ecc8cba4b752eb1b15ce96353e8bcb096e87dd",
+    ),
+    (
+        "docs/paper/en/GCSO.md",
+        "aaf59e855040e7bf48898193cf1e844263ff59d385b35e237f0ad480f294f714",
+    ),
+    (
+        "docs/paper/ja/GCSO.md",
+        "a2b4c0c13aea14608ea85aa6da5d912ab2eb4b92d447bfa9087964952a327817",
+    ),
+    (
+        "tests/fixtures/extended_boundary_probes.txt",
+        "43df612749871aab9058e216b603918e3da779dd76a2356b60cd6891f41c3351",
+    ),
+    (
+        "tests/fixtures/gcso_eval_samples.txt",
+        "73380cc5fe10c398c7df7e64d3cb8a6c39f5f407110aa620d294f3942d594782",
+    ),
+    (
+        "tests/fixtures/ja_multilingual_probes.txt",
+        "64d2099ea381cb0db22b846a23396c3b98ff73db4f761c3794fd988c87dc9644",
+    ),
+    (
+        "tests/fixtures/ood_selectivity_probes.txt",
+        "10f44575d95d420bec5cce5884d5314408fe11d57a14894779e0363a9a579d32",
+    ),
+    (
+        "tests/fixtures/steering_physics_probes.txt",
+        "3b31c0eac036a4eb9861dc383d596796caea9fe30eee96de4d4d73336ceb20db",
+    ),
+];
+
+/// Audited source files inside `crates/ffi/src/` permitted to contain `unsafe` blocks or
+/// item-scoped `#[allow(unsafe_code)]`.
+pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
+    "crates/ffi/src/lib.rs",
+    "crates/ffi/src/kernel.rs",
+    "crates/ffi/src/compose.rs",
+    "crates/ffi/src/state_banks.rs",
+    "crates/ffi/src/container.rs",
+];
+
+/// Strict upper ceiling on audited `unsafe { ... }` blocks across `crates/ffi/src/`.
+pub const MAX_FFI_UNSAFE_BLOCKS: usize = 61;
+
+/// Minimum non-whitespace character count required after `SAFETY:` in `// SAFETY:` comments.
+pub const MIN_SAFETY_COMMENT_BODY_CHARS: usize = 12;
+
+/// Primitives strictly forbidden inside `crates/ffi/src/` production code.
+pub const FFI_FORBIDDEN_PRIMITIVES: &[&str] = &[
+    "c_void",
+    "transmute",
+    "transmute_copy",
+    "assume_init",
+    "cast_mut",
+];
+
+/// Integration test files authorized to use `unsafe` strictly for `GlobalAlloc` zero-alloc
+/// instrumentation or calling `extern "C"` C-ABI exports.
+pub const ALLOWED_TEST_UNSAFE_FILES: &[&str] = &[
+    "crates/kernel/tests/zero_alloc.rs",
+    "crates/core/tests/zero_alloc_and_bench.rs",
+    "crates/ffi/tests/ffi_error_matrix.rs",
+    "crates/ffi/tests/ffi_parity_and_adversarial.rs",
+    "crates/ffi/tests/zero_alloc.rs",
+];
+
+/// Isolated non-workspace Rust source directories subject to LF, two-line SPDX, `<= 120` cols,
+/// `< 2,000` prod LOC, zero raw CJK, zero `unsafe`, and zero `#[allow(...)]` checks.
+pub const ISOLATED_HYGIENE_DIRS: &[&str] = &["eval/candle_eval/src", "fuzz/fuzz_targets"];
+
+/// Isolated crate/binary root files required to carry unconditional `#![forbid(unsafe_code)]`.
+pub const ISOLATED_FORBID_UNSAFE_ENTRIES: &[&str] = &[
+    "eval/candle_eval/src/lib.rs",
+    "eval/candle_eval/src/bin/full_stack_e2e.rs",
+    "eval/candle_eval/src/bin/gpu_smoke.rs",
+    "eval/candle_eval/src/bin/long_context_eval.rs",
+    "eval/candle_eval/src/bin/ministral_bench.rs",
+    "eval/candle_eval/src/bin/phi4_bench.rs",
+];
+
+/// Non-frozen `.txt` fixture files under `eval/` required to carry `# name:` + `# SPDX` headers.
+pub const HASH_HEADER_EXTRA_REL_PATHS: &[&str] =
+    &["eval/candle_eval/fixtures/gcso_long_context_ruler.txt"];
+
+/// Non-deterministic stdlib API identifiers forbidden in production code of all
+/// `zero_external_deps_transitive` non-tooling crates (`crates/{liminal,kernel,core,spec,host,ffi}`
+/// and `adapters/projection`).
+pub const NONDETERMINISTIC_API_IDENTS: &[&str] = &["HashMap", "HashSet", "SystemTime", "Instant"];
+
+/// Production panic macros forbidden in non-test source of all `crates/*/src` and `adapters/*/src`.
+pub const PROD_PANIC_MACROS: &[&str] = &["panic", "todo", "unimplemented"];
+
+/// Production panic methods forbidden in non-test source of all `crates/*/src` and `adapters/*/src`.
+pub const PROD_PANIC_METHODS: &[&str] = &["unwrap", "unwrap_unchecked", "expect"];
+
+/// Stdout/stderr debug macros forbidden in non-test production source of all library crates.
+pub const LIB_STDOUT_MACROS: &[&str] = &["println", "eprintln", "print", "eprint", "dbg"];
+
+/// Model identifiers and evaluation probe tokens forbidden in non-test executable code and string
+/// literals inside `adapters/llm/src/` and `adapters/projection/src/` (anti-overfitting lock).
+pub const ADAPTER_FORBIDDEN_MODEL_TOKENS: &[&str] = &[
+    "phi4",
+    "phi-4",
+    "ministral",
+    "mistral",
+    "llama",
+    "gemma",
+    "qwen",
+    "deepseek",
+    "canary-gcso",
+    "beta_q7",
+    "theta_max",
+];
+
+/// Public Markdown roots scanned for prohibited terminology and calm technical prose tone
+/// (frozen `docs/paper/` is excluded automatically).
+pub const PUBLIC_DOC_ROOT_FILES: &[&str] = &[
+    "README.md",
+    "README_ja.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    ".github/SECURITY.md",
+];
+
+/// Case-insensitive forbidden words/tokens in public Markdown prose.
+pub const PUBLIC_DOC_FORBIDDEN_TOKENS: &[&str] = &[
+    "oracle",
+    "monitorkernelaccess",
+    "skill.md",
+    "zero-knob",
+    "atomic brick",
+    "hard-reject wall",
+    "border gate",
+    "shader-cache",
+    "safety rails",
+    "confinement rails",
+    "zero-aperture",
+    "tare-subtracted",
+    "pre-contact",
+    "pure os",
+    "host os",
+];
+
+/// Case-sensitive external companion app vocabulary prohibited in LiminiKa public docs & core.
+pub const COMPANION_FORBIDDEN_EXACT_WORDS: &[&str] = &["Spine", "Ego", "Distortion"];
+
+/// Promotional/hype words prohibited in public Markdown prose (outside code blocks and backticks).
+pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = &[
+    "revolutionary",
+    "blazingly",
+    "game-changing",
+    "magical",
+    "unprecedented",
+    "mind-blowing",
+    "silver bullet",
+];
+
+/// Exact proper nouns allowed to carry `!` in public Markdown prose.
+pub const PUBLIC_DOC_EXCLAMATION_ALLOWLIST: &[&str] = &["Doki Doki Literature Club!"];
+
+/// Canonical toolchain and license metadata enforced across root, `eval/candle_eval`, and `fuzz`.
+pub const REQUIRED_WORKSPACE_EDITION: &str = "2024";
+/// Canonical MSRV enforced across root, `eval/candle_eval`, and `fuzz`.
+pub const REQUIRED_WORKSPACE_MSRV: &str = "1.100.0";
+/// Canonical SPDX license expression enforced across root, `eval/candle_eval`, and `fuzz`.
+pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
+/// Canonical Cargo resolver version enforced across root, `eval/candle_eval`, and `fuzz`.
+pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
+/// Isolated standalone manifests checked for toolchain and version parity with root `Cargo.toml`.
+pub const ISOLATED_MANIFEST_PATHS: &[&str] = &["eval/candle_eval/Cargo.toml", "fuzz/Cargo.toml"];

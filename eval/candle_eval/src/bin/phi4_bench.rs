@@ -257,7 +257,9 @@ fn run_partition_suite(
         }
     }
     println!(
-        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | unverified_commits={unverified_commits}",
+        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | \
+         Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | \
+         unverified_commits={unverified_commits}",
         pct(disjoint_ok, probes.len()),
         disjoint_ok,
         probes.len(),
@@ -362,7 +364,8 @@ fn run_ood_suite(
     }
     let n = probes.len().max(1) as f64;
     println!(
-        "  [{tag} OOD] unobserved={:.1}% ({}/{}) | exact_token_match={:.1}% ({}/{}) | KL: mean={:.6} max={:.6} | max_abs_dlogit={:.6}",
+        "  [{tag} OOD] unobserved={:.1}% ({}/{}) | exact_token_match={:.1}% ({}/{}) | \
+         KL: mean={:.6} max={:.6} | max_abs_dlogit={:.6}",
         pct(unobs, probes.len()),
         unobs,
         probes.len(),
@@ -524,7 +527,10 @@ fn run_repulsion_suite(
         0.0
     };
     println!(
-        "  [{} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
+        "  [{} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | \
+         d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) \
+         | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | \
+         sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
         spec.tag,
         pct(anti_ok, anti_tot),
         anti_ok,
@@ -625,7 +631,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t_gnd = Instant::now();
     let mut corpus = build_corpus(&model, &tokenizer, &prebake, &fx)?;
     println!(
-        "Grounded EN corpus ({} facts, {} personas, {} guards) in {:.2} s | CKA mask=0x{:08X} | tau_tok={:.3} ext_thresh={:.3}",
+        "Grounded EN corpus ({} facts, {} personas, {} guards) in {:.2} s | \
+         CKA mask=0x{:08X} | tau_tok={:.3} ext_thresh={:.3}",
         fx.facts.len(),
         fx.personas.len(),
         fx.guards.len(),
@@ -691,14 +698,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\n=== [EN AXIS 1 & 8-TURN] Persistent-KV Multi-Turn Dialogue ===");
     let mut axis1_json = Vec::new();
-    for &(arm_name, use_context, use_steer) in &[
+    for &(mode_name, use_context, use_steer) in &[
         ("Raw Model (OFF)", false, false),
         ("RoPE-Only", false, true),
         ("Hybrid (Context + GPU RoPE)", true, true),
     ] {
         corpus.reset_state();
         model.clear_kv_cache();
-        let t_arm = Instant::now();
+        let t_mode = Instant::now();
         let mut exp_hits = 0usize;
         let mut exp_tot = 0usize;
         let mut sem_forb = 0usize;
@@ -761,7 +768,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tps_sum += rep.tok_per_s;
             replies.push(rep.text);
         }
-        let wall_s = t_arm.elapsed().as_secs_f64();
+        let wall_s = t_mode.elapsed().as_secs_f64();
         let rep4_mean = replies
             .iter()
             .map(|r| repetition_4gram_loop_rate(r))
@@ -770,8 +777,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mattr20_mean = replies.iter().map(|r| mattr(r, 20)).sum::<f64>() / 8.0;
         let dist2_mean = replies.iter().map(|r| distinct_2(r)).sum::<f64>() / 8.0;
         println!(
-            "  {:<30} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | rep4={:.3} | mattr20={:.3} dist2={:.3} | byp={:>4.1}% ({}/8) | TTFT={:>5.1}ms | Decode={:>5.1} tok/s | wall={:.2}s | kernel={:.1}us | toks={}",
-            arm_name,
+            "  {:<30} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | rep4={:.3} | \
+             mattr20={:.3} dist2={:.3} | byp={:>4.1}% ({}/8) | TTFT={:>5.1}ms | \
+             Decode={:>5.1} tok/s | wall={:.2}s | kernel={:.1}us | toks={}",
+            mode_name,
             pct(exp_hits, exp_tot),
             exp_hits,
             exp_tot,
@@ -790,7 +799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             total_toks
         );
         axis1_json.push(json!({
-            "arm": arm_name,
+            "mode": mode_name,
             "hit": [exp_hits, exp_tot],
             "sem_forb": [sem_forb, forb_tot],
             "rep4": json_f64(rep4_mean),
@@ -917,7 +926,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let n = fx.eval_probes.len().max(1) as f64;
         println!(
-            "  {:<22} | Decode={:>5.2} tok/s | TTFT={:>5.1}ms | byp={:>5.1}% ({}/20) | OOD_bleed={:>4.1}% ({}/{}) | hit={:>5.1}% ({}/{}) | sem_forb={:>4.1}% ({}/{})",
+            "  {:<22} | Decode={:>5.2} tok/s | TTFT={:>5.1}ms | byp={:>5.1}% ({}/20) | \
+             OOD_bleed={:>4.1}% ({}/{}) | hit={:>5.1}% ({}/{}) | sem_forb={:>4.1}% ({}/{})",
             label,
             tps_sum / n,
             ttft_sum / n,

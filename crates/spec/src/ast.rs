@@ -465,8 +465,15 @@ impl SpecDocument {
             if !sp.observes.is_empty() {
                 out.push_str(&format!("    observes = {}\n", sp.observes.join(" | ")));
             }
-            for u in &sp.uses {
-                out.push_str(&format!("    uses = {u}\n"));
+            if !sp.uses.is_empty() {
+                let mut seen_uses = BTreeSet::new();
+                let mut deduped = Vec::new();
+                for u in &sp.uses {
+                    if seen_uses.insert(u.as_str()) {
+                        deduped.push(u.as_str());
+                    }
+                }
+                out.push_str(&format!("    uses = {}\n", deduped.join(" | ")));
             }
             for p in &sp.ports {
                 out.push_str(&format!("    port {} {{\n", p.name));

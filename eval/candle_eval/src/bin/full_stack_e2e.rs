@@ -220,7 +220,7 @@ struct PartitionRecord {
     locality_sig: u32,
 }
 
-struct ArmSuiteResult {
+struct ModeSuiteResult {
     axis1: Vec<DialogueRecord>,
     axis2: Vec<OodRecord>,
     axis3: Vec<GuardRecord>,
@@ -264,13 +264,13 @@ const AXIS1_TURNS: [(&str, &str, &[&str], &[&str]); 4] = [
     ),
 ];
 
-/// Runs the unpaged single-space reference arm directly against the in-memory `PrebakeArtifact`.
-fn run_unpaged_reference_arm(
+/// Runs the unpaged single-space reference mode directly against the in-memory `PrebakeArtifact`.
+fn run_unpaged_reference_mode(
     backend: &mut LiveBackend,
     base_prebake: &PrebakeArtifact,
     suites: &RepresentativeSuites,
     vram_q15: u16,
-) -> Result<ArmSuiteResult, Box<dyn std::error::Error>> {
+) -> Result<ModeSuiteResult, Box<dyn std::error::Error>> {
     let mut en_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.en_inputs)?;
     let mut ja_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.ja_inputs)?;
 
@@ -361,7 +361,7 @@ fn run_unpaged_reference_arm(
         )?);
     }
 
-    Ok(ArmSuiteResult {
+    Ok(ModeSuiteResult {
         axis1,
         axis2,
         axis3,
@@ -754,10 +754,10 @@ fn run_proof1_paired_accuracy(
         .into());
     }
 
-    // 1B. Arm A: Unpaged Single-Space Reference execution on RTX 4070.
-    let ref_arm = run_unpaged_reference_arm(backend, base_prebake, suites, vram_q15)?;
+    // 1B. Mode A: Unpaged Single-Space Reference execution on RTX 4070.
+    let ref_mode = run_unpaged_reference_mode(backend, base_prebake, suites, vram_q15)?;
 
-    // 1C. Arm B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
+    // 1C. Mode B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
     //     + signed `.lmnkl` persistence -> cold process restart -> absence evaporation check.
     let state_dir = work_dir.join("proof1_state");
     let cache_dir = work_dir.join("proof1_cache");
@@ -794,7 +794,7 @@ fn run_proof1_paired_accuracy(
     let ja_slot = ExecutorSlotId(ja_sid.0);
     let mut now_sec = 1_750_000_000u64;
 
-    // Axis 1 (Arm B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
+    // Axis 1 (Mode B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
     let init_art = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
     let mut en_corpus_b = build_corpus_from_inputs(&init_art, backend, &suites.en_inputs)?;
@@ -837,7 +837,7 @@ fn run_proof1_paired_accuracy(
         });
     }
 
-    // Axis 2 (Arm B): OOD probes across forced evictions.
+    // Axis 2 (Mode B): OOD probes across forced evictions.
     en_corpus_b.reset_state();
     let mut b_axis2 = Vec::with_capacity(suites.ood_probes.len());
     for (idx, (_, prompt)) in suites.ood_probes.iter().enumerate() {
@@ -948,7 +948,7 @@ fn run_proof1_paired_accuracy(
     let absence_evap_decay_ok =
         post_evap.domain_outcome.absence_ticks > 0 && absence_residual_after < pre_evap_res;
 
-    // Axis 3 (Arm B, post-restart): Guard probes across forced evictions.
+    // Axis 3 (Mode B, post-restart): Guard probes across forced evictions.
     let mut en_corpus_b = build_corpus_from_inputs(&restart_reloaded, backend, &suites.en_inputs)?;
     en_corpus_b.reset_state();
     let mut b_axis3 = Vec::with_capacity(suites.rep_probes.len());
@@ -964,7 +964,7 @@ fn run_proof1_paired_accuracy(
         )?);
     }
 
-    // Axis 4 (Arm B, post-restart): EN & JA probes across forced evictions.
+    // Axis 4 (Mode B, post-restart): EN & JA probes across forced evictions.
     en_corpus_b.reset_state();
     let mut b_axis4_en = Vec::with_capacity(suites.en_part_probes.len());
     for probe in &suites.en_part_probes {
@@ -1005,14 +1005,14 @@ fn run_proof1_paired_accuracy(
         &mut now_sec,
     )?;
 
-    // Aggregate direct paired comparison Arm A vs Arm B.
+    // Aggregate direct paired comparison Mode A vs Mode B.
     let mut sig_ok = 0usize;
     let mut sig_tot = 0usize;
 
     let mut a1_tok_ok = 0usize;
     let (mut a1_hits, mut a1_hit_tot, mut a1_sf, mut a1_sf_tot) = (0, 0, 0, 0);
     let mut gen_ms_sum = 0.0_f64;
-    for (a, b) in ref_arm.axis1.iter().zip(b_axis1.iter()) {
+    for (a, b) in ref_mode.axis1.iter().zip(b_axis1.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1030,7 +1030,7 @@ fn run_proof1_paired_accuracy(
     let mut a2_unobs = 0usize;
     let mut a2_max_kl = 0.0_f64;
     let mut a2_kl_delta_max = 0.0_f64;
-    for (a, b) in ref_arm.axis2.iter().zip(b_axis2.iter()) {
+    for (a, b) in ref_mode.axis2.iter().zip(b_axis2.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig
             && a.unobserved == b.unobserved
@@ -1051,7 +1051,7 @@ fn run_proof1_paired_accuracy(
     let mut a3_dlp_sum = 0.0_f64;
     let mut a3_dlp_cnt = 0usize;
     let mut a3_dlp_delta_max = 0.0_f64;
-    for (a, b) in ref_arm.axis3.iter().zip(b_axis3.iter()) {
+    for (a, b) in ref_mode.axis3.iter().zip(b_axis3.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig && a.trap == b.trap {
             sig_ok += 1;
@@ -1071,7 +1071,7 @@ fn run_proof1_paired_accuracy(
     }
 
     let (mut en_disj, mut en_par) = (0usize, 0usize);
-    for (a, b) in ref_arm.axis4_en.iter().zip(b_axis4_en.iter()) {
+    for (a, b) in ref_mode.axis4_en.iter().zip(b_axis4_en.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1089,7 +1089,7 @@ fn run_proof1_paired_accuracy(
     }
 
     let (mut ja_disj, mut ja_par) = (0usize, 0usize);
-    for (a, b) in ref_arm.axis4_ja.iter().zip(b_axis4_ja.iter()) {
+    for (a, b) in ref_mode.axis4_ja.iter().zip(b_axis4_ja.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1250,7 +1250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_pb.elapsed().as_secs_f64() * 1000.0
     );
 
-    // Load representative fixtures shared across Arm A (unpaged) and Arm B (paged).
+    // Load representative fixtures shared across Mode A (unpaged) and Mode B (paged).
     let en_fx = load_gcso_corpus(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let all_ood = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
     let (all_rep, all_en_part) =

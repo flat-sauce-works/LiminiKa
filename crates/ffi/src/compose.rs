@@ -56,14 +56,22 @@ pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        // SAFETY: `read_ref` validates non-null and alignment; caller guarantees valid storage.
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkComposeSlotsParams` so undersized caller structs fail
+        // closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if let Err(code) = validate_struct_size::<LmnkComposeSlotsParams>(params_size) {
+            return code;
+        }
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness from `out` verified
+        // above.
         let p = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkComposeSlotsParams>(p.struct_size) {
-            return code;
-        }
         if (p.slot_count as usize) > SLOT_COUNT
             || p.global_scale_q7 > Q7_UNIT
             || p.reserved != [0; 4]
@@ -71,16 +79,19 @@ pub unsafe extern "C" fn lmnk_compose_signed_slots_16x64(
             return LMNK_ERR_INVALID_ARGUMENT;
         }
 
-        // SAFETY: `read_slice` validates non-null, alignment, and length bounds; caller guarantees
-        // `slots_len` readable `i8` elements.
-        let raw_slots = match unsafe { ptr_util::read_slice(slots_16x64, slots_len) } {
+        if slots_len > (isize::MAX as usize) {
+            return LMNK_ERR_INVALID_ARGUMENT;
+        }
+        let required = (p.slot_count as usize) * VECTOR_LEN;
+        if slots_len < required {
+            return LMNK_ERR_BUFFER_TOO_SMALL;
+        }
+        // SAFETY: Non-null, alignment, disjointness from `out`, and `required <= slots_len <=
+        // isize::MAX` verified above; caller guarantees `slots_len` readable `i8` elements.
+        let raw_slots = match unsafe { ptr_util::read_slice(slots_16x64, required) } {
             Ok(s) => s,
             Err(code) => return code,
         };
-        let required = (p.slot_count as usize) * VECTOR_LEN;
-        if raw_slots.len() < required {
-            return LMNK_ERR_BUFFER_TOO_SMALL;
-        }
 
         let mut stack_slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
         let mut s = 0usize;

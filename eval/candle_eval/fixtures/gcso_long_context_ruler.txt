@@ -1,5 +1,8 @@
+# name: eval/candle_eval/fixtures/gcso_long_context_ruler.txt
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Read-only symmetric EN/JA long-context evaluation suite anchored on frozen
-# docs/paper/{en,ja}/GCSO.md sections [2, 3, 13, 17, 20, 21, 23, 24, 29, 30, 34, 36].
+# docs/paper/{en,ja}/GCSO.md sections [2, 13, 17, 21, 23, 24, 29, 30, 34].
 #
 # Formats:
 #   [JA_NEGATION_CUES]  -> one cue per line

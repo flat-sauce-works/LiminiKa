@@ -10,8 +10,8 @@ use liminika_core::{CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_PORTABLE_PACKAGE, S
 use liminika_host::{WallClockSec, validate_archive_relative_path};
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, SECTION_KIND_IMMUTABLE_ASSET,
-    SigningKeyPair, VerifyingPublicKey, pack_lmnk_to_lmnkp, seal_container_sections_with_hash,
-    verify_lmnkp,
+    SigningKeyPair, VerifyingPublicKey, compute_digest_bytes, digest_to_hex, pack_lmnk_to_lmnkp,
+    seal_container_sections_with_hash, verify_lmnkp,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -79,10 +79,21 @@ fuzz_target!(|data: &[u8]| {
     {
         return;
     }
-    if builder
-        .add_source_lmnk(MINIMAL_PORTABLE_SPEC.as_bytes().to_vec())
-        .is_err()
-    {
+    let source_spec = if (mode & 0x08) != 0 {
+        let digest_hex = digest_to_hex(&compute_digest_bytes(algo, body));
+        let digest_kw = match algo {
+            HashAlgorithm::Sha256 => "sha256",
+            HashAlgorithm::Blake3 => "blake3",
+        };
+        format!(
+            "resource fuzz_res {{\n    path = \"assets/fuzz_res.bin\"\n    {digest_kw} = \
+             \"{digest_hex}\"\n}}\n\nspace root {{\n    uses = fuzz_res\n    port p0 {{\n        \
+             role = anchor\n    }}\n}}\n"
+        )
+    } else {
+        MINIMAL_PORTABLE_SPEC.to_string()
+    };
+    if builder.add_source_lmnk(source_spec.into_bytes()).is_err() {
         return;
     }
     if (mode & 0x08) != 0 {

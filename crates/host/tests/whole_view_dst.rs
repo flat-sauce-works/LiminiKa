@@ -19,18 +19,18 @@ use std::rc::Rc;
 
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
-    BrokerPolicy, BrokerRecencyView, DomainId, DomainMapFilter, DomainRuntime, DomainStepRequest,
-    DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES,
-    HoldTicks, MAX_BROKER_AXES, MapTelemetrySnapshot, NoopStateStore, OffloadTier, PageLocator,
-    PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-    SpaceStateStore, StateStoreError, StaticTelemetrySource, TelemetryScope, WallClockSec,
-    WarmPoolViewStats,
+    BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DomainId, DomainMapFilter,
+    DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
+    ExecutorSlotId, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES, MapTelemetrySnapshot,
+    NoopStateStore, OffloadTier, PageLocator, PersistenceMode, ReclaimResult, SlotHookError,
+    SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
+    StaticTelemetrySource, TelemetryScope, WallClockSec, WarmPoolViewStats,
 };
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW,
+    PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
@@ -578,6 +578,8 @@ struct PublicViewDigest {
     step_counts: Vec<Option<u32>>,
     static_mermaid: String,
     live_mermaid: String,
+    live_mermaid_with_axes: String,
+    estimated_index_ram_bytes: Option<usize>,
 }
 
 fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
@@ -598,6 +600,8 @@ fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
         step_counts,
         static_mermaid: v.render_static_mermaid(DomainMapFilter::All),
         live_mermaid: v.render_live_mermaid(DomainMapFilter::All),
+        live_mermaid_with_axes: v.render_live_mermaid_with_axes(DomainMapFilter::All),
+        estimated_index_ram_bytes: v.estimated_index_ram_bytes(),
     }
 }
 
@@ -1736,4 +1740,226 @@ fn dst_shrinker_positive_control_reduces_synthetic_failure() {
         vec![1, 2, 3],
         "ddmin shrinker must reduce a 64-op trace to the exact 3-op minimal counterexample"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. CrossBoundaryLink + Timeless + ParentTurns + Faulted Telemetry DST Check
+// ---------------------------------------------------------------------------
+
+fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
+    let bounds = default_bounds();
+    let res = default_resonance();
+    let hub = make_hub_topo();
+    let portable = make_portable_egress_view_topo();
+    let mut timeless_topo = SpaceTopology::empty();
+    timeless_topo.port_count = 2;
+    timeless_topo.flags = TOPOLOGY_FLAG_TIMELESS;
+    timeless_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS,
+    );
+    timeless_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    timeless_topo.recompute_masks();
+    timeless_topo.lane_count = 1;
+    timeless_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+    let mut leaf_with_timeless = portable;
+    leaf_with_timeless.port_count = 5;
+    leaf_with_timeless.ports[4] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    leaf_with_timeless.recompute_masks();
+    leaf_with_timeless.lanes[0] = LaneSpec::new(0b1_1111, 0b0_0001, 64, LANE_FLAG_BYPASS_OK);
+
+    AtlasBlueprint {
+        spaces: vec![
+            SpaceBlueprint {
+                name: "root_hub".to_string(),
+                parent: None,
+                parent_port: 0,
+                role_flags: PORT_ROLE_ANCHOR,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x1010_2020,
+                domain_tag: 1,
+                topology: hub,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "root_hub.lmnk".to_string(),
+                    state_rel: Some("state/root_hub.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(1)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "branch_mid".to_string(),
+                parent: Some(0),
+                parent_port: 4,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x2020_3030,
+                domain_tag: 2,
+                topology: portable,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "branch_mid.lmnk".to_string(),
+                    state_rel: Some("state/branch_mid.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(2)),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+                    60,
+                ))),
+            },
+            SpaceBlueprint {
+                name: "fast_leaf".to_string(),
+                parent: Some(1),
+                parent_port: 1,
+                role_flags: PORT_ROLE_SUBSPACE,
+                temporal_kind: TemporalKind::Temporal,
+                is_local_only: false,
+                locality_sig_hint: 0x3030_4040,
+                domain_tag: 3,
+                topology: leaf_with_timeless,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "fast_leaf.lmnk".to_string(),
+                    state_rel: Some("state/fast_leaf.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(3)),
+                absence_mode: Some(AbsenceClockMode::ParentTurns(2)),
+            },
+            SpaceBlueprint {
+                name: "timeless_rules".to_string(),
+                parent: Some(0),
+                parent_port: 5,
+                role_flags: PORT_ROLE_TIMELESS,
+                temporal_kind: TemporalKind::Timeless,
+                is_local_only: false,
+                locality_sig_hint: 0x4040_5050,
+                domain_tag: 4,
+                topology: timeless_topo,
+                bound_specs: bounds,
+                resonance: res,
+                page_locator: PageLocator {
+                    blueprint_rel: "timeless_rules.lmnk".to_string(),
+                    state_rel: Some("state/timeless_rules.lmnkl".to_string()),
+                },
+                executor_slot: Some(ExecutorSlotId(4)),
+                absence_mode: None,
+            },
+        ],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 2,
+            local_port: 4,
+            target: 3,
+        }],
+    }
+}
+
+#[test]
+fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
+    let bp = build_timeless_cross_link_blueprint();
+    let origin = WallClockSec::new(1_770_000_000);
+    let clean_tel = StaticTelemetrySource::new([4_000, 4_000]);
+    let fault_tel = StaticTelemetrySource::with_faults([28_000, 4_000], [true, false]);
+
+    for seed in configured_seeds().into_iter().take(8) {
+        let mut rng = SplitMix64::new(seed ^ 0x5449_4D45);
+        let mut rt_paged = DomainRuntime::new(
+            &bp,
+            Box::new(FaultyMemStore::default()),
+            2,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .expect("paged runtime");
+        let mut rt_unpaged = DomainRuntime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            8,
+            EvaporationUnitSec::new(60),
+            origin,
+        )
+        .expect("unpaged runtime");
+
+        let mut now = origin;
+        for step in 0..32u64 {
+            now = now.saturating_add_sec(15);
+            let focus = SpaceId(rng.next_u32() % 3); // 0=root, 1=branch_mid, 2=fast_leaf
+            let sig = 0x5500_0001 ^ (rng.next_u32() & 0x00FF_FFFF);
+            let exterior = rng.chance(1, 2);
+            let conflict = if exterior {
+                (rng.next_u32() % 80 + 16) as u8
+            } else {
+                0
+            };
+            let inp = make_public_input(sig, exterior, conflict);
+            let tel = if step % 7 == 0 {
+                &fault_tel
+            } else {
+                &clean_tel
+            };
+            let mut bp_b = StepBudget::new(6);
+            let mut bu_b = StepBudget::new(6);
+            let out_p = rt_paged
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: focus,
+                        base_input: &inp,
+                        query_sig: sig,
+                        telemetry: tel,
+                        hop_budget: &mut bp_b,
+                        now_unix_sec: now,
+                    },
+                    None,
+                )
+                .expect("paged step");
+            let out_u = rt_unpaged
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: focus,
+                        base_input: &inp,
+                        query_sig: sig,
+                        telemetry: tel,
+                        hop_budget: &mut bu_b,
+                        now_unix_sec: now,
+                    },
+                    None,
+                )
+                .expect("unpaged step");
+            assert_eq!(
+                out_p.pulse, out_u.pulse,
+                "seed={seed} step={step}: pulse parity"
+            );
+            assert_eq!(
+                out_p.absence_ticks, out_u.absence_ticks,
+                "seed={seed} step={step}: ParentTurns absence_ticks parity"
+            );
+            assert_eq!(
+                out_p.timeless_links_consulted, out_u.timeless_links_consulted,
+                "seed={seed} step={step}: timeless link consultation parity"
+            );
+            // Timeless target must never advance its own local_epoch via CrossBoundaryLink.
+            let lv = rt_paged.whole_view(TelemetryScope::LocalInclusive);
+            assert_eq!(
+                lv.space_worldline(SpaceId(3)).unwrap().local_epoch,
+                LogicalEpoch::ZERO,
+                "timeless target must remain at epoch 0"
+            );
+            // PublicOnly live Mermaid with axes must agree between Paged and Unpaged.
+            assert_eq!(
+                rt_paged
+                    .public_whole_view()
+                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+                rt_unpaged
+                    .public_whole_view()
+                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+            );
+        }
+    }
 }

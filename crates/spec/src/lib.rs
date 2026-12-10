@@ -349,4 +349,117 @@ space pub_root {
             SpecErrorKind::InvalidStructure
         );
     }
+
+    #[test]
+    fn validates_egress_path_two_tier_rules_parent_cycles_and_uses_dedup() {
+        // 1. Hard error: `egress_path = true` lane with zero `egress_sink` ports in `ports`.
+        let no_sink = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_data { slot = 1 role = subspace }
+    lane bad_egress {
+        ports = p_anchor | p_data
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(no_sink).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 2. Hard error: `egress_path = true` lane omits `egress_sink` from `required` when a
+        //    `residual` or confined port exists in the same space.
+        let missing_req_with_residual = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    port p_res { slot = 2 role = residual }
+    lane leaky_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(missing_req_with_residual)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 3. Valid when `p_egress` is in `required` (0 lint diagnostics).
+        let safe_egress = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    port p_res { slot = 2 role = residual }
+    lane safe_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor | p_egress
+        egress_path = true
+    }
+}
+"#;
+        let safe_doc = parse_and_validate_lmnk(safe_egress).expect("safe egress must pass");
+        assert!(lint_document(&safe_doc).is_empty());
+
+        // 4. Non-breaking advisory lint on space without residual/confined ports.
+        let advisory_egress = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    lane loose_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        let adv_doc = parse_and_validate_lmnk(advisory_egress).expect("advisory spec still valid");
+        let diags = lint_document(&adv_doc);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags[0].kind,
+            SpecDiagnosticKind::EgressLaneMissingRequiredSink
+        );
+
+        // 5. Direct AST self-parent and 2-node parent cycle rejection.
+        let mut self_cycle = parse_and_validate_lmnk("space a {}\n").unwrap();
+        self_cycle.spaces[0].parent = Some("a".to_string());
+        assert_eq!(
+            validate_document(&self_cycle).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+        let mut two_cycle = parse_and_validate_lmnk("space a {}\nspace b {}\n").unwrap();
+        two_cycle.spaces[0].parent = Some("b".to_string());
+        two_cycle.spaces[1].parent = Some("a".to_string());
+        assert_eq!(
+            validate_document(&two_cycle).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 6. Repeated `uses` deduplicates onto a single canonical line and round-trips.
+        let dup_uses = r#"
+resource asset_a {
+    path = "assets/a.bin"
+    blake3 = "0000000000000000000000000000000000000000000000000000000000000000"
+}
+resource asset_b {
+    path = "assets/b.bin"
+    blake3 = "1111111111111111111111111111111111111111111111111111111111111111"
+}
+space root {
+    uses = asset_a | asset_a | asset_b | asset_a
+}
+"#;
+        let doc = parse_and_validate_lmnk(dup_uses).expect("dup uses valid");
+        let rendered = doc.render_canonical();
+        assert!(rendered.contains("uses = asset_a | asset_b"));
+        assert_eq!(rendered.matches("uses =").count(), 1);
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical");
+        assert_eq!(reparsed.render_canonical(), rendered);
+    }
 }

@@ -848,3 +848,214 @@ space root {
     let _ = fs::remove_dir_all(&dir_ram);
     let _ = fs::remove_dir_all(&dir_disk);
 }
+
+#[test]
+fn deep_audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
+    use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, encode_container};
+    use liminika_store::{verify_archive_entries_integrity, verify_container_integrity};
+
+    // 1. P1-1: Strict ZIP framing (reject non-empty CD extra, non-0x4C4D LFH extra, non-zero
+    //    0x4C4D padding, non-zero cd_external_attr, and LFH/CD mod_time mismatch).
+    let mut b = LmnkPackageBuilder::new();
+    b.add_entry("payload.bin", b"deterministic".to_vec(), false)
+        .expect("add entry");
+    let valid_zip = b.build().expect("build valid zip");
+    let cd_sig = 0x0201_4B50u32.to_le_bytes();
+    let cd_pos = valid_zip
+        .windows(4)
+        .position(|w| w == cd_sig)
+        .expect("locate CD header");
+
+    // 1a. Non-zero `cd_external_attr` (offset +38..+42 in CD header).
+    let mut bad_attr = valid_zip.clone();
+    bad_attr[cd_pos + 38..cd_pos + 42].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_attr),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+
+    // 1b. LFH/CD `mod_time` mismatch (offset +10..+12 in LFH).
+    let mut bad_time = valid_zip.clone();
+    bad_time[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_time),
+        Err(LmnkPackageError::HeaderMismatch(_))
+    ));
+
+    // 1c. Non-empty CD extra field (inject 4 bytes after CD name and update EOCD cd_size).
+    let mut bad_cd_extra = valid_zip.clone();
+    let eocd_sig = 0x0605_4B50u32.to_le_bytes();
+    let eocd_pos = bad_cd_extra
+        .windows(4)
+        .position(|w| w == eocd_sig)
+        .expect("locate EOCD");
+    bad_cd_extra[cd_pos + 30..cd_pos + 32].copy_from_slice(&4u16.to_le_bytes());
+    let old_cd_size = u32::from_le_bytes(
+        bad_cd_extra[eocd_pos + 12..eocd_pos + 16]
+            .try_into()
+            .unwrap(),
+    );
+    bad_cd_extra[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&(old_cd_size + 4).to_le_bytes());
+    bad_cd_extra.splice(eocd_pos..eocd_pos, [0xAA, 0xBB, 0xCC, 0xDD]);
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_cd_extra),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+
+    // 1d. Non-`0x4C4D` LFH extra TLV (aligned entry has a 0x4C4D extra record; mutate its tag).
+    let mut aligned_b = LmnkPackageBuilder::new();
+    aligned_b
+        .add_entry("aligned.bin", b"aligned64".to_vec(), true)
+        .expect("add aligned entry");
+    let aligned_zip = aligned_b.build().expect("build aligned zip");
+    let lfh_name_len = u16::from_le_bytes([aligned_zip[26], aligned_zip[27]]) as usize;
+    let lfh_extra_len = u16::from_le_bytes([aligned_zip[28], aligned_zip[29]]) as usize;
+    assert!(
+        lfh_extra_len >= 4,
+        "aligned entry must carry 0x4C4D extra TLV"
+    );
+    let mut bad_tlv_id = aligned_zip.clone();
+    bad_tlv_id[30 + lfh_name_len..30 + lfh_name_len + 2].copy_from_slice(&0x5555u16.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_tlv_id),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+    if lfh_extra_len > 4 {
+        let mut bad_tlv_pad = aligned_zip.clone();
+        bad_tlv_pad[30 + lfh_name_len + 4] = 0xFF;
+        assert!(matches!(
+            LmnkPackageOwned::from_bytes(bad_tlv_pad),
+            Err(LmnkPackageError::MalformedArchive(_))
+        ));
+    }
+
+    // 2. P1-2: `detach_local()` preserves bit-exact `public_base_crc32()` even when a `local_only`
+    //    child precedes a portable child and when `observes` is declared on a portable space.
+    let spec_local_first = r#"
+space hub {
+    role = anchor
+    port p_anchor { slot = 0 role = anchor }
+    port p_slot1 { slot = 1 role = subspace }
+    port p_slot2 { slot = 2 role = subspace }
+    port p_slot3 { slot = 3 role = subspace }
+
+    space priv_vault {
+        local_only = true
+        tags = local_only | secret
+        restrict = local_only | no_egress
+    }
+
+    space pub_worker {
+        observes = pub_rules
+    }
+
+    space pub_rules {
+        kind = timeless
+        role = timeless | read_only
+    }
+}
+"#;
+    let full_doc = parse_and_validate_lmnk(spec_local_first).expect("parse local-first spec");
+    let detached_doc = full_doc.detach_local();
+    let (_, _, full_atlas) = compile_lmnk_source_to_atlas(
+        spec_local_first,
+        "local_first.lmnk",
+        default_host_bounds(),
+        default_host_resonance(),
+    )
+    .expect("compile full atlas");
+    let (_, _, det_atlas) = compile_lmnk_source_to_atlas(
+        &detached_doc.render_canonical(),
+        "local_first.lmnk",
+        default_host_bounds(),
+        default_host_resonance(),
+    )
+    .expect("compile detached atlas");
+    assert_eq!(
+        full_atlas.public_base_crc32(),
+        det_atlas.public_base_crc32(),
+        "P1-2: public_base_crc32 must be invariant under detach_local regardless of local_only order"
+    );
+
+    // 3. P1-6: Reject security section (`0xFF01`) with `flags != 0` and non-security sections
+    //    placed after security sections.
+    let payload = [0x11u8; 16];
+    let digest = compute_digest_bytes(HashAlgorithm::Sha256, &payload);
+    let mut bad_sec_flags = vec![0u8; 512];
+    let n1 = encode_container(
+        CONTAINER_FLAG_SNAPSHOT,
+        0x1234_5678,
+        1_700_000_000,
+        &[
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &payload,
+            },
+            SectionInput {
+                kind: SECTION_KIND_CONTENT_HASH,
+                flags: 1, // non-zero flags on security section must be rejected
+                payload: &digest,
+            },
+        ],
+        &mut bad_sec_flags,
+    )
+    .expect("write bad-flags container");
+    bad_sec_flags.truncate(n1);
+    assert!(matches!(
+        verify_container_integrity(&bad_sec_flags, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    let mut bad_order = vec![0u8; 512];
+    let n2 = encode_container(
+        CONTAINER_FLAG_SNAPSHOT,
+        0x1234_5678,
+        1_700_000_000,
+        &[
+            SectionInput {
+                kind: SECTION_KIND_CONTENT_HASH,
+                flags: 0,
+                payload: &digest,
+            },
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &payload,
+            },
+        ],
+        &mut bad_order,
+    )
+    .expect("write misordered container");
+    bad_order.truncate(n2);
+    assert!(matches!(
+        verify_container_integrity(&bad_order, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    // Non-canonical case variant of reserved integrity entry (`INTEGRITY.SHA256`) rejected.
+    let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.SHA256", &[0u8; 32])];
+    assert!(matches!(
+        verify_archive_entries_integrity(&case_entries, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    // 4. P1-7: `verify_lmnkp` rejects missing/corrupt `manifest.json` even with valid hash/sig.
+    let kp = SigningKeyPair::generate().expect("keygen");
+    let vk = kp.verifying_key();
+    let minimal_spec = "space root { role = anchor }\n";
+    let mut bad_pkg = LmnkPackageBuilder::new();
+    bad_pkg
+        .add_entry(LMNKP_ENTRY_SOURCE, minimal_spec.as_bytes().to_vec(), false)
+        .unwrap();
+    bad_pkg
+        .add_entry("manifest.json", b"not-json".to_vec(), false)
+        .unwrap();
+    let bad_pkg_bytes = bad_pkg
+        .build_sealed(HashAlgorithm::Sha256, Some(&kp))
+        .unwrap();
+    assert!(matches!(
+        verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)),
+        Err(LmnkPackageError::MalformedArchive(_))
+    ));
+}

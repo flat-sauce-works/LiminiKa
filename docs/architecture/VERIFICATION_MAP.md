@@ -10,8 +10,8 @@
 flowchart TD
 Human["Human Maintainer<br/>(Amendment Sovereignty)"]
 subgraph StaticEnvelope["Static Verification Envelope (xtask/src/envelope/)"]
-EnvData["envelope/{workspace,policy,invariants}.rs<br/>(20 invariants, 76 typed anchors)"]
-Gates["gates/{dag,purity,verification}.rs<br/>(Read-Only Checks + Positive Controls)"]
+EnvData["envelope/{workspace,policy,invariants}.rs<br/>(20 invariants, 78 typed anchors)"]
+Gates["gates/{dag,purity,verification,corrosion}.rs<br/>(Read-Only Checks + Positive Controls)"]
 Render["render/{architecture_map,verification_map}.rs<br/>(Write-Only Sinks)"]
 end
 subgraph DynamicEnvelope["Dynamic Verification Envelope (crates/host/tests/whole_view_dst.rs)"]
@@ -32,15 +32,15 @@ Ext -.->|specialized audits| System
 
 ## 6-Column Coverage Matrix (`COVERED` / `N/A` / `GAP`)
 
-Summary: **20** load-bearing invariants, **76** machine-checked anchors, **2** tracked verification gaps (`Lacuna`), **2** authorized manual `#[ignore]` probes.
+Summary: **20** load-bearing invariants, **78** machine-checked anchors, **2** tracked verification gaps (`Lacuna`), **2** authorized manual `#[ignore]` probes.
 
 | ID | Invariant | Cadence | Unit/Integ | DST | Fuzz | Miri | C-ABI | CI/Static |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `INV-01` `[dag-zero-dep]` | Unidirectional 3-Tier Workspace DAG & Core Zero-Ext Purity | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
 | `INV-02` `[permissive-no-copyleft]` | Strict Permissive Licensing & Copyleft Prohibition | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
-| `INV-03` `[frozen-archives]` | Frozen Archive Immutability (CITATION.cff, docs/paper/, tests/fixtures/) | `Every CI` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
-| `INV-04` `[no-std-zero-float-wasm]` | #![no_std], Zero-Float, Zero-std::fs, and 6-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
-| `INV-05` `[forbid-unsafe-ffi-miri]` | 10/11 #![forbid(unsafe_code)] & Audited FFI Pointer Provenance | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
+| `INV-03` `[frozen-archives]` | Frozen Archive Immutability (CITATION.cff, docs/paper/, tests/fixtures/) | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
+| `INV-04` `[no-std-zero-float-wasm]` | `#![no_std]`, Zero-Float, Zero-std::fs, and 6-Crate WASM Portability | `Every CI` | `COVERED` | `N/A` | `N/A` | `N/A` | `N/A` | `COVERED` |
+| `INV-05` `[forbid-unsafe-ffi-miri]` | 10/11 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-06` `[wire-pod-zero-alloc]` | Power-of-Four Wire POD Layout & Zero-Heap-Allocation Hot Path | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `COVERED` | `COVERED` |
 | `INV-07` `[lacuna-clearance-mint]` | Lossless Lacuna Semilattice & Affine Clearance Mint Confinement | `Every CI` | `COVERED` | `N/A` | `N/A` | `COVERED` | `N/A` | `COVERED` |
 | `INV-08` `[taint-triad-confinement]` | Three-Way Turn-Taint Triad & Monotonic Egress Confinement | `Every CI` | `COVERED` | `COVERED` | **`GAP`** | `COVERED` | `COVERED` | `COVERED` |
@@ -63,7 +63,7 @@ Summary: **20** load-bearing invariants, **76** machine-checked anchors, **2** t
 | :--- | :--- | :--- | :--- |
 | `INV-01` `[dag-zero-dep]` | Workspace | Core crate depends on adapter/external crate, or reverse layer edge appears in Cargo.toml/Cargo.lock. | [`xtask:dag`](../../xtask/src/gates/dag.rs), [`workspace_crate_specs_have_unique_ids_and_valid_dag_references`](../../xtask/src/gates/mod.rs), [`ci:hygiene-and-arch-check`](../../.github/workflows/ci.yml), [`ci:license-ip-gate`](../../.github/workflows/ci.yml) |
 | `INV-02` `[permissive-no-copyleft]` | Supply Chain | Copyleft license token, unapproved crates.io dependency, or RustSec advisory enters root or eval lockfiles. | [`xtask:copyleft`](../../xtask/src/gates/verification.rs), [`positive_control_copyleft_scanner_rejects_injected_non_permissive_keywords`](../../xtask/src/gates/verification.rs), [`ci:license-ip-gate`](../../.github/workflows/ci.yml) |
-| `INV-03` `[frozen-archives]` | Repository | Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/. | [`ci:license-ip-gate`](../../.github/workflows/ci.yml), [`ci:meta-citation-check`](../../.github/workflows/ci.yml) |
+| `INV-03` `[frozen-archives]` | Repository | Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/. | [`xtask:frozen_archive_integrity`](../../xtask/src/gates/corrosion.rs), [`positive_and_negative_controls_for_frozen_sha256_and_metadata_gates`](../../xtask/src/gates/corrosion.rs), [`ci:license-ip-gate`](../../.github/workflows/ci.yml), [`ci:meta-citation-check`](../../.github/workflows/ci.yml) |
 | `INV-04` `[no-std-zero-float-wasm]` | Lv.0..=Lv.3 + Projection | Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host/projection crates. | [`xtask:purity`](../../xtask/src/gates/purity.rs), [`lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map`](../../xtask/src/gates/mod.rs), [`ci:rust-check-matrix`](../../.github/workflows/ci.yml), [`ci:msrv-check`](../../.github/workflows/ci.yml) |
 | `INV-05` `[forbid-unsafe-ffi-miri]` | Workspace + FFI | Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing under Miri. | [`xtask:unsafe_boundary`](../../xtask/src/gates/purity.rs), [`uninit_outputs_and_overlapping_pointers_are_sound_under_miri`](../../crates/ffi/tests/ffi_parity_and_adversarial.rs), [`ci:miri`](../../.github/workflows/ci.yml) |
 | `INV-06` `[wire-pod-zero-alloc]` | Lv.0..=Lv.2 + FFI | BoundaryPulse/POD layout drifts or hot-path kernel/core/FFI performs any heap allocation. | [`boundary_pulse_layout_has_zero_implicit_padding_and_tail_reserve`](../../crates/liminal/src/pulse.rs), [`scenario_d_step_kernel_performs_strictly_zero_heap_allocations`](../../crates/kernel/tests/zero_alloc.rs), [`test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations`](../../crates/core/tests/zero_alloc_and_bench.rs), [`all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths`](../../crates/ffi/tests/zero_alloc.rs), [`pod_wire_and_telemetry_size_budgets`](../../crates/host/tests/resource_budget_checks.rs) |

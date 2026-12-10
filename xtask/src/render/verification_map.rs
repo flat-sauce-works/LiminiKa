@@ -82,7 +82,7 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
            subgraph StaticEnvelope[\"Static Verification Envelope (xtask/src/envelope/)\"]\n\
              EnvData[\"envelope/{{workspace,policy,invariants}}.rs<br/>\
              ({total_obligations} invariants, {total_anchors} typed anchors)\"]\n\
-             Gates[\"gates/{{dag,purity,verification}}.rs<br/>(Read-Only Checks + Positive Controls)\"]\n\
+             Gates[\"gates/{{dag,purity,verification,corrosion}}.rs<br/>(Read-Only Checks + Positive Controls)\"]\n\
              Render[\"render/{{architecture_map,verification_map}}.rs<br/>(Write-Only Sinks)\"]\n\
            end\n\
            subgraph DynamicEnvelope[\"Dynamic Verification Envelope (crates/host/tests/whole_view_dst.rs)\"]\n\

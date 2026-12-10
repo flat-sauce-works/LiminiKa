@@ -46,7 +46,10 @@
 use core::mem::{align_of, size_of};
 
 use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
-use liminika_liminal::{ATOMIC_FRAME_BYTES, Action, Clearance};
+use liminika_liminal::{
+    ATOMIC_FRAME_BYTES, Action, Clearance, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, restrict_blocks_egress,
+};
 
 use crate::invariants::{ALL_SLOTS_MASK, POD_SIZE_COMPOSED_VECTOR64, SLOT_COUNT, VECTOR_LEN};
 
@@ -195,6 +198,8 @@ const fn compose_decision_inner(
     if decision.early_calm_return
         || decision.turn_taint_vetoed
         || decision.pulse.is_fault()
+        || !decision.ensemble.policy_report.is_clear()
+        || !decision.ensemble.drop_res.feasible
         || decision.ensemble.ensemble_k == 0
         || decision.ensemble.active_lane_mask == 0
     {
@@ -226,10 +231,12 @@ const fn compose_decision_inner(
 }
 
 /// Clearance-gated `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors strictly when a
-/// live `Lv.1`-minted [`Clearance<Action, SeamMatchInfo>`] witness is presented.
+/// live `Lv.1`-minted [`Clearance<Action, SeamMatchInfo>`] witness (in-turn or
+/// `HorizonMap`-bridged) is presented against an eligible [`KernelDecision`].
 ///
-/// Rejects fail-closed (`None`) if the witness carries zero energy, or if `decision` is calm,
-/// faulted, turn-taint vetoed, or has zero active lanes.
+/// Rejects fail-closed (`None`) if the witness carries zero energy, touches a port blocked by
+/// egress confinement, conflicts with turn-level local/no-egress taint, or if `decision` is calm,
+/// faulted, vetoed, infeasible, or has zero active lanes.
 #[inline]
 #[must_use]
 pub const fn compose_authorized(
@@ -237,7 +244,26 @@ pub const fn compose_authorized(
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
 ) -> Option<ComposedVector64> {
-    if clearance.as_ref().link_energy_q7 == 0 {
+    let info = clearance.as_ref();
+    if info.link_energy_q7 == 0 {
+        return None;
+    }
+    let blocked = decision.pulse.egress_blocked_mask;
+    if blocked != 0 {
+        let l_blk =
+            (info.left_channel as usize) < MAX_PORTS && ((blocked >> info.left_channel) & 1) != 0;
+        let r_blk =
+            (info.right_channel as usize) < MAX_PORTS && ((blocked >> info.right_channel) & 1) != 0;
+        if l_blk || r_blk {
+            return None;
+        }
+    }
+    let combined_restrict = info.combined_restrict | decision.pulse.taint_restrict_mask;
+    let has_local_only = info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY)
+        || (decision.pulse.active_tag_mask & POLICY_TAG_LOCAL_ONLY) != 0;
+    if info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK)
+        && (restrict_blocks_egress(combined_restrict) || has_local_only)
+    {
         return None;
     }
     compose_decision_inner(decision, lane_vectors)
@@ -299,5 +325,74 @@ mod tests {
             ..req
         };
         assert!(compose_signed_slots_16x64(&slots, &cancel_req).is_zero());
+    }
+
+    #[test]
+    fn compose_authorized_rejects_vetoed_infeasible_and_egress_blocked_decisions() {
+        use liminika_kernel::{
+            ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LaneSpec,
+            PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+            SpaceTopology, step_kernel,
+        };
+        use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyEvalReport, PolicyTag, ScopeFrame};
+
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            contact_lens: ContactLens::open(0x12_34_56_78, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 8,
+            max_k: 2,
+        };
+        let mut state = KernelState::new(4_096, 0);
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        input.observations[0].confidence_q7 = 100;
+        input.observations[0].locality_sig = 0x12_34_56_78;
+        input.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+        input.observations[1].confidence_q7 = 100;
+        input.observations[1].locality_sig = 0x12_34_56_78;
+
+        let clean_dec = step_kernel(&topo, &policy, &mut state, &input);
+        let witness = clean_dec
+            .action_clearance()
+            .expect("clean decision must mint action clearance");
+        let lane_vecs = [[16i8; VECTOR_LEN]; MAX_LANES];
+        assert!(compose_authorized(witness, &clean_dec, &lane_vecs).is_some());
+
+        // 1. Unverified or vetoed ensemble policy report -> rejected even with valid witness.
+        let mut unverified_dec = step_kernel(&topo, &policy, &mut state, &input);
+        unverified_dec.ensemble.policy_report =
+            PolicyEvalReport::unverified_with_tags(PolicyTag::NONE);
+        assert!(compose_authorized(witness, &unverified_dec, &lane_vecs).is_none());
+
+        let mut vetoed_dec = step_kernel(&topo, &policy, &mut state, &input);
+        let mut veto_clauses = [liminika_liminal::TagClause::disabled(); 8];
+        veto_clauses[0] = liminika_liminal::TagClause::TAINTED_EGRESS_TRIAD;
+        vetoed_dec.ensemble.policy_report = liminika_liminal::eval_tag_clauses(
+            PolicyTag::new(liminika_liminal::POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK),
+            &veto_clauses,
+        );
+        assert!(vetoed_dec.ensemble.policy_report.is_vetoed());
+        assert!(compose_authorized(witness, &vetoed_dec, &lane_vecs).is_none());
+
+        // 2. Infeasible drop result -> rejected.
+        let mut infeasible_dec = step_kernel(&topo, &policy, &mut state, &input);
+        infeasible_dec.ensemble.drop_res.feasible = false;
+        assert!(compose_authorized(witness, &infeasible_dec, &lane_vecs).is_none());
+
+        // 3. Egress-blocked channel touching witness seam -> rejected.
+        let mut blocked_dec = step_kernel(&topo, &policy, &mut state, &input);
+        blocked_dec.pulse.egress_blocked_mask = 1 << witness.as_ref().right_channel;
+        assert!(compose_authorized(witness, &blocked_dec, &lane_vecs).is_none());
     }
 }

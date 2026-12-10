@@ -615,7 +615,8 @@ pub(crate) fn run_proof4_cross_space_isolation(
         report.triad_total
     );
     println!(
-        "  [Package Gate] reject_without_detach={} | detached_local_traces={} B | public_base_crc32_match={} (0x{:08X})",
+        "  [Package Gate] reject_without_detach={} | detached_local_traces={} B | \
+         public_base_crc32_match={} (0x{:08X})",
         report.detach_reject_ok,
         report.detach_local_trace_bytes,
         report.public_base_crc32_match,

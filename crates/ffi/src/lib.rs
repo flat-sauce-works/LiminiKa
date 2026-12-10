@@ -172,14 +172,15 @@ pub(crate) mod ptr_util {
     }
 
     /// Validates non-null and alignment on `ptr` and reads ONLY the leading `struct_size: u32`
-    /// member at offset `0` without forming `&mut T` over potentially uninitialized tail bytes.
+    /// member at offset `0` without forming `&T`/`&mut T` over potentially undersized or
+    /// uninitialized tail bytes.
     ///
     /// # Safety
     /// When `ptr` is non-null and aligned for `T`, `T` must be `#[repr(C)]` with a leading
     /// `struct_size: u32` member at offset `0` that the caller has initialized.
     #[inline]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_leading_struct_size<T>(ptr: *mut T) -> Result<u32, LmnkStatus> {
+    pub(crate) unsafe fn read_leading_struct_size<T>(ptr: *const T) -> Result<u32, LmnkStatus> {
         check_ptr_align(ptr)?;
         debug_assert!(size_of::<T>() >= size_of::<u32>());
         debug_assert!(core::mem::align_of::<T>() >= core::mem::align_of::<u32>());

@@ -162,11 +162,14 @@ pub const fn attenuate_by_age(
 }
 
 /// Shared non-stalling `-1 LSB` integer decay step for Q0.7 energies toward `floor_q7`.
+///
+/// Monotonically non-increasing: if `level_q7 <= floor_q7`, returns `level_q7` unchanged so
+/// evaporation never creates energy out of zero.
 #[inline(always)]
 #[must_use]
 pub const fn decay_q7_step(level_q7: u8, floor_q7: u8, decay_shift: u8) -> u8 {
     if level_q7 <= floor_q7 {
-        return floor_q7;
+        return level_q7;
     }
     let shift = if decay_shift == 0 {
         1
@@ -219,5 +222,11 @@ mod tests {
 
         assert_eq!(attenuate_by_age(128, AgeEpochs::new(8), 3, false), 64);
         assert_eq!(attenuate_by_age(128, AgeEpochs::MAX, 1, true), 128);
+
+        // Evaporation must never create energy when `level_q7 < floor_override_q7`.
+        let mut zero_trace = EnergyTrace::empty();
+        zero_trace.evaporate(2, 16);
+        assert_eq!(zero_trace.level_q7, 0);
+        assert_eq!(decay_q7_step(4, 16, 2), 4);
     }
 }

@@ -182,7 +182,7 @@ pub unsafe extern "C" fn lmnk_kernel_step(
 
         if !decision_out.is_null() {
             // SAFETY: Non-null, alignment, and disjointness verified above; reads only the leading
-            // `struct_size` initialized by caller.
+            // `struct_size` member initialized by caller.
             let dec_size = match unsafe { ptr_util::read_leading_struct_size(decision_out) } {
                 Ok(v) => v,
                 Err(code) => return code,
@@ -191,13 +191,33 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 return code;
             }
         }
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkKernelPolicy` so undersized caller structs fail
+        // closed without out-of-bounds dereference.
+        let policy_size = match unsafe { ptr_util::read_leading_struct_size(policy) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if let Err(code) = validate_struct_size::<LmnkKernelPolicy>(policy_size) {
+            return code;
+        }
+        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
+        // `struct_size` before forming `&LmnkKernelStepParams` so undersized caller structs fail
+        // closed without out-of-bounds dereference.
+        let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        if let Err(code) = validate_struct_size::<LmnkKernelStepParams>(params_size) {
+            return code;
+        }
 
         // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
         let topo = match unsafe { ptr_util::read_ref(topology) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
         let raw_policy = match unsafe { ptr_util::read_ref(policy) } {
             Ok(v) => v,
             Err(code) => return code,
@@ -207,15 +227,11 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: Non-null, alignment, and disjointness from mutable outputs verified above.
+        // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
         let step_params = match unsafe { ptr_util::read_ref(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-
-        if let Err(code) = validate_struct_size::<LmnkKernelStepParams>(step_params.struct_size) {
-            return code;
-        }
         if step_params.reserved != 0 || step_params.external_fault > 1 {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
