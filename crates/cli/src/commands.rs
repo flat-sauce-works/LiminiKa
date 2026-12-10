@@ -941,4 +941,97 @@ mod tests {
         );
         assert!(parse_cli_args(["unknown-cmd"]).is_err());
     }
+
+    #[test]
+    fn cli_error_boundary_matrix_fires_all_six_cli_error_variants() {
+        use std::fs;
+
+        let mut out = Vec::new();
+        assert!(matches!(
+            parse_cli_args(["unknown-subcmd"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            execute_command(
+                &CliCommand::Check {
+                    input: PathBuf::from(""),
+                    detach_local: false,
+                },
+                &mut out,
+            ),
+            Err(CliError::PathGuard(_))
+        ));
+
+        let tmp =
+            std::env::temp_dir().join(format!("liminika_cli_err_matrix_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+
+        let missing_lmnk = tmp.join("missing_file.lmnk");
+        assert!(matches!(
+            execute_command(
+                &CliCommand::Check {
+                    input: missing_lmnk,
+                    detach_local: false,
+                },
+                &mut out,
+            ),
+            Err(CliError::Io(_))
+        ));
+
+        let bad_lmnk = tmp.join("bad_syntax.lmnk");
+        fs::write(&bad_lmnk, "space broken {").expect("write bad lmnk");
+        assert!(matches!(
+            execute_command(
+                &CliCommand::Check {
+                    input: bad_lmnk,
+                    detach_local: false,
+                },
+                &mut out,
+            ),
+            Err(CliError::Compile(_))
+        ));
+
+        let bad_pkg = tmp.join("corrupt.lmnkp");
+        fs::write(&bad_pkg, b"NOT_A_VALID_LMNKP_ZIP").expect("write bad pkg");
+        assert!(matches!(
+            execute_command(
+                &CliCommand::Verify {
+                    input: bad_pkg,
+                    pubkey: None,
+                },
+                &mut out,
+            ),
+            Err(CliError::Package(_))
+        ));
+
+        let bad_pub = tmp.join("bad.pub");
+        fs::write(&bad_pub, b"short_key").expect("write bad pubkey");
+        let valid_lmnk = tmp.join("ok.lmnk");
+        let valid_pkg = tmp.join("ok.lmnkp");
+        fs::write(&valid_lmnk, "space root { role = anchor }\n").expect("write ok lmnk");
+        execute_command(
+            &CliCommand::Pack {
+                input: valid_lmnk,
+                output: valid_pkg.clone(),
+                detach_local: false,
+                hash: HashAlgorithm::Blake3,
+                sign_key: None,
+                asset_root: None,
+            },
+            &mut out,
+        )
+        .expect("pack valid pkg");
+        assert!(matches!(
+            execute_command(
+                &CliCommand::Verify {
+                    input: valid_pkg,
+                    pubkey: Some(bad_pub),
+                },
+                &mut out,
+            ),
+            Err(CliError::Integrity(_))
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -386,11 +386,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             "SECRET + UNTRUSTED_IN + EGRESS_SINK grants Action/Commit clearance or bypasses ",
             "recall taint."
         ),
-        cadence: ExecutionCadence::EveryCi,
+        cadence: ExecutionCadence::CiAndFuzz,
         coverage: CoverageMatrix {
             unit_integ: CoverageState::Covered,
             dst: CoverageState::Covered,
-            fuzz: CoverageState::Gap,
+            fuzz: CoverageState::Covered,
             miri: CoverageState::Covered,
             c_abi: CoverageState::Covered,
             ci_static: CoverageState::Covered,
@@ -399,6 +399,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "crates/kernel/tests/non_llm_domains.rs",
                 fn_name: "scenario_a_system_control_secret_isolation_and_egress_guard",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/kernel/tests/kernel_taint_diff.rs",
+                fn_name: "inv08_kernel_taint_independent_reference_differential_sweep",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -415,6 +420,9 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 file: "adapters/llm/tests/runtime_bridge_e2e.rs",
                 fn_name: "paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress",
                 allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/kernel_taint_diff.rs",
             },
         ],
     },
@@ -486,6 +494,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "crates/host/tests/whole_view_dst.rs",
                 fn_name: "dst_parity_verifier",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -636,6 +649,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/spec_and_package.rs",
+                fn_name: "lmnk_metamorphic_canonical_and_local_order_invariance",
+                allow_ignored: false,
+            },
             VerificationAnchor::FuzzTarget {
                 file: "fuzz/fuzz_targets/lmnk_spec.rs",
             },
@@ -673,6 +691,16 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "crates/core/tests/container_fault_injection.rs",
+                fn_name: "lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/fault_injection_store.rs",
+                fn_name: "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
+                allow_ignored: false,
+            },
             VerificationAnchor::FuzzTarget {
                 file: "fuzz/fuzz_targets/lmnkl_state.rs",
             },
@@ -706,6 +734,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
+                file: "crates/store/tests/fault_injection_store.rs",
+                fn_name: "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
                 file: "crates/cli/tests/cli_e2e.rs",
                 fn_name: "cli_check_inspect_pack_verify_across_all_example_blueprints",
                 allow_ignored: false,
@@ -727,11 +760,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",
             "kernel, or sanitizer/CTest fails."
         ),
-        cadence: ExecutionCadence::EveryCi,
+        cadence: ExecutionCadence::CiAndFuzz,
         coverage: CoverageMatrix {
             unit_integ: CoverageState::Covered,
             dst: CoverageState::NotApplicable,
-            fuzz: CoverageState::Gap,
+            fuzz: CoverageState::Covered,
             miri: CoverageState::Covered,
             c_abi: CoverageState::Covered,
             ci_static: CoverageState::Covered,
@@ -750,6 +783,14 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
                 fn_name: "kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs",
                 allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/ffi/tests/ffi_abi_diff.rs",
+                fn_name: "inv17_ffi_c_abi_14_export_differential_and_adversarial_sweep",
+                allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/ffi_abi_diff.rs",
             },
             VerificationAnchor::CTest {
                 cmake_file: "ffi/tests/CMakeLists.txt",
@@ -879,6 +920,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "tree_audit",
                 file: "xtask/src/gates/tree_audit.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "boundary_coverage",
+                file: "xtask/src/gates/boundary_coverage.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/boundary_coverage.rs",
+                fn_name: "positive_and_negative_controls_for_error_variants_and_c_err_macros",
+                allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/tree_audit.rs",

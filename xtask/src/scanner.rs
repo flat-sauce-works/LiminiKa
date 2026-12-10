@@ -1408,3 +1408,150 @@ impl RepoTree {
         self.files.iter().map(|f| f.rel.as_str()).collect()
     }
 }
+
+/// Extracts ONLY test-module code (`#[cfg(test)] mod ...`) from `source`, stripping comments and
+/// string/char literals while preserving line structure.
+pub fn extract_test_only_code(source: &str) -> String {
+    let clean = strip_comments_and_literals_preserve_tests(source);
+    if !clean.contains("cfg") || !clean.contains("test") {
+        return String::new();
+    }
+    let clean_lines: Vec<&str> = clean.split('\n').collect();
+    let test_lines = find_cfg_test_module_lines_from_clean(&clean_lines);
+    if test_lines.is_empty() {
+        return String::new();
+    }
+    clean_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, &line)| if test_lines.contains(&idx) { line } else { "" })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Extracts all top-level variant names of `pub enum <enum_name> { ... }` from production Rust
+/// source, skipping comments, literals, attributes, and nested struct/tuple payloads.
+pub fn parse_rust_enum_variants(source: &str, enum_name: &str) -> Result<Vec<String>, String> {
+    let code = strip_attributes_preserve_lines(&extract_non_test_code(source));
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < n {
+        let Some((ident, next)) = read_ident(&code, pos) else {
+            pos += 1;
+            continue;
+        };
+        if ident == "enum" {
+            let name_pos = skip_ws(bytes, next);
+            if let Some((found, after_name)) = read_ident(&code, name_pos)
+                && found == enum_name
+            {
+                let mut brace_pos = after_name;
+                while brace_pos < n && bytes[brace_pos] != b'{' && bytes[brace_pos] != b';' {
+                    brace_pos += 1;
+                }
+                if brace_pos >= n || bytes[brace_pos] != b'{' {
+                    return Err(format!("`enum {enum_name}` missing body `{{ ... }}`"));
+                }
+                let mut variants = Vec::new();
+                let mut i = brace_pos + 1;
+                let mut depth = 1usize;
+                let mut expect_variant = true;
+                while i < n && depth > 0 {
+                    let b = bytes[i];
+                    if depth == 1 {
+                        if b == b'}' {
+                            break;
+                        }
+                        if b == b',' {
+                            expect_variant = true;
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(b, b'{' | b'(' | b'[') {
+                            depth += 1;
+                            expect_variant = false;
+                            i += 1;
+                            continue;
+                        }
+                        if expect_variant
+                            && is_ident_start(b)
+                            && let Some((vname, after_v)) = read_ident(&code, i)
+                        {
+                            variants.push(vname.to_string());
+                            expect_variant = false;
+                            i = after_v;
+                            continue;
+                        }
+                        if b == b'=' {
+                            expect_variant = false;
+                        }
+                        i += 1;
+                    } else {
+                        if matches!(b, b'{' | b'(' | b'[') {
+                            depth += 1;
+                        } else if matches!(b, b'}' | b')' | b']') {
+                            depth = depth.saturating_sub(1);
+                        }
+                        i += 1;
+                    }
+                }
+                if variants.is_empty() {
+                    return Err(format!("`enum {enum_name}` parsed zero variants"));
+                }
+                return Ok(variants);
+            }
+        }
+        pos = next;
+    }
+    Err(format!("missing `pub enum {enum_name}` definition"))
+}
+
+/// Extracts all `pub [unsafe] extern "C" fn <name>(` exported symbol names from non-test Rust
+/// source (comments stripped, ABI string preserved).
+pub fn extract_extern_c_fns(source: &str) -> Vec<String> {
+    let prod = blank_cfg_test_modules(source);
+    let clean = strip_comments_preserve_lines(&prod);
+    let bytes = clean.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < n {
+        let Some((ident, next)) = read_ident(&clean, pos) else {
+            pos += 1;
+            continue;
+        };
+        if ident == "extern" {
+            let before = clean[..pos].trim_end();
+            let is_pub = before.ends_with("pub")
+                || before.ends_with("pub unsafe")
+                || (before.ends_with("unsafe")
+                    && before[..before.len() - "unsafe".len()]
+                        .trim_end()
+                        .ends_with("pub"));
+            if is_pub {
+                let abi_pos = skip_ws(bytes, next);
+                if clean[abi_pos..].starts_with("\"C\"") {
+                    let fn_pos = skip_ws(bytes, abi_pos + 3);
+                    if let Some((kw, after_kw)) = read_ident(&clean, fn_pos)
+                        && kw == "fn"
+                    {
+                        let name_pos = skip_ws(bytes, after_kw);
+                        if let Some((fn_name, after_name)) = read_ident(&clean, name_pos) {
+                            let paren = skip_ws(bytes, after_name);
+                            if paren < n && bytes[paren] == b'(' {
+                                out.push(fn_name.to_string());
+                                pos = paren + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = next;
+    }
+    out
+}

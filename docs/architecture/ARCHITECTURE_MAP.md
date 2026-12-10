@@ -14,7 +14,7 @@ flowchart TD
     Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2310 prod LOC)"]
     Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2036 prod LOC)"]
     Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 7442 prod LOC)"]
-    Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 4679 prod LOC)"]
+    Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 4683 prod LOC)"]
     Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 911 prod LOC)"]
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 ext deps, 2681 prod LOC)"]
   end
@@ -22,7 +22,7 @@ flowchart TD
     AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1453 prod LOC)"]
     AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6288 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 10535 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 11509 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -58,10 +58,10 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.2 | `liminika-core` | `crates/core` | 2310 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | Lv.3 Spec | `liminika-spec` | `crates/spec` | 2036 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | Lv.3 Host | `liminika-host` | `crates/host` | 7442 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Core Runtime (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 4679 | 5 | `std`, `0 unsafe` |
+| Core Runtime (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 4683 | 5 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 911 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2681 | 0 | `std`, `audited FFI unsafe`, `0 float` |
 | Official Adapter (`adapters/`) | Adapter Projection | `liminika-projection` | `adapters/projection` | 1453 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6288 | 0 | `std`, `0 unsafe` |
-| Tooling | Tooling | `xtask` | `xtask` | 10535 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **11 crates** | — | **45372** | — | Unidirectional 2-tier DAG verified |
+| Tooling | Tooling | `xtask` | `xtask` | 11509 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **11 crates** | — | **46350** | — | Unidirectional 2-tier DAG verified |

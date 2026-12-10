@@ -9,6 +9,7 @@
 //! prohibition, global `#[ignore]` allowlist, external-tool CI contracts, and invariant anchor
 //! integrity. Strictly independent of [`crate::render`].
 
+mod boundary_coverage;
 mod c_header_parity;
 mod code_corrosion;
 mod dag;
@@ -20,6 +21,7 @@ mod verification;
 
 use std::path::Path;
 
+use self::boundary_coverage::check_external_boundary_coverage;
 pub use self::c_header_parity::check_c_header_constant_parity;
 use self::code_corrosion::{
     check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
@@ -60,6 +62,7 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));
     violations.extend(check_workspace_metadata_and_ci_parity(repo_root));
     violations.extend(check_c_header_constant_parity(repo_root));
+    violations.extend(check_external_boundary_coverage(repo_root, &tree));
     violations
 }
 

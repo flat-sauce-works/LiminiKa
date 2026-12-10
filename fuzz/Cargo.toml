@@ -19,7 +19,10 @@ resolver = "3"
 [dependencies]
 libfuzzer-sys = "0.4"
 liminika-core = { path = "../crates/core" }
+liminika-ffi = { path = "../crates/ffi" }
 liminika-host = { path = "../crates/host" }
+liminika-kernel = { path = "../crates/kernel" }
+liminika-liminal = { path = "../crates/liminal" }
 liminika-llm = { path = "../adapters/llm", default-features = false }
 liminika-spec = { path = "../crates/spec" }
 liminika-store = { path = "../crates/store" }
@@ -59,6 +62,20 @@ bench = false
 [[bin]]
 name = "lmnkl_state"
 path = "fuzz_targets/lmnkl_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernel_taint_diff"
+path = "fuzz_targets/kernel_taint_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_abi_diff"
+path = "fuzz_targets/ffi_abi_diff.rs"
 test = false
 doc = false
 bench = false

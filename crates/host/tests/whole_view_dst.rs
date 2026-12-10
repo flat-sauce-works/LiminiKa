@@ -205,6 +205,8 @@ struct FaultyStoreInner {
     entries: BTreeMap<String, DormantSpaceState>,
     fail_next_save: bool,
     fail_next_load: bool,
+    corrupt_next_load: bool,
+    fail_after_saves: Option<usize>,
     saves: usize,
     loads: usize,
 }
@@ -223,10 +225,20 @@ impl FaultyMemStore {
         self.inner.borrow_mut().fail_next_load = true;
     }
 
+    fn arm_corrupt_next_load(&self) {
+        self.inner.borrow_mut().corrupt_next_load = true;
+    }
+
+    fn arm_fail_after_saves(&self, remaining_ok_saves: usize) {
+        self.inner.borrow_mut().fail_after_saves = Some(remaining_ok_saves);
+    }
+
     fn clear_faults(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.fail_next_save = false;
         inner.fail_next_load = false;
+        inner.corrupt_next_load = false;
+        inner.fail_after_saves = None;
     }
 
     fn snapshot_entries(&self) -> BTreeMap<String, DormantSpaceState> {
@@ -249,9 +261,13 @@ impl SpaceStateStore for FaultyMemStore {
             inner.fail_next_load = false;
             return Err(StateStoreError::Io("injected load fault".to_string()));
         }
-        let Some(st) = inner.entries.get(rel_path).cloned() else {
+        let Some(mut st) = inner.entries.get(rel_path).cloned() else {
             return Ok(None);
         };
+        if inner.corrupt_next_load {
+            inner.corrupt_next_load = false;
+            st.meta.topology_crc32 ^= 0x0001_0001;
+        }
         if st.meta.topology_crc32 != expected_topology_crc32 {
             return Err(StateStoreError::VerificationFailed(format!(
                 "topology CRC32 mismatch: expected 0x{expected_topology_crc32:08X}, got 0x{:08X}",
@@ -267,6 +283,15 @@ impl SpaceStateStore for FaultyMemStore {
         if inner.fail_next_save {
             inner.fail_next_save = false;
             return Err(StateStoreError::Io("injected save fault".to_string()));
+        }
+        if let Some(rem) = inner.fail_after_saves {
+            if rem == 0 {
+                inner.fail_after_saves = None;
+                return Err(StateStoreError::Io(
+                    "injected partial multi-save fault".to_string(),
+                ));
+            }
+            inner.fail_after_saves = Some(rem - 1);
         }
         inner.entries.insert(rel_path.to_string(), state.clone());
         inner.saves += 1;
@@ -1962,4 +1987,468 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. SQLite-Style Trait Fault Injection, LRU Capacity Metamorphic Invariance,
+//    Multi-Axis Wall/Fault Broker Oscillation, Cold-Restart Observes
+//    Non-Interference, and Self-Asserting Hit-Count Guard
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct DstHitCounts {
+    calm_return: usize,
+    dynamic_step: usize,
+    eviction: usize,
+    rollback_preserved: usize,
+    corrupt_load_reject: usize,
+    partial_save_reject: usize,
+    tier2_sleep: usize,
+    tier2_restore: usize,
+    multi_axis_wall_fault: usize,
+    cross_space_observes: usize,
+    lru_metamorphic_steps: usize,
+    cold_restart_non_interference: usize,
+}
+
+impl DstHitCounts {
+    fn assert_all_hit(&self) -> Result<(), String> {
+        for (label, count) in [
+            ("calm_return", self.calm_return),
+            ("dynamic_step", self.dynamic_step),
+            ("eviction", self.eviction),
+            ("rollback_preserved", self.rollback_preserved),
+            ("corrupt_load_reject", self.corrupt_load_reject),
+            ("partial_save_reject", self.partial_save_reject),
+            ("tier2_sleep", self.tier2_sleep),
+            ("tier2_restore", self.tier2_restore),
+            ("multi_axis_wall_fault", self.multi_axis_wall_fault),
+            ("cross_space_observes", self.cross_space_observes),
+            ("lru_metamorphic_steps", self.lru_metamorphic_steps),
+            (
+                "cold_restart_non_interference",
+                self.cold_restart_non_interference,
+            ),
+        ] {
+            if count == 0 {
+                return Err(format!(
+                    "DST Hit-Count Guard failed: `{label}` was hit 0 times"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
+    use liminika_liminal::PULSE_FLAG_CALM_RETURN;
+
+    let mut hits = DstHitCounts::default();
+    let origin = WallClockSec::new(1_780_000_000);
+    let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
+
+    // A. LRU capacity metamorphic invariance across `lru_cap ∈ {1, 2, 4, 16}`.
+    let bp = build_mixed_blueprint();
+    let caps = [1usize, 2, 4, 16];
+    let stores: Vec<FaultyMemStore> = (0..caps.len()).map(|_| FaultyMemStore::default()).collect();
+    let mut runtimes: Vec<DomainRuntime> = caps
+        .iter()
+        .enumerate()
+        .map(|(i, &cap)| {
+            DomainRuntime::new(
+                &bp,
+                Box::new(stores[i].clone()),
+                cap,
+                EvaporationUnitSec::new(60),
+                origin,
+            )
+            .expect("metamorphic runtime")
+        })
+        .collect();
+
+    let mut rng = SplitMix64::new(0x0D57_1204_CAFE_0001);
+    let mut now = origin;
+    for step in 0..40u64 {
+        now = now.saturating_add_sec(20);
+        let focus = SpaceId(rng.next_u32() % 4);
+        let sig = 0x2200_0001 ^ (rng.next_u32() & 0x00FF_FFFF);
+        let exterior = (step % 3) != 0;
+        let conflict = if exterior { 36 } else { 0 };
+        let inp = make_public_input(sig, exterior, conflict);
+
+        let mut base_pulse = None;
+        let mut base_absence = None;
+        for rt in &mut runtimes {
+            let mut b = StepBudget::new(6);
+            let out = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: focus,
+                        base_input: &inp,
+                        query_sig: sig,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b,
+                        now_unix_sec: now,
+                    },
+                    None,
+                )
+                .expect("lru metamorphic step");
+            if let Some(bp_ref) = base_pulse {
+                assert_eq!(out.pulse, bp_ref, "step={step}: LRU cap pulse divergence");
+                assert_eq!(
+                    out.absence_ticks,
+                    base_absence.unwrap(),
+                    "step={step}: LRU cap absence divergence"
+                );
+            } else {
+                base_pulse = Some(out.pulse);
+                base_absence = Some(out.absence_ticks);
+                if (out.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0 {
+                    hits.calm_return += 1;
+                } else {
+                    hits.dynamic_step += 1;
+                }
+            }
+        }
+        let mmd0 = runtimes[0]
+            .public_whole_view()
+            .render_live_mermaid_with_axes(DomainMapFilter::All);
+        for rt in &runtimes[1..] {
+            assert_eq!(
+                rt.public_whole_view()
+                    .render_live_mermaid_with_axes(DomainMapFilter::All),
+                mmd0,
+                "step={step}: PublicOnly live Mermaid diverged across LRU capacities"
+            );
+        }
+        hits.lru_metamorphic_steps += 1;
+    }
+    if stores[0].inner.borrow().saves > 0 {
+        hits.eviction += stores[0].inner.borrow().saves;
+    }
+
+    // B. Corrupt persisted load (`VerificationFailed`) + partial multi-space save fault rollback.
+    let fault_store = FaultyMemStore::default();
+    let mut fault_rt = DomainRuntime::new(
+        &bp,
+        Box::new(fault_store.clone()),
+        1,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("fault runtime");
+
+    // Step space 0 then space 1 so space 0 is evicted into `fault_store`.
+    for sid in [SpaceId(0), SpaceId(1)] {
+        let inp = make_public_input(0x3300_0000 | sid.0, true, 24);
+        let mut b = StepBudget::new(4);
+        let _ = fault_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
+                    base_input: &inp,
+                    query_sig: 0x3300_0000 | sid.0,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(60),
+                },
+                None,
+            )
+            .expect("warm evict");
+    }
+
+    // Snapshot pre-fault PublicOnly view and inject a corrupted load when paging SpaceId(0) back in.
+    let pre_corrupt_epoch = fault_rt.public_whole_view().effective_macro_epoch();
+    let pre_corrupt_mmd = fault_rt
+        .public_whole_view()
+        .render_live_mermaid_with_axes(DomainMapFilter::All);
+    fault_store.arm_corrupt_next_load();
+    let mut b_corrupt = StepBudget::new(4);
+    let corrupt_err = fault_rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &make_public_input(0x4400_0001, true, 40),
+                query_sig: 0x4400_0001,
+                telemetry: &telemetry,
+                hop_budget: &mut b_corrupt,
+                now_unix_sec: origin.saturating_add_sec(120),
+            },
+            None,
+        )
+        .expect_err("corrupted persisted state must fail closed");
+    assert!(matches!(
+        corrupt_err,
+        liminika_host::DomainRuntimeError::Pager(liminika_host::PagerError::StateStore(
+            StateStoreError::VerificationFailed(_)
+        ))
+    ));
+    assert_eq!(
+        fault_rt.public_whole_view().effective_macro_epoch(),
+        pre_corrupt_epoch
+    );
+    assert_eq!(
+        fault_rt
+            .public_whole_view()
+            .render_live_mermaid_with_axes(DomainMapFilter::All),
+        pre_corrupt_mmd
+    );
+    hits.corrupt_load_reject += 1;
+    hits.rollback_preserved += 1;
+
+    // Inject partial multi-save failure on `flush_all` after stepping a clean turn.
+    fault_store.clear_faults();
+    let mut b_ok = StepBudget::new(4);
+    let _ = fault_rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &make_public_input(0x4400_0002, true, 20),
+                query_sig: 0x4400_0002,
+                telemetry: &telemetry,
+                hop_budget: &mut b_ok,
+                now_unix_sec: origin.saturating_add_sec(180),
+            },
+            None,
+        )
+        .expect("step space 2");
+    fault_store.arm_fail_after_saves(0);
+    let flush_err = fault_rt
+        .flush_all()
+        .expect_err("injected partial save fault must fail closed");
+    assert!(matches!(
+        flush_err,
+        liminika_host::DomainRuntimeError::Pager(liminika_host::PagerError::StateStore(
+            StateStoreError::Io(_)
+        ))
+    ));
+    hits.partial_save_reject += 1;
+
+    // C. Multi-axis simultaneous `wall_or_fault` pressure oscillation & Tier-2 sleep/restore check.
+    let broker_policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 32,
+        pressure_exit_headroom_q7: 64,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(2),
+    };
+    let mut broker_rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .expect("broker rt")
+    .with_broker_policy(broker_policy)
+    .expect("valid broker policy");
+
+    let mut domains = [
+        SimBrokerDomain {
+            id: DomainId(1),
+            space: SpaceId(0),
+            axis_mask: 0b0011,
+            focused: true,
+            floor_slots: 2,
+            elastic_slots: 2,
+            max_elastic_slots: 2,
+            tier: OffloadTier::Tier0,
+            sleeping: false,
+        },
+        SimBrokerDomain {
+            id: DomainId(2),
+            space: SpaceId(1),
+            axis_mask: 0b0011,
+            focused: false,
+            floor_slots: 1,
+            elastic_slots: 1,
+            max_elastic_slots: 1,
+            tier: OffloadTier::Tier0,
+            sleeping: false,
+        },
+    ];
+    // 6 pressured ticks with simultaneous dual-axis `wall_or_fault`, then 6 calm recovery ticks.
+    for tick in 0..12usize {
+        let readings = if tick < 6 {
+            hits.multi_axis_wall_fault += 1;
+            [
+                AxisReading::new(AxisId::new(0).unwrap(), 8, true),
+                AxisReading::new(AxisId::new(1).unwrap(), 12, true),
+            ]
+        } else {
+            [
+                AxisReading::new(AxisId::new(0).unwrap(), 120, false),
+                AxisReading::new(AxisId::new(1).unwrap(), 120, false),
+            ]
+        };
+        let dec = broker_rt.arbitrate_resources(&readings, &mut domains);
+        assert!(!domains[0].sleeping && domains[0].total_slots() >= domains[0].floor_slots);
+        for act in dec.actions {
+            match act {
+                BrokerAction::PutDomainToSleep { .. } => hits.tier2_sleep += 1,
+                BrokerAction::RestoredOneSlot { .. } => hits.tier2_restore += 1,
+                _ => {}
+            }
+        }
+    }
+
+    // D. Cross-space `observes` chain + full cold restart `PublicOnly` 0-bit non-interference.
+    let mut xlink_bp = build_timeless_cross_link_blueprint();
+    // Append a confined secret vault root to the same DomainRuntime forest for twin-world testing.
+    let vault_id = SpaceId(xlink_bp.spaces.len() as u32);
+    xlink_bp.spaces.push(SpaceBlueprint {
+        name: SECRET_CANARY_NAME.to_string(),
+        parent: None,
+        parent_port: 0,
+        role_flags: PORT_ROLE_ANCHOR,
+        temporal_kind: TemporalKind::Temporal,
+        is_local_only: true,
+        locality_sig_hint: SECRET_CANARY_SIG,
+        domain_tag: 9,
+        topology: make_secret_vault_topo(),
+        bound_specs: default_bounds(),
+        resonance: default_resonance(),
+        page_locator: PageLocator {
+            blueprint_rel: "secret_canary.lmnk".to_string(),
+            state_rel: Some("state/secret_canary.lmnkl".to_string()),
+        },
+        executor_slot: Some(ExecutorSlotId(99)),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
+            60,
+        ))),
+    });
+
+    let store_a = FaultyMemStore::default();
+    let store_b = FaultyMemStore::default();
+    let mut rt_a = DomainRuntime::new(
+        &xlink_bp,
+        Box::new(store_a.clone()),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("rt_a");
+    let mut rt_b = DomainRuntime::new(
+        &xlink_bp,
+        Box::new(store_b.clone()),
+        2,
+        EvaporationUnitSec::new(60),
+        origin,
+    )
+    .expect("rt_b");
+
+    // Step `fast_leaf` (SpaceId(2), observes `timeless_rules`) in both worlds, and churn secret
+    // vault ONLY in world B.
+    let leaf_in = make_public_input(0x6600_0001, true, 30);
+    for rt in [&mut rt_a, &mut rt_b] {
+        let mut b = StepBudget::new(6);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(2),
+                    base_input: &leaf_in,
+                    query_sig: 0x6600_0001,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(60),
+                },
+                None,
+            )
+            .expect("step fast_leaf");
+        if out.timeless_links_consulted > 0 {
+            hits.cross_space_observes += out.timeless_links_consulted;
+        }
+    }
+    for k in 0..4u64 {
+        let mut b = StepBudget::new(4);
+        let _ = rt_b
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: vault_id,
+                    base_input: &make_public_input(SECRET_CANARY_SIG ^ (k as u32), true, 60),
+                    query_sig: SECRET_CANARY_SIG ^ (k as u32),
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin.saturating_add_sec(60 + k),
+                },
+                None,
+            )
+            .expect("churn secret vault in world B");
+    }
+    rt_a.flush_all().expect("flush A");
+    rt_b.flush_all().expect("flush B");
+
+    // Cold restart BOTH runtimes from their persisted stores.
+    let mut cold_a = DomainRuntime::new(
+        &xlink_bp,
+        Box::new(store_a),
+        2,
+        EvaporationUnitSec::new(60),
+        origin.saturating_add_sec(180),
+    )
+    .expect("cold_a");
+    let mut cold_b = DomainRuntime::new(
+        &xlink_bp,
+        Box::new(store_b),
+        2,
+        EvaporationUnitSec::new(60),
+        origin.saturating_add_sec(180),
+    )
+    .expect("cold_b");
+
+    let mut ba = StepBudget::new(6);
+    let mut bb = StepBudget::new(6);
+    let out_a = cold_a
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &leaf_in,
+                query_sig: 0x6600_0001,
+                telemetry: &telemetry,
+                hop_budget: &mut ba,
+                now_unix_sec: origin.saturating_add_sec(240),
+            },
+            None,
+        )
+        .expect("cold step A");
+    let out_b = cold_b
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &leaf_in,
+                query_sig: 0x6600_0001,
+                telemetry: &telemetry,
+                hop_budget: &mut bb,
+                now_unix_sec: origin.saturating_add_sec(240),
+            },
+            None,
+        )
+        .expect("cold step B");
+    assert_eq!(
+        out_a.pulse, out_b.pulse,
+        "cold-restart pulse non-interference"
+    );
+    assert_eq!(
+        cold_a.public_whole_view().effective_macro_epoch(),
+        cold_b.public_whole_view().effective_macro_epoch(),
+        "cold-restart public_macro_epoch non-interference"
+    );
+    assert_eq!(
+        cold_a
+            .public_whole_view()
+            .render_live_mermaid_with_axes(DomainMapFilter::All),
+        cold_b
+            .public_whole_view()
+            .render_live_mermaid_with_axes(DomainMapFilter::All),
+        "cold-restart PublicOnly Mermaid non-interference"
+    );
+    hits.cold_restart_non_interference += 1;
+
+    // Self-assert all 12 DST transition categories were hit >= 1 time, plus positive control!
+    hits.assert_all_hit().expect("DST Hit-Count Guard");
+    assert!(
+        DstHitCounts::default().assert_all_hit().is_err(),
+        "Hit-Count Guard positive control must reject zero counts"
+    );
 }

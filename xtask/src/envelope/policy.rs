@@ -304,6 +304,7 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "corrosion_and_docs",
     "tree_audit",
     "c_header_parity",
+    "boundary_coverage",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
@@ -517,10 +518,15 @@ pub const FFI_FORBIDDEN_PRIMITIVES: &[&str] = &[
 pub const ALLOWED_TEST_UNSAFE_FILES: &[&str] = &[
     "crates/kernel/tests/zero_alloc.rs",
     "crates/core/tests/zero_alloc_and_bench.rs",
+    "crates/ffi/tests/ffi_abi_diff.rs",
     "crates/ffi/tests/ffi_error_matrix.rs",
     "crates/ffi/tests/ffi_parity_and_adversarial.rs",
     "crates/ffi/tests/zero_alloc.rs",
 ];
+
+/// Fuzz targets explicitly authorized to invoke `extern "C"` C-ABI exports via audited `unsafe`
+/// blocks (subject to mandatory substantive `// SAFETY:` comments and zero forbidden primitives).
+pub const ALLOWED_FUZZ_UNSAFE_FILES: &[&str] = &["fuzz/fuzz_targets/ffi_abi_diff.rs"];
 
 /// Isolated non-workspace Rust source directories subject to LF, two-line SPDX, `<= 120` cols,
 /// `< 2,000` prod LOC, zero raw CJK, zero `unsafe`, and zero `#[allow(...)]` checks.
@@ -740,3 +746,174 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents
 /// accidental creation of `fuzz/Cargo.lock` or stray lockfiles).
 pub const ALLOWED_REPO_LOCKFILES: &[&str] = &["Cargo.lock", "eval/candle_eval/Cargo.lock"];
+
+/// Public boundary error enum monitored for test-only variant firing coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitoredErrorEnum {
+    /// Repository-relative POSIX source file declaring `pub enum <enum_name>`.
+    pub file: &'static str,
+    /// Exact Rust enum identifier.
+    pub enum_name: &'static str,
+}
+
+/// Monitored public boundary error enums whose variants are dynamically extracted and verified
+/// against test-only code across the workspace.
+pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
+    MonitoredErrorEnum {
+        file: "crates/kernel/src/topology.rs",
+        enum_name: "TopologyError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/core/src/container.rs",
+        enum_name: "ContainerError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/spec/src/parser.rs",
+        enum_name: "SpecErrorKind",
+    },
+    MonitoredErrorEnum {
+        file: "crates/spec/src/validate.rs",
+        enum_name: "SpecDiagnosticKind",
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/path_policy.rs",
+        enum_name: "PathGuardError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/state_store.rs",
+        enum_name: "StateStoreError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/atlas.rs",
+        enum_name: "AtlasError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/pager.rs",
+        enum_name: "PagerError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/runtime.rs",
+        enum_name: "DomainRuntimeError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/store/src/integrity.rs",
+        enum_name: "IntegrityError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/store/src/package.rs",
+        enum_name: "LmnkPackageError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/store/src/spec_bridge.rs",
+        enum_name: "SpecCompileError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/store/src/state_io.rs",
+        enum_name: "StateIoError",
+    },
+    MonitoredErrorEnum {
+        file: "crates/cli/src/commands.rs",
+        enum_name: "CliError",
+    },
+];
+
+/// Documented exclusion for a monitored Rust error enum variant that cannot be portably or
+/// practically triggered in deterministic CI tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitoredErrorExclusion {
+    /// Exact Rust enum identifier matching [`MONITORED_ERROR_ENUMS`].
+    pub enum_name: &'static str,
+    /// Exact variant identifier.
+    pub variant_name: &'static str,
+    /// Concise engineering rationale.
+    pub reason: &'static str,
+}
+
+/// Strictly bounded exclusions for monitored public Rust error variants.
+pub const MONITORED_ERROR_EXCLUSIONS: &[MonitoredErrorExclusion] = &[
+    MonitoredErrorExclusion {
+        enum_name: "IntegrityError",
+        variant_name: "Rng",
+        reason: "OS CSPRNG entropy failure cannot be injected deterministically without OS mocks.",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "AtlasError",
+        variant_name: "TopologyTemplateOverflow",
+        reason: "Requires > 65,535 distinct validated SpaceTopology templates in one atlas.",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "AtlasError",
+        variant_name: "UntrustedMutationClearance",
+        reason: "Defense-in-depth Lv.3 guard; Lv.1 SeamLink::mint_commit_with_report already \
+                 forbids UNTRUSTED_IN and RESTRICT_EPHEMERAL before minting Commit clearance.",
+    },
+    MonitoredErrorExclusion {
+        enum_name: "PagerError",
+        variant_name: "InvalidBoundSpec",
+        reason: "Defensive post-atlas guard unreachable once AtlasError::InvalidPolicy passes.",
+    },
+];
+
+/// Documented exclusion for an intentionally reserved `LMNK_ERR_*` C-ABI status macro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitoredCErrExclusion {
+    /// Exact C macro name (`LMNK_ERR_*`).
+    pub macro_name: &'static str,
+    /// Concise engineering rationale.
+    pub reason: &'static str,
+}
+
+/// Intentionally reserved C-ABI `0x0000_0800` error macros not directly returned by any export.
+pub const MONITORED_C_ERR_EXCLUSIONS: &[MonitoredCErrExclusion] = &[MonitoredCErrExclusion {
+    macro_name: "LMNK_ERR_EGRESS_BLOCKED",
+    reason: "Reserved status code in C-ABI 0x0000_0800; lmnk_kernel_step returns LMNK_OK and \
+             reports blocked ports via BoundaryPulse::egress_blocked_mask.",
+}];
+
+/// External input format boundary requiring both deterministic corruption regression tests and a
+/// live `fuzz/fuzz_targets/` harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalFormatCoverage {
+    /// Canonical format extension label (e.g., `".lmnk"`).
+    pub format_name: &'static str,
+    /// Repository-relative POSIX path to the fuzz target file.
+    pub fuzz_target_rel: &'static str,
+    /// Deterministic corruption/fault-injection Rust test anchors `(file_rel, fn_name)`.
+    pub corruption_tests: &'static [(&'static str, &'static str)],
+}
+
+/// All 4 external binary/text input formats enforced for dual corruption-test + fuzz coverage.
+pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
+    ExternalFormatCoverage {
+        format_name: ".lmnk",
+        fuzz_target_rel: "fuzz/fuzz_targets/lmnk_spec.rs",
+        corruption_tests: &[(
+            "crates/store/tests/spec_and_package.rs",
+            "lmnk_metamorphic_canonical_and_local_order_invariance",
+        )],
+    },
+    ExternalFormatCoverage {
+        format_name: ".lmnkp",
+        fuzz_target_rel: "fuzz/fuzz_targets/lmnkp_package.rs",
+        corruption_tests: &[(
+            "crates/store/tests/fault_injection_store.rs",
+            "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
+        )],
+    },
+    ExternalFormatCoverage {
+        format_name: ".lmnkc",
+        fuzz_target_rel: "fuzz/fuzz_targets/lmnkc_container.rs",
+        corruption_tests: &[(
+            "crates/core/tests/container_fault_injection.rs",
+            "lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed",
+        )],
+    },
+    ExternalFormatCoverage {
+        format_name: ".lmnkl",
+        fuzz_target_rel: "fuzz/fuzz_targets/lmnkl_state.rs",
+        corruption_tests: &[(
+            "crates/store/tests/fault_injection_store.rs",
+            "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
+        )],
+    },
+];

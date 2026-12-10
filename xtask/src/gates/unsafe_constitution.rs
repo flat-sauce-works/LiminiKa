@@ -8,9 +8,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_FFI_UNSAFE_FILES, ALLOWED_TEST_UNSAFE_FILES, FFI_FORBIDDEN_PRIMITIVES,
-    ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_HYGIENE_DIRS, MAX_FFI_UNSAFE_BLOCKS,
-    MIN_SAFETY_COMMENT_BODY_CHARS, UnsafePolicy, WORKSPACE_CRATES,
+    ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_TEST_UNSAFE_FILES,
+    FFI_FORBIDDEN_PRIMITIVES, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_HYGIENE_DIRS,
+    MAX_FFI_UNSAFE_BLOCKS, MIN_SAFETY_COMMENT_BODY_CHARS, UnsafePolicy, WORKSPACE_CRATES,
 };
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, iter_all_attributes, iter_idents,
@@ -270,6 +270,11 @@ pub fn check_unsafe_constitution(repo_root: &Path) -> Vec<String> {
         for rs_file in walk_rs_files(&dir) {
             let rel = rel_posix(repo_root, &rs_file);
             if let Ok(raw) = fs::read_to_string(&rs_file) {
+                if ALLOWED_FUZZ_UNSAFE_FILES.contains(&rel.as_str()) {
+                    let (fuzz_v, _) = scan_ffi_unsafe_constitution(&raw, &rel);
+                    violations.extend(fuzz_v);
+                    continue;
+                }
                 let code = strip_comments_and_literals_preserve_tests(&raw);
                 for (offset, ident) in iter_idents(&code) {
                     if ident == "unsafe" {

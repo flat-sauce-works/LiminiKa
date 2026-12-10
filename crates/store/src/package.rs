@@ -1301,6 +1301,7 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                 "invalid Central Directory Header signature".to_string(),
             ));
         }
+        let cd_version_made_by = read_u16_le(bytes, pos + 4)?;
         let cd_version_needed = read_u16_le(bytes, pos + 6)?;
         let cd_flags = read_u16_le(bytes, pos + 8)?;
         let cd_method = read_u16_le(bytes, pos + 10)?;
@@ -1323,12 +1324,15 @@ fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, L
                     .to_string(),
             ));
         }
-        if cd_version_needed != PKZIP_VERSION_NEEDED
+        if cd_version_made_by != PKZIP_VERSION_MADE_BY
+            || cd_version_needed != PKZIP_VERSION_NEEDED
             || cd_internal_attr != 0
             || cd_external_attr != 0
         {
             return Err(LmnkPackageError::UnsupportedFeature(
-                "non-canonical PKZIP version_needed or file attributes are rejected".to_string(),
+                "non-canonical PKZIP version_made_by, version_needed, or file attributes are \
+                 rejected"
+                    .to_string(),
             ));
         }
         if cd_method != PKZIP_METHOD_STORE {
