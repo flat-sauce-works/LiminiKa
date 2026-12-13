@@ -294,6 +294,7 @@ pub const EXCLUDED_DIR_PREFIXES: &[&str] = &["build-", "cmake-build"];
 /// Registered static gate identifiers referenceable by `VerificationAnchor::XtaskGate`.
 pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "dag",
+    "passport",
     "copyleft",
     "purity",
     "unsafe_boundary",
@@ -608,6 +609,47 @@ pub const PUBLIC_DOC_FORBIDDEN_TOKENS: &[&str] = &[
 
 /// Case-sensitive external companion app vocabulary prohibited in LiminiKa public docs & core.
 pub const COMPANION_FORBIDDEN_EXACT_WORDS: &[&str] = &["Spine", "Ego", "Distortion"];
+
+/// Stage A normalized compound sequences prohibited across public docs and non-tooling crates.
+///
+/// Defined strictly as split lowercase token slices (never concatenated) and matched after
+/// CamelCase + non-alphanumeric decomposition so spacing, hyphenation, snake_case, and CamelCase
+/// variants are all caught uniformly.
+pub const NORMALIZED_FORBIDDEN_COMPOUNDS: &[&[&str]] = &[
+    &["ever", "green"],
+    &["presence", "anchor"],
+    &["liminal", "conductor"],
+    &["liminal", "fx"],
+    &["studio", "guide"],
+    &["part", "slot"],
+    &["monitor", "access"],
+    &["monitor", "kernel", "access"],
+    &["kernel", "access"],
+    &["your", "boundary"],
+    &["your", "pace"],
+    &["your", "desk"],
+    &["e", "g", "o"],
+    &["meta", "os"],
+];
+
+/// Stage B standalone short proper/external tokens prohibited after CamelCase + non-alphanumeric
+/// decomposition (exact token match only — prevents substring collisions like `ego` in `category`
+/// or `lami` in `liminal`). General technical nouns (`variant`, `beat`, `scene`) are intentionally
+/// omitted to keep false positives at zero.
+pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = &[
+    "spine",
+    "ego",
+    "distortion",
+    "lamina",
+    "lami",
+    "steam",
+    "workshop",
+    "oracle",
+];
+
+/// Dotted file-extension tokens prohibited across public docs and non-tooling crates, matched
+/// case-insensitively with a leading `.` and non-alphanumeric trailing boundary (e.g., `.chr`).
+pub const NORMALIZED_FORBIDDEN_DOT_EXTS: &[&str] = &["chr"];
 
 /// Promotional/hype words prohibited in public Markdown prose (outside code blocks and backticks).
 pub const PUBLIC_DOC_HYPE_WORDS: &[&str] = &[

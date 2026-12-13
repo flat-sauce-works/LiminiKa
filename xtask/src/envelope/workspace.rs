@@ -8,8 +8,10 @@
 pub enum WorkspaceTier {
     /// Domain-agnostic core runtime under `crates/`.
     CoreRuntime,
-    /// Official upper-tier adapter under `adapters/`.
+    /// Official environment-independent adapter under `adapters/`.
     Adapter,
+    /// Environment-dependent integration shell under `bridges/` (`0 unsafe` by default).
+    RuntimeBridge,
     /// Repository verification and automation tooling.
     Tooling,
 }
@@ -20,7 +22,141 @@ impl WorkspaceTier {
         match self {
             Self::CoreRuntime => "Core Runtime (`crates/`)",
             Self::Adapter => "Official Adapter (`adapters/`)",
+            Self::RuntimeBridge => "Runtime Bridge (`bridges/`)",
             Self::Tooling => "Tooling",
+        }
+    }
+}
+
+/// Self-declared role inside `[package.metadata.liminika]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrateRole {
+    /// Domain-agnostic core runtime crate under `crates/`.
+    CoreRuntime,
+    /// Environment-independent pure adapter crate under `adapters/` (`0 std::fs`, `0 ext`, WASM).
+    PortableAdapter,
+    /// Domain adapter crate under `adapters/` (`0 unsafe`, `0 direct ext`, feature-gated runtime).
+    DomainAdapter,
+    /// Environment-dependent bridge shell under `bridges/` (`0 unsafe` default, FFI opt-in).
+    RuntimeBridge,
+    /// Verification envelope tooling crate (`xtask`).
+    Tooling,
+}
+
+impl CrateRole {
+    /// Canonical TOML string representation in `[package.metadata.liminika].role`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CoreRuntime => "core_runtime",
+            Self::PortableAdapter => "portable_adapter",
+            Self::DomainAdapter => "domain_adapter",
+            Self::RuntimeBridge => "runtime_bridge",
+            Self::Tooling => "tooling",
+        }
+    }
+
+    /// Parses a canonical role string from `[package.metadata.liminika].role`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "core_runtime" => Some(Self::CoreRuntime),
+            "portable_adapter" => Some(Self::PortableAdapter),
+            "domain_adapter" => Some(Self::DomainAdapter),
+            "runtime_bridge" => Some(Self::RuntimeBridge),
+            "tooling" => Some(Self::Tooling),
+            _ => None,
+        }
+    }
+
+    /// Expected [`WorkspaceTier`] implied by this role.
+    pub const fn tier(self) -> WorkspaceTier {
+        match self {
+            Self::CoreRuntime => WorkspaceTier::CoreRuntime,
+            Self::PortableAdapter | Self::DomainAdapter => WorkspaceTier::Adapter,
+            Self::RuntimeBridge => WorkspaceTier::RuntimeBridge,
+            Self::Tooling => WorkspaceTier::Tooling,
+        }
+    }
+}
+
+/// Self-declared conformance profile inside `[package.metadata.liminika].envelope_profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeProfile {
+    /// `#![no_std]`, zero-float, zero-ext, zero-unsafe, WASM core micro crate (`Lv.0..=Lv.2`).
+    CoreNoStd,
+    /// `std`, zero-fs, zero-ext, zero-unsafe, WASM core substrate (`spec`, `host`).
+    CoreStdPure,
+    /// `std`, zero-unsafe core persistence/crypto crate (`store`).
+    CoreStdIo,
+    /// `std`, zero-unsafe domain-agnostic CLI dispatcher (`cli`).
+    CoreCli,
+    /// `std`, zero-float, zero-ext, audited C-ABI FFI boundary (`ffi`).
+    CoreFfiAudited,
+    /// Core-grade pure adapter (`0 unsafe`, `0 std::fs`, `0 ext`, WASM, domain-agnostic vocab).
+    PortableAdapter,
+    /// Domain adapter (`0 unsafe`, `0 direct ext`, optional runtime-bridge feature gate).
+    DomainAdapter,
+    /// Default safe runtime bridge (`0 unsafe` via `#![forbid(unsafe_code)]`).
+    RuntimeBridge,
+    /// Explicitly audited FFI/language-binding runtime bridge (`crates/ffi`-level constitution).
+    RuntimeBridgeFfi,
+    /// Zero-dependency verification envelope runner (`xtask`).
+    VerificationEnvelope,
+}
+
+impl EnvelopeProfile {
+    /// Canonical TOML string representation in `[package.metadata.liminika].envelope_profile`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CoreNoStd => "core_no_std",
+            Self::CoreStdPure => "core_std_pure",
+            Self::CoreStdIo => "core_std_io",
+            Self::CoreCli => "core_cli",
+            Self::CoreFfiAudited => "core_ffi_audited",
+            Self::PortableAdapter => "portable_adapter",
+            Self::DomainAdapter => "domain_adapter",
+            Self::RuntimeBridge => "runtime_bridge",
+            Self::RuntimeBridgeFfi => "runtime_bridge_ffi",
+            Self::VerificationEnvelope => "verification_envelope",
+        }
+    }
+
+    /// Parses a canonical profile string from `[package.metadata.liminika].envelope_profile`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "core_no_std" => Some(Self::CoreNoStd),
+            "core_std_pure" => Some(Self::CoreStdPure),
+            "core_std_io" => Some(Self::CoreStdIo),
+            "core_cli" => Some(Self::CoreCli),
+            "core_ffi_audited" => Some(Self::CoreFfiAudited),
+            "portable_adapter" => Some(Self::PortableAdapter),
+            "domain_adapter" => Some(Self::DomainAdapter),
+            "runtime_bridge" => Some(Self::RuntimeBridge),
+            "runtime_bridge_ffi" => Some(Self::RuntimeBridgeFfi),
+            "verification_envelope" => Some(Self::VerificationEnvelope),
+            _ => None,
+        }
+    }
+
+    /// Required [`CrateRole`] for this conformance profile.
+    pub const fn expected_role(self) -> CrateRole {
+        match self {
+            Self::CoreNoStd
+            | Self::CoreStdPure
+            | Self::CoreStdIo
+            | Self::CoreCli
+            | Self::CoreFfiAudited => CrateRole::CoreRuntime,
+            Self::PortableAdapter => CrateRole::PortableAdapter,
+            Self::DomainAdapter => CrateRole::DomainAdapter,
+            Self::RuntimeBridge | Self::RuntimeBridgeFfi => CrateRole::RuntimeBridge,
+            Self::VerificationEnvelope => CrateRole::Tooling,
+        }
+    }
+
+    /// Required [`UnsafePolicy`] for this conformance profile.
+    pub const fn expected_unsafe_policy(self) -> UnsafePolicy {
+        match self {
+            Self::CoreFfiAudited | Self::RuntimeBridgeFfi => UnsafePolicy::AuditedFfi,
+            _ => UnsafePolicy::Forbid,
         }
     }
 }
@@ -33,6 +169,25 @@ pub enum UnsafePolicy {
     /// Audited FFI boundary (`#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`,
     /// `catch_unwind`, `// SAFETY:` comments, zero `c_void`, zero crate-wide overrides).
     AuditedFfi,
+}
+
+impl UnsafePolicy {
+    /// Canonical TOML string representation in `[package.metadata.liminika].unsafe_policy`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbid => "forbid",
+            Self::AuditedFfi => "audited_ffi",
+        }
+    }
+
+    /// Parses a canonical unsafe policy string from `[package.metadata.liminika].unsafe_policy`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "forbid" => Some(Self::Forbid),
+            "audited_ffi" => Some(Self::AuditedFfi),
+            _ => None,
+        }
+    }
 }
 
 /// Vocabulary isolation policy enforced for a workspace crate.
@@ -70,8 +225,12 @@ pub struct CrateSpec {
     pub pkg_name: &'static str,
     /// Rust crate identifier (e.g., `"liminika_liminal"`).
     pub ident_name: &'static str,
-    /// Architectural tier (`CoreRuntime`, `Adapter`, or `Tooling`).
+    /// Architectural tier (`CoreRuntime`, `Adapter`, `RuntimeBridge`, or `Tooling`).
     pub tier: WorkspaceTier,
+    /// Self-declared role verified against `[package.metadata.liminika].role`.
+    pub role: CrateRole,
+    /// Self-declared conformance profile verified against `[package.metadata.liminika]`.
+    pub envelope_profile: EnvelopeProfile,
     /// Stable Mermaid node identifier.
     pub node_id: &'static str,
     /// Human-readable layer label for diagrams and inventory tables.
@@ -138,6 +297,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-liminal",
         ident_name: "liminika_liminal",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreNoStd,
         node_id: "Lv0",
         level: "Lv.0",
         allowed_internal_deps: &[],
@@ -159,6 +320,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-kernel",
         ident_name: "liminika_kernel",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreNoStd,
         node_id: "Lv1",
         level: "Lv.1",
         allowed_internal_deps: &["liminika-liminal"],
@@ -180,6 +343,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-core",
         ident_name: "liminika_core",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreNoStd,
         node_id: "Lv2",
         level: "Lv.2",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel"],
@@ -201,6 +366,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-spec",
         ident_name: "liminika_spec",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreStdPure,
         node_id: "Spec",
         level: "Lv.3 Spec",
         allowed_internal_deps: &[],
@@ -222,6 +389,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-host",
         ident_name: "liminika_host",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreStdPure,
         node_id: "Host",
         level: "Lv.3 Host",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
@@ -243,6 +412,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-store",
         ident_name: "liminika_store",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreStdIo,
         node_id: "Store",
         level: "Lv.3 Store",
         allowed_internal_deps: &[
@@ -270,6 +441,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-cli",
         ident_name: "liminika_cli",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreCli,
         node_id: "Cli",
         level: "Lv.3 CLI",
         allowed_internal_deps: &["liminika-spec", "liminika-host", "liminika-store"],
@@ -291,6 +464,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-ffi",
         ident_name: "liminika_ffi",
         tier: WorkspaceTier::CoreRuntime,
+        role: CrateRole::CoreRuntime,
+        envelope_profile: EnvelopeProfile::CoreFfiAudited,
         node_id: "Ffi",
         level: "Lv.3 FFI",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
@@ -312,6 +487,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-projection",
         ident_name: "liminika_projection",
         tier: WorkspaceTier::Adapter,
+        role: CrateRole::PortableAdapter,
+        envelope_profile: EnvelopeProfile::PortableAdapter,
         node_id: "AdapterProjection",
         level: "Adapter Projection",
         allowed_internal_deps: &[],
@@ -333,6 +510,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "liminika-llm",
         ident_name: "liminika_llm",
         tier: WorkspaceTier::Adapter,
+        role: CrateRole::DomainAdapter,
+        envelope_profile: EnvelopeProfile::DomainAdapter,
         node_id: "AdapterLlm",
         level: "Adapter LLM",
         allowed_internal_deps: &[
@@ -362,6 +541,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         pkg_name: "xtask",
         ident_name: "xtask",
         tier: WorkspaceTier::Tooling,
+        role: CrateRole::Tooling,
+        envelope_profile: EnvelopeProfile::VerificationEnvelope,
         node_id: "Xtask",
         level: "Tooling",
         allowed_internal_deps: &[],

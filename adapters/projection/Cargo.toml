@@ -18,5 +18,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 
+[package.metadata.liminika]
+role = "portable_adapter"
+envelope_profile = "portable_adapter"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

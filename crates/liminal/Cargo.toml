@@ -18,5 +18,10 @@ readme.workspace = true
 name = "liminika_liminal"
 crate-type = ["rlib"]
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_no_std"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

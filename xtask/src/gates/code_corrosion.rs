@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN,
+    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN, CrateSpec,
     FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
     MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS,
     PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
@@ -354,46 +354,53 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+/// Runs long-term corrosion gates for a single workspace crate.
+pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    let crate_root = repo_root.join(spec.dir);
+    if !crate_root.is_dir() {
+        return violations;
+    }
+    for rs_file in walk_rs_files(&crate_root) {
+        let rel = rel_posix(repo_root, &rs_file);
+        let Ok(raw) = fs::read_to_string(&rs_file) else {
+            continue;
+        };
+        let is_test = is_test_path(repo_root, &rs_file);
+        let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str());
+        if spec.tier != WorkspaceTier::Tooling || !is_test {
+            violations.extend(scan_disallowed_allow_or_expect(
+                &raw,
+                &rel,
+                allow_ffi_unsafe_attr && !is_test,
+            ));
+        }
+        if is_test || spec.tier == WorkspaceTier::Tooling {
+            continue;
+        }
+        let code = extract_non_test_code(&raw);
+        if spec.zero_external_deps_transitive {
+            violations.extend(scan_nondeterministic_apis_code(&code, &rel));
+        }
+        violations.extend(scan_prod_panic_sources_code(&code, &rel));
+        if !spec.has_bin {
+            violations.extend(scan_lib_stdout_macros_code(&code, &rel));
+        }
+        violations.extend(scan_secret_debug_derives_code(&code, &rel));
+        if spec.tier == WorkspaceTier::Adapter {
+            violations.extend(scan_adapter_model_hardcoding(&raw, &rel));
+        }
+    }
+    violations
+}
+
 /// Runs long-term corrosion gates across workspace crates (single lexical strip per file):
 /// non-determinism, production panics, library stdout/stderr leaks, secret `#[derive(Debug)]`,
 /// global `#[allow/expect]`, and adapter model hardcoding.
 pub fn check_long_term_corrosion(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        let crate_root = repo_root.join(spec.dir);
-        if !crate_root.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&crate_root) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let Ok(raw) = fs::read_to_string(&rs_file) else {
-                continue;
-            };
-            let is_test = is_test_path(repo_root, &rs_file);
-            let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str());
-            if spec.tier != WorkspaceTier::Tooling || !is_test {
-                violations.extend(scan_disallowed_allow_or_expect(
-                    &raw,
-                    &rel,
-                    allow_ffi_unsafe_attr && !is_test,
-                ));
-            }
-            if is_test || spec.tier == WorkspaceTier::Tooling {
-                continue;
-            }
-            let code = extract_non_test_code(&raw);
-            if spec.zero_external_deps_transitive {
-                violations.extend(scan_nondeterministic_apis_code(&code, &rel));
-            }
-            violations.extend(scan_prod_panic_sources_code(&code, &rel));
-            if !spec.has_bin {
-                violations.extend(scan_lib_stdout_macros_code(&code, &rel));
-            }
-            violations.extend(scan_secret_debug_derives_code(&code, &rel));
-            if spec.tier == WorkspaceTier::Adapter {
-                violations.extend(scan_adapter_model_hardcoding(&raw, &rel));
-            }
-        }
+        violations.extend(check_single_crate_corrosion(repo_root, spec));
     }
     violations
 }

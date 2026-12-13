@@ -8,10 +8,11 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    COMPANION_FORBIDDEN_EXACT_WORDS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS,
+    COMPANION_FORBIDDEN_EXACT_WORDS, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
+    NORMALIZED_FORBIDDEN_WORDS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS,
     PUBLIC_DOC_HYPE_WORDS,
 };
-use crate::scanner::{RepoTree, contains_ascii_word_or_token};
+use crate::scanner::{RepoTree, contains_ascii_word_or_token, scan_two_stage_forbidden_line};
 
 fn strip_inline_backticks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -91,6 +92,16 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
             continue;
         }
         let lineno = idx + 1;
+        for hit in scan_two_stage_forbidden_line(
+            raw_line,
+            NORMALIZED_FORBIDDEN_COMPOUNDS,
+            NORMALIZED_FORBIDDEN_WORDS,
+            NORMALIZED_FORBIDDEN_DOT_EXTS,
+        ) {
+            violations.push(format!(
+                "Public doc normalized gate: {rel_path}:{lineno}: forbidden {hit}"
+            ));
+        }
         let prose = strip_inline_backticks(raw_line);
         let lower = prose.to_ascii_lowercase();
 
@@ -190,12 +201,31 @@ mod tests {
         let clean_md = concat!(
             "> [!NOTE]\n",
             "> Verified `#![no_std]` and `#![forbid(unsafe_code)]` with `LMNK_CONTAINER_MAGIC` ",
-            "(`magic` member) format signature.\n",
+            "(`magic` member) format signature, category, liminal, heartbeat, synchronize, chr.\n",
             "[![Core: no_std](https://img.shields.io/badge/Core-%23!%5Bno__std%5D-blue.svg)](#arch)\n",
-            "Inspired by *Doki Doki Literature Club!*.\n",
+            "Inspired by *Doki Doki Literature Club!* (*Limina* + *Monika*).\n",
             "```rust\n// Inside code fence: Oracle! Spine! Step 1B! magic!\n```\n",
         );
         let ok_hits = scan_public_doc_prose(clean_md, "docs/ok.md");
         assert!(ok_hits.is_empty(), "unexpected doc hits: {ok_hits:?}");
+
+        // Paired positive controls for two-stage normalized variants & `.chr` extension.
+        let variant_cases = [
+            concat!("ev", "er_gr", "een"),
+            concat!("ev", "er-gr", "een"),
+            concat!("EV", "ER GR", "EEN"),
+            concat!("Eg", "oNet"),
+            concat!("eg", "o_state"),
+            concat!("E.G", ".O"),
+            concat!("Presence_", "Anchor"),
+            concat!("avatar", ".chr"),
+        ];
+        for bad_variant in variant_cases {
+            let vhits = scan_public_doc_prose(bad_variant, "docs/variant.md");
+            assert!(
+                !vhits.is_empty(),
+                "expected normalized doc violation for `{bad_variant}`"
+            );
+        }
     }
 }

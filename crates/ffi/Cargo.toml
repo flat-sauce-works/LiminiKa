@@ -23,5 +23,10 @@ liminika-liminal = { version = "0.8.0", path = "../liminal" }
 liminika-kernel = { version = "0.8.0", path = "../kernel" }
 liminika-core = { version = "0.8.0", path = "../core" }
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_ffi_audited"
+unsafe_policy = "audited_ffi"
+
 [lints]
 workspace = true

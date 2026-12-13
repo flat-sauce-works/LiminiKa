@@ -82,10 +82,12 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
            subgraph StaticEnvelope[\"Static Verification Envelope (xtask/src/envelope/)\"]\n\
              EnvData[\"envelope/{{workspace,policy,invariants}}.rs<br/>\
              ({total_obligations} invariants, {total_anchors} typed anchors)\"]\n\
-             Gates[\"gates/{{dag,purity,verification,tree_audit,c_header_parity,\
-             boundary_coverage,unsafe_constitution,code_corrosion,doc_tone}}.rs<br/>\
+             Scanner[\"scanner/{{repo_tree,rust_lex,manifest,text_match,crypto,json}}.rs<br/>\
+             (Generic Zero-Dep Conformance Primitives)\"]\n\
+             Gates[\"gates/{{dag,passport,purity,verification,tree_audit}}.rs<br/>\
+             gates/{{c_header_parity,boundary_coverage,unsafe_constitution,code_corrosion,doc_tone}}.rs<br/>\
              (Read-Only Checks + Positive Controls)\"]\n\
-             Render[\"render/{{architecture_map,verification_map}}.rs<br/>(Write-Only Sinks)\"]\n\
+             Render[\"render/{{architecture_map,verification_map,benchmarks}}.rs<br/>(Write-Only Sinks)\"]\n\
            end\n\
            subgraph DynamicEnvelope[\"Dynamic Verification Envelope (whole_view_dst + diff + fault injection)\"]\n\
              Dst[\"7 DST Checks + INV-08/17 Diff + Fault Injection + Hit-Count Guard<br/>(0 ext deps, < 0.5 s CI)\"]\n\
@@ -96,6 +98,8 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
            System[\"System Runtime<br/>(crates/ + adapters/ — 0 xtask deps)\"]\n\
            Human --> EnvData\n\
            EnvData --> Gates\n\
+           Scanner --> Gates\n\
+           Scanner --> Render\n\
            EnvData --> Render\n\
            Gates -.->|unidirectional checks| System\n\
            Gates -.->|tool contracts| Ext\n\

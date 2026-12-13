@@ -30,5 +30,10 @@ liminika-spec = { version = "0.8.0", path = "../spec" }
 sha2.workspace = true
 zeroize.workspace = true
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_std_io"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

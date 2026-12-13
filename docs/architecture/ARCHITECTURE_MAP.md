@@ -22,7 +22,7 @@ flowchart TD
     AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1453 prod LOC)"]
     AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6322 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 11510 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 13812 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -63,5 +63,5 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2681 | 0 | `std`, `audited FFI unsafe`, `0 float` |
 | Official Adapter (`adapters/`) | Adapter Projection | `liminika-projection` | `adapters/projection` | 1453 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
 | Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6322 | 0 | `std`, `0 unsafe` |
-| Tooling | Tooling | `xtask` | `xtask` | 11510 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **11 crates** | — | **46385** | — | Unidirectional 2-tier DAG verified |
+| Tooling | Tooling | `xtask` | `xtask` | 13812 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **11 crates** | — | **48687** | — | Unidirectional 2-tier DAG verified |

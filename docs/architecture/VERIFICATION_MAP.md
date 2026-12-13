@@ -10,9 +10,10 @@
 flowchart TD
 Human["Human Maintainer<br/>(Amendment Sovereignty)"]
 subgraph StaticEnvelope["Static Verification Envelope (xtask/src/envelope/)"]
-EnvData["envelope/{workspace,policy,invariants}.rs<br/>(20 invariants, 93 typed anchors)"]
-Gates["gates/{dag,purity,verification,tree_audit,c_header_parity,boundary_coverage,unsafe_constitution,code_corrosion,doc_tone}.rs<br/>(Read-Only Checks + Positive Controls)"]
-Render["render/{architecture_map,verification_map}.rs<br/>(Write-Only Sinks)"]
+EnvData["envelope/{workspace,policy,invariants}.rs<br/>(20 invariants, 96 typed anchors)"]
+Scanner["scanner/{repo_tree,rust_lex,manifest,text_match,crypto,json}.rs<br/>(Generic Zero-Dep Conformance Primitives)"]
+Gates["gates/{dag,passport,purity,verification,tree_audit}.rs<br/>gates/{c_header_parity,boundary_coverage,unsafe_constitution,code_corrosion,doc_tone}.rs<br/>(Read-Only Checks + Positive Controls)"]
+Render["render/{architecture_map,verification_map,benchmarks}.rs<br/>(Write-Only Sinks)"]
 end
 subgraph DynamicEnvelope["Dynamic Verification Envelope (whole_view_dst + diff + fault injection)"]
 Dst["7 DST Checks + INV-08/17 Diff + Fault Injection + Hit-Count Guard<br/>(0 ext deps, < 0.5 s CI)"]
@@ -23,6 +24,8 @@ end
 System["System Runtime<br/>(crates/ + adapters/ — 0 xtask deps)"]
 Human --> EnvData
 EnvData --> Gates
+Scanner --> Gates
+Scanner --> Render
 EnvData --> Render
 Gates -.->|unidirectional checks| System
 Gates -.->|tool contracts| Ext
@@ -32,7 +35,7 @@ Ext -.->|specialized audits| System
 
 ## 6-Column Coverage Matrix (`COVERED` / `N/A` / `GAP`)
 
-Summary: **20** load-bearing invariants, **93** machine-checked anchors, **0** tracked verification gaps (`Lacuna`), **2** authorized manual `#[ignore]` probes.
+Summary: **20** load-bearing invariants, **96** machine-checked anchors, **0** tracked verification gaps (`Lacuna`), **2** authorized manual `#[ignore]` probes.
 
 | ID | Invariant | Cadence | Unit/Integ | DST | Fuzz | Miri | C-ABI | CI/Static |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -61,11 +64,11 @@ Summary: **20** load-bearing invariants, **93** machine-checked anchors, **0** t
 
 | ID | Scope | Failure Symptom | Verified Anchors |
 | :--- | :--- | :--- | :--- |
-| `INV-01` `[dag-zero-dep]` | Workspace | Core crate depends on adapter/external crate, or reverse layer edge appears in Cargo.toml/Cargo.lock. | [`xtask:dag`](../../xtask/src/gates/dag.rs), [`workspace_crate_specs_have_unique_ids_and_valid_dag_references`](../../xtask/src/gates/mod.rs), [`ci:hygiene-and-arch-check`](../../.github/workflows/ci.yml), [`ci:license-ip-gate`](../../.github/workflows/ci.yml) |
+| `INV-01` `[dag-zero-dep]` | Workspace | Core crate depends on adapter/external crate, or reverse layer edge appears in Cargo.toml/Cargo.lock. | [`xtask:dag`](../../xtask/src/gates/dag.rs), [`xtask:passport`](../../xtask/src/gates/passport.rs), [`workspace_crate_specs_have_unique_ids_and_valid_dag_references`](../../xtask/src/gates/mod.rs), [`positive_and_negative_controls_for_passports_and_virtual_bridges`](../../xtask/src/gates/passport.rs), [`ci:hygiene-and-arch-check`](../../.github/workflows/ci.yml), [`ci:license-ip-gate`](../../.github/workflows/ci.yml) |
 | `INV-02` `[permissive-no-copyleft]` | Supply Chain | Copyleft license token, unapproved crates.io dependency, or RustSec advisory enters root or eval lockfiles. | [`xtask:copyleft`](../../xtask/src/gates/verification.rs), [`positive_control_copyleft_scanner_rejects_injected_non_permissive_keywords`](../../xtask/src/gates/verification.rs), [`ci:license-ip-gate`](../../.github/workflows/ci.yml) |
 | `INV-03` `[frozen-archives]` | Repository | Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/. | [`xtask:frozen_archive_integrity`](../../xtask/src/gates/code_corrosion.rs), [`positive_and_negative_controls_for_frozen_sha256_vectors`](../../xtask/src/gates/code_corrosion.rs), [`ci:license-ip-gate`](../../.github/workflows/ci.yml), [`ci:meta-citation-check`](../../.github/workflows/ci.yml) |
 | `INV-04` `[no-std-zero-float-wasm]` | Lv.0..=Lv.3 + Projection | Float literal/type, std::fs import, or non-WASM API leaks into core/spec/host/projection crates. | [`xtask:purity`](../../xtask/src/gates/purity.rs), [`lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map`](../../xtask/src/gates/mod.rs), [`ci:rust-check-matrix`](../../.github/workflows/ci.yml), [`ci:msrv-check`](../../.github/workflows/ci.yml) |
-| `INV-05` `[forbid-unsafe-ffi-miri]` | Workspace + FFI | Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing under Miri. | [`xtask:unsafe_boundary`](../../xtask/src/gates/purity.rs), [`uninit_outputs_and_overlapping_pointers_are_sound_under_miri`](../../crates/ffi/tests/ffi_parity_and_adversarial.rs), [`ci:miri`](../../.github/workflows/ci.yml) |
+| `INV-05` `[forbid-unsafe-ffi-miri]` | Workspace + FFI | Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing under Miri. | [`xtask:unsafe_boundary`](../../xtask/src/gates/unsafe_constitution.rs), [`positive_and_negative_controls_for_unsafe_constitution_and_allow_gate`](../../xtask/src/gates/unsafe_constitution.rs), [`uninit_outputs_and_overlapping_pointers_are_sound_under_miri`](../../crates/ffi/tests/ffi_parity_and_adversarial.rs), [`ci:miri`](../../.github/workflows/ci.yml) |
 | `INV-06` `[wire-pod-zero-alloc]` | Lv.0..=Lv.2 + FFI | BoundaryPulse/POD layout drifts or hot-path kernel/core/FFI performs any heap allocation. | [`boundary_pulse_layout_has_zero_implicit_padding_and_tail_reserve`](../../crates/liminal/src/pulse.rs), [`scenario_d_step_kernel_performs_strictly_zero_heap_allocations`](../../crates/kernel/tests/zero_alloc.rs), [`test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations`](../../crates/core/tests/zero_alloc_and_bench.rs), [`all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths`](../../crates/ffi/tests/zero_alloc.rs), [`pod_wire_and_telemetry_size_budgets`](../../crates/host/tests/resource_budget_checks.rs) |
 | `INV-07` `[lacuna-clearance-mint]` | Lv.0..=Lv.1 | Lacuna folding loses exterior/fault state or Clearance::mint_verified is invoked outside axiom/seam. | [`xtask:clearance_confinement`](../../xtask/src/gates/purity.rs), [`lacuna_fold_lossless_satisfies_bounded_join_semilattice_laws`](../../crates/liminal/src/axiom.rs), [`contact_proof_gating_and_downward_relaxation_preserve_invariants`](../../crates/liminal/src/axiom.rs) |
 | `INV-08` `[taint-triad-confinement]` | Lv.1 + Host + FFI + LLM | SECRET + UNTRUSTED_IN + EGRESS_SINK grants Action/Commit clearance or bypasses recall taint. | [`scenario_a_system_control_secret_isolation_and_egress_guard`](../../crates/kernel/tests/non_llm_domains.rs), [`inv08_kernel_taint_independent_reference_differential_sweep`](../../crates/kernel/tests/kernel_taint_diff.rs), [`dst_taint_confinement_check`](../../crates/host/tests/whole_view_dst.rs), [`category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision`](../../crates/ffi/tests/ffi_error_matrix.rs), [`paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress`](../../adapters/llm/tests/runtime_bridge_e2e.rs), [`fuzz:kernel_taint_diff.rs`](../../fuzz/fuzz_targets/kernel_taint_diff.rs) |

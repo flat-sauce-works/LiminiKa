@@ -150,9 +150,18 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "dag",
                 file: "xtask/src/gates/dag.rs",
             },
+            VerificationAnchor::XtaskGate {
+                gate_id: "passport",
+                file: "xtask/src/gates/passport.rs",
+            },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/mod.rs",
                 fn_name: "workspace_crate_specs_have_unique_ids_and_valid_dag_references",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/passport.rs",
+                fn_name: "positive_and_negative_controls_for_passports_and_virtual_bridges",
                 allow_ignored: false,
             },
             VerificationAnchor::CiJob {
@@ -286,7 +295,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::XtaskGate {
                 gate_id: "unsafe_boundary",
-                file: "xtask/src/gates/purity.rs",
+                file: "xtask/src/gates/unsafe_constitution.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/unsafe_constitution.rs",
+                fn_name: "positive_and_negative_controls_for_unsafe_constitution_and_allow_gate",
+                allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",

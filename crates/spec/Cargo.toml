@@ -20,5 +20,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_std_pure"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

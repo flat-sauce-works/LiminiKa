@@ -37,5 +37,10 @@ required-features = ["runtime"]
 name = "resource_budget_checks"
 required-features = ["runtime"]
 
+[package.metadata.liminika]
+role = "domain_adapter"
+envelope_profile = "domain_adapter"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

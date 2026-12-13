@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_TEST_UNSAFE_FILES,
+    ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_TEST_UNSAFE_FILES, CrateSpec,
     FFI_FORBIDDEN_PRIMITIVES, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_HYGIENE_DIRS,
     MAX_FFI_UNSAFE_BLOCKS, MIN_SAFETY_COMMENT_BODY_CHARS, UnsafePolicy, WORKSPACE_CRATES,
 };
@@ -190,6 +190,86 @@ pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<St
     }
 
     (violations, unsafe_blocks)
+}
+
+/// Checks `unsafe` constitution for a single workspace crate (entries, tests/benches, and FFI
+/// constitution if `spec.unsafe_policy == UnsafePolicy::AuditedFfi`).
+pub fn check_single_crate_unsafe_constitution(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    if spec.unsafe_policy == UnsafePolicy::Forbid {
+        let mut entries = Vec::new();
+        if spec.has_lib {
+            entries.push(format!("{}/src/lib.rs", spec.dir));
+        }
+        if spec.has_bin {
+            entries.push(format!("{}/src/main.rs", spec.dir));
+        }
+        for rel in entries {
+            let Ok(raw) = fs::read_to_string(repo_root.join(&rel)) else {
+                continue;
+            };
+            if !has_unconditional_forbid_unsafe(&raw) {
+                violations.push(format!(
+                    "Unsafe constitution: `{rel}` must declare unconditional \
+                     `#![forbid(unsafe_code)]`"
+                ));
+            }
+        }
+    } else {
+        let src_dir = repo_root.join(spec.dir).join("src");
+        if src_dir.is_dir() {
+            let mut total_blocks = 0usize;
+            for rs_file in walk_rs_files(&src_dir) {
+                let rel = rel_posix(repo_root, &rs_file);
+                let Ok(raw) = fs::read_to_string(&rs_file) else {
+                    continue;
+                };
+                let (file_v, count) = scan_ffi_unsafe_constitution(&raw, &rel);
+                violations.extend(file_v);
+                total_blocks += count;
+                if spec.dir == "crates/ffi"
+                    && count > 0
+                    && !ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str())
+                {
+                    violations.push(format!(
+                        "FFI unsafe constitution: `{rel}` contains {count} `unsafe` block(s) \
+                         but is not listed in ALLOWED_FFI_UNSAFE_FILES"
+                    ));
+                }
+            }
+            if spec.dir == "crates/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
+                violations.push(format!(
+                    "FFI unsafe constitution: total `unsafe` blocks in crates/ffi/src/ is \
+                     {total_blocks}, exceeding MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
+                ));
+            }
+        }
+    }
+    for sub in ["tests", "benches"] {
+        let dir = repo_root.join(spec.dir).join(sub);
+        if !dir.is_dir() {
+            continue;
+        }
+        for rs_file in walk_rs_files(&dir) {
+            let rel = rel_posix(repo_root, &rs_file);
+            if ALLOWED_TEST_UNSAFE_FILES.contains(&rel.as_str()) {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&rs_file) {
+                let code = strip_comments_and_literals_preserve_tests(&raw);
+                for (offset, ident) in iter_idents(&code) {
+                    if ident == "unsafe" {
+                        let lineno = line_number_at(&code, offset);
+                        violations.push(format!(
+                            "Unsafe constitution: {rel}:{lineno}: `unsafe` is forbidden in \
+                             non-allowlisted test/bench files"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    violations
 }
 
 /// Checks `unsafe` constitution across all workspace crates, tests, benches, `eval/candle_eval`,

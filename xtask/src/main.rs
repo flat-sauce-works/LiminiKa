@@ -28,6 +28,7 @@ use crate::fix::FixMode;
 #[derive(Default)]
 struct CliArgs {
     check: bool,
+    check_crate: Option<String>,
     check_copyleft: bool,
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
@@ -42,6 +43,9 @@ struct CliArgs {
     hotspots: bool,
     mermaid_workspace: bool,
     verification_map: bool,
+    render_benchmarks: Option<(PathBuf, PathBuf)>,
+    check_benchmarks: Option<(PathBuf, PathBuf)>,
+    bench_id: Option<String>,
     output: Option<PathBuf>,
     help: bool,
 }
@@ -62,6 +66,8 @@ fn print_help() {
          \n\
          Options:\n\
            --check              Verify active workspace crates & verification envelope (default).\n\
+           --check-crate <NAME> Run targeted passport, DAG, purity, unsafe, and corrosion checks\n\
+                                on a single workspace crate (by package name, ident, or dir).\n\
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
@@ -76,6 +82,12 @@ fn print_help() {
            --hotspots           Print active workspace production LOC & Git churn hotspots.\n\
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
+           --render-benchmarks <JSON> <MD>\n\
+                                Write-only splice of JSON benchmark results between matching\n\
+                                `AUTO_BENCH` sentinels in `<MD>` (preserves Boundary History).\n\
+           --check-benchmarks <JSON> <MD>\n\
+                                Verify `<MD>` `AUTO_BENCH` sentinel matches `<JSON>` verbatim.\n\
+           --bench-id <ID>      Optional sentinel ID override for `--render/check-benchmarks`.\n\
            --output <PATH>      Optional output path for `--mermaid-workspace` / `--verification-map`.\n\
            -h, --help           Show this help message."
     );
@@ -87,6 +99,12 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
+            "--check-crate" => {
+                let Some(name) = it.next() else {
+                    return Err("missing crate name for `--check-crate`".to_string());
+                };
+                args.check_crate = Some(name);
+            }
             "--check-copyleft" => args.check_copyleft = true,
             "--fix" => args.fix = true,
             "--check-cpp" | "--check-cpp=native" => args.check_cpp = Some(CppCheckMode::Native),
@@ -111,6 +129,30 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
             "--verification-map" => args.verification_map = true,
+            "--render-benchmarks" => {
+                let Some(json_p) = it.next() else {
+                    return Err("missing `<JSON>` path for `--render-benchmarks`".to_string());
+                };
+                let Some(md_p) = it.next() else {
+                    return Err("missing `<MD>` path for `--render-benchmarks`".to_string());
+                };
+                args.render_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+            }
+            "--check-benchmarks" => {
+                let Some(json_p) = it.next() else {
+                    return Err("missing `<JSON>` path for `--check-benchmarks`".to_string());
+                };
+                let Some(md_p) = it.next() else {
+                    return Err("missing `<MD>` path for `--check-benchmarks`".to_string());
+                };
+                args.check_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+            }
+            "--bench-id" => {
+                let Some(id) = it.next() else {
+                    return Err("missing value for `--bench-id`".to_string());
+                };
+                args.bench_id = Some(id);
+            }
             "--output" => {
                 let Some(path) = it.next() else {
                     return Err("missing value for `--output`".to_string());
@@ -123,6 +165,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     }
     if !args.help
         && !(args.check
+            || args.check_crate.is_some()
             || args.check_copyleft
             || args.fix
             || args.check_cpp.is_some()
@@ -131,7 +174,9 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.verify_diff
             || args.hotspots
             || args.mermaid_workspace
-            || args.verification_map)
+            || args.verification_map
+            || args.render_benchmarks.is_some()
+            || args.check_benchmarks.is_some())
     {
         args.check = true;
     }
@@ -299,6 +344,40 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
+    if let Some(ref crate_query) = args.check_crate {
+        if printed_any {
+            println!();
+        }
+        match gates::check_single_crate(&root, crate_query) {
+            Ok(report) => {
+                if report.violations.is_empty() {
+                    println!(
+                        "Single-crate check passed: `{}` ({}, role={}, profile={}, 0 violations).",
+                        report.pkg_name,
+                        report.dir,
+                        report.role.as_str(),
+                        report.envelope_profile.as_str()
+                    );
+                } else {
+                    println!(
+                        "Error: single-crate check failed for `{}` ({} violations):",
+                        report.pkg_name,
+                        report.violations.len()
+                    );
+                    for v in &report.violations {
+                        println!("  {v}");
+                    }
+                    exit_code = ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
     if args.check && !args.fix {
         let mut violations = gates::run_checks(&root);
         violations.extend(render::check_architecture_map_freshness(&root));
@@ -368,6 +447,50 @@ fn main() -> ExitCode {
         ) {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if let Some((ref json_path, ref md_path)) = args.render_benchmarks {
+        if printed_any {
+            println!();
+        }
+        match render::render_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
+            Ok((id, render::BenchmarkRenderStatus::Updated)) => {
+                println!(
+                    "Rendered benchmark block `{id}` into {}",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Ok((id, render::BenchmarkRenderStatus::Unchanged)) => {
+                println!(
+                    "Benchmark block `{id}` in {} is already up to date (unchanged).",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
+    if let Some((ref json_path, ref md_path)) = args.check_benchmarks {
+        if printed_any {
+            println!();
+        }
+        match render::check_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
+            Ok(id) => {
+                println!(
+                    "Benchmark freshness passed: `{id}` in {} matches JSON verbatim.",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
         }
         printed_any = true;
     }
@@ -489,6 +612,39 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         assert!(vdiff_no_ref.verify_diff && vdiff_no_ref.dry_run);
         assert!(vdiff_no_ref.verify_diff_base.is_none());
 
+        let check_crate = parse_args(vec![
+            "--check-crate".to_string(),
+            "liminika-projection".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            check_crate.check_crate.as_deref(),
+            Some("liminika-projection")
+        );
+        assert!(!check_crate.check);
+
+        let rbench = parse_args(vec![
+            "--render-benchmarks".to_string(),
+            "a.json".to_string(),
+            "b.md".to_string(),
+            "--bench-id".to_string(),
+            "demo".to_string(),
+        ])
+        .unwrap();
+        assert!(rbench.render_benchmarks.is_some());
+        assert_eq!(rbench.bench_id.as_deref(), Some("demo"));
+        assert!(!rbench.check);
+
+        let cbench = parse_args(vec![
+            "--check-benchmarks".to_string(),
+            "a.json".to_string(),
+            "b.md".to_string(),
+        ])
+        .unwrap();
+        assert!(cbench.check_benchmarks.is_some());
+        assert!(!cbench.check);
+
+        assert!(parse_args(vec!["--check-crate".to_string()]).is_err());
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
     }
 }

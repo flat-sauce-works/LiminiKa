@@ -25,5 +25,10 @@ liminika-host = { version = "0.8.0", path = "../host" }
 liminika-spec = { version = "0.8.0", path = "../spec" }
 liminika-store = { version = "0.8.0", path = "../store" }
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_cli"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

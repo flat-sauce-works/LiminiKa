@@ -10,13 +10,15 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_CLEARANCE_GRANT_FILES, ALLOWED_PURE_LUT_FILES, CANONICAL_SPDX_TOKEN,
-    CORE_DOMAIN_CATEGORIES, DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS, GLOBAL_BANNED_WORDS,
-    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
+    CORE_DOMAIN_CATEGORIES, CrateSpec, DOMAIN_BANNED_COMPOUNDS, GLOBAL_BANNED_COMPOUNDS,
+    GLOBAL_BANNED_WORDS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, UnsafePolicy, VocabPolicy,
+    WORKSPACE_CRATES,
 };
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path, iter_idents,
-    line_number_at, read_ident, rel_posix, skip_ws, split_ident_tokens,
-    strip_attributes_preserve_lines, strip_cfg_test_tail, walk_rs_files,
+    line_number_at, read_ident, rel_posix, scan_two_stage_forbidden_line, skip_ws,
+    split_ident_tokens, strip_attributes_preserve_lines, strip_cfg_test_tail, walk_rs_files,
 };
 
 const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
@@ -43,83 +45,94 @@ pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     compact_code.contains(&compact_needle)
 }
 
+/// Checks mandatory crate-root attributes and single `invariants.rs` ledger presence for a
+/// single workspace crate.
+pub fn check_single_crate_attributes_and_ledgers(
+    repo_root: &Path,
+    spec: &CrateSpec,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut entry_files = Vec::new();
+    if spec.has_lib {
+        entry_files.push("src/lib.rs");
+    }
+    if spec.has_bin {
+        entry_files.push("src/main.rs");
+    }
+
+    for entry_rel in entry_files {
+        let entry_path = repo_root.join(spec.dir).join(entry_rel);
+        let rel = rel_posix(repo_root, &entry_path);
+        let Ok(raw) = fs::read_to_string(&entry_path) else {
+            violations.push(format!("Purity gate: missing {rel}"));
+            continue;
+        };
+
+        if spec.no_std
+            && entry_rel == "src/lib.rs"
+            && !has_non_test_code_compact(&raw, "#![no_std]")
+        {
+            violations.push(format!(
+                "Purity gate: {rel}: missing mandatory crate attribute `#![no_std]`"
+            ));
+        }
+        if !has_non_test_code_compact(&raw, "#![deny(missing_docs)]") {
+            violations.push(format!(
+                "Purity gate: {rel}: missing mandatory crate attribute `#![deny(missing_docs)]`"
+            ));
+        }
+        match spec.unsafe_policy {
+            UnsafePolicy::Forbid => {
+                if !has_non_test_code_compact(&raw, "#![forbid(unsafe_code)]") {
+                    violations.push(format!(
+                        "Purity gate: {rel}: missing mandatory crate attribute \
+                         `#![forbid(unsafe_code)]`"
+                    ));
+                }
+            }
+            UnsafePolicy::AuditedFfi => {
+                for req in [
+                    "#![deny(unsafe_code)]",
+                    "#![deny(unsafe_op_in_unsafe_fn)]",
+                    "catch_unwind",
+                ] {
+                    if !has_non_test_code_compact(&raw, req) {
+                        violations.push(format!(
+                            "FFI boundary gate: {rel}: missing mandatory guard `{req}`"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if spec.single_invariants_ledger {
+        let inv_rs = repo_root.join(spec.dir).join("src/invariants.rs");
+        if !inv_rs.is_file() {
+            violations.push(format!(
+                "Invariants ledger gate: missing single ledger `{}/src/invariants.rs`",
+                spec.dir
+            ));
+        }
+        let legacy_consts = repo_root.join(spec.dir).join("src/constants.rs");
+        if legacy_consts.exists() {
+            violations.push(format!(
+                "Invariants ledger gate: retired `{}/src/constants.rs` must be merged \
+                 into `invariants.rs`",
+                spec.dir
+            ));
+        }
+    }
+    violations
+}
+
 /// Checks mandatory crate-root attributes (`#![no_std]`, `#![forbid(unsafe_code)]`,
 /// `#![deny(missing_docs)]`, FFI boundary guards) and single `invariants.rs` ledger presence
 /// directly from [`WORKSPACE_CRATES`].
 pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        let mut entry_files = Vec::new();
-        if spec.has_lib {
-            entry_files.push("src/lib.rs");
-        }
-        if spec.has_bin {
-            entry_files.push("src/main.rs");
-        }
-
-        for entry_rel in entry_files {
-            let entry_path = repo_root.join(spec.dir).join(entry_rel);
-            let rel = rel_posix(repo_root, &entry_path);
-            let Ok(raw) = fs::read_to_string(&entry_path) else {
-                violations.push(format!("Purity gate: missing {rel}"));
-                continue;
-            };
-
-            if spec.no_std
-                && entry_rel == "src/lib.rs"
-                && !has_non_test_code_compact(&raw, "#![no_std]")
-            {
-                violations.push(format!(
-                    "Purity gate: {rel}: missing mandatory crate attribute `#![no_std]`"
-                ));
-            }
-            if !has_non_test_code_compact(&raw, "#![deny(missing_docs)]") {
-                violations.push(format!(
-                    "Purity gate: {rel}: missing mandatory crate attribute `#![deny(missing_docs)]`"
-                ));
-            }
-            match spec.unsafe_policy {
-                UnsafePolicy::Forbid => {
-                    if !has_non_test_code_compact(&raw, "#![forbid(unsafe_code)]") {
-                        violations.push(format!(
-                            "Purity gate: {rel}: missing mandatory crate attribute \
-                             `#![forbid(unsafe_code)]`"
-                        ));
-                    }
-                }
-                UnsafePolicy::AuditedFfi => {
-                    for req in [
-                        "#![deny(unsafe_code)]",
-                        "#![deny(unsafe_op_in_unsafe_fn)]",
-                        "catch_unwind",
-                    ] {
-                        if !has_non_test_code_compact(&raw, req) {
-                            violations.push(format!(
-                                "FFI boundary gate: {rel}: missing mandatory guard `{req}`"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        if spec.single_invariants_ledger {
-            let inv_rs = repo_root.join(spec.dir).join("src/invariants.rs");
-            if !inv_rs.is_file() {
-                violations.push(format!(
-                    "Invariants ledger gate: missing single ledger `{}/src/invariants.rs`",
-                    spec.dir
-                ));
-            }
-            let legacy_consts = repo_root.join(spec.dir).join("src/constants.rs");
-            if legacy_consts.exists() {
-                violations.push(format!(
-                    "Invariants ledger gate: retired `{}/src/constants.rs` must be merged \
-                     into `invariants.rs`",
-                    spec.dir
-                ));
-            }
-        }
+        violations.extend(check_single_crate_attributes_and_ledgers(repo_root, spec));
     }
     violations
 }
@@ -706,6 +719,16 @@ pub fn scan_adapter_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Ve
             continue;
         }
         let lineno = idx + 1;
+        for hit in scan_two_stage_forbidden_line(
+            line,
+            NORMALIZED_FORBIDDEN_COMPOUNDS,
+            NORMALIZED_FORBIDDEN_WORDS,
+            NORMALIZED_FORBIDDEN_DOT_EXTS,
+        ) {
+            violations.push(format!(
+                "Vocabulary gate (normalized): {rel_path}:{lineno}: disallowed {hit}"
+            ));
+        }
         let lower = line.to_ascii_lowercase();
         for &compound in GLOBAL_BANNED_COMPOUNDS {
             if lower.contains(compound) {
@@ -764,6 +787,16 @@ pub fn scan_pure_vocabulary_in_source(raw_source: &str, rel_path: &str) -> Vec<S
             continue;
         }
         let lineno = idx + 1;
+        for hit in scan_two_stage_forbidden_line(
+            line,
+            NORMALIZED_FORBIDDEN_COMPOUNDS,
+            NORMALIZED_FORBIDDEN_WORDS,
+            NORMALIZED_FORBIDDEN_DOT_EXTS,
+        ) {
+            violations.push(format!(
+                "Vocabulary gate (normalized): {rel_path}:{lineno}: disallowed {hit}"
+            ));
+        }
         let lower = line.to_ascii_lowercase();
         for &compound in GLOBAL_BANNED_COMPOUNDS
             .iter()
@@ -855,6 +888,122 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
     violations
 }
 
+/// Enforces source hygiene, clippy-allow prohibition, ledger/zero-float, unsafe boundary,
+/// clearance confinement, vocabulary isolation, and adapter host isolation for a single crate.
+pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    let crate_root = repo_root.join(spec.dir);
+    if !crate_root.is_dir() {
+        violations.push(format!("Active crate gate: missing directory {}", spec.dir));
+        return violations;
+    }
+    let canonical_invariants = format!("{}/src/invariants.rs", spec.dir);
+    let bridge_prefix = spec
+        .runtime_feature_isolation
+        .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+    let lib_rel = format!("{}/src/lib.rs", spec.dir);
+
+    for rs_file in walk_rs_files(&crate_root) {
+        let rel = rel_posix(repo_root, &rs_file);
+        let raw = fs::read_to_string(&rs_file).expect("read active workspace rs file");
+
+        if raw.contains('\r') {
+            violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
+        }
+
+        let lines: Vec<&str> = raw.lines().collect();
+        let expected_l1 = format!("// name: {rel}");
+        let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
+        if lines.first().copied() != Some(expected_l1.as_str()) {
+            violations.push(format!(
+                "Hygiene gate (header): {rel}:1: expected `{expected_l1}`"
+            ));
+        }
+        if lines.get(1).copied() != Some(expected_l2.as_str()) {
+            violations.push(format!(
+                "Hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
+            ));
+        }
+
+        violations.extend(scan_raw_cjk_in_source(&raw, &rel));
+
+        for (idx, line) in lines.iter().enumerate() {
+            let col_len = line.chars().count();
+            if col_len > MAX_LINE_COLS {
+                violations.push(format!(
+                    "Hygiene gate (width > {MAX_LINE_COLS}): {rel}:{}: {col_len} chars",
+                    idx + 1
+                ));
+            }
+        }
+
+        if is_test_path(repo_root, &rs_file) {
+            continue;
+        }
+
+        let prod_loc = strip_cfg_test_tail(&lines).len();
+        if prod_loc >= MAX_PROD_LOC_PER_FILE {
+            violations.push(format!(
+                "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
+            ));
+        }
+
+        // Unconditionally enforce zero clippy allow/expect across every workspace crate
+        // (including `crates/ffi` and `xtask`).
+        violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
+
+        if spec.single_invariants_ledger {
+            if rel == canonical_invariants {
+                violations.extend(scan_invariants_ledger_source(&raw, &rel));
+            } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
+                violations.extend(scan_pure_lut_source(&raw, &rel));
+            } else {
+                violations.extend(scan_magic_numbers_in_source(&raw, &rel));
+            }
+        } else if spec.zero_float && spec.unsafe_policy != UnsafePolicy::AuditedFfi {
+            let code_only = extract_non_test_code(&raw);
+            let code_no_attrs = strip_attributes_preserve_lines(&code_only);
+            violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
+        }
+
+        match spec.unsafe_policy {
+            UnsafePolicy::Forbid => {
+                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+            }
+            UnsafePolicy::AuditedFfi => {
+                violations.extend(scan_ffi_boundary_source(&raw, &rel));
+            }
+        }
+
+        if spec.vocab_policy != VocabPolicy::ToolingExempt
+            && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str())
+        {
+            violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+        }
+
+        match spec.vocab_policy {
+            VocabPolicy::CoreDomainAgnostic => {
+                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+            }
+            VocabPolicy::AdapterGlobalOnly => {
+                violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
+            }
+            VocabPolicy::ToolingExempt => {}
+        }
+
+        if spec.runtime_feature_isolation.is_some() {
+            let in_bridge = rel == lib_rel
+                || bridge_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| rel.starts_with(prefix));
+            if !in_bridge {
+                violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
+            }
+        }
+    }
+    violations
+}
+
 /// Enforces LF, two-line SPDX header, `<= 120` columns, zero raw CJK, `< 2,000` prod LOC,
 /// workspace-wide zero `allow`/`expect(clippy::...)`, single-ledger `invariants.rs` magic-number
 /// prohibition, pure LUT isolation, `unsafe` boundary isolation, and multi-domain vocabulary
@@ -864,115 +1013,7 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
 
     for spec in WORKSPACE_CRATES {
-        let crate_root = repo_root.join(spec.dir);
-        if !crate_root.is_dir() {
-            violations.push(format!("Active crate gate: missing directory {}", spec.dir));
-            continue;
-        }
-        let canonical_invariants = format!("{}/src/invariants.rs", spec.dir);
-        let bridge_prefix = spec
-            .runtime_feature_isolation
-            .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
-        let lib_rel = format!("{}/src/lib.rs", spec.dir);
-
-        for rs_file in walk_rs_files(&crate_root) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read active workspace rs file");
-
-            if raw.contains('\r') {
-                violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
-            }
-
-            let lines: Vec<&str> = raw.lines().collect();
-            let expected_l1 = format!("// name: {rel}");
-            let expected_l2 = format!("// {CANONICAL_SPDX_TOKEN}");
-            if lines.first().copied() != Some(expected_l1.as_str()) {
-                violations.push(format!(
-                    "Hygiene gate (header): {rel}:1: expected `{expected_l1}`"
-                ));
-            }
-            if lines.get(1).copied() != Some(expected_l2.as_str()) {
-                violations.push(format!(
-                    "Hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
-                ));
-            }
-
-            violations.extend(scan_raw_cjk_in_source(&raw, &rel));
-
-            for (idx, line) in lines.iter().enumerate() {
-                let col_len = line.chars().count();
-                if col_len > MAX_LINE_COLS {
-                    violations.push(format!(
-                        "Hygiene gate (width > {MAX_LINE_COLS}): {rel}:{}: {col_len} chars",
-                        idx + 1
-                    ));
-                }
-            }
-
-            if is_test_path(repo_root, &rs_file) {
-                continue;
-            }
-
-            let prod_loc = strip_cfg_test_tail(&lines).len();
-            if prod_loc >= MAX_PROD_LOC_PER_FILE {
-                violations.push(format!(
-                    "Prod LOC ceiling (>= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} prod LOC"
-                ));
-            }
-
-            // Unconditionally enforce zero clippy allow/expect across every workspace crate
-            // (including `crates/ffi` and `xtask`).
-            violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
-
-            if spec.single_invariants_ledger {
-                if rel == canonical_invariants {
-                    violations.extend(scan_invariants_ledger_source(&raw, &rel));
-                } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
-                    violations.extend(scan_pure_lut_source(&raw, &rel));
-                } else {
-                    violations.extend(scan_magic_numbers_in_source(&raw, &rel));
-                }
-            } else if spec.zero_float && spec.unsafe_policy != UnsafePolicy::AuditedFfi {
-                let code_only = extract_non_test_code(&raw);
-                let code_no_attrs = strip_attributes_preserve_lines(&code_only);
-                violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
-            }
-
-            match spec.unsafe_policy {
-                UnsafePolicy::Forbid => {
-                    violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
-                }
-                UnsafePolicy::AuditedFfi => {
-                    violations.extend(scan_ffi_boundary_source(&raw, &rel));
-                }
-            }
-
-            if spec.vocab_policy != VocabPolicy::ToolingExempt
-                && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str())
-            {
-                violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
-            }
-
-            match spec.vocab_policy {
-                VocabPolicy::CoreDomainAgnostic => {
-                    violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
-                }
-                VocabPolicy::AdapterGlobalOnly => {
-                    violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
-                }
-                VocabPolicy::ToolingExempt => {}
-            }
-
-            if spec.runtime_feature_isolation.is_some() {
-                let in_bridge = rel == lib_rel
-                    || bridge_prefix
-                        .as_deref()
-                        .is_some_and(|prefix| rel.starts_with(prefix));
-                if !in_bridge {
-                    violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
-                }
-            }
-        }
+        violations.extend(check_single_crate_active_sources(repo_root, spec));
     }
 
     // Enforce zero `#[allow(clippy::...)]` in isolated `eval/candle_eval/src/` without applying

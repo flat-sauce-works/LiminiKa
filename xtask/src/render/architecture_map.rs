@@ -240,6 +240,17 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         out.push_str(&format!("    {}\n", format_mermaid_node(s)));
     }
     out.push_str("  end\n");
+    let bridges: Vec<&CrateSummary> = summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::RuntimeBridge)
+        .collect();
+    if !bridges.is_empty() {
+        out.push_str("  subgraph Bridges[\"bridges/ (Environment-Dependent Runtime Bridges)\"]\n");
+        for s in bridges {
+            out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+        }
+        out.push_str("  end\n");
+    }
     for s in summaries
         .iter()
         .filter(|s| s.tier == WorkspaceTier::Tooling)

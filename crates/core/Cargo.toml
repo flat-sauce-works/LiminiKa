@@ -22,5 +22,10 @@ crate-type = ["rlib"]
 liminika-liminal = { version = "0.8.0", path = "../liminal" }
 liminika-kernel = { version = "0.8.0", path = "../kernel" }
 
+[package.metadata.liminika]
+role = "core_runtime"
+envelope_profile = "core_no_std"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

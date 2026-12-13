@@ -159,125 +159,182 @@ pub fn check_lockfile_per_crate_dep_policy(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+/// Checks lockfile external-dependency policy for a single workspace crate.
+pub fn check_single_crate_lockfile_policy(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lock_path = repo_root.join("Cargo.lock");
+    let Ok(text) = fs::read_to_string(&lock_path) else {
+        violations.push("Lockfile gate: missing Cargo.lock".to_string());
+        return violations;
+    };
+    let pkgs = parse_cargo_lock(&text);
+    let zero_ext_pkgs: BTreeSet<&str> = WORKSPACE_CRATES
+        .iter()
+        .filter(|s| s.zero_external_deps_transitive)
+        .map(|s| s.pkg_name)
+        .collect();
+    let Some(pkg) = pkgs
+        .iter()
+        .find(|p| p.source.is_none() && p.name == spec.pkg_name)
+    else {
+        violations.push(format!(
+            "Lockfile dep gate: missing required local package `{}` in Cargo.lock",
+            spec.pkg_name
+        ));
+        return violations;
+    };
+    if spec.zero_external_deps_transitive {
+        for dep in &pkg.deps {
+            if !zero_ext_pkgs.contains(dep.as_str()) {
+                violations.push(format!(
+                    "Lockfile zero-external-dep gate: `{}` depends on disallowed package `{dep}`",
+                    pkg.name
+                ));
+            }
+        }
+    } else {
+        for dep in &pkg.deps {
+            let allowed = spec.allowed_internal_deps.contains(&dep.as_str())
+                || spec.allowed_external_deps.contains(&dep.as_str());
+            if !allowed {
+                violations.push(format!(
+                    "Lockfile allowlist gate: `{}` depends on disallowed `{dep}`",
+                    pkg.name
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Checks manifest dependency edges, disallowed source references, and adapter feature isolation
+/// for a single workspace crate.
+pub fn check_single_crate_dag(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let mut violations = Vec::new();
+    let rel_manifest = format!("{}/Cargo.toml", spec.dir);
+    let full = repo_root.join(&rel_manifest);
+    match fs::read_to_string(&full) {
+        Ok(text) => {
+            let deps = parse_manifest_deps(&text);
+            let mut seen = BTreeSet::new();
+            for (lineno, dep_name, _) in deps {
+                let allowed = spec.allowed_internal_deps.contains(&dep_name.as_str())
+                    || spec.allowed_external_deps.contains(&dep_name.as_str());
+                if !allowed {
+                    violations.push(format!(
+                        "DAG gate ({rel_manifest}:{lineno}): disallowed dependency `{dep_name}`"
+                    ));
+                }
+                seen.insert(dep_name);
+            }
+            for &req in spec
+                .allowed_internal_deps
+                .iter()
+                .chain(spec.allowed_external_deps.iter())
+            {
+                if !seen.contains(req) {
+                    violations.push(format!(
+                        "DAG gate ({rel_manifest}): missing required dependency `{req}`"
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            violations.push(format!("DAG gate: missing manifest {rel_manifest}"));
+        }
+    }
+
+    if spec.tier == WorkspaceTier::Tooling {
+        return violations;
+    }
+
+    let mut forbidden: Vec<&'static str> = WORKSPACE_CRATES
+        .iter()
+        .filter(|other| {
+            other.tier != WorkspaceTier::Tooling
+                && other.pkg_name != spec.pkg_name
+                && !spec.allowed_internal_deps.contains(&other.pkg_name)
+        })
+        .map(|other| other.ident_name)
+        .collect();
+    if spec.no_std {
+        forbidden.push("std");
+        forbidden.push("alloc");
+    }
+
+    let src_dir = repo_root.join(spec.dir).join("src");
+    if !src_dir.is_dir() {
+        return violations;
+    }
+    let bridge_prefix = spec
+        .runtime_feature_isolation
+        .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
+    let lib_rel = format!("{}/src/lib.rs", spec.dir);
+
+    for rs_file in walk_rs_files(&src_dir) {
+        if is_test_path(repo_root, &rs_file) {
+            continue;
+        }
+        let rel = rel_posix(repo_root, &rs_file);
+        let raw = fs::read_to_string(&rs_file).expect("read workspace crate file");
+        let code = extract_non_test_code(&raw);
+        let bytes = code.as_bytes();
+        for (offset, ident) in iter_idents(&code) {
+            if !forbidden.contains(&ident) {
+                continue;
+            }
+            if matches!(ident, "std" | "alloc") {
+                let after = offset + ident.len();
+                let is_path_root = code[after..].starts_with("::");
+                let before = code[..offset].trim_end();
+                let is_extern_or_use = before.ends_with("use") || before.ends_with("crate");
+                let prev_colon = offset >= 2 && &bytes[offset - 2..offset] == b"::";
+                if prev_colon || !(is_path_root || is_extern_or_use) {
+                    continue;
+                }
+            }
+            let lineno = line_number_at(&code, offset);
+            violations.push(format!(
+                "Purity/DAG gate: {rel}:{lineno}: disallowed reference `{ident}`"
+            ));
+        }
+
+        if let Some(iso) = spec.runtime_feature_isolation {
+            let in_bridge = bridge_prefix
+                .as_deref()
+                .is_some_and(|prefix| rel.starts_with(prefix));
+            if in_bridge {
+                continue;
+            }
+            if rel == lib_rel {
+                violations.extend(scan_adapter_lib_feature_gates(&raw, &rel, &iso));
+                continue;
+            }
+            for (offset, ident) in iter_idents(&code) {
+                if iso.non_bridge_forbidden_idents.contains(&ident) {
+                    let lineno = line_number_at(&code, offset);
+                    violations.push(format!(
+                        "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
+                         allowed in `{}/` and feature-gated `lib.rs`",
+                        iso.bridge_subdir
+                    ));
+                }
+            }
+        }
+    }
+
+    violations
+}
+
 /// Enforces unidirectional dependency edges across all active workspace manifests in
 /// [`WORKSPACE_CRATES`], forbids references to non-permitted workspace crates in `src/`, and
 /// enforces `--no-default-features` runtime-bridge isolation for adapters declaring
 /// [`RuntimeFeatureIsolation`].
 pub fn check_dependency_dag(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-
     for spec in WORKSPACE_CRATES {
-        let rel_manifest = format!("{}/Cargo.toml", spec.dir);
-        let full = repo_root.join(&rel_manifest);
-        let Ok(text) = fs::read_to_string(&full) else {
-            violations.push(format!("DAG gate: missing manifest {rel_manifest}"));
-            continue;
-        };
-        let deps = parse_manifest_deps(&text);
-        let mut seen = BTreeSet::new();
-        for (lineno, dep_name, _) in deps {
-            let allowed = spec.allowed_internal_deps.contains(&dep_name.as_str())
-                || spec.allowed_external_deps.contains(&dep_name.as_str());
-            if !allowed {
-                violations.push(format!(
-                    "DAG gate ({rel_manifest}:{lineno}): disallowed dependency `{dep_name}`"
-                ));
-            }
-            seen.insert(dep_name);
-        }
-        for &req in spec
-            .allowed_internal_deps
-            .iter()
-            .chain(spec.allowed_external_deps.iter())
-        {
-            if !seen.contains(req) {
-                violations.push(format!(
-                    "DAG gate ({rel_manifest}): missing required dependency `{req}`"
-                ));
-            }
-        }
+        violations.extend(check_single_crate_dag(repo_root, spec));
     }
-
-    for spec in WORKSPACE_CRATES {
-        if spec.tier == WorkspaceTier::Tooling {
-            continue;
-        }
-        let mut forbidden: Vec<&'static str> = WORKSPACE_CRATES
-            .iter()
-            .filter(|other| {
-                other.tier != WorkspaceTier::Tooling
-                    && other.pkg_name != spec.pkg_name
-                    && !spec.allowed_internal_deps.contains(&other.pkg_name)
-            })
-            .map(|other| other.ident_name)
-            .collect();
-        if spec.no_std {
-            forbidden.push("std");
-            forbidden.push("alloc");
-        }
-
-        let src_dir = repo_root.join(spec.dir).join("src");
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let bridge_prefix = spec
-            .runtime_feature_isolation
-            .map(|iso| format!("{}/src/{}/", spec.dir, iso.bridge_subdir));
-        let lib_rel = format!("{}/src/lib.rs", spec.dir);
-
-        for rs_file in walk_rs_files(&src_dir) {
-            if is_test_path(repo_root, &rs_file) {
-                continue;
-            }
-            let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read workspace crate file");
-            let code = extract_non_test_code(&raw);
-            let bytes = code.as_bytes();
-            for (offset, ident) in iter_idents(&code) {
-                if !forbidden.contains(&ident) {
-                    continue;
-                }
-                if matches!(ident, "std" | "alloc") {
-                    let after = offset + ident.len();
-                    let is_path_root = code[after..].starts_with("::");
-                    let before = code[..offset].trim_end();
-                    let is_extern_or_use = before.ends_with("use") || before.ends_with("crate");
-                    let prev_colon = offset >= 2 && &bytes[offset - 2..offset] == b"::";
-                    if prev_colon || !(is_path_root || is_extern_or_use) {
-                        continue;
-                    }
-                }
-                let lineno = line_number_at(&code, offset);
-                violations.push(format!(
-                    "Purity/DAG gate: {rel}:{lineno}: disallowed reference `{ident}`"
-                ));
-            }
-
-            if let Some(iso) = spec.runtime_feature_isolation {
-                let in_bridge = bridge_prefix
-                    .as_deref()
-                    .is_some_and(|prefix| rel.starts_with(prefix));
-                if in_bridge {
-                    continue;
-                }
-                if rel == lib_rel {
-                    violations.extend(scan_adapter_lib_feature_gates(&raw, &rel, &iso));
-                    continue;
-                }
-                for (offset, ident) in iter_idents(&code) {
-                    if iso.non_bridge_forbidden_idents.contains(&ident) {
-                        let lineno = line_number_at(&code, offset);
-                        violations.push(format!(
-                            "Adapter feature-isolation gate: {rel}:{lineno}: `{ident}` is only \
-                             allowed in `{}/` and feature-gated `lib.rs`",
-                            iso.bridge_subdir
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     violations
 }
 
@@ -412,20 +469,30 @@ pub fn scan_disallowed_std_fs_in_source(
     violations
 }
 
+/// Checks `zero_fs` compliance for a single crate (no-op when `spec.zero_fs == false`).
+pub fn check_single_crate_zero_fs(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    if !spec.zero_fs {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    let root = repo_root.join(spec.dir);
+    if !root.is_dir() {
+        return violations;
+    }
+    for rs_file in walk_rs_files(&root) {
+        let rel = rel_posix(repo_root, &rs_file);
+        let raw = fs::read_to_string(&rs_file).expect("read zero-fs crate file");
+        violations.extend(scan_disallowed_std_fs_in_source(&raw, &rel, spec.dir));
+    }
+    violations
+}
+
 /// Verifies that crates with `zero_fs == true` in [`WORKSPACE_CRATES`] never import or reference
 /// `std::fs` anywhere across `src/` OR `tests/` (including `#[cfg(test)]`).
 pub fn check_zero_fs_crates(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES.iter().filter(|c| c.zero_fs) {
-        let root = repo_root.join(spec.dir);
-        if !root.is_dir() {
-            continue;
-        }
-        for rs_file in walk_rs_files(&root) {
-            let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read zero-fs crate file");
-            violations.extend(scan_disallowed_std_fs_in_source(&raw, &rel, spec.dir));
-        }
+        violations.extend(check_single_crate_zero_fs(repo_root, spec));
     }
     violations
 }

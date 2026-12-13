@@ -14,6 +14,7 @@ mod c_header_parity;
 mod code_corrosion;
 mod dag;
 mod doc_tone;
+mod passport;
 mod purity;
 mod tree_audit;
 mod unsafe_constitution;
@@ -28,6 +29,8 @@ use self::code_corrosion::{
 };
 use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
 use self::doc_tone::check_public_docs_terminology_and_tone;
+pub use self::passport::check_single_crate;
+use self::passport::check_workspace_passports;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
 use self::tree_audit::{
     check_bidirectional_tree_envelope_parity, check_workspace_metadata_and_ci_parity,
@@ -49,6 +52,7 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
         }
     };
     violations.extend(check_bidirectional_tree_envelope_parity(repo_root, &tree));
+    violations.extend(check_workspace_passports(repo_root));
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
     violations.extend(check_dependency_dag(repo_root));
     violations.extend(check_zero_fs_crates(repo_root));
@@ -342,13 +346,35 @@ mod tests {
         // Legitimate OS/core/stdlib terms must never trigger false positives.
         let clean = concat!(
             "// Pure domain-agnostic host port channel table index store frame window.\n",
-            "// Handles manifest.json, Mermaid/HTML escaping, and BTreeSet stream reaction with unity gain.\n",
+            "// Handles manifest.json, Mermaid/HTML escaping, category, liminal, heartbeat, ",
+            "synchronize, chr, and BTreeSet stream reaction with unity gain.\n",
             "pub fn compose_slots(sig: u32) -> u32 { sig }\n",
         );
         assert!(
             scan_pure_vocabulary_in_source(clean, "crates/core/src/ok.rs").is_empty(),
             "unexpected false positive on clean OS core vocabulary"
         );
+
+        // Two-stage normalized forbidden variants must be blocked in both core and adapter source.
+        for bad_var in [
+            concat!("// ", "ev", "er_gr", "een"),
+            concat!("// ", "ev", "er-gr", "een"),
+            concat!("// ", "EV", "ER GR", "EEN"),
+            concat!("pub struct ", "Eg", "oNet;"),
+            concat!("pub fn ", "eg", "o_state() {}"),
+            concat!("// ", "E.G", ".O"),
+            concat!("// ", "Presence_", "Anchor"),
+            concat!("// load avatar", ".chr"),
+        ] {
+            assert!(
+                !scan_pure_vocabulary_in_source(bad_var, "crates/core/src/v.rs").is_empty(),
+                "expected core normalized vocab violation for `{bad_var}`"
+            );
+            assert!(
+                !scan_adapter_vocabulary_in_source(bad_var, "adapters/llm/src/v.rs").is_empty(),
+                "expected adapter normalized vocab violation for `{bad_var}`"
+            );
+        }
     }
 
     #[test]
