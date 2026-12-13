@@ -524,5 +524,8 @@ pub const POD_SIZE_LOGICAL_EPOCH: usize = 4;
 /// Exact byte size of `EpochLow16` (`2` bytes, `#[repr(transparent)]` over `u16`).
 pub const POD_SIZE_EPOCH_LOW16: usize = 2;
 
+/// Half-span threshold for modular 16-bit serial-number ordering (`2^15 = 32_768`).
+pub const EPOCH_LOW16_HALF_SPAN: u16 = 1 << 15;
+
 /// Exact byte size of `AgeEpochs` (`1` byte, `#[repr(transparent)]` over `u8`).
 pub const POD_SIZE_AGE_EPOCHS: usize = 1;

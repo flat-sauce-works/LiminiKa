@@ -126,7 +126,6 @@ fn build_pipeline_fixture() -> (
         ),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 3,
     };
 
     let mut input = KernelInput::empty();
@@ -200,7 +199,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
             floor_q7: 0,
         });
         let _ = tbank.evaporate_all(2);
-        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10);
+        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
 
         let mut budget = StepBudget::new(2);
         if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
@@ -255,7 +254,7 @@ fn release_lv2_core_latency_probe() {
     let iters: u64 = 500_000;
     let mut sink: i64 = 0;
 
-    // 1. Standalone 16x64 safe composer (auto-vectorizes under +avx2,+fma).
+    // 1. Standalone 16x64 safe composer (legacy 0x0000_0800 C-ABI reference).
     let t_comp = Instant::now();
     for _ in 0..iters {
         let out =
@@ -263,6 +262,23 @@ fn release_lv2_core_latency_probe() {
         sink = sink.wrapping_add(i64::from(out.q15[0]));
     }
     let comp_ns = (t_comp.elapsed().as_nanos() as f64) / (iters as f64);
+
+    // 1B. Standalone single-lane compose_authorized (64B headroom scaler).
+    let ref_dec = step_kernel(&topo, &policy, &mut kstate, &input);
+    let ref_clearance = ref_dec
+        .action_clearance()
+        .expect("fixture must mint Action clearance");
+    let t_auth = Instant::now();
+    for _ in 0..iters {
+        if let Some(v) = compose_authorized(
+            std::hint::black_box(ref_clearance),
+            std::hint::black_box(&ref_dec),
+            std::hint::black_box(&lane_vecs),
+        ) {
+            sink = sink.wrapping_add(i64::from(v.q15[0]));
+        }
+    }
+    let auth_ns = (t_auth.elapsed().as_nanos() as f64) / (iters as f64);
 
     // 2. End-to-end step_kernel (dynamic) -> compose_authorized.
     let t_e2e = Instant::now();
@@ -309,7 +325,7 @@ fn release_lv2_core_latency_probe() {
             floor_q7: 0,
         });
         let _ = tbank.evaporate_all(2);
-        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10);
+        let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
         let mut budget = StepBudget::new(2);
         if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
             let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
@@ -330,6 +346,7 @@ fn release_lv2_core_latency_probe() {
     std::hint::black_box(sink);
     println!(
         "LV2_RELEASE_LATENCY ({target_tag}): compose_16x64={comp_ns:.2} ns, \
-         kernel_to_compose={e2e_ns:.2} ns, three_state_banks_step={org_ns:.2} ns (iters={iters})"
+         compose_authorized_64={auth_ns:.2} ns, kernel_to_compose={e2e_ns:.2} ns, \
+         three_state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

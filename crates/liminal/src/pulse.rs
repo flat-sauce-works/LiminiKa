@@ -9,11 +9,11 @@ use core::mem::{align_of, size_of};
 use crate::axiom::{Lacuna, TensionKind};
 use crate::epoch::LogicalEpoch;
 use crate::invariants::{
-    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
-    PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
-    PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_MAX,
-    TENSION_KIND_NONE,
+    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, MAX_ENSEMBLE_K, MAX_LANES, NO_LANE_SELECTED,
+    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAGS_RESERVED_MASK,
+    PULSE_RESERVED_LEN, PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK,
+    PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK,
+    TENSION_KIND_MAX, TENSION_KIND_NONE,
 };
 
 /// Packs a 2-bit `Lacuna` code and a 2-bit `CLEARANCE_CODE_*` into a 4-bit pulse state code.
@@ -194,15 +194,7 @@ impl BoundaryPulse {
             | ((self.state_code & PULSE_STATE_LACUNA_MASK) == LACUNA_CODE_UNDEFINED)
     }
 
-    /// Returns `true` when exterior excursion or an exterior reading is signaled.
-    #[inline(always)]
-    #[must_use]
-    pub const fn has_exterior_alert(&self) -> bool {
-        ((self.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0)
-            | matches!(self.lacuna(), Lacuna::Exterior)
-    }
-
-    /// Validates numeric ranges, known flag masks, and zeroed reserved bytes.
+    /// Validates numeric ranges, lane consistency, known flag masks, and zeroed reserved bytes.
     #[inline(always)]
     #[must_use]
     pub const fn validate_invariants(&self) -> bool {
@@ -225,6 +217,13 @@ impl BoundaryPulse {
         let taint_ok = (self.taint_restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0;
         let state_ok = (self.state_code & !PULSE_STATE_MASK) == 0;
         let trigger_ok = self.trigger_code <= PULSE_TRIGGER_FAULT;
+        let primary_ok =
+            ((self.primary_lane as usize) < MAX_LANES) || (self.primary_lane == NO_LANE_SELECTED);
+        let lane_count_ok = (self.ensemble_k <= MAX_ENSEMBLE_K)
+            && ((self.active_lane_mask.count_ones() as u8) == self.ensemble_k)
+            && (self.ensemble_k == 0
+                || (((self.primary_lane as usize) < MAX_LANES)
+                    && (((self.active_lane_mask >> self.primary_lane) & 1) != 0)));
         reserved_zero
             & flags_ok
             & pressure_ok
@@ -234,6 +233,8 @@ impl BoundaryPulse {
             & taint_ok
             & state_ok
             & trigger_ok
+            & primary_ok
+            & lane_count_ok
     }
 }
 
@@ -300,6 +301,14 @@ mod tests {
         let mut bad_spread = BoundaryPulse::zeroed();
         bad_spread.ensemble_spread_q7 = Q7_MAX + 1;
         assert!(!bad_spread.validate_invariants());
+        let mut bad_lane = BoundaryPulse::zeroed();
+        bad_lane.primary_lane = MAX_LANES as u8;
+        assert!(!bad_lane.validate_invariants());
+        let mut bad_lane_mask = BoundaryPulse::zeroed();
+        bad_lane_mask.ensemble_k = 1;
+        bad_lane_mask.primary_lane = 0;
+        bad_lane_mask.active_lane_mask = 1 << 1;
+        assert!(!bad_lane_mask.validate_invariants());
 
         p.reserved[0] = 1;
         assert!(!p.validate_invariants());

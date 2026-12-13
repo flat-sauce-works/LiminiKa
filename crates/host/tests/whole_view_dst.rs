@@ -1650,8 +1650,25 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
         let mut pressured_ids = Vec::new();
         for action in &dec.actions {
             match *action {
-                BrokerAction::EvictedElasticSlot { axis, domain_id }
-                | BrokerAction::PutDomainToSleep { axis, domain_id } => {
+                BrokerAction::EvictedElasticSlot {
+                    axis,
+                    domain_id,
+                    reason,
+                }
+                | BrokerAction::PutDomainToSleep {
+                    axis,
+                    domain_id,
+                    reason,
+                } => {
+                    if reason.axis != axis {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: BrokerActionReason axis {:?} != action axis {:?}",
+                                reason.axis, axis
+                            ),
+                        });
+                    }
                     let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
                     if (dom.axis_mask & axis.bit()) == 0 {
                         return Some(FailureReport {
@@ -1664,7 +1681,20 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                     }
                     pressured_ids.push(domain_id);
                 }
-                BrokerAction::RestoredOneSlot { axis, domain_id } => {
+                BrokerAction::RestoredOneSlot {
+                    axis,
+                    domain_id,
+                    reason,
+                } => {
+                    if reason.axis != axis || reason.calm_hold.raw() == 0 {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: RestoredOneSlot invalid reason {:?}",
+                                reason
+                            ),
+                        });
+                    }
                     let dom = domains.iter().find(|d| d.id == domain_id).unwrap();
                     if (dom.axis_mask & axis.bit()) == 0 {
                         return Some(FailureReport {
@@ -1686,7 +1716,16 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                     }
                     restored_ids.push(domain_id);
                 }
-                BrokerAction::FocusedFloorProtected { .. } => {}
+                BrokerAction::FocusedFloorProtected { axis, reason, .. } => {
+                    if reason.axis != axis {
+                        return Some(FailureReport {
+                            kind: FailureKind::BrokerViolation,
+                            detail: format!(
+                                "tick #{tick}: FocusedFloorProtected reason axis mismatch"
+                            ),
+                        });
+                    }
+                }
             }
         }
         for rid in &restored_ids {

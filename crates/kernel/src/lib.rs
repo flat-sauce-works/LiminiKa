@@ -12,7 +12,7 @@
 //! - [`imprint`]: Parameter-free [`ContactLens`] ephemeral channel projection over
 //!   [`UnmarkedResident`].
 //! - [`seam`]: 3-mode seam resolution (`VerifiedLink` / `BridgedLink` / `LatentEcho`) and clearances.
-//! - [`ensemble`]: Union-safe Top-K lane selection with 3-Way Turn-Taint TCAM and exact Q0.7 sum.
+//! - [`ensemble`]: Single-lane safe routing with 3-Way Turn-Taint TCAM and egress confinement.
 //! - [`step`]: Single-path [`step_kernel`] pipeline with O(1) calm early return.
 
 #![no_std]
@@ -21,7 +21,7 @@
 
 /// Two-clock finiteness: turn-cadence `ResourceBound` and chain-cadence `StepBudget`.
 pub mod bound;
-/// Union-safe Top-K lane selection, 3-Way Turn-Taint TCAM, and exact Q0.7 normalization.
+/// Single-lane safe routing, 3-Way Turn-Taint TCAM, and egress confinement.
 pub mod ensemble;
 /// Parameter-free ephemeral channel projection (`ContactLens` over `UnmarkedResident`).
 pub mod imprint;

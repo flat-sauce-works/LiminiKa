@@ -247,7 +247,6 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         contact_lens: ContactLens::open(0, 0),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 4,
     };
     let mut kstate = KernelState::new(4_096, 0);
     let mut kinput = KernelInput::empty();

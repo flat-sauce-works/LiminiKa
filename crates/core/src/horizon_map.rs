@@ -29,7 +29,10 @@ use core::mem::{align_of, size_of};
 use liminika_kernel::{
     BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged_with_energy,
 };
-use liminika_liminal::{Actual, LogicalEpoch, Predicted};
+use liminika_liminal::{
+    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, Predicted,
+    restrict_blocks_egress,
+};
 
 use crate::invariants::{POD_SIZE_HORIZON_ENTRY, POD_SIZE_RETENTION_VESSEL, U32_BYTES};
 
@@ -155,17 +158,29 @@ impl<const N: usize> HorizonMap<N> {
     /// Restores a persisted [`HorizonEntry`] directly into slot `idx` fail-closed, preserving
     /// decayed `trace.level_q7`, `born_epoch`, and exact slot index.
     ///
-    /// Returns `false` without mutating the map when `idx >= N` or `entry` fails validation.
+    /// Returns `false` without mutating the map when `idx >= N`, slot `idx` is already occupied,
+    /// `entry` fails validation, or another slot already holds `entry.face.raw().channel_id`.
     #[inline]
     #[must_use]
     pub const fn restore_entry(&mut self, idx: usize, entry: HorizonEntry) -> bool {
         if idx >= N
+            || self.entries[idx].is_some()
             || !entry.vessel.trace.is_valid()
             || entry.vessel.trace.level_q7 == 0
             || entry.vessel.trace.floor_q7 != 0
             || entry.vessel.trace.level_q7 > entry.face.raw().energy_q7
         {
             return false;
+        }
+        let target_ch = entry.face.raw().channel_id;
+        let mut k = 0usize;
+        while k < N {
+            if let Some(existing) = self.entries[k]
+                && existing.face.raw().channel_id == target_ch
+            {
+                return false;
+            }
+            k += 1;
         }
         self.entries[idx] = Some(entry);
         true
@@ -217,7 +232,9 @@ impl<const N: usize> HorizonMap<N> {
             j += 1;
         }
 
-        // 3. Evict weakest (lowest energy, then oldest `born_epoch`) hypothesis deterministically.
+        // 3. Evict weakest (lowest energy, then oldest `born_epoch`) hypothesis ONLY when the
+        //    incoming hypothesis is strictly stronger (monotonic admission: weak noise cannot
+        //    evict stronger live hypotheses).
         let mut victim = 0usize;
         let mut k = 1usize;
         while k < N {
@@ -230,6 +247,11 @@ impl<const N: usize> HorizonMap<N> {
                 }
             }
             k += 1;
+        }
+        if let Some(cur_victim) = self.entries[victim]
+            && energy <= cur_victim.vessel.trace.level_q7
+        {
+            return false;
         }
         self.entries[victim] = Some(entry);
         true
@@ -289,7 +311,15 @@ impl<const N: usize> HorizonMap<N> {
                     policy,
                 )
             {
-                let ov = link.info().overlap_bits;
+                let info = link.info();
+                let egress_conflict = (restrict_blocks_egress(info.combined_restrict)
+                    || info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY))
+                    && info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK);
+                if egress_conflict {
+                    i += 1;
+                    continue;
+                }
+                let ov = info.overlap_bits;
                 let en = entry.vessel.trace.level_q7;
                 if best_idx == N || ov > best_overlap || (ov == best_overlap && en > best_energy) {
                     best_idx = i;
@@ -412,6 +442,35 @@ mod tests {
         floored.vessel.trace.floor_q7 = 1;
         assert!(!restored.restore_entry(0, floored));
         assert!(!restored.restore_entry(4, snap));
+
+        // Bulwark 4 & 6 (A-14): egress-conflicting probe does not consume retained entry,
+        // weak hypothesis cannot evict stronger, and duplicate channel_id restore fails atomically.
+        let mut hmap: HorizonMap<1> = HorizonMap::empty();
+        assert!(hmap.retain_predicted(pred, LogicalEpoch::new(10)));
+        let before_evict = hmap;
+        let weak_seed = CutFace::actual(6, shape, PolicyTag::NONE, 0, 8, 0x1111_2222).unwrap();
+        let weak_pred = weak_seed.abstract_upward(&mut budget, 1).unwrap();
+        assert!(!hmap.retain_predicted(weak_pred, LogicalEpoch::new(11)));
+        assert_eq!(hmap, before_evict);
+
+        let egress_probe = CutFace::actual(
+            8,
+            shape,
+            PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+            0,
+            100,
+            0xAABB_CCDD,
+        )
+        .unwrap();
+        assert!(hmap.probe_actual(&egress_probe, &policy).is_none());
+        assert_eq!(hmap, before_evict);
+
+        let mut dup_map: HorizonMap<2> = HorizonMap::empty();
+        assert!(dup_map.restore_entry(0, rebuilt_entry));
+        let before_dup = dup_map;
+        assert!(!dup_map.restore_entry(0, rebuilt_entry));
+        assert!(!dup_map.restore_entry(1, rebuilt_entry));
+        assert_eq!(dup_map, before_dup);
     }
 
     #[test]

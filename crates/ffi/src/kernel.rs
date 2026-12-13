@@ -8,15 +8,15 @@ use core::mem::size_of;
 
 use liminika_kernel::{
     KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput, KernelMode, KernelPolicy, KernelState,
-    MAX_ENSEMBLE_K, ResonancePolicy, SpaceTopology, step_kernel,
+    MAX_ENSEMBLE_K, MAX_LANES, ResonancePolicy, SpaceTopology, step_kernel,
 };
-use liminika_liminal::{BoundaryPulse, Q7_MAX, Q15_UNIT};
+use liminika_liminal::{BoundaryPulse, Q7_MAX, Q7_UNIT, Q15_UNIT};
 
 use crate::types::{
     LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_CALM_RETURN,
-    LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_DECISION_FLAG_UNION_VETOED,
-    LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE, LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK,
-    LmnkKernelPolicy, LmnkKernelStepDecision, LmnkKernelStepParams, LmnkStatus,
+    LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
+    LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkKernelPolicy, LmnkKernelStepDecision,
+    LmnkKernelStepParams, LmnkStatus,
 };
 use crate::{ffi_guard, ptr_util, validate_struct_size};
 
@@ -49,7 +49,6 @@ fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStat
         contact_lens: raw.contact_lens,
         seam_policy: raw.seam_policy,
         step_budget_limit: raw.step_budget_limit,
-        max_k: raw.max_k,
     };
     if !policy.is_valid() {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
@@ -267,11 +266,14 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             if decision.turn_taint_vetoed {
                 decision_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
             }
-            if decision.ensemble.union_vetoed {
-                decision_flags |= LMNK_DECISION_FLAG_UNION_VETOED;
-            }
             if decision.ensemble.bypass_ok {
                 decision_flags |= LMNK_DECISION_FLAG_BYPASS_OK;
+            }
+            let mut lane_weights_q7 = [0u8; MAX_LANES];
+            if decision.ensemble.ensemble_k == 1
+                && (decision.ensemble.primary_lane as usize) < MAX_LANES
+            {
+                lane_weights_q7[decision.ensemble.primary_lane as usize] = Q7_UNIT;
             }
             let dec_val = LmnkKernelStepDecision {
                 struct_size: size_of::<LmnkKernelStepDecision>() as u32,
@@ -279,11 +281,11 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 dropped_port_mask: decision.ensemble.drop_res.dropped_mask,
                 egress_blocked_mask: decision.ensemble.drop_res.egress_blocked_mask,
                 candidate_mask: decision.ensemble.candidate_mask,
-                lane_weights_q7: decision.ensemble.lane_weights_q7,
+                lane_weights_q7,
                 primary_lane: decision.ensemble.primary_lane,
                 active_lane_mask: decision.ensemble.active_lane_mask,
                 ensemble_k: decision.ensemble.ensemble_k,
-                target_k: decision.ensemble.target_k,
+                target_k: 1,
                 decision_flags,
                 emitted_residual_q7: decision.emitted_residual_q7,
                 budget_remaining: decision.budget_remaining,

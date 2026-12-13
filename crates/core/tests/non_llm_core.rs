@@ -72,7 +72,6 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 3,
     };
 
     // 1. Calm turn triggers early return -> composer skips completely (`None`).
@@ -87,8 +86,8 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     assert!(calm_dec.early_calm_return);
     assert!(calm_dec.action_clearance().is_none());
 
-    // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lanes 0 & 2
-    //    are legally adopted -> composed output must stay strictly within [-20, 40] (0-bit leak).
+    // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lane 0
+    //    is legally adopted as the single best safe lane -> composed output must equal +40 (0-bit leak).
     let mut state = KernelState::new(4_096, 0);
     let mut attack_in = KernelInput::empty();
     attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
@@ -104,17 +103,18 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
 
     let full_dec = step_kernel(&topo, &policy, &mut state, &attack_in);
     assert!(!full_dec.early_calm_return);
+    assert_eq!(full_dec.ensemble.ensemble_k, 1);
+    assert_eq!(full_dec.ensemble.primary_lane, 0);
     assert_eq!(full_dec.ensemble.active_lane_mask & (1 << 1), 0);
-    assert_eq!(full_dec.ensemble.lane_weights_q7[1], 0);
     let full_clearance = full_dec
         .action_clearance()
         .expect("verified anchor seam must mint Action clearance");
     // Even presenting a foreign Action clearance against a calm decision fails closed (`None`).
     assert!(compose_authorized(full_clearance, &calm_dec, &lane_vecs).is_none());
     let full_vec = compose_authorized(full_clearance, &full_dec, &lane_vecs).unwrap();
-    // Weighted blend of +40 (weight > 64) and -20 (weight < 64) stays strictly positive and <= 40.
+    // Single best safe lane (Lane 0: +40) at full headroom stays exact +40 with zero egress leakage.
     for &v in &full_vec.q7 {
-        assert!((1..=40).contains(&v), "unexpected composed q7={v}");
+        assert_eq!(v, 40, "unexpected composed q7={v}");
     }
 
     // 2B. Clean verified seam turn mints Action clearance and authorizes `compose_authorized`.
@@ -152,13 +152,11 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
         &lane_vecs,
     )
     .unwrap();
-    // Use single-lane check for strict monotonic amplitude scaling comparison.
-    let mut single_policy = policy;
-    single_policy.max_k = 1;
+    // Single-lane strict monotonic amplitude scaling comparison.
     let mut st_hi = KernelState::new(4_096, 0);
-    let d_hi = step_kernel(&topo, &single_policy, &mut st_hi, &attack_in);
+    let d_hi = step_kernel(&topo, &policy, &mut st_hi, &attack_in);
     let v_hi = compose_authorized(d_hi.action_clearance().unwrap(), &d_hi, &lane_vecs).unwrap();
-    let d_lo = step_kernel(&topo, &single_policy, &mut st_hi, &spike_in);
+    let d_lo = step_kernel(&topo, &policy, &mut st_hi, &spike_in);
     let v_lo = compose_authorized(d_lo.action_clearance().unwrap(), &d_lo, &lane_vecs).unwrap();
     assert!(v_lo.q15[0].abs() < v_hi.q15[0].abs());
     assert!(!contracted_vec.is_zero());
@@ -240,7 +238,7 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
     assert_eq!(s_spike.bottleneck_axis, 2);
     assert!(s_spike.has_wall_or_fault());
     assert!(!s_spike.allows_irreversible());
-    assert!(s_spike.scale_width(4) < 4);
+    assert!(s_spike.min_headroom_q7 < 128);
 
     // Inserting a 5th event must deterministically evict the weakest unpinned slot (id 101),
     // never touching pinned id 100.
@@ -266,19 +264,19 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
     let s_recovered = bounds.summary();
     assert!(!s_recovered.has_wall_or_fault());
     assert!(s_recovered.allows_irreversible());
-    assert_eq!(s_recovered.scale_width(4), 4);
+    assert_eq!(s_recovered.min_headroom_q7, 128);
     assert_eq!(traces.active_count(), 1);
     assert_eq!(traces.get(0).unwrap().id, 100);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 90);
 
     // Consumptive recall deducts energy down to protected floor 50 without erasing the record.
     let r1 = traces
-        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25)
+        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25, 0, 0)
         .unwrap();
     assert_eq!(r1.emitted_q7, 90);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 65);
     let r2 = traces
-        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25)
+        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25, 0, 0)
         .unwrap();
     assert_eq!(r2.emitted_q7, 65);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 50);
@@ -401,7 +399,6 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 8,
-        max_k: 2,
     };
 
     // 1. Run all four state sections into non-trivial active states (fault latch, headroom contraction,
@@ -443,7 +440,7 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         let _ = tbank_live.evaporate_all(2);
     }
     let _ = tbank_live
-        .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20)
+        .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20, 0, 0)
         .unwrap();
 
     let mut budget = StepBudget::new(4);

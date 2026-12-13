@@ -45,7 +45,10 @@
 
 use core::mem::{align_of, size_of};
 
-use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+use liminika_kernel::{
+    KernelDecision, MAX_LANES, SYNTH_CHANNEL_HIGHER_ORDER_BIT, SYNTH_CHANNEL_PAIR_SHIFT,
+    SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT, SeamMatchInfo,
+};
 use liminika_liminal::{
     ATOMIC_FRAME_BYTES, Action, Clearance, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, restrict_blocks_egress,
@@ -121,17 +124,6 @@ pub struct ComposeRequest {
     pub global_scale_q7: u8,
 }
 
-#[inline(always)]
-const fn select_u32(cond: bool, a: u32, b: u32) -> u32 {
-    let mask = 0u32.wrapping_sub(cond as u32);
-    (a & mask) | (b & !mask)
-}
-
-#[inline(always)]
-const fn select_i32(cond: bool, a: i32, b: i32) -> i32 {
-    select_u32(cond, a as u32, b as u32) as i32
-}
-
 #[inline]
 const fn prepare_weights_and_mult(req: &ComposeRequest) -> Option<([i32; SLOT_COUNT], i32)> {
     let max_slots = SLOT_COUNT as u8;
@@ -161,14 +153,15 @@ const fn prepare_weights_and_mult(req: &ComposeRequest) -> Option<([i32; SLOT_CO
         let in_source = (eff_source & bit) != 0;
         let is_pull = (eff_pull & bit) != 0;
         let is_reject = (eff_reject & bit) != 0;
-        w_source += select_u32(in_source, w, 0);
-        w_active += select_u32(is_pull | is_reject, w, 0);
+        w_source += scalar::select_u32(in_source, w, 0);
+        w_active += scalar::select_u32(is_pull | is_reject, w, 0);
         let w_i32 = w as i32;
-        signed_weights[k] = select_i32(is_pull, w_i32, select_i32(is_reject, -w_i32, 0));
+        signed_weights[k] =
+            scalar::select_i32(is_pull, w_i32, scalar::select_i32(is_reject, -w_i32, 0));
         k += 1;
     }
 
-    let denom = select_u32(w_source >= w_active, w_source, w_active);
+    let denom = scalar::select_u32(w_source >= w_active, w_source, w_active);
     if denom == 0 {
         return None;
     }
@@ -190,8 +183,29 @@ pub const fn compose_signed_slots_16x64(
     scalar::compose_signed_slots_16x64_scalar_core(slots, &signed_weights, mult_q22)
 }
 
+#[inline(always)]
+const fn channel_touches_blocked(channel_id: u16, blocked: u16) -> bool {
+    if blocked == 0 {
+        return false;
+    }
+    if (channel_id as usize) < MAX_PORTS {
+        ((blocked >> channel_id) & 1) != 0
+    } else if (channel_id & SYNTH_DOMAIN_BIT) != 0 {
+        if (channel_id & SYNTH_CHANNEL_HIGHER_ORDER_BIT) != 0 {
+            // Higher-order synthesized channel cannot rule out blocked port lineage -> fail closed.
+            true
+        } else {
+            let left_p = (channel_id >> SYNTH_CHANNEL_PAIR_SHIFT) & SYNTH_CHANNEL_PORT_NIBBLE_MASK;
+            let right_p = channel_id & SYNTH_CHANNEL_PORT_NIBBLE_MASK;
+            (((blocked >> left_p) & 1) != 0) || (((blocked >> right_p) & 1) != 0)
+        }
+    } else {
+        false
+    }
+}
+
 #[inline]
-const fn compose_decision_inner(
+const fn scale_selected_lane_vector(
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
 ) -> Option<ComposedVector64> {
@@ -200,43 +214,28 @@ const fn compose_decision_inner(
         || decision.pulse.is_fault()
         || !decision.ensemble.policy_report.is_clear()
         || !decision.ensemble.drop_res.feasible
-        || decision.ensemble.ensemble_k == 0
-        || decision.ensemble.active_lane_mask == 0
+        || decision.ensemble.ensemble_k != 1
+        || (decision.ensemble.primary_lane as usize) >= MAX_LANES
+        || decision.ensemble.active_lane_mask != (1u8 << decision.ensemble.primary_lane)
     {
         return None;
     }
-
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    let mut weights = [0u8; SLOT_COUNT];
-    let active = decision.ensemble.active_lane_mask;
-    let mut l = 0usize;
-    while l < MAX_LANES {
-        if ((active >> l) & 1) != 0 {
-            slots[l] = lane_vectors[l];
-            weights[l] = decision.ensemble.lane_weights_q7[l];
-        }
-        l += 1;
-    }
-
-    let mask_u16 = active as u16;
-    let req = ComposeRequest {
-        weights_q7: weights,
-        slot_count: MAX_LANES as u8,
-        source_mask: mask_u16,
-        pull_mask: mask_u16,
-        reject_mask: 0,
-        global_scale_q7: decision.pulse.headroom_q7,
-    };
-    Some(compose_signed_slots_16x64(&slots, &req))
+    let lane_idx = decision.ensemble.primary_lane as usize;
+    Some(scalar::scale_single_vector_64_q7(
+        &lane_vectors[lane_idx],
+        decision.pulse.headroom_q7,
+    ))
 }
 
-/// Clearance-gated `Lv.1 kernel -> Lv.2 core` bridge composing per-lane vectors strictly when a
-/// live `Lv.1`-minted [`Clearance<Action, SeamMatchInfo>`] witness (in-turn or
-/// `HorizonMap`-bridged) is presented against an eligible [`KernelDecision`].
+/// Clearance-gated `Lv.1 kernel -> Lv.2 core` bridge scaling the single adopted lane's 64-element
+/// vector by `decision.pulse.headroom_q7` strictly when a live epoch-bound `Lv.1`-minted
+/// [`Clearance<Action, SeamMatchInfo>`] witness is presented against an eligible [`KernelDecision`].
 ///
-/// Rejects fail-closed (`None`) if the witness carries zero energy, touches a port blocked by
-/// egress confinement, conflicts with turn-level local/no-egress taint, or if `decision` is calm,
-/// faulted, vetoed, infeasible, or has zero active lanes.
+/// Rejects fail-closed (`None`) if the witness carries zero energy, does not match
+/// `decision.pulse.epoch_id`, touches a port blocked by egress confinement (including
+/// `SYNTH_DOMAIN_BIT` synthesized pairs and `overlap_mask`), conflicts with turn-level
+/// local/no-egress taint symmetrically across both witness and pulse tags, or if `decision` is
+/// calm, faulted, vetoed, infeasible, or lacks a valid single adopted lane.
 #[inline]
 #[must_use]
 pub const fn compose_authorized(
@@ -248,25 +247,27 @@ pub const fn compose_authorized(
     if info.link_energy_q7 == 0 {
         return None;
     }
+    match clearance.bound_epoch() {
+        Some(bound) if bound.raw() == decision.pulse.epoch_id.raw() => {}
+        _ => return None,
+    }
     let blocked = decision.pulse.egress_blocked_mask;
-    if blocked != 0 {
-        let l_blk =
-            (info.left_channel as usize) < MAX_PORTS && ((blocked >> info.left_channel) & 1) != 0;
-        let r_blk =
-            (info.right_channel as usize) < MAX_PORTS && ((blocked >> info.right_channel) & 1) != 0;
-        if l_blk || r_blk {
-            return None;
-        }
+    if blocked != 0
+        && (channel_touches_blocked(info.left_channel, blocked)
+            || channel_touches_blocked(info.right_channel, blocked)
+            || (info.overlap_mask & blocked) != 0)
+    {
+        return None;
     }
     let combined_restrict = info.combined_restrict | decision.pulse.taint_restrict_mask;
     let has_local_only = info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY)
         || (decision.pulse.active_tag_mask & POLICY_TAG_LOCAL_ONLY) != 0;
-    if info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK)
-        && (restrict_blocks_egress(combined_restrict) || has_local_only)
-    {
+    let has_egress_sink = info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK)
+        || (decision.pulse.active_tag_mask & POLICY_TAG_EGRESS_SINK) != 0;
+    if has_egress_sink && (restrict_blocks_egress(combined_restrict) || has_local_only) {
         return None;
     }
-    compose_decision_inner(decision, lane_vectors)
+    scale_selected_lane_vector(decision, lane_vectors)
 }
 
 const _: () = {
@@ -350,7 +351,6 @@ mod tests {
             contact_lens: ContactLens::open(0x12_34_56_78, 0),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 8,
-            max_k: 2,
         };
         let mut state = KernelState::new(4_096, 0);
         let mut input = KernelInput::empty();
@@ -367,13 +367,21 @@ mod tests {
             .action_clearance()
             .expect("clean decision must mint action clearance");
         let lane_vecs = [[16i8; VECTOR_LEN]; MAX_LANES];
-        assert!(compose_authorized(witness, &clean_dec, &lane_vecs).is_some());
+        let scaled = compose_authorized(witness, &clean_dec, &lane_vecs).unwrap();
+        assert_eq!(scaled.q7[0], 16);
+        assert_eq!(scaled.q15[0], 16 * 256);
 
-        // 1. Unverified or vetoed ensemble policy report -> rejected even with valid witness.
+        // 0. Cross-turn replay rejection (A-16): witness bound to epoch 1 fails against epoch 2.
+        let next_dec = step_kernel(&topo, &policy, &mut state, &input);
+        assert_ne!(next_dec.pulse.epoch_id, clean_dec.pulse.epoch_id);
+        assert!(compose_authorized(witness, &next_dec, &lane_vecs).is_none());
+
+        // 1. Unverified or vetoed ensemble policy report -> rejected even at matching epoch.
         let mut unverified_dec = step_kernel(&topo, &policy, &mut state, &input);
         unverified_dec.ensemble.policy_report =
             PolicyEvalReport::unverified_with_tags(PolicyTag::NONE);
-        assert!(compose_authorized(witness, &unverified_dec, &lane_vecs).is_none());
+        let unv_w = unverified_dec.action_clearance().unwrap();
+        assert!(compose_authorized(unv_w, &unverified_dec, &lane_vecs).is_none());
 
         let mut vetoed_dec = step_kernel(&topo, &policy, &mut state, &input);
         let mut veto_clauses = [liminika_liminal::TagClause::disabled(); 8];
@@ -383,16 +391,39 @@ mod tests {
             &veto_clauses,
         );
         assert!(vetoed_dec.ensemble.policy_report.is_vetoed());
-        assert!(compose_authorized(witness, &vetoed_dec, &lane_vecs).is_none());
+        let veto_w = vetoed_dec.action_clearance().unwrap();
+        assert!(compose_authorized(veto_w, &vetoed_dec, &lane_vecs).is_none());
 
-        // 2. Infeasible drop result -> rejected.
+        // 2. Infeasible drop result -> rejected at matching epoch.
         let mut infeasible_dec = step_kernel(&topo, &policy, &mut state, &input);
         infeasible_dec.ensemble.drop_res.feasible = false;
-        assert!(compose_authorized(witness, &infeasible_dec, &lane_vecs).is_none());
+        let inf_w = infeasible_dec.action_clearance().unwrap();
+        assert!(compose_authorized(inf_w, &infeasible_dec, &lane_vecs).is_none());
 
-        // 3. Egress-blocked channel touching witness seam -> rejected.
+        // 3. Egress-blocked channel touching witness seam -> rejected at matching epoch.
         let mut blocked_dec = step_kernel(&topo, &policy, &mut state, &input);
-        blocked_dec.pulse.egress_blocked_mask = 1 << witness.as_ref().right_channel;
-        assert!(compose_authorized(witness, &blocked_dec, &lane_vecs).is_none());
+        let blk_w = blocked_dec.action_clearance().unwrap();
+        let blk_right = blk_w.as_ref().right_channel;
+        blocked_dec.pulse.egress_blocked_mask = 1 << blk_right;
+        assert!(
+            compose_authorized(
+                blocked_dec.action_clearance().unwrap(),
+                &blocked_dec,
+                &lane_vecs
+            )
+            .is_none()
+        );
+
+        // 4. Symmetric pulse EGRESS_SINK + LOCAL_ONLY taint -> rejected fail-closed (A-02).
+        let mut egress_dec = step_kernel(&topo, &policy, &mut state, &input);
+        egress_dec.pulse.active_tag_mask |= POLICY_TAG_EGRESS_SINK | POLICY_TAG_LOCAL_ONLY;
+        assert!(
+            compose_authorized(
+                egress_dec.action_clearance().unwrap(),
+                &egress_dec,
+                &lane_vecs
+            )
+            .is_none()
+        );
     }
 }

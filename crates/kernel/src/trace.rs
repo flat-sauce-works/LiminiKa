@@ -108,6 +108,29 @@ impl EnergyTrace {
         emitted
     }
 
+    /// Emits strictly the excess energy above `self.floor_q7` when `excess >= threshold_q7` and
+    /// immediately deducts `max(emit_cost_q7, 1)` down to `self.floor_q7`.
+    ///
+    /// Prevents perpetual zero-consumption self-oscillation on floored kernel residual traces
+    /// (`floor_q7 > 0`), guaranteeing finite convergence to `0` emission without external input.
+    #[inline(always)]
+    #[must_use]
+    pub const fn emit_excess_and_consume(&mut self, threshold_q7: u8, emit_cost_q7: u8) -> u8 {
+        let excess = self.level_q7.saturating_sub(self.floor_q7);
+        if excess == 0 || excess < threshold_q7 {
+            return 0;
+        }
+        let cost = if emit_cost_q7 == 0 { 1 } else { emit_cost_q7 };
+        let reduced = self.level_q7.saturating_sub(cost);
+        self.level_q7 = if reduced < self.floor_q7 {
+            self.floor_q7
+        } else {
+            reduced
+        };
+        self.emit_count = self.emit_count.saturating_add(1);
+        excess
+    }
+
     /// Returns `true` when `level_q7` and `floor_q7` obey `floor_q7 <= level_q7 <= Q7_MAX`.
     #[inline(always)]
     #[must_use]
@@ -228,5 +251,16 @@ mod tests {
         zero_trace.evaporate(2, 16);
         assert_eq!(zero_trace.level_q7, 0);
         assert_eq!(decay_q7_step(4, 16, 2), 4);
+
+        // Floored residual trace must emit strictly excess above floor and converge finitely to 0.
+        let mut floored = EnergyTrace::new(25, 20);
+        let mut excess_fires = 0usize;
+        while floored.emit_excess_and_consume(1, 2) > 0 {
+            excess_fires += 1;
+            assert!(excess_fires <= 5);
+        }
+        assert_eq!(excess_fires, 3);
+        assert_eq!(floored.level_q7, 20);
+        assert_eq!(floored.emit_excess_and_consume(1, 1), 0);
     }
 }

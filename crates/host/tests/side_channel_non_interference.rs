@@ -166,7 +166,7 @@ fn secret_tension_input(sig: u32) -> KernelInput {
         deficit_q7: 0,
         confidence_q7: 120,
         obs_flags: 0,
-        age_epochs: AgeEpochs::ZERO,
+        age_epochs: AgeEpochs::new(2),
         source_epoch_low16: EpochLow16::ZERO,
     };
     inp.observations[1] = PortObservation {
@@ -179,7 +179,7 @@ fn secret_tension_input(sig: u32) -> KernelInput {
         deficit_q7: 0,
         confidence_q7: 120,
         obs_flags: 0,
-        age_epochs: AgeEpochs::ZERO,
+        age_epochs: AgeEpochs::new(2),
         source_epoch_low16: EpochLow16::ZERO,
     };
     inp
@@ -301,14 +301,12 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
 #[test]
 fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
     let origin = WallClockSec::new(1_760_000_000);
+    let mut peer_a_topo = make_portable_egress_view_topo();
+    peer_a_topo.lanes[3] = LaneSpec::default();
+    peer_a_topo.lane_count = 3;
     let bp = AtlasBlueprint {
         spaces: vec![
-            make_space(
-                "portable_peer_a",
-                false,
-                make_portable_egress_view_topo(),
-                0x1111_2222,
-            ),
+            make_space("portable_peer_a", false, peer_a_topo, 0x1111_2222),
             make_space(
                 "portable_peer_b",
                 false,
@@ -355,6 +353,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
     let mut dyn_secret = calm_portable_input(0xCAFE_BABE);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
+    dyn_secret.observations[1].age_epochs = AgeEpochs::new(2);
     dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
 
@@ -905,6 +904,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     let mut dyn_secret = calm_portable_input(0x5566_7788);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
+    dyn_secret.observations[1].age_epochs = AgeEpochs::new(2);
     dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
     let mut b_dyn = StepBudget::new(8);

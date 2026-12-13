@@ -23,14 +23,14 @@ use liminika_ffi::*;
 use liminika_kernel::{
     ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput,
     KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_TEMPORAL,
+    MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_TEMPORAL,
     PhysicalBoundSpec, PortSpec, ResonancePolicy, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED,
     SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
     LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, Q7_UNIT, Q15_UNIT,
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
@@ -261,7 +261,6 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         contact_lens,
         seam_policy,
         step_budget_limit: 4,
-        max_k,
     };
 
     let mut rust_input = KernelInput::empty();
@@ -336,7 +335,11 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         .unwrap_or_else(|e| panic!("iter={iter}: {e}"));
     assert_eq!(ffi_dec.primary_lane, rust_dec.ensemble.primary_lane);
     assert_eq!(ffi_dec.active_lane_mask, rust_dec.ensemble.active_lane_mask);
-    assert_eq!(ffi_dec.lane_weights_q7, rust_dec.ensemble.lane_weights_q7);
+    let mut expected_weights = [0u8; MAX_LANES];
+    if rust_dec.ensemble.ensemble_k > 0 && usize::from(rust_dec.ensemble.primary_lane) < MAX_LANES {
+        expected_weights[usize::from(rust_dec.ensemble.primary_lane)] = Q7_UNIT;
+    }
+    assert_eq!(ffi_dec.lane_weights_q7, expected_weights);
     assert_eq!(ffi_dec.reserved, 0);
     hits.kernel_step_ok += 1;
 

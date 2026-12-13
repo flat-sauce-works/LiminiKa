@@ -214,7 +214,6 @@ mod tests {
             contact_lens: ContactLens::open(sig, 0),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         };
 
         // 1. Authorized non-calm turn with verified Actual x Actual seam -> produces phase deltas.

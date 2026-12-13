@@ -123,7 +123,6 @@ fuzz_target!(|data: &[u8]| {
         contact_lens: ContactLens::open(0, 0),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: ((cur.next_u8() % 4) + 1),
     };
 
     let state_before = KernelState::new(8_192, 0);
@@ -175,10 +174,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
+    assert!(dec.ensemble.ensemble_k <= 1);
     if is_timeless {
-        assert_eq!(state_after.epoch_id, state_before.epoch_id);
+        assert_eq!(state_after, state_before);
         assert_eq!(dec.emitted_residual_q7, 0);
-        assert_eq!(state_after.residual_trace, state_before.residual_trace);
     }
 
     let mut port_tags = [0u8; MAX_PORTS];
@@ -226,6 +225,14 @@ fuzz_target!(|data: &[u8]| {
         assert!(!dec.turn_taint_vetoed);
         assert_eq!(dec.pulse.dropped_port_mask, 0);
         assert_eq!(dec.pulse.egress_blocked_mask, 0);
+    }
+
+    if dec.ensemble.ensemble_k > 0 {
+        let primary = usize::from(dec.ensemble.primary_lane);
+        assert!(primary < lane_count);
+        if turn_blocks_egress {
+            assert_eq!(topo.lanes[primary].flags & LANE_FLAG_EGRESS_PATH, 0);
+        }
     }
 
     if let Some(clearance) = dec.action_clearance() {

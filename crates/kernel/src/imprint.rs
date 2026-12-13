@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Ephemeral boundary channel projection ([`ContactLens`], [`UnmarkedResident`],
-//! [`imprint_resident`], [`imprint_contacts`]) with zero global semantic dictionaries and no
-//! empirical cutoff thresholds.
+//! [`imprint_resident`]) with zero global semantic dictionaries and no empirical cutoff thresholds.
 //!
 //! Dormant residents remain wrapped in [`liminika_liminal::Indivisible`], carrying only their
 //! static [`PortSpec`] and latest [`liminika_liminal::PortObservation`]. During evaluation,
@@ -31,7 +30,7 @@ use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
     Actual, Indivisible, Lacuna, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, RESTRICT_EPHEMERAL,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, RESTRICT_EPHEMERAL,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
@@ -245,11 +244,22 @@ pub fn imprint_resident(
     }
 
     let eff_tags = w.spec.policy_tag.union(w.obs.tags());
-    let eff_restrict = (w.spec.restrict_mask | w.obs.restrict_mask) & RESTRICT_UPWARD_TAINT_MASK;
-    let energy = if w.obs.confidence_q7 > 0 {
+    let local_res = if eff_tags.has_any(POLICY_TAG_LOCAL_ONLY) {
+        RESTRICT_LOCAL_ONLY
+    } else {
+        0
+    };
+    let eff_restrict =
+        (w.spec.restrict_mask | w.obs.restrict_mask | local_res) & RESTRICT_UPWARD_TAINT_MASK;
+    let raw_energy = if w.obs.confidence_q7 > 0 {
         w.obs.confidence_q7
     } else {
         w.obs.conflict_q7
+    };
+    let energy = if raw_energy > Q7_MAX {
+        Q7_MAX
+    } else {
+        raw_energy
     };
     if energy == 0 {
         return None;
@@ -292,28 +302,6 @@ pub fn imprint_resident(
     }
 }
 
-/// Presses `lens` onto every populated resident inside `topology` plus an optional emitted
-/// residual [`EnergyTrace`], returning a stack-allocated [`CutPool`] (`0 alloc`, residents
-/// untouched).
-#[inline]
-#[must_use]
-pub fn imprint_contacts(
-    lens: &ContactLens,
-    topology: &SpaceTopology,
-    observations: &[PortObservation; MAX_PORTS],
-    emitted_residual: EnergyTrace,
-    budget: &mut StepBudget,
-) -> CutPool {
-    imprint_contacts_scoped(
-        lens,
-        topology,
-        observations,
-        u16::MAX,
-        emitted_residual,
-        budget,
-    )
-}
-
 /// Presses `lens` onto populated residents enabled in `active_mask` inside `topology` plus an
 /// optional emitted residual [`EnergyTrace`], returning a stack-allocated [`CutPool`] (`0 alloc`,
 /// residents untouched).
@@ -322,7 +310,7 @@ pub fn imprint_contacts(
 /// cannot mint clearances or contribute seam support energy.
 #[inline]
 #[must_use]
-pub fn imprint_contacts_scoped(
+pub(crate) fn imprint_contacts_scoped(
     lens: &ContactLens,
     topology: &SpaceTopology,
     observations: &[PortObservation; MAX_PORTS],

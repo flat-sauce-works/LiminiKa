@@ -129,7 +129,6 @@ fuzz_target!(|data: &[u8]| {
         contact_lens,
         seam_policy,
         step_budget_limit: 4,
-        max_k: 4,
     };
 
     let mut rust_input = KernelInput::empty();

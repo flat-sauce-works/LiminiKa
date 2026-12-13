@@ -169,7 +169,8 @@ fn collect_recalled_taint(
             }
         }
         let mut tb_probe = *preview_tb;
-        if let Some(recall) = tb_probe.recall_and_consume(matched_sig, FULL_SIMHASH_BAND_MASK, 1, 1)
+        if let Some(recall) =
+            tb_probe.recall_and_consume(matched_sig, FULL_SIMHASH_BAND_MASK, 1, 1, 0, 0)
         {
             tags = tags.union(PolicyTag::new(
                 recall.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,

@@ -688,8 +688,7 @@ impl DomainRuntime {
         }
         unfold_res?;
 
-        let mut exec = self.execute_single_space(space_id, &parent_input, macro_spread_q7, ctx)?;
-        exec.macro_spread_q7 = exec.macro_spread_q7.max(exec.decision.ensemble_spread_q7());
+        let exec = self.execute_single_space(space_id, &parent_input, macro_spread_q7, ctx)?;
         Ok(exec)
     }
 
@@ -802,15 +801,19 @@ impl DomainRuntime {
 
         let loads = ctx.telemetry.sample_q15();
         let faults = ctx.telemetry.faults();
-        let summary = self
-            .pager
-            .resident_state_mut(res_idx)
-            .bound_bank
-            .observe_all(&loads, &faults);
-        let peak_load = loads[0].max(loads[1]).min(Q15_UNIT);
+        let summary = if node.temporal_kind == TemporalKind::Timeless {
+            self.pager.resident_state_mut(res_idx).bound_bank.summary()
+        } else {
+            self.pager
+                .resident_state_mut(res_idx)
+                .bound_bank
+                .observe_all(&loads, &faults)
+        };
+        let bn_idx = (summary.bottleneck_axis as usize).min(cold.bound_specs.len() - 1);
+        let bn_load = loads[bn_idx].min(Q15_UNIT);
 
         let mut live_input = *input;
-        live_input.load_sample_q15 = live_input.load_sample_q15.max(peak_load).min(Q15_UNIT);
+        live_input.load_sample_q15 = live_input.load_sample_q15.max(bn_load).min(Q15_UNIT);
         live_input.external_fault = live_input.external_fault || faults[0] || faults[1];
 
         // Inject prior-epoch (`t - 1`), self-excluded, visibility-partitioned topology self-map
@@ -845,12 +848,11 @@ impl DomainRuntime {
         }
 
         let policy = KernelPolicy {
-            bound_spec: cold.bound_specs[0],
+            bound_spec: cold.bound_specs[bn_idx],
             resonance: cold.resonance,
             contact_lens: ContactLens::open(ctx.query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 8,
-            max_k: summary.scale_width(4),
         };
 
         // Save 20 B KernelState snapshot before first-pass cut so an on-demand Timeless re-cut
@@ -937,6 +939,21 @@ impl DomainRuntime {
                         &mut self.pager.resident_state_mut(res_idx).kernel_state,
                         &enriched_input,
                     );
+                }
+            }
+        }
+
+        // Reconcile multi-axis BoundBank summary conservatively onto BoundaryPulse so no secondary
+        // axis headroom drop, deficit, or BOUND_WALL breach can be masked by another axis.
+        if node.temporal_kind == TemporalKind::Temporal && !decision.pulse.is_fault() {
+            decision.pulse.headroom_q7 = decision.pulse.headroom_q7.min(summary.min_headroom_q7);
+            decision.pulse.deficit_q7 = decision.pulse.deficit_q7.max(summary.max_deficit_q7);
+            if summary.has_wall_or_fault() {
+                decision.pulse.pulse_flags |= liminika_liminal::PULSE_FLAG_BOUND_WALL;
+                decision.pulse.pulse_flags &= !PULSE_FLAG_CALM_RETURN;
+                decision.early_calm_return = false;
+                if decision.pulse.trigger_code == liminika_liminal::PULSE_TRIGGER_NONE {
+                    decision.pulse.trigger_code = liminika_liminal::PULSE_TRIGGER_BOUND_CONTRACTED;
                 }
             }
         }
@@ -1047,7 +1064,6 @@ impl DomainRuntime {
                         kind: TensionKind::ClockDrift,
                         magnitude_q7: decision.pulse.tension_q7,
                         port_mask: decision.pulse.tension_port_mask,
-                        ensemble_spread_q7: decision.pulse.ensemble_spread_q7,
                     };
                 }
             }

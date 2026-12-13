@@ -11,7 +11,10 @@ use core::mem::size_of;
 use liminika_kernel::{
     EnergyTrace, MIN_OVERLAP_BITS, SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
 };
-use liminika_liminal::{AgeEpochs, PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_PINNED};
+use liminika_liminal::{
+    AgeEpochs, POLICY_TAG_LOCAL_ONLY, PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY,
+    RESTRICT_PINNED,
+};
 
 use crate::invariants::{POD_SIZE_TRACE_SLOT, TRACE_SLOT_FLAG_OCCUPIED, TRACE_SLOT_KNOWN_FLAGS};
 
@@ -205,12 +208,22 @@ impl<const N: usize> TraceBank<N> {
     /// Restores a persisted [`TraceSlot`] directly into `idx` fail-closed, preserving exact slot
     /// index, `age_epochs`, `deposit_count`, `emit_count`, and occupancy flags.
     ///
-    /// Returns `false` without mutating the bank when `idx >= N` or `!slot.is_valid()`.
+    /// Returns `false` without mutating the bank when `idx >= N`, `!slot.is_valid()`, or an
+    /// occupied `slot.id` duplicates another occupied slot.
     #[inline]
     #[must_use]
     pub const fn restore_slot(&mut self, idx: usize, slot: TraceSlot) -> bool {
         if idx >= N || !slot.is_valid() {
             return false;
+        }
+        if slot.is_occupied() {
+            let mut k = 0usize;
+            while k < N {
+                if k != idx && self.slots[k].is_occupied() && self.slots[k].id == slot.id {
+                    return false;
+                }
+                k += 1;
+            }
         }
         self.slots[idx] = slot;
         true
@@ -219,13 +232,15 @@ impl<const N: usize> TraceBank<N> {
     /// Deposits energy into an existing slot matching `req.id`, or allocates an unoccupied /
     /// settled slot, or deterministically evicts the weakest (lowest-level, oldest) unpinned slot.
     ///
-    /// Never evicts `RESTRICT_PINNED` slots: returns `None` fail-closed if every slot is pinned.
+    /// Rejects unknown `restrict_mask` bits, zero-energy new deposits (`amount_q7 == 0 && floor_q7
+    /// == 0`), and never evicts `RESTRICT_PINNED` slots (returns `None` fail-closed without
+    /// mutating the bank).
     #[inline]
     pub const fn deposit(&mut self, req: TraceDeposit) -> Option<usize> {
-        if N == 0 {
+        if N == 0 || (req.restrict_mask & !RESTRICT_KNOWN_MASK) != 0 {
             return None;
         }
-        let clean_restrict = req.restrict_mask & RESTRICT_KNOWN_MASK;
+        let clean_restrict = req.restrict_mask;
 
         // 1. Update matching `id` in-place.
         let mut i = 0usize;
@@ -244,6 +259,10 @@ impl<const N: usize> TraceBank<N> {
                 return Some(i);
             }
             i += 1;
+        }
+
+        if req.amount_q7 == 0 && req.floor_q7 == 0 {
+            return None;
         }
 
         // 2. Claim first unoccupied slot.
@@ -330,9 +349,11 @@ impl<const N: usize> TraceBank<N> {
 
     /// Recalls and consumes energy from the highest-energy occupied slot whose 4x8-bit
     /// `locality_sig` matches `query_sig` on at least `MIN_OVERLAP_BITS` (`2`) bands (or across
-    /// all slots when `sig_band_mask == 0`).
+    /// all eligible slots when `sig_band_mask == 0`), excluding any slot carrying `forbid_tags`
+    /// or `forbid_restrict` bits.
     ///
-    /// Uses [`EnergyTrace::emit_and_consume`] so every recall strictly conserves trace energy.
+    /// Uses [`EnergyTrace::emit_and_consume`] so every recall strictly conserves trace energy, and
+    /// immediately reclaims unpinned floorless slots depleted to `level_q7 == 0`.
     #[inline]
     #[must_use]
     pub const fn recall_and_consume(
@@ -341,6 +362,8 @@ impl<const N: usize> TraceBank<N> {
         sig_band_mask: u32,
         threshold_q7: u8,
         emit_cost_q7: u8,
+        forbid_tags: u8,
+        forbid_restrict: u8,
     ) -> Option<TraceRecall> {
         let mut best_idx = N;
         let mut best_level = 0u8;
@@ -350,6 +373,16 @@ impl<const N: usize> TraceBank<N> {
         while i < N {
             let s = self.slots[i];
             if s.is_occupied() && s.trace.level_q7 > 0 && s.trace.level_q7 >= threshold_q7 {
+                let eff_restrict = s.restrict_mask
+                    | if s.policy_tag.has_any(POLICY_TAG_LOCAL_ONLY) {
+                        RESTRICT_LOCAL_ONLY
+                    } else {
+                        0
+                    };
+                if s.policy_tag.has_any(forbid_tags) || (eff_restrict & forbid_restrict) != 0 {
+                    i += 1;
+                    continue;
+                }
                 let bands = if sig_band_mask == 0 {
                     MIN_OVERLAP_BITS
                 } else {
@@ -379,6 +412,9 @@ impl<const N: usize> TraceBank<N> {
             return None;
         }
         let s = self.slots[best_idx];
+        if !s.is_pinned() && s.trace.level_q7 == 0 && s.trace.floor_q7 == 0 {
+            self.slots[best_idx] = TraceSlot::empty();
+        }
         Some(TraceRecall {
             slot_index: best_idx,
             id: s.id,
@@ -443,7 +479,7 @@ mod tests {
 
         // Recall matches 2+ bands and deducts emit_cost_q7 down to protected floor.
         let rec = bank
-            .recall_and_consume(0xAA_BB_00_00, FULL_SIG_MASK, 1, 30)
+            .recall_and_consume(0xAA_BB_00_00, FULL_SIG_MASK, 1, 30, 0, 0)
             .unwrap();
         assert_eq!(rec.id, 1);
         assert_eq!(rec.emitted_q7, 60);
@@ -481,7 +517,7 @@ mod tests {
             let _ = live.evaporate_all(2);
         }
         let _ = live
-            .recall_and_consume(0x11_22_00_00, FULL_SIG_MASK, 1, 15)
+            .recall_and_consume(0x11_22_00_00, FULL_SIG_MASK, 1, 15, 0, 0)
             .unwrap();
         assert!(!live.get(0).unwrap().is_occupied());
         let snap1 = *live.get(1).unwrap();
@@ -510,5 +546,78 @@ mod tests {
         let mut dirty_empty = TraceSlot::empty();
         dirty_empty.age_epochs = AgeEpochs::new(1);
         assert!(!restored.restore_slot(0, dirty_empty));
+
+        // Duplicate id across different slots must fail closed without mutating the bank.
+        let before_dup = restored;
+        assert!(!restored.restore_slot(0, snap1));
+        assert_eq!(restored, before_dup);
+
+        // Zero-energy new deposit and unknown restrict_mask fail closed atomically.
+        let before_bad = restored;
+        assert!(
+            restored
+                .deposit(TraceDeposit {
+                    id: 99,
+                    locality_sig: 0x11_22_33_44,
+                    policy_tag: PolicyTag::NONE,
+                    restrict_mask: 0,
+                    amount_q7: 0,
+                    floor_q7: 0,
+                })
+                .is_none()
+        );
+        assert!(
+            restored
+                .deposit(TraceDeposit {
+                    id: 99,
+                    locality_sig: 0x11_22_33_44,
+                    policy_tag: PolicyTag::NONE,
+                    restrict_mask: 0x80,
+                    amount_q7: 30,
+                    floor_q7: 0,
+                })
+                .is_none()
+        );
+        assert_eq!(restored, before_bad);
+
+        // A-05 + A-15: forbid_tags/forbid_restrict filters out SECRET/LOCAL_ONLY and depleted
+        // floorless slots are reclaimed immediately on recall.
+        let mut fbank: TraceBank<2> = TraceBank::empty();
+        assert_eq!(
+            fbank.deposit(TraceDeposit {
+                id: 1,
+                locality_sig: 0xAA_BB_CC_DD,
+                policy_tag: PolicyTag::new(liminika_liminal::POLICY_TAG_SECRET),
+                restrict_mask: RESTRICT_LOCAL_ONLY,
+                amount_q7: 100,
+                floor_q7: 0,
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            fbank.deposit(TraceDeposit {
+                id: 2,
+                locality_sig: 0xAA_BB_00_00,
+                policy_tag: PolicyTag::NONE,
+                restrict_mask: 0,
+                amount_q7: 20,
+                floor_q7: 0,
+            }),
+            Some(1)
+        );
+        let pub_rec = fbank
+            .recall_and_consume(
+                0xAA_BB_CC_DD,
+                FULL_SIG_MASK,
+                1,
+                25,
+                liminika_liminal::POLICY_TAG_SECRET,
+                RESTRICT_LOCAL_ONLY,
+            )
+            .unwrap();
+        assert_eq!(pub_rec.id, 2);
+        // Depleted floorless slot 1 is immediately cleared.
+        assert!(!fbank.get(1).unwrap().is_occupied());
+        assert_eq!(fbank.active_count(), 1);
     }
 }

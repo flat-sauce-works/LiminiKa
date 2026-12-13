@@ -319,11 +319,11 @@ fn naive_reference_verify(
 
     // Verify egress confinement:
     // (a) When directed `scope` itself reads LOCAL_ONLY/NO_EGRESS while writing to EGRESS_SINK,
-    //     NO lane may survive and egress_blocked_mask MUST flag the blocked write sink whenever any
-    //     lane is eligible.
-    // (b) No egress-violating lane may ever be adopted; whenever egress_blocked_mask != 0, none
-    //     of the blocked ports may appear in selected_port_mask.
-    let mut any_eligible_lane = false;
+    //     NO lane may survive and egress_blocked_mask MUST flag the blocked write sink
+    //     unconditionally (even when `lane_count == 0` or zero lanes are eligible).
+    // (b) No egress-violating lane (including `LANE_FLAG_EGRESS_PATH`) may ever be adopted;
+    //     whenever egress_blocked_mask != 0, none of the blocked ports may appear in
+    //     selected_port_mask.
     for (l, &lane) in topo
         .lanes
         .iter()
@@ -338,9 +338,8 @@ fn naive_reference_verify(
         if !req_met {
             continue;
         }
-        any_eligible_lane = true;
         let mut lane_blocks = turn_blocks_egress;
-        let mut lane_has_egress = false;
+        let mut lane_has_egress = (lane.lane_flags & LANE_FLAG_EGRESS_PATH) != 0;
         for p in 0..port_cnt {
             if ((lane.port_mask >> p) & 1) != 0 {
                 if (port_restricts[p] & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0 {
@@ -357,7 +356,7 @@ fn naive_reference_verify(
             return Err(format!("blocked egress lane {l} remained active"));
         }
     }
-    if scope_blocks_egress && any_eligible_lane && !active_ports.is_empty() {
+    if scope_blocks_egress && !active_ports.is_empty() {
         if dec.ensemble.ensemble_k != 0 {
             return Err("scope write-egress violation still adopted a lane".to_string());
         }
@@ -367,6 +366,15 @@ fn naive_reference_verify(
         if dec.action_clearance().is_some() || dec.commit_clearance().is_some() {
             return Err("scope write-egress violation leaked live clearance".to_string());
         }
+    }
+    if dec.ensemble.ensemble_k > 1 {
+        return Err(format!(
+            "single-lane kernel adopted ensemble_k={} (> 1)",
+            dec.ensemble.ensemble_k
+        ));
+    }
+    if (topo.flags & TOPOLOGY_FLAG_TIMELESS) != 0 && state_after != state_before {
+        return Err("TIMELESS domain mutated KernelState".to_string());
     }
     if dec.pulse.egress_blocked_mask != 0 {
         hits.egress_block += 1;
@@ -491,7 +499,6 @@ fn gen_case(
         contact_lens: ContactLens::open(0, 0),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: ((rng.next_u32() % 4) + 1) as u8,
     };
 
     let state = KernelState::new(8_192, 0);
@@ -737,4 +744,113 @@ fn topology_validate_fires_every_topology_error_variant() {
         bad_pinned.validate(),
         Err(TopologyError::PinnedMaskMismatch)
     );
+}
+
+#[test]
+fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
+    use liminika_kernel::ResourceBound;
+
+    let mut below_floor_hits = 0usize;
+    let mut in_band_hits = 0usize;
+    let mut above_ceiling_hits = 0usize;
+    let mut floor_zero_hits = 0usize;
+    let mut floor_nonzero_hits = 0usize;
+    let mut zero_lane_hits = 0usize;
+    let mut nonzero_lane_hits = 0usize;
+
+    // 1. Liveness (A-06): Across all three load regimes (< floor, in-band, > ceiling),
+    //    any recovery_q7 > 0 recovers headroom from 0 under idle load (< floor_q15).
+    let spec = PhysicalBoundSpec::new(20_000, 4_000, 2, 16, 32);
+    let mut bound = ResourceBound::new(8_000);
+    bound.observe_load(spec, 28_000, false); // > ceiling
+    above_ceiling_hits += 1;
+    assert!(bound.is_wall_or_fault());
+    bound.observe_load(spec, 0, true); // fault -> headroom = 0
+    assert_eq!(bound.headroom_q7, 0);
+    for _ in 0..8 {
+        bound.observe_load(spec, 1_000, false); // < floor
+        below_floor_hits += 1;
+    }
+    assert_eq!(bound.headroom_q7, 128);
+    assert!(bound.permit_irreversible(spec));
+    bound.observe_load(spec, 10_000, false); // in-band
+    in_band_hits += 1;
+    assert_eq!(bound.headroom_q7, 128);
+
+    // 2. Convergence (A-07): Both floor_q7 == 0 and floor_q7 > 0 converge finitely to calm.
+    for floor in [0u8, 24u8] {
+        if floor == 0 {
+            floor_zero_hits += 1;
+        } else {
+            floor_nonzero_hits += 1;
+        }
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 1;
+        topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.lane_count = 1;
+        topo.lanes[0] = LaneSpec::new(0b1, 0b1, 64, LANE_FLAG_BYPASS_OK);
+        nonzero_lane_hits += 1;
+
+        let policy = KernelPolicy {
+            bound_spec: spec,
+            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, floor),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+        };
+        let mut st = KernelState::new(8_000, floor);
+        st.residual_trace.deposit(60);
+        let mut calm_in = KernelInput::empty();
+        calm_in.scope = ScopeFrame::new(0b1, 0b1, 0, 0);
+        calm_in.load_sample_q15 = 8_000;
+        calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        calm_in.observations[0].confidence_q7 = 100;
+
+        let mut calm_reached = false;
+        for _ in 0..32 {
+            let d = step_kernel(&topo, &policy, &mut st, &calm_in);
+            if d.early_calm_return {
+                calm_reached = true;
+                break;
+            }
+        }
+        assert!(calm_reached, "floor={floor} failed to converge to calm");
+    }
+
+    // 3. Zero-lane regime (A-03): scope_blocks_egress fires unconditionally with lane_count == 0.
+    {
+        let mut topo = SpaceTopology::empty();
+        topo.port_count = 2;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+            RESTRICT_LOCAL_ONLY,
+            PORT_ROLE_ANCHOR,
+        );
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+        topo.recompute_masks();
+        topo.lane_count = 0;
+        zero_lane_hits += 1;
+
+        let policy = KernelPolicy {
+            bound_spec: spec,
+            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            contact_lens: ContactLens::open(0, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+        };
+        let mut st = KernelState::new(8_000, 0);
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0b10, 0);
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+        let dec = step_kernel(&topo, &policy, &mut st, &inp);
+        assert_ne!(dec.pulse.egress_blocked_mask & (1 << 1), 0);
+        assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+    }
+
+    assert!(below_floor_hits > 0 && in_band_hits > 0 && above_ceiling_hits > 0);
+    assert!(floor_zero_hits > 0 && floor_nonzero_hits > 0);
+    assert!(zero_lane_hits > 0 && nonzero_lane_hits > 0);
 }

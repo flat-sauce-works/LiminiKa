@@ -292,7 +292,6 @@ impl GroundedCorpus {
             contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         };
         if !policy.is_valid() {
             return None;
@@ -943,8 +942,8 @@ mod tests {
             LANE_MEMORY_STEER as u8
         );
         assert_eq!(
-            r_int.decision.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
-            liminika_liminal::Q7_UNIT
+            r_int.decision.ensemble.active_lane_mask,
+            1 << LANE_MEMORY_STEER
         );
         assert_eq!(
             r_int.decision.ensemble.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),

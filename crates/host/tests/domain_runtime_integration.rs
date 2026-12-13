@@ -1519,12 +1519,311 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         &[AxisReading::new(AxisId::new(0).unwrap(), 10, true)],
         &mut domains,
     );
-    assert_eq!(
-        dec.actions,
-        vec![BrokerAction::EvictedElasticSlot {
-            axis: AxisId::new(0).unwrap(),
+    assert_eq!(dec.actions.len(), 1);
+    assert!(matches!(
+        dec.actions[0],
+        BrokerAction::EvictedElasticSlot {
+            axis,
             domain_id: DomainId(1),
-        }]
+            reason,
+        } if axis == AxisId::new(0).unwrap() && reason.is_wall_or_fault()
+    ));
+}
+
+#[test]
+fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags() {
+    use liminika_core::{TraceBank, TraceDeposit};
+    use liminika_host::{
+        AxisId, AxisReading, BrokerActionPhase, BrokerDomain, BrokerPolicy, BrokerRecencyView,
+        DomainId, HoldTicks, HostTelemetrySource, OffloadTier, ReclaimResult,
+    };
+    use liminika_kernel::{
+        FULL_SIG_MASK, LANE_FLAG_EGRESS_PATH, PORT_ROLE_TIMELESS, TOPOLOGY_FLAG_TIMELESS,
+    };
+    use liminika_liminal::{
+        POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_BOUND_WALL,
+        PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY,
+        RESTRICT_NO_EGRESS,
+    };
+
+    struct FixedTelemetry([u16; 2], [bool; 2]);
+    impl HostTelemetrySource for FixedTelemetry {
+        fn sample_q15(&self) -> [u16; 2] {
+            self.0
+        }
+        fn faults(&self) -> [bool; 2] {
+            self.1
+        }
+    }
+
+    // 1. Axis 0 (ceiling 24_000) vs Axis 1 (ceiling 20_000) standalone BOUND_WALL propagation:
+    //    Neither axis may be masked by the other across DomainRuntime -> step_kernel -> DomainWholeView.
+    let origin = WallClockSec::new(1_700_050_000);
+    let mut sp_axis = make_space(
+        "axis_probe",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    sp_axis.bound_specs = [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(20_000, 1_500, 2, 16, 40),
+    ];
+    let mut tl_topo = SpaceTopology::empty();
+    tl_topo.flags = TOPOLOGY_FLAG_TIMELESS;
+    tl_topo.port_count = 1;
+    tl_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS);
+    tl_topo.recompute_masks();
+    tl_topo.lane_count = 1;
+    tl_topo.lanes[0] = LaneSpec::new(0b1, 0b1, 64, 0);
+    let sp_timeless = make_space(
+        "timeless_probe",
+        None,
+        0,
+        TemporalKind::Timeless,
+        tl_topo,
+        None,
+    );
+
+    let mut eg_topo = SpaceTopology::empty();
+    eg_topo.port_count = 2;
+    eg_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_ANCHOR,
+    );
+    eg_topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    eg_topo.recompute_masks();
+    eg_topo.lane_count = 1;
+    eg_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_EGRESS_PATH);
+    let mut sp_egress = make_space(
+        "egress_probe",
+        None,
+        0,
+        TemporalKind::Temporal,
+        eg_topo,
+        None,
+    );
+    sp_egress.is_local_only = true;
+
+    let bp = AtlasBlueprint {
+        spaces: vec![sp_axis, sp_timeless, sp_egress],
+        cross_links: Vec::new(),
+    };
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        EvaporationUnitSec::DISABLED,
+        origin,
+    )
+    .unwrap()
+    .with_broker_policy(BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        sleep_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(1),
+    })
+    .unwrap();
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+
+    // Axis 1 alone breaches 20_000 (21_500 <= Axis 0's 24_000): MUST set PULSE_FLAG_BOUND_WALL!
+    let mut b1 = StepBudget::new(4);
+    let out_a1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([8_000, 21_500], [false, false]),
+                hop_budget: &mut b1,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(
+        out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_WALL,
+        0,
+        "Axis 1 standalone BOUND_WALL must reach BoundaryPulse"
+    );
+    assert!(out_a1.pulse.headroom_q7 < 128);
+    assert_ne!(
+        rt.public_whole_view()
+            .space_pulse(SpaceId(0))
+            .unwrap()
+            .pulse_flags
+            & PULSE_FLAG_BOUND_WALL,
+        0
+    );
+
+    // Axis 0 alone breaches 24_000 (26_000, Axis 1 calm at 6_000): MUST set PULSE_FLAG_BOUND_WALL!
+    let mut b0 = StepBudget::new(4);
+    let out_a0 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([26_000, 6_000], [false, false]),
+                hop_budget: &mut b0,
+                now_unix_sec: origin.saturating_add_sec(2),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(
+        out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_WALL,
+        0,
+        "Axis 0 standalone BOUND_WALL must reach BoundaryPulse"
+    );
+
+    // Timeless space freezes epoch even under load spike and emits PULSE_FLAG_TIMELESS_DOMAIN.
+    let mut b_tl = StepBudget::new(4);
+    let out_tl = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([30_000, 30_000], [false, false]),
+                hop_budget: &mut b_tl,
+                now_unix_sec: origin.saturating_add_sec(3),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_tl.pulse.epoch_id, LogicalEpoch::ZERO);
+    assert_ne!(out_tl.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+
+    // Secret + egress_blocked propagates to LocalInclusive view while PublicOnly redacts it.
+    let mut eg_in = KernelInput::empty();
+    eg_in.scope = ScopeFrame::new(0b01, 0b01, 0b10, 0);
+    eg_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    eg_in.observations[0].confidence_q7 = 100;
+    eg_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+    eg_in.observations[1].confidence_q7 = 100;
+    let mut b_eg = StepBudget::new(4);
+    let out_eg = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &eg_in,
+                query_sig: 0x5566_7788,
+                telemetry: &FixedTelemetry([4_000, 4_000], [false, false]),
+                hop_budget: &mut b_eg,
+                now_unix_sec: origin.saturating_add_sec(4),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(out_eg.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+    assert_ne!(out_eg.pulse.egress_blocked_mask & (1 << 1), 0);
+    assert!(rt.public_whole_view().space_pulse(SpaceId(2)).is_none());
+    assert_ne!(
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .space_pulse(SpaceId(2))
+            .unwrap()
+            .egress_blocked_mask
+            & (1 << 1),
+        0
+    );
+
+    // TraceBank forbid_tags blocks SECRET recall while allowing clean peer recall.
+    let mut tb: TraceBank<2> = TraceBank::empty();
+    let _ = tb.deposit(TraceDeposit {
+        id: 1,
+        locality_sig: 0xAA_BB_CC_DD,
+        policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
+        restrict_mask: RESTRICT_LOCAL_ONLY,
+        amount_q7: 100,
+        floor_q7: 0,
+    });
+    let _ = tb.deposit(TraceDeposit {
+        id: 2,
+        locality_sig: 0xAA_BB_00_00,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+        amount_q7: 40,
+        floor_q7: 0,
+    });
+    let rec = tb
+        .recall_and_consume(
+            0xAA_BB_CC_DD,
+            FULL_SIG_MASK,
+            1,
+            10,
+            POLICY_TAG_SECRET,
+            RESTRICT_LOCAL_ONLY,
+        )
+        .unwrap();
+    assert_eq!(rec.id, 2);
+
+    // BrokerActionReason propagates Axis 1 wall attribution ahead of Axis 0 mild pressure.
+    struct MatrixDom {
+        id: DomainId,
+        slots: usize,
+    }
+    impl BrokerDomain for MatrixDom {
+        fn domain_id(&self) -> DomainId {
+            self.id
+        }
+        fn space_id(&self) -> SpaceId {
+            SpaceId(0)
+        }
+        fn axis_mask(&self) -> u8 {
+            0b11
+        }
+        fn current_tier(&self) -> OffloadTier {
+            OffloadTier::Tier0
+        }
+        fn is_focused(&self) -> bool {
+            false
+        }
+        fn is_sleeping(&self) -> bool {
+            false
+        }
+        fn reclaim_one(&mut self, _axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
+            if self.slots > 0 {
+                self.slots -= 1;
+                ReclaimResult::Freed
+            } else {
+                ReclaimResult::AlreadyAtFloor
+            }
+        }
+        fn sleep_domain(&mut self) -> bool {
+            false
+        }
+        fn restore_one(&mut self, _axis: AxisId) -> bool {
+            false
+        }
+    }
+    let axis0 = AxisId::new(0).unwrap();
+    let axis1 = AxisId::new(1).unwrap();
+    let mut doms = [MatrixDom {
+        id: DomainId(9),
+        slots: 1,
+    }];
+    let bdec = rt.arbitrate_resources(
+        &[
+            AxisReading::new(axis0, 32, false),
+            AxisReading::new(axis1, 16, true),
+        ],
+        &mut doms,
+    );
+    assert_eq!(bdec.actions.len(), 1);
+    assert_eq!(bdec.actions[0].axis(), axis1);
+    assert!(bdec.actions[0].reason().is_wall_or_fault());
+    assert_eq!(
+        bdec.actions[0].reason().phase,
+        BrokerActionPhase::UnfocusedElastic
     );
 }
 

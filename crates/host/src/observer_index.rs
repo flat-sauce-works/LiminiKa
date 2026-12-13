@@ -110,9 +110,6 @@ pub struct SpaceWorldlineHeader {
     pub warm_slot: u16,
 }
 
-/// Compatibility alias for [`SpaceWorldlineHeader`].
-pub type SpaceObserverHeader = SpaceWorldlineHeader;
-
 impl Default for SpaceWorldlineHeader {
     #[inline(always)]
     fn default() -> Self {

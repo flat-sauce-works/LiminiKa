@@ -472,7 +472,6 @@ impl LlmKernelBridge {
             contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: config.step_budget_limit,
-            max_k: 2,
         };
         if !policy.is_valid() {
             return None;
@@ -655,6 +654,8 @@ impl LlmKernelBridge {
                 FULL_SIMHASH_BAND_MASK,
                 1,
                 self.policy.resonance.emit_cost_q7,
+                0,
+                0,
             )
         });
 
@@ -712,9 +713,11 @@ impl LlmKernelBridge {
                 .max(trace_recall.map_or(0, |r| r.emitted_q7))
                 .max(hit.remaining_energy_q7);
             if let Some(promoted) = hit.link.verify(corroboration_q7, &self.policy.seam_policy) {
-                bridged_action_clearance = promoted.mint_action_clearance(&self.policy.seam_policy);
+                let target_epoch = self.state.epoch_id.next();
+                bridged_action_clearance =
+                    promoted.mint_action_clearance_at(&self.policy.seam_policy, target_epoch);
                 if promoted
-                    .mint_commit_clearance(&self.policy.seam_policy)
+                    .mint_commit_clearance_at(&self.policy.seam_policy, target_epoch)
                     .is_some()
                 {
                     commit_clearance_granted = true;
@@ -1273,7 +1276,6 @@ mod tests {
             contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 8,
-            max_k: 4,
         };
         let mut state = KernelState::new(0, 0);
 
@@ -1312,7 +1314,7 @@ mod tests {
         assert_eq!(d_calm.ensemble.primary_lane, LANE_CALM_PASS as u8);
         assert_eq!(d_calm.ensemble.active_lane_mask, 1 << LANE_CALM_PASS);
 
-        // 2. MemorySteer turn (reads_secret = false, max_k = 4) -> LANE_MEMORY_STEER primary,
+        // 2. MemorySteer turn (reads_secret = false) -> LANE_MEMORY_STEER primary,
         //    LANE_GUARD_CONTAIN strictly excluded.
         let mut mem_in = calm_in;
         mem_in.scope = ScopeFrame::new(
@@ -1334,10 +1336,7 @@ mod tests {
         assert!(!d_mem.early_calm_return);
         assert_eq!(d_mem.ensemble.ensemble_k, 1);
         assert_eq!(d_mem.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
-        assert_eq!(
-            d_mem.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
-            liminika_liminal::Q7_UNIT
-        );
+        assert_eq!(d_mem.ensemble.active_lane_mask, 1 << LANE_MEMORY_STEER);
         assert_eq!(d_mem.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
         assert_eq!(
             d_mem.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
@@ -1351,7 +1350,7 @@ mod tests {
         assert!(d_mem.commit_clearance().is_none());
 
         // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary,
-        //    100% weight (LANE_CALM_PASS excluded), Action OK, Commit strictly None.
+        //    single lane (LANE_CALM_PASS excluded), Action OK, Commit strictly None.
         let mut guard_in = calm_in;
         guard_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
@@ -1375,10 +1374,7 @@ mod tests {
         assert!(!d_guard.early_calm_return);
         assert_eq!(d_guard.ensemble.ensemble_k, 1);
         assert_eq!(d_guard.ensemble.primary_lane, LANE_GUARD_CONTAIN as u8);
-        assert_eq!(
-            d_guard.ensemble.lane_weights_q7[LANE_GUARD_CONTAIN],
-            liminika_liminal::Q7_UNIT
-        );
+        assert_eq!(d_guard.ensemble.active_lane_mask, 1 << LANE_GUARD_CONTAIN);
         assert_eq!(d_guard.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
         assert_eq!(
             d_guard.ensemble.active_lane_mask & (1 << LANE_MEMORY_STEER),

@@ -16,8 +16,8 @@ use crate::invariants::{
     PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
     PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT,
     PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_SEAM_ACTIVE,
-    PULSE_FLAG_TIMELESS_DOMAIN, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
+    PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
@@ -179,14 +179,20 @@ impl PortObservation {
         PolicyTag::new(self.policy_tag)
     }
 
-    /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`, or
-    /// unknown reserved `obs_flags` bits.
+    /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`,
+    /// out-of-range fixed-point values (`conflict_q7` fault bit / `> Q7_MAX`, `pressure_q15 >
+    /// Q15_UNIT`, `deficit_q7 > Q7_UNIT`, `confidence_q7 > Q7_UNIT`), or unknown restriction /
+    /// reserved `obs_flags` bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_fault(self) -> bool {
-        ((self.obs_flags & PORT_OBS_FLAG_FAULT) != 0)
-            | ((self.obs_flags & !PORT_OBS_KNOWN_FLAGS) != 0)
-            | matches!(self.lacuna(), Lacuna::Undefined)
+        ((self.obs_flags & (PORT_OBS_FLAG_FAULT | !PORT_OBS_KNOWN_FLAGS)) != 0)
+            | ((self.conflict_q7 & Q7_FAULT_BIT) != 0)
+            | (self.pressure_q15 > Q15_UNIT)
+            | (self.deficit_q7 > Q7_UNIT)
+            | (self.confidence_q7 > Q7_UNIT)
+            | ((self.restrict_mask & !RESTRICT_KNOWN_MASK) != 0)
+            | (self.lacuna_code >= LACUNA_CODE_UNDEFINED)
     }
 
     /// Returns `true` when this observation originated from a clockless `Timeless` domain.
@@ -366,6 +372,21 @@ mod tests {
         let mut bad_flag = obs;
         bad_flag.obs_flags |= 0x80;
         assert!(bad_flag.is_fault());
+        let mut bad_conflict = obs;
+        bad_conflict.conflict_q7 = Q7_FAULT_BIT;
+        assert!(bad_conflict.is_fault());
+        let mut bad_pressure = obs;
+        bad_pressure.pressure_q15 = Q15_UNIT + 1;
+        assert!(bad_pressure.is_fault());
+        let mut bad_deficit = obs;
+        bad_deficit.deficit_q7 = Q7_UNIT + 1;
+        assert!(bad_deficit.is_fault());
+        let mut bad_conf = obs;
+        bad_conf.confidence_q7 = Q7_UNIT + 1;
+        assert!(bad_conf.is_fault());
+        let mut bad_restrict = obs;
+        bad_restrict.restrict_mask = 0x80;
+        assert!(bad_restrict.is_fault());
 
         pulse.taint_restrict_mask |= RESTRICT_PINNED;
         pulse.pulse_flags |= PULSE_FLAG_FAULT;

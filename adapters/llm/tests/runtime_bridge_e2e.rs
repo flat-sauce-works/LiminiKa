@@ -889,13 +889,15 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
 
     // Tick 2: sustained pressure -> evicts Domain B's single oldest slot (SpaceId(10), max Delta t).
     let d2 = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
-    assert_eq!(
-        d2.actions,
-        vec![BrokerAction::EvictedElasticSlot {
-            axis: axis0,
+    assert_eq!(d2.actions.len(), 1);
+    assert!(matches!(
+        d2.actions[0],
+        BrokerAction::EvictedElasticSlot {
+            axis,
             domain_id: DomainId(2),
-        }]
-    );
+            ..
+        } if axis == axis0
+    ));
     assert!(!domains[1].cache().is_resident(ExecutorSlotId(10)));
     assert!(domains[1].cache().is_resident(ExecutorSlotId(11)));
     assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
@@ -916,15 +918,27 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
             break;
         }
         let d = broker.arbitrate_tick(&high_pressure, &mut domains, &observer, now_epoch);
-        if d.actions.contains(&BrokerAction::PutDomainToSleep {
-            axis: axis0,
-            domain_id: DomainId(2),
+        if d.actions.iter().any(|a| {
+            matches!(
+                a,
+                BrokerAction::PutDomainToSleep {
+                    axis,
+                    domain_id: DomainId(2),
+                    ..
+                } if *axis == axis0
+            )
         }) {
             saw_b_sleep = true;
         }
-        if d.actions.contains(&BrokerAction::FocusedFloorProtected {
-            axis: axis0,
-            domain_id: DomainId(1),
+        if d.actions.iter().any(|a| {
+            matches!(
+                a,
+                BrokerAction::FocusedFloorProtected {
+                    axis,
+                    domain_id: DomainId(1),
+                    ..
+                } if *axis == axis0
+            )
         }) {
             saw_a_floor_protected = true;
         }
@@ -2802,13 +2816,15 @@ fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
             LogicalEpoch::new(tick),
         );
         if !dec.actions.is_empty() {
-            assert_eq!(
-                dec.actions,
-                vec![BrokerAction::RestoredOneSlot {
-                    axis: axis0,
+            assert_eq!(dec.actions.len(), 1);
+            assert!(matches!(
+                dec.actions[0],
+                BrokerAction::RestoredOneSlot {
+                    axis,
                     domain_id: DomainId(1),
-                }]
-            );
+                    ..
+                } if axis == axis0
+            ));
             restored_events += 1;
         }
         assert!(
@@ -3027,13 +3043,15 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
         )];
         runtime.arbitrate_resources(&[AxisReading::new(axis0, 8, false)], &mut domains)
     };
-    assert_eq!(
-        decision.actions,
-        vec![BrokerAction::EvictedElasticSlot {
-            axis: axis0,
+    assert_eq!(decision.actions.len(), 1);
+    assert!(matches!(
+        decision.actions[0],
+        BrokerAction::EvictedElasticSlot {
+            axis,
             domain_id: DomainId(7),
-        }]
-    );
+            ..
+        } if axis == axis0
+    ));
     assert!(
         !paged.llm_cache().is_resident(ExecutorSlotId(1)),
         "BrokerRecencyView must evict stale_space (max Delta t) over newer-epoch recent_space"

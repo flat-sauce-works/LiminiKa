@@ -18,11 +18,10 @@ use crate::invariants::{
     DECAY_SHIFT_MAX, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
     MAX_LANES, POD_SIZE_KERNEL_MODE, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC,
     POD_SIZE_RESONANCE_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
-    PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
-    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE,
-    TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH,
-    TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS, TOPOLOGY_FLAG_TIMELESS,
-    TOPOLOGY_KNOWN_FLAGS,
+    PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
+    PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK,
+    TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT,
+    TOPOLOGY_ERR_UNKNOWN_FLAGS, TOPOLOGY_FLAG_TIMELESS, TOPOLOGY_KNOWN_FLAGS,
 };
 
 /// Operating mode governing residual trace emission across turns.
@@ -144,13 +143,6 @@ impl PortSpec {
     #[must_use]
     pub const fn is_anchor(self) -> bool {
         (self.role_flags & PORT_ROLE_ANCHOR) != 0
-    }
-
-    /// Returns `true` when this port represents a folded child space.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_subspace(self) -> bool {
-        (self.role_flags & PORT_ROLE_SUBSPACE) != 0
     }
 
     /// Returns `true` when this port carries externalized residual energy (`PORT_ROLE_RESIDUAL`).
@@ -331,7 +323,10 @@ impl SpaceTopology {
         let mut i = 0usize;
         while i < p_cnt {
             let p = self.ports[i];
-            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0 || p.reserved != 0 {
+            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || p.reserved != 0
+                || (p.is_temporal() && p.is_timeless())
+            {
                 return Err(TopologyError::UnknownFlags);
             }
             let bit = 1u16 << i;
@@ -340,6 +335,15 @@ impl SpaceTopology {
                 expected_pinned |= bit;
             }
             i += 1;
+        }
+        let mut dirty_ports = 0u8;
+        while i < MAX_PORTS {
+            let p = self.ports[i];
+            dirty_ports |= p.policy_tag.raw() | p.restrict_mask | p.role_flags | p.reserved;
+            i += 1;
+        }
+        if dirty_ports != 0 {
+            return Err(TopologyError::UnknownFlags);
         }
         if self.valid_port_mask != expected_valid {
             return Err(TopologyError::InvalidPortCount);
@@ -365,10 +369,23 @@ impl SpaceTopology {
             }
             l += 1;
         }
+        let mut dirty_lanes = 0u16;
+        while l < MAX_LANES {
+            let lane = self.lanes[l];
+            dirty_lanes |= lane.port_mask
+                | lane.required_mask
+                | ((lane.base_priority_q7 | lane.lane_flags | lane.reserved[0] | lane.reserved[1])
+                    as u16);
+            l += 1;
+        }
+        if dirty_lanes != 0 {
+            return Err(TopologyError::UnknownFlags);
+        }
 
         let mut c = 0usize;
         while c < MAX_POLICY_CLAUSES {
-            if !self.policy_clauses[c].is_valid() {
+            let clause = self.policy_clauses[c];
+            if !clause.is_valid() || (clause.watch_mask & !self.valid_port_mask) != 0 {
                 return Err(TopologyError::InvalidClause);
             }
             c += 1;

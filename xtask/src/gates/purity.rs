@@ -359,11 +359,11 @@ pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &st
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();
     for (offset, ident) in iter_idents(&code_only) {
-        if ident == "mint_verified" {
+        if ident == "mint_verified" || ident == "mint_verified_at" {
             let lineno = line_number_at(&code_only, offset);
             let allowed_list = ALLOWED_CLEARANCE_GRANT_FILES.join("` and `");
             violations.push(format!(
-                "Clearance confinement gate: {rel_path}:{lineno}: `mint_verified` is confined to \
+                "Clearance confinement gate: {rel_path}:{lineno}: `{ident}` is confined to \
                  `{allowed_list}`"
             ));
         }

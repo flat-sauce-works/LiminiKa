@@ -116,7 +116,6 @@ fn build_fixture() -> (SpaceTopology, KernelPolicy) {
         ),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 3,
     };
     (topo, policy)
 }

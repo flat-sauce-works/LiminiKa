@@ -11,15 +11,15 @@ use core::mem::{align_of, size_of};
 
 use liminika_core::{BoundBank, HorizonMap, TraceBank};
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AxisTelemetryEntry, AxisTelemetrySnapshot, BrokerRecencyView,
-    DomainRuntime, DomainStepRequest, DomainWholeView, EvaporationUnitSec, HostTelemetrySource,
-    NoopStateStore, ObserverIndex, PageLocator, SpaceBlueprint, SpaceId, SpaceWorldlineHeader,
-    TelemetryScope, TopologyAtlas, WallClockSec,
+    AbsenceClockMode, AtlasBlueprint, AxisTelemetryEntry, AxisTelemetrySnapshot,
+    BrokerActionReason, BrokerRecencyView, DomainRuntime, DomainStepRequest, DomainWholeView,
+    EvaporationUnitSec, HostTelemetrySource, NoopStateStore, ObserverIndex, PageLocator,
+    SpaceBlueprint, SpaceId, SpaceWorldlineHeader, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{
-    KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR,
-    PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS,
+    KernelDecision, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
+    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResonancePolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
@@ -79,8 +79,14 @@ fn pod_wire_and_telemetry_size_budgets() {
     assert_eq!(size_of::<HorizonMap<16>>(), 512);
     assert_eq!(size_of::<BoundBank<2>>(), 32);
 
-    // Physical axis telemetry POD snapshot (<= 104 B copy-only latch).
+    // Physical axis telemetry POD snapshot (<= 104 B) & BrokerActionReason (12 B) & KernelDecision (<= 256 B).
     assert_eq!(size_of::<AxisTelemetryEntry>(), 12);
+    assert_eq!(size_of::<BrokerActionReason>(), 12);
+    assert!(
+        size_of::<KernelDecision>() <= 256,
+        "KernelDecision exceeded 256 B budget (got {} B)",
+        size_of::<KernelDecision>()
+    );
     assert!(
         size_of::<AxisTelemetrySnapshot>() <= 104,
         "AxisTelemetrySnapshot exceeded 104 B budget (got {} B)",

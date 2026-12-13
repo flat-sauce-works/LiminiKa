@@ -119,7 +119,7 @@ impl LlmContourProjector {
             commit_authorized: decision.commit_clearance().is_some(),
             decision_calm: decision.early_calm_return,
             decision_vetoed: decision.turn_taint_vetoed,
-            extra_spread_q7: decision.ensemble_spread_q7(),
+            extra_spread_q7: 0,
             absence_ticks: 0,
             timeless_links_consulted: 0,
         })
@@ -137,11 +137,6 @@ impl LlmContourProjector {
         absence_ticks: u32,
         timeless_links_consulted: u16,
     ) -> LlmContourDirective {
-        let spread = if macro_ensemble_spread_q7 > decision.ensemble_spread_q7() {
-            macro_ensemble_spread_q7
-        } else {
-            decision.ensemble_spread_q7()
-        };
         Self::build_directive(DirectiveInputs {
             pulse,
             tension,
@@ -149,7 +144,7 @@ impl LlmContourProjector {
             commit_authorized: decision.commit_clearance().is_some(),
             decision_calm: decision.early_calm_return,
             decision_vetoed: decision.turn_taint_vetoed,
-            extra_spread_q7: spread,
+            extra_spread_q7: macro_ensemble_spread_q7,
             absence_ticks,
             timeless_links_consulted,
         })
@@ -184,11 +179,7 @@ impl LlmContourProjector {
             pulse.tension_q7
         };
         let tension_port_mask = tension.port_mask | pulse.tension_port_mask;
-        let base_spread = if pulse.ensemble_spread_q7 >= tension.ensemble_spread_q7 {
-            pulse.ensemble_spread_q7
-        } else {
-            tension.ensemble_spread_q7
-        };
+        let base_spread = pulse.ensemble_spread_q7;
         let ensemble_spread_q7 = if inp.extra_spread_q7 >= base_spread {
             inp.extra_spread_q7
         } else {
@@ -312,7 +303,6 @@ mod tests {
             contact_lens: ContactLens::open(ref_sig, lens_flags),
             seam_policy: SeamPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         }
     }
 
@@ -363,8 +353,7 @@ mod tests {
         let mut in_gap = KernelInput::empty();
         in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
         in_gap.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        let mut single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
-        single_lane_policy.max_k = 1;
+        let single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
         let dir_gap = LlmContourProjector::project_from_decision(&dec_gap);
         assert!(!dir_gap.calm_bypass);
@@ -406,8 +395,7 @@ mod tests {
         let mut tl5 = obs(LACUNA_CODE_EXTERIOR, 0x9999_DDDD, Q7_MAX, 64);
         tl5.obs_flags = PORT_OBS_FLAG_TIMELESS_SOURCE;
         in_it.observations[5] = tl5;
-        let mut inter_policy = sidecar_policy(sig, 0);
-        inter_policy.max_k = 3;
+        let inter_policy = sidecar_policy(sig, 0);
         let dec_it = step_kernel(&topo, &inter_policy, &mut st_it, &in_it);
         let dir_it = LlmContourProjector::project_from_decision(&dec_it);
         assert_eq!(dir_it.tension_kind, TensionKind::InterTimeless);

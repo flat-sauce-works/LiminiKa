@@ -133,22 +133,25 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 
 use liminika_liminal::{
-    Action, Actual, Clearance, Commit, MAX_PORTS, MAX_TAG_CLAUSES, Observed,
+    Action, Actual, Clearance, Commit, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES, Observed,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity,
-    PolicyEvalReport, PolicyTag, Predicted, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS,
-    TagClause, TemporalKind, TensionKind, eval_tag_clauses, propagate_upward,
-    restrict_blocks_egress,
+    PolicyEvalReport, PolicyTag, Predicted, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TEMPORAL_KIND_TEMPORAL,
+    TEMPORAL_KIND_TIMELESS, TagClause, TemporalKind, TensionKind, eval_tag_clauses,
+    propagate_upward, restrict_blocks_egress,
 };
 
 use crate::bound::StepBudget;
+use crate::ensemble::ActiveClauseMasks;
 use crate::invariants::{
-    CUT_SHAPE_RESERVED_LEN, IMPRINT_CONFLICT, IMPRINT_EXTERIOR, MAX_SEAM_LINKS, MAX_SEAMS,
-    MIN_OVERLAP_BITS, POD_SIZE_CUT_FACE_RAW, POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO,
-    POD_SIZE_SEAM_POLICY, SEAM_MATCH_FLAG_CROSS_KIND, SEAM_MATCH_FLAG_TIMELESS_LEFT,
-    SEAM_MATCH_FLAG_TIMELESS_RIGHT, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_EMPTY,
-    SEAM_POLARITY_PREDICTED, SYNTH_DOMAIN_BIT,
+    CUT_SHAPE_RESERVED_LEN, IMPRINT_CONFLICT, IMPRINT_EXTERIOR, MAX_SEAMS, MIN_OVERLAP_BITS,
+    POD_SIZE_CUT_FACE_RAW, POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, POD_SIZE_SEAM_POLICY,
+    SEAM_MATCH_FLAG_CROSS_KIND, SEAM_MATCH_FLAG_TIMELESS_LEFT, SEAM_MATCH_FLAG_TIMELESS_RIGHT,
+    SEAM_POLARITY_ACTUAL, SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_CHANNEL_HASH_MASK,
+    SYNTH_CHANNEL_HASH_MUL_LEFT, SYNTH_CHANNEL_HASH_MUL_RIGHT, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
+    SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
 };
+use crate::topology::SpaceTopology;
 use crate::trace::{EnergyTrace, decay_q7_step};
 
 mod sealed {
@@ -316,11 +319,27 @@ impl CutFaceRaw {
         }
     }
 
-    /// Decodes `temporal_kind` fail-closed into [`TemporalKind`].
+    /// Returns `true` iff this raw descriptor satisfies polarity, shape, energy, restriction,
+    /// temporal-kind, and `Predicted` confinement invariants fail-closed.
     #[inline(always)]
     #[must_use]
-    pub const fn decoded_temporal_kind(&self) -> Option<TemporalKind> {
-        TemporalKind::from_code(self.temporal_kind)
+    pub const fn is_valid(&self) -> bool {
+        let polarity_ok = matches!(
+            self.polarity,
+            SEAM_POLARITY_ACTUAL | SEAM_POLARITY_PREDICTED
+        );
+        let pred_ok = if self.polarity == SEAM_POLARITY_PREDICTED {
+            self.depth >= 1 && !self.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+        } else {
+            true
+        };
+        polarity_ok
+            && pred_ok
+            && self.shape.is_valid()
+            && (self.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0
+            && self.energy_q7 > 0
+            && self.energy_q7 <= Q7_MAX
+            && TemporalKind::from_code(self.temporal_kind).is_some()
     }
 }
 
@@ -374,7 +393,7 @@ impl CutFace<Actual> {
     }
 
     /// Constructs a confirmed [`Actual`] [`CutFace`] with an explicit orthogonal [`TemporalKind`]
-    /// (`energy_q7 > 0`).
+    /// (`1 <= energy_q7 <= Q7_MAX`, valid [`CutShape`], known upward-taint restriction bits).
     #[inline(always)]
     #[must_use]
     pub const fn actual_with_kind(
@@ -386,10 +405,19 @@ impl CutFace<Actual> {
         temporal_kind: TemporalKind,
         source_sig: u32,
     ) -> Option<Self> {
-        let clamped_energy = clamp_energy_q7(energy_q7);
-        if clamped_energy == 0 {
+        if !shape.is_valid()
+            || energy_q7 == 0
+            || energy_q7 > Q7_MAX
+            || (restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+        {
             return None;
         }
+        let local_res = if policy_tag.has_any(POLICY_TAG_LOCAL_ONLY) {
+            RESTRICT_LOCAL_ONLY
+        } else {
+            0
+        };
+        let upward_restrict = (restrict_mask | local_res) & RESTRICT_UPWARD_TAINT_MASK;
         Some(Self {
             raw: CutFaceRaw {
                 channel_id,
@@ -397,8 +425,8 @@ impl CutFace<Actual> {
                 depth: 0,
                 shape,
                 policy_tag,
-                restrict_mask: restrict_mask & RESTRICT_UPWARD_TAINT_MASK,
-                energy_q7: clamped_energy,
+                restrict_mask: upward_restrict,
+                energy_q7,
                 temporal_kind: temporal_kind.code(),
                 source_sig,
             },
@@ -487,8 +515,11 @@ impl CutFace<Predicted> {
     ) -> Option<Self> {
         let (policy_tag, restrict_mask) = confinement;
         let (temporal_kind, energy_q7) = kind_energy;
-        let clamped_energy = clamp_energy_q7(energy_q7);
-        if policy_tag.has_any(POLICY_TAG_EGRESS_SINK) || clamped_energy == 0 {
+        if policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+            || energy_q7 == 0
+            || energy_q7 > Q7_MAX
+            || (restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+        {
             return None;
         }
         let shape = CutShape::new(observed_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
@@ -504,7 +535,7 @@ impl CutFace<Predicted> {
                 shape,
                 policy_tag: confined_tags,
                 restrict_mask: confined_restrict,
-                energy_q7: clamped_energy,
+                energy_q7,
                 temporal_kind: temporal_kind.code(),
                 source_sig,
             },
@@ -512,7 +543,7 @@ impl CutFace<Predicted> {
         })
     }
 
-    /// Builds a confined [`Predicted`] [`CutFace`] from an active [`EnergyTrace`].
+    /// Builds a confined [`Predicted`] [`CutFace`] from an active validated [`EnergyTrace`].
     #[inline]
     #[must_use]
     pub const fn from_energy_trace(
@@ -522,7 +553,7 @@ impl CutFace<Predicted> {
         source_sig: u32,
         budget: &mut StepBudget,
     ) -> Option<Self> {
-        if trace.level_q7 == 0 || !budget.try_consume() {
+        if !shape.is_valid() || !trace.is_valid() || trace.level_q7 == 0 || !budget.try_consume() {
             return None;
         }
         let (policy_tag, restrict_mask) = confine_predicted(PolicyTag::NONE, 0);
@@ -720,22 +751,30 @@ impl SeamLink<VerifiedLink> {
     fn mint_action_with_report(
         &self,
         report: &PolicyEvalReport,
+        epoch: Option<LogicalEpoch>,
     ) -> Option<Clearance<Action, SeamMatchInfo>> {
         let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
             && !has_egress_conflict(self.info);
-        Clearance::<Action, _>::mint_verified(report, gate_open, self.info)
+        match epoch {
+            Some(ep) => Clearance::<Action, _>::mint_verified_at(report, gate_open, ep, self.info),
+            None => Clearance::<Action, _>::mint_verified(report, gate_open, self.info),
+        }
     }
 
     #[inline(always)]
     fn mint_commit_with_report(
         &self,
         report: &PolicyEvalReport,
+        epoch: Option<LogicalEpoch>,
     ) -> Option<Clearance<Commit, SeamMatchInfo>> {
         let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
             && !self.info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
             && (self.info.combined_restrict & RESTRICT_EPHEMERAL) == 0
             && !has_egress_conflict(self.info);
-        Clearance::<Commit, _>::mint_verified(report, gate_open, self.info)
+        match epoch {
+            Some(ep) => Clearance::<Commit, _>::mint_verified_at(report, gate_open, ep, self.info),
+            None => Clearance::<Commit, _>::mint_verified(report, gate_open, self.info),
+        }
     }
 
     /// Grants ephemeral [`Clearance<Action, SeamMatchInfo>`] after evaluating `policy` into a
@@ -747,7 +786,20 @@ impl SeamLink<VerifiedLink> {
         policy: &SeamPolicy,
     ) -> Option<Clearance<Action, SeamMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
-        self.mint_action_with_report(&report)
+        self.mint_action_with_report(&report, None)
+    }
+
+    /// Grants epoch-bound [`Clearance<Action, SeamMatchInfo>`] locked to `epoch` so the witness
+    /// cannot be replayed against a different turn's decision.
+    #[inline]
+    #[must_use]
+    pub fn mint_action_clearance_at(
+        &self,
+        policy: &SeamPolicy,
+        epoch: LogicalEpoch,
+    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+        let report = policy.eval(self.info.combined_tags);
+        self.mint_action_with_report(&report, Some(epoch))
     }
 
     /// Grants persistent [`Clearance<Commit, SeamMatchInfo>`] ONLY when `policy` clears
@@ -759,7 +811,19 @@ impl SeamLink<VerifiedLink> {
         policy: &SeamPolicy,
     ) -> Option<Clearance<Commit, SeamMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
-        self.mint_commit_with_report(&report)
+        self.mint_commit_with_report(&report, None)
+    }
+
+    /// Grants epoch-bound persistent [`Clearance<Commit, SeamMatchInfo>`] locked to `epoch`.
+    #[inline]
+    #[must_use]
+    pub fn mint_commit_clearance_at(
+        &self,
+        policy: &SeamPolicy,
+        epoch: LogicalEpoch,
+    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+        let report = policy.eval(self.info.combined_tags);
+        self.mint_commit_with_report(&report, Some(epoch))
     }
 }
 
@@ -820,9 +884,28 @@ impl SeamLink<LatentEcho> {
         } else {
             TEMPORAL_KIND_TEMPORAL
         };
+        let synth_channel_id = if (self.info.left_channel as usize) < MAX_PORTS
+            && (self.info.right_channel as usize) < MAX_PORTS
+        {
+            SYNTH_DOMAIN_BIT
+                | ((self.info.left_channel & SYNTH_CHANNEL_PORT_NIBBLE_MASK)
+                    << SYNTH_CHANNEL_PAIR_SHIFT)
+                | (self.info.right_channel & SYNTH_CHANNEL_PORT_NIBBLE_MASK)
+        } else {
+            let mixed = self
+                .info
+                .left_channel
+                .wrapping_mul(SYNTH_CHANNEL_HASH_MUL_LEFT)
+                ^ self
+                    .info
+                    .right_channel
+                    .wrapping_mul(SYNTH_CHANNEL_HASH_MUL_RIGHT)
+                ^ self.info.overlap_mask;
+            SYNTH_DOMAIN_BIT | SYNTH_CHANNEL_HIGHER_ORDER_BIT | (mixed & SYNTH_CHANNEL_HASH_MASK)
+        };
         Some(CutFace {
             raw: CutFaceRaw {
-                channel_id: self.info.left_channel | SYNTH_DOMAIN_BIT,
+                channel_id: synth_channel_id,
                 polarity: SEAM_POLARITY_PREDICTED,
                 depth: self.info.max_depth.saturating_add(1),
                 shape,
@@ -987,12 +1070,12 @@ impl CutPool {
         }
     }
 
-    /// Appends one [`CutFaceRaw`] if capacity permits, returning `true` on success.
+    /// Appends one validated [`CutFaceRaw`] if capacity permits, returning `true` on success.
     #[inline(always)]
     #[must_use]
     pub const fn push(&mut self, face: CutFaceRaw) -> bool {
         let idx = self.len as usize;
-        if idx >= MAX_SEAMS || face.polarity == SEAM_POLARITY_EMPTY {
+        if idx >= MAX_SEAMS || !face.is_valid() {
             return false;
         }
         self.entries[idx] = face;
@@ -1010,8 +1093,6 @@ pub struct CrossKindTension {
     pub magnitude_q7: u8,
     /// Bitmask of physical ports participating in the detected tension.
     pub port_mask: u16,
-    /// Multi-lane ensemble spread in Q0.7 (`0..=127`) when divergence occurred.
-    pub ensemble_spread_q7: u8,
 }
 
 impl CrossKindTension {
@@ -1023,7 +1104,6 @@ impl CrossKindTension {
             kind: TensionKind::None,
             magnitude_q7: 0,
             port_mask: 0,
-            ensemble_spread_q7: 0,
         }
     }
 
@@ -1050,6 +1130,20 @@ const fn is_better_link(cand: &SeamMatchInfo, cur: &SeamMatchInfo) -> bool {
         || (cand.link_energy_q7 == cur.link_energy_q7 && cand.overlap_bits > cur.overlap_bits)
 }
 
+/// Optional step-level policy context supplied by `step_kernel` so seam resolution rejects
+/// topology-clause, turn-taint, and egress violations BEFORE boosting lane scores or minting
+/// primary clearances.
+pub(crate) struct SeamStepContext<'a> {
+    pub topology: &'a SpaceTopology,
+    pub clauses: ActiveClauseMasks,
+    pub eff_tags: &'a [PolicyTag; MAX_PORTS],
+    pub turn_taint_tags: PolicyTag,
+    pub turn_blocks_egress: bool,
+    pub scope_blocks_egress: bool,
+    pub turn_blocks_commit: bool,
+    pub step_epoch: LogicalEpoch,
+}
+
 /// Summary of single-pass pairwise seam resolution over a [`CutPool`].
 ///
 /// Retains live affine [`Clearance`] witnesses (neither `Copy` nor `Clone`), the strongest
@@ -1057,9 +1151,7 @@ const fn is_better_link(cand: &SeamMatchInfo, cur: &SeamMatchInfo) -> bool {
 /// Stage-5 lane selection, and non-veto [`CrossKindTension`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct SeamResolution {
-    /// Recorded match descriptors (`0..link_count` populated).
-    pub links: [SeamMatchInfo; MAX_SEAM_LINKS],
-    /// Total recorded links across all three modes (`0..=MAX_SEAM_LINKS`).
+    /// Total resolved links across all three modes.
     pub link_count: u8,
     /// Count of `Actual x Actual` verified links.
     pub verified_count: u8,
@@ -1067,14 +1159,12 @@ pub struct SeamResolution {
     pub bridged_count: u8,
     /// Count of `Predicted x Predicted` latent echoes.
     pub echo_count: u8,
-    /// Count of candidate pairs vetoed by tag clauses.
+    /// Count of candidate pairs vetoed by tag, topology, or egress clauses.
     pub vetoed_pairs: u8,
     /// Count of `VerifiedLink` entries that legally granted `Action` clearance.
     pub action_clearances: u8,
     /// Count of `VerifiedLink` entries that legally granted `Commit` clearance.
     pub commit_clearances: u8,
-    /// Count of refined `Predicted` echoes synthesized within `StepBudget`.
-    pub synthesized_count: u8,
     /// Strongest live `Action` clearance witness minted during this step.
     pub primary_action_clearance: Option<Clearance<Action, SeamMatchInfo>>,
     /// Strongest live `Commit` clearance witness minted during this step.
@@ -1093,7 +1183,6 @@ impl SeamResolution {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            links: [SeamMatchInfo::empty(); MAX_SEAM_LINKS],
             link_count: 0,
             verified_count: 0,
             bridged_count: 0,
@@ -1101,7 +1190,6 @@ impl SeamResolution {
             vetoed_pairs: 0,
             action_clearances: 0,
             commit_clearances: 0,
-            synthesized_count: 0,
             primary_action_clearance: None,
             primary_commit_clearance: None,
             top_synthesized: None,
@@ -1127,20 +1215,48 @@ pub fn resolve_seams(
     budget: &mut StepBudget,
     decay_shift: u8,
 ) -> SeamResolution {
+    resolve_seams_inner(pool, policy, None, budget, decay_shift)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn resolve_seams_in_step(
+    pool: &CutPool,
+    policy: &SeamPolicy,
+    step_ctx: &SeamStepContext<'_>,
+    budget: &mut StepBudget,
+    decay_shift: u8,
+) -> SeamResolution {
+    resolve_seams_inner(pool, policy, Some(step_ctx), budget, decay_shift)
+}
+
+#[inline(never)]
+fn resolve_seams_inner(
+    pool: &CutPool,
+    policy: &SeamPolicy,
+    step_ctx: Option<&SeamStepContext<'_>>,
+    budget: &mut StepBudget,
+    decay_shift: u8,
+) -> SeamResolution {
     let mut res = SeamResolution::empty();
     let count = (pool.len as usize).min(MAX_SEAMS);
 
-    // Pre-pass: record which pool entries are `Temporal` and which `Timeless` entries co-project
-    // onto at least one `Temporal` cut in this step.
+    // Pre-pass: record valid entries, `Temporal` entries, and `Timeless` entries co-projecting
+    // onto at least one `Temporal` cut in this step. Internal `step_kernel` pools are already
+    // validated on insertion by `CutPool::push`; public `resolve_seams` re-validates fail-closed.
+    let mut valid_entry_mask = 0u32;
     let mut has_temporal_cut = false;
     let mut temporal_entry_mask = 0u32;
+    let prevalidated = step_ctx.is_some();
     let mut idx = 0usize;
     while idx < count {
-        if pool.entries[idx].energy_q7 > 0
-            && pool.entries[idx].temporal_kind == TEMPORAL_KIND_TEMPORAL
-        {
-            has_temporal_cut = true;
-            temporal_entry_mask |= 1u32 << idx;
+        let e = pool.entries[idx];
+        if prevalidated || e.is_valid() {
+            valid_entry_mask |= 1u32 << idx;
+            if e.temporal_kind == TEMPORAL_KIND_TEMPORAL {
+                has_temporal_cut = true;
+                temporal_entry_mask |= 1u32 << idx;
+            }
         }
         idx += 1;
     }
@@ -1149,16 +1265,18 @@ pub fn resolve_seams(
     if has_temporal_cut {
         let mut ti = 0usize;
         while ti < count {
-            let e = pool.entries[ti];
-            if e.energy_q7 > 0 && e.temporal_kind == TEMPORAL_KIND_TIMELESS {
-                let mut tm = temporal_entry_mask;
-                while tm != 0 {
-                    let tj = tm.trailing_zeros() as usize;
-                    tm &= tm - 1;
-                    let te = pool.entries[tj];
-                    if e.channel_id != te.channel_id && e.shape.overlap(te.shape).is_some() {
-                        timeless_on_temporal_mask |= 1u32 << ti;
-                        break;
+            if ((valid_entry_mask >> ti) & 1) != 0 {
+                let e = pool.entries[ti];
+                if e.temporal_kind == TEMPORAL_KIND_TIMELESS {
+                    let mut tm = temporal_entry_mask;
+                    while tm != 0 {
+                        let tj = tm.trailing_zeros() as usize;
+                        tm &= tm - 1;
+                        let te = pool.entries[tj];
+                        if e.channel_id != te.channel_id && e.shape.overlap(te.shape).is_some() {
+                            timeless_on_temporal_mask |= 1u32 << ti;
+                            break;
+                        }
                     }
                 }
             }
@@ -1173,11 +1291,19 @@ pub fn resolve_seams(
 
     let mut i = 0usize;
     while i < count {
+        if ((valid_entry_mask >> i) & 1) == 0 {
+            i += 1;
+            continue;
+        }
         let a = pool.entries[i];
         let mut j = i + 1;
         while j < count {
+            if ((valid_entry_mask >> j) & 1) == 0 {
+                j += 1;
+                continue;
+            }
             let b = pool.entries[j];
-            if a.channel_id != b.channel_id && a.energy_q7 > 0 && b.energy_q7 > 0 {
+            if a.channel_id != b.channel_id {
                 let a_tl = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let b_tl = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let a_act = a.polarity == SEAM_POLARITY_ACTUAL;
@@ -1196,14 +1322,45 @@ pub fn resolve_seams(
                 if let Some(overlap_mask) = a.shape.overlap(b.shape) {
                     let combined_tags = a.policy_tag.union(b.policy_tag);
                     let report = policy.eval(combined_tags);
-                    if report.is_vetoed() {
+                    let step_vetoed = if let Some(ctx) = step_ctx {
+                        let topo_vetoed = if ctx.clauses.policy_mask != 0 {
+                            ctx.clauses
+                                .eval_with_turn_taint(
+                                    ctx.topology,
+                                    pair_ports,
+                                    ctx.eff_tags,
+                                    ctx.turn_taint_tags,
+                                )
+                                .is_vetoed()
+                        } else if ctx.clauses.tag_mask != 0 {
+                            eval_tag_clauses(
+                                ctx.turn_taint_tags.union(combined_tags),
+                                &ctx.topology.tag_clauses,
+                            )
+                            .is_vetoed()
+                        } else {
+                            false
+                        };
+                        let pair_blocks = ctx.turn_blocks_egress
+                            || restrict_blocks_egress(a.restrict_mask)
+                            || restrict_blocks_egress(b.restrict_mask)
+                            || combined_tags.has_any(POLICY_TAG_LOCAL_ONLY);
+                        let egress_bad = ctx.scope_blocks_egress
+                            || (pair_blocks && combined_tags.has_any(POLICY_TAG_EGRESS_SINK));
+                        topo_vetoed || egress_bad
+                    } else {
+                        false
+                    };
+                    if report.is_vetoed() || step_vetoed {
                         res.vetoed_pairs = res.vetoed_pairs.saturating_add(1);
                     } else {
                         let info = build_match_info(&a, &b, overlap_mask, combined_tags);
+                        let step_epoch = step_ctx.map(|ctx| ctx.step_epoch);
+                        let allow_commit = step_ctx.is_none_or(|ctx| !ctx.turn_blocks_commit);
                         if a_act && b_act {
                             res.verified_count = res.verified_count.saturating_add(1);
                             let link = SeamLink::<VerifiedLink>::from_info(info);
-                            if let Some(act_c) = link.mint_action_with_report(&report) {
+                            if let Some(act_c) = link.mint_action_with_report(&report, step_epoch) {
                                 res.action_clearances = res.action_clearances.saturating_add(1);
                                 let ld = a.channel_id as usize;
                                 if ld < MAX_PORTS
@@ -1225,7 +1382,10 @@ pub fn resolve_seams(
                                     res.primary_action_clearance = Some(act_c);
                                 }
                             }
-                            if let Some(com_c) = link.mint_commit_with_report(&report) {
+                            if allow_commit
+                                && let Some(com_c) =
+                                    link.mint_commit_with_report(&report, step_epoch)
+                            {
                                 res.commit_clearances = res.commit_clearances.saturating_add(1);
                                 let replace = match &res.primary_commit_clearance {
                                     None => true,
@@ -1241,7 +1401,6 @@ pub fn resolve_seams(
                             res.echo_count = res.echo_count.saturating_add(1);
                             let echo = SeamLink::<LatentEcho>::from_info(info);
                             if let Some(synth) = echo.synthesize_predicted(budget, decay_shift) {
-                                res.synthesized_count = res.synthesized_count.saturating_add(1);
                                 let replace = match res.top_synthesized {
                                     None => true,
                                     Some(cur) => synth.raw().energy_q7 > cur.raw().energy_q7,
@@ -1252,10 +1411,7 @@ pub fn resolve_seams(
                             }
                         }
 
-                        if (res.link_count as usize) < MAX_SEAM_LINKS {
-                            res.links[res.link_count as usize] = info;
-                            res.link_count += 1;
-                        }
+                        res.link_count = res.link_count.saturating_add(1);
 
                         // Record non-veto cross-kind / inter-timeless tension strictly on mismatch
                         // (never on calm aligned `Interior` `VerifiedLink` coexistence).
@@ -1310,14 +1466,12 @@ pub fn resolve_seams(
             kind: TensionKind::InterTimeless,
             magnitude_q7: inter_tl_mag,
             port_mask: inter_tl_mask,
-            ensemble_spread_q7: 0,
         };
     } else if temp_tl_mag > 0 {
         res.cross_kind_tension = CrossKindTension {
             kind: TensionKind::TemporalTimeless,
             magnitude_q7: temp_tl_mag,
             port_mask: temp_tl_mask,
-            ensemble_spread_q7: 0,
         };
     }
 

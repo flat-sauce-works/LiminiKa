@@ -15,12 +15,12 @@
 
 use core::mem::size_of;
 
-use liminika_liminal::{Q7_SHIFT, Q7_UNIT, Q15_UNIT};
+use liminika_liminal::{Q7_UNIT, Q15_UNIT};
 
 use crate::invariants::{
     BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, BUDGET_FLAG_EXHAUSTED,
-    EMA_SHIFT_MAX, MAX_ENSEMBLE_K, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND,
-    POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
+    EMA_SHIFT_MAX, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET,
+    Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
 };
 
 // ===================================================================
@@ -185,6 +185,12 @@ impl ResourceBound {
             self.breach_streak = self.breach_streak.saturating_add(1);
             self.status_flags |= BOUND_FLAG_WALL;
         } else if sample < spec.floor_q15 {
+            let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
+            self.headroom_q7 = if recovered > Q7_UNIT {
+                Q7_UNIT
+            } else {
+                recovered
+            };
             let under = spec.floor_q15 - sample;
             let raw_def = (under >> Q15_TO_Q7_SHIFT) as u8;
             let def = if raw_def == 0 { 1 } else { raw_def };
@@ -223,53 +229,6 @@ impl ResourceBound {
     #[must_use]
     pub const fn is_wall_or_fault(self) -> bool {
         (self.status_flags & (BOUND_FLAG_WALL | BOUND_FLAG_FAULT)) != 0
-    }
-
-    /// Proportionally scales ensemble width `max_k` (`1..=MAX_ENSEMBLE_K`) strictly from linear
-    /// Q0.7 headroom (`(headroom_q7 * cap) >> Q7_SHIFT`, clamped to `1..=cap`; zero empirical ladders).
-    #[inline(always)]
-    #[must_use]
-    pub const fn scale_width(self, max_k: u8) -> u8 {
-        let cap = if max_k == 0 {
-            1
-        } else if max_k > MAX_ENSEMBLE_K {
-            MAX_ENSEMBLE_K
-        } else {
-            max_k
-        };
-        if (self.status_flags & BOUND_FLAG_FAULT) != 0 || self.headroom_q7 == 0 {
-            return 1;
-        }
-        let scaled = (((self.headroom_q7 as u16) * (cap as u16)) >> Q7_SHIFT) as u8;
-        if scaled == 0 {
-            1
-        } else if scaled > cap {
-            cap
-        } else {
-            scaled
-        }
-    }
-
-    /// Conservative fractal headroom composition across two bounds (`min`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn merge_headroom(a: Self, b: Self) -> u8 {
-        if a.headroom_q7 < b.headroom_q7 {
-            a.headroom_q7
-        } else {
-            b.headroom_q7
-        }
-    }
-
-    /// Conservative fractal deficit composition across two bounds (`max`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn merge_deficit(a: Self, b: Self) -> u8 {
-        if a.deficit_q7 > b.deficit_q7 {
-            a.deficit_q7
-        } else {
-            b.deficit_q7
-        }
     }
 
     /// Folds `(min_headroom_q7, max_deficit_q7, any_wall_or_fault)` across any slice of bounds.
@@ -386,7 +345,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_clock_layouts_and_linear_width_scaling() {
+    fn two_clock_layouts_and_idle_headroom_recovery() {
         assert_eq!(offset_of!(PhysicalBoundSpec, ceiling_q15), 0);
         assert_eq!(offset_of!(PhysicalBoundSpec, min_headroom_q7), 6);
         assert_eq!(offset_of!(ResourceBound, baseline_q15), 0);
@@ -398,7 +357,6 @@ mod tests {
         assert!(spec.is_valid());
 
         let mut bound = ResourceBound::new(8_192);
-        assert_eq!(bound.scale_width(4), 4);
         assert!(bound.permit_irreversible(spec));
 
         // Spike above ceiling contracts headroom and blocks irreversible action.
@@ -406,7 +364,16 @@ mod tests {
         assert!(bound.is_wall_or_fault());
         assert!(!bound.permit_irreversible(spec));
         assert!(bound.headroom_q7 < Q7_UNIT);
-        assert_eq!(bound.scale_width(4), 3);
+
+        // Fault drops headroom to 0; idle load below `floor_q15` must recover headroom back to
+        // `Q7_UNIT` rather than starving permanently.
+        bound.observe_load(spec, 0, true);
+        assert_eq!(bound.headroom_q7, 0);
+        for _ in 0..16 {
+            bound.observe_load(spec, 0, false);
+        }
+        assert_eq!(bound.headroom_q7, Q7_UNIT);
+        assert!(bound.permit_irreversible(spec));
 
         // Chain-scoped StepBudget is independently consumed and bounded.
         let mut budget = StepBudget::new(2);

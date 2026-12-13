@@ -6,7 +6,7 @@
 
 #![deny(missing_docs)]
 
-use liminika_liminal::Q7_UNIT;
+use liminika_liminal::{Q7_SHIFT, Q7_UNIT};
 
 use super::ComposedVector64;
 use crate::invariants::{
@@ -22,9 +22,50 @@ const fn select_i8(cond: bool, a: i8, b: i8) -> i8 {
 }
 
 #[inline(always)]
-const fn select_i32(cond: bool, a: i32, b: i32) -> i32 {
+pub(crate) const fn select_u32(cond: bool, a: u32, b: u32) -> u32 {
     let mask = 0u32.wrapping_sub(cond as u32);
-    (((a as u32) & mask) | ((b as u32) & !mask)) as i32
+    (a & mask) | (b & !mask)
+}
+
+#[inline(always)]
+pub(crate) const fn select_i32(cond: bool, a: i32, b: i32) -> i32 {
+    select_u32(cond, a as u32, b as u32) as i32
+}
+
+/// Branchless single-vector Q0.7/Q0.15 headroom scaler (`0 alloc`, `0 float`, `0 div`, `0 unsafe`).
+///
+/// Produces bit-identical `q7` and `q15` outputs to single-slot `compose_signed_slots_16x64`
+/// without `1,024 B` stack staging or restoring division.
+#[inline]
+#[must_use]
+pub(crate) const fn scale_single_vector_64_q7(
+    vec: &[i8; VECTOR_LEN],
+    scale_q7: u8,
+) -> ComposedVector64 {
+    let mut out = ComposedVector64::zeroed();
+    if scale_q7 == 0 {
+        return out;
+    }
+    let scale = if scale_q7 > Q7_UNIT {
+        Q7_UNIT as i32
+    } else {
+        scale_q7 as i32
+    };
+    let round_half = 1i32 << (Q7_SHIFT - 1);
+    let mut elem = 0usize;
+    while elem < VECTOR_LEN {
+        let raw = vec[elem];
+        let q = select_i8(raw == i8::MIN, Q7_SIGNED_MIN_I8, raw) as i32;
+        let prod = q * scale;
+        let sign = prod >> I32_SIGN_SHIFT;
+        let abs_p = (prod ^ sign).wrapping_sub(sign);
+        let mag_q7 = (abs_p + round_half) >> Q7_SHIFT;
+        let rounded_q7 = (mag_q7 ^ sign).wrapping_sub(sign);
+        out.q7[elem] = rounded_q7 as i8;
+        out.q15[elem] = (prod << 1) as i16;
+        elem += 1;
+    }
+    out
 }
 
 /// Computes `round((min(scale_q7, 128) * 2^15) / denom)` via branchless restoring binary division

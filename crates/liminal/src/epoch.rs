@@ -26,7 +26,8 @@ use core::fmt;
 use core::mem::{align_of, size_of};
 
 use crate::invariants::{
-    LOW16_MASK, POD_SIZE_AGE_EPOCHS, POD_SIZE_EPOCH_LOW16, POD_SIZE_LOGICAL_EPOCH,
+    EPOCH_LOW16_HALF_SPAN, LOW16_MASK, POD_SIZE_AGE_EPOCHS, POD_SIZE_EPOCH_LOW16,
+    POD_SIZE_LOGICAL_EPOCH,
 };
 
 /// Monotonic 32-bit clockless logical epoch counter (`#[repr(transparent)]`, `4` bytes).
@@ -144,6 +145,22 @@ impl EpochLow16 {
     #[must_use]
     pub const fn raw(self) -> u16 {
         self.0
+    }
+
+    /// Computes modular 16-bit elapsed distance `(self - earlier) mod 2^16`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn wrapping_elapsed_since(self, earlier: Self) -> u16 {
+        self.0.wrapping_sub(earlier.0)
+    }
+
+    /// Returns `true` when `self` lies strictly ahead of `other` in modular 16-bit serial-number
+    /// arithmetic (`1 <= (self - other) mod 2^16 < 2^15`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_ahead_of(self, other: Self) -> bool {
+        let diff = self.0.wrapping_sub(other.0);
+        diff != 0 && diff < EPOCH_LOW16_HALF_SPAN
     }
 
     /// Serializes as canonical little-endian bytes.
@@ -288,5 +305,14 @@ mod tests {
             EpochLow16::from_le_bytes(high.low16().to_le_bytes()),
             high.low16()
         );
+
+        // Modular 16-bit wraparound comparison across the 0xFFFF -> 0x0000 boundary.
+        let near_wrap = EpochLow16::new(0xFFFE);
+        let wrapped = EpochLow16::new(0x0003);
+        assert_eq!(wrapped.wrapping_elapsed_since(near_wrap), 5);
+        assert!(wrapped.is_ahead_of(near_wrap));
+        assert!(!near_wrap.is_ahead_of(wrapped));
+        assert!(!wrapped.is_ahead_of(wrapped));
+        assert!(!EpochLow16::new(0x8000).is_ahead_of(EpochLow16::ZERO));
     }
 }

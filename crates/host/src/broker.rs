@@ -269,6 +269,56 @@ impl BrokerPolicy {
     }
 }
 
+/// Maximum domain count handled strictly on the stack inside [`ResourceBroker::arbitrate_tick`]
+/// (`0` working heap allocations for `domains.len() <= 64`; larger slices fall back transparently).
+const INLINE_BROKER_DOMAIN_CAP: usize = 64;
+
+/// Arbitration phase that emitted a [`BrokerAction`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrokerActionPhase {
+    /// Phase 1: reclaimed one elastic slot from an unfocused domain.
+    UnfocusedElastic = 1,
+    /// Phase 2a: put an unfocused `MustSleep` domain cleanly to sleep (`Tier2`).
+    UnfocusedMustSleep = 2,
+    /// Phase 2b: put an unfocused domain to sleep after `sleep_hold` was reached.
+    UnfocusedSleepHold = 3,
+    /// Phase 3: reclaimed one elastic slot from the focused domain after unfocused sleep.
+    FocusedElastic = 4,
+    /// Phase 4: protected the focused domain's 100% accuracy floor with no unfocused domains left.
+    FocusedFloorProtected = 5,
+    /// Calm phase: restored one slot (or woke a dormant domain) after `restore_hold` was reached.
+    CalmRestore = 6,
+}
+
+/// Compact 12-byte (`#[repr(C)]`, zero implicit padding, `Copy` POD) causal provenance attached to
+/// every [`BrokerAction`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BrokerActionReason {
+    /// Triggering anonymous physical axis identifier (`0..8`).
+    pub axis: AxisId,
+    /// Observed Q0.7 headroom on `axis` at arbitration time (`0..=128`).
+    pub headroom_q7: u8,
+    /// `1` when `axis` reported a ceiling breach or external fault (`wall_or_fault`), else `0`.
+    pub wall_or_fault: u8,
+    /// Arbitration phase that emitted the action.
+    pub phase: BrokerActionPhase,
+    /// Consecutive pressure hold ticks on `axis` (`0` on calm restoration).
+    pub pressure_hold: HoldTicks,
+    /// Consecutive calm hold ticks reached before window reset (`0` on pressure actions).
+    pub calm_hold: HoldTicks,
+}
+
+impl BrokerActionReason {
+    /// Returns `true` when the triggering axis reported a ceiling breach or fault.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_wall_or_fault(self) -> bool {
+        self.wall_or_fault != 0
+    }
+}
+
 /// Concrete arbitration action emitted by [`ResourceBroker::arbitrate_tick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerAction {
@@ -278,6 +328,8 @@ pub enum BrokerAction {
         axis: AxisId,
         /// Target domain that freed one elastic slot.
         domain_id: DomainId,
+        /// Causal provenance for this reclamation.
+        reason: BrokerActionReason,
     },
     /// Put an unfocused domain cleanly to sleep (`Tier2`) after sustained floor-overflow pressure.
     PutDomainToSleep {
@@ -285,6 +337,8 @@ pub enum BrokerAction {
         axis: AxisId,
         /// Unfocused domain transitioned to dormant sleep.
         domain_id: DomainId,
+        /// Causal provenance for this sleep transition.
+        reason: BrokerActionReason,
     },
     /// All unfocused domains on `axis` are already dormant while the focused domain sits at its
     /// accuracy floor; caller must relax external capacity rather than degrading accuracy.
@@ -293,6 +347,8 @@ pub enum BrokerAction {
         axis: AxisId,
         /// Protected focused domain identifier.
         domain_id: DomainId,
+        /// Causal provenance for this floor protection alert.
+        reason: BrokerActionReason,
     },
     /// Restored one slot (or woke) for `domain_id` on `axis` after sustained calm hold.
     RestoredOneSlot {
@@ -300,7 +356,47 @@ pub enum BrokerAction {
         axis: AxisId,
         /// Most-recent / focused domain restored by one step.
         domain_id: DomainId,
+        /// Causal provenance for this restoration step.
+        reason: BrokerActionReason,
     },
+}
+
+impl BrokerAction {
+    /// Returns the triggering anonymous [`AxisId`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn axis(self) -> AxisId {
+        match self {
+            Self::EvictedElasticSlot { axis, .. }
+            | Self::PutDomainToSleep { axis, .. }
+            | Self::FocusedFloorProtected { axis, .. }
+            | Self::RestoredOneSlot { axis, .. } => axis,
+        }
+    }
+
+    /// Returns the target [`DomainId`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn domain_id(self) -> DomainId {
+        match self {
+            Self::EvictedElasticSlot { domain_id, .. }
+            | Self::PutDomainToSleep { domain_id, .. }
+            | Self::FocusedFloorProtected { domain_id, .. }
+            | Self::RestoredOneSlot { domain_id, .. } => domain_id,
+        }
+    }
+
+    /// Returns the compact `Copy` [`BrokerActionReason`] causal provenance.
+    #[inline(always)]
+    #[must_use]
+    pub const fn reason(self) -> BrokerActionReason {
+        match self {
+            Self::EvictedElasticSlot { reason, .. }
+            | Self::PutDomainToSleep { reason, .. }
+            | Self::FocusedFloorProtected { reason, .. }
+            | Self::RestoredOneSlot { reason, .. } => reason,
+        }
+    }
 }
 
 /// Per-axis two-axis hysteresis state maintained inside [`ResourceBroker`].
@@ -509,6 +605,7 @@ const fn is_entry_tighter(cand: AxisTelemetryEntry, best: AxisTelemetryEntry) ->
 }
 
 const _: () = {
+    assert!(size_of::<BrokerActionReason>() == 12);
     assert!(size_of::<AxisTelemetryEntry>() == 12);
     assert!(size_of::<AxisTelemetrySnapshot>() <= 104);
 };
@@ -619,6 +716,7 @@ impl ResourceBroker {
         // state (`pressured_mask`) is consistent regardless of axis numbering order.
         let mut trigger_evict = [false; MAX_BROKER_AXES];
         let mut trigger_calm = [false; MAX_BROKER_AXES];
+        let mut calm_hold_fired = [HoldTicks::ZERO; MAX_BROKER_AXES];
         for (idx, maybe_reading) in folded.iter().enumerate() {
             let Some(reading) = *maybe_reading else {
                 continue;
@@ -648,13 +746,16 @@ impl ResourceBroker {
                 st.calm_hold = HoldTicks::ZERO;
             }
 
+            let mut latched_calm_hold = st.calm_hold;
             if st.under_pressure {
                 if st.pressure_hold.reached(self.policy.evict_hold) {
                     trigger_evict[idx] = true;
                 }
             } else if st.calm_hold.reached(self.policy.restore_hold) {
-                // Always reset `calm_hold` when a restoration window fires (even if `restore_one`
-                // fails or has nothing pending) so failed loads never spin into every-tick retries.
+                // Capture pre-reset `calm_hold` for causal telemetry before resetting the internal
+                // window counter so failed loads never spin into every-tick retries.
+                latched_calm_hold = st.calm_hold;
+                calm_hold_fired[idx] = st.calm_hold;
                 st.calm_hold = HoldTicks::ZERO;
                 trigger_calm[idx] = true;
             }
@@ -667,7 +768,7 @@ impl ResourceBroker {
                 wall_or_fault: reading.wall_or_fault,
                 under_pressure: st.under_pressure,
                 pressure_hold: st.pressure_hold,
-                calm_hold: st.calm_hold,
+                calm_hold: latched_calm_hold,
             };
         }
 
@@ -680,32 +781,61 @@ impl ResourceBroker {
         self.telemetry_snapshot.pressured_mask = pressured_mask;
         self.telemetry_snapshot.recompute_global_tightest();
 
-        // Pass 2: Execute pressure / calm arbitration in canonical ascending axis order.
-        let mut restored_this_tick: Vec<DomainId> = Vec::new();
-        for (idx, maybe_reading) in folded.into_iter().enumerate() {
-            let Some(reading) = maybe_reading else {
+        // Pass 2: Order reported axes strictly by urgency (`is_entry_tighter`, tie-breaking by
+        // lower axis index) on the stack so severe higher-index `wall_or_fault` axes arbitrate
+        // before mild lower-index pressure.
+        let mut axis_order = [0usize; MAX_BROKER_AXES];
+        let mut order_len = 0usize;
+        for (idx, maybe_reading) in folded.iter().enumerate() {
+            if maybe_reading.is_some() {
+                axis_order[order_len] = idx;
+                order_len += 1;
+            }
+        }
+        for i in 1..order_len {
+            let key = axis_order[i];
+            let key_entry = self.telemetry_snapshot.axes[key];
+            let mut j = i;
+            while j > 0 {
+                let prev = axis_order[j - 1];
+                let prev_entry = self.telemetry_snapshot.axes[prev];
+                if is_entry_tighter(key_entry, prev_entry) {
+                    axis_order[j] = prev;
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            axis_order[j] = key;
+        }
+
+        let mut restored_this_tick = [DomainId(0); MAX_BROKER_AXES];
+        let mut restored_len = 0usize;
+        for &idx in &axis_order[..order_len] {
+            let Some(reading) = folded[idx] else {
                 continue;
             };
-            let axis = reading.axis;
             if trigger_evict[idx] {
                 let hold = self.axis_states[idx].pressure_hold;
                 if let Some(action) =
-                    self.arbitrate_pressured_axis(axis, hold, domains, observer_index, now)
+                    self.arbitrate_pressured_axis(reading, hold, domains, observer_index, now)
                 {
                     decision.actions.push(action);
                 }
             } else if trigger_calm[idx]
                 && let Some(action) = self.arbitrate_calm_axis(
-                    axis,
-                    pressured_mask,
-                    &restored_this_tick,
+                    (reading, calm_hold_fired[idx], pressured_mask),
+                    &restored_this_tick[..restored_len],
                     domains,
                     observer_index,
                     now,
                 )
             {
-                if let BrokerAction::RestoredOneSlot { domain_id, .. } = action {
-                    restored_this_tick.push(domain_id);
+                if let BrokerAction::RestoredOneSlot { domain_id, .. } = action
+                    && restored_len < MAX_BROKER_AXES
+                {
+                    restored_this_tick[restored_len] = domain_id;
+                    restored_len += 1;
                 }
                 decision.actions.push(action);
             }
@@ -716,39 +846,65 @@ impl ResourceBroker {
 
     fn arbitrate_pressured_axis<D: BrokerDomain>(
         &self,
-        axis: AxisId,
+        reading: AxisReading,
         pressure_hold: HoldTicks,
         domains: &mut [D],
         observer_index: &ObserverIndex,
         now: LogicalEpoch,
     ) -> Option<BrokerAction> {
+        let axis = reading.axis;
         let axis_bit = axis.bit();
+        let make_reason = |phase: BrokerActionPhase| BrokerActionReason {
+            axis,
+            headroom_q7: reading.headroom_q7,
+            wall_or_fault: u8::from(reading.wall_or_fault),
+            phase,
+            pressure_hold,
+            calm_hold: HoldTicks::ZERO,
+        };
 
-        // Partition awake domains consuming `axis` into unfocused and focused groups, honoring the
-        // unidirectional offload DAG (`is_sleeping() || current_tier() == Tier2` is dormant).
-        // Within each group, order by largest `Delta t` (`ObserverIndex::main_elapsed`) first,
-        // breaking ties deterministically by lowest `DomainId`.
-        let mut unfocused: Vec<(usize, u32, DomainId)> = Vec::new();
-        let mut focused: Vec<(usize, u32, DomainId)> = Vec::new();
+        let mut unf_inline = [(0usize, 0u32, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
+        let mut foc_inline = [(0usize, 0u32, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
+        let mut unf_len = 0usize;
+        let mut foc_len = 0usize;
+        let mut unf_heap: Vec<(usize, u32, DomainId)> = Vec::new();
+        let mut foc_heap: Vec<(usize, u32, DomainId)> = Vec::new();
+        let use_heap = domains.len() > INLINE_BROKER_DOMAIN_CAP;
+
         for (i, d) in domains.iter().enumerate() {
             if (d.axis_mask() & axis_bit) == 0 || is_domain_dormant(d) {
                 continue;
             }
             let dt = observer_index.main_elapsed(d.space_id(), now);
+            let entry = (i, dt, d.domain_id());
             if d.is_focused() {
-                focused.push((i, dt, d.domain_id()));
+                if use_heap {
+                    foc_heap.push(entry);
+                } else {
+                    foc_inline[foc_len] = entry;
+                    foc_len += 1;
+                }
+            } else if use_heap {
+                unf_heap.push(entry);
             } else {
-                unfocused.push((i, dt, d.domain_id()));
+                unf_inline[unf_len] = entry;
+                unf_len += 1;
             }
         }
+
+        type DomainOrderEntry = (usize, u32, DomainId);
+        let (unfocused, focused): (&mut [DomainOrderEntry], &mut [DomainOrderEntry]) = if use_heap {
+            (&mut unf_heap[..], &mut foc_heap[..])
+        } else {
+            (&mut unf_inline[..unf_len], &mut foc_inline[..foc_len])
+        };
 
         if unfocused.is_empty() && focused.is_empty() {
             return None;
         }
 
-        let order_stale_first = |a: &(usize, u32, DomainId), b: &(usize, u32, DomainId)| {
-            b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
-        };
+        let order_stale_first =
+            |a: &DomainOrderEntry, b: &DomainOrderEntry| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2));
         unfocused.sort_by(order_stale_first);
         focused.sort_by(order_stale_first);
 
@@ -756,52 +912,88 @@ impl ResourceBroker {
 
         // Phase 1: Reclaim one elastic slot from the stalest unfocused domain first.
         let mut any_must_sleep = false;
-        let mut unfocused_must_sleep: Vec<(usize, DomainId)> = Vec::new();
-        for &(idx, _dt, domain_id) in &unfocused {
+        let mut must_sleep_mask = 0u64;
+        let mut must_sleep_inline = [(0usize, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
+        let mut must_sleep_len = 0usize;
+        let mut must_sleep_heap: Vec<(usize, DomainId)> = Vec::new();
+        for &(idx, _dt, domain_id) in unfocused.iter() {
             match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
-                    return Some(BrokerAction::EvictedElasticSlot { axis, domain_id });
+                    return Some(BrokerAction::EvictedElasticSlot {
+                        axis,
+                        domain_id,
+                        reason: make_reason(BrokerActionPhase::UnfocusedElastic),
+                    });
                 }
                 ReclaimResult::AlreadyAtFloor => {}
                 ReclaimResult::MustSleep => {
                     any_must_sleep = true;
-                    unfocused_must_sleep.push((idx, domain_id));
+                    if use_heap {
+                        must_sleep_heap.push((idx, domain_id));
+                    } else {
+                        must_sleep_mask |= 1u64 << idx;
+                        must_sleep_inline[must_sleep_len] = (idx, domain_id);
+                        must_sleep_len += 1;
+                    }
                 }
             }
         }
+
+        let unfocused_must_sleep: &[(usize, DomainId)] = if use_heap {
+            &must_sleep_heap[..]
+        } else {
+            &must_sleep_inline[..must_sleep_len]
+        };
+        let is_must_sleep = |idx: usize| -> bool {
+            if use_heap {
+                unfocused_must_sleep.iter().any(|&(m_idx, _)| m_idx == idx)
+            } else {
+                ((must_sleep_mask >> idx) & 1) != 0
+            }
+        };
 
         // Phase 2: Put eligible unfocused domains to dormant sleep (`Tier2`) BEFORE touching any
         // focused domain's elastic capacity. Explicit `MustSleep` domains sleep immediately; once
         // `sleep_hold` is reached, all remaining awake unfocused domains sleep in `max Delta t`
         // order.
         let sleep_hold_reached = pressure_hold.reached(self.policy.sleep_hold);
-        for &(idx, domain_id) in &unfocused_must_sleep {
+        for &(idx, domain_id) in unfocused_must_sleep {
             if !is_domain_dormant(&domains[idx]) && domains[idx].sleep_domain() {
-                return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
+                return Some(BrokerAction::PutDomainToSleep {
+                    axis,
+                    domain_id,
+                    reason: make_reason(BrokerActionPhase::UnfocusedMustSleep),
+                });
             }
         }
         if sleep_hold_reached {
-            for &(idx, _dt, domain_id) in &unfocused {
-                if !unfocused_must_sleep.iter().any(|&(m_idx, _)| m_idx == idx)
+            for &(idx, _dt, domain_id) in unfocused.iter() {
+                if !is_must_sleep(idx)
                     && !is_domain_dormant(&domains[idx])
                     && domains[idx].sleep_domain()
                 {
-                    return Some(BrokerAction::PutDomainToSleep { axis, domain_id });
+                    return Some(BrokerAction::PutDomainToSleep {
+                        axis,
+                        domain_id,
+                        reason: make_reason(BrokerActionPhase::UnfocusedSleepHold),
+                    });
                 }
             }
         }
 
-        let any_unfocused_pending_sleep = !sleep_hold_reached
-            && unfocused
-                .iter()
-                .any(|&(idx, _, _)| !unfocused_must_sleep.iter().any(|&(m_idx, _)| m_idx == idx));
+        let any_unfocused_pending_sleep =
+            !sleep_hold_reached && unfocused.iter().any(|&(idx, _, _)| !is_must_sleep(idx));
 
         // Phase 3: Reclaim one elastic slot from the focused domain only after all eligible
         // unfocused elastic evictions and sleeps have been exhausted.
-        for &(idx, _dt, domain_id) in &focused {
+        for &(idx, _dt, domain_id) in focused.iter() {
             match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
-                    return Some(BrokerAction::EvictedElasticSlot { axis, domain_id });
+                    return Some(BrokerAction::EvictedElasticSlot {
+                        axis,
+                        domain_id,
+                        reason: make_reason(BrokerActionPhase::FocusedElastic),
+                    });
                 }
                 ReclaimResult::AlreadyAtFloor => {}
                 ReclaimResult::MustSleep => {
@@ -819,6 +1011,7 @@ impl ResourceBroker {
             return Some(BrokerAction::FocusedFloorProtected {
                 axis,
                 domain_id: focused_id,
+                reason: make_reason(BrokerActionPhase::FocusedFloorProtected),
             });
         }
 
@@ -827,33 +1020,56 @@ impl ResourceBroker {
 
     fn arbitrate_calm_axis<D: BrokerDomain>(
         &self,
-        axis: AxisId,
-        pressured_mask: u8,
+        axis_ctx: (AxisReading, HoldTicks, u8),
         restored_this_tick: &[DomainId],
         domains: &mut [D],
         observer_index: &ObserverIndex,
         now: LogicalEpoch,
     ) -> Option<BrokerAction> {
+        let (reading, calm_hold, pressured_mask) = axis_ctx;
+        let axis = reading.axis;
         let axis_bit = axis.bit();
+        let reason = BrokerActionReason {
+            axis,
+            headroom_q7: reading.headroom_q7,
+            wall_or_fault: u8::from(reading.wall_or_fault),
+            phase: BrokerActionPhase::CalmRestore,
+            pressure_hold: HoldTicks::ZERO,
+            calm_hold,
+        };
 
         // Restore in reverse priority: focused first, then smallest `Delta t` (most recent), then
         // lowest `DomainId`. Never restore a domain while ANY axis in its `axis_mask` remains
         // under pressure (prevents cross-axis sleep/wake thrashing) and cap each domain to at
         // most one restoration step per tick across all axes.
-        let mut candidates: Vec<(usize, bool, u32, DomainId)> = domains
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| {
-                let mask = d.axis_mask();
-                (mask & axis_bit) != 0
-                    && (mask & pressured_mask) == 0
-                    && !restored_this_tick.contains(&d.domain_id())
-            })
-            .map(|(i, d)| {
-                let dt = observer_index.main_elapsed(d.space_id(), now);
-                (i, d.is_focused(), dt, d.domain_id())
-            })
-            .collect();
+        let mut cand_inline = [(0usize, false, 0u32, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
+        let mut cand_len = 0usize;
+        let mut cand_heap: Vec<(usize, bool, u32, DomainId)> = Vec::new();
+        let use_heap = domains.len() > INLINE_BROKER_DOMAIN_CAP;
+
+        for (i, d) in domains.iter().enumerate() {
+            let mask = d.axis_mask();
+            if (mask & axis_bit) == 0
+                || (mask & pressured_mask) != 0
+                || restored_this_tick.contains(&d.domain_id())
+            {
+                continue;
+            }
+            let dt = observer_index.main_elapsed(d.space_id(), now);
+            let entry = (i, d.is_focused(), dt, d.domain_id());
+            if use_heap {
+                cand_heap.push(entry);
+            } else {
+                cand_inline[cand_len] = entry;
+                cand_len += 1;
+            }
+        }
+
+        let candidates: &mut [(usize, bool, u32, DomainId)] = if use_heap {
+            &mut cand_heap[..]
+        } else {
+            &mut cand_inline[..cand_len]
+        };
 
         candidates.sort_by(|a, b| {
             b.1.cmp(&a.1)
@@ -861,9 +1077,13 @@ impl ResourceBroker {
                 .then_with(|| a.3.cmp(&b.3))
         });
 
-        for &(idx, _focused, _dt, domain_id) in &candidates {
+        for &(idx, _focused, _dt, domain_id) in candidates.iter() {
             if domains[idx].restore_one(axis) {
-                return Some(BrokerAction::RestoredOneSlot { axis, domain_id });
+                return Some(BrokerAction::RestoredOneSlot {
+                    axis,
+                    domain_id,
+                    reason,
+                });
             }
         }
         None
@@ -879,6 +1099,29 @@ fn is_domain_dormant<D: BrokerDomain>(domain: &D) -> bool {
 mod tests {
     use super::*;
     use crate::observer_index::ObserverChannel;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ActionKind {
+        Evict,
+        Sleep,
+        Floor,
+        Restore,
+    }
+
+    fn summarize_actions(actions: &[BrokerAction]) -> Vec<(ActionKind, AxisId, DomainId)> {
+        actions
+            .iter()
+            .map(|a| {
+                let kind = match a {
+                    BrokerAction::EvictedElasticSlot { .. } => ActionKind::Evict,
+                    BrokerAction::PutDomainToSleep { .. } => ActionKind::Sleep,
+                    BrokerAction::FocusedFloorProtected { .. } => ActionKind::Floor,
+                    BrokerAction::RestoredOneSlot { .. } => ActionKind::Restore,
+                };
+                (kind, a.axis(), a.domain_id())
+            })
+            .collect()
+    }
 
     #[derive(Debug, Clone)]
     struct MockDomain {
@@ -1045,11 +1288,12 @@ mod tests {
             now,
         ); // hold = 2 -> evict 1 elastic slot from DomainB
         assert_eq!(
-            d_evict.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&d_evict.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(2))]
+        );
+        assert_eq!(
+            d_evict.actions[0].reason().phase,
+            BrokerActionPhase::UnfocusedElastic
         );
         assert_eq!(domains[0].elastic_slots, 1);
         assert_eq!(domains[1].elastic_slots, 0);
@@ -1069,12 +1313,10 @@ mod tests {
             now,
         );
         assert_eq!(
-            d_axis1.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis1,
-                domain_id: DomainId(3),
-            }]
+            summarize_actions(&d_axis1.actions),
+            vec![(ActionKind::Evict, axis1, DomainId(3))]
         );
+        assert!(d_axis1.actions[0].reason().is_wall_or_fault());
         assert_eq!(domains[2].elastic_slots, 1);
         assert_eq!(domains[0].elastic_slots, 1);
 
@@ -1088,11 +1330,12 @@ mod tests {
             now,
         );
         assert_eq!(
-            d_h3.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&d_h3.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(1))]
+        );
+        assert_eq!(
+            d_h3.actions[0].reason().phase,
+            BrokerActionPhase::FocusedElastic
         );
         assert_eq!(domains[0].elastic_slots, 0);
 
@@ -1103,11 +1346,12 @@ mod tests {
             now,
         );
         assert_eq!(
-            d_h4.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&d_h4.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+        );
+        assert_eq!(
+            d_h4.actions[0].reason().phase,
+            BrokerActionPhase::UnfocusedSleepHold
         );
         assert!(domains[1].is_sleeping());
         assert_eq!(domains[1].current_tier(), OffloadTier::Tier2);
@@ -1119,11 +1363,12 @@ mod tests {
         let d_h5 =
             broker.arbitrate_tick(&[AxisReading::new(axis0, 0, true)], &mut domains, &obs, now);
         assert_eq!(
-            d_h5.actions,
-            vec![BrokerAction::FocusedFloorProtected {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&d_h5.actions),
+            vec![(ActionKind::Floor, axis0, DomainId(1))]
+        );
+        assert_eq!(
+            d_h5.actions[0].reason().phase,
+            BrokerActionPhase::FocusedFloorProtected
         );
 
         // Sustained calm restores one slot at a time (focused DomainA first, then wakes DomainB).
@@ -1140,12 +1385,15 @@ mod tests {
             now,
         );
         assert_eq!(
-            d_rest1.actions,
-            vec![BrokerAction::RestoredOneSlot {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&d_rest1.actions),
+            vec![(ActionKind::Restore, axis0, DomainId(1))]
         );
+        assert_eq!(d_rest1.actions[0].reason().calm_hold, policy.restore_hold);
+        assert_eq!(
+            broker.telemetry_snapshot().entry(axis0).calm_hold,
+            policy.restore_hold
+        );
+        assert_eq!(broker.axis_state(axis0).calm_hold, HoldTicks::ZERO);
         assert_eq!(domains[0].elastic_slots, 1);
         assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
 
@@ -1163,11 +1411,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            d_rest2.actions,
-            vec![BrokerAction::RestoredOneSlot {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&d_rest2.actions),
+            vec![(ActionKind::Restore, axis0, DomainId(2))]
         );
         assert!(!domains[1].is_sleeping());
         assert_eq!(domains[1].current_tier(), OffloadTier::Tier1);
@@ -1256,11 +1501,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            dec3.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&dec3.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(2))]
         );
         assert!(domains[1].is_sleeping());
 
@@ -1272,11 +1514,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            dec4.actions,
-            vec![BrokerAction::FocusedFloorProtected {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&dec4.actions),
+            vec![(ActionKind::Floor, axis0, DomainId(1))]
         );
     }
 
@@ -1473,11 +1712,12 @@ mod tests {
         let dec_ms =
             b_ms.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_ms, &obs, now);
         assert_eq!(
-            dec_ms.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&dec_ms.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+        );
+        assert_eq!(
+            dec_ms.actions[0].reason().phase,
+            BrokerActionPhase::UnfocusedMustSleep
         );
 
         // 3. When unfocused declines sleep_domain(), broker still protects focused floor.
@@ -1510,11 +1750,8 @@ mod tests {
                 b_decl.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_decl, &obs, now);
         }
         assert_eq!(
-            last.actions,
-            vec![BrokerAction::FocusedFloorProtected {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&last.actions),
+            vec![(ActionKind::Floor, axis0, DomainId(1))]
         );
 
         // 4. Before `sleep_hold`, only the specific unfocused domain that returned `MustSleep`
@@ -1564,11 +1801,8 @@ mod tests {
             now_multi,
         );
         assert_eq!(
-            dec_target.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(3),
-            }]
+            summarize_actions(&dec_target.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(3))]
         );
         assert!(
             !d_target[1].sleeping,
@@ -1686,11 +1920,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            dec1.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }],
+            summarize_actions(&dec1.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(2))],
             "unfocused MustSleep must preempt focused elastic eviction"
         );
         assert!(domains[1].is_sleeping());
@@ -1704,11 +1935,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            dec2.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&dec2.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(1))]
         );
         assert_eq!(domains[0].elastic_slots, 1);
     }
@@ -1743,11 +1971,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            s1.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&s1.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(1))]
         );
         assert_eq!(d_solo[0].elastic_slots, 0);
         let s2 = b_solo.arbitrate_tick(
@@ -1757,11 +1982,8 @@ mod tests {
             now,
         );
         assert_eq!(
-            s2.actions,
-            vec![BrokerAction::FocusedFloorProtected {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&s2.actions),
+            vec![(ActionKind::Floor, axis0, DomainId(1))]
         );
         assert!(!d_solo[0].is_sleeping());
 
@@ -1782,32 +2004,23 @@ mod tests {
         ];
         let o1 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
-            o1.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(2),
-            }]
+            summarize_actions(&o1.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(2))]
         );
         assert_eq!(d_ord[0].elastic_slots, 2);
 
         let o2 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
-            o2.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(3),
-            }]
+            summarize_actions(&o2.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(3))]
         );
         assert!(d_ord[1].is_sleeping() && d_ord[2].is_sleeping());
         assert_eq!(d_ord[0].elastic_slots, 2);
 
         let o3 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
-            o3.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(1),
-            }]
+            summarize_actions(&o3.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(1))]
         );
         assert_eq!(d_ord[0].elastic_slots, 1);
 
@@ -1834,11 +2047,8 @@ mod tests {
         ];
         let a1 = b_asym.arbitrate_tick(&asym_pressure, &mut d_asym, &obs, now);
         assert_eq!(
-            a1.actions,
-            vec![BrokerAction::EvictedElasticSlot {
-                axis: axis0,
-                domain_id: DomainId(10),
-            }]
+            summarize_actions(&a1.actions),
+            vec![(ActionKind::Evict, axis0, DomainId(10))]
         );
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier1);
         assert_eq!(d_asym[1].current_tier(), OffloadTier::Tier0);
@@ -1846,11 +2056,8 @@ mod tests {
 
         let a2 = b_asym.arbitrate_tick(&asym_pressure, &mut d_asym, &obs, now);
         assert_eq!(
-            a2.actions,
-            vec![BrokerAction::PutDomainToSleep {
-                axis: axis0,
-                domain_id: DomainId(10),
-            }]
+            summarize_actions(&a2.actions),
+            vec![(ActionKind::Sleep, axis0, DomainId(10))]
         );
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier2);
         assert!(d_asym[0].is_sleeping());
@@ -1866,11 +2073,8 @@ mod tests {
         let _ = b_asym.arbitrate_tick(&asym_calm, &mut d_asym, &obs, now);
         let r1 = b_asym.arbitrate_tick(&asym_calm, &mut d_asym, &obs, now);
         assert_eq!(
-            r1.actions,
-            vec![BrokerAction::RestoredOneSlot {
-                axis: axis0,
-                domain_id: DomainId(10),
-            }]
+            summarize_actions(&r1.actions),
+            vec![(ActionKind::Restore, axis0, DomainId(10))]
         );
         assert!(!d_asym[0].is_sleeping());
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier1);
@@ -1878,11 +2082,8 @@ mod tests {
         let _ = b_asym.arbitrate_tick(&asym_calm, &mut d_asym, &obs, now);
         let r2 = b_asym.arbitrate_tick(&asym_calm, &mut d_asym, &obs, now);
         assert_eq!(
-            r2.actions,
-            vec![BrokerAction::RestoredOneSlot {
-                axis: axis0,
-                domain_id: DomainId(10),
-            }]
+            summarize_actions(&r2.actions),
+            vec![(ActionKind::Restore, axis0, DomainId(10))]
         );
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier0);
         assert_eq!(d_asym[0].elastic_slots, 1);
@@ -2000,5 +2201,44 @@ mod tests {
             !dbg.contains("confined_warm_evictions"),
             "Debug leaked confined evictions: {dbg}"
         );
+    }
+
+    #[test]
+    fn pass2_severity_ordering_attributes_higher_index_wall_before_mild_lower_axis() {
+        let axis0 = AxisId::new(0).unwrap();
+        let axis1 = AxisId::new(1).unwrap();
+        let policy = BrokerPolicy {
+            pressure_enter_headroom_q7: 40,
+            pressure_exit_headroom_q7: 80,
+            evict_hold: HoldTicks::new(1),
+            sleep_hold: HoldTicks::new(1),
+            restore_hold: HoldTicks::new(1),
+        };
+        let mut broker = ResourceBroker::new(policy).unwrap();
+        let obs = ObserverIndex::new(4, 4);
+        let now = LogicalEpoch::new(10);
+        // Domain 7 spans both Axis0 and Axis1 and has only 1 elastic slot.
+        let mut domains = [MockDomain::new(7, 0, axis0.bit() | axis1.bit(), false, 1)];
+
+        // Axis0 has mild non-wall pressure (headroom 36); Axis1 hits BOUND_WALL (headroom 20, wall=true).
+        // Severity-ordered Pass 2 MUST arbitrate Axis1 first and attribute the elastic eviction to Axis1.
+        let dec = broker.arbitrate_tick(
+            &[
+                AxisReading::new(axis0, 36, false),
+                AxisReading::new(axis1, 20, true),
+            ],
+            &mut domains,
+            &obs,
+            now,
+        );
+        assert!(!dec.actions.is_empty());
+        assert_eq!(dec.actions[0].axis(), axis1);
+        assert_eq!(dec.actions[0].domain_id(), DomainId(7));
+        let r0 = dec.actions[0].reason();
+        assert_eq!(r0.axis, axis1);
+        assert_eq!(r0.headroom_q7, 20);
+        assert!(r0.is_wall_or_fault());
+        assert_eq!(r0.phase, BrokerActionPhase::UnfocusedElastic);
+        assert_eq!(r0.pressure_hold, HoldTicks::new(1));
     }
 }

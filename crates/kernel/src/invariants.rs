@@ -312,3 +312,21 @@ pub const POD_SIZE_SEAM_MATCH_INFO: usize = 16;
 
 /// Exact byte size of `KernelState` (`20` bytes).
 pub const POD_SIZE_KERNEL_STATE: usize = 20;
+
+/// Bit `14` on synthesized `CutFaceRaw::channel_id` marking higher-order (`>= 2`-hop) lineage.
+pub const SYNTH_CHANNEL_HIGHER_ORDER_BIT: u16 = 1 << 14;
+
+/// Bit shift placing the left 4-bit physical port index inside a 1-hop synthesized channel ID.
+pub const SYNTH_CHANNEL_PAIR_SHIFT: u32 = 4;
+
+/// Four-bit mask extracting a physical port index (`0..16`) from a 1-hop synthesized channel ID.
+pub const SYNTH_CHANNEL_PORT_NIBBLE_MASK: u16 = 0x000F;
+
+/// Fourteen-bit payload mask for higher-order synthesized channel hashes.
+pub const SYNTH_CHANNEL_HASH_MASK: u16 = 0x3FFF;
+
+/// Left-channel odd multiplier for higher-order synthesized channel ID mixing.
+pub const SYNTH_CHANNEL_HASH_MUL_LEFT: u16 = 31;
+
+/// Right-channel odd multiplier for higher-order synthesized channel ID mixing.
+pub const SYNTH_CHANNEL_HASH_MUL_RIGHT: u16 = 17;

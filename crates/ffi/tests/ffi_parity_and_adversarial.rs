@@ -76,7 +76,6 @@ fn build_test_policy() -> (LmnkKernelPolicy, KernelPolicy) {
         contact_lens,
         seam_policy,
         step_budget_limit: 4,
-        max_k: 4,
     };
     (ffi_policy, rust_policy)
 }

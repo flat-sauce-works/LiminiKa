@@ -84,15 +84,6 @@ pub const CRC32_TABLE_LEN: usize = 256;
 /// Bit width of one byte in CRC32 byte-folding shifts (`8`).
 pub const CRC32_BYTE_BITS: u32 = 8;
 
-/// Bit shift for byte 1 inside a 32-bit word (`8`).
-pub const BYTE_SHIFT_1: u32 = 8;
-
-/// Bit shift for byte 2 inside a 32-bit word (`16`).
-pub const BYTE_SHIFT_2: u32 = 16;
-
-/// Bit shift for byte 3 inside a 32-bit word (`24`).
-pub const BYTE_SHIFT_3: u32 = 24;
-
 /// Bitmask extracting a single byte (`0xFF`).
 pub const BYTE_MASK_U32: u32 = 0xFF;
 

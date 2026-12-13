@@ -213,6 +213,8 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                     p.sig_band_mask,
                     p.threshold_q7,
                     p.emit_cost_q7,
+                    0,
+                    0,
                 ) {
                     out.id = hit.id;
                     out.slot_index = hit.slot_index as u16;

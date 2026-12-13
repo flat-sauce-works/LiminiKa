@@ -370,7 +370,6 @@ fn compose_signed_slots_and_compose_authorized_match_independent_i64_reference()
         contact_lens: ContactLens::open(0, 0),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 4,
     };
     let mut state = KernelState::new(4_096, 0);
 

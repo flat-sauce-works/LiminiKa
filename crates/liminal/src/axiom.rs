@@ -9,8 +9,8 @@
 //! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
 //! ([`Lacuna::Interior`] or [`Lacuna::Exterior`]) yields a [`Clearance`] at level [`Observed`].
 //! Higher authority levels ([`Action`], [`Commit`]) require both an unforgeable clear
-//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict
-//! ([`Clearance::mint_verified`]), and can only ever be relaxed downward
+//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict (confined to
+//! `liminika-kernel` seam resolution by an `xtask` gate), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
 //! ```
@@ -152,6 +152,7 @@
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
+use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, POD_SIZE_LACUNA,
@@ -478,11 +479,12 @@ impl Covers<Commit> for Commit {}
 ///
 /// Intentionally neither `Copy` nor `Clone` so higher-authority witnesses (such as
 /// `Clearance<Commit, _>`) can be consumed at most once via move semantics while still permitting
-/// shared immutable inspection (`as_ref`) within a turn.
-#[repr(transparent)]
+/// shared immutable inspection (`as_ref`) within a turn. Carries an optional logical epoch binding
+/// (`bound_epoch`) so in-turn witnesses cannot be replayed across turns.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Clearance<L: Level, T> {
     value: T,
+    minted_epoch: Option<LogicalEpoch>,
     _level: PhantomData<L>,
 }
 
@@ -491,6 +493,16 @@ impl<L: Level, T> Clearance<L, T> {
     const fn raw(value: T) -> Self {
         Self {
             value,
+            minted_epoch: None,
+            _level: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    const fn raw_at(value: T, epoch: LogicalEpoch) -> Self {
+        Self {
+            value,
+            minted_epoch: Some(epoch),
             _level: PhantomData,
         }
     }
@@ -500,6 +512,13 @@ impl<L: Level, T> Clearance<L, T> {
     #[must_use]
     pub const fn as_ref(&self) -> &T {
         &self.value
+    }
+
+    /// Returns the logical epoch this clearance witness is bound to, if any.
+    #[inline(always)]
+    #[must_use]
+    pub const fn bound_epoch(&self) -> Option<LogicalEpoch> {
+        self.minted_epoch
     }
 
     /// Consumes the witness and returns the cleared value.
@@ -516,7 +535,11 @@ impl<L: Level, T> Clearance<L, T> {
     where
         L: Covers<W>,
     {
-        Clearance::raw(self.value)
+        Clearance {
+            value: self.value,
+            minted_epoch: self.minted_epoch,
+            _level: PhantomData,
+        }
     }
 }
 
@@ -526,7 +549,11 @@ impl<T> Clearance<Observed, T> {
     #[inline(always)]
     #[must_use]
     pub fn map_observed<U>(self, f: impl FnOnce(T) -> U) -> Clearance<Observed, U> {
-        Clearance::raw(f(self.value))
+        Clearance {
+            value: f(self.value),
+            minted_epoch: self.minted_epoch,
+            _level: PhantomData,
+        }
     }
 }
 
@@ -535,11 +562,30 @@ impl<T> Clearance<Action, T> {
     ///
     /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
     /// resolution by an `xtask` gate.
+    #[doc(hidden)]
     #[inline(always)]
     #[must_use]
     pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
         if report.is_clear() && gate_open {
             Some(Self::raw(value))
+        } else {
+            None
+        }
+    }
+
+    /// Grants epoch-bound [`Action`] clearance only when `report.is_clear()` and `gate_open` both
+    /// hold. Confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn mint_verified_at(
+        report: &PolicyEvalReport,
+        gate_open: bool,
+        epoch: LogicalEpoch,
+        value: T,
+    ) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw_at(value, epoch))
         } else {
             None
         }
@@ -551,11 +597,30 @@ impl<T> Clearance<Commit, T> {
     ///
     /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
     /// resolution by an `xtask` gate.
+    #[doc(hidden)]
     #[inline(always)]
     #[must_use]
     pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
         if report.is_clear() && gate_open {
             Some(Self::raw(value))
+        } else {
+            None
+        }
+    }
+
+    /// Grants epoch-bound [`Commit`] clearance only when `report.is_clear()` and `gate_open` both
+    /// hold. Confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn mint_verified_at(
+        report: &PolicyEvalReport,
+        gate_open: bool,
+        epoch: LogicalEpoch,
+        value: T,
+    ) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw_at(value, epoch))
         } else {
             None
         }
@@ -574,6 +639,7 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::epoch::LogicalEpoch;
     use crate::invariants::{MAX_TAG_CLAUSES, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK};
     use crate::policy::{PolicyTag, TagClause, eval_tag_clauses};
 
@@ -672,10 +738,15 @@ mod tests {
         // Clear report mints only when gate_open is true; relaxation is strictly downward.
         let clear = eval_tag_clauses(PolicyTag::NONE, &clauses);
         assert!(clear.is_clear());
-        let commit = Clearance::<Commit, u8>::mint_verified(&clear, true, 5).unwrap();
+        let commit =
+            Clearance::<Commit, u8>::mint_verified_at(&clear, true, LogicalEpoch::new(7), 5)
+                .unwrap();
+        assert_eq!(commit.bound_epoch(), Some(LogicalEpoch::new(7)));
         let action: Clearance<Action, u8> = commit.relax();
+        assert_eq!(action.bound_epoch(), Some(LogicalEpoch::new(7)));
         assert_eq!(*action.as_ref(), 5);
         let seen: Clearance<Observed, u8> = action.relax();
+        assert_eq!(seen.bound_epoch(), Some(LogicalEpoch::new(7)));
         assert_eq!(seen.into_inner(), 5);
         assert!(Clearance::<Commit, u8>::mint_verified(&clear, false, 5).is_none());
         assert_eq!(Commit::code(), CLEARANCE_CODE_COMMIT);

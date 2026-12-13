@@ -12,8 +12,8 @@
 
 use core::mem::size_of;
 
-use liminika_kernel::{MAX_ENSEMBLE_K, PhysicalBoundSpec, ResourceBound};
-use liminika_liminal::{Q7_SHIFT, Q7_UNIT};
+use liminika_kernel::{PhysicalBoundSpec, ResourceBound};
+use liminika_liminal::{BOUND_BANK_MAX_AXES, Q7_UNIT};
 
 use crate::invariants::{BOUND_SUMMARY_RESERVED_LEN, POD_SIZE_BOUND_SUMMARY};
 
@@ -50,31 +50,6 @@ impl BoundSummary {
     pub const fn has_wall_or_fault(self) -> bool {
         self.any_wall_or_fault != 0
     }
-
-    /// Linearly scales ensemble width `max_k` (`1..=MAX_ENSEMBLE_K`) from `min_headroom_q7`
-    /// without empirical threshold ladders.
-    #[inline(always)]
-    #[must_use]
-    pub const fn scale_width(self, max_k: u8) -> u8 {
-        let cap = if max_k == 0 {
-            1
-        } else if max_k > MAX_ENSEMBLE_K {
-            MAX_ENSEMBLE_K
-        } else {
-            max_k
-        };
-        if self.min_headroom_q7 == 0 {
-            return 1;
-        }
-        let scaled = (((self.min_headroom_q7 as u16) * (cap as u16)) >> Q7_SHIFT) as u8;
-        if scaled == 0 {
-            1
-        } else if scaled > cap {
-            cap
-        } else {
-            scaled
-        }
-    }
 }
 
 /// Fixed-capacity `#![no_std]` / `0 alloc` multi-axis physical resource bound bank.
@@ -88,14 +63,15 @@ impl<const N: usize> BoundBank<N> {
     /// Constructs a validated [`BoundBank`] from externally injected per-axis
     /// [`PhysicalBoundSpec`] values and initial Q0.15 baselines.
     ///
-    /// Returns `None` fail-closed if `N == 0` or any axis `spec.is_valid()` is `false`.
+    /// Returns `None` fail-closed if `N == 0`, `N > BOUND_BANK_MAX_AXES`, or any axis
+    /// `spec.is_valid()` is `false`.
     #[inline]
     #[must_use]
     pub const fn new(
         specs: [PhysicalBoundSpec; N],
         initial_baselines_q15: [u16; N],
     ) -> Option<Self> {
-        if N == 0 {
+        if N == 0 || N > BOUND_BANK_MAX_AXES {
             return None;
         }
         let mut bounds = [ResourceBound::new(0); N];
@@ -114,14 +90,15 @@ impl<const N: usize> BoundBank<N> {
     /// [`ResourceBound`] states, preserving contracted `headroom_q7`, `deficit_q7`,
     /// `breach_streak`, and `BOUND_FLAG_WALL`/`BOUND_FLAG_FAULT` latches.
     ///
-    /// Returns `None` if `N == 0` or any `spec` or `bound` fails validation.
+    /// Returns `None` if `N == 0`, `N > BOUND_BANK_MAX_AXES`, or any `spec` or `bound` fails
+    /// validation.
     #[inline]
     #[must_use]
     pub const fn from_parts(
         specs: [PhysicalBoundSpec; N],
         bounds: [ResourceBound; N],
     ) -> Option<Self> {
-        if N == 0 {
+        if N == 0 || N > BOUND_BANK_MAX_AXES {
             return None;
         }
         let mut i = 0usize;
@@ -176,21 +153,41 @@ impl<const N: usize> BoundBank<N> {
     }
 
     /// Computes the current folded [`BoundSummary`] across all `N` axes.
+    ///
+    /// `bottleneck_axis` ranks urgency strictly as:
+    /// `wall_or_fault` > `!permit_irreversible` > lower `headroom_q7` > lower axis index.
     #[inline]
     #[must_use]
     pub const fn summary(&self) -> BoundSummary {
         let (min_hr, max_def, breached) = ResourceBound::fold_bank(&self.bounds);
         let mut bottleneck = 0usize;
+        let mut best_wall = false;
+        let mut best_denies_irrev = false;
         let mut best_hr = Q7_UNIT;
         let mut all_permit = true;
         let mut i = 0usize;
         while i < N {
-            if self.bounds[i].headroom_q7 < best_hr {
-                best_hr = self.bounds[i].headroom_q7;
-                bottleneck = i;
-            }
-            if !self.bounds[i].permit_irreversible(self.specs[i]) {
+            let b = self.bounds[i];
+            let wall = b.is_wall_or_fault();
+            let permit = b.permit_irreversible(self.specs[i]);
+            let denies = !permit;
+            if !permit {
                 all_permit = false;
+            }
+            let tighter = if i == 0 {
+                true
+            } else if wall != best_wall {
+                wall
+            } else if denies != best_denies_irrev {
+                denies
+            } else {
+                b.headroom_q7 < best_hr
+            };
+            if tighter {
+                bottleneck = i;
+                best_wall = wall;
+                best_denies_irrev = denies;
+                best_hr = b.headroom_q7;
             }
             i += 1;
         }

@@ -65,7 +65,6 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 2,
     };
     let mut state = KernelState::new(4_096, 0);
 
@@ -136,7 +135,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 /// Scenario B: Physical resource telemetry & continuous decay domain.
 ///
 /// Proves:
-/// - Pressure spike contracts `ResourceBound` headroom and shrinks `ensemble.target_k` (`4 -> 1`).
+/// - Pressure spike contracts `ResourceBound` headroom and blocks irreversible actions.
 /// - Chain `StepBudget` is independent per turn (never leaks stale exhaustion across turns).
 /// - `KernelMode::Strict` stays silent on residual echo, while `KernelMode::Echo` fires a finite
 ///   consumptive tail and settles cleanly without self-oscillation.
@@ -165,14 +164,13 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
         contact_lens: base_lens,
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 3,
-        max_k: 4,
     };
     let echo_policy = KernelPolicy {
         resonance: ResonancePolicy::new(KernelMode::Echo, 2, 20, 0),
         ..strict_policy
     };
 
-    // 1. Pressure spike contracts ResourceBound headroom & target_k, then recovers on calm load.
+    // 1. Pressure spike contracts ResourceBound headroom, then recovers on calm load.
     let mut state = KernelState::new(8_000, 0);
     let mut spike_in = KernelInput::empty();
     spike_in.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
@@ -187,7 +185,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     let d3 = step_kernel(&topo, &strict_policy, &mut state, &spike_in);
     assert!(d1.pulse.headroom_q7 > d2.pulse.headroom_q7);
     assert!(d2.pulse.headroom_q7 > d3.pulse.headroom_q7);
-    assert_eq!(d3.ensemble.target_k, 1);
+    assert_eq!(d3.ensemble.ensemble_k, 1);
     assert!(!state.resource_bound.permit_irreversible(bound_spec));
     // Strict mode MUST keep residual echo completely silent even after heavy conflict deposits.
     assert_eq!(d1.emitted_residual_q7, 0);
