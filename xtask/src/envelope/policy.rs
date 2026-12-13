@@ -306,6 +306,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "tree_audit",
     "c_header_parity",
     "boundary_coverage",
+    "wire_audit",
+    "excisions",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files

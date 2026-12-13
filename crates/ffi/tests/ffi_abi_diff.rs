@@ -336,8 +336,44 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let ffi_pulse = unsafe { ffi_pulse_uninit.assume_init() };
     verify_kernel_step_parity(&ffi_pulse, &rust_dec.pulse, &ffi_state, &rust_state)
         .unwrap_or_else(|e| panic!("iter={iter}: {e}"));
+    let mut exp_dec_flags = 0u8;
+    if rust_dec.early_calm_return {
+        exp_dec_flags |= LMNK_DECISION_FLAG_EARLY_CALM_RETURN;
+    }
+    if rust_dec.turn_taint_vetoed {
+        exp_dec_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
+    }
+    if rust_dec.lane.bypass_ok {
+        exp_dec_flags |= LMNK_DECISION_FLAG_BYPASS_OK;
+    }
+    assert_eq!(
+        ffi_dec.resolved_port_mask,
+        rust_dec.lane.drop_res.resolved_mask
+    );
+    assert_eq!(
+        ffi_dec.dropped_port_mask,
+        rust_dec.lane.drop_res.dropped_mask
+    );
+    assert_eq!(
+        ffi_dec.egress_blocked_mask,
+        rust_dec.lane.drop_res.egress_blocked_mask
+    );
+    assert_eq!(ffi_dec.candidate_mask, rust_dec.lane.candidate_mask);
     assert_eq!(ffi_dec.primary_lane, rust_dec.lane.primary_lane);
     assert_eq!(ffi_dec.active_lane_mask, rust_dec.lane.active_lane_mask);
+    assert_eq!(ffi_dec.decision_flags, exp_dec_flags);
+    assert_eq!(ffi_dec.emitted_residual_q7, rust_dec.emitted_residual_q7);
+    assert_eq!(ffi_dec.budget_remaining, rust_dec.budget_remaining);
+    assert_eq!(ffi_dec.seam_link_count, rust_dec.seams.link_count);
+    assert_eq!(ffi_dec.seam_vetoed_pairs, rust_dec.seams.vetoed_pairs);
+    assert_eq!(
+        ffi_dec.action_clearance_count,
+        rust_dec.seams.action_clearances
+    );
+    assert_eq!(
+        ffi_dec.commit_clearance_count,
+        rust_dec.seams.commit_clearances
+    );
     assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
 
@@ -401,6 +437,17 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         RESTRICT_LOCAL_ONLY,
     );
     assert_eq!(tr.found == 1, rust_recall.is_some());
+    assert_eq!(tr.reserved, [0; 3]);
+    if let Some(rr) = rust_recall {
+        assert_eq!(tr.id, rr.id);
+        assert_eq!(usize::from(tr.slot_index), rr.slot_index);
+        assert_eq!(tr.emitted_q7, rr.emitted_q7);
+        assert_eq!(tr.matched_bands, rr.matched_bands);
+        assert_eq!(tr.policy_tag, rr.policy_tag.raw());
+        assert_eq!(tr.restrict_mask, rr.restrict_mask);
+    } else {
+        assert_eq!(tr.slot_index, u16::MAX);
+    }
     assert_eq!(tbank.slots[0], *rust_tbank.get(0).unwrap());
     hits.trace_bank_ok += 1;
 
@@ -495,6 +542,14 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let rust_match = rust_hmap.probe_actual(&actual, &seam_policy).unwrap();
     assert_eq!(hr.found, 1);
     assert_eq!(hr.match_info, *rust_match.link.info());
+    assert_eq!(hr.match_info.max_depth, rust_match.link.info().max_depth);
+    assert_eq!(
+        hr.match_info.match_flags,
+        rust_match.link.info().match_flags
+    );
+    assert_eq!(hr.born_epoch, rust_match.born_epoch.raw());
+    assert_eq!(hr.remaining_energy_q7, rust_match.remaining_energy_q7);
+    assert_eq!(hr.reserved, 0);
     hits.horizon_map_ok += 1;
 
     // 5. Container exports (3 exports: write, verify, find_section).
@@ -571,7 +626,27 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let cv_st = unsafe { lmnk_container_verify(ffi_buf.as_ptr(), ffi_written, &mut rep) };
     assert_eq!(cv_st, LMNK_OK);
     let rust_view = ContainerView::parse(&rust_buf).unwrap();
-    assert_eq!(rep.section_count, rust_view.header().section_count);
+    let rh = rust_view.header();
+    assert_eq!(rep.signature, rh.signature);
+    assert_eq!(rep.version, rh.version);
+    assert_eq!(rep.topology_crc32, rh.topology_crc32);
+    assert_eq!(rep.container_flags, rh.container_flags);
+    assert_eq!(rep.section_table_offset, rh.section_table_offset);
+    assert_eq!(rep.total_size, rh.total_size);
+    assert_eq!(rep.timestamp_epoch_sec, rh.timestamp_epoch_sec);
+    assert_eq!(rep.header_crc32, rh.header_crc32);
+    assert_eq!(rep.section_table_crc32, rh.section_table_crc32);
+    assert_eq!(rep.section_count, rh.section_count);
+    assert_eq!(rep.header_size, rh.header_size);
+    assert_eq!(
+        rep.is_local,
+        u8::from((rh.container_flags & CONTAINER_FLAG_LOCAL) != 0)
+    );
+    assert_eq!(
+        rep.is_portable,
+        u8::from((rh.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0)
+    );
+    assert_eq!(rep.reserved, [0; 10]);
 
     let mut view = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,

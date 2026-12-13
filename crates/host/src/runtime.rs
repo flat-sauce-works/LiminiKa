@@ -610,7 +610,7 @@ impl DomainRuntime {
 
         resonant_candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-        // Compute macro ensemble spread across competing resonant child subspaces (`0..=127`).
+        // Compute macro multi-space competition spread across competing child subspaces (`0..=127`).
         let macro_spread_q7 = if resonant_candidates.len() >= 2 {
             let top = u16::from(resonant_candidates[0].2).max(1);
             let runner_up = u16::from(resonant_candidates[1].2);

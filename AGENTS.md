@@ -22,7 +22,7 @@ Live maps: [`ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) | [`
 
 - `adapters/projection` (`liminika-projection`): `std`, `0 unsafe`/deps/`fs`, WASM, domain-agnostic — PCA, `NullCalibrationEnvelope`, SimHash, 2D Procrustes, Gram alignment.
 - `adapters/llm` (`liminika-llm`): `std`, `0 unsafe`/direct ext, `default = ["runtime"]` + `prelude` (`LlmContourProjector`, `DeepRopeSteerer`, `PagedLlmRuntime` + `process_sidecar_turn`).
-- `xtask/`: `std`, `0 unsafe`/`ext`/`0` workspace deps — `envelope/`, `gates/`, `render/`, `scanner.rs`, `--fix`, `--check-copyleft`, `--check-cpp`, `ARCHITECTURE_MAP.md`, `VERIFICATION_MAP.md`.
+- `xtask/`: `std`, `0 unsafe`/`ext`/`0` ws deps — `envelope/`, `gates/`, `render/`, `scanner/`, `--fix`, `--audit-dead`, `--why-locus`, `ARCHITECTURE_MAP.md`, `VERIFICATION_MAP.md`, `EXCISION_MAP.md`.
 - `ffi/`: C11/C++20 headers (`ffi/include/liminika/`), `CMakeLists.txt`, CTest smoke.
 - `eval/candle_eval/`: Isolated local CPU/CUDA eval harnesses. `examples/spec/`: `.lmnk` blueprints. `fuzz/`: Isolated `cargo-fuzz` targets.
 

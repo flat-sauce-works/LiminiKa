@@ -235,6 +235,7 @@ fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
             let mut v = gates::run_checks(root);
             v.extend(render::check_architecture_map_freshness(root));
             v.extend(render::check_verification_map_freshness(root));
+            v.extend(render::check_excision_map_freshness(root));
             if v.is_empty() {
                 Ok(())
             } else {

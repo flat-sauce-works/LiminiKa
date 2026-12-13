@@ -21,8 +21,8 @@ pub use self::json::{JsonValue, parse_json};
 pub use self::manifest::parse_workspace_version;
 pub use self::manifest::{
     TomlValue, parse_ci_job_blocks, parse_manifest_bin_paths, parse_manifest_deps,
-    parse_toml_section_value, parse_toml_string_array, parse_toml_table_kv, read_workspace_version,
-    strip_hash_comments,
+    parse_toml_section_value, parse_toml_string_array, parse_toml_table_kv, read_abi_version_hex,
+    read_workspace_version, strip_hash_comments,
 };
 #[cfg(test)]
 pub use self::repo_tree::RepoFile;
@@ -31,8 +31,9 @@ pub use self::repo_tree::{
 };
 pub use self::rust_lex::{
     blank_cfg_test_modules, extract_extern_c_fns, extract_non_test_code, extract_test_only_code,
-    is_ident_cont, iter_all_attributes, iter_idents, line_number_at, parse_rust_enum_variants,
-    read_ident, skip_ws, split_ident_tokens, strip_attributes_preserve_lines, strip_cfg_test_tail,
+    is_ident_cont, is_ident_start, iter_all_attributes, iter_idents, line_number_at,
+    parse_rust_enum_variants, read_ident, skip_ws, split_ident_tokens,
+    strip_attributes_preserve_lines, strip_cfg_test_tail,
     strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
     strip_literals_preserve_lines,
 };

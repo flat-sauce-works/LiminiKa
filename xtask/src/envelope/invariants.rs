@@ -798,6 +798,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs",
                 allow_ignored: false,
             },
+            VerificationAnchor::XtaskGate {
+                gate_id: "wire_audit",
+                file: "xtask/src/gates/wire_audit.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/wire_audit.rs",
+                fn_name: "positive_and_negative_controls_for_bulwark2_c_structs_layout_and_reserved",
+                allow_ignored: false,
+            },
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/ffi_abi_diff.rs",
                 fn_name: "inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep",
@@ -938,6 +947,25 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "boundary_coverage",
                 file: "xtask/src/gates/boundary_coverage.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "excisions",
+                file: "xtask/src/gates/excisions.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/excisions.rs",
+                fn_name: "positive_and_negative_controls_for_three_layer_tombstone_gate_and_why_locus",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/wire_audit.rs",
+                fn_name: "positive_and_negative_controls_for_bulwark1_flags_c_errs_and_pod_direction",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/dead_audit.rs",
+                fn_name: "positive_and_negative_controls_for_three_bucket_dead_audit",
+                allow_ignored: false,
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/boundary_coverage.rs",

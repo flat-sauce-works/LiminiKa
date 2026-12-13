@@ -13,12 +13,15 @@ mod boundary_coverage;
 mod c_header_parity;
 mod code_corrosion;
 mod dag;
+mod dead_audit;
 mod doc_tone;
+mod excisions;
 mod passport;
 mod purity;
 mod tree_audit;
 mod unsafe_constitution;
 mod verification;
+mod wire_audit;
 
 use std::path::Path;
 
@@ -28,7 +31,10 @@ use self::code_corrosion::{
     check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
 };
 use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
+pub use self::dead_audit::run_dead_audit;
 use self::doc_tone::check_public_docs_terminology_and_tone;
+use self::excisions::check_excision_tombstones;
+pub use self::excisions::query_why_locus;
 pub use self::passport::check_single_crate;
 use self::passport::check_workspace_passports;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
@@ -38,6 +44,7 @@ use self::tree_audit::{
 use self::unsafe_constitution::check_unsafe_constitution;
 pub use self::verification::check_copyleft_keywords;
 use self::verification::run_verification_envelope_checks;
+use self::wire_audit::check_wire_and_c_abi_bulwarks;
 use crate::scanner::RepoTree;
 
 /// Runs all read-only Static Verification Envelope gates across the workspace using a single
@@ -67,6 +74,8 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_workspace_metadata_and_ci_parity(repo_root));
     violations.extend(check_c_header_constant_parity(repo_root));
     violations.extend(check_external_boundary_coverage(repo_root, &tree));
+    violations.extend(check_wire_and_c_abi_bulwarks(repo_root, &tree));
+    violations.extend(check_excision_tombstones(repo_root, &tree));
     violations
 }
 

@@ -521,4 +521,96 @@ mod tests {
         assert_eq!(offset_of!(SpaceTopology, policy_clauses), 136);
         assert_eq!(offset_of!(SpaceTopology, tag_clauses), 200);
     }
+
+    #[test]
+    fn validated_topology_all_six_errors_and_all_reserved_bytes_fail_closed() {
+        let mut base = SpaceTopology::empty();
+        base.port_count = 2;
+        base.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR,
+        );
+        base.ports[1] = PortSpec::empty();
+        base.recompute_masks();
+        base.lane_count = 1;
+        base.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+        let vt = ValidatedTopology::try_new(base).expect("valid topology");
+        assert_eq!(*vt.inner(), base);
+        assert_eq!(*vt.as_ref().inner(), base);
+        assert_eq!(vt.into_inner(), base);
+        let vref = ValidatedTopologyRef::try_from_ref(&base).expect("valid topology ref");
+        assert_eq!(*vref.inner(), base);
+
+        // 1. InvalidPortCount (overflow count and valid_port_mask mismatch)
+        let mut bad_pc = base;
+        bad_pc.port_count = (MAX_PORTS as u8) + 1;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_pc),
+            Err(TopologyError::InvalidPortCount)
+        );
+        let mut bad_mask = base;
+        bad_mask.valid_port_mask = 0b111;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_mask),
+            Err(TopologyError::InvalidPortCount)
+        );
+        // 2. InvalidLaneCount
+        let mut bad_lc = base;
+        bad_lc.lane_count = (MAX_LANES as u8) + 1;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_lc),
+            Err(TopologyError::InvalidLaneCount)
+        );
+        // 3. UnknownFlags (SpaceTopology::reserved, active & tail PortSpec/LaneSpec reserved)
+        let mut bad_top_res = base;
+        bad_top_res.reserved = 1;
+        assert_eq!(
+            ValidatedTopologyRef::try_from_ref(&bad_top_res),
+            Err(TopologyError::UnknownFlags)
+        );
+        for port_idx in [0usize, 1, MAX_PORTS - 1] {
+            let mut bad_port_res = base;
+            bad_port_res.ports[port_idx].reserved = 1;
+            assert_eq!(
+                ValidatedTopology::try_new(bad_port_res),
+                Err(TopologyError::UnknownFlags)
+            );
+        }
+        for lane_idx in [0usize, MAX_LANES - 1] {
+            for byte_idx in 0..LANE_RESERVED_LEN {
+                let mut bad_lane_res = base;
+                bad_lane_res.lanes[lane_idx].reserved[byte_idx] = 1;
+                assert_eq!(
+                    ValidatedTopology::try_new(bad_lane_res),
+                    Err(TopologyError::UnknownFlags)
+                );
+            }
+        }
+        // 4. InvalidClause
+        let mut bad_clause = base;
+        bad_clause.policy_clauses[0] = PolicyClause {
+            watch_mask: 0,
+            bad_pattern: 1,
+        };
+        assert_eq!(
+            ValidatedTopology::try_new(bad_clause),
+            Err(TopologyError::InvalidClause)
+        );
+        // 5. InvalidLaneMask
+        let mut bad_lane = base;
+        bad_lane.lanes[0].required_mask = 0b100;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_lane),
+            Err(TopologyError::InvalidLaneMask)
+        );
+        // 6. PinnedMaskMismatch
+        let mut bad_pin = base;
+        bad_pin.pinned_port_mask = 0;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_pin),
+            Err(TopologyError::PinnedMaskMismatch)
+        );
+    }
 }

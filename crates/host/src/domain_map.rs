@@ -117,7 +117,7 @@ pub struct TelemetryPulseUpdate<'a> {
     pub temporal_kind: TemporalKind,
     /// Stamped `64 B` [`BoundaryPulse`] emitted by `space_id`.
     pub pulse: &'a BoundaryPulse,
-    /// Macro ensemble spread in Q0.7 folded across resonant child subspaces (`0..=127`).
+    /// Macro multi-space competition spread in Q0.7 folded across child subspaces (`0..=127`).
     pub macro_spread_q7: u8,
     /// Declared visibility partition for this pulse.
     pub visibility: PulseVisibility,
@@ -187,7 +187,7 @@ pub struct SubtreeSummary {
     pub tension_count: u16,
     /// Peak active tension magnitude in Q0.7 across this subtree (`0..=127`).
     pub max_tension_q7: u8,
-    /// Peak active ensemble spread in Q0.7 across this subtree (`0..=127`).
+    /// Peak active macro competition spread in Q0.7 across this subtree (`0..=127`).
     pub max_spread_q7: u8,
 }
 

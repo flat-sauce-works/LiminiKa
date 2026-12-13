@@ -572,7 +572,7 @@ pub struct LmnkContainerSectionView {
 // ===================================================================
 
 const _: () = {
-    // Re-exported Lv.0..Lv.2 wire structs (all 23 size + align assertions).
+    // Re-exported Lv.0..Lv.2 wire structs (all 19 size + align assertions).
     assert!(size_of::<PolicyClause>() == 4);
     assert!(align_of::<PolicyClause>() == 2);
     assert!(size_of::<TagClause>() == 2);

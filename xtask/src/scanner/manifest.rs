@@ -361,6 +361,44 @@ pub fn read_workspace_version(repo_root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn parse_rust_u32_const(source: &str, const_name: &str) -> Option<u32> {
+    let needle = format!("pub const {const_name}: u32 =");
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if let Some(after) = line.strip_prefix(&needle) {
+            let expr = after.split(';').next()?.trim();
+            let clean: String = expr.chars().filter(|&c| c != '_').collect();
+            if let Some(hex) = clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+            {
+                return u32::from_str_radix(hex, 16).ok();
+            }
+            return clean.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// Reads `ABI_VERSION_{MAJOR,MINOR,PATCH}` from `wire_ssot_rel_path` and formats the canonical
+/// packed hexadecimal ABI string (`0x0000_0900`).
+pub fn read_abi_version_hex(repo_root: &Path, wire_ssot_rel_path: &str) -> String {
+    let Ok(src) = fs::read_to_string(repo_root.join(wire_ssot_rel_path)) else {
+        return "unknown".to_string();
+    };
+    let Some(maj) = parse_rust_u32_const(&src, "ABI_VERSION_MAJOR") else {
+        return "unknown".to_string();
+    };
+    let Some(min) = parse_rust_u32_const(&src, "ABI_VERSION_MINOR") else {
+        return "unknown".to_string();
+    };
+    let Some(pat) = parse_rust_u32_const(&src, "ABI_VERSION_PATCH") else {
+        return "unknown".to_string();
+    };
+    let packed = (maj << 16) | (min << 8) | pat;
+    format!("0x{:04X}_{:04X}", packed >> 16, packed & 0xFFFF)
+}
+
 /// Parses a single `key = "value"` entry inside `[target_section]` of a TOML document.
 pub fn parse_toml_section_value(text: &str, target_section: &str, key: &str) -> Option<String> {
     let mut section = String::new();

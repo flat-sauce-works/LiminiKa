@@ -15,7 +15,7 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ## 2. `LMNK` Container v3 (`0x0000_0900`) Binary Format
 
-Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; legacy `0x0000_0700` headers are rejected unconditionally with `ContainerError::VersionMismatch`).
+Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 

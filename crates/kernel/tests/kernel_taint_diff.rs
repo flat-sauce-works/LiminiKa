@@ -19,7 +19,7 @@ use liminika_kernel::{
     LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
     PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
     ResonancePolicy, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
-    TopologyError, step_kernel,
+    TopologyError, ValidatedTopologyRef, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
@@ -620,6 +620,18 @@ fn inv08_kernel_taint_independent_reference_differential_sweep() {
             let (topo, policy, state_before, input) = gen_case(&mut rng, iter);
             let mut state_after = state_before;
             let dec = step_kernel(&topo, &policy, &mut state_after, &input);
+            if let Ok(validated_ref) = ValidatedTopologyRef::try_from_ref(&topo) {
+                let mut v_state = state_before;
+                let v_dec = step_kernel_validated(validated_ref, &policy, &mut v_state, &input);
+                assert_eq!(
+                    v_state, state_after,
+                    "step_kernel_validated state mismatch (seed=0x{seed:016X}, iter={iter})"
+                );
+                assert_eq!(
+                    v_dec, dec,
+                    "step_kernel_validated decision mismatch (seed=0x{seed:016X}, iter={iter})"
+                );
+            }
             if let Err(err) = naive_reference_verify(
                 &topo,
                 &policy,

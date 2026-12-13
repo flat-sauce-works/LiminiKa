@@ -83,11 +83,10 @@ let policy = KernelPolicy {
     contact_lens: ContactLens::open(0, 0),
     seam_policy: SeamPolicy::with_egress_triad(),
     step_budget_limit: 4,
-    max_k: 4,
 };
 let mut state = KernelState::new(8_192, 0);
 let mut input = KernelInput::empty();
-input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010, 0);
+input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010);
 input.load_sample_q15 = 8_192;
 input.observations[0].lacuna_code = Lacuna::Interior.code();
 input.observations[0].confidence_q7 = 100;
@@ -145,7 +144,7 @@ space composite_hub {
     evaporation_unit_sec = 3600
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-    port fact_port     { slot = 1 role = subspace | read_only restrict = immutable }
+    port fact_port     { slot = 1 role = subspace restrict = immutable }
     port egress_port   { slot = 2 role = subspace tags = egress_sink }
     port local_port    { slot = 3 role = subspace }
 
@@ -198,11 +197,11 @@ LiminiKa uses a **3-tier, 11-crate workspace** separating the domain-agnostic co
 - **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) calm early return, and 3-mode seam resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
 - **In-memory vs. disk separation**: `crates/host` exposes `DomainRuntime` as the single host execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway and `BrokerRecencyView` for borrow-free arbitration—over `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, visibility-partitioned `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` v2) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
 - **Two-layer LLM adapter & domain-agnostic projection**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates pure continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment, while `adapters/llm` separates `.lmnkc`-free `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` from clearance-gated `DeepRopeSteerer` (`compose_authorized`).
-- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **14** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
+- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **13** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
 
 ### Documentation Map
 
-- **Architecture & Benchmarks**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/architecture/VERIFICATION_MAP.md) | [CPU & RTX 4070 Benchmarks](./docs/architecture/benchmarks.md)
+- **Architecture & Benchmarks**: [Overview](./docs/architecture/overview.md) | [Live Workspace Map](./docs/architecture/ARCHITECTURE_MAP.md) | [Verification Envelope Map](./docs/architecture/VERIFICATION_MAP.md) | [Topological Excision Map](./docs/architecture/EXCISION_MAP.md) | [CPU & RTX 4070 Benchmarks](./docs/architecture/benchmarks.md)
 - **Specifications**: [`.lmnk` Specification](./docs/specs/lmnk_spec.md) | [Container & Package Spec](./docs/specs/container_spec.md) | [Minimal C-ABI Spec (`0x0000_0900`)](./docs/specs/c_abi_spec.md)
 - **Guides**: [Getting Started](./docs/guides/getting_started.md) | [Adapters & External Apps](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [Agent & Engineering Guide (`AGENTS.md`)](./AGENTS.md)
 - **Archival Paper**: [GCSO Paper (EN)](./docs/paper/en/GCSO.md) | [GCSO Paper (JA)](./docs/paper/ja/GCSO.md)

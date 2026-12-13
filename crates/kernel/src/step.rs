@@ -1110,9 +1110,9 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::invariants::{LANE_FLAG_BYPASS_OK, PORT_ROLE_ANCHOR};
+    use crate::invariants::{LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, PORT_ROLE_ANCHOR};
     use crate::topology::{LaneSpec, PortSpec};
-    use liminika_liminal::RESTRICT_PINNED;
+    use liminika_liminal::{POLICY_TAG_PINNED_GUARD, RESTRICT_PINNED};
 
     #[test]
     fn calm_early_return_and_fault_fail_closed_work_in_single_path() {
@@ -1202,10 +1202,37 @@ mod tests {
                 .is_none()
         );
 
-        // Non-zero reserved member fails validation.
-        let mut bad_reserved = live;
-        bad_reserved.reserved[0] = 1;
-        assert!(!bad_reserved.is_valid());
+        // Every byte of KernelState::reserved[0..4] must fail validation.
+        for idx in 0..KERNEL_STATE_RESERVED_LEN {
+            let mut bad_reserved = live;
+            bad_reserved.reserved[idx] = 1;
+            assert!(!bad_reserved.is_valid());
+        }
+
+        // PhysicalBoundSpec, ResourceBound[0..3], ContactLens, and CutShape[0..3] reserved bytes
+        // must all fail validation at every byte position.
+        let mut bad_bspec = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
+        bad_bspec.reserved = 1;
+        assert!(!bad_bspec.is_valid());
+
+        for idx in 0..3 {
+            let mut bad_rb = live.resource_bound;
+            bad_rb.reserved[idx] = 1;
+            assert!(!bad_rb.is_valid());
+        }
+
+        let mut bad_lens = ContactLens::open(0x1122_3344, 0);
+        bad_lens.reserved = 1;
+        assert!(!bad_lens.is_valid());
+        let mut bad_lens_flags = ContactLens::open(0x1122_3344, 0);
+        bad_lens_flags.lens_flags = 0x80;
+        assert!(!bad_lens_flags.is_valid());
+
+        for idx in 0..3 {
+            let mut bad_shape = crate::seam::CutShape::new(0b1111, 0, 2).unwrap();
+            bad_shape.reserved[idx] = 1;
+            assert!(!bad_shape.is_valid());
+        }
     }
 
     #[test]
@@ -1734,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_ensemble_reports_unobserved_gap_and_clears_seam_active_flags() {
+    fn unselected_lane_reports_unobserved_gap_and_clears_seam_active_flags() {
         use crate::invariants::PORT_ROLE_TEMPORAL;
 
         let mut topo = SpaceTopology::empty();
@@ -2251,5 +2278,123 @@ mod tests {
             assert_eq!(dec.seams.port_verified_energy_q7[2], 50);
             assert_eq!(dec.seams.port_verified_energy_q7[3], 50);
         }
+    }
+
+    #[test]
+    fn step_kernel_validated_matches_step_kernel_across_all_pipeline_paths() {
+        use crate::invariants::{PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, TOPOLOGY_FLAG_TIMELESS};
+        use crate::topology::ValidatedTopology;
+        use liminika_liminal::{
+            AgeEpochs, POLICY_TAG_EGRESS_SINK, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+            TagClause,
+        };
+
+        let mut topo = SpaceTopology::empty();
+        topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+        topo.port_count = 4;
+        topo.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
+        );
+        topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, PORT_ROLE_TIMELESS);
+        topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+        topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR);
+        topo.recompute_masks();
+        topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+        topo.lane_count = 2;
+        topo.lanes[0] = LaneSpec::new(0b1001, 0b0001, 60, LANE_FLAG_BYPASS_OK);
+        topo.lanes[1] = LaneSpec::new(0b0111, 0b0001, 90, LANE_FLAG_EGRESS_PATH);
+        let vtopo = ValidatedTopology::try_new(topo).expect("valid topology");
+
+        let policy = KernelPolicy {
+            bound_spec: PhysicalBoundSpec::new(24_000, 2_000, 2, 8, 32),
+            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 4),
+            contact_lens: ContactLens::open(0x11_22_33_44, 0),
+            seam_policy: SeamPolicy::with_egress_triad(),
+            step_budget_limit: 4,
+        };
+
+        let mut scenarios: [KernelInput; 6] = [KernelInput::empty(); 6];
+        // 0: calm early return
+        scenarios[0].scope = ScopeFrame::new(0b0001, 0b0001, 0);
+        scenarios[0].observations[0].lacuna_code = Lacuna::Interior.code();
+        scenarios[0].observations[0].confidence_q7 = 100;
+        // 1: dynamic verified seam resolution
+        scenarios[1].scope = ScopeFrame::new(0b0001, 0b1001, 0);
+        scenarios[1].observations[0].lacuna_code = Lacuna::Exterior.code();
+        scenarios[1].observations[0].confidence_q7 = 100;
+        scenarios[1].observations[0].locality_sig = 0x11_22_33_44;
+        scenarios[1].observations[3].lacuna_code = Lacuna::Interior.code();
+        scenarios[1].observations[3].confidence_q7 = 96;
+        scenarios[1].observations[3].locality_sig = 0x11_22_33_44;
+        // 2: Triad policy veto
+        scenarios[2].scope = ScopeFrame::new(0b0001, 0b0111, 0b0100);
+        scenarios[2].observations[0].lacuna_code = Lacuna::Interior.code();
+        scenarios[2].observations[0].confidence_q7 = 100;
+        scenarios[2].observations[1].lacuna_code = Lacuna::Exterior.code();
+        scenarios[2].observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+        scenarios[2].observations[1].confidence_q7 = 90;
+        scenarios[2].observations[2].lacuna_code = Lacuna::Interior.code();
+        scenarios[2].observations[2].confidence_q7 = 90;
+        // 3: ClockDrift
+        scenarios[3].scope = ScopeFrame::new(0b0001, 0b0001, 0);
+        scenarios[3].observations[0].lacuna_code = Lacuna::Interior.code();
+        scenarios[3].observations[0].confidence_q7 = 100;
+        scenarios[3].observations[0].age_epochs = AgeEpochs::new(9);
+        // 4: UnobservedGap (required port 0 unobserved)
+        scenarios[4].scope = ScopeFrame::new(0b0001, 0b1001, 0);
+        scenarios[4].observations[3].lacuna_code = Lacuna::Exterior.code();
+        scenarios[4].observations[3].confidence_q7 = 90;
+        // 5: External fault
+        scenarios[5] = scenarios[1];
+        scenarios[5].external_fault = true;
+
+        let mut st_raw = KernelState::new(4_096, 4);
+        let mut st_val = st_raw;
+        for (idx, inp) in scenarios.iter().enumerate() {
+            let d_raw = step_kernel(&topo, &policy, &mut st_raw, inp);
+            let d_val = step_kernel_validated(vtopo.as_ref(), &policy, &mut st_val, inp);
+            assert_eq!(st_raw, st_val, "scenario {idx}: state diverged");
+            assert_eq!(d_raw.pulse, d_val.pulse, "scenario {idx}: pulse diverged");
+            assert_eq!(d_raw.lane, d_val.lane, "scenario {idx}: lane diverged");
+            assert_eq!(
+                d_raw.early_calm_return, d_val.early_calm_return,
+                "scenario {idx}: calm flag diverged"
+            );
+            assert_eq!(
+                d_raw.turn_taint_vetoed, d_val.turn_taint_vetoed,
+                "scenario {idx}: taint veto diverged"
+            );
+            assert_eq!(
+                d_raw.budget_remaining, d_val.budget_remaining,
+                "scenario {idx}: budget diverged"
+            );
+            if let Some(act) = d_val.action_clearance() {
+                assert_eq!(act.as_ref().max_depth, 0);
+                assert_eq!(act.as_ref().match_flags, 0);
+            }
+        }
+
+        // Zero-budget + Timeless freeze parity.
+        let mut tl_topo = topo;
+        tl_topo.flags = TOPOLOGY_FLAG_TIMELESS;
+        let vtl = ValidatedTopology::try_new(tl_topo).expect("valid timeless topology");
+        let zero_budget_pol = KernelPolicy {
+            step_budget_limit: 0,
+            ..policy
+        };
+        let mut st_tl_raw = KernelState::new(4_096, 4);
+        let mut st_tl_val = st_tl_raw;
+        let d_tl_raw = step_kernel(&tl_topo, &zero_budget_pol, &mut st_tl_raw, &scenarios[1]);
+        let d_tl_val = step_kernel_validated(
+            vtl.as_ref(),
+            &zero_budget_pol,
+            &mut st_tl_val,
+            &scenarios[1],
+        );
+        assert_eq!(st_tl_raw, st_tl_val);
+        assert_eq!(d_tl_raw.pulse, d_tl_val.pulse);
+        assert_eq!(d_tl_val.budget_remaining, 0);
     }
 }

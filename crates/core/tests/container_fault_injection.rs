@@ -10,10 +10,12 @@
 
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, ContainerError, ContainerView,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN,
+    CONTAINER_RESERVED_LEN, ContainerError, ContainerView, HDR_OFF_HEADER_CRC32, HDR_OFF_RESERVED,
+    HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
     SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compose_authorized, encode_container,
-    required_container_len, scale_vector_64_q7,
+    SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compose_authorized, compute_crc32_ieee,
+    encode_container, encode_container_with_len, required_container_len, scale_vector_64_q7,
 };
 use liminika_kernel::{
     ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
@@ -53,6 +55,7 @@ struct ContainerFaultHits {
     zero_trunc: usize,
     torn_write: usize,
     bitrot_header: usize,
+    bitrot_section_table: usize,
     bitrot_padding: usize,
     bitrot_payload: usize,
     err_buffer_too_small: usize,
@@ -68,6 +71,7 @@ impl ContainerFaultHits {
             ("zero_trunc", self.zero_trunc),
             ("torn_write", self.torn_write),
             ("bitrot_header", self.bitrot_header),
+            ("bitrot_section_table", self.bitrot_section_table),
             ("bitrot_padding", self.bitrot_padding),
             ("bitrot_payload", self.bitrot_payload),
             ("err_buffer_too_small", self.err_buffer_too_small),
@@ -211,9 +215,11 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
         );
         if off < CONTAINER_HEADER_BYTES {
             hits.bitrot_header += 1;
-        } else if off >= table_end && off < table_pad_end {
+        } else if off < table_end {
+            hits.bitrot_section_table += 1;
+        } else if off < table_pad_end {
             hits.bitrot_padding += 1;
-        } else if off >= table_pad_end {
+        } else {
             hits.bitrot_payload += 1;
         }
         off += bit_step;
@@ -337,7 +343,16 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
         .action_clearance()
         .expect("exterior non-egress turn mints Action clearance");
     let lane_vecs = [[24i8; VECTOR_LEN]; MAX_LANES];
-    assert!(compose_authorized(clearance, &active_dec, &lane_vecs).is_some());
+    let composed = compose_authorized(clearance, &active_dec, &lane_vecs)
+        .expect("clean active turn composes authorized vector");
+    let expected = scale_vector_64_q7(
+        &lane_vecs[usize::from(active_dec.lane.primary_lane)],
+        active_dec.pulse.headroom_q7,
+    );
+    assert_eq!(composed.q7, expected.q7);
+    assert_eq!(composed.q15, expected.q15);
+    assert_eq!(composed.q7, [24i8; VECTOR_LEN]);
+    assert_eq!(composed.q15, [6144i16; VECTOR_LEN]);
 
     // Cross-decision replay against a Triad-vetoed turn MUST fail closed (`None`).
     let mut veto_in = active_in;
@@ -347,4 +362,168 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
     let veto_dec = step_kernel(&topo, &policy, &mut state, &veto_in);
     assert!(veto_dec.turn_taint_vetoed);
     assert!(compose_authorized(clearance, &veto_dec, &lane_vecs).is_none());
+}
+
+#[test]
+fn container_v3_section_boundaries_reserved_future_table_crc_and_encode_with_len_atomicity() {
+    fn recompute_header_crc(buf: &mut [u8]) {
+        let crc = compute_crc32_ieee(&buf[..CONTAINER_HEADER_CRC_SPAN]);
+        buf[HDR_OFF_HEADER_CRC32..HDR_OFF_HEADER_CRC32 + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    // 1. section_count == 0 full encode -> parse round-trip (`section_table_crc32 == 0`).
+    let empty_len = required_container_len(&[]).unwrap();
+    assert_eq!(empty_len, CONTAINER_HEADER_BYTES);
+    let mut empty_buf = vec![0u8; empty_len];
+    let empty_written = encode_container(
+        CONTAINER_FLAG_SNAPSHOT,
+        0x1122_3344,
+        99,
+        &[],
+        &mut empty_buf,
+    )
+    .unwrap();
+    assert_eq!(empty_written, CONTAINER_HEADER_BYTES);
+    let empty_view = ContainerView::parse(&empty_buf).unwrap();
+    assert_eq!(empty_view.header().section_count, 0);
+    assert_eq!(empty_view.header().section_table_crc32, 0);
+    assert_eq!(
+        empty_view.header().total_size,
+        CONTAINER_HEADER_BYTES as u64
+    );
+
+    // 2. section_count == MAX_CONTAINER_SECTIONS (32) round-trip + 33 rejected fail-closed.
+    let payloads = [[0x42u8; 8]; 33];
+    let mut secs32: Vec<SectionInput<'_>> = Vec::with_capacity(MAX_CONTAINER_SECTIONS as usize);
+    for (idx, payload) in payloads
+        .iter()
+        .take(MAX_CONTAINER_SECTIONS as usize)
+        .enumerate()
+    {
+        secs32.push(SectionInput {
+            kind: 0x0100 + (idx as u16),
+            flags: idx as u16,
+            payload,
+        });
+    }
+    let len32 = required_container_len(&secs32).unwrap();
+    let mut buf32 = vec![0u8; len32];
+    let w32 = encode_container(CONTAINER_FLAG_SNAPSHOT, 0xABCD, 123, &secs32, &mut buf32).unwrap();
+    assert_eq!(w32, len32);
+    let view32 = ContainerView::parse(&buf32).unwrap();
+    assert_eq!(view32.header().section_count, MAX_CONTAINER_SECTIONS);
+    assert_ne!(view32.header().section_table_crc32, 0);
+
+    let mut secs33 = secs32.clone();
+    secs33.push(SectionInput {
+        kind: 0x0200,
+        flags: 0,
+        payload: &payloads[32],
+    });
+    assert_eq!(
+        required_container_len(&secs33),
+        Err(ContainerError::InvalidArgument)
+    );
+    assert_eq!(
+        encode_container(CONTAINER_FLAG_SNAPSHOT, 0, 0, &secs33, &mut vec![0u8; 4096]),
+        Err(ContainerError::InvalidArgument)
+    );
+    assert_eq!(
+        encode_container_with_len(
+            CONTAINER_FLAG_SNAPSHOT,
+            0,
+            0,
+            &secs33,
+            4096,
+            &mut vec![0u8; 4096]
+        ),
+        Err(ContainerError::InvalidArgument)
+    );
+    let mut bad_count_hdr = buf32.clone();
+    let too_many = (MAX_CONTAINER_SECTIONS + 1).to_le_bytes();
+    bad_count_hdr[HDR_OFF_SECTION_COUNT..HDR_OFF_SECTION_COUNT + 2].copy_from_slice(&too_many);
+    recompute_header_crc(&mut bad_count_hdr);
+    assert_eq!(
+        ContainerView::parse(&bad_count_hdr).unwrap_err(),
+        ContainerError::Corrupted
+    );
+
+    // 3. All 16 bytes of `reserved_future` (@44..60) rejected even when `header_crc32` is valid.
+    let valid = build_sample_lmnkc();
+    for idx in 0..CONTAINER_RESERVED_LEN {
+        let mut tampered = valid.clone();
+        tampered[HDR_OFF_RESERVED + idx] = 0x01;
+        recompute_header_crc(&mut tampered);
+        assert_eq!(
+            ContainerView::parse(&tampered).unwrap_err(),
+            ContainerError::Corrupted,
+            "reserved_future[{idx}] with valid header_crc32 must fail closed"
+        );
+    }
+
+    // 4. Isolated `section_table_crc32` mismatch with recomputed valid `header_crc32` fails closed.
+    let mut bad_tbl_crc = valid.clone();
+    bad_tbl_crc[HDR_OFF_SECTION_TABLE_CRC32] ^= 0x01;
+    recompute_header_crc(&mut bad_tbl_crc);
+    assert_eq!(
+        ContainerView::parse(&bad_tbl_crc).unwrap_err(),
+        ContainerError::Corrupted
+    );
+
+    // 5. Direct `encode_container_with_len` P0 regression: invalid/empty/duplicate sections and
+    //    mismatched `total_len` fail closed with ZERO mutation of `out_buf`.
+    let sentinel = [0xA5u8; 512];
+    let good_sec = [SectionInput {
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        payload: &[1u8; 20],
+    }];
+    let good_len = required_container_len(&good_sec).unwrap();
+
+    for (label, secs, total_len) in [
+        (
+            "empty payload",
+            vec![SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &[],
+            }],
+            good_len,
+        ),
+        (
+            "disallowed kind",
+            vec![SectionInput {
+                kind: 0x00FF,
+                flags: 0,
+                payload: &[1u8; 8],
+            }],
+            good_len,
+        ),
+        (
+            "duplicate kind",
+            vec![good_sec[0], good_sec[0]],
+            good_len + 64,
+        ),
+        (
+            "mismatched smaller total_len",
+            good_sec.to_vec(),
+            good_len - 64,
+        ),
+        (
+            "mismatched larger total_len",
+            good_sec.to_vec(),
+            good_len + 64,
+        ),
+    ] {
+        let mut buf = sentinel;
+        assert_eq!(
+            encode_container_with_len(CONTAINER_FLAG_SNAPSHOT, 0, 0, &secs, total_len, &mut buf),
+            Err(ContainerError::InvalidArgument),
+            "encode_container_with_len must fail closed on `{label}`"
+        );
+        assert_eq!(
+            buf, sentinel,
+            "encode_container_with_len mutated out_buf on `{label}` error"
+        );
+    }
 }

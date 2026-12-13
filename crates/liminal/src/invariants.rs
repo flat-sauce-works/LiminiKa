@@ -160,22 +160,22 @@ pub const SECTION_NS_STRICT_MAX: u16 = 0x00FF;
 /// Security section namespace lower bound (`0xFF00..=0xFFFF`).
 pub const SECTION_NS_SECURITY_MIN: u16 = 0xFF00;
 
-/// Canonical `v0.7` section ID `1`: serialized `TraceBank` state.
+/// Canonical Container v3 (`0x0000_0900`) core section ID `1`: serialized `TraceBank` state.
 pub const SECTION_KIND_TRACE_BANK: u16 = 1;
 
-/// Canonical `v0.7` section ID `2`: serialized `BoundBank` state.
+/// Canonical Container v3 (`0x0000_0900`) core section ID `2`: serialized `BoundBank` state.
 pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 
-/// Canonical `v0.7` section ID `3`: serialized `HorizonMap` state.
+/// Canonical Container v3 (`0x0000_0900`) core section ID `3`: serialized `HorizonMap` state.
 pub const SECTION_KIND_HORIZON_MAP: u16 = 3;
 
-/// Canonical `v0.7` section ID `4`: serialized `SpaceTopology` descriptor.
+/// Canonical Container v3 (`0x0000_0900`) core section ID `4`: serialized `SpaceTopology` descriptor.
 pub const SECTION_KIND_TOPOLOGY: u16 = 4;
 
-/// Canonical `v0.7` section ID `5`: serialized 16x64 signed vector bank.
+/// Canonical Container v3 (`0x0000_0900`) core section ID `5`: reserved Q0.7 vector slot bank.
 pub const SECTION_KIND_VECTOR_BANK: u16 = 5;
 
-/// Canonical `v0.7` section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
+/// Canonical Container v3 (`0x0000_0900`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
 
 /// Reserved security section ID `0xFF01`: cryptographic content hash.
@@ -262,7 +262,7 @@ pub const TENSION_KIND_TEMPORAL_TIMELESS: u8 = 1;
 /// `TensionKind` discriminant `2`: mismatch between two `Timeless` projections on one concrete cut.
 pub const TENSION_KIND_INTER_TIMELESS: u8 = 2;
 
-/// `TensionKind` discriminant `3`: non-veto multi-lane ensemble divergence.
+/// `TensionKind` discriminant `3`: non-veto branch divergence tension (macro multi-space spread).
 pub const TENSION_KIND_BRANCH_DIVERGENCE: u8 = 3;
 
 /// `TensionKind` discriminant `4`: observed parent-clock or temporal-age gap.
@@ -410,7 +410,7 @@ pub const PULSE_TRIGGER_SEAM_RESOLVED: u8 = 1;
 /// Trigger code `2`: residual consumptive energy emitted into the contact lens.
 pub const PULSE_TRIGGER_RESIDUAL_ECHO: u8 = 2;
 
-/// Trigger code `3`: resource bound contracted ensemble width or blocked irreversible action.
+/// Trigger code `3`: resource bound contracted headroom or blocked irreversible action.
 pub const PULSE_TRIGGER_BOUND_CONTRACTED: u8 = 3;
 
 /// Trigger code `4`: policy clauses or egress confinement vetoed one or more candidates.

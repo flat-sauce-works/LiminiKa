@@ -282,7 +282,7 @@ space root {
     }
 }
 "#;
-        let doc = parse_and_validate_lmnk(valid).expect("valid v0.8 .lmnk");
+        let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk");
         assert_eq!(doc.spaces[3].kind, SpecTemporalKind::Timeless);
         assert_eq!(doc.spaces[2].parent_evap_epochs, Some(8));
         assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
@@ -292,7 +292,7 @@ space root {
         );
         // Canonical render roundtrips idempotently.
         let rendered = doc.render_canonical();
-        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical v0.8");
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk");
         assert_eq!(reparsed.render_canonical(), rendered);
 
         // 1. Reject depth >= 2 with non-zero evaporation_unit_sec.

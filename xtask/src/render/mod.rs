@@ -9,6 +9,7 @@
 
 pub mod architecture_map;
 pub mod benchmarks;
+pub mod excision_map;
 pub mod verification_map;
 
 pub use self::architecture_map::{
@@ -16,4 +17,5 @@ pub use self::architecture_map::{
     render_mermaid_workspace,
 };
 pub use self::benchmarks::{BenchmarkRenderStatus, check_benchmarks_file, render_benchmarks_file};
+pub use self::excision_map::{check_excision_map_freshness, render_excision_map_md};
 pub use self::verification_map::{check_verification_map_freshness, render_verification_map_md};

@@ -83,11 +83,10 @@ let policy = KernelPolicy {
     contact_lens: ContactLens::open(0, 0),
     seam_policy: SeamPolicy::with_egress_triad(),
     step_budget_limit: 4,
-    max_k: 4,
 };
 let mut state = KernelState::new(8_192, 0);
 let mut input = KernelInput::empty();
-input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010, 0);
+input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010);
 input.load_sample_q15 = 8_192;
 input.observations[0].lacuna_code = Lacuna::Interior.code();
 input.observations[0].confidence_q7 = 100;
@@ -145,7 +144,7 @@ space composite_hub {
     evaporation_unit_sec = 3600
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-    port fact_port     { slot = 1 role = subspace | read_only restrict = immutable }
+    port fact_port     { slot = 1 role = subspace restrict = immutable }
     port egress_port   { slot = 2 role = subspace tags = egress_sink }
     port local_port    { slot = 3 role = subspace }
 
@@ -177,7 +176,7 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa はドメイン非依存コア基盤と公式アダプタを分離する **3 段エコシステム・11 クレート構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)、不変量カバレッジ地図は [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) を参照）：
+LiminiKa はドメイン非依存コア基盤と公式アダプタを分離する **3 段エコシステム・11 クレート構成** です（最新の自動生成 Mermaid DAG と行数表は [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)、不変量カバレッジマップは [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) を参照）：
 
 ```text
 [外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
@@ -198,11 +197,11 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
 - **インメモリ処理とディスク I/O の分離**：`crates/host` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView` および調停用 `BrokerRecencyView` を含む）の下に `TopologyAtlas`・`DynamicSpaceTable`・`PageManager`・可視性分離型 `ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` v2）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
 - **2 層ハイブリッド LLM アダプタ ＆ ドメイン非依存射影基盤**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学（PCA・層化帰無較正・SimHash・2D Procrustes・Gram 整列）を分離し、`adapters/llm` では `.lmnkc` 非依存の `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` と `Clearance<Action>` 必須の `DeepRopeSteerer`（`compose_authorized`）を明確に分離しています。
-- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **14 関数** C-ABI を提供します。
+- **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **13 関数** C-ABI を提供します。
 
 ### ドキュメント一覧
 
-- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペース地図](./docs/architecture/ARCHITECTURE_MAP.md) | [検証エンベロープ地図](./docs/architecture/VERIFICATION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./docs/architecture/benchmarks.md)
+- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペースマップ](./docs/architecture/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/architecture/VERIFICATION_MAP.md) | [切除履歴マップ](./docs/architecture/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./docs/architecture/benchmarks.md)
 - **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0900`)](./docs/specs/c_abi_spec.md)
 - **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)

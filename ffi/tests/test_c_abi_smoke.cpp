@@ -523,6 +523,10 @@ void test_spatial_kernel() {
     LMNK_CHECK((dec.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) != 0U);
     LMNK_CHECK((dec.decision_flags & LMNK_DECISION_FLAG_BYPASS_OK) != 0U);
     LMNK_CHECK((pulse.pulse_flags & LMNK_PULSE_FLAG_CALM_RETURN) != 0U);
+    for (size_t i = 0U; i < sizeof(pulse.reserved); ++i) {
+        LMNK_CHECK(pulse.reserved[i] == 0U);
+    }
+    LMNK_CHECK(dec.reserved[0] == 0U && dec.reserved[1] == 0U && dec.reserved[2] == 0U);
 
     // 1B. Strict reserved == 0 check rejects non-zero reserved bytes without mutating state.
     lmnk_kernel_step_params_t bad_res = params;
@@ -604,6 +608,7 @@ void test_state_banks() {
     tp.forbid_tags = 0U;
     LMNK_CHECK(lmnk_trace_bank_step(&tbank, &tp, &tr) == LMNK_OK);
     LMNK_CHECK(tr.found == 1U && tr.id == 10U && tr.emitted_q7 == 60U && tr.matched_bands == 2U);
+    LMNK_CHECK(tr.reserved[0] == 0U && tr.reserved[1] == 0U && tr.reserved[2] == 0U);
 
     // 2. BoundBank<3>
     lmnk_bound_bank_t bbank{};
@@ -628,6 +633,7 @@ void test_state_banks() {
     LMNK_CHECK(lmnk_bound_bank_observe(&bbank, &bp, &bsum) == LMNK_OK);
     LMNK_CHECK(bsum.any_wall_or_fault == 1U && bsum.bottleneck_axis == 1U &&
                bsum.permit_irreversible == 0U);
+    LMNK_CHECK(bsum.reserved[0] == 0U && bsum.reserved[1] == 0U && bsum.reserved[2] == 0U);
 
     // 3. HorizonMap<16>
     lmnk_horizon_map_t hmap{};
@@ -674,7 +680,7 @@ void test_state_banks() {
     LMNK_CHECK(hr.found == 1U && hr.born_epoch == 10U && hr.active_count == 0U &&
                hr.match_info.overlap_mask == 0x003CU &&
                hr.match_info.link_energy_q7 == hr.remaining_energy_q7 &&
-               hr.remaining_energy_q7 < 40U);
+               hr.remaining_energy_q7 < 40U && hr.reserved == 0U);
 }
 
 void test_container() {
@@ -699,7 +705,7 @@ void test_container() {
     size_t required = 0U;
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 0U, &required) ==
                LMNK_ERR_BUFFER_TOO_SMALL);
-    LMNK_CHECK(required >= 256U && (required % 64U) == 0U);
+    LMNK_CHECK(required == 256U);
 
     // NULL out_buf with non-zero out_capacity is still rejected with NULL_POINTER.
     LMNK_CHECK(lmnk_container_write(&wp, sections, 2U, nullptr, 64U, &required) ==
@@ -718,13 +724,16 @@ void test_container() {
     LMNK_CHECK(rep.section_count == 2U);
     LMNK_CHECK(rep.section_table_crc32 != 0U);
     LMNK_CHECK(rep.total_size == written);
+    for (size_t i = 0U; i < sizeof(rep.reserved); ++i) {
+        LMNK_CHECK(rep.reserved[i] == 0U);
+    }
 
     lmnk_container_section_view_t view{};
     view.struct_size = static_cast<uint32_t>(sizeof(view));
     LMNK_CHECK(lmnk_container_find_section(buf, written,
                                            static_cast<uint16_t>(LMNK_SECTION_BLAKE3_DIGEST),
                                            &view) == LMNK_OK);
-    LMNK_CHECK(view.payload_len == sizeof(payload_b3));
+    LMNK_CHECK(view.payload_len == sizeof(payload_b3) && view.reserved == 0U);
     LMNK_CHECK(std::memcmp(view.payload_ptr, payload_b3, sizeof(payload_b3)) == 0);
 
     // Absent section returns LMNK_ERR_NOT_FOUND.

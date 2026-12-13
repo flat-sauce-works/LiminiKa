@@ -492,22 +492,26 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         },
         LMNK_ERR_INVALID_ARGUMENT
     );
-    let mut bad_obs_res = params;
-    bad_obs_res.observations[0].reserved = 1;
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe {
-            lmnk_kernel_step(
-                &topo,
-                &policy,
-                &mut state,
-                &bad_obs_res,
-                &mut pulse,
-                &mut decision,
-            )
-        },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
+    for port_idx in [0usize, 15] {
+        for bad_val in [0x0001u16, 0x0100u16] {
+            let mut bad_obs_res = params;
+            bad_obs_res.observations[port_idx].reserved = bad_val;
+            assert_eq!(
+                // SAFETY: Valid aligned storage.
+                unsafe {
+                    lmnk_kernel_step(
+                        &topo,
+                        &policy,
+                        &mut state,
+                        &bad_obs_res,
+                        &mut pulse,
+                        &mut decision,
+                    )
+                },
+                LMNK_ERR_INVALID_ARGUMENT
+            );
+        }
+    }
     let mut bad_load_sp = params;
     bad_load_sp.load_sample_q15 = Q15_UNIT + 1;
     assert_eq!(
@@ -556,22 +560,24 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         },
         LMNK_ERR_INVALID_ARGUMENT
     );
-    let mut bad_state = state;
-    bad_state.reserved = [1, 0, 0, 0];
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe {
-            lmnk_kernel_step(
-                &topo,
-                &policy,
-                &mut bad_state,
-                &params,
-                &mut pulse,
-                &mut decision,
-            )
-        },
-        LMNK_ERR_INVALID_STATE
-    );
+    for idx in 0..4 {
+        let mut bad_state = state;
+        bad_state.reserved[idx] = 1;
+        assert_eq!(
+            // SAFETY: Valid aligned storage.
+            unsafe {
+                lmnk_kernel_step(
+                    &topo,
+                    &policy,
+                    &mut bad_state,
+                    &params,
+                    &mut pulse,
+                    &mut decision,
+                )
+            },
+            LMNK_ERR_INVALID_STATE
+        );
+    }
 }
 
 #[test]
@@ -816,15 +822,17 @@ fn category4_state_banks_error_matrix() {
         unsafe { lmnk_bound_bank_observe(&mut bbank, &bad_fault, &mut bsum) },
         LMNK_ERR_INVALID_ARGUMENT
     );
-    let mut bad_bbank = bbank;
-    bad_bbank.reserved[0] = 1;
-    let mut ok_obs = bparams;
-    ok_obs.op = LMNK_BOUND_OP_OBSERVE;
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe { lmnk_bound_bank_observe(&mut bad_bbank, &ok_obs, &mut bsum) },
-        LMNK_ERR_INVALID_STATE
-    );
+    for idx in 0..3 {
+        let mut bad_bbank = bbank;
+        bad_bbank.reserved[idx] = 1;
+        let mut ok_obs = bparams;
+        ok_obs.op = LMNK_BOUND_OP_OBSERVE;
+        assert_eq!(
+            // SAFETY: Valid aligned storage.
+            unsafe { lmnk_bound_bank_observe(&mut bad_bbank, &ok_obs, &mut bsum) },
+            LMNK_ERR_INVALID_STATE
+        );
+    }
 
     // ---- 3. HorizonMap ----
     let mut hmap = LmnkHorizonMap::default();
@@ -990,7 +998,56 @@ fn category5_container_exports_error_matrix() {
             lmnk_container_write(&wp, &sec, 1, ptr::null_mut(), 0, &mut written),
             LMNK_ERR_BUFFER_TOO_SMALL
         );
-        assert!(written >= 128 && written.is_multiple_of(64));
+        assert_eq!(written, 192);
+        // Size-query abnormal edge cases: NULL out_written, NULL sections w/ 0 vs > 0, > isize::MAX.
+        assert_eq!(
+            lmnk_container_write(&wp, &sec, 1, ptr::null_mut(), 0, ptr::null_mut()),
+            LMNK_ERR_NULL_POINTER
+        );
+        written = 0;
+        assert_eq!(
+            lmnk_container_write(&wp, ptr::null(), 0, ptr::null_mut(), 0, &mut written),
+            LMNK_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(written, 64);
+        assert_eq!(
+            lmnk_container_write(&wp, ptr::null(), 1, ptr::null_mut(), 0, &mut written),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_container_write(
+                &wp,
+                &sec,
+                1,
+                out_buf.0.as_mut_ptr(),
+                (isize::MAX as usize).saturating_add(1),
+                &mut written
+            ),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+        // Cumulative multi-section payloads exceeding MAX_CONTAINER_BYTES fail closed before slicing.
+        let half_plus = [
+            LmnkSectionInput {
+                payload_len: (MAX_CONTAINER_BYTES / 2) + 1,
+                ..sec
+            },
+            LmnkSectionInput {
+                payload_len: (MAX_CONTAINER_BYTES / 2) + 1,
+                kind: 0x0101,
+                ..sec
+            },
+        ];
+        assert_eq!(
+            lmnk_container_write(
+                &wp,
+                half_plus.as_ptr(),
+                half_plus.len(),
+                out_buf.0.as_mut_ptr(),
+                512,
+                &mut written
+            ),
+            LMNK_ERR_INVALID_ARGUMENT
+        );
         assert_eq!(
             lmnk_container_write(&wp, &sec, 1, out_buf.0.as_mut_ptr(), 512, ptr::null_mut()),
             LMNK_ERR_NULL_POINTER
@@ -1026,9 +1083,9 @@ fn category5_container_exports_error_matrix() {
             lmnk_container_write(&wp, &sec, 1, out_buf.0.as_mut_ptr(), 0, &mut written),
             LMNK_ERR_BUFFER_TOO_SMALL
         );
-        assert!(written >= 64);
+        assert_eq!(written, 192);
 
-        // section_count == 0 with sections == NULL is accepted cleanly.
+        // section_count == 0 with sections == NULL round-trips through lmnk_container_verify.
         let mut empty_written = 0usize;
         assert_eq!(
             lmnk_container_write(
@@ -1042,6 +1099,17 @@ fn category5_container_exports_error_matrix() {
             LMNK_OK
         );
         assert_eq!(empty_written, 64);
+        let mut empty_rep = LmnkContainerVerifyReport {
+            struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            lmnk_container_verify(out_buf.0.as_ptr(), empty_written, &mut empty_rep),
+            LMNK_OK
+        );
+        assert_eq!(empty_rep.section_count, 0);
+        assert_eq!(empty_rep.section_table_crc32, 0);
+        assert_eq!(empty_rep.reserved, [0; 10]);
     }
 
     // 2. lmnk_container_write: provenance-preserving +1 misalignments & aligned partial overlaps.
@@ -1167,15 +1235,17 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_STRUCT_SIZE
         );
     }
-    let mut bad_wp = wp;
-    bad_wp.reserved = 1;
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe {
-            lmnk_container_write(&bad_wp, &sec, 1, out_buf.0.as_mut_ptr(), 512, &mut written)
-        },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
+    for shift in [0u32, 8, 16, 24] {
+        let mut bad_wp = wp;
+        bad_wp.reserved = 1u32 << shift;
+        assert_eq!(
+            // SAFETY: Valid aligned storage.
+            unsafe {
+                lmnk_container_write(&bad_wp, &sec, 1, out_buf.0.as_mut_ptr(), 512, &mut written)
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
     let mut bad_flags_wp = wp;
     bad_flags_wp.container_flags = 1u32 << 31;
     assert_eq!(
@@ -1208,21 +1278,30 @@ fn category5_container_exports_error_matrix() {
         },
         LMNK_ERR_LOCAL_CONTAMINATION
     );
-    let bad_sec_res = LmnkSectionInput { reserved: 1, ..sec };
-    assert_eq!(
-        // SAFETY: Valid aligned storage.
-        unsafe {
-            lmnk_container_write(
-                &wp,
-                &bad_sec_res,
-                1,
-                out_buf.0.as_mut_ptr(),
-                512,
-                &mut written,
-            )
-        },
-        LMNK_ERR_INVALID_ARGUMENT
-    );
+    for shift in [0u32, 8, 16, 24] {
+        let secs_bad_second = [
+            sec,
+            LmnkSectionInput {
+                kind: 0x0101,
+                reserved: 1u32 << shift,
+                ..sec
+            },
+        ];
+        assert_eq!(
+            // SAFETY: Valid aligned storage.
+            unsafe {
+                lmnk_container_write(
+                    &wp,
+                    secs_bad_second.as_ptr(),
+                    secs_bad_second.len(),
+                    out_buf.0.as_mut_ptr(),
+                    512,
+                    &mut written,
+                )
+            },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
     let empty_payload_sec = LmnkSectionInput {
         payload_len: 0,
         ..sec
@@ -1533,6 +1612,32 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
     );
     assert_eq!(out_buf, out_buf_before);
     assert_eq!(written, 0x5555usize);
+
+    // 5B. lmnk_container_write BUFFER_TOO_SMALL (required - 1) leaves `out_buf` byte-exact intact.
+    let valid_wp = LmnkContainerWriteParams {
+        struct_size: size_of::<LmnkContainerWriteParams>() as u32,
+        container_flags: CONTAINER_FLAG_SNAPSHOT,
+        topology_crc32: 0x1234_5678,
+        reserved: 0,
+        timestamp_epoch_sec: 1,
+    };
+    let mut small_written = 0usize;
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers with capacity `191 == required - 1`.
+        unsafe {
+            lmnk_container_write(
+                &valid_wp,
+                &sec,
+                1,
+                out_buf.as_mut_ptr(),
+                191,
+                &mut small_written,
+            )
+        },
+        LMNK_ERR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(small_written, 192);
+    assert_eq!(out_buf, out_buf_before);
 
     // 6. lmnk_container_verify & lmnk_container_find_section: corrupted bytes leave outputs untouched.
     let garbage = [0xFFu8; 64];

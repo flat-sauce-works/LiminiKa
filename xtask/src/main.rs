@@ -43,6 +43,10 @@ struct CliArgs {
     hotspots: bool,
     mermaid_workspace: bool,
     verification_map: bool,
+    excision_map: bool,
+    why_locus: Option<String>,
+    audit_dead: bool,
+    with_rustc: bool,
     render_benchmarks: Option<(PathBuf, PathBuf)>,
     check_benchmarks: Option<(PathBuf, PathBuf)>,
     bench_id: Option<String>,
@@ -82,6 +86,11 @@ fn print_help() {
            --hotspots           Print active workspace production LOC & Git churn hotspots.\n\
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
            --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
+           --excision-map       Emit `EXCISION_MAP.md` from the Topological Excision Ledger.\n\
+           --why-locus <QUERY>  Reverse-lookup excised symbols, offsets, or files by locus/token.\n\
+           --audit-dead         Run non-blocking 3-bucket zero-consumer `pub` export audit\n\
+                                (combine with `--with-rustc` for compiler dead-code diagnostics).\n\
+           --with-rustc         Include `RUSTFLAGS=\"-W unreachable-pub -W dead-code\"` in `--audit-dead`.\n\
            --render-benchmarks <JSON> <MD>\n\
                                 Write-only splice of JSON benchmark results between matching\n\
                                 `AUTO_BENCH` sentinels in `<MD>` (preserves Boundary History).\n\
@@ -129,6 +138,15 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
             "--verification-map" => args.verification_map = true,
+            "--excision-map" => args.excision_map = true,
+            "--why-locus" => {
+                let Some(q) = it.next() else {
+                    return Err("missing query for `--why-locus`".to_string());
+                };
+                args.why_locus = Some(q);
+            }
+            "--audit-dead" => args.audit_dead = true,
+            "--with-rustc" => args.with_rustc = true,
             "--render-benchmarks" => {
                 let Some(json_p) = it.next() else {
                     return Err("missing `<JSON>` path for `--render-benchmarks`".to_string());
@@ -175,6 +193,9 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.hotspots
             || args.mermaid_workspace
             || args.verification_map
+            || args.excision_map
+            || args.why_locus.is_some()
+            || args.audit_dead
             || args.render_benchmarks.is_some()
             || args.check_benchmarks.is_some())
     {
@@ -382,6 +403,7 @@ fn main() -> ExitCode {
         let mut violations = gates::run_checks(&root);
         violations.extend(render::check_architecture_map_freshness(&root));
         violations.extend(render::check_verification_map_freshness(&root));
+        violations.extend(render::check_excision_map_freshness(&root));
         if !violations.is_empty() {
             println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
@@ -506,6 +528,42 @@ fn main() -> ExitCode {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
         }
+        printed_any = true;
+    }
+
+    if args.excision_map {
+        let rendered = render::render_excision_map_md(&root);
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "topological excision map",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if let Some(ref query) = args.why_locus {
+        if printed_any {
+            println!();
+        }
+        print!("{}", gates::query_why_locus(query));
+        printed_any = true;
+    }
+
+    if args.audit_dead {
+        if printed_any {
+            println!();
+        }
+        match gates::run_dead_audit(&root, args.with_rustc) {
+            Ok(report) => print!("{report}"),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
     }
 
     exit_code
@@ -562,7 +620,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
     }
 
     #[test]
-    fn parse_args_handles_v07_flags() {
+    fn parse_args_handles_cli_flags() {
         let def = parse_args(Vec::<String>::new()).unwrap();
         assert!(def.check);
         assert!(def.check_cpp.is_none());
@@ -645,6 +703,20 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         assert!(!cbench.check);
 
         assert!(parse_args(vec!["--check-crate".to_string()]).is_err());
+        assert!(parse_args(vec!["--why-locus".to_string()]).is_err());
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
+
+        let exc = parse_args(vec!["--excision-map".to_string()]).unwrap();
+        assert!(exc.excision_map && !exc.check);
+        let why = parse_args(vec![
+            "--why-locus".to_string(),
+            "PortObservation".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(why.why_locus.as_deref(), Some("PortObservation"));
+        assert!(!why.check);
+        let dead =
+            parse_args(vec!["--audit-dead".to_string(), "--with-rustc".to_string()]).unwrap();
+        assert!(dead.audit_dead && dead.with_rustc && !dead.check);
     }
 }

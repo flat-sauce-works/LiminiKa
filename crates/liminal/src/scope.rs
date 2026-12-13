@@ -321,9 +321,11 @@ mod tests {
         assert!(!ScopeFrame::new(1, 0b01, 0b010).blocks_write_egress(&restricts, &tags));
         assert!(scope.is_valid(0b111));
         assert!(!scope.is_valid(0b011));
-        let mut bad_scope = scope;
-        bad_scope.reserved = 1;
-        assert!(!bad_scope.is_valid(0b111));
+        for bad_val in [0x0001u16, 0x0100u16, 0xFFFFu16] {
+            let mut bad_scope = scope;
+            bad_scope.reserved = bad_val;
+            assert!(!bad_scope.is_valid(0b111));
+        }
     }
 
     #[test]
@@ -361,9 +363,11 @@ mod tests {
         bad_lac.lacuna_code = 4;
         assert_eq!(bad_lac.lacuna(), Lacuna::Undefined);
         assert!(bad_lac.is_fault());
-        let mut bad_res = obs;
-        bad_res.reserved = 1;
-        assert!(bad_res.is_fault());
+        for bad_val in [0x0001u16, 0x0100u16, 0xFFFFu16] {
+            let mut bad_res = obs;
+            bad_res.reserved = bad_val;
+            assert!(bad_res.is_fault());
+        }
         let mut bad_flag = obs;
         bad_flag.obs_flags |= 0x80;
         assert!(bad_flag.is_fault());
@@ -416,6 +420,21 @@ mod tests {
         assert_eq!(fault.lacuna(), Lacuna::Undefined);
         assert_eq!(fault.confidence_q7, 0);
         assert_eq!(fault.pressure_q15, Q15_UNIT);
+
+        // Non-zero BoundaryPulse::reserved byte at first, middle, or tail position fails closed.
+        for idx in [0usize, 7, 13] {
+            let mut bad_res_pulse = BoundaryPulse::zeroed();
+            bad_res_pulse.pulse_flags = PULSE_FLAG_OBSERVED;
+            bad_res_pulse.confidence_q7 = 64;
+            bad_res_pulse.reserved[idx] = 1;
+            let res_fault = PortObservation::from_cross_space_pulse(
+                &bad_res_pulse,
+                PolicyTag::NONE,
+                AgeEpochs::ZERO,
+            );
+            assert!(res_fault.is_fault());
+            assert_eq!(res_fault.lacuna(), Lacuna::Undefined);
+        }
 
         // `POLICY_TAG_LOCAL_ONLY` on a read port must block write egress even with `restrict_mask == 0`.
         let restricts = [0u8; MAX_PORTS];

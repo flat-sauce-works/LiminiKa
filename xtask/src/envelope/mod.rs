@@ -7,10 +7,13 @@
 //! dependencies on `gates/`, `render/`, or `scanner`). Downstream gates and write-only renderers
 //! read exclusively from this single boundary gateway.
 
+pub mod excisions;
 pub mod invariants;
 pub mod policy;
+pub mod wire;
 pub mod workspace;
 
+pub use self::excisions::{EXCISIONS, ExcisionRecord};
 pub use self::invariants::{
     CoverageState, INVARIANT_OBLIGATIONS, InvariantObligation, VerificationAnchor,
 };
@@ -37,9 +40,15 @@ pub use self::policy::{
     REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV,
     REQUIRED_WORKSPACE_RESOLVER, SLASH_HEADER_EXTS, UNIX_CHECK_TARGET,
 };
+pub use self::wire::{
+    C_ABI_HEADER_REL_PATH, C_ABI_SMOKE_TEST_REL_PATH, CALLER_OR_SPEC_ONLY_FLAGS,
+    MONITORED_FLAG_PREFIXES, MONITORED_WIRE_PODS, MonitoredWirePod, PodDirection,
+    WIRE_FLAG_LEDGER_FILES,
+};
 #[cfg(test)]
 pub use self::workspace::LLM_RUNTIME_ISOLATION;
 pub use self::workspace::{
-    ARCHITECTURE_MAP_REL_PATH, CrateRole, CrateSpec, EnvelopeProfile, RuntimeFeatureIsolation,
-    UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy, WORKSPACE_CRATES, WorkspaceTier,
+    ARCHITECTURE_MAP_REL_PATH, CrateRole, CrateSpec, EXCISION_MAP_REL_PATH, EnvelopeProfile,
+    RuntimeFeatureIsolation, UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy,
+    WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
 };

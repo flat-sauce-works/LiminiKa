@@ -303,7 +303,13 @@ mod tests {
         bad_multi_lane.active_lane_mask = 0b11;
         assert!(!bad_multi_lane.validate_invariants());
 
-        p.reserved[0] = 1;
-        assert!(!p.validate_invariants());
+        for idx in 0..PULSE_RESERVED_LEN {
+            let mut bad_res = BoundaryPulse::zeroed();
+            bad_res.reserved[idx] = 1;
+            assert!(
+                !bad_res.validate_invariants(),
+                "non-zero BoundaryPulse::reserved[{idx}] must fail closed"
+            );
+        }
     }
 }

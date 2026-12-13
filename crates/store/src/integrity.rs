@@ -124,7 +124,8 @@ impl fmt::Display for IntegrityTrustLevel {
     }
 }
 
-/// Caller-enforced verification policy for `v0.7` `LMNK` binary containers and `.lmnkp` packages.
+/// Caller-enforced verification policy for Container v3 (`0x0000_0900`) `LMNK` binary containers
+/// and `.lmnkp` packages.
 ///
 /// Regardless of policy, any present but corrupted, mismatched, malformed, conflicting, or
 /// standalone integrity payload fails closed.
@@ -1029,8 +1030,9 @@ pub fn seal_container_sections_with_hash(
     Ok(out)
 }
 
-/// Parses a `v0.7` `LMNK` binary container and verifies its SHA-256 (`0xFF01`) or BLAKE3
-/// (`0xFF03`) digest and algorithm-bound Ed25519 (`0xFF02`, `verify_strict`) signature fail-closed.
+/// Parses a Container v3 (`0x0000_0900`) `LMNK` binary container and verifies its SHA-256
+/// (`0xFF01`) or BLAKE3 (`0xFF03`) digest and algorithm-bound Ed25519 (`0xFF02`, `verify_strict`)
+/// signature fail-closed.
 ///
 /// # Errors
 /// Returns [`IntegrityError`] on container corruption, tampering, conflicting dual hash sections,

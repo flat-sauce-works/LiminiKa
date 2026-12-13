@@ -566,3 +566,9 @@ pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/architecture/ARCHITECTURE_MAP.
 
 /// Canonical path of the auto-generated verification envelope map checked for staleness.
 pub const VERIFICATION_MAP_REL_PATH: &str = "docs/architecture/VERIFICATION_MAP.md";
+
+/// Canonical path of the auto-generated topological excision map checked for staleness.
+pub const EXCISION_MAP_REL_PATH: &str = "docs/architecture/EXCISION_MAP.md";
+
+/// Canonical `Lv.0` wire-protocol constants SSOT read by map renderers for ABI version display.
+pub const WIRE_SSOT_REL_PATH: &str = "crates/liminal/src/invariants.rs";

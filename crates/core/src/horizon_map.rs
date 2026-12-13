@@ -749,5 +749,32 @@ mod tests {
         assert_eq!(offset_of!(RetentionVessel, born_epoch), 4);
         assert_eq!(offset_of!(HorizonEntry, face), 0);
         assert_eq!(offset_of!(HorizonEntry, vessel), 20);
+
+        // Every reserved byte (0..3) on empty and occupied HorizonSlot must fail validation.
+        for idx in 0..crate::invariants::HORIZON_SLOT_RESERVED_LEN {
+            let mut empty_bad = HorizonSlot::default();
+            empty_bad.reserved[idx] = 1;
+            assert!(!horizon_slots_validate(&[empty_bad]));
+            let mut occ_bad = HorizonSlot {
+                face: CutFaceRaw {
+                    channel_id: 1,
+                    polarity: liminika_kernel::SEAM_POLARITY_PREDICTED,
+                    depth: 1,
+                    shape: liminika_kernel::CutShape::new(0b1111, 0, 2).unwrap(),
+                    policy_tag: liminika_liminal::PolicyTag::NONE,
+                    restrict_mask: 0,
+                    energy_q7: 40,
+                    temporal_kind: 0,
+                    source_sig: 0x1122_3344,
+                },
+                trace: EnergyTrace::new(40, 0),
+                born_epoch: 1,
+                occupied: 1,
+                reserved: [0; crate::invariants::HORIZON_SLOT_RESERVED_LEN],
+            };
+            assert!(horizon_slots_validate(&[occ_bad]));
+            occ_bad.reserved[idx] = 1;
+            assert!(!horizon_slots_validate(&[occ_bad]));
+        }
     }
 }

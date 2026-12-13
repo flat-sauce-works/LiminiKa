@@ -25,9 +25,6 @@ pub const MAX_AUX_SEAMS: usize = 4;
 /// Fixed stack capacity of [`crate::seam::CutPool`] (`MAX_PORTS + MAX_AUX_SEAMS = 20`).
 pub const MAX_SEAMS: usize = MAX_PORTS + MAX_AUX_SEAMS;
 
-/// Fixed stack capacity of recorded seam links resolved in one turn (`32`).
-pub const MAX_SEAM_LINKS: usize = 32;
-
 /// Reserved synthetic domain identifier for an emitted residual energy trace (`0x00FF`).
 pub const RESIDUAL_DOMAIN_ID: u16 = 0x00FF;
 
@@ -42,9 +39,6 @@ pub const SIG_BAND_BITS: u32 = 8;
 
 /// Total bit width of a 32-bit `locality_sig` (`4 * 8 = 32` bits).
 pub const LOCALITY_SIG_BITS: usize = 32;
-
-/// Minimum simultaneous `Timeless` projections required to observe `InterTimeless` mismatch (`2`).
-pub const MIN_INTER_TIMELESS_COUNT: u32 = 2;
 
 /// Exact observation count for the O(1) pairwise weighted-majority signature short-circuit (`2`).
 pub const PAIR_OBSERVATION_COUNT: u8 = 2;

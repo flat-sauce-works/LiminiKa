@@ -126,8 +126,8 @@ const fn align_up_64(value: usize) -> Option<usize> {
     }
 }
 
-/// Returns `true` iff `kind` obeys the `v0.7` section namespace contract:
-/// - `0x0000..=0x00FF`: strict canonical `v0.7` core section IDs (`1..=6`) only
+/// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0900`) section namespace contract:
+/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1..=6`) only
 /// - `0x0100..=0xFEFF`: open custom host namespace
 /// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
 #[inline(always)]
@@ -341,7 +341,7 @@ pub fn encode_container(
     out_buf: &mut [u8],
 ) -> Result<usize, ContainerError> {
     let total_len = required_container_len(sections)?;
-    encode_container_with_len(
+    encode_container_inner(
         container_flags,
         topology_crc32,
         timestamp_epoch_sec,
@@ -352,16 +352,47 @@ pub fn encode_container(
 }
 
 /// Encodes `sections` into `out_buf` using a caller-computed `total_len` from
-/// [`required_container_len`], avoiding redundant length scans and full-buffer double zeroing
-/// (`0 alloc`, `0 unsafe`).
+/// [`required_container_len`], validating sections and exact `total_len` fail-closed before
+/// mutating `out_buf` (`0 alloc`, `0 unsafe`).
 ///
 /// # Errors
 /// Returns [`ContainerError::LocalContamination`] if `CONTAINER_FLAG_LOCAL` and
 /// `CONTAINER_FLAG_PORTABLE_PACKAGE` are set together, [`ContainerError::InvalidArgument`] for
-/// invalid flags or mismatched `total_len`, or [`ContainerError::BufferTooSmall`] if `out_buf` is
-/// shorter than `total_len`.
+/// invalid flags, invalid/duplicate/empty sections, or mismatched `total_len`, or
+/// [`ContainerError::BufferTooSmall`] if `out_buf` is shorter than `total_len`.
 #[inline]
 pub fn encode_container_with_len(
+    container_flags: u32,
+    topology_crc32: u32,
+    timestamp_epoch_sec: u64,
+    sections: &[SectionInput<'_>],
+    total_len: usize,
+    out_buf: &mut [u8],
+) -> Result<usize, ContainerError> {
+    if (container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {
+        return Err(ContainerError::InvalidArgument);
+    }
+    let is_local = (container_flags & CONTAINER_FLAG_LOCAL) != 0;
+    let is_portable = (container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0;
+    if is_local && is_portable {
+        return Err(ContainerError::LocalContamination);
+    }
+    let exact_len = required_container_len(sections)?;
+    if exact_len != total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
+    encode_container_inner(
+        container_flags,
+        topology_crc32,
+        timestamp_epoch_sec,
+        sections,
+        total_len,
+        out_buf,
+    )
+}
+
+#[inline]
+fn encode_container_inner(
     container_flags: u32,
     topology_crc32: u32,
     timestamp_epoch_sec: u64,
