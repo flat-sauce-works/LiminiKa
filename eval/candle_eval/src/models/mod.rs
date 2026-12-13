@@ -5,8 +5,10 @@
 //! support, chunked prefill (`PREFILL_CHUNK = 512`), configurable `F16`/`F32` KV cache, and
 //! empirical prefill/KV parity verification (`#![forbid(unsafe_code)]`).
 
-/// `Ministral-3-3B-Instruct-2512` on-the-fly `Q4_K` backend.
+/// `Ministral-3` engine (3B on-the-fly `Q4_K`; dynamic `Mistral3Spec`).
 pub mod ministral;
+/// Dynamic metadata-driven `mistral3` GGUF loader (`Ministral-3-8B` / `Ministral-3-14B`).
+pub mod mistral3_gguf;
 /// `Phi-4-mini-instruct` GGUF (`Q4_K_M`) backend.
 pub mod phi4;
 
@@ -18,7 +20,7 @@ use candle_core::{DType, Device, Result as CResult, Tensor};
 use liminika_core::ComposedVector64;
 use liminika_llm::{
     BakeConfig, PrebakeArtifact, PrebakeFingerprint, RopeGeometry, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad,
+    active_layers_mask, bake_from_probes_with_layer_mask, composed_vector_phase_deltas_rad,
     default_startup_prior_probes,
 };
 use tokenizers::Tokenizer;
@@ -113,6 +115,62 @@ impl ModelConfig {
     }
 }
 
+/// RoPE pair layout of llama.cpp-converted `mistral3` GGUF `Q`/`K` rows. Verified empirically per
+/// load by [`mistral3_gguf::Mistral3Gguf::detect_rope_layout`] (next-token NLL of a fixed
+/// sentence); this constant is only the static default used for geometry fingerprints.
+pub const GGUF_ROPE_LAYOUT: liminika_llm::RopeLayout = liminika_llm::RopeLayout::Interleaved;
+
+/// Result of [`load_mistral3_gguf_engine`]: engine, tokenizer, GGUF path, header summary, and the
+/// empirical RoPE layout probe `(layout, nll_half_split, nll_interleaved)`.
+pub type Mistral3GgufLoad = (
+    ministral::Ministral3Q4K,
+    Tokenizer,
+    PathBuf,
+    mistral3_gguf::Mistral3Gguf,
+    (liminika_llm::RopeLayout, f64, f64),
+);
+
+/// Loads an official `Ministral-3` GGUF (`Ministral14b` / `Ministral8b`) onto `dev`, selects the
+/// RoPE pair layout by next-token NLL, and runs a 1-token warmup.
+///
+/// # Errors
+/// Returns an error if `kind` is not GGUF-backed, files are missing, or loading/inference fails.
+pub fn load_mistral3_gguf_engine(
+    kind: ModelKind,
+    repo_root: &Path,
+    dev: &Device,
+    config: ModelConfig,
+) -> Result<Mistral3GgufLoad, Box<dyn std::error::Error>> {
+    let (dir, file) = match kind {
+        ModelKind::Ministral14b => (
+            "models/Ministral-3-14B-Instruct-2512-GGUF",
+            "Ministral-3-14B-Instruct-2512-Q4_K_M.gguf",
+        ),
+        ModelKind::Ministral8b => (
+            "models/Ministral-3-8B-Instruct-2512-GGUF",
+            "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+        ),
+        other => return Err(format!("{} is not a GGUF-backed kind", other.slug()).into()),
+    };
+    let gguf_path = repo_root.join(dir).join(file);
+    let tok_path = repo_root.join(dir).join("tokenizer.json");
+    let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer load: {e}"))?;
+    let (mut model, header) =
+        mistral3_gguf::Mistral3Gguf::load(&gguf_path, dev, config, GGUF_ROPE_LAYOUT)?;
+    let mut probe_ids = vec![ministral::BOS_ID];
+    let enc = tokenizer
+        .encode(
+            "The quick brown fox jumps over the lazy dog. Paris is the capital of France.",
+            false,
+        )
+        .map_err(|e| format!("tokenize rope probe: {e}"))?;
+    probe_ids.extend_from_slice(enc.get_ids());
+    let rope_probe = mistral3_gguf::Mistral3Gguf::detect_rope_layout(&mut model, &probe_ids)?;
+    let _ = model.forward_step(&[ministral::BOS_ID], 0, None, 0)?;
+    model.clear_kv_cache();
+    Ok((model, tokenizer, gguf_path, header, rope_probe))
+}
+
 /// Supported real-GPU LLM backends (concrete enum; zero blanket traits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
@@ -120,6 +178,10 @@ pub enum ModelKind {
     Phi4,
     /// `Ministral-3-3B-Instruct-2512` (safe on-the-fly `Q4_K`, 26 layers, 32 Q heads, YaRN).
     Ministral,
+    /// `Ministral-3-14B-Instruct-2512` official GGUF `Q4_K_M` (40 layers, `rope_theta = 1e9`).
+    Ministral14b,
+    /// `Ministral-3-8B-Instruct-2512` official GGUF `Q4_K_M` (34 layers; 14B fallback).
+    Ministral8b,
 }
 
 impl ModelKind {
@@ -128,7 +190,9 @@ impl ModelKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "phi4" | "phi-4" | "phi4-mini" => Some(Self::Phi4),
-            "ministral" | "ministral3" | "ministral-3-3b" => Some(Self::Ministral),
+            "ministral" | "ministral3" | "ministral-3-3b" | "ministral3b" => Some(Self::Ministral),
+            "ministral14b" | "ministral-3-14b" | "ministral-14b" => Some(Self::Ministral14b),
+            "ministral8b" | "ministral-3-8b" | "ministral-8b" => Some(Self::Ministral8b),
             _ => None,
         }
     }
@@ -139,6 +203,8 @@ impl ModelKind {
         match self {
             Self::Phi4 => "phi4",
             Self::Ministral => "ministral",
+            Self::Ministral14b => "ministral14b",
+            Self::Ministral8b => "ministral8b",
         }
     }
 
@@ -148,6 +214,32 @@ impl ModelKind {
         match self {
             Self::Phi4 => "Phi-4-mini Q4_K_M",
             Self::Ministral => "Ministral-3-3B Q4_K",
+            Self::Ministral14b => "Ministral-3-14B Q4_K_M",
+            Self::Ministral8b => "Ministral-3-8B Q4_K_M",
+        }
+    }
+
+    /// Static default architecture for GGUF-backed Ministral kinds (`None` for other kinds).
+    #[must_use]
+    pub const fn gguf_default_spec(self) -> Option<ministral::Mistral3Spec> {
+        let base = ministral::Mistral3Spec::ministral_3b();
+        match self {
+            Self::Ministral14b => Some(ministral::Mistral3Spec {
+                num_layers: 40,
+                hidden_size: 5_120,
+                intermediate_size: 16_384,
+                rope_theta: 1.0e9,
+                rope_layout: GGUF_ROPE_LAYOUT,
+                ..base
+            }),
+            Self::Ministral8b => Some(ministral::Mistral3Spec {
+                num_layers: 34,
+                hidden_size: 4_096,
+                intermediate_size: 14_336,
+                rope_layout: GGUF_ROPE_LAYOUT,
+                ..base
+            }),
+            Self::Phi4 | Self::Ministral => None,
         }
     }
 
@@ -157,6 +249,10 @@ impl ModelKind {
         match self {
             Self::Phi4 => phi4::phi4_geometry(),
             Self::Ministral => ministral::ministral3_geometry(),
+            Self::Ministral14b | Self::Ministral8b => match self.gguf_default_spec() {
+                Some(spec) => spec.geometry(),
+                None => ministral::ministral3_geometry(),
+            },
         }
     }
 }
@@ -223,7 +319,10 @@ pub struct PrefillParityReport {
     pub f32_vs_f16_full_seq_matches: usize,
 }
 
-/// Concrete live CUDA/CPU model wrapper unifying `Phi-4-mini Q4_K_M` and `Ministral-3-3B Q4_K`.
+/// Per-layer mean-pooled pre-RoPE query activations `[(layer, [num_heads * head_dim])]`.
+pub type LayerProbesResult = Result<Vec<(usize, Vec<f32>)>, Box<dyn std::error::Error>>;
+
+/// Concrete live CUDA/CPU model wrapper unifying `Phi-4-mini` and `Ministral-3` backends.
 pub enum LiveBackend {
     /// `Phi-4-mini-instruct` GGUF (`Q4_K_M`).
     Phi4 {
@@ -246,6 +345,23 @@ pub enum LiveBackend {
         model_dir: PathBuf,
         /// Default `.lmnkc` prebake cache path.
         default_cache_path: PathBuf,
+    },
+    /// Official `mistral3` GGUF (`Ministral-3-14B` / `Ministral-3-8B`, `Q4_K_M`).
+    Mistral3Gguf {
+        /// Which GGUF-backed kind was loaded.
+        kind: ModelKind,
+        /// Loaded engine (dynamic architecture).
+        model: ministral::Ministral3Q4K,
+        /// Hugging Face tokenizer.
+        tokenizer: Tokenizer,
+        /// GGUF weight file path.
+        gguf_path: PathBuf,
+        /// Default `.lmnkc` prebake cache path.
+        default_cache_path: PathBuf,
+        /// Parsed GGUF header summary.
+        header: Box<mistral3_gguf::Mistral3Gguf>,
+        /// Empirical RoPE layout probe `(layout, nll_half_split, nll_interleaved)`.
+        rope_probe: (liminika_llm::RopeLayout, f64, f64),
     },
 }
 
@@ -303,6 +419,20 @@ impl LiveBackend {
                     default_cache_path: repo_root.join("target/prebake_ministral3.lmnkc"),
                 })
             }
+            ModelKind::Ministral14b | ModelKind::Ministral8b => {
+                let (model, tokenizer, gguf_path, header, rope_probe) =
+                    load_mistral3_gguf_engine(kind, repo_root, &dev, config)?;
+                Ok(Self::Mistral3Gguf {
+                    kind,
+                    model,
+                    tokenizer,
+                    gguf_path,
+                    default_cache_path: repo_root
+                        .join(format!("target/prebake_{}.lmnkc", kind.slug())),
+                    header: Box::new(header),
+                    rope_probe,
+                })
+            }
         }
     }
 
@@ -312,6 +442,7 @@ impl LiveBackend {
         match self {
             Self::Phi4 { .. } => ModelKind::Phi4,
             Self::Ministral { .. } => ModelKind::Ministral,
+            Self::Mistral3Gguf { kind, .. } => *kind,
         }
     }
 
@@ -320,7 +451,7 @@ impl LiveBackend {
     pub const fn config(&self) -> ModelConfig {
         match self {
             Self::Phi4 { model, .. } => model.config(),
-            Self::Ministral { model, .. } => model.config(),
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => model.config(),
         }
     }
 
@@ -328,7 +459,9 @@ impl LiveBackend {
     pub fn set_kv_dtype(&mut self, kv_dtype: KvDType) {
         match self {
             Self::Phi4 { model, .. } => model.set_kv_dtype(kv_dtype),
-            Self::Ministral { model, .. } => model.set_kv_dtype(kv_dtype),
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => {
+                model.set_kv_dtype(kv_dtype);
+            }
         }
     }
 
@@ -336,21 +469,28 @@ impl LiveBackend {
     pub fn set_prefill_chunk(&mut self, chunk: usize) {
         match self {
             Self::Phi4 { model, .. } => model.set_prefill_chunk(chunk),
-            Self::Ministral { model, .. } => model.set_prefill_chunk(chunk),
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => {
+                model.set_prefill_chunk(chunk);
+            }
         }
     }
 
     /// Returns the RoPE geometry of the active model.
     #[must_use]
     pub const fn geometry(&self) -> RopeGeometry {
-        self.kind().geometry()
+        match self {
+            Self::Mistral3Gguf { model, .. } => model.spec().geometry(),
+            _ => self.kind().geometry(),
+        }
     }
 
     /// Borrows the active tokenizer.
     #[must_use]
     pub fn tokenizer(&self) -> &Tokenizer {
         match self {
-            Self::Phi4 { tokenizer, .. } | Self::Ministral { tokenizer, .. } => tokenizer,
+            Self::Phi4 { tokenizer, .. }
+            | Self::Ministral { tokenizer, .. }
+            | Self::Mistral3Gguf { tokenizer, .. } => tokenizer,
         }
     }
 
@@ -370,7 +510,9 @@ impl LiveBackend {
     pub fn clear_kv_cache(&mut self) {
         match self {
             Self::Phi4 { model, .. } => model.clear_kv_cache(),
-            Self::Ministral { model, .. } => model.clear_kv_cache(),
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => {
+                model.clear_kv_cache();
+            }
         }
     }
 
@@ -379,7 +521,7 @@ impl LiveBackend {
     pub fn kv_len(&self) -> usize {
         match self {
             Self::Phi4 { model, .. } => model.kv_len(),
-            Self::Ministral { model, .. } => model.kv_len(),
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => model.kv_len(),
         }
     }
 
@@ -388,7 +530,9 @@ impl LiveBackend {
     pub fn format_chat(&self, system: Option<&str>, user: &str) -> String {
         match self {
             Self::Phi4 { .. } => phi4::format_phi4_chat(system, user),
-            Self::Ministral { .. } => ministral::format_ministral_chat(system, user),
+            Self::Ministral { .. } | Self::Mistral3Gguf { .. } => {
+                ministral::format_ministral_chat(system, user)
+            }
         }
     }
 
@@ -397,7 +541,9 @@ impl LiveBackend {
     pub fn format_followup(&self, user: &str) -> String {
         match self {
             Self::Phi4 { .. } => phi4::format_phi4_followup(user),
-            Self::Ministral { .. } => ministral::format_ministral_followup(user),
+            Self::Ministral { .. } | Self::Mistral3Gguf { .. } => {
+                ministral::format_ministral_followup(user)
+            }
         }
     }
 
@@ -407,7 +553,9 @@ impl LiveBackend {
     /// Returns an error if model files cannot be read.
     pub fn model_file_hash(&self) -> Result<u64, Box<dyn std::error::Error>> {
         match self {
-            Self::Phi4 { gguf_path, .. } => compute_single_file_hash(gguf_path),
+            Self::Phi4 { gguf_path, .. } | Self::Mistral3Gguf { gguf_path, .. } => {
+                compute_single_file_hash(gguf_path)
+            }
             Self::Ministral { model_dir, .. } => compute_ministral_dir_hash(model_dir),
         }
     }
@@ -426,6 +574,9 @@ impl LiveBackend {
                 model, tokenizer, ..
             } => phi4::extract_prompt_macro_and_micro(model, tokenizer, prompt, layer_mask),
             Self::Ministral {
+                model, tokenizer, ..
+            }
+            | Self::Mistral3Gguf {
                 model, tokenizer, ..
             } => ministral::extract_prompt_macro_and_micro(model, tokenizer, prompt, layer_mask),
         }
@@ -446,6 +597,9 @@ impl LiveBackend {
             } => phi4::extract_pooled_prompt(model, tokenizer, prompt, layer_mask),
             Self::Ministral {
                 model, tokenizer, ..
+            }
+            | Self::Mistral3Gguf {
+                model, tokenizer, ..
             } => {
                 let chat = ministral::format_ministral_chat(None, prompt);
                 let enc = tokenizer
@@ -455,7 +609,7 @@ impl LiveBackend {
                 Ok(mean_pool_layers_dim(
                     &captured,
                     layer_mask,
-                    ministral::NUM_HEADS * ministral::ROTARY_DIM,
+                    model.spec().q_dim(),
                 ))
             }
         }
@@ -469,6 +623,49 @@ impl LiveBackend {
         &self,
         rebuild: bool,
     ) -> Result<(PrebakeArtifact, PrebakeFingerprint, bool), Box<dyn std::error::Error>> {
+        self.load_or_bake_prebake_with_mask(rebuild, None)
+    }
+
+    /// Extracts per-layer mean-pooled pre-RoPE query activations `[(layer, [num_heads*head_dim])]`
+    /// for every layer in `layer_mask` (`F32`, chat-formatted prompt, no steering).
+    ///
+    /// # Errors
+    /// Returns an error on tokenization or probing failure.
+    pub fn probe_per_layer(&self, prompt: &str, layer_mask: u64) -> LayerProbesResult {
+        let chat = self.format_chat(None, prompt);
+        let enc = self
+            .tokenizer()
+            .encode(chat, false)
+            .map_err(|e| format!("encode prompt: {e}"))?;
+        Ok(match self {
+            Self::Phi4 { model, .. } => model.probe_pre_rope_q(enc.get_ids(), layer_mask)?,
+            Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => {
+                model.probe_pre_rope_q(enc.get_ids(), layer_mask)?
+            }
+        })
+    }
+
+    /// Number of transformer layers of the active model.
+    #[must_use]
+    pub const fn num_layers(&self) -> usize {
+        match self {
+            Self::Phi4 { .. } => phi4::NUM_LAYERS,
+            Self::Ministral { .. } => ministral::NUM_LAYERS,
+            Self::Mistral3Gguf { model, .. } => model.spec().num_layers,
+        }
+    }
+
+    /// Like [`Self::load_or_bake_prebake`] but optionally forces the steering layer bitmask
+    /// (`Some(mask)`). A forced mask always bakes fresh in memory and never reads or overwrites
+    /// the default on-disk `.lmnkc` cache (the cache fingerprint does not encode the mask).
+    ///
+    /// # Errors
+    /// Returns an error if probing, baking, encoding, or writing cache files fails.
+    pub fn load_or_bake_prebake_with_mask(
+        &self,
+        rebuild: bool,
+        layer_mask_override: Option<u64>,
+    ) -> Result<(PrebakeArtifact, PrebakeFingerprint, bool), Box<dyn std::error::Error>> {
         let probes = default_startup_prior_probes();
         let geom = self.geometry();
         let model_hash = self.model_file_hash()?;
@@ -479,10 +676,14 @@ impl LiveBackend {
             }
             | Self::Ministral {
                 default_cache_path, ..
+            }
+            | Self::Mistral3Gguf {
+                default_cache_path, ..
             } => default_cache_path,
         };
 
         if !rebuild
+            && layer_mask_override.is_none()
             && cache_path.exists()
             && let Ok(bytes) = fs::read(cache_path)
             && let Ok(art) = PrebakeArtifact::decode(&bytes, &expected_fp)
@@ -493,8 +694,15 @@ impl LiveBackend {
         let (num_layers, skip_low) = match self {
             Self::Phi4 { .. } => (phi4::NUM_LAYERS, 10usize),
             Self::Ministral { .. } => (ministral::NUM_LAYERS, 8usize),
+            Self::Mistral3Gguf { model, .. } => {
+                let nl = model.spec().num_layers;
+                (nl, (nl * 3).div_ceil(10))
+            }
         };
-        let cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        let mut cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        if let Some(forced) = layer_mask_override {
+            cka_mask |= forced & active_layers_mask(num_layers);
+        }
         let mut per_layer: Vec<Vec<Vec<f32>>> = (0..num_layers)
             .map(|_| Vec::with_capacity(probes.len()))
             .collect();
@@ -507,14 +715,16 @@ impl LiveBackend {
                 .map_err(|e| format!("encode startup probe: {e}"))?;
             let captured = match self {
                 Self::Phi4 { model, .. } => model.probe_pre_rope_q(enc.get_ids(), cka_mask)?,
-                Self::Ministral { model, .. } => model.probe_pre_rope_q(enc.get_ids(), cka_mask)?,
+                Self::Ministral { model, .. } | Self::Mistral3Gguf { model, .. } => {
+                    model.probe_pre_rope_q(enc.get_ids(), cka_mask)?
+                }
             };
             for (layer_idx, vec) in captured {
                 per_layer[layer_idx].push(vec);
             }
         }
 
-        let art = bake_from_probes(
+        let art = bake_from_probes_with_layer_mask(
             &per_layer,
             &probes,
             expected_fp,
@@ -526,8 +736,12 @@ impl LiveBackend {
                 sig_policy: SigMatchPolicy::HAMMING_32,
                 simhash_mode: SimHashMode::AlignedRademacher,
             },
+            layer_mask_override,
         )
         .ok_or("failed to bake real-GPU PrebakeArtifact")?;
+        if layer_mask_override.is_some() {
+            return Ok((art, expected_fp, false));
+        }
         let encoded = art.encode()?;
         if let Some(parent) = cache_path.parent() {
             fs::create_dir_all(parent)?;
@@ -584,6 +798,9 @@ impl LiveBackend {
                 })
             }
             Self::Ministral {
+                model, tokenizer, ..
+            }
+            | Self::Mistral3Gguf {
                 model, tokenizer, ..
             } => {
                 let (steer, mask) = match (steering_vector, prebake) {

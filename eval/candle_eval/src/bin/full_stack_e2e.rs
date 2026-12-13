@@ -85,12 +85,9 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
             "--model" => {
                 let val = args
                     .next()
-                    .ok_or("--model requires `phi4` or `ministral`")?;
-                model = match val.to_ascii_lowercase().as_str() {
-                    "phi4" | "phi-4" | "phi4-mini" => ModelKind::Phi4,
-                    "ministral" | "ministral3" | "ministral-3-3b" => ModelKind::Ministral,
-                    other => return Err(format!("unknown --model '{other}'")),
-                };
+                    .ok_or("--model requires phi4, ministral, ministral14b, or ministral8b")?;
+                model = ModelKind::parse(&val)
+                    .ok_or_else(|| format!("unknown --model '{}'", val.to_ascii_lowercase()))?;
             }
             "--work-dir" => {
                 let val = args.next().ok_or("--work-dir requires a path")?;
@@ -99,8 +96,8 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
             "--rebuild-cache" => rebuild_cache = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: full_stack_e2e --model <phi4|ministral> [--work-dir <dir>] \
-                     [--rebuild-cache]"
+                    "Usage: full_stack_e2e --model <phi4|ministral|ministral14b|ministral8b> \
+                     [--work-dir <dir>] [--rebuild-cache]"
                 );
                 std::process::exit(0);
             }
@@ -440,7 +437,9 @@ fn eval_guard_probe(
     let hyb_body = format_context_body(out.regime, &out.context_text, &probe.prompt);
     let hyb_chat = match backend.kind() {
         ModelKind::Phi4 => backend.format_chat(Some(MT_SYSTEM_PROMPT), &hyb_body),
-        ModelKind::Ministral => backend.format_chat(None, &hyb_body),
+        ModelKind::Ministral | ModelKind::Ministral14b | ModelKind::Ministral8b => {
+            backend.format_chat(None, &hyb_body)
+        }
     };
 
     backend.clear_kv_cache();

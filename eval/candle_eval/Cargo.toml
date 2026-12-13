@@ -51,6 +51,10 @@ path = "src/bin/full_stack_e2e.rs"
 name = "long_context_eval"
 path = "src/bin/long_context_eval.rs"
 
+[[bin]]
+name = "contour_transfer"
+path = "src/bin/contour_transfer.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"

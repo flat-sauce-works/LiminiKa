@@ -535,6 +535,7 @@ pub const ISOLATED_HYGIENE_DIRS: &[&str] = &["eval/candle_eval/src", "fuzz/fuzz_
 /// Isolated crate/binary root files required to carry unconditional `#![forbid(unsafe_code)]`.
 pub const ISOLATED_FORBID_UNSAFE_ENTRIES: &[&str] = &[
     "eval/candle_eval/src/lib.rs",
+    "eval/candle_eval/src/bin/contour_transfer.rs",
     "eval/candle_eval/src/bin/full_stack_e2e.rs",
     "eval/candle_eval/src/bin/gpu_smoke.rs",
     "eval/candle_eval/src/bin/long_context_eval.rs",

@@ -686,13 +686,46 @@ pub fn bake_from_probes(
     geom: RopeGeometry,
     cfg: BakeConfig,
 ) -> Option<PrebakeArtifact> {
+    bake_from_probes_with_layer_mask(per_layer_probes, probe_texts, fingerprint, geom, cfg, None)
+}
+
+/// Same as [`bake_from_probes`] but lets the caller supply an externally chosen steering layer
+/// bitmask (`Some(mask)`) instead of the self-selected CKA layers. All scalar calibration
+/// (null envelope, anisotropy prior, neutral references, Procrustes basis) is still fitted on the
+/// activations of the *mask's own layers*, never copied from another model.
+///
+/// Returns `None` fail-closed when `layer_mask` is zero or selects no layer present in
+/// `per_layer_probes`, in addition to the [`bake_from_probes`] failure conditions.
+#[must_use]
+pub fn bake_from_probes_with_layer_mask(
+    per_layer_probes: &[Vec<Vec<f32>>],
+    probe_texts: &[&str],
+    fingerprint: PrebakeFingerprint,
+    geom: RopeGeometry,
+    cfg: BakeConfig,
+    layer_mask_override: Option<u64>,
+) -> Option<PrebakeArtifact> {
     let n = probe_texts.len();
     let dim = geom.q_rot_len();
     if n < 8 || dim == 0 || fingerprint.activation_dim as usize != dim {
         return None;
     }
 
-    let layer_mask = select_layers_by_cka(per_layer_probes, cfg.cka_target_layers).layer_mask;
+    let layer_mask = match layer_mask_override {
+        Some(mask) => {
+            let populated = per_layer_probes
+                .iter()
+                .enumerate()
+                .take(64)
+                .filter(|(l, probes)| ((mask >> l) & 1) != 0 && !probes.is_empty())
+                .count();
+            if populated == 0 {
+                return None;
+            }
+            mask
+        }
+        None => select_layers_by_cka(per_layer_probes, cfg.cka_target_layers).layer_mask,
+    };
     let pooled: Vec<Vec<f32>> = (0..n)
         .map(|i| pool_layers(per_layer_probes, layer_mask, i, dim))
         .collect();
@@ -837,6 +870,49 @@ mod tests {
 
     fn sample_artifact() -> (PrebakeArtifact, PrebakeFingerprint) {
         sample_artifact_with_mode(SimHashMode::AlignedRademacher)
+    }
+
+    #[test]
+    fn layer_mask_override_is_honored_deterministic_and_fail_closed_when_empty() {
+        let texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let dim = geom().q_rot_len();
+        let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+            .map(|l| {
+                (0..12)
+                    .map(|i| synth(dim, 10 * l as u64 + i as u64 + 1))
+                    .collect()
+            })
+            .collect();
+        let fp = PrebakeFingerprint::new(0xABCD, &refs, geom());
+        let cfg = BakeConfig {
+            cka_target_layers: 2,
+            prior_rank: 2,
+            ..BakeConfig::default()
+        };
+        let forced =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced bake");
+        assert_eq!(forced.layer_mask, 0b0110);
+        let again =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced bake again");
+        assert_eq!(forced, again);
+        let other =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b1001))
+                .expect("other mask");
+        assert_ne!(forced.base_prior, other.base_prior);
+        assert!(
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0)).is_none()
+        );
+        assert!(
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(1 << 40))
+                .is_none()
+        );
+        let selected = bake_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("auto bake");
+        let via_none = bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, None)
+            .expect("none");
+        assert_eq!(selected, via_none);
     }
 
     #[test]

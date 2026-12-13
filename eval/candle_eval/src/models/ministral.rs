@@ -54,13 +54,141 @@ pub const EOS_ID: u32 = 2;
 /// Immutable `Ministral-3-3B` RoPE geometry shared by CPU reference and GPU kernels.
 #[must_use]
 pub const fn ministral3_geometry() -> RopeGeometry {
-    RopeGeometry {
-        layout: RopeLayout::HalfSplit,
-        head_dim: HEAD_DIM,
-        rotary_dim: ROTARY_DIM,
-        num_q_heads: NUM_HEADS,
-        num_kv_heads: NUM_KV_HEADS,
-        num_layers: NUM_LAYERS,
+    Mistral3Spec::ministral_3b().geometry()
+}
+
+/// Architecture parameters of one `mistral3`-family text decoder (`Ministral-3` 3B / 8B / 14B).
+///
+/// All three official sizes share `32` query heads, `8` KV heads and `head_dim = 128`; they differ
+/// in depth, width, `rope_theta`, tied embeddings and (for GGUF files) RoPE pair layout. GGUF
+/// loaders fill this struct from file metadata instead of hardcoding one model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mistral3Spec {
+    /// Number of transformer layers.
+    pub num_layers: usize,
+    /// Hidden (embedding) width.
+    pub hidden_size: usize,
+    /// Feed-forward intermediate width.
+    pub intermediate_size: usize,
+    /// Number of query heads (`32` for every supported size).
+    pub num_heads: usize,
+    /// Number of grouped-query KV heads (`8` for every supported size).
+    pub num_kv_heads: usize,
+    /// Dimension per head (`128`, fully rotary).
+    pub head_dim: usize,
+    /// Base RoPE theta (`1e6` for 3B/8B, `1e9` for 14B).
+    pub rope_theta: f64,
+    /// YaRN extension factor.
+    pub yarn_factor: f64,
+    /// YaRN original pretraining context length.
+    pub yarn_orig_max_pos: usize,
+    /// YaRN fast beta ramp parameter.
+    pub yarn_beta_fast: f64,
+    /// YaRN slow beta ramp parameter.
+    pub yarn_beta_slow: f64,
+    /// RMSNorm epsilon.
+    pub rms_eps: f64,
+    /// Query temperature scaling beta (`0.1`; exact `1.0` below `yarn_orig_max_pos`).
+    pub llama4_beta: f64,
+    /// RoPE pair layout of the stored `Q`/`K` projection rows.
+    pub rope_layout: RopeLayout,
+}
+
+impl Mistral3Spec {
+    /// `Ministral-3-3B-Instruct-2512` (HF safetensors, `HalfSplit` layout, tied embeddings).
+    #[must_use]
+    pub const fn ministral_3b() -> Self {
+        Self {
+            num_layers: NUM_LAYERS,
+            hidden_size: HIDDEN_SIZE,
+            intermediate_size: 9_216,
+            num_heads: NUM_HEADS,
+            num_kv_heads: NUM_KV_HEADS,
+            head_dim: HEAD_DIM,
+            rope_theta: ROPE_THETA,
+            yarn_factor: YARN_FACTOR,
+            yarn_orig_max_pos: YARN_ORIG_MAX_POS,
+            yarn_beta_fast: YARN_BETA_FAST,
+            yarn_beta_slow: YARN_BETA_SLOW,
+            rms_eps: RMS_EPS,
+            llama4_beta: 0.1,
+            rope_layout: RopeLayout::HalfSplit,
+        }
+    }
+
+    /// RoPE geometry used by steering, `.lmnkc` fingerprints and corpus calibration.
+    #[must_use]
+    pub const fn geometry(&self) -> RopeGeometry {
+        RopeGeometry {
+            layout: self.rope_layout,
+            head_dim: self.head_dim,
+            rotary_dim: self.head_dim,
+            num_q_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            num_layers: self.num_layers,
+        }
+    }
+
+    /// Flattened pre-RoPE query activation width (`num_heads * head_dim`).
+    #[must_use]
+    pub const fn q_dim(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+
+    /// Rejects geometries the shared GPU steering tables cannot represent.
+    ///
+    /// # Errors
+    /// Returns a message when heads / head width differ from the shared `32 x 128` steering shape
+    /// or when a dimension is zero or inconsistent.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.num_heads != NUM_HEADS || self.head_dim != HEAD_DIM {
+            return Err(format!(
+                "unsupported attention geometry {}x{} (shared steering tables require {NUM_HEADS}x{HEAD_DIM})",
+                self.num_heads, self.head_dim
+            ));
+        }
+        if self.num_kv_heads == 0 || !self.num_heads.is_multiple_of(self.num_kv_heads) {
+            return Err(format!(
+                "query heads {} not divisible by KV heads {}",
+                self.num_heads, self.num_kv_heads
+            ));
+        }
+        if self.num_layers == 0 || self.num_layers > 64 {
+            return Err(format!("layer count {} outside 1..=64", self.num_layers));
+        }
+        if self.hidden_size == 0 || self.intermediate_size == 0 || !self.head_dim.is_multiple_of(2)
+        {
+            return Err("hidden/intermediate width must be positive and head_dim even".into());
+        }
+        Ok(())
+    }
+
+    /// Per-position query temperature `1 + beta * ln(1 + floor(pos / orig_max))` (exact `1.0` for
+    /// `pos < yarn_orig_max_pos`).
+    #[must_use]
+    pub fn llama4_query_scale(&self, pos: usize) -> f32 {
+        let blocks = (pos / self.yarn_orig_max_pos.max(1)) as f64;
+        (1.0 + self.llama4_beta * (1.0 + blocks).ln()) as f32
+    }
+
+    /// Builds the `[1, 1, seq_len, 1]` query scale tensor, or `None` when every position in
+    /// `offset..offset + seq_len` lies below `yarn_orig_max_pos` (scale exactly `1.0`).
+    ///
+    /// # Errors
+    /// Returns a Candle error if device tensor allocation fails.
+    pub fn llama4_query_scale_tensor(
+        &self,
+        offset: usize,
+        seq_len: usize,
+        dev: &Device,
+    ) -> CResult<Option<Tensor>> {
+        if offset + seq_len <= self.yarn_orig_max_pos {
+            return Ok(None);
+        }
+        let scales: Vec<f32> = (0..seq_len)
+            .map(|i| self.llama4_query_scale(offset + i))
+            .collect();
+        Ok(Some(Tensor::from_vec(scales, (1, 1, seq_len, 1), dev)?))
     }
 }
 
@@ -99,36 +227,40 @@ impl GpuSteer {
     }
 }
 
-/// YaRN RoPE cache matching Hugging Face `_compute_yarn_parameters` for `Ministral-3-3B`.
+/// YaRN RoPE cache matching Hugging Face `_compute_yarn_parameters` for the `Ministral-3` family
+/// (`HalfSplit` HF safetensors layout or `Interleaved` llama.cpp GGUF layout).
 pub struct YarnRotaryTable {
     cos: Tensor,
     sin: Tensor,
     max_seq_len: usize,
+    layout: RopeLayout,
+    head_dim: usize,
 }
 
 impl YarnRotaryTable {
-    /// Builds YaRN cosine/sine tables up to `max_seq_len` on `dev`.
+    /// Builds YaRN cosine/sine tables up to `max_seq_len` on `dev` for `spec`.
     ///
     /// # Errors
     /// Returns a Candle error if device tensor allocation fails.
-    pub fn new(max_seq_len: usize, dev: &Device) -> CResult<Self> {
-        let half = ROTARY_DIM / 2;
-        let dim_f = ROTARY_DIM as f64;
-        let orig_max = YARN_ORIG_MAX_POS as f64;
+    pub fn new(spec: &Mistral3Spec, max_seq_len: usize, dev: &Device) -> CResult<Self> {
+        let rotary_dim = spec.head_dim;
+        let half = rotary_dim / 2;
+        let dim_f = rotary_dim as f64;
+        let orig_max = spec.yarn_orig_max_pos as f64;
+        let theta = spec.rope_theta;
         let find_corr = |num_rot: f64| -> f64 {
-            (dim_f * (orig_max / (num_rot * 2.0 * std::f64::consts::PI)).ln())
-                / (2.0 * ROPE_THETA.ln())
+            (dim_f * (orig_max / (num_rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * theta.ln())
         };
-        let low = find_corr(YARN_BETA_FAST).floor().max(0.0);
-        let high = find_corr(YARN_BETA_SLOW)
+        let low = find_corr(spec.yarn_beta_fast).floor().max(0.0);
+        let high = find_corr(spec.yarn_beta_slow)
             .ceil()
-            .min((ROTARY_DIM - 1) as f64);
+            .min((rotary_dim - 1) as f64);
         let span = (high - low).max(1e-3);
 
         let mut inv_freq = Vec::with_capacity(half);
         for i in 0..half {
-            let base = 1.0_f64 / ROPE_THETA.powf((2 * i) as f64 / dim_f);
-            let inv_interp = base / YARN_FACTOR;
+            let base = 1.0_f64 / theta.powf((2 * i) as f64 / dim_f);
+            let inv_interp = base / spec.yarn_factor;
             let ramp = (((i as f64) - low) / span).clamp(0.0, 1.0);
             let extrap = 1.0 - ramp;
             inv_freq.push((inv_interp * (1.0 - extrap) + base * extrap) as f32);
@@ -150,16 +282,18 @@ impl YarnRotaryTable {
             cos,
             sin,
             max_seq_len,
+            layout: spec.rope_layout,
+            head_dim: rotary_dim,
         })
     }
 
-    /// Applies full-rotary `HalfSplit` YaRN RoPE on `[1, heads, seq_len, 128]`, optionally fusing
-    /// GPU-native per-head `SO(2)` steering rotation.
+    /// Applies full-rotary YaRN RoPE on `[1, heads, seq_len, head_dim]` in the configured pair
+    /// layout, optionally fusing GPU-native per-head `SO(2)` steering rotation.
     ///
     /// # Errors
     /// Returns a Candle error if `offset + seq_len > max_seq_len`.
     pub fn apply(&self, x: &Tensor, offset: usize, steer: Option<&GpuSteer>) -> CResult<Tensor> {
-        let (_b, _h, seq_len, _d) = x.dims4()?;
+        let (b, h, seq_len, d) = x.dims4()?;
         if offset + seq_len > self.max_seq_len {
             return Err(CError::Msg(format!(
                 "Ministral RoPE position {} exceeds configured max_seq_len {}",
@@ -167,9 +301,26 @@ impl YarnRotaryTable {
                 self.max_seq_len
             )));
         }
-        let half = ROTARY_DIM / 2;
-        let x1 = x.narrow(D::Minus1, 0, half)?;
-        let x2 = x.narrow(D::Minus1, half, half)?;
+        if d != self.head_dim {
+            return Err(CError::Msg(format!(
+                "RoPE head_dim {d} differs from table head_dim {}",
+                self.head_dim
+            )));
+        }
+        let half = d / 2;
+        let (x1, x2) = match self.layout {
+            RopeLayout::HalfSplit => (
+                x.narrow(D::Minus1, 0, half)?,
+                x.narrow(D::Minus1, half, half)?,
+            ),
+            RopeLayout::Interleaved => {
+                let pairs = x.contiguous()?.reshape((b, h, seq_len, half, 2))?;
+                (
+                    pairs.narrow(4, 0, 1)?.squeeze(4)?.contiguous()?,
+                    pairs.narrow(4, 1, 1)?.squeeze(4)?.contiguous()?,
+                )
+            }
+        };
 
         let cos = self
             .cos
@@ -188,24 +339,28 @@ impl YarnRotaryTable {
             Some(s) => s.rotate_halves(&r1, &r2)?,
             None => (r1, r2),
         };
-        Tensor::cat(&[&r1, &r2], D::Minus1)
+        match self.layout {
+            RopeLayout::HalfSplit => Tensor::cat(&[&r1, &r2], D::Minus1),
+            RopeLayout::Interleaved => Tensor::stack(&[&r1, &r2], 4)?.reshape((b, h, seq_len, d)),
+        }
     }
 }
 
-struct MinistralLayer {
-    attn_norm: RmsNorm,
-    q_proj: QMatMul,
-    k_proj: QMatMul,
-    v_proj: QMatMul,
-    o_proj: QMatMul,
-    ffn_norm: RmsNorm,
-    gate_proj: QMatMul,
-    up_proj: QMatMul,
-    down_proj: QMatMul,
-    kv_cache: Option<(Tensor, Tensor)>,
+pub(crate) struct MinistralLayer {
+    pub(crate) attn_norm: RmsNorm,
+    pub(crate) q_proj: QMatMul,
+    pub(crate) k_proj: QMatMul,
+    pub(crate) v_proj: QMatMul,
+    pub(crate) o_proj: QMatMul,
+    pub(crate) ffn_norm: RmsNorm,
+    pub(crate) gate_proj: QMatMul,
+    pub(crate) up_proj: QMatMul,
+    pub(crate) down_proj: QMatMul,
+    pub(crate) kv_cache: Option<(Tensor, Tensor)>,
 }
 
-/// `Ministral-3-3B` on-the-fly `Q4_K` inference engine with chunked prefill and `F16`/`F32` KV.
+/// `Ministral-3` (3B on-the-fly `Q4_K`, or 8B/14B GGUF) inference engine with chunked prefill and
+/// `F16`/`F32` KV, parameterized by a dynamic [`Mistral3Spec`].
 pub struct Ministral3Q4K {
     embed_cpu: Embedding,
     layers: Vec<MinistralLayer>,
@@ -214,6 +369,7 @@ pub struct Ministral3Q4K {
     rope: YarnRotaryTable,
     device: Device,
     config: ModelConfig,
+    spec: Mistral3Spec,
 }
 
 /// Return type of [`Ministral3Q4K::generate_greedy_with_offset`].
@@ -343,7 +499,8 @@ impl Ministral3Q4K {
             });
         }
 
-        let rope = YarnRotaryTable::new(config.max_seq_len, dev)?;
+        let spec = Mistral3Spec::ministral_3b();
+        let rope = YarnRotaryTable::new(&spec, config.max_seq_len, dev)?;
         Ok(Self {
             embed_cpu,
             layers,
@@ -352,7 +509,62 @@ impl Ministral3Q4K {
             rope,
             device: dev.clone(),
             config,
+            spec,
         })
+    }
+
+    /// Assembles an engine from already-loaded parts (used by the GGUF loader).
+    ///
+    /// # Errors
+    /// Returns an error if `spec` is invalid, the layer count differs from `spec.num_layers`, or
+    /// the RoPE table cannot be allocated on `dev`.
+    pub(crate) fn from_parts(
+        spec: Mistral3Spec,
+        embed_cpu: Embedding,
+        layers: Vec<MinistralLayer>,
+        output_norm: RmsNorm,
+        lm_head: QMatMul,
+        dev: &Device,
+        config: ModelConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        spec.validate()?;
+        if layers.len() != spec.num_layers {
+            return Err(format!(
+                "loaded {} layers but spec declares {}",
+                layers.len(),
+                spec.num_layers
+            )
+            .into());
+        }
+        let config = config.validated();
+        let rope = YarnRotaryTable::new(&spec, config.max_seq_len, dev)?;
+        Ok(Self {
+            embed_cpu,
+            layers,
+            output_norm,
+            lm_head,
+            rope,
+            device: dev.clone(),
+            config,
+            spec,
+        })
+    }
+
+    /// Returns the dynamic architecture parameters of the loaded model.
+    #[must_use]
+    pub const fn spec(&self) -> Mistral3Spec {
+        self.spec
+    }
+
+    /// Replaces the RoPE pair layout and rebuilds the rotary tables (empirical GGUF layout probe).
+    ///
+    /// # Errors
+    /// Returns a Candle error if the new table cannot be allocated on the model device.
+    pub fn set_rope_layout(&mut self, layout: RopeLayout) -> CResult<()> {
+        self.spec.rope_layout = layout;
+        self.rope = YarnRotaryTable::new(&self.spec, self.config.max_seq_len, &self.device)?;
+        self.clear_kv_cache();
+        Ok(())
     }
 
     /// Borrows the active execution device.
@@ -398,7 +610,7 @@ impl Ministral3Q4K {
     }
 
     /// Runs one isolated prefill probe returning mean-pooled pre-RoPE query activations
-    /// `[NUM_HEADS * ROTARY_DIM]` for every layer in `layer_mask`.
+    /// `[num_heads * head_dim]` for every layer in `layer_mask`.
     ///
     /// # Errors
     /// Returns a Candle error on device/shape failure or sequence overflow.
@@ -417,13 +629,21 @@ impl Ministral3Q4K {
                 self.config.max_seq_len
             )));
         }
-        let dim = NUM_HEADS * ROTARY_DIM;
-        let q_dim = NUM_HEADS * HEAD_DIM;
-        let scale = 1.0 / (HEAD_DIM as f64).sqrt();
+        let sp = self.spec;
+        let (nh, nkv, hd, rd, nl) = (
+            sp.num_heads,
+            sp.num_kv_heads,
+            sp.head_dim,
+            sp.head_dim,
+            sp.num_layers,
+        );
+        let dim = nh * rd;
+        let q_dim = nh * hd;
+        let scale = 1.0 / (hd as f64).sqrt();
         let chunk_sz = self.config.prefill_chunk.max(1);
         let kv_dtype = self.config.kv_dtype.candle_dtype();
 
-        let mut sums: Vec<Option<Vec<f64>>> = (0..NUM_LAYERS)
+        let mut sums: Vec<Option<Vec<f64>>> = (0..nl)
             .map(|l| {
                 if ((layer_mask >> l) & 1) != 0 {
                     Some(vec![0.0_f64; dim])
@@ -432,7 +652,7 @@ impl Ministral3Q4K {
                 }
             })
             .collect();
-        let mut local_kv: Vec<Option<(Tensor, Tensor)>> = (0..NUM_LAYERS).map(|_| None).collect();
+        let mut local_kv: Vec<Option<(Tensor, Tensor)>> = (0..nl).map(|_| None).collect();
 
         let mut start = 0usize;
         while start < total_len {
@@ -452,19 +672,19 @@ impl Ministral3Q4K {
                 let q = layer
                     .q_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nh, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
                 let k = layer
                     .k_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nkv, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
                 let v = layer
                     .v_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nkv, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
 
@@ -503,8 +723,8 @@ impl Ministral3Q4K {
                     (k, v)
                 };
 
-                let k_rep = repeat_kv(k_all, NUM_HEADS / NUM_KV_HEADS)?;
-                let v_rep = repeat_kv(v_all, NUM_HEADS / NUM_KV_HEADS)?;
+                let k_rep = repeat_kv(k_all, nh / nkv)?;
+                let v_rep = repeat_kv(v_all, nh / nkv)?;
 
                 let mut att = (q
                     .contiguous()?
@@ -543,7 +763,7 @@ impl Ministral3Q4K {
     }
 
     /// Runs one isolated prefill probe returning per-token pre-RoPE query activations
-    /// `[seq_len][NUM_HEADS * ROTARY_DIM]` for every layer in `layer_mask`.
+    /// `[seq_len][num_heads * head_dim]` for every layer in `layer_mask`.
     ///
     /// # Errors
     /// Returns a Candle error on device/shape failure or sequence overflow.
@@ -562,13 +782,21 @@ impl Ministral3Q4K {
                 self.config.max_seq_len
             )));
         }
-        let dim = NUM_HEADS * ROTARY_DIM;
-        let q_dim = NUM_HEADS * HEAD_DIM;
-        let scale = 1.0 / (HEAD_DIM as f64).sqrt();
+        let sp = self.spec;
+        let (nh, nkv, hd, rd, nl) = (
+            sp.num_heads,
+            sp.num_kv_heads,
+            sp.head_dim,
+            sp.head_dim,
+            sp.num_layers,
+        );
+        let dim = nh * rd;
+        let q_dim = nh * hd;
+        let scale = 1.0 / (hd as f64).sqrt();
         let chunk_sz = self.config.prefill_chunk.max(1);
         let kv_dtype = self.config.kv_dtype.candle_dtype();
 
-        let mut per_layer_out: Vec<Option<Vec<Vec<f32>>>> = (0..NUM_LAYERS)
+        let mut per_layer_out: Vec<Option<Vec<Vec<f32>>>> = (0..nl)
             .map(|l| {
                 if ((layer_mask >> l) & 1) != 0 {
                     Some(Vec::with_capacity(total_len))
@@ -577,7 +805,7 @@ impl Ministral3Q4K {
                 }
             })
             .collect();
-        let mut local_kv: Vec<Option<(Tensor, Tensor)>> = (0..NUM_LAYERS).map(|_| None).collect();
+        let mut local_kv: Vec<Option<(Tensor, Tensor)>> = (0..nl).map(|_| None).collect();
 
         let mut start = 0usize;
         while start < total_len {
@@ -597,19 +825,19 @@ impl Ministral3Q4K {
                 let q = layer
                     .q_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nh, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
                 let k = layer
                     .k_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nkv, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
                 let v = layer
                     .v_proj
                     .forward(&norm_h)?
-                    .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                    .reshape((1, seq_len, nkv, hd))?
                     .transpose(1, 2)?
                     .contiguous()?;
 
@@ -649,8 +877,8 @@ impl Ministral3Q4K {
                     (k, v)
                 };
 
-                let k_rep = repeat_kv(k_all, NUM_HEADS / NUM_KV_HEADS)?;
-                let v_rep = repeat_kv(v_all, NUM_HEADS / NUM_KV_HEADS)?;
+                let k_rep = repeat_kv(k_all, nh / nkv)?;
+                let v_rep = repeat_kv(v_all, nh / nkv)?;
 
                 let mut att = (q
                     .contiguous()?
@@ -700,8 +928,11 @@ impl Ministral3Q4K {
         let ids_cpu = Tensor::new(tokens, &Device::Cpu)?.unsqueeze(0)?;
         let mut h = self.embed_cpu.forward(&ids_cpu)?.to_device(&self.device)?;
 
-        let q_dim = NUM_HEADS * HEAD_DIM;
-        let scale = 1.0 / (HEAD_DIM as f64).sqrt();
+        let sp = self.spec;
+        let (nh, nkv, hd) = (sp.num_heads, sp.num_kv_heads, sp.head_dim);
+        let q_dim = nh * hd;
+        let scale = 1.0 / (hd as f64).sqrt();
+        let q_scale = sp.llama4_query_scale_tensor(offset, seq_len, &self.device)?;
         let kv_dtype = self.config.kv_dtype.candle_dtype();
         let mask = if seq_len > 1 {
             Some(build_causal_mask(seq_len, offset, &self.device)?)
@@ -714,19 +945,19 @@ impl Ministral3Q4K {
             let q = layer
                 .q_proj
                 .forward(&norm_h)?
-                .reshape((1, seq_len, NUM_HEADS, HEAD_DIM))?
+                .reshape((1, seq_len, nh, hd))?
                 .transpose(1, 2)?
                 .contiguous()?;
             let k = layer
                 .k_proj
                 .forward(&norm_h)?
-                .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                .reshape((1, seq_len, nkv, hd))?
                 .transpose(1, 2)?
                 .contiguous()?;
             let v = layer
                 .v_proj
                 .forward(&norm_h)?
-                .reshape((1, seq_len, NUM_KV_HEADS, HEAD_DIM))?
+                .reshape((1, seq_len, nkv, hd))?
                 .transpose(1, 2)?
                 .contiguous()?;
 
@@ -735,6 +966,10 @@ impl Ministral3Q4K {
                 _ => None,
             };
             let q = self.rope.apply(&q, offset, layer_steer)?;
+            let q = match &q_scale {
+                Some(s) => q.broadcast_mul(s)?,
+                None => q,
+            };
             let k = self.rope.apply(&k, offset, None)?;
 
             let k_store = if k.dtype() == kv_dtype {
@@ -768,8 +1003,8 @@ impl Ministral3Q4K {
                 v_all.to_dtype(DType::F32)?
             };
 
-            let k_rep = repeat_kv(k_f32, NUM_HEADS / NUM_KV_HEADS)?;
-            let v_rep = repeat_kv(v_f32, NUM_HEADS / NUM_KV_HEADS)?;
+            let k_rep = repeat_kv(k_f32, nh / nkv)?;
+            let v_rep = repeat_kv(v_f32, nh / nkv)?;
 
             let mut att = (q
                 .contiguous()?
@@ -860,6 +1095,33 @@ impl Ministral3Q4K {
         Err(CError::Msg(
             "Ministral forward_step_with_logits ended without final chunk".into(),
         ))
+    }
+
+    /// Mean next-token negative log-likelihood (nats) of `ids` under teacher forcing, feeding one
+    /// token at a time (`ids.len() >= 2`). Clears the KV cache before and after.
+    ///
+    /// # Errors
+    /// Returns a Candle error on inference failure or if fewer than two tokens are supplied.
+    pub fn sentence_nll(&mut self, ids: &[u32]) -> CResult<f64> {
+        if ids.len() < 2 {
+            return Err(CError::Msg("sentence_nll needs at least two tokens".into()));
+        }
+        self.clear_kv_cache();
+        let mut total = 0.0_f64;
+        for (pos, pair) in ids.windows(2).enumerate() {
+            let (_, logits) = self.forward_step_with_logits(&pair[..1], pos, None, 0, true)?;
+            let logits = logits.ok_or_else(|| CError::Msg("logits not captured".into()))?;
+            let target = pair[1] as usize;
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let lse = logits
+                .iter()
+                .map(|&x| f64::from(x - max).exp())
+                .sum::<f64>()
+                .ln();
+            total += lse - f64::from(logits[target] - max);
+        }
+        self.clear_kv_cache();
+        Ok(total / (ids.len() - 1) as f64)
     }
 
     /// Runs one autoregressive step without copying the logit vector to host RAM.
@@ -972,7 +1234,7 @@ pub fn extract_prompt_macro_and_micro(
     prompt_text: &str,
     selected_mask: u64,
 ) -> MacroMicroResult {
-    let dim = NUM_HEADS * ROTARY_DIM;
+    let dim = model.spec().q_dim();
     let chat = format_ministral_chat(None, prompt_text);
     let enc = tokenizer
         .encode(chat, false)
@@ -996,4 +1258,157 @@ pub fn extract_prompt_macro_and_micro(
         prefix_len,
         suffix_len,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_14b_like() -> Mistral3Spec {
+        Mistral3Spec {
+            num_layers: 40,
+            hidden_size: 5_120,
+            intermediate_size: 16_384,
+            rope_theta: 1.0e9,
+            ..Mistral3Spec::ministral_3b()
+        }
+    }
+
+    #[test]
+    fn llama4_query_scale_is_exact_one_below_orig_and_log_stepped_above() {
+        let sp = Mistral3Spec::ministral_3b();
+        assert!((sp.llama4_query_scale(0) - 1.0).abs() < f32::EPSILON);
+        assert!((sp.llama4_query_scale(16_383) - 1.0).abs() < f32::EPSILON);
+        let expected = (1.0 + 0.1 * 2.0_f64.ln()) as f32;
+        assert!((sp.llama4_query_scale(16_384) - expected).abs() < 1e-7);
+        assert!((sp.llama4_query_scale(32_767) - expected).abs() < 1e-7);
+        let expected3 = (1.0 + 0.1 * 3.0_f64.ln()) as f32;
+        assert!((sp.llama4_query_scale(32_768) - expected3).abs() < 1e-7);
+        let dev = Device::Cpu;
+        assert!(
+            sp.llama4_query_scale_tensor(0, 8_192, &dev)
+                .expect("below")
+                .is_none()
+        );
+        assert!(
+            sp.llama4_query_scale_tensor(16_000, 384, &dev)
+                .expect("edge")
+                .is_none()
+        );
+        let t = sp
+            .llama4_query_scale_tensor(16_380, 8, &dev)
+            .expect("straddle")
+            .expect("some");
+        let v = t
+            .flatten_all()
+            .expect("flat")
+            .to_vec1::<f32>()
+            .expect("vec");
+        assert_eq!(v.len(), 8);
+        assert!((v[3] - 1.0).abs() < f32::EPSILON);
+        assert!((v[4] - expected).abs() < 1e-7);
+    }
+
+    #[test]
+    fn spec_validation_rejects_unsupported_geometry() {
+        assert!(Mistral3Spec::ministral_3b().validate().is_ok());
+        assert!(spec_14b_like().validate().is_ok());
+        let bad_heads = Mistral3Spec {
+            num_heads: 24,
+            ..Mistral3Spec::ministral_3b()
+        };
+        assert!(bad_heads.validate().is_err());
+        let bad_kv = Mistral3Spec {
+            num_kv_heads: 5,
+            ..Mistral3Spec::ministral_3b()
+        };
+        assert!(bad_kv.validate().is_err());
+        let zero_layers = Mistral3Spec {
+            num_layers: 0,
+            ..Mistral3Spec::ministral_3b()
+        };
+        assert!(zero_layers.validate().is_err());
+    }
+
+    #[test]
+    fn yarn_tables_use_dynamic_theta_and_orig_context() {
+        let dev = Device::Cpu;
+        let sp3 = Mistral3Spec::ministral_3b();
+        let sp14 = spec_14b_like();
+        let t3 = YarnRotaryTable::new(&sp3, 16, &dev).expect("3b table");
+        let t14 = YarnRotaryTable::new(&sp14, 16, &dev).expect("14b table");
+        let c3 = t3
+            .cos
+            .narrow(0, 7, 1)
+            .expect("row")
+            .flatten_all()
+            .expect("f");
+        let c14 = t14
+            .cos
+            .narrow(0, 7, 1)
+            .expect("row")
+            .flatten_all()
+            .expect("f");
+        let c3 = c3.to_vec1::<f32>().expect("v3");
+        let c14 = c14.to_vec1::<f32>().expect("v14");
+        assert_eq!(c3.len(), 64);
+        assert_eq!(c14.len(), 64);
+        // Channel 0 has theta^0 == 1 in both tables: identical.
+        assert!((c3[0] - c14[0]).abs() < 1e-6);
+        // Higher channels differ because rope_theta differs by 1000x.
+        let max_diff = c3
+            .iter()
+            .zip(&c14)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "theta=1e6 vs 1e9 tables must differ, max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn interleaved_rope_is_a_pairwise_rotation_and_matches_half_split_after_permutation() {
+        let dev = Device::Cpu;
+        let mut half_spec = Mistral3Spec::ministral_3b();
+        half_spec.rope_layout = RopeLayout::HalfSplit;
+        let mut inter_spec = half_spec;
+        inter_spec.rope_layout = RopeLayout::Interleaved;
+        let t_half = YarnRotaryTable::new(&half_spec, 32, &dev).expect("half");
+        let t_inter = YarnRotaryTable::new(&inter_spec, 32, &dev).expect("inter");
+        let d = HEAD_DIM;
+        let raw: Vec<f32> = (0..(2 * 3 * d))
+            .map(|i| ((i * 37 % 101) as f32) / 50.0 - 1.0)
+            .collect();
+        let x_half = Tensor::from_vec(raw.clone(), (1, 2, 3, d), &dev).expect("x");
+        // Build the interleaved view of the same logical vector: (i, i + d/2) -> (2i, 2i + 1).
+        let mut perm = vec![0f32; raw.len()];
+        for row in 0..(2 * 3) {
+            for i in 0..(d / 2) {
+                perm[row * d + 2 * i] = raw[row * d + i];
+                perm[row * d + 2 * i + 1] = raw[row * d + i + d / 2];
+            }
+        }
+        let x_inter = Tensor::from_vec(perm, (1, 2, 3, d), &dev).expect("x_inter");
+        let y_half = t_half.apply(&x_half, 5, None).expect("apply half");
+        let y_inter = t_inter.apply(&x_inter, 5, None).expect("apply inter");
+        let yh = y_half
+            .flatten_all()
+            .expect("fh")
+            .to_vec1::<f32>()
+            .expect("vh");
+        let yi = y_inter
+            .flatten_all()
+            .expect("fi")
+            .to_vec1::<f32>()
+            .expect("vi");
+        for row in 0..(2 * 3) {
+            for i in 0..(d / 2) {
+                let a = yh[row * d + i];
+                let b = yh[row * d + i + d / 2];
+                assert!((a - yi[row * d + 2 * i]).abs() < 1e-5);
+                assert!((b - yi[row * d + 2 * i + 1]).abs() < 1e-5);
+            }
+        }
+    }
 }

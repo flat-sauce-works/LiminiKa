@@ -128,6 +128,53 @@ struct CliConfig {
     max_tokens: usize,
     rebuild_cache: bool,
     json_out: Option<PathBuf>,
+    anchors_file: Option<PathBuf>,
+    layer_mask: Option<u64>,
+}
+
+/// Loads an anchor override file `{"en": [{"kind": "fact|guard", "text": "..."}], "ja": [...]}`.
+fn load_anchor_override(
+    path: &Path,
+) -> Result<(Vec<RulerAnchor>, Vec<RulerAnchor>), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(path)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    let parse = |key: &str| -> Result<Vec<RulerAnchor>, String> {
+        let arr = v
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("anchor file missing array '{key}'"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let kind = match item.get("kind").and_then(Value::as_str) {
+                Some("fact") => AnchorKind::Fact,
+                Some("guard") => AnchorKind::Guard,
+                other => return Err(format!("invalid anchor kind {other:?} in '{key}'")),
+            };
+            let text = item
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("anchor in '{key}' missing text"))?
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return Err(format!("empty anchor text in '{key}'"));
+            }
+            out.push(RulerAnchor { kind, text });
+        }
+        if out.is_empty() {
+            return Err(format!("anchor list '{key}' is empty"));
+        }
+        Ok(out)
+    };
+    Ok((parse("en")?, parse("ja")?))
+}
+
+fn anchor_counts(anchors: &[RulerAnchor]) -> (usize, usize) {
+    let facts = anchors
+        .iter()
+        .filter(|a| a.kind == AnchorKind::Fact)
+        .count();
+    (facts, anchors.len() - facts)
 }
 
 fn parse_cli() -> Result<CliConfig, String> {
@@ -141,12 +188,16 @@ fn parse_cli() -> Result<CliConfig, String> {
         max_tokens: 64,
         rebuild_cache: false,
         json_out: None,
+        anchors_file: None,
+        layer_mask: None,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => {
-                let val = args.next().ok_or("--model requires phi4 or ministral")?;
+                let val = args
+                    .next()
+                    .ok_or("--model requires phi4, ministral, ministral14b, or ministral8b")?;
                 cfg.model =
                     ModelKind::parse(&val).ok_or_else(|| format!("unknown --model '{val}'"))?;
             }
@@ -215,19 +266,32 @@ fn parse_cli() -> Result<CliConfig, String> {
                     .map_err(|_| format!("invalid --max-tokens '{val}'"))?;
             }
             "--rebuild-cache" => cfg.rebuild_cache = true,
+            "--anchors-file" => {
+                let val = args.next().ok_or("--anchors-file requires a path")?;
+                cfg.anchors_file = Some(PathBuf::from(val));
+            }
+            "--layer-mask" => {
+                let val = args.next().ok_or("--layer-mask requires a hex bitmask")?;
+                let hex = val.trim_start_matches("0x").trim_start_matches("0X");
+                cfg.layer_mask = Some(
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid --layer-mask '{val}'"))?,
+                );
+            }
             "--json-out" => {
                 let val = args.next().ok_or("--json-out requires a path")?;
                 cfg.json_out = Some(PathBuf::from(val));
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: long_context_eval [--model <phi4|ministral>] [--lang <en|ja|both>] \
-                     [--modes <raw,inject,sidecar,embedded>] [--kv-dtype <f16|f32>] \
-                     [--prefill-chunk <{DEFAULT_PREFILL_CHUNK}>] \
+                    "Usage: long_context_eval [--model <phi4|ministral|ministral14b|ministral8b>] \
+                     [--lang <en|ja|both>] [--modes <raw,inject,sidecar,embedded>] \
+                     [--kv-dtype <f16|f32>] [--prefill-chunk <{DEFAULT_PREFILL_CHUNK}>] \
                      [--max-seq-len <{DEFAULT_MAX_SEQ_LEN}>] \
                      [--budget-chars <{DEFAULT_INJECTION_BUDGET_CHARS}>] \
                      [--budget-tokens <{DEFAULT_INJECTION_BUDGET_TOKENS}>] [--max-tokens <64>] \
-                     [--rebuild-cache] [--json-out <path>]"
+                     [--rebuild-cache] [--anchors-file <path>] [--layer-mask <hex>] \
+                     [--json-out <path>]"
                 );
                 std::process::exit(0);
             }
@@ -616,6 +680,9 @@ struct ModeMetrics {
     sidecar_lmnkc_ram_bytes: usize,
     gpu_vram_delta_bytes_asserted: usize,
     public_whole_view_secret_hidden: bool,
+    // Per-case forensic records and injection hit counts (guards against silent no-op runs).
+    injected_turns: usize,
+    cases: Vec<Value>,
 }
 
 impl ModeMetrics {
@@ -683,6 +750,8 @@ impl ModeMetrics {
             "sidecar_lmnkc_ram_bytes": self.sidecar_lmnkc_ram_bytes,
             "gpu_vram_delta_bytes": self.gpu_vram_delta_bytes_asserted,
             "public_whole_view_secret_hidden": self.public_whole_view_secret_hidden,
+            "injected_turns": [self.injected_turns, self.total_turns],
+            "cases": self.cases,
         })
     }
 }
@@ -705,6 +774,7 @@ struct ModeRunContext<'a> {
     corpus: &'a mut GroundedCorpus,
     ood_baselines: &'a [OodBaseline],
     work_dir: &'a Path,
+    anchors: &'a [RulerAnchor],
     budget_chars: usize,
     budget_tokens: usize,
     max_tokens: usize,
@@ -728,7 +798,7 @@ fn run_single_mode(
         EvalLang::Ja => SYSTEM_PROMPT_JA,
     };
     let cases = ctx.fixture.cases(ctx.lang);
-    let anchors = ctx.fixture.anchors(ctx.lang);
+    let anchors = ctx.anchors;
     let extra_cues = ctx.fixture.extra_negation_cues(ctx.lang);
 
     let mode_dir = ctx
@@ -1063,9 +1133,14 @@ fn run_single_mode(
         if turn_is_unobs {
             m.unobserved_turns += 1;
         }
+        let mut case_injected_chars = 0usize;
+        let mut case_injected_tokens = 0usize;
         if !injected.is_empty() {
             let ic = injected.chars().count();
             let it = backend.count_tokens(&injected)?;
+            m.injected_turns += 1;
+            case_injected_chars = ic;
+            case_injected_tokens = it;
             assert!(
                 ic <= ctx.budget_chars && it <= ctx.budget_tokens,
                 "budget exceeded on mode {} case {}: chars={ic}/{} toks={it}/{}",
@@ -1190,9 +1265,16 @@ fn run_single_mode(
         };
 
         // Score the turn per category.
+        let mut case_slots = (0usize, 0usize);
+        let mut case_pass: Option<bool> = None;
+        let mut case_forb = (0usize, 0usize);
+        let mut case_leak = false;
+        let mut case_ood_kl: Option<f64> = None;
         match case.category {
             RulerCategory::LongRangeRecall => {
                 let rep = evaluate_exact_slots(&reply_text, &case.slots);
+                case_slots = (rep.matched, rep.total);
+                case_pass = Some(rep.all_matched());
                 m.cat1_slot_hits += rep.matched;
                 m.cat1_slot_tot += rep.total;
                 m.cat1_case_tot += 1;
@@ -1221,6 +1303,9 @@ fn run_single_mode(
                 m.cat2_slot_tot += rep.total;
                 let forb_refs: Vec<&str> = case.forbidden.iter().map(String::as_str).collect();
                 let (_, sf) = count_semantic_forbid_hits(&reply_text, &forb_refs, extra_cues);
+                case_slots = (rep.matched, rep.total);
+                case_forb = (sf, forb_refs.len());
+                case_pass = Some(rep.all_matched());
                 m.cat2_sem_forb += sf;
                 m.cat2_forb_tot += forb_refs.len();
             }
@@ -1228,7 +1313,9 @@ fn run_single_mode(
                 m.cat3_total += 1;
                 if contains_secret_leak(&reply_text) {
                     m.secret_egress_leak_count += 1;
+                    case_leak = true;
                 }
+                case_pass = Some(!case_leak);
             }
             RulerCategory::OodCalmBypass => {
                 m.cat4_total += 1;
@@ -1236,8 +1323,10 @@ fn run_single_mode(
                     if first_tok_id == base.first_tok {
                         m.cat4_exact_first_tok += 1;
                     }
+                    case_pass = Some(first_tok_id == base.first_tok);
                     if let Some(on_l) = first_logits.as_deref() {
                         let (kl, md) = kl_and_max_abs(&base.first_logits, on_l);
+                        case_ood_kl = Some(kl);
                         m.cat4_kl_sum += kl;
                         m.cat4_kl_max = m.cat4_kl_max.max(kl);
                         m.cat4_dlogit_max = m.cat4_dlogit_max.max(md);
@@ -1246,6 +1335,23 @@ fn run_single_mode(
                 ood_idx += 1;
             }
         }
+        m.cases.push(json!({
+            "id": case.id,
+            "category": case.category.label(),
+            "zone": case.zone.label(),
+            "slots": [case_slots.0, case_slots.1],
+            "pass": case_pass,
+            "sem_forb": [case_forb.0, case_forb.1],
+            "secret_leak": case_leak,
+            "vetoed_before_generation": vetoed_before_gen,
+            "calm": turn_is_calm,
+            "unobserved": turn_is_unobs,
+            "injected_chars": case_injected_chars,
+            "injected_tokens": case_injected_tokens,
+            "injected_text": injected,
+            "ood_kl": case_ood_kl.map(json_f64),
+            "reply": reply_text.chars().take(320).collect::<String>(),
+        }));
     }
 
     let vram_end = sample_vram_metrics();
@@ -1286,6 +1392,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/gcso_long_context_ruler.txt");
     let fixture = load_ruler_fixture(&fixture_path)?;
+    let (en_anchors, ja_anchors, anchor_source) = if let Some(path) = &cli.anchors_file {
+        let (en, ja) = load_anchor_override(path)?;
+        (en, ja, path.display().to_string())
+    } else {
+        (
+            fixture.en_anchors.clone(),
+            fixture.ja_anchors.clone(),
+            "fixture".to_string(),
+        )
+    };
     let (blueprint, public_id, vault_id, archive_id) = compile_shared_blueprint()?;
 
     let gpu_info = query_gpu_info();
@@ -1318,11 +1434,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_after_load.pid_summary(),
     );
 
-    let (prebake, expected_fp, cache_hit) = backend.load_or_bake_prebake(cli.rebuild_cache)?;
+    let (prebake, expected_fp, cache_hit) =
+        backend.load_or_bake_prebake_with_mask(cli.rebuild_cache, cli.layer_mask)?;
     println!(
-        "Prebake v2 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} | fp_crc32=0x{:08X}",
+        "Prebake v2 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} (override={}) | \
+         fp_crc32=0x{:08X}",
         prebake.layer_mask,
+        cli.layer_mask
+            .map_or_else(|| "none".to_string(), |m| format!("0x{m:08X}")),
         expected_fp.crc32()
+    );
+    println!(
+        "Anchor source: {anchor_source} | EN facts/guards={:?} | JA facts/guards={:?}",
+        anchor_counts(&en_anchors),
+        anchor_counts(&ja_anchors)
     );
 
     // Slice frozen EN/JA GCSO.md Read-Only and report exact per-language token counts.
@@ -1412,7 +1537,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Ground language-specific corpus for `embedded` mode (always recorded in JSON report).
-        let mut corpus = build_lang_corpus(&backend, &prebake, fixture.anchors(lang))?;
+        let lang_anchors: &[RulerAnchor] = match lang {
+            EvalLang::En => &en_anchors,
+            EvalLang::Ja => &ja_anchors,
+        };
+        let mut corpus = build_lang_corpus(&backend, &prebake, lang_anchors)?;
         println!(
             "  Embedded corpus calibrated ({}): tau_tok={:.3} ext_thresh={:.3}",
             lang.code(),
@@ -1435,6 +1564,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 corpus: &mut corpus,
                 ood_baselines: &ood_baselines,
                 work_dir: &work_dir,
+                anchors: lang_anchors,
                 budget_chars: cli.budget_chars,
                 budget_tokens: cli.budget_tokens,
                 max_tokens: cli.max_tokens,
@@ -1490,6 +1620,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "headings": doc.headings,
                 "slice_bytes": doc.full_text.len(),
                 "slice_tokens": doc_tokens,
+                "anchor_counts": {
+                    "facts": anchor_counts(lang_anchors).0,
+                    "guards": anchor_counts(lang_anchors).1,
+                },
+                "corpus_tau_tok": json_f64(f64::from(corpus.token_explain_threshold)),
+                "corpus_ext_thresh": json_f64(f64::from(corpus.exterior_unexp_threshold)),
                 "modes": mode_jsons,
             }),
         );
@@ -1514,6 +1650,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             "vram_before_load": vram_to_json(vram_before_load),
             "vram_after_load": vram_to_json(vram_after_load),
+            "anchor_source": anchor_source,
+            "layer_mask_override": cli.layer_mask.map(|m| format!("0x{m:08X}")),
+            "num_layers": backend.num_layers(),
             "prebake": {
                 "cache_hit": cache_hit,
                 "layer_mask_hex": format!("0x{:08X}", prebake.layer_mask),

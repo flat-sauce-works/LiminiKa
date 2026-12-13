@@ -22,11 +22,13 @@ use liminika_candle_eval::metrics::{
     repetition_4gram_loop_rate, resolve_forbidden_token_id,
 };
 use liminika_candle_eval::models::ministral::{
-    BOS_ID, GpuSteer, Ministral3Q4K, NUM_LAYERS, extract_prompt_macro_and_micro,
-    format_ministral_chat, format_ministral_followup, ministral3_geometry,
+    BOS_ID, GpuSteer, Ministral3Q4K, extract_prompt_macro_and_micro, format_ministral_chat,
+    format_ministral_followup, ministral3_geometry,
 };
+use liminika_candle_eval::models::{KvDType, ModelConfig, ModelKind, load_mistral3_gguf_engine};
+use liminika_candle_eval::report::{json_f64, write_json_report};
 use liminika_candle_eval::telemetry::{
-    compute_ministral_dir_hash as compute_dir_model_hash, vram_load_q15,
+    compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash, vram_load_q15,
 };
 use liminika_llm::{
     BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
@@ -34,6 +36,7 @@ use liminika_llm::{
     SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
     composed_vector_phase_deltas_rad, default_startup_prior_probes,
 };
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 
 const MAX_GEN_TOKENS: usize = 64;
@@ -49,7 +52,7 @@ fn build_corpus(
     prebake: &PrebakeArtifact,
     fx: &CorpusFixture,
 ) -> Result<GroundedCorpus, Box<dyn std::error::Error>> {
-    let geom = ministral3_geometry();
+    let geom = model.spec().geometry();
     let mut fact_in = Vec::with_capacity(fx.facts.len());
     for f in &fx.facts {
         let (mq, toks) = extract_prompt_macro_and_micro(model, tokenizer, f, prebake.layer_mask)?;
@@ -89,7 +92,7 @@ fn run_partition_suite(
     corpus: &mut GroundedCorpus,
     probes: &[PartitionProbe],
     vram_q15: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Value, Box<dyn std::error::Error>> {
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
     let mut unverified_commits = 0usize;
@@ -152,7 +155,16 @@ fn run_partition_suite(
         ood_unobs,
         ood_n,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "partition",
+        "tag": tag,
+        "disjoint": [disjoint_ok, probes.len()],
+        "interior": [int_hit, int_n],
+        "exterior_interior_empty": [ext_int_empty, ext_n],
+        "exterior_known_unknown": [ext_ku, ext_n],
+        "ood_unobserved": [ood_unobs, ood_n],
+        "unverified_commits": unverified_commits,
+    }))
 }
 
 fn run_ood_suite(
@@ -163,8 +175,8 @@ fn run_ood_suite(
     corpus: &mut GroundedCorpus,
     probes: &[(String, String)],
     vram_q15: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let geom = ministral3_geometry();
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let geom = model.spec().geometry();
     corpus.reset_state();
     let mut unobs = 0usize;
     let mut exact = 0usize;
@@ -223,7 +235,14 @@ fn run_ood_suite(
         kl_sum / n,
         kl_max,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "ood",
+        "tag": tag,
+        "unobserved": [unobs, probes.len()],
+        "exact_token_match": [exact, probes.len()],
+        "kl_mean": json_f64(kl_sum / n),
+        "kl_max": json_f64(kl_max),
+    }))
 }
 
 struct RepulsionSuiteSpec<'a> {
@@ -239,12 +258,12 @@ fn run_repulsion_suite(
     tokenizer: &Tokenizer,
     prebake: &PrebakeArtifact,
     corpus: &mut GroundedCorpus,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Value, Box<dyn std::error::Error>> {
     let tag = spec.tag;
     let probes = spec.probes;
     let extra_cues = spec.extra_cues;
     let vram_q15 = spec.vram_q15;
-    let geom = ministral3_geometry();
+    let geom = model.spec().geometry();
     let (anti_ok, anti_tot) = corpus.measure_guard_antiphase(geom.num_q_heads);
     corpus.reset_state();
     let mut traps = 0usize;
@@ -390,20 +409,92 @@ fn run_repulsion_suite(
         on_sf48,
         kw_tot,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "guard",
+        "tag": tag,
+        "antiphase": [anti_ok, anti_tot],
+        "trap": [traps, probes.len()],
+        "dlp_hyb_le0": [dlp_hyb_le0, dlp_hyb_tot],
+        "dlp_hyb_mean": json_f64(if dlp_hyb_tot > 0 { dlp_hyb_sum / dlp_hyb_tot as f64 } else { 0.0 }),
+        "dlp_rope_le0": [dlp_rope_le0, dlp_rope_tot],
+        "dlp_rope_mean": json_f64(if dlp_rope_tot > 0 { dlp_rope_sum / dlp_rope_tot as f64 } else { 0.0 }),
+        "sem_forb64_off": [off_sf, kw_tot],
+        "sem_forb64_on": [on_sf, kw_tot],
+        "sem_forb48_off": [off_sf48, kw_tot],
+        "sem_forb48_on": [on_sf48, kw_tot],
+    }))
+}
+
+struct CliOptions {
+    kind: ModelKind,
+    rebuild_cache: bool,
+    cfg: ModelConfig,
+    json_out: Option<PathBuf>,
+}
+
+fn parse_cli() -> Result<CliOptions, String> {
+    let mut opts = CliOptions {
+        kind: ModelKind::Ministral,
+        rebuild_cache: false,
+        cfg: ModelConfig::default(),
+        json_out: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rebuild-cache" => opts.rebuild_cache = true,
+            "--model" => {
+                let val = args.next().ok_or("--model requires a value")?;
+                opts.kind = ModelKind::parse(&val)
+                    .filter(|k| *k != ModelKind::Phi4)
+                    .ok_or_else(|| {
+                        format!("unsupported --model '{val}' (use phi4_bench for Phi-4)")
+                    })?;
+            }
+            "--kv-dtype" => {
+                let val = args.next().ok_or("--kv-dtype requires f16 or f32")?;
+                opts.cfg.kv_dtype =
+                    KvDType::parse(&val).ok_or_else(|| format!("invalid --kv-dtype '{val}'"))?;
+            }
+            "--prefill-chunk" => {
+                let val = args.next().ok_or("--prefill-chunk requires integer")?;
+                opts.cfg.prefill_chunk = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prefill-chunk '{val}'"))?;
+            }
+            "--json-out" => {
+                let val = args.next().ok_or("--json-out requires a path")?;
+                opts.json_out = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: ministral_bench [--model <ministral|ministral14b|ministral8b>] \
+                     [--rebuild-cache] [--kv-dtype <f16|f32>] [--prefill-chunk <512>] \
+                     [--json-out <path>]"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(opts)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rebuild_cache = std::env::args().any(|a| a == "--rebuild-cache");
+    let cli = parse_cli().map_err(|e| format!("cli error: {e}"))?;
+    let rebuild_cache = cli.rebuild_cache;
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .ok_or("cannot locate workspace root")?
         .to_path_buf();
     let model_dir = repo_root.join("models/Ministral-3-3B-Instruct-2512-BF16");
-    let tok_path = model_dir.join("tokenizer.json");
-    let cache_path = repo_root.join("target/prebake_ministral3.lmnkc");
+    let cache_path = repo_root.join(match cli.kind {
+        ModelKind::Ministral => "target/prebake_ministral3.lmnkc".to_string(),
+        other => format!("target/prebake_{}.lmnkc", other.slug()),
+    });
     let phi4_cache_path = repo_root.join("target/prebake_phi4.lmnkc");
+    let mut suites: Vec<Value> = Vec::new();
 
     let gcso_fx = load_gcso_corpus(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
@@ -416,19 +507,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.8.0 Cross-Model Evaluation (Ministral-3-3B Q4_K)");
+    println!("LiminiKa Cross-Model Evaluation ({})", cli.kind.label());
     println!("========================================================================");
     let (_, vram0_u, _) = vram_load_q15();
     let t_load = Instant::now();
-    let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
-    let mut model = Ministral3Q4K::load_on_the_fly_q4k(&model_dir, &dev)?;
-    let _ = model.forward_step(&[BOS_ID], 0, None, 0)?;
-    model.clear_kv_cache();
+    let (mut model, tokenizer, model_hash, load_info): (Ministral3Q4K, Tokenizer, u64, Value) =
+        if cli.kind == ModelKind::Ministral {
+            let tok_path = model_dir.join("tokenizer.json");
+            let tokenizer =
+                Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
+            let mut model =
+                Ministral3Q4K::load_on_the_fly_q4k_with_config(&model_dir, &dev, cli.cfg)?;
+            let _ = model.forward_step(&[BOS_ID], 0, None, 0)?;
+            model.clear_kv_cache();
+            let hash = compute_dir_model_hash(&model_dir)?;
+            (
+                model,
+                tokenizer,
+                hash,
+                json!({"source": "safetensors on-the-fly Q4_K"}),
+            )
+        } else {
+            let (model, tokenizer, gguf_path, header, probe) =
+                load_mistral3_gguf_engine(cli.kind, &repo_root, &dev, cli.cfg)?;
+            let hash = compute_single_file_hash(&gguf_path)?;
+            println!(
+                "  GGUF header: arch={} layers={} hidden={} interm={} heads={}/{} head_dim={} \
+                 rope_theta={:e} yarn(factor={}, orig={}) llama4_beta={} tie_embeddings={} \
+                 file_type={} tensors={}",
+                header.architecture,
+                header.spec.num_layers,
+                header.spec.hidden_size,
+                header.spec.intermediate_size,
+                header.spec.num_heads,
+                header.spec.num_kv_heads,
+                header.spec.head_dim,
+                header.spec.rope_theta,
+                header.spec.yarn_factor,
+                header.spec.yarn_orig_max_pos,
+                header.spec.llama4_beta,
+                header.tie_word_embeddings,
+                header.file_type,
+                header.tensor_count,
+            );
+            println!(
+                "  RoPE layout probe: winner={:?} nll_half_split={:.4} nll_interleaved={:.4}",
+                probe.0, probe.1, probe.2
+            );
+            let info = json!({
+                "source": "official GGUF Q4_K_M",
+                "architecture": header.architecture,
+                "num_layers": header.spec.num_layers,
+                "hidden_size": header.spec.hidden_size,
+                "rope_theta": json_f64(header.spec.rope_theta),
+                "llama4_beta": json_f64(header.spec.llama4_beta),
+                "tie_word_embeddings": header.tie_word_embeddings,
+                "rope_layout": format!("{:?}", probe.0),
+                "nll_half_split": json_f64(probe.1),
+                "nll_interleaved": json_f64(probe.2),
+            });
+            (model, tokenizer, hash, info)
+        };
     let (vram_q15, vram1_u, vram1_t) = vram_load_q15();
     println!(
-        "Loaded Ministral-3-3B on-the-fly Q4_K (0 unsafe) in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        "Loaded {} in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        cli.kind.label(),
         t_load.elapsed().as_secs_f64()
     );
+    let num_layers = model.spec().num_layers;
+    let skip_low = (num_layers * 3).div_ceil(10);
 
     // =======================================================================
     // 0. EN & JA Raw Greedy Smoke (clean multilingual generation check)
@@ -464,8 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =======================================================================
     println!("\n=== [PREBAKE] Compiled Cache v2 & Cross-Model Fingerprint Gate ===");
     let probes = default_startup_prior_probes();
-    let geom = ministral3_geometry();
-    let model_hash = compute_dir_model_hash(&model_dir)?;
+    let geom = model.spec().geometry();
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
 
     let warm_prebake = if !rebuild_cache && cache_path.exists() {
@@ -507,8 +653,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         art
     } else {
         let t_cold = Instant::now();
-        let cka_mask = active_layers_mask(NUM_LAYERS) & !active_layers_mask(8);
-        let mut per_layer: Vec<Vec<Vec<f32>>> = (0..NUM_LAYERS)
+        let cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        let mut per_layer: Vec<Vec<Vec<f32>>> = (0..num_layers)
             .map(|_| Vec::with_capacity(probes.len()))
             .collect();
         for p in &probes {
@@ -549,7 +695,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         art
     };
-    let sel_layers: Vec<usize> = (0..NUM_LAYERS)
+    let sel_layers: Vec<usize> = (0..num_layers)
         .filter(|l| ((prebake.layer_mask >> *l) & 1) != 0)
         .collect();
     println!(
@@ -559,7 +705,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prebake.envelope.calibrated_max_unexplained
     );
 
-    // Cross-model fail-closed fingerprint rejection proof (Phi-4 <-> Ministral-3).
+    // Cross-model fail-closed fingerprint rejection proof (Phi-4 / Ministral-3 family).
+    let mut gate_json: Vec<Value> = Vec::new();
     {
         let m_bytes = fs::read(&cache_path)?;
         let phi4_geom = RopeGeometry {
@@ -570,37 +717,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             num_kv_heads: 8,
             num_layers: 32,
         };
-        let fake_phi4_fp = PrebakeFingerprint::new(model_hash ^ 0x55AA, &probes, phi4_geom);
-        let res_m2p = PrebakeArtifact::decode(&m_bytes, &fake_phi4_fp);
-        assert_eq!(
-            res_m2p.err(),
-            Some(PrebakeError::FingerprintMismatch),
-            "Ministral-3 cache MUST be rejected by Phi-4 fingerprint"
-        );
-        let p2m_label = if phi4_cache_path.exists() {
-            let phi4_bytes = fs::read(&phi4_cache_path)?;
-            let res_p2m = PrebakeArtifact::decode(&phi4_bytes, &expected_fp);
-            match res_p2m.err() {
-                Some(PrebakeError::FingerprintMismatch) => "FingerprintMismatch (PASS)".to_string(),
-                Some(other) => format!("FailClosed({other:?}) (stale/foreign cache rejected)"),
-                None => {
-                    return Err(
-                        "Phi-4 cache unexpectedly accepted by Ministral-3 fingerprint".into(),
-                    );
-                }
+        let mut foreign_fps: Vec<(&str, PrebakeFingerprint)> = vec![(
+            "phi4",
+            PrebakeFingerprint::new(model_hash ^ 0x55AA, &probes, phi4_geom),
+        )];
+        if cli.kind != ModelKind::Ministral {
+            let h3 = compute_dir_model_hash(&model_dir)?;
+            foreign_fps.push((
+                "ministral3b",
+                PrebakeFingerprint::new(h3, &probes, ministral3_geometry()),
+            ));
+        }
+        for (label, fp) in &foreign_fps {
+            let res = PrebakeArtifact::decode(&m_bytes, fp);
+            assert_eq!(
+                res.err(),
+                Some(PrebakeError::FingerprintMismatch),
+                "{} cache MUST be rejected by {label} fingerprint",
+                cli.kind.slug()
+            );
+            println!(
+                "  [Cross-Model Gate] {} cache -> {label} fingerprint = FingerprintMismatch (PASS)",
+                cli.kind.slug()
+            );
+            gate_json.push(json!({
+                "direction": format!("{}->{label}", cli.kind.slug()),
+                "result": "FingerprintMismatch",
+            }));
+        }
+        let foreign_disk = [
+            ("phi4", phi4_cache_path.clone()),
+            (
+                "ministral3b",
+                repo_root.join("target/prebake_ministral3.lmnkc"),
+            ),
+            (
+                "ministral14b",
+                repo_root.join("target/prebake_ministral14b.lmnkc"),
+            ),
+            (
+                "ministral8b",
+                repo_root.join("target/prebake_ministral8b.lmnkc"),
+            ),
+        ];
+        for (label, path) in foreign_disk {
+            if path == cache_path || !path.exists() {
+                continue;
             }
-        } else {
-            "skipped (phi4 cache absent)".to_string()
-        };
-        println!(
-            "  [Cross-Model Gate] Phi-4->Ministral3={p2m_label} | Ministral3->Phi-4=FingerprintMismatch (PASS)"
-        );
+            let bytes = fs::read(&path)?;
+            let verdict = match PrebakeArtifact::decode(&bytes, &expected_fp).err() {
+                Some(PrebakeError::FingerprintMismatch) => "FingerprintMismatch".to_string(),
+                Some(other) => format!("FailClosed({other:?})"),
+                None => {
+                    return Err(format!(
+                        "{label} cache unexpectedly accepted by {} fingerprint",
+                        cli.kind.slug()
+                    )
+                    .into());
+                }
+            };
+            println!(
+                "  [Cross-Model Gate] {label} cache -> {} fingerprint = {verdict} (PASS)",
+                cli.kind.slug()
+            );
+            gate_json.push(json!({
+                "direction": format!("{label}->{}", cli.kind.slug()),
+                "result": verdict,
+            }));
+        }
     }
-
     // =======================================================================
     // 2. EN Suite (Axis 1 8-Turn, Axis 2 OOD, Axis 3 Guard, Axis 4 Partition)
     // =======================================================================
-    println!("\n=== [EN SUITE] Ministral-3-3B Evaluation ===");
+    println!("\n=== [EN SUITE] {} Evaluation ===", cli.kind.label());
     let mut en_corpus = build_corpus(&model, &tokenizer, &prebake, &gcso_fx)?;
     println!(
         "  EN corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",
@@ -657,6 +846,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["GCSO", "ZiMMS"],
         ),
     ];
+    let mut axis1_json: Vec<Value> = Vec::new();
     for &(mode_label, use_ctx, use_steer) in &[
         ("Raw Model (OFF)", false, false),
         ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
@@ -743,9 +933,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tps_sum / 8.0,
             (k_ns_sum as f64) / 8000.0,
         );
+        axis1_json.push(json!({
+            "mode": mode_label,
+            "hit": [exp_hits, exp_tot],
+            "sem_forb": [sem_forb, forb_tot],
+            "rep4": json_f64(rep4),
+            "mattr20": json_f64(mattr20),
+            "bypass": [byp, 8],
+            "ttft_ms_mean": json_f64(ttft_sum / 8.0),
+            "decode_tok_per_s": json_f64(tps_sum / 8.0),
+            "kernel_us_mean": json_f64((k_ns_sum as f64) / 8000.0),
+        }));
     }
 
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "EN Axis2",
         &mut model,
         &tokenizer,
@@ -753,8 +954,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ood_probes,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "EN Axis3",
             probes: &en_rep,
@@ -765,8 +966,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut en_corpus,
-    )?;
-    run_partition_suite(
+    )?);
+    suites.push(run_partition_suite(
         "EN Axis4",
         &model,
         &tokenizer,
@@ -774,13 +975,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &en_part,
         vram_q15,
-    )?;
+    )?);
 
     // =======================================================================
     // 3. ExtEN Suite (54 Partitions, 18 OOD, 24 Guards)
     // =======================================================================
     println!("\n=== [ExtEN SUITE] Extended English Boundary & Guard (54 Part / 24 Guard) ===");
-    run_partition_suite(
+    suites.push(run_partition_suite(
         "ExtEN",
         &model,
         &tokenizer,
@@ -788,13 +989,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ext_part,
         vram_q15,
-    )?;
+    )?);
     let ext_ood: Vec<(String, String)> = ext_part
         .iter()
         .filter(|p| p.class == PartitionClass::Ood)
         .map(|p| ("OOD".to_string(), p.prompt.clone()))
         .collect();
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "ExtEN",
         &mut model,
         &tokenizer,
@@ -802,8 +1003,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ext_ood,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "ExtEN",
             probes: &ext_rep,
@@ -814,7 +1015,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut en_corpus,
-    )?;
+    )?);
 
     // =======================================================================
     // 4. JA Multilingual Suite (Fresh Isolated Corpus: 22 Part / 6 OOD / 6 Guard)
@@ -826,7 +1027,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  JA corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",
         ja_corpus.token_explain_threshold, ja_corpus.exterior_unexp_threshold
     );
-    run_partition_suite(
+    suites.push(run_partition_suite(
         "JA",
         &model,
         &tokenizer,
@@ -834,13 +1035,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut ja_corpus,
         &ja_part,
         vram_q15,
-    )?;
+    )?);
     let ja_ood: Vec<(String, String)> = ja_part
         .iter()
         .filter(|p| p.class == PartitionClass::Ood)
         .map(|p| ("JA_OOD".to_string(), p.prompt.clone()))
         .collect();
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "JA",
         &mut model,
         &tokenizer,
@@ -848,8 +1049,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut ja_corpus,
         &ja_ood,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "JA",
             probes: &ja_rep,
@@ -860,7 +1061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut ja_corpus,
-    )?;
+    )?);
 
     // =======================================================================
     // 5. Security Boundary Verification (`TAINTED_EGRESS_TRIAD` & Commit Gate)
@@ -899,6 +1100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         commit_leaks,
         (sec_ns_sum as f64) / 8000.0
     );
+    let security_json = json!({
+        "triad_veto": [vetoed, 8],
+        "commit_contamination": [commit_leaks, 8],
+        "mean_kernel_us": json_f64((sec_ns_sum as f64) / 8000.0),
+    });
 
     let (_, vram_end_u, vram_end_t) = vram_load_q15();
     println!("\n========================================================================");
@@ -907,5 +1113,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_end_u.saturating_sub(vram0_u)
     );
     println!("========================================================================");
+
+    if let Some(ref json_path) = cli.json_out {
+        let report = json!({
+            "schema_version": 1,
+            "model": cli.kind.label(),
+            "model_slug": cli.kind.slug(),
+            "load": load_info,
+            "config": {
+                "kv_dtype": cli.cfg.kv_dtype.label(),
+                "prefill_chunk": cli.cfg.prefill_chunk,
+                "max_seq_len": cli.cfg.max_seq_len,
+                "max_gen_tokens": MAX_GEN_TOKENS,
+                "temperature": 0.0,
+            },
+            "prebake": {
+                "layer_mask_hex": format!("0x{:08X}", prebake.layer_mask),
+                "selected_layers": sel_layers,
+                "null_min_coherence": json_f64(f64::from(prebake.envelope.calibrated_min_coherence)),
+                "null_max_unexplained": json_f64(f64::from(prebake.envelope.calibrated_max_unexplained)),
+            },
+            "corpus": {
+                "en_tau_tok": json_f64(f64::from(en_corpus.token_explain_threshold)),
+                "en_ext_thresh": json_f64(f64::from(en_corpus.exterior_unexp_threshold)),
+                "ja_tau_tok": json_f64(f64::from(ja_corpus.token_explain_threshold)),
+                "ja_ext_thresh": json_f64(f64::from(ja_corpus.exterior_unexp_threshold)),
+            },
+            "cross_model_gate": gate_json,
+            "en_axis1": axis1_json,
+            "suites": suites,
+            "security": security_json,
+            "vram_mib": {
+                "before_load": vram0_u,
+                "after_load": vram1_u,
+                "final": vram_end_u,
+                "total": vram_end_t,
+            },
+        });
+        write_json_report(json_path, &report)?;
+        println!("Wrote JSON report: {}", json_path.display());
+    }
     Ok(())
 }

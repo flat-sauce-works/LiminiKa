@@ -96,6 +96,7 @@ pub mod prelude {
     };
     pub use crate::prebake::{
         BakeConfig, PrebakeArtifact, PrebakeError, PrebakeFingerprint, bake_from_probes,
+        bake_from_probes_with_layer_mask,
     };
     #[cfg(feature = "runtime")]
     pub use crate::runtime_bridge::{
