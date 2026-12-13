@@ -13,13 +13,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, EvaporationUnitSec,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DecayUnitSec,
     HOST_BOUND_AXES, PageLocator, SpaceBlueprint, TopologyAtlas,
 };
 use liminika_kernel::{
     KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
     PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_LOCAL_ONLY,
@@ -96,8 +96,8 @@ pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
 
 /// Canonical domain-agnostic default resonance policy (`Strict` mode, zero empirical floats).
 #[must_use]
-pub const fn default_host_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+pub const fn default_host_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 /// Compiles a validated structure-only [`SpecDocument`] into an [`AtlasBlueprint`].
@@ -113,7 +113,7 @@ pub fn compile_spec_to_blueprint(
     doc: &SpecDocument,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    default_resonance: ResonancePolicy,
+    default_residual: ResidualPolicy,
 ) -> Result<AtlasBlueprint, SpecCompileError> {
     let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(doc.spaces.len());
     for (idx, sp) in doc.spaces.iter().enumerate() {
@@ -300,7 +300,7 @@ pub fn compile_spec_to_blueprint(
                 PORT_ROLE_TIMELESS
             } else if parent_idx.is_none() {
                 PORT_ROLE_ANCHOR
-            } else if sp.allow_zoom {
+            } else if sp.allow_unfold {
                 PORT_ROLE_SUBSPACE
             } else {
                 PORT_ROLE_TEMPORAL
@@ -313,11 +313,11 @@ pub fn compile_spec_to_blueprint(
         };
         let absence_mode = if temporal_kind == TemporalKind::Timeless {
             None
-        } else if let Some(epochs) = sp.parent_evap_epochs {
+        } else if let Some(epochs) = sp.parent_decay_epochs {
             Some(AbsenceClockMode::ParentTurns(epochs))
         } else {
-            sp.evaporation_unit_sec
-                .map(|sec| AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(sec)))
+            sp.decay_unit_sec
+                .map(|sec| AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(sec)))
         };
 
         spaces.push(SpaceBlueprint {
@@ -331,7 +331,7 @@ pub fn compile_spec_to_blueprint(
             domain_tag: 0,
             topology: compiled_topos[idx],
             bound_specs: default_bounds,
-            resonance: default_resonance,
+            residual: default_residual,
             page_locator: PageLocator {
                 blueprint_rel: blueprint_rel.to_string(),
                 state_rel: sp.state_path.clone(),
@@ -428,11 +428,11 @@ pub fn compile_lmnk_source_to_atlas(
     src: &str,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    default_resonance: ResonancePolicy,
+    default_residual: ResidualPolicy,
 ) -> Result<(SpecDocument, AtlasBlueprint, Arc<TopologyAtlas>), SpecCompileError> {
     let doc = parse_and_validate_lmnk(src)?;
     let blueprint =
-        compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_resonance)?;
+        compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_residual)?;
     let atlas = TopologyAtlas::from_blueprint(&blueprint)?;
     Ok((doc, blueprint, atlas))
 }
@@ -465,11 +465,11 @@ fn compile_space_topology(
 
     if sp.ports.is_empty() {
         // Pure self-contained topology synthesis (independent of attached children):
-        // - `allow_zoom = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
-        // - `allow_zoom = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 temporal,
+        // - `allow_unfold = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
+        // - `allow_unfold = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 temporal,
         //   slots 2..`2 + observes.len()` timeless observation ports)
         let obs_slots = sp.observes.len();
-        let count: u8 = if sp.allow_zoom {
+        let count: u8 = if sp.allow_unfold {
             MAX_PORTS as u8
         } else {
             let need = 2usize.saturating_add(obs_slots);
@@ -487,7 +487,7 @@ fn compile_space_topology(
             RESTRICT_PINNED | space_restrict,
             PORT_ROLE_ANCHOR,
         );
-        if sp.allow_zoom {
+        if sp.allow_unfold {
             for port in topo.ports.iter_mut().take(count as usize).skip(1) {
                 *port = PortSpec::new(
                     PolicyTag::new(space_tags),
@@ -674,7 +674,7 @@ mod tests {
         let src = r#"
 space hub {
     role = anchor
-    allow_zoom = true
+    allow_unfold = true
     port p_anchor {
         slot = 0
         role = anchor
@@ -719,7 +719,7 @@ space hub {
             src,
             "test.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .expect("compile must avoid collisions with explicit sibling bindings");
         assert_eq!(atlas.len(), 5);

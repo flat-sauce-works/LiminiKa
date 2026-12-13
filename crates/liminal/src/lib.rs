@@ -5,7 +5,7 @@
 //!
 //! Zero allocation, zero dependency, zero float, zero `unsafe`. Every module forms one linear
 //! boundary-control pipeline shared upward by `liminika-kernel`:
-//! 1. **Unvalidated input** ([`Indivisible`]): holds raw values while blocking direct reads until
+//! 1. **Unvalidated input** ([`Unclassified`]): holds raw values while blocking direct reads until
 //!    classified.
 //! 2. **Boundary classification & provenance** ([`Lacuna`], [`Polarity`]): separates unobserved
 //!    inputs, in-band/out-of-band observations, and faults, and distinguishes [`Actual`] live
@@ -24,7 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Observation polarity, four-state `Lacuna`, unvalidated `Indivisible`, and graded `Clearance`.
+/// Observation polarity, four-state `Lacuna`, unvalidated `Unclassified`, and graded `Clearance`.
 pub mod axiom;
 /// Clockless zero-overhead logical epoch and saturating age primitives.
 pub mod epoch;

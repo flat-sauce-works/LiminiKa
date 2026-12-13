@@ -363,7 +363,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         scope: "Lv.0..=Lv.1",
         failure_symptom: concat!(
             "Lacuna folding loses exterior/fault state or Clearance::mint_verified is invoked ",
-            "outside axiom/seam."
+            "outside axiom/junction."
         ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {

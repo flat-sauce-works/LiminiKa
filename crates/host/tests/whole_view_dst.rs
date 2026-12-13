@@ -19,8 +19,8 @@ use std::rc::Rc;
 
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
-    BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DomainId, DomainMapFilter,
-    DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
+    BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainId,
+    DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState, ExecutorSlotHook,
     ExecutorSlotId, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES, MapTelemetrySnapshot,
     NoopStateStore, OffloadTier, PageLocator, PersistenceMode, ReclaimResult, SlotHookError,
     SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
@@ -29,7 +29,7 @@ use liminika_host::{
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
     PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
@@ -333,8 +333,8 @@ fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn make_portable_egress_view_topo() -> SpaceTopology {
@@ -410,7 +410,7 @@ fn make_secret_vault_topo() -> SpaceTopology {
 
 fn build_mixed_blueprint() -> AtlasBlueprint {
     let bounds = default_bounds();
-    let res = default_resonance();
+    let res = default_residual();
     let hub = make_hub_topo();
     let portable = make_portable_egress_view_topo();
     let vault = make_secret_vault_topo();
@@ -427,15 +427,13 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
                 domain_tag: 1,
                 topology: hub,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "portable_hub.lmnk".to_string(),
                     state_rel: Some("state/portable_hub.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(10)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_a".to_string(),
@@ -448,15 +446,13 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
                 domain_tag: 2,
                 topology: portable,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "portable_leaf_a.lmnk".to_string(),
                     state_rel: Some("state/portable_leaf_a.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(11)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_b".to_string(),
@@ -469,15 +465,13 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
                 domain_tag: 3,
                 topology: portable,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "portable_leaf_b.lmnk".to_string(),
                     state_rel: Some("state/portable_leaf_b.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(12)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "portable_leaf_c".to_string(),
@@ -490,15 +484,13 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
                 domain_tag: 4,
                 topology: portable,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "portable_leaf_c.lmnk".to_string(),
                     state_rel: Some("state/portable_leaf_c.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(13)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: SECRET_CANARY_NAME.to_string(),
@@ -511,15 +503,13 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
                 domain_tag: 99,
                 topology: vault,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "secret_canary_vault.lmnk".to_string(),
                     state_rel: Some("state/secret_canary_vault.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(99)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
         ],
         cross_links: Vec::new(),
@@ -662,7 +652,7 @@ fn run_non_interference_check(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("world A");
@@ -670,7 +660,7 @@ fn run_non_interference_check(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("world B");
@@ -863,14 +853,13 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
     let telemetry = StaticTelemetrySource::new([2_500, 2_500]);
     let store = FaultyMemStore::default();
 
-    let mut rt_paged =
-        DomainRuntime::new(&bp, Box::new(store), 2, EvaporationUnitSec::new(60), origin)
-            .expect("paged runtime");
+    let mut rt_paged = DomainRuntime::new(&bp, Box::new(store), 2, DecayUnitSec::new(60), origin)
+        .expect("paged runtime");
     let mut rt_unpaged = DomainRuntime::new(
         &bp,
         Box::new(NoopStateStore::new()),
         16,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("unpaged runtime");
@@ -1084,7 +1073,7 @@ fn run_rollback_invariant_check(ops: &[RollbackOp]) -> (Option<FailureReport>, u
         &bp,
         Box::new(store.clone()),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("rollback runtime");
@@ -1241,7 +1230,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
         &bp,
         Box::new(NoopStateStore::new()),
         16,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("taint runtime");
@@ -1522,7 +1511,7 @@ fn brute_force_tightest_for_mask(
         if ((mask >> idx) & 1) == 0 || !e.observed {
             continue;
         }
-        let cand = (e.wall_or_fault, e.under_pressure, e.headroom_q7, idx);
+        let cand = (e.ceiling_or_fault, e.under_pressure, e.headroom_q7, idx);
         let better = match best {
             None => true,
             Some(cur) => {
@@ -1559,7 +1548,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
         &bp,
         Box::new(NoopStateStore::new()),
         16,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("broker runtime")
@@ -1803,7 +1792,7 @@ fn dst_shrinker_positive_control_reduces_synthetic_failure() {
 
 fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
     let bounds = default_bounds();
-    let res = default_resonance();
+    let res = default_residual();
     let hub = make_hub_topo();
     let portable = make_portable_egress_view_topo();
     let mut timeless_topo = SpaceTopology::empty();
@@ -1838,15 +1827,13 @@ fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
                 domain_tag: 1,
                 topology: hub,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "root_hub.lmnk".to_string(),
                     state_rel: Some("state/root_hub.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(1)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "branch_mid".to_string(),
@@ -1859,15 +1846,13 @@ fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
                 domain_tag: 2,
                 topology: portable,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "branch_mid.lmnk".to_string(),
                     state_rel: Some("state/branch_mid.lmnkl".to_string()),
                 },
                 executor_slot: Some(ExecutorSlotId(2)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "fast_leaf".to_string(),
@@ -1880,7 +1865,7 @@ fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
                 domain_tag: 3,
                 topology: leaf_with_timeless,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "fast_leaf.lmnk".to_string(),
                     state_rel: Some("state/fast_leaf.lmnkl".to_string()),
@@ -1899,7 +1884,7 @@ fn build_timeless_cross_link_blueprint() -> AtlasBlueprint {
                 domain_tag: 4,
                 topology: timeless_topo,
                 bound_specs: bounds,
-                resonance: res,
+                residual: res,
                 page_locator: PageLocator {
                     blueprint_rel: "timeless_rules.lmnk".to_string(),
                     state_rel: Some("state/timeless_rules.lmnkl".to_string()),
@@ -1929,7 +1914,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             &bp,
             Box::new(FaultyMemStore::default()),
             2,
-            EvaporationUnitSec::new(60),
+            DecayUnitSec::new(60),
             origin,
         )
         .expect("paged runtime");
@@ -1937,7 +1922,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             &bp,
             Box::new(NoopStateStore::new()),
             8,
-            EvaporationUnitSec::new(60),
+            DecayUnitSec::new(60),
             origin,
         )
         .expect("unpaged runtime");
@@ -2072,7 +2057,7 @@ impl DstHitCounts {
 
 #[test]
 fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
-    use liminika_liminal::PULSE_FLAG_CALM_RETURN;
+    use liminika_liminal::PULSE_FLAG_NOMINAL_RETURN;
 
     let mut hits = DstHitCounts::default();
     let origin = WallClockSec::new(1_780_000_000);
@@ -2090,7 +2075,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 &bp,
                 Box::new(stores[i].clone()),
                 cap,
-                EvaporationUnitSec::new(60),
+                DecayUnitSec::new(60),
                 origin,
             )
             .expect("metamorphic runtime")
@@ -2134,7 +2119,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             } else {
                 base_pulse = Some(out.pulse);
                 base_absence = Some(out.absence_ticks);
-                if (out.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0 {
+                if (out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 {
                     hits.calm_return += 1;
                 } else {
                     hits.dynamic_step += 1;
@@ -2164,7 +2149,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &bp,
         Box::new(fault_store.clone()),
         1,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("fault runtime");
@@ -2255,7 +2240,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     ));
     hits.partial_save_reject += 1;
 
-    // C. Multi-axis simultaneous `wall_or_fault` pressure oscillation & Tier-2 sleep/restore check.
+    // C. Multi-axis simultaneous `ceiling_or_fault` pressure oscillation & Tier-2 sleep/restore check.
     let broker_policy = BrokerPolicy {
         pressure_enter_headroom_q7: 32,
         pressure_exit_headroom_q7: 64,
@@ -2267,7 +2252,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &bp,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("broker rt")
@@ -2298,7 +2283,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
             sleeping: false,
         },
     ];
-    // 6 pressured ticks with simultaneous dual-axis `wall_or_fault`, then 6 calm recovery ticks.
+    // 6 pressured ticks with simultaneous dual-axis `ceiling_or_fault`, then 6 calm recovery ticks.
     for tick in 0..12usize {
         let readings = if tick < 6 {
             hits.multi_axis_wall_fault += 1;
@@ -2338,15 +2323,13 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         domain_tag: 9,
         topology: make_secret_vault_topo(),
         bound_specs: default_bounds(),
-        resonance: default_resonance(),
+        residual: default_residual(),
         page_locator: PageLocator {
             blueprint_rel: "secret_canary.lmnk".to_string(),
             state_rel: Some("state/secret_canary.lmnkl".to_string()),
         },
         executor_slot: Some(ExecutorSlotId(99)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     });
 
     let store_a = FaultyMemStore::default();
@@ -2355,7 +2338,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &xlink_bp,
         Box::new(store_a.clone()),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("rt_a");
@@ -2363,7 +2346,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &xlink_bp,
         Box::new(store_b.clone()),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("rt_b");
@@ -2414,7 +2397,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &xlink_bp,
         Box::new(store_a),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin.saturating_add_sec(180),
     )
     .expect("cold_a");
@@ -2422,7 +2405,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         &xlink_bp,
         Box::new(store_b),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin.saturating_add_sec(180),
     )
     .expect("cold_b");

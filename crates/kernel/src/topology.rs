@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Flat 16-port / 8-lane immutable spatial topology ([`SpaceTopology`]), port/lane descriptors,
-//! and minimal [`ResonancePolicy`] (`0 alloc`, `0 float`, zero parent index).
+//! and minimal [`ResidualPolicy`] (`0 alloc`, `0 float`, zero parent index).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -10,14 +10,14 @@
 use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
-    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PolicyClause, PolicyTag, Q7_MAX,
-    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause,
+    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_KNOWN_MASK, PolicyClause, PolicyTag,
+    Q7_MAX, RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause,
 };
 
 use crate::invariants::{
-    DECAY_SHIFT_MAX, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
+    DECAY_SHIFT_MAX, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
     MAX_LANES, POD_SIZE_KERNEL_MODE, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC,
-    POD_SIZE_RESONANCE_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
+    POD_SIZE_RESIDUAL_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
     PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
     PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK,
     TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT,
@@ -28,29 +28,29 @@ use crate::invariants::{
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KernelMode {
-    /// Strict isolation mode: residual energy trace evaporates silently without echo emission.
+    /// Strict isolation mode: residual energy trace decays silently without residual emission.
     #[default]
     Strict = KERNEL_MODE_STRICT,
-    /// Continuous echo mode: consumptive residual energy may emit when above floor and budget allows.
-    Echo = KERNEL_MODE_ECHO,
+    /// Continuous residual mode: consumptive residual energy may emit when above floor and budget allows.
+    Residual = KERNEL_MODE_RESIDUAL,
 }
 
-/// Minimal 4-byte (`#[repr(C)]`, zero implicit padding) resonance policy governing [`crate::trace::EnergyTrace`].
+/// Minimal 4-byte (`#[repr(C)]`, zero implicit padding) residual policy governing [`crate::trace::EnergyTrace`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResonancePolicy {
-    /// Operating mode (`Strict` vs `Echo`).
+pub struct ResidualPolicy {
+    /// Operating mode (`Strict` vs `Residual`).
     pub mode: KernelMode,
-    /// Integer evaporation right-shift (`1..=7`; guaranteed `-1 LSB` step).
+    /// Integer decay right-shift (`1..=7`; guaranteed `-1 LSB` step).
     pub decay_shift: u8,
-    /// Minimum Q0.7 energy consumed on each echo emission (`1..=127`).
+    /// Minimum Q0.7 energy consumed on each residual emission (`1..=127`).
     pub emit_cost_q7: u8,
     /// Protected lower energy floor in Q0.7 (`0..=127`).
     pub floor_q7: u8,
 }
 
-impl ResonancePolicy {
-    /// Constructs a validated [`ResonancePolicy`].
+impl ResidualPolicy {
+    /// Constructs a validated [`ResidualPolicy`].
     #[inline(always)]
     #[must_use]
     pub const fn new(mode: KernelMode, decay_shift: u8, emit_cost_q7: u8, floor_q7: u8) -> Self {
@@ -323,7 +323,8 @@ impl SpaceTopology {
         let mut i = 0usize;
         while i < p_cnt {
             let p = self.ports[i];
-            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+            if (p.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
                 || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
                 || p.reserved != 0
                 || (p.is_temporal() && p.is_timeless())
@@ -479,7 +480,7 @@ const _: () = {
     assert!(align_of::<TopologyError>() == POD_SIZE_TOPOLOGY_ERROR);
     assert!(size_of::<PortSpec>() == POD_SIZE_PORT_SPEC);
     assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
-    assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
+    assert!(size_of::<ResidualPolicy>() == POD_SIZE_RESIDUAL_POLICY);
     assert!(size_of::<SpaceTopology>() == POD_SIZE_SPACE_TOPOLOGY);
     assert!(size_of::<ValidatedTopology>() == POD_SIZE_SPACE_TOPOLOGY);
 };

@@ -26,18 +26,18 @@ liminika-llm = { path = "../LiminiKa/adapters/llm" }
 
 **Two-layer hybrid inference boundary**:
 - **Surface contour layer (`contour.rs`, `.lmnkc`-free)**: `LlmContourProjector` projects `BoundaryPulse`, `CrossKindTension`, `KernelDecision`, or `DomainStepOutcome` directly into a deterministic `LlmContourDirective` without requiring `.lmnkc` prebake caches or model weight hooks (suitable for external sidecars such as `llama.cpp` even under `--no-default-features`).
-- **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, SeamMatchInfo>` witness into `liminika_core::compose_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `PrebakeArtifact`.
+- **Deep RoPE steering layer (`steerer.rs`, `Clearance<Action>`-gated)**: `DeepRopeSteerer` strictly requires a borrowed `Lv.1`-minted `&Clearance<Action, JunctionMatchInfo>` witness into `liminika_core::scale_authorized(...)` before computing norm-preserving per-head RoPE phase deltas over a verified `.lmnkc` `PrebakeArtifact`.
 
 **Single-space bridge flow (`--no-default-features` compatible)**:
 1. Collect neutral probe activations once per base model (for example using `default_startup_prior_probes()`), then call `bake_from_probes(...)` to build a model-level `PrebakeArtifact` (or load a cached `.lmnkc` via `PrebakeArtifact::decode`).
 2. Construct an isolated `LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default())` for the active space.
 3. On each turn, pass the pooled query activation (`pooled_q`), host load samples, and taint flags (`reads_secret`, `requests_egress`, `external_fault`) into `bridge.process_turn(&LlmTurnInput { .. })`.
-4. Consume `outcome.contour` (`LlmContourDirective`) for structured sidecar control, and when `outcome.steering_vector` is `Some(vec)` (strictly authorized via `DeepRopeSteerer` / `compose_authorized`), convert it to phase deltas via `composed_vector_phase_deltas_rad(...)` and apply norm-preserving RoPE steering with `apply_rope_phase_deltas_f32(...)` strictly on the CKA-selected layers (`artifact.layer_mask`).
+4. Consume `outcome.contour` (`LlmContourDirective`) for structured sidecar control, and when `outcome.steering_vector` is `Some(vec)` (strictly authorized via `DeepRopeSteerer` / `scale_authorized`), convert it to phase deltas via `composed_vector_phase_deltas_rad(...)` and apply norm-preserving RoPE steering with `apply_rope_phase_deltas_f32(...)` strictly on the CKA-selected layers (`artifact.layer_mask`).
 
 **Multi-space single-SSOT runtime flow (`0 B` GPU VRAM delta)**:
 1. Parse and compile a `.lmnk` topology into an `AtlasBlueprint` with `compile_spec_to_blueprint(...)`.
 2. Mount a single-SSOT `DomainRuntime` over `LocalStateStore` (on disk) or `NoopStateStore` (in-memory) and bind it to an `LlmSlotCache` (configured with explicit `SlotMatchConfig`) inside `PagedLlmRuntime`.
-3. `DomainRuntime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<PrebakeArtifact>` + `Arc<SimHashEncoder>` per `PrebakeFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
+3. `DomainRuntime` remains the sole authoritative owner of `KernelState`, `BoundBank`, `TraceBank`, `PendingMap`, worldline clocks, and `MapTelemetryIndex`, while `LlmSlotCache` shares one immutable `Arc<PrebakeArtifact>` + `Arc<SimHashEncoder>` per `PrebakeFingerprint` (`< 1 MiB` constant calibration RAM) and preserves a 2-slot focus floor.
 4. Drive turns through `PagedLlmRuntime::step_domain` (supporting both `.lmnkc`-free sidecar spaces and `.lmnkc`-backed steering spaces) or `PagedLlmRuntime::process_llm_turn`, inspect visibility-scoped live telemetry and write-only Mermaid diagrams strictly through `PagedLlmRuntime::whole_view(scope)` / `public_whole_view()` (`DomainWholeView::render_live_mermaid`, `render_live_mermaid_with_axes`, `live_telemetry()`, `axis_telemetry()`), and optionally couple `ResourceBroker` + `LlmBrokerDomain` via `PagedLlmRuntime::parts_mut()` and `DomainRuntime::arbitrate_resources` for borrow-free elastic contention arbitration.
 
 ### 1.2 Minimal Core Mode (`--no-default-features`)
@@ -83,7 +83,7 @@ If a future adapter requires heavy third-party runtimes (e.g., ML inference engi
 
 For C, C++, or embedded hosts that cannot call Rust directly, link against `liminika-ffi` (`cdylib` or `staticlib`) and include [`ffi/include/liminika/lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h):
 
-- **13 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `HorizonMap`, and `LMNK` Container v3 `0x0000_0900` write/verify/find).
+- **13 caller-owned POD functions** covering `Lv.0..=Lv.2` (handshake/capabilities, `step_kernel`, in-place fixed-capacity state banks `TraceBank` / `BoundBank` / `PendingMap`, and `LMNK` Container v3 `0x0000_0900` write/verify/find).
 - **Zero opaque handles, zero `void*`, zero heap allocations, zero floats**, strict `reserved == 0` enforcement, byte-exact error atomicity, and explicit ABI versioning (`LMNK_ABI_VERSION_HEX = 0x0000_0900`).
 - All memory ownership remains with the caller; see [`docs/specs/c_abi_spec.md`](../specs/c_abi_spec.md) and [`ffi/examples/minimal_kernel_example.c`](../../ffi/examples/minimal_kernel_example.c).
 

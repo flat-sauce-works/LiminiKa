@@ -9,10 +9,10 @@
 
 use std::time::Instant;
 
-use liminika_core::{ComposedVector64, VECTOR_LEN};
+use liminika_core::{ScaledVector64, VECTOR_LEN};
 use liminika_kernel::{
-    ContactLens, KernelDecision, KernelInput, KernelMode, KernelPolicy, KernelState,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResonancePolicy, SeamPolicy,
+    ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResidualPolicy,
     SpaceTopology, step_kernel,
 };
 use liminika_liminal::{
@@ -49,7 +49,7 @@ pub enum CorpusRole {
 /// hardcoded keywords).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorpusRegime {
-    /// Unrelated OOD prompt: `early_calm_return = true`, zero context injection, zero steering.
+    /// Unrelated OOD prompt: `early_nominal_return = true`, zero context injection, zero steering.
     Unobserved,
     /// In-basin grounded fact match (`coherence > calibrated_min_coherence`).
     Interior,
@@ -106,9 +106,9 @@ pub struct CorpusQueryOutcome {
     pub exterior_ids: Vec<u32>,
     /// Grounded context text for prompt augmentation (empty on `Unobserved`).
     pub context_text: String,
-    /// Optional `Lv.2` [`ComposedVector64`] RoPE steering vector strictly authorized by a live
-    /// `Clearance<Action, SeamMatchInfo>` witness (`None` on `Unobserved` or unverified `Exterior`).
-    pub steering_vector: Option<ComposedVector64>,
+    /// Optional `Lv.2` [`ScaledVector64`] RoPE steering vector strictly authorized by a live
+    /// `Clearance<Action, JunctionMatchInfo>` witness (`None` on `Unobserved` or unverified `Exterior`).
+    pub steering_vector: Option<ScaledVector64>,
     /// Pure-data contour directive projected from the query's `Lv.1` [`KernelDecision`].
     pub contour: LlmContourDirective,
     /// Top cosine against fact anchors.
@@ -288,9 +288,9 @@ impl GroundedCorpus {
         let bound_spec = PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40);
         let policy = KernelPolicy {
             bound_spec,
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
         };
         if !policy.is_valid() {
@@ -667,7 +667,7 @@ impl GroundedCorpus {
             }
         }
 
-        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 compose_authorized` (`lane_scores = 0`).
+        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 scale_authorized` (`lane_scores = 0`).
         let t0 = Instant::now();
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
@@ -744,7 +744,7 @@ impl GroundedCorpus {
             };
         }
 
-        // `Unobserved` takes the exact O(1) `early_calm_return = true` path with zero lane score
+        // `Unobserved` takes the exact O(1) `early_nominal_return = true` path with zero lane score
         // overrides; active regimes enter Stage 4 so verified seam support drives Stage 5 lanes.
         self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
@@ -755,7 +755,7 @@ impl GroundedCorpus {
             None
         } else {
             decision.action_clearance().and_then(|clearance| {
-                DeepRopeSteerer::compose_authorized_vector(clearance, &decision, &dynamic_steering)
+                DeepRopeSteerer::scale_authorized_vector(clearance, &decision, &dynamic_steering)
             })
         };
         let kernel_ns = t0.elapsed().as_nanos() as u64;
@@ -858,11 +858,11 @@ mod tests {
         assert!(r_guard.guard_excess_q7 > 0);
         assert!(r_guard.steering_vector.is_some());
 
-        // Neutral OOD query routes to Unobserved with early_calm_return and zero steering.
+        // Neutral OOD query routes to Unobserved with early_nominal_return and zero steering.
         let ood_q = prebake.base_prior.mean.clone();
         let r_ood = corpus.evaluate_query(&ood_q, &prebake, 4_000);
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);
-        assert!(r_ood.decision.early_calm_return);
+        assert!(r_ood.decision.early_nominal_return);
         assert!(r_ood.steering_vector.is_none());
         assert!(r_ood.interior_ids.is_empty() && r_ood.exterior_ids.is_empty());
     }
@@ -969,7 +969,7 @@ mod tests {
             4_000,
         );
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);
-        assert!(r_ood.decision.early_calm_return);
+        assert!(r_ood.decision.early_nominal_return);
         assert!(r_ood.interior_ids.is_empty() && r_ood.exterior_ids.is_empty());
     }
 }

@@ -29,7 +29,7 @@ pub struct BoundSummary {
     /// Index of the bottleneck axis exhibiting `min_headroom_q7` (`0..N`).
     pub bottleneck_axis: u8,
     /// `1` if any axis breached its upper ceiling or latched a fault, `0` otherwise.
-    pub any_wall_or_fault: u8,
+    pub any_ceiling_or_fault: u8,
     /// `1` if every axis permits irreversible actions, `0` if any axis denies them.
     pub permit_irreversible: u8,
     /// Explicit zero-initialized reserved tail bytes.
@@ -47,8 +47,8 @@ impl BoundSummary {
     /// Returns `true` iff at least one axis breached its upper ceiling or latched a fault.
     #[inline(always)]
     #[must_use]
-    pub const fn has_wall_or_fault(self) -> bool {
-        self.any_wall_or_fault != 0
+    pub const fn has_ceiling_or_fault(self) -> bool {
+        self.any_ceiling_or_fault != 0
     }
 }
 
@@ -88,7 +88,7 @@ impl<const N: usize> BoundBank<N> {
 
     /// Reconstructs a persisted [`BoundBank`] fail-closed from explicit axis specs and live
     /// [`ResourceBound`] states, preserving contracted `headroom_q7`, `deficit_q7`, and
-    /// `BOUND_FLAG_WALL`/`BOUND_FLAG_FAULT` latches.
+    /// `BOUND_FLAG_CEILING`/`BOUND_FLAG_FAULT` latches.
     ///
     /// Returns `None` if `N == 0`, `N > BOUND_BANK_MAX_AXES`, or any `spec` or `bound` fails
     /// validation.
@@ -155,7 +155,7 @@ impl<const N: usize> BoundBank<N> {
     /// Computes the current folded [`BoundSummary`] across all `N` axes.
     ///
     /// `bottleneck_axis` ranks urgency strictly as:
-    /// `wall_or_fault` > `!permit_irreversible` > lower `headroom_q7` > lower axis index.
+    /// `ceiling_or_fault` > `!permit_irreversible` > lower `headroom_q7` > lower axis index.
     #[inline]
     #[must_use]
     pub const fn summary(&self) -> BoundSummary {
@@ -185,7 +185,7 @@ pub const fn bound_slice_summary(
     let mut i = 0usize;
     while i < n {
         let b = bounds[i];
-        let wall = b.is_wall_or_fault();
+        let wall = b.is_ceiling_or_fault();
         let permit = b.permit_irreversible(specs[i]);
         let denies = !permit;
         if !permit {
@@ -212,7 +212,7 @@ pub const fn bound_slice_summary(
         min_headroom_q7: min_hr,
         max_deficit_q7: max_def,
         bottleneck_axis: bottleneck as u8,
-        any_wall_or_fault: breached as u8,
+        any_ceiling_or_fault: breached as u8,
         permit_irreversible: all_permit as u8,
         reserved: [0; BOUND_SUMMARY_RESERVED_LEN],
     }
@@ -263,13 +263,13 @@ mod tests {
         ];
         let mut bank = BoundBank::new(specs, [8_000, 8_000, 8_000]).unwrap();
         let s1 = bank.observe_all(&[10_000, 32_768, 10_000], &[false, false, false]);
-        assert!(s1.has_wall_or_fault());
+        assert!(s1.has_ceiling_or_fault());
         assert!(!s1.allows_irreversible());
         assert_eq!(s1.bottleneck_axis, 1);
         assert!(s1.min_headroom_q7 < Q7_UNIT);
 
         let s2 = bank.observe_all(&[10_000, 10_000, 10_000], &[false, false, false]);
-        assert!(!s2.has_wall_or_fault());
+        assert!(!s2.has_ceiling_or_fault());
         assert!(s2.min_headroom_q7 > s1.min_headroom_q7);
     }
 
@@ -283,7 +283,7 @@ mod tests {
         let _ = live.observe_all(&[30_000, 10_000], &[false, true]);
         assert!(live.axis(0).unwrap().headroom_q7 < Q7_UNIT);
         assert_eq!(live.axis(1).unwrap().headroom_q7, 0);
-        assert!(live.summary().has_wall_or_fault());
+        assert!(live.summary().has_ceiling_or_fault());
 
         let mut restored = BoundBank::from_parts(*live.specs(), *live.as_slice()).unwrap();
         assert_eq!(restored, live);

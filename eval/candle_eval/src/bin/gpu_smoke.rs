@@ -188,10 +188,10 @@ fn print_outcome(
 ) {
     println!("--- [{label}] Kernel Telemetry ---");
     println!(
-        "  epoch={} | input_lacuna={:?} | early_calm_return={} | kernel_ns={} ns | retrieval_ns={} ns",
+        "  epoch={} | input_lacuna={:?} | early_nominal_return={} | kernel_ns={} ns | retrieval_ns={} ns",
         outcome.epoch_id,
         outcome.input_lacuna,
-        outcome.decision.early_calm_return,
+        outcome.decision.early_nominal_return,
         outcome.kernel_ns,
         outcome.retrieval_ns
     );
@@ -212,7 +212,7 @@ fn print_outcome(
         outcome.locality_sig, outcome.sig_bands, cos_t1, hamming_t1, matched_subbands_t1
     );
     println!(
-        "  TraceBank: active={} peak_q7={} recall={:?} | HorizonMap: len={} match={}",
+        "  TraceBank: active={} peak_q7={} recall={:?} | PendingMap: len={} match={}",
         outcome.trace_active_count,
         outcome.trace_peak_q7,
         outcome
@@ -234,8 +234,8 @@ fn print_outcome(
     );
     if let Some(ref mem) = outcome.recalled_memory {
         println!(
-            "  Recalled ShortTextMemory[id={} born_epoch={}]: \"{}\"",
-            mem.id, mem.born_epoch, mem.text
+            "  Recalled ShortTextMemory[id={} created_epoch={}]: \"{}\"",
+            mem.id, mem.created_epoch, mem.text
         );
     }
 }
@@ -337,7 +337,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // -----------------------------------------------------------------------
-    // Turn 2: Unrelated calm chat -> O(1) early_calm_return, zero steering, -1 LSB decay
+    // Turn 2: Unrelated calm chat -> O(1) early_nominal_return, zero steering, -1 LSB decay
     // -----------------------------------------------------------------------
     let prompt_t2 = "Tell me a simple everyday way to make a warm cup of green tea.";
     let q_t2 = extract_pooled_prompt(&model, &tokenizer, prompt_t2, artifact.layer_mask)?;

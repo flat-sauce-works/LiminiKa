@@ -186,7 +186,7 @@ fn run_ood_suite(
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
-        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_calm_return {
+        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
         } else {
@@ -868,7 +868,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
             let out = en_corpus.evaluate_query_with_tokens(&q, &toks, &prebake, vram_q15);
             k_ns_sum += out.kernel_ns;
-            if out.decision.early_calm_return {
+            if out.decision.early_nominal_return {
                 byp += 1;
             }
             let body = if use_ctx && !out.context_text.is_empty() {

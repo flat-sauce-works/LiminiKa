@@ -71,7 +71,7 @@ struct SharedModelEntry {
 /// Shares immutable model calibration data ([`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`])
 /// across sibling spaces running on the same model and retains strictly presentation-layer
 /// [`ShortTextMemory`]. All authoritative kernel state banks (`KernelState`, `BoundBank`,
-/// `TraceBank`, `HorizonMap`) live exclusively inside [`liminika_host::DomainRuntime`].
+/// `TraceBank`, `PendingMap`) live exclusively inside [`liminika_host::DomainRuntime`].
 #[derive(Debug, Clone)]
 pub struct LlmSlot {
     slot_id: ExecutorSlotId,

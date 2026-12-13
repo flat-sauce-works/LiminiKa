@@ -3,7 +3,7 @@
 
 //! SQLite-style byte-level fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation) for the
 //! `Lv.2` `.lmnkc` / `LMNK` Container v3 (`0x0000_0900`) format plus an independent `i64`
-//! arithmetic reference differential check for `scale_vector_64_q7` / `compose_authorized`
+//! arithmetic reference differential check for `scale_vector_64_q7` / `scale_authorized`
 //! (`0 unsafe`, Miri-safe).
 
 #![forbid(unsafe_code)]
@@ -14,13 +14,13 @@ use liminika_core::{
     CONTAINER_RESERVED_LEN, ContainerError, ContainerView, HDR_OFF_HEADER_CRC32, HDR_OFF_RESERVED,
     HDR_OFF_SECTION_COUNT, HDR_OFF_SECTION_TABLE_CRC32, MAX_CONTAINER_SECTIONS,
     SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compose_authorized, compute_crc32_ieee,
-    encode_container, encode_container_with_len, required_container_len, scale_vector_64_q7,
+    SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compute_crc32_ieee, encode_container,
+    encode_container_with_len, required_container_len, scale_authorized, scale_vector_64_q7,
 };
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
     TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
@@ -262,7 +262,7 @@ fn naive_scale_reference(
 }
 
 #[test]
-fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
+fn scale_vector_and_scale_authorized_match_independent_i64_reference() {
     let mut rng = SplitMix64::new(0x0C02_0008_CAFE_0001);
     #[cfg(miri)]
     let iters = 32usize;
@@ -286,7 +286,7 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
         assert_eq!(got.q7, exp_q7, "iter={iter}: q7 diverged from i64 ref");
     }
 
-    // Verify `compose_authorized` refuses fail-closed when paired with calm, vetoed, or faulted
+    // Verify `scale_authorized` refuses fail-closed when paired with calm, vetoed, or faulted
     // `KernelDecision` instances (even if a valid `Clearance<Action>` witness is borrowed from a
     // clean active turn).
     let mut topo = SpaceTopology::empty();
@@ -315,9 +315,9 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
     let mut state = KernelState::new(4_096, 0);
@@ -343,7 +343,7 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
         .action_clearance()
         .expect("exterior non-egress turn mints Action clearance");
     let lane_vecs = [[24i8; VECTOR_LEN]; MAX_LANES];
-    let composed = compose_authorized(clearance, &active_dec, &lane_vecs)
+    let composed = scale_authorized(clearance, &active_dec, &lane_vecs)
         .expect("clean active turn composes authorized vector");
     let expected = scale_vector_64_q7(
         &lane_vecs[usize::from(active_dec.lane.primary_lane)],
@@ -361,7 +361,7 @@ fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
     veto_in.observations[2].lacuna_code = LACUNA_CODE_EXTERIOR;
     let veto_dec = step_kernel(&topo, &policy, &mut state, &veto_in);
     assert!(veto_dec.turn_taint_vetoed);
-    assert!(compose_authorized(clearance, &veto_dec, &lane_vecs).is_none());
+    assert!(scale_authorized(clearance, &veto_dec, &lane_vecs).is_none());
 }
 
 #[test]

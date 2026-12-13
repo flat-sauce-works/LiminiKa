@@ -11,12 +11,12 @@ use crate::epoch::AgeEpochs;
 use crate::invariants::{
     ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_KIND_TENSION,
-    PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT, PORT_OBS_FLAG_RESOLVED,
-    PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED, PORT_OBS_KNOWN_FLAGS,
-    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
-    PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT,
-    RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY,
+    PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT,
+    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
+    PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_JUNCTION_ACTIVE,
+    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX,
+    Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
@@ -108,8 +108,8 @@ impl ScopeFrame {
 /// Portable 16-byte (`#[repr(C, align(4))]`, zero implicit padding) single-step port observation.
 ///
 /// Carries strictly a 4x8-bit neighborhood locality signature (`locality_sig`) for contact
-/// imprinting; integrity digests belong exclusively to the storage layer and never share this
-/// structure.
+/// channel projection; integrity digests belong exclusively to the storage layer and never share
+/// this structure.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PortObservation {
@@ -174,7 +174,7 @@ impl PortObservation {
     /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`,
     /// non-zero `reserved` bytes, out-of-range fixed-point values (`conflict_q7` fault bit /
     /// `> Q7_MAX`, `pressure_q15 > Q15_UNIT`, `deficit_q7 > Q7_UNIT`, `confidence_q7 > Q7_UNIT`),
-    /// or unknown restriction / reserved `obs_flags` bits.
+    /// or unknown policy tag / restriction / reserved `obs_flags` bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_fault(self) -> bool {
@@ -184,6 +184,7 @@ impl PortObservation {
             | (self.pressure_q15 > Q15_UNIT)
             | (self.deficit_q7 > Q7_UNIT)
             | (self.confidence_q7 > Q7_UNIT)
+            | ((self.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0)
             | ((self.restrict_mask & !RESTRICT_KNOWN_MASK) != 0)
             | (self.lacuna_code >= LACUNA_CODE_UNDEFINED)
     }
@@ -232,7 +233,7 @@ impl PortObservation {
         if (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 {
             obs_flags |= PORT_OBS_FLAG_VETOED;
         }
-        if (pulse.pulse_flags & PULSE_FLAG_SEAM_ACTIVE) != 0 {
+        if (pulse.pulse_flags & PULSE_FLAG_JUNCTION_ACTIVE) != 0 {
             obs_flags |= PORT_OBS_FLAG_RESOLVED;
         }
         if (pulse.pulse_flags & PULSE_FLAG_CROSS_KIND_TENSION) != 0 {
@@ -293,8 +294,8 @@ mod tests {
 
     use super::*;
     use crate::invariants::{
-        POLICY_TAG_APPROVAL_GATE, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-        POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT, RESTRICT_PINNED,
+        POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_FAULT,
+        RESTRICT_PINNED,
     };
 
     #[test]
@@ -336,14 +337,13 @@ mod tests {
         pulse.confidence_q7 = 112;
         pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
         pulse.pulse_flags = PULSE_FLAG_OBSERVED
-            | PULSE_FLAG_SEAM_ACTIVE
+            | PULSE_FLAG_JUNCTION_ACTIVE
             | PULSE_FLAG_CROSS_KIND_TENSION
             | PULSE_FLAG_TIMELESS_DOMAIN;
         let emitted = PolicyTag::new(
             POLICY_TAG_SECRET
                 | POLICY_TAG_UNTRUSTED_IN
                 | POLICY_TAG_LOCAL_ONLY
-                | POLICY_TAG_APPROVAL_GATE
                 | POLICY_TAG_PINNED_GUARD,
         );
         let obs = PortObservation::from_cross_space_pulse(&pulse, emitted, AgeEpochs::new(2));
@@ -386,6 +386,13 @@ mod tests {
         let mut bad_restrict = obs;
         bad_restrict.restrict_mask = 0x80;
         assert!(bad_restrict.is_fault());
+        // Excised bit 3 (former immutable) and policy_tag bits 4..=5 fail closed.
+        let mut bad_res_b3 = obs;
+        bad_res_b3.restrict_mask = 1 << 3;
+        assert!(bad_res_b3.is_fault());
+        let mut bad_tag_b4 = obs;
+        bad_tag_b4.policy_tag = 1 << 4;
+        assert!(bad_tag_b4.is_fault());
 
         pulse.taint_restrict_mask |= RESTRICT_PINNED;
         pulse.pulse_flags |= PULSE_FLAG_FAULT;

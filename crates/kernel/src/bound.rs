@@ -18,7 +18,7 @@ use core::mem::size_of;
 use liminika_liminal::{Q7_UNIT, Q15_UNIT};
 
 use crate::invariants::{
-    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, EMA_SHIFT_MAX,
+    BOUND_FLAG_CEILING, BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_KNOWN_FLAGS, EMA_SHIFT_MAX,
     POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT,
     RESOURCE_BOUND_RESERVED_LEN, STEP_BUDGET_RESERVED_LEN,
 };
@@ -152,7 +152,7 @@ impl ResourceBound {
             self.status_flags |= BOUND_FLAG_FAULT;
             return;
         }
-        self.status_flags &= !(BOUND_FLAG_WALL | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT);
+        self.status_flags &= !(BOUND_FLAG_CEILING | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT);
 
         let sample = if sample_q15 > Q15_UNIT {
             Q15_UNIT
@@ -179,7 +179,7 @@ impl ResourceBound {
             let drop = if raw_drop == 0 { 1 } else { raw_drop };
             self.headroom_q7 = self.headroom_q7.saturating_sub(drop);
             self.deficit_q7 = 0;
-            self.status_flags |= BOUND_FLAG_WALL;
+            self.status_flags |= BOUND_FLAG_CEILING;
         } else if sample < spec.floor_q15 {
             let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
             self.headroom_q7 = if recovered > Q7_UNIT {
@@ -214,18 +214,18 @@ impl ResourceBound {
     #[must_use]
     pub const fn permit_irreversible(self, spec: PhysicalBoundSpec) -> bool {
         spec.is_valid()
-            && (self.status_flags & (BOUND_FLAG_WALL | BOUND_FLAG_FAULT)) == 0
+            && (self.status_flags & (BOUND_FLAG_CEILING | BOUND_FLAG_FAULT)) == 0
             && self.headroom_q7 >= spec.min_headroom_q7
     }
 
     /// Returns `true` when an upper ceiling breach or fault is active.
     #[inline(always)]
     #[must_use]
-    pub const fn is_wall_or_fault(self) -> bool {
-        (self.status_flags & (BOUND_FLAG_WALL | BOUND_FLAG_FAULT)) != 0
+    pub const fn is_ceiling_or_fault(self) -> bool {
+        (self.status_flags & (BOUND_FLAG_CEILING | BOUND_FLAG_FAULT)) != 0
     }
 
-    /// Folds `(min_headroom_q7, max_deficit_q7, any_wall_or_fault)` across any slice of bounds.
+    /// Folds `(min_headroom_q7, max_deficit_q7, any_ceiling_or_fault)` across any slice of bounds.
     #[inline]
     #[must_use]
     pub const fn fold_bank(bounds: &[Self]) -> (u8, u8, bool) {
@@ -241,7 +241,7 @@ impl ResourceBound {
             if b.deficit_q7 > max_def {
                 max_def = b.deficit_q7;
             }
-            if b.is_wall_or_fault() {
+            if b.is_ceiling_or_fault() {
                 breached = true;
             }
             i += 1;
@@ -343,7 +343,7 @@ mod tests {
 
         // Spike above ceiling contracts headroom and blocks irreversible action.
         bound.observe_load(spec, 32_768, false);
-        assert!(bound.is_wall_or_fault());
+        assert!(bound.is_ceiling_or_fault());
         assert!(!bound.permit_irreversible(spec));
         assert!(bound.headroom_q7 < Q7_UNIT);
 

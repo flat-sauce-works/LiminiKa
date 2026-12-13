@@ -13,8 +13,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_core::{BoundBank, HorizonMap, TraceBank};
-use liminika_kernel::{KernelState, PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo};
+use liminika_core::{BoundBank, PendingMap, TraceBank};
+use liminika_kernel::{JunctionMatchInfo, KernelState, PhysicalBoundSpec, ResidualPolicy};
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, PortObservation, TemporalKind,
 };
@@ -22,9 +22,9 @@ use liminika_liminal::{
 use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
-use crate::clock::{AbsenceClockMode, EvaporationUnitSec, WallClockSec};
+use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::state_store::{
-    DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
+    DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
     PersistenceMode, SpaceStateStore, StateStoreError,
 };
 use crate::telemetry::HOST_BOUND_AXES;
@@ -45,7 +45,7 @@ pub const RESONANCE_MIN_BANDS: u8 = 2;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColdSpaceSpec {
     pub(crate) bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    pub(crate) resonance: ResonancePolicy,
+    pub(crate) residual: ResidualPolicy,
     pub(crate) absence_mode: AbsenceClockMode,
 }
 
@@ -294,11 +294,11 @@ impl PageManager {
         blueprint: &AtlasBlueprint,
         store: Box<dyn SpaceStateStore>,
         lru_capacity: usize,
-        evaporation_unit_sec: EvaporationUnitSec,
+        decay_unit_sec: DecayUnitSec,
     ) -> Result<Self, PagerError> {
         let atlas = TopologyAtlas::from_blueprint(blueprint)?;
         let dynamic = DynamicSpaceTable::for_atlas(&atlas);
-        let cold_specs = build_cold_specs(&atlas, blueprint, evaporation_unit_sec);
+        let cold_specs = build_cold_specs(&atlas, blueprint, decay_unit_sec);
         let cap = lru_capacity.max(1);
         Ok(Self {
             atlas,
@@ -427,7 +427,7 @@ impl PageManager {
     }
 
     /// Atomically swaps the immutable [`TopologyAtlas`] only upon consuming a valid `Lv.1`
-    /// [`Clearance<Commit, SeamMatchInfo>`], flushing and clearing the resident LRU working set.
+    /// [`Clearance<Commit, JunctionMatchInfo>`], flushing and clearing the resident LRU working set.
     ///
     /// Callers synchronizing external executor slot caches should use
     /// [`Self::commit_atlas_mutation_with_hook`] so resident slots receive
@@ -437,15 +437,15 @@ impl PageManager {
     /// Returns [`PagerError`] if clearance validation, new blueprint auditing, or flush fails.
     pub fn commit_atlas_mutation(
         &mut self,
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        evaporation_unit_sec: EvaporationUnitSec,
+        decay_unit_sec: DecayUnitSec,
     ) -> Result<(), PagerError> {
-        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, None)
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, decay_unit_sec, None)
     }
 
     /// Atomically swaps the immutable [`TopologyAtlas`] upon consuming a valid `Lv.1`
-    /// [`Clearance<Commit, SeamMatchInfo>`], notifying `hook` via
+    /// [`Clearance<Commit, JunctionMatchInfo>`], notifying `hook` via
     /// [`ExecutorSlotHook::on_slot_evicted`] for every resident space bound to an
     /// [`ExecutorSlotId`] before clearing the LRU working set.
     ///
@@ -454,19 +454,19 @@ impl PageManager {
     /// On error, `hook` is not notified and the current resident working set remains intact.
     pub fn commit_atlas_mutation_with_hook(
         &mut self,
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        evaporation_unit_sec: EvaporationUnitSec,
+        decay_unit_sec: DecayUnitSec,
         hook: &mut impl ExecutorSlotHook,
     ) -> Result<(), PagerError> {
-        self.commit_atlas_mutation_impl(clearance, next_blueprint, evaporation_unit_sec, Some(hook))
+        self.commit_atlas_mutation_impl(clearance, next_blueprint, decay_unit_sec, Some(hook))
     }
 
     pub(crate) fn commit_atlas_mutation_impl(
         &mut self,
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        evaporation_unit_sec: EvaporationUnitSec,
+        decay_unit_sec: DecayUnitSec,
         hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
     ) -> Result<(), PagerError> {
         let next_atlas = TopologyAtlas::commit_mutation(clearance, next_blueprint)?;
@@ -482,7 +482,7 @@ impl PageManager {
         }
         self.resident.clear();
         self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);
-        self.cold_specs = build_cold_specs(&next_atlas, next_blueprint, evaporation_unit_sec);
+        self.cold_specs = build_cold_specs(&next_atlas, next_blueprint, decay_unit_sec);
         self.atlas = next_atlas;
         Ok(())
     }
@@ -555,7 +555,7 @@ impl PageManager {
                     .ok_or(PagerError::InvalidBoundSpec(id))?;
                 let evap_unit = match cold.absence_mode {
                     AbsenceClockMode::HostPhysicalSec(u) => u,
-                    AbsenceClockMode::ParentTurns(_) => EvaporationUnitSec::DISABLED,
+                    AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
                 };
                 (
                     DormantSpaceState {
@@ -563,16 +563,16 @@ impl PageManager {
                             schema_version: LMNKL_SCHEMA_VERSION,
                             logical_epoch_id: LogicalEpoch::ZERO,
                             last_active_unix_sec: now_unix_sec,
-                            evaporation_unit_sec: evap_unit,
+                            decay_unit_sec: evap_unit,
                             topology_crc32: expected_crc,
                             last_seen_parent_epoch: LogicalEpoch::ZERO,
                             phase_window_bits: 0,
                             last_pulse: BoundaryPulse::zeroed(),
                         },
-                        kernel_state: KernelState::new(0, cold.resonance.floor_q7),
+                        kernel_state: KernelState::new(0, cold.residual.floor_q7),
                         trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
                         bound_bank,
-                        horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
+                        pending_map: PendingMap::<HOST_PENDING_CAP>::empty(),
                     },
                     None,
                     false,
@@ -641,7 +641,7 @@ impl PageManager {
 fn build_cold_specs(
     atlas: &TopologyAtlas,
     blueprint: &AtlasBlueprint,
-    default_evap: EvaporationUnitSec,
+    default_evap: DecayUnitSec,
 ) -> Vec<ColdSpaceSpec> {
     blueprint
         .spaces
@@ -660,7 +660,7 @@ fn build_cold_specs(
             };
             ColdSpaceSpec {
                 bound_specs: sp.bound_specs,
-                resonance: sp.resonance,
+                residual: sp.residual,
                 absence_mode,
             }
         })

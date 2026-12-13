@@ -22,7 +22,7 @@ use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
     SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
-    default_host_bounds, default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp,
+    default_host_bounds, default_host_residual, digest_to_hex, pack_lmnk_to_lmnkp,
     validate_local_output_path, verify_lmnkp, write_lmnkp_file_atomic,
 };
 
@@ -534,8 +534,7 @@ fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp =
-        compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
+    let bp = compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_residual())?;
     let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     let local_count = (0..atlas.len())
@@ -625,7 +624,7 @@ fn cmd_verify<W: Write>(
     };
 
     let verified = verify_lmnkp(bytes, &policy)?;
-    let (_bp, atlas) = verified.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+    let (_bp, atlas) = verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
 
     write_line(
@@ -658,8 +657,7 @@ fn cmd_inspect<W: Write>(
         parsed
     };
     let rel = blueprint_rel_label(input);
-    let bp =
-        compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_resonance())?;
+    let bp = compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_residual())?;
     let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     if mermaid {

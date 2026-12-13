@@ -72,12 +72,14 @@ int main(void) {
     policy.bound_spec.ema_shift = 3U;
     policy.bound_spec.recovery_q7 = 8U;
     policy.bound_spec.min_headroom_q7 = 32U;
-    policy.resonance.mode = (uint8_t)LMNK_KERNEL_MODE_STRICT;
-    policy.resonance.decay_shift = 2U;
-    policy.resonance.emit_cost_q7 = 16U;
+    policy.residual.mode = (uint8_t)LMNK_KERNEL_MODE_STRICT;
+    policy.residual.decay_shift = 2U;
+    policy.residual.emit_cost_q7 = 16U;
     policy.contact_lens.channel_mask = (uint16_t)LMNK_FULL_CHANNEL_MASK;
-    policy.seam_policy.tag_clauses[0].watch_mask = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
-    policy.seam_policy.tag_clauses[0].bad_pattern = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
+    policy.junction_policy.tag_clauses[0].watch_mask =
+        (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
+    policy.junction_policy.tag_clauses[0].bad_pattern =
+        (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
     policy.step_budget_limit = 4U;
 
     lmnk_kernel_step_params_t params;
@@ -97,7 +99,8 @@ int main(void) {
     decision.struct_size = (uint32_t)sizeof(decision);
 
     st = lmnk_kernel_step(&topo, &policy, &state, &params, &pulse, &decision);
-    if (LMNK_FAILED(st) || (decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) == 0U ||
+    if (LMNK_FAILED(st) ||
+        (decision.decision_flags & LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN) == 0U ||
         pulse.epoch_id != 1U) {
         fprintf(stderr, "lmnk_kernel_step failed: %s\n", lmnk_status_to_string(st));
         return 5;
@@ -139,7 +142,7 @@ int main(void) {
 
     printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", calm=%u, container=%zu B).\n",
            lmnk_abi_version_string(), pulse.epoch_id,
-           (unsigned)((decision.decision_flags & LMNK_DECISION_FLAG_EARLY_CALM_RETURN) != 0U),
+           (unsigned)((decision.decision_flags & LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN) != 0U),
            written);
     return 0;
 }

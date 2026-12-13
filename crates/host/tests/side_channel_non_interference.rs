@@ -5,15 +5,15 @@
 //! `DomainRuntime`, and `ObserverIndex` Tier-2 warm-pool partitioning.
 
 use liminika_host::{
-    AtlasBlueprint, AxisId, AxisReading, BrokerDomain, DomainId, DomainMapFilter, DomainRuntime,
-    DomainStepRequest, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource,
+    AtlasBlueprint, AxisId, AxisReading, BrokerDomain, DecayUnitSec, DomainId, DomainMapFilter,
+    DomainRuntime, DomainStepRequest, ExecutorSlotHook, ExecutorSlotId, HostTelemetrySource,
     MapTelemetryIndex, NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator,
     PulseVisibility, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
     TelemetryPulseUpdate, TelemetryScope, WallClockSec,
 };
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
-    PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology,
+    PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
     StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
@@ -42,8 +42,8 @@ fn default_bounds() -> [PhysicalBoundSpec; 2] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn make_portable_egress_view_topo() -> SpaceTopology {
@@ -111,7 +111,7 @@ fn make_space(
         domain_tag: 0,
         topology,
         bound_specs: default_bounds(),
-        resonance: default_resonance(),
+        residual: default_residual(),
         page_locator: PageLocator {
             blueprint_rel: format!("{name}.lmnk"),
             state_rel: None,
@@ -212,7 +212,7 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("control runtime");
@@ -237,7 +237,7 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("adversarial runtime");
@@ -322,7 +322,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("control runtime");
@@ -346,7 +346,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("adversarial runtime");
@@ -427,7 +427,7 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");
@@ -612,7 +612,7 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");
@@ -849,7 +849,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("control runtime");
@@ -881,7 +881,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("adversarial runtime");

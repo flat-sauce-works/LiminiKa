@@ -15,17 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_core::{
-    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, HorizonMap,
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, PendingMap,
     SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, encode_container, required_container_len,
 };
 use liminika_host::{
-    DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP,
-    HostMeta, LMNKL_SCHEMA_VERSION, PathGuardError, PersistenceMode, SpaceStateStore,
-    StateStoreError, WallClockSec, compute_topology_crc32,
+    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
+    LMNKL_SCHEMA_VERSION, PathGuardError, PersistenceMode, SpaceStateStore, StateStoreError,
+    WallClockSec, compute_topology_crc32,
 };
 use liminika_kernel::{
     KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     BoundaryPulse, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
@@ -36,7 +36,7 @@ use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LmnkPackageBuilder, LmnkPackageError,
     LmnkPackageOwned, LocalStateStore, SigningKeyPair, SpecCompileError, StateIoError,
     VerifyingPublicKey, compile_spec_to_blueprint, compute_blake3_bytes, decode_lmnkl,
-    default_host_bounds, default_host_resonance, digest_to_hex, encode_lmnkl, pack_lmnk_to_lmnkp,
+    default_host_bounds, default_host_residual, digest_to_hex, encode_lmnkl, pack_lmnk_to_lmnkp,
     seal_container_sections_with_hash, validate_local_output_path, verify_container_integrity,
     verify_lmnkp,
 };
@@ -87,7 +87,7 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
             schema_version: LMNKL_SCHEMA_VERSION,
             logical_epoch_id: LogicalEpoch::new(epoch),
             last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
-            evaporation_unit_sec: EvaporationUnitSec::new(60),
+            decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
             last_seen_parent_epoch: LogicalEpoch::new(epoch),
             phase_window_bits: 0,
@@ -96,7 +96,7 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
         kernel_state,
         trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
         bound_bank,
-        horizon_map: HorizonMap::<HOST_HORIZON_CAP>::empty(),
+        pending_map: PendingMap::<HOST_PENDING_CAP>::empty(),
     }
 }
 
@@ -386,13 +386,13 @@ fn store_error_boundary_matrix_covers_all_variants() {
         "space bad { role = anchor",
         "bad.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect_err("syntax error maps to SpecCompileError::Spec");
     assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
 
     let valid_doc = parse_and_validate_lmnk("space root { role = anchor }\n").unwrap();
-    let bad_res = ResonancePolicy::new(KernelMode::Strict, 0, 8, 0);
+    let bad_res = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
     let atlas_err = liminika_store::compile_lmnk_source_to_atlas(
         "space root { role = anchor }\n",
         "bad_pol.lmnk",
@@ -412,7 +412,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         &bad_parent_doc,
         "pp.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect_err("unknown parent maps to InvalidParentPortBinding");
     assert!(matches!(
@@ -433,7 +433,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         &full_doc,
         "limit.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect_err("17 ports must trigger SpecCompileError::TopologyLimit");
     assert!(matches!(lim_err, SpecCompileError::TopologyLimit { .. }));
@@ -493,7 +493,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         0,
         WallClockSec::ZERO,
         &[SectionInput {
-            kind: liminika_core::SECTION_KIND_VECTOR_BANK,
+            kind: liminika_core::SECTION_KIND_TRACE_BANK,
             flags: 0,
             payload: res_bytes,
         }],

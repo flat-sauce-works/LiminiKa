@@ -59,7 +59,7 @@ resource fast_table {{
 space root {{
     role = anchor
     allow_bypass = true
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
 
     port p0 {{
         slot = 0
@@ -93,7 +93,7 @@ space root {{
         role = subspace
         local_only = true
         state = "local/vault.lmnkl"
-        evaporation_unit_sec = 60
+        decay_unit_sec = 60
         restrict = local_only | no_egress
         uses = fast_table
     }}
@@ -260,7 +260,7 @@ space s {
     fn validates_temporal_kind_depth_clock_rules_and_observes_links() {
         let valid = r#"
 space root {
-    evaporation_unit_sec = 86400
+    decay_unit_sec = 86400
     port p_anchor { slot = 0 role = anchor }
     port p_branch { slot = 1 role = subspace }
     port p_rules { slot = 2 role = timeless observes = shared_rules }
@@ -268,10 +268,10 @@ space root {
 
     space branch {
         parent_port = p_branch
-        evaporation_unit_sec = 3600
+        decay_unit_sec = 3600
 
         space leaf {
-            parent_evap_epochs = 8
+            parent_decay_epochs = 8
             observes = shared_rules
         }
     }
@@ -284,7 +284,7 @@ space root {
 "#;
         let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk");
         assert_eq!(doc.spaces[3].kind, SpecTemporalKind::Timeless);
-        assert_eq!(doc.spaces[2].parent_evap_epochs, Some(8));
+        assert_eq!(doc.spaces[2].parent_decay_epochs, Some(8));
         assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
         assert_eq!(
             doc.spaces[0].ports[2].observes.as_deref(),
@@ -295,12 +295,12 @@ space root {
         let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk");
         assert_eq!(reparsed.render_canonical(), rendered);
 
-        // 1. Reject depth >= 2 with non-zero evaporation_unit_sec.
+        // 1. Reject depth >= 2 with non-zero decay_unit_sec.
         let bad_depth2 = r#"
 space r {
     space b {
         space leaf {
-            evaporation_unit_sec = 60
+            decay_unit_sec = 60
         }
     }
 }
@@ -310,10 +310,10 @@ space r {
             SpecErrorKind::InvalidStructure
         );
 
-        // 2. Reject timeless space with non-zero evaporation or parent_evap_epochs.
+        // 2. Reject timeless space with non-zero evaporation or parent_decay_epochs.
         for bad_tl in [
-            "space t { kind = timeless evaporation_unit_sec = 60 }\n",
-            "space t { kind = timeless parent_evap_epochs = 4 }\n",
+            "space t { kind = timeless decay_unit_sec = 60 }\n",
+            "space t { kind = timeless parent_decay_epochs = 4 }\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(bad_tl).unwrap_err().kind,

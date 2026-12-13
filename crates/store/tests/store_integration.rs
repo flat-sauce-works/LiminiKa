@@ -12,17 +12,17 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
+use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AtlasBlueprint, DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec,
-    HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator,
+    AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainStepRequest, DormantSpaceState,
+    HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator,
     PersistenceMode, SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec,
     compute_topology_crc32,
 };
 use liminika_kernel::{
-    CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ChannelFace, ChannelMaskSpec, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK,
+    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -39,8 +39,8 @@ fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn make_leaf_topology(local_only: bool) -> SpaceTopology {
@@ -98,7 +98,7 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
     let bounds = default_bounds();
     let mut bbank = BoundBank::new(bounds, [8_000, 8_000]).unwrap();
     let _ = bbank.observe_all(&[30_000, 10_000], &[false, true]);
-    assert!(bbank.summary().has_wall_or_fault());
+    assert!(bbank.summary().has_ceiling_or_fault());
 
     let mut tbank: TraceBank<HOST_TRACE_CAP> = TraceBank::empty();
     let _ = tbank.deposit(TraceDeposit {
@@ -119,7 +119,7 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
     });
 
     for _ in 0..100 {
-        let _ = tbank.evaporate_all(2);
+        let _ = tbank.decay_all(2);
     }
     assert_eq!(tbank.active_count(), 1);
     assert_eq!(tbank.pinned_count(), 1);
@@ -134,10 +134,10 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
         amount_q7: 40,
         floor_q7: 0,
     });
-    let mut hmap: HorizonMap<HOST_HORIZON_CAP> = HorizonMap::empty();
+    let mut hmap: PendingMap<HOST_PENDING_CAP> = PendingMap::empty();
     let mut budget = StepBudget::new(4);
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let pred = CutFace::actual(7, shape, PolicyTag::NONE, 0, 50, 0x55_66_77_88)
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let pred = ChannelFace::actual(7, shape, PolicyTag::NONE, 0, 50, 0x55_66_77_88)
         .unwrap()
         .abstract_upward(&mut budget, 2)
         .unwrap();
@@ -153,7 +153,7 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
             schema_version: LMNKL_SCHEMA_VERSION,
             logical_epoch_id: LogicalEpoch::new(100),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
-            evaporation_unit_sec: EvaporationUnitSec::new(60),
+            decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
@@ -162,7 +162,7 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
         kernel_state: kstate,
         trace_bank: tbank,
         bound_bank: bbank,
-        horizon_map: hmap,
+        pending_map: hmap,
     };
 
     let saved_path = store
@@ -175,14 +175,14 @@ fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
         .expect("load verified")
         .expect("some state");
     assert_eq!(reloaded, live);
-    assert!(reloaded.bound_bank.summary().has_wall_or_fault());
+    assert!(reloaded.bound_bank.summary().has_ceiling_or_fault());
 
-    let rollback_ticks = reloaded.apply_absence_evaporation(WallClockSec::new(1_699_999_000), 2, 0);
+    let rollback_ticks = reloaded.apply_absence_decay(WallClockSec::new(1_699_999_000), 2, 0);
     assert_eq!(rollback_ticks, 0);
     assert_eq!(reloaded, live);
 
     let before_unpinned = reloaded.trace_bank.get(1).unwrap().trace.level_q7;
-    let applied = reloaded.apply_absence_evaporation(WallClockSec::new(1_700_000_300), 2, 0);
+    let applied = reloaded.apply_absence_decay(WallClockSec::new(1_700_000_300), 2, 0);
     assert_eq!(applied, 5);
     assert_eq!(reloaded.trace_bank.get(0).unwrap().trace.level_q7, 90);
     assert!(reloaded.trace_bank.get(1).unwrap().trace.level_q7 < before_unpinned);
@@ -217,7 +217,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             schema_version: LMNKL_SCHEMA_VERSION,
             logical_epoch_id: LogicalEpoch::new(9),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
-            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
@@ -226,7 +226,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         kernel_state: KernelState::new(0, 0),
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
-        horizon_map: HorizonMap::empty(),
+        pending_map: PendingMap::empty(),
     };
     assert_eq!(
         eph_store
@@ -256,14 +256,14 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
             domain_tag: 0,
             topology: topo,
             bound_specs: bounds,
-            resonance: default_resonance(),
+            residual: default_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "root.lmnk".to_string(),
                 state_rel: Some("local/root.lmnkl".to_string()),
             },
             executor_slot: None,
             absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
-                EvaporationUnitSec::new(60),
+                DecayUnitSec::new(60),
             )),
         }],
         cross_links: Vec::new(),
@@ -280,7 +280,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         &bp,
         Box::new(store1),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::new(1_700_000_000),
     )
     .expect("runtime1");
@@ -315,7 +315,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
         &bp,
         Box::new(store2),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::new(1_700_000_120),
     )
     .expect("runtime2");
@@ -358,7 +358,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
                 schema_version: LMNKL_SCHEMA_VERSION,
                 logical_epoch_id: LogicalEpoch::new(epoch),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
-                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: topo_crc,
                 last_seen_parent_epoch: LogicalEpoch::ZERO,
                 phase_window_bits: 0,
@@ -367,7 +367,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
             kernel_state: ks,
             trace_bank: TraceBank::empty(),
             bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
-            horizon_map: HorizonMap::empty(),
+            pending_map: PendingMap::empty(),
         }
     };
     let state = make_state(1);
@@ -439,7 +439,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
             schema_version: LMNKL_SCHEMA_VERSION,
             logical_epoch_id: LogicalEpoch::new(3),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
-            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
@@ -448,7 +448,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         kernel_state: ks,
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
-        horizon_map: HorizonMap::empty(),
+        pending_map: PendingMap::empty(),
     };
 
     // 1. Pre-existing directory at `.corrupt` is never removed or overwritten on quarantine.

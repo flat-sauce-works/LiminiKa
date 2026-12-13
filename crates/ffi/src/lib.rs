@@ -30,7 +30,7 @@ use liminika_liminal::{
 pub mod container;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
-/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
+/// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `PendingMap`).
 pub mod state_banks;
 /// Canonical `0x0000_0900` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
@@ -39,7 +39,7 @@ pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
 pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_validate};
-pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
+pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_pending_map_step, lmnk_trace_bank_step};
 pub use self::types::*;
 
 const ABI_VERSION_CSTR: &CStr = c"0.9.0";
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             size_kernel_state: size_of::<KernelState>() as u32,
             size_trace_bank: size_of::<LmnkTraceBank>() as u32,
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
-            size_horizon_map: size_of::<LmnkHorizonMap>() as u32,
+            size_pending_map: size_of::<LmnkPendingMap>() as u32,
             reserved: [0; 3],
         };
         // SAFETY: Non-null and alignment validated above; caller guarantees exclusive writable

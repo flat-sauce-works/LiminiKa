@@ -49,7 +49,7 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
     "LANE_FLAG_",
     "BOUND_FLAG_",
     "LENS_FLAG_",
-    "SEAM_MATCH_FLAG_",
+    "JUNCTION_MATCH_FLAG_",
     "TRACE_SLOT_FLAG_",
     "CONTAINER_FLAG_",
     "LMNK_DECISION_FLAG_",
@@ -57,17 +57,8 @@ pub const MONITORED_FLAG_PREFIXES: &[&str] = &[
 
 /// Bit-flag constants intentionally exposed for caller-defined TCAM clauses or `.lmnk` spec
 /// declarations (checked bidirectionally: if a listed flag gains a direct runtime reader, the
-/// allowlist entry fails as stale).
-pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[
-    (
-        "POLICY_TAG_APPROVAL_GATE",
-        "Caller-composed positive guard bit for TagClause::require_any_of; tracked for v0.9 review.",
-    ),
-    (
-        "RESTRICT_IMMUTABLE",
-        "Declarative .lmnk restriction bit parsed by SpecRestrict::Immutable; tracked for v0.9 review.",
-    ),
-];
+/// allowlist entry fails as stale). Empty (`0` exceptions) in ABI `0x0000_0900`.
+pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[];
 
 /// Rust source files whose `pub const` bit-flag definitions are audited by Static Bulwark 1a.
 pub const WIRE_FLAG_LEDGER_FILES: &[&str] = &[
@@ -160,8 +151,8 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "conflict_q7",
             "residual_q7",
             "verified_link_count",
-            "bridged_link_count",
-            "latent_echo_count",
+            "provisional_link_count",
+            "synthetic_pair_count",
             "budget_remaining",
             "confidence_q7",
             "tension_q7",
@@ -248,9 +239,9 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
-        rust_name: "ResonancePolicy",
-        c_typedef: Some("lmnk_resonance_policy_t"),
-        defining_file: "crates/kernel/src/step.rs",
+        rust_name: "ResidualPolicy",
+        c_typedef: Some("lmnk_residual_policy_t"),
+        defining_file: "crates/kernel/src/topology.rs",
         direction: PodDirection::Input,
         fields: &["mode", "decay_shift", "emit_cost_q7", "floor_q7"],
         reserved_fields: &[],
@@ -258,7 +249,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ContactLens",
         c_typedef: Some("lmnk_contact_lens_t"),
-        defining_file: "crates/kernel/src/imprint.rs",
+        defining_file: "crates/kernel/src/contact.rs",
         direction: PodDirection::Input,
         fields: &[
             "reference_sig",
@@ -273,25 +264,25 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
-        rust_name: "SeamPolicy",
-        c_typedef: Some("lmnk_seam_policy_t"),
-        defining_file: "crates/kernel/src/seam.rs",
+        rust_name: "JunctionPolicy",
+        c_typedef: Some("lmnk_junction_policy_t"),
+        defining_file: "crates/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &["tag_clauses"],
         reserved_fields: &[],
     },
     MonitoredWirePod {
-        rust_name: "CutShape",
-        c_typedef: Some("lmnk_cut_shape_t"),
-        defining_file: "crates/kernel/src/seam.rs",
+        rust_name: "ChannelMaskSpec",
+        c_typedef: Some("lmnk_channel_mask_spec_t"),
+        defining_file: "crates/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &["channel_mask", "required_mask", "min_overlap_bits"],
         reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
-        rust_name: "CutFaceRaw",
-        c_typedef: Some("lmnk_cut_face_raw_t"),
-        defining_file: "crates/kernel/src/seam.rs",
+        rust_name: "ChannelFaceRaw",
+        c_typedef: Some("lmnk_channel_face_raw_t"),
+        defining_file: "crates/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &[
             "channel_id",
@@ -307,9 +298,9 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         reserved_fields: &[],
     },
     MonitoredWirePod {
-        rust_name: "SeamMatchInfo",
-        c_typedef: Some("lmnk_seam_match_info_t"),
-        defining_file: "crates/kernel/src/seam.rs",
+        rust_name: "JunctionMatchInfo",
+        c_typedef: Some("lmnk_junction_match_info_t"),
+        defining_file: "crates/kernel/src/junction.rs",
         direction: PodDirection::Output,
         fields: &[
             "left_channel",
@@ -351,17 +342,17 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "min_headroom_q7",
             "max_deficit_q7",
             "bottleneck_axis",
-            "any_wall_or_fault",
+            "any_ceiling_or_fault",
             "permit_irreversible",
         ],
         reserved_fields: &[],
     },
     MonitoredWirePod {
-        rust_name: "HorizonSlot",
-        c_typedef: Some("lmnk_horizon_slot_t"),
-        defining_file: "crates/core/src/horizon_map.rs",
+        rust_name: "PendingSlot",
+        c_typedef: Some("lmnk_pending_slot_t"),
+        defining_file: "crates/core/src/pending_map.rs",
         direction: PodDirection::Bidirectional,
-        fields: &["face", "trace", "born_epoch", "occupied"],
+        fields: &["face", "trace", "created_epoch", "occupied"],
         reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
@@ -409,7 +400,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "size_kernel_state",
             "size_trace_bank",
             "size_bound_bank",
-            "size_horizon_map",
+            "size_pending_map",
         ],
         reserved_fields: &[],
     },
@@ -420,9 +411,9 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         direction: PodDirection::Input,
         fields: &[
             "bound_spec",
-            "resonance",
+            "residual",
             "contact_lens",
-            "seam_policy",
+            "junction_policy",
             "step_budget_limit",
         ],
         reserved_fields: &["reserved"],
@@ -456,8 +447,8 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
             "decision_flags",
             "emitted_residual_q7",
             "budget_remaining",
-            "seam_link_count",
-            "seam_vetoed_pairs",
+            "junction_link_count",
+            "junction_vetoed_pairs",
             "action_clearance_count",
             "commit_clearance_count",
         ],
@@ -521,23 +512,23 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
         reserved_fields: &["reserved", "reserved_tail"],
     },
     MonitoredWirePod {
-        rust_name: "LmnkHorizonMapStepParams",
-        c_typedef: Some("lmnk_horizon_map_step_params_t"),
+        rust_name: "LmnkPendingMapStepParams",
+        c_typedef: Some("lmnk_pending_map_step_params_t"),
         defining_file: "crates/ffi/src/types.rs",
         direction: PodDirection::Input,
-        fields: &["op", "epoch_id", "face", "seam_policy", "decay_shift"],
+        fields: &["op", "epoch_id", "face", "junction_policy", "decay_shift"],
         reserved_fields: &["reserved"],
     },
     MonitoredWirePod {
-        rust_name: "LmnkHorizonMapStepResult",
-        c_typedef: Some("lmnk_horizon_map_step_result_t"),
+        rust_name: "LmnkPendingMapStepResult",
+        c_typedef: Some("lmnk_pending_map_step_result_t"),
         defining_file: "crates/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "match_info",
-            "born_epoch",
+            "created_epoch",
             "active_count",
-            "reaped_count",
+            "reclaimed_count",
             "found",
             "retained",
             "remaining_energy_q7",

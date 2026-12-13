@@ -10,7 +10,7 @@
  * `liminika-core`):
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration (3 functions)
- * 3. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `HorizonMap` (3 functions)
+ * 3. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `PendingMap` (3 functions)
  * 4. Generic 64B-aligned `LMNK` Container v3 (`0x00000900`) I/O & verification (3 functions)
  */
 
@@ -98,12 +98,12 @@ lmnk_bound_bank_observe(lmnk_bound_bank_t* LMNK_RESTRICT bank_inout,
 
 /**
  * Runs one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step directly in place on a caller-owned
- * 512-byte `lmnk_horizon_map_t` (`0 alloc`, `0 float`).
+ * 512-byte `lmnk_pending_map_t` (`0 alloc`, `0 float`).
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
-lmnk_horizon_map_step(lmnk_horizon_map_t* LMNK_RESTRICT map_inout,
-                      const lmnk_horizon_map_step_params_t* LMNK_RESTRICT params,
-                      lmnk_horizon_map_step_result_t* LMNK_RESTRICT result_out) LMNK_NOEXCEPT;
+lmnk_pending_map_step(lmnk_pending_map_t* LMNK_RESTRICT map_inout,
+                      const lmnk_pending_map_step_params_t* LMNK_RESTRICT params,
+                      lmnk_pending_map_step_result_t* LMNK_RESTRICT result_out) LMNK_NOEXCEPT;
 
 /* -------------------------------------------------------------------------- */
 /* 4. Generic `LMNK` Container v3 (`0x00000900`) I/O (3 functions)            */

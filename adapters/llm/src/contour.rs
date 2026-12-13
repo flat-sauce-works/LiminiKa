@@ -16,17 +16,17 @@
 
 use liminika_kernel::{CrossKindTension, KernelDecision};
 use liminika_liminal::{
-    BoundaryPulse, Lacuna, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT,
-    PULSE_FLAG_POLICY_VETO, Q7_UNIT, TensionKind,
+    BoundaryPulse, Lacuna, PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, Q7_UNIT, TensionKind,
 };
 
 /// Pure deterministic boundary contour directive consumed by external LLM sidecar runtimes
 /// without requiring `.lmnkc` calibration caches or weight-level hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmContourDirective {
-    /// `true` when `Lv.1` minted a live `Clearance<Action, SeamMatchInfo>` witness for this turn.
+    /// `true` when `Lv.1` minted a live `Clearance<Action, JunctionMatchInfo>` witness for this turn.
     pub action_authorized: bool,
-    /// `true` when `Lv.1` minted a live `Clearance<Commit, SeamMatchInfo>` witness for this turn.
+    /// `true` when `Lv.1` minted a live `Clearance<Commit, JunctionMatchInfo>` witness for this turn.
     pub commit_authorized: bool,
     /// Dominant epistemic [`Lacuna`] decoded from [`BoundaryPulse`].
     pub lacuna: Lacuna,
@@ -117,7 +117,7 @@ impl LlmContourProjector {
             tension: decision.tension(),
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_calm_return,
+            decision_calm: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
             extra_spread_q7: 0,
             absence_ticks: 0,
@@ -142,7 +142,7 @@ impl LlmContourProjector {
             tension,
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_calm_return,
+            decision_calm: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
             extra_spread_q7: macro_spread_q7,
             absence_ticks,
@@ -156,11 +156,11 @@ impl LlmContourProjector {
         let tension = inp.tension;
         let lacuna = pulse.lacuna();
         let faulted = pulse.is_fault();
-        let calm_bypass = inp.decision_calm || (pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0;
+        let calm_bypass = inp.decision_calm || (pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
         let policy_vetoed =
             inp.decision_vetoed || (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0;
         let bound_contracted =
-            (pulse.pulse_flags & PULSE_FLAG_BOUND_WALL) != 0 || pulse.headroom_q7 < Q7_UNIT;
+            (pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING) != 0 || pulse.headroom_q7 < Q7_UNIT;
         let egress_blocked_mask = pulse.egress_blocked_mask;
         let containment_required = policy_vetoed || faulted || egress_blocked_mask != 0;
 
@@ -246,10 +246,10 @@ struct DirectiveInputs<'a> {
 mod tests {
     use super::*;
     use liminika_kernel::{
-        ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-        LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, PORT_ROLE_ANCHOR,
-        PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResonancePolicy,
-        SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec,
+        PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
     };
     use liminika_liminal::{
         AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
@@ -294,9 +294,9 @@ mod tests {
     fn sidecar_policy(ref_sig: u32, lens_flags: u8) -> KernelPolicy {
         KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(ref_sig, lens_flags),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
         }
     }

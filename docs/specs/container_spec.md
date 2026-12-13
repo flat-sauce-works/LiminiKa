@@ -43,7 +43,7 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 - Every `offset` is 64-byte aligned (`offset % 64 == 0`), monotonic, contiguous (with 64 B zero padding), and bounded within `total_size` using checked arithmetic.
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
-  - `0x0000..=0x00FF` (Core registry): IDs `1..=6` only; `0` and unassigned IDs fail closed.
+  - `0x0000..=0x00FF` (Core registry): IDs `1`, `2`, `3`, and `6` only (`0`, `4`, `5`, and unassigned IDs fail closed).
   - `0x0100..=0xFEFF` (Custom extensions): Open namespace for host/store/adapter payloads (e.g., `0x0100..=0x0105` for LLM Prebake v2, `0x0110` for immutable `.lmnkp` resource assets).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01`, `0xFF02`, and `0xFF03` only.
 
@@ -53,9 +53,9 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 | ---: | :--- | :--- | :--- |
 | `1` | `SECTION_KIND_TRACE_BANK` | `Lv.2 core` | Serialized `TraceBank` slots |
 | `2` | `SECTION_KIND_BOUND_BANK` | `Lv.2 core` | Serialized `BoundBank` axes & specs |
-| `3` | `SECTION_KIND_HORIZON_MAP` | `Lv.2 core` | Serialized `HorizonMap` pending seams |
-| `4` | `SECTION_KIND_TOPOLOGY` | `Lv.2 core` | Serialized `SpaceTopology` (`216 B`) |
-| `5` | `SECTION_KIND_VECTOR_BANK` | `Lv.2 core` | Signed Q0.7 vector slot bank |
+| `3` | `SECTION_KIND_PENDING_MAP` | `Lv.2 core` | Serialized `PendingMap` unresolved entries |
+| `4` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
+| `5` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
 | `6` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
 | `0x0100..=0x0105` | `SECTION_PREBAKE_*` | `adapters/llm` | Prebake v2 metadata, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0105` SimHash hyperplanes |
 | `0x0110` | `SECTION_KIND_IMMUTABLE_ASSET` | `Lv.3 store` | Sealed immutable resource payload (`PORTABLE_PACKAGE \| IMMUTABLE`) |
@@ -104,9 +104,9 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.rs`:
 
 - **`.lmnkl` v2 Codec & `LocalStateStore`**:
-  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 2`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
-  - Section `0x0100` (`SECTION_HOST_META`, `96 B`) persists `schema_version` (`2`), `logical_epoch_id`, `last_active_unix_sec`, `evaporation_unit_sec`, `topology_crc32`, two-axis worldline clock fields (`last_seen_parent_epoch`, `phase_window_bits`), and the `64 B` `last_pulse` snapshot. Legacy schema v1 containers are rejected fail-closed (`UnsupportedSchema(1)`).
-  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) on load and applies unified RAM-hit / reload **absence evaporation** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::evaporation_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
+  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 2`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
+  - Section `0x0100` (`SECTION_HOST_META`, `96 B`) persists `schema_version` (`2`), `logical_epoch_id`, `last_active_unix_sec`, `decay_unit_sec`, `topology_crc32`, two-axis worldline clock fields (`last_seen_parent_epoch`, `phase_window_bits`), and the `64 B` `last_pulse` snapshot. Legacy schema v1 containers are rejected fail-closed (`UnsupportedSchema(1)`).
+  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) on load and applies unified RAM-hit / reload **absence decay** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::decay_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
   - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
   - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).

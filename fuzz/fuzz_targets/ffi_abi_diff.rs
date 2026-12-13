@@ -9,20 +9,21 @@ use core::ptr;
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_SNAPSHOT,
-    ContainerView, HorizonMap, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
+    ContainerView, PendingMap, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
     encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_STRICT, KernelInput, KernelMode,
+    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
+    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_STRICT, KernelInput, KernelMode,
     KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResonancePolicy, SEAM_POLARITY_ACTUAL,
-    SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_PINNED_GUARD,
-    PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_PINNED,
-    ScopeFrame, TagClause,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_KNOWN_MASK,
+    POLICY_TAG_PINNED_GUARD, PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT,
+    RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
@@ -89,7 +90,7 @@ fuzz_target!(|data: &[u8]| {
         PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
     );
     topo.ports[1] = PortSpec::new(
-        PolicyTag::new(cur.next_u8() & 0x1F),
+        PolicyTag::new(cur.next_u8() & POLICY_TAG_KNOWN_MASK),
         cur.next_u8() & 0x07,
         PORT_ROLE_TEMPORAL,
     );
@@ -114,26 +115,26 @@ fuzz_target!(|data: &[u8]| {
 
     let bound_spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
     let contact_lens = ContactLens::open(0, 0);
-    let seam_policy = SeamPolicy::with_egress_triad();
+    let junction_policy = JunctionPolicy::with_egress_triad();
     let ffi_policy = LmnkKernelPolicy {
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec,
-        resonance: LmnkResonancePolicy {
+        residual: LmnkResidualPolicy {
             mode: KERNEL_MODE_STRICT,
             decay_shift: 2,
             emit_cost_q7: 16,
             floor_q7: floor0,
         },
         contact_lens,
-        seam_policy,
+        junction_policy,
         step_budget_limit: 4,
         reserved: [0; 3],
     };
     let rust_policy = KernelPolicy {
         bound_spec,
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, floor0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, floor0),
         contact_lens,
-        seam_policy,
+        junction_policy,
         step_budget_limit: 4,
     };
 
@@ -150,8 +151,8 @@ fuzz_target!(|data: &[u8]| {
             locality_sig: cur.next_u32(),
             pressure_q15: cur.next_u16() % (Q15_UNIT + 1),
             lacuna_code: cur.next_u8() & 0x03,
-            policy_tag: cur.next_u8() & 0x1F,
-            restrict_mask: cur.next_u8() & 0x1F,
+            policy_tag: cur.next_u8() & POLICY_TAG_KNOWN_MASK,
+            restrict_mask: cur.next_u8() & RESTRICT_KNOWN_MASK,
             conflict_q7: cur.next_u8() % (Q7_MAX + 1),
             confidence_q7: cur.next_u8() % (Q7_MAX + 1),
             age_epochs: AgeEpochs::new(cur.next_u8() % 4),
@@ -191,7 +192,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(ffi_pulse, rust_dec.pulse);
     assert_eq!(ffi_state, rust_state);
 
-    // 3. State bank exports parity (TraceBank, BoundBank, HorizonMap).
+    // 3. State bank exports parity (TraceBank, BoundBank, PendingMap).
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
     let sig = cur.next_u32();
@@ -252,12 +253,12 @@ fuzz_target!(|data: &[u8]| {
     let rust_bb = BoundBank::new([bp.specs[0]], [load0]).unwrap();
     assert_eq!(bsum, rust_bb.summary());
 
-    let mut hmap = LmnkHorizonMap::default();
-    let mut rust_hmap = HorizonMap::<16>::empty();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let pred_raw = CutFaceRaw {
+    let mut hmap = LmnkPendingMap::default();
+    let mut rust_hmap = PendingMap::<16>::empty();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let pred_raw = ChannelFaceRaw {
         channel_id: 1,
-        polarity: SEAM_POLARITY_PREDICTED,
+        polarity: JUNCTION_POLARITY_PREDICTED,
         depth: 1,
         shape,
         policy_tag: PolicyTag::NONE,
@@ -266,30 +267,30 @@ fuzz_target!(|data: &[u8]| {
         temporal_kind: 0,
         source_sig: sig,
     };
-    let mut hp = LmnkHorizonMapStepParams {
-        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
-        op: LMNK_HORIZON_OP_RETAIN,
+    let mut hp = LmnkPendingMapStepParams {
+        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+        op: LMNK_PENDING_OP_RETAIN,
         epoch_id: 1,
         face: pred_raw,
-        seam_policy,
+        junction_policy,
         decay_shift: 2,
         reserved: [0; 3],
     };
-    let mut hr = LmnkHorizonMapStepResult {
-        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+    let mut hr = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
         ..Default::default()
     };
     let ret_st = {
         // SAFETY: Valid aligned disjoint buffers.
-        unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) }
+        unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) }
     };
     assert_eq!(ret_st, LMNK_OK);
-    let pred_face = CutFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
+    let pred_face = ChannelFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
     assert!(rust_hmap.retain_predicted(pred_face, LogicalEpoch::new(1)));
-    hp.op = LMNK_HORIZON_OP_PROBE;
-    hp.face = CutFaceRaw {
+    hp.op = LMNK_PENDING_OP_PROBE;
+    hp.face = ChannelFaceRaw {
         channel_id: 2,
-        polarity: SEAM_POLARITY_ACTUAL,
+        polarity: JUNCTION_POLARITY_ACTUAL,
         depth: 0,
         shape,
         policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -300,10 +301,10 @@ fuzz_target!(|data: &[u8]| {
     };
     let ret_st = {
         // SAFETY: Valid aligned disjoint buffers.
-        unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) }
+        unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) }
     };
     assert_eq!(ret_st, LMNK_OK);
-    let actual = CutFace::actual(
+    let actual = ChannelFace::actual(
         2,
         shape,
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -314,7 +315,7 @@ fuzz_target!(|data: &[u8]| {
     .unwrap();
     assert_eq!(
         hr.found,
-        u8::from(rust_hmap.probe_actual(&actual, &seam_policy).is_some())
+        u8::from(rust_hmap.probe_actual(&actual, &junction_policy).is_some())
     );
 
     // 5. Container exports: raw fuzz bytes fail-closed + valid write/verify/find parity.

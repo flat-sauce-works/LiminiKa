@@ -3,8 +3,8 @@
 
 //! Clearance-gated deep RoPE phase steering ([`DeepRopeSteerer`], [`SteeredPhaseOutcome`]).
 //!
-//! Strictly enforces `Lv.2` [`liminika_core::compose_authorized`] by requiring a borrowed
-//! `Lv.1`-minted [`liminika_liminal::Clearance<Action, SeamMatchInfo>`] witness before any
+//! Strictly enforces `Lv.2` [`liminika_core::scale_authorized`] by requiring a borrowed
+//! `Lv.1`-minted [`liminika_liminal::Clearance<Action, JunctionMatchInfo>`] witness before any
 //! per-head RoPE phase delta can be computed from a [`crate::prebake::PrebakeArtifact`].
 //!
 //! # Compile-Time Clearance Enforcement
@@ -13,13 +13,13 @@
 //! is rejected at compile time (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_kernel::{KernelDecision, SeamMatchInfo};
+//! use liminika_kernel::{KernelDecision, JunctionMatchInfo};
 //! use liminika_liminal::{Clearance, Observed};
 //! use liminika_llm::prebake::PrebakeArtifact;
 //! use liminika_llm::steerer::DeepRopeSteerer;
 //!
 //! fn deny_observed_steering(
-//!     obs: &Clearance<Observed, SeamMatchInfo>,
+//!     obs: &Clearance<Observed, JunctionMatchInfo>,
 //!     decision: &KernelDecision,
 //!     artifact: &PrebakeArtifact,
 //! ) {
@@ -27,8 +27,8 @@
 //! }
 //! ```
 
-use liminika_core::{ComposedVector64, VECTOR_LEN, compose_authorized};
-use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+use liminika_core::{ScaledVector64, VECTOR_LEN, scale_authorized};
+use liminika_kernel::{JunctionMatchInfo, KernelDecision, MAX_LANES};
 use liminika_liminal::{Action, Clearance};
 
 use crate::math::{RopeGeometry, RopeLayout, composed_vector_phase_deltas_rad};
@@ -39,43 +39,43 @@ use crate::prebake::PrebakeArtifact;
 #[derive(Debug, Clone, PartialEq)]
 pub struct SteeredPhaseOutcome {
     /// Non-saturating `Lv.2` dual-precision composed vector (`q7` + `q15`).
-    pub composed: ComposedVector64,
+    pub composed: ScaledVector64,
     /// Per-head norm-preserving RoPE phase deltas in radians (`len == num_q_heads`).
     pub phase_deltas_rad: Vec<f32>,
     /// Bitmask of CKA-selected transformer layers from [`PrebakeArtifact::layer_mask`].
     pub layer_mask: u64,
-    /// Verified seam energy carried by the authorizing [`Clearance<Action, SeamMatchInfo>`].
+    /// Verified seam energy carried by the authorizing [`Clearance<Action, JunctionMatchInfo>`].
     pub link_energy_q7: u8,
     /// Adopted safe lane bitmask from [`KernelDecision::lane`].
     pub active_lane_mask: u8,
 }
 
-/// Stateless deep RoPE steering gate enforcing [`compose_authorized`] over live `Lv.1`
-/// [`Clearance<Action, SeamMatchInfo>`] witnesses.
+/// Stateless deep RoPE steering gate enforcing [`scale_authorized`] over live `Lv.1`
+/// [`Clearance<Action, JunctionMatchInfo>`] witnesses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeepRopeSteerer;
 
 impl DeepRopeSteerer {
-    /// Composes a `Lv.2` [`ComposedVector64`] strictly under a live
-    /// [`Clearance<Action, SeamMatchInfo>`] witness via [`compose_authorized`].
+    /// Composes a `Lv.2` [`ScaledVector64`] strictly under a live
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness via [`scale_authorized`].
     ///
     /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is calm,
     /// faulted, vetoed, or has zero active lanes.
     #[inline]
     #[must_use]
-    pub const fn compose_authorized_vector(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+    pub const fn scale_authorized_vector(
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
-    ) -> Option<ComposedVector64> {
-        compose_authorized(clearance, decision, lane_vectors)
+    ) -> Option<ScaledVector64> {
+        scale_authorized(clearance, decision, lane_vectors)
     }
 
     /// Computes norm-preserving per-head RoPE phase deltas strictly under a borrowed
-    /// [`Clearance<Action, SeamMatchInfo>`] witness using `artifact.lane_steering`.
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness using `artifact.lane_steering`.
     #[must_use]
     pub fn steer_authorized(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         artifact: &PrebakeArtifact,
     ) -> Option<SteeredPhaseOutcome> {
@@ -99,18 +99,18 @@ impl DeepRopeSteerer {
     }
 
     /// Computes norm-preserving per-head RoPE phase deltas strictly under a borrowed
-    /// [`Clearance<Action, SeamMatchInfo>`] witness with caller-supplied per-lane Q0.7 steering
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness with caller-supplied per-lane Q0.7 steering
     /// vectors (e.g., per-anchor dynamic corpus vectors).
     #[must_use]
     pub fn steer_authorized_with_lanes(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
         geom: RopeGeometry,
         steer_max_rad: f32,
         layer_mask: u64,
     ) -> Option<SteeredPhaseOutcome> {
-        let composed = Self::compose_authorized_vector(clearance, decision, lane_vectors)?;
+        let composed = Self::scale_authorized_vector(clearance, decision, lane_vectors)?;
         let phase_deltas_rad = composed_vector_phase_deltas_rad(geom, &composed, steer_max_rad);
         Some(SteeredPhaseOutcome {
             composed,
@@ -146,8 +146,8 @@ mod tests {
     use crate::prebake::PrebakeFingerprint;
     use crate::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
     use liminika_kernel::{
-        ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, PhysicalBoundSpec,
-        ResonancePolicy, SeamPolicy, step_kernel,
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        PhysicalBoundSpec, ResidualPolicy, step_kernel,
     };
     use liminika_liminal::{
         AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
@@ -210,9 +210,9 @@ mod tests {
         let sig = 0x2468_ACE0;
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(sig, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
         };
 
@@ -277,7 +277,7 @@ mod tests {
         in_calm.observations[0] = in_auth.observations[0];
         in_calm.observations[1] = in_auth.observations[1];
         let dec_calm = step_kernel(&topo, &policy, &mut st_calm, &in_calm);
-        assert!(dec_calm.early_calm_return);
+        assert!(dec_calm.early_nominal_return);
         assert!(dec_calm.action_clearance().is_none());
         assert!(DeepRopeSteerer::steer_decision(&dec_calm, &artifact).is_none());
         // Even presenting a foreign Action clearance against a calm decision fails closed (`None`).

@@ -59,9 +59,9 @@ Rust exports (`crates/ffi/src/{lib,kernel,state_banks,container}.rs`) and C decl
 
 | Function | Signature Summary | Purpose |
 | :--- | :--- | :--- |
-| `lmnk_trace_bank_step` | `(lmnk_trace_bank_t*, const lmnk_trace_bank_step_params_t*, lmnk_trace_bank_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `DEPOSIT`, `RECALL` (with `forbid_tags` / `forbid_restrict` filtering), or `EVAPORATE` directly in place on a caller-owned 256-byte `TraceBank<16>`. |
+| `lmnk_trace_bank_step` | `(lmnk_trace_bank_t*, const lmnk_trace_bank_step_params_t*, lmnk_trace_bank_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `DEPOSIT`, `RECALL` (with `forbid_tags` / `forbid_restrict` filtering), or `DECAY` directly in place on a caller-owned 256-byte `TraceBank<16>`. |
 | `lmnk_bound_bank_observe` | `(lmnk_bound_bank_t*, const lmnk_bound_bank_observe_params_t*, lmnk_bound_summary_t*) -> lmnk_status_t` | Runs `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte multi-axis `BoundBank<1..=8>` (enforcing exact `axis_count` and zero unused tails) and emits an 8-byte folded `lmnk_bound_summary_t`. |
-| `lmnk_horizon_map_step` | `(lmnk_horizon_map_t*, const lmnk_horizon_map_step_params_t*, lmnk_horizon_map_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `RETAIN`, `PROBE`, or `DECAY` directly in place on a caller-owned 512-byte `HorizonMap<16>`. |
+| `lmnk_pending_map_step` | `(lmnk_pending_map_t*, const lmnk_pending_map_step_params_t*, lmnk_pending_map_step_result_t*) -> lmnk_status_t` | Runs `INIT`, `RETAIN`, `PROBE`, or `DECAY` directly in place on a caller-owned 512-byte `PendingMap<16>`. |
 
 ### 2.4 Generic `LMNK` Container v3 (`0x0000_0900`) Binary I/O (3 Functions)
 
@@ -91,18 +91,18 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | `lmnk_resource_bound_t` | `liminika_kernel::ResourceBound` | `8` | `2` | No |
 | `lmnk_energy_trace_t` | `liminika_kernel::EnergyTrace` | `4` | `1` | No |
 | `lmnk_kernel_state_t` | `liminika_kernel::KernelState` | `20` | `4` | No |
-| `lmnk_resonance_policy_t` | `liminika_ffi::LmnkResonancePolicy` | `4` | `1` | No |
+| `lmnk_residual_policy_t` | `liminika_ffi::LmnkResidualPolicy` | `4` | `1` | No |
 | `lmnk_contact_lens_t` | `liminika_kernel::ContactLens` | `16` | `4` | No |
-| `lmnk_seam_policy_t` | `liminika_kernel::SeamPolicy` | `16` | `1` | No |
-| `lmnk_cut_shape_t` | `liminika_kernel::CutShape` | `8` | `2` | No |
-| `lmnk_cut_face_raw_t` | `liminika_kernel::CutFaceRaw` (`channel_id: u16`) | `20` | `4` | No |
-| `lmnk_seam_match_info_t` | `liminika_kernel::SeamMatchInfo` (`left_channel`, `right_channel`) | `16` | `4` | No |
+| `lmnk_junction_policy_t` | `liminika_kernel::JunctionPolicy` | `16` | `1` | No |
+| `lmnk_channel_mask_spec_t` | `liminika_kernel::ChannelMaskSpec` | `8` | `2` | No |
+| `lmnk_channel_face_raw_t` | `liminika_kernel::ChannelFaceRaw` (`channel_id: u16`) | `20` | `4` | No |
+| `lmnk_junction_match_info_t` | `liminika_kernel::JunctionMatchInfo` (`left_channel`, `right_channel`) | `16` | `4` | No |
 | `lmnk_trace_slot_t` | `liminika_core::TraceSlot` | `16` | `4` | No |
 | `lmnk_bound_summary_t` | `liminika_core::BoundSummary` | `8` | `1` | No |
 | `lmnk_trace_bank_t` | `liminika_ffi::LmnkTraceBank` | `256` | `4` | No |
 | `lmnk_bound_bank_t` | `liminika_ffi::LmnkBoundBank` | `132` | `4` | No |
-| `lmnk_horizon_slot_t` | `liminika_core::HorizonSlot` | `32` | `4` | No |
-| `lmnk_horizon_map_t` | `liminika_ffi::LmnkHorizonMap` | `512` | `4` | No |
+| `lmnk_pending_slot_t` | `liminika_core::PendingSlot` | `32` | `4` | No |
+| `lmnk_pending_map_t` | `liminika_ffi::LmnkPendingMap` | `512` | `4` | No |
 | `lmnk_abi_info_t` | `liminika_ffi::LmnkAbiInfo` | `64` | `8` | Yes (`64`) |
 | `lmnk_kernel_policy_t` | `liminika_ffi::LmnkKernelPolicy` | `52` | `4` | Yes (`52`) |
 | `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `280` | `4` | Yes (`280`) |
@@ -110,8 +110,8 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | `lmnk_trace_bank_step_params_t` | `liminika_ffi::LmnkTraceBankStepParams` | `32` | `4` | Yes (`32`) |
 | `lmnk_trace_bank_step_result_t` | `liminika_ffi::LmnkTraceBankStepResult` | `24` | `4` | Yes (`24`) |
 | `lmnk_bound_bank_observe_params_t` | `liminika_ffi::LmnkBoundBankObserveParams` | `96` | `4` | Yes (`96`) |
-| `lmnk_horizon_map_step_params_t` | `liminika_ffi::LmnkHorizonMapStepParams` | `52` | `4` | Yes (`52`) |
-| `lmnk_horizon_map_step_result_t` | `liminika_ffi::LmnkHorizonMapStepResult` | `32` | `4` | Yes (`32`) |
+| `lmnk_pending_map_step_params_t` | `liminika_ffi::LmnkPendingMapStepParams` | `52` | `4` | Yes (`52`) |
+| `lmnk_pending_map_step_result_t` | `liminika_ffi::LmnkPendingMapStepResult` | `32` | `4` | Yes (`32`) |
 | `lmnk_container_write_params_t` | `liminika_ffi::LmnkContainerWriteParams` | `24` | `8` | Yes (`24`) |
 | `lmnk_container_verify_report_t` | `liminika_ffi::LmnkContainerVerifyReport` | `64` | `8` | Yes (`64`) |
 | `lmnk_section_input_t` | `liminika_ffi::LmnkSectionInput` | `24` (64b) / `16` (32b) | `ptr` | No |

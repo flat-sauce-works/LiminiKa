@@ -43,7 +43,7 @@ use liminika_candle_eval::ruler::{
 };
 use liminika_candle_eval::telemetry::{query_gpu_info, query_process_rss_mib, sample_vram_metrics};
 use liminika_host::{
-    AtlasBlueprint, DomainRuntime, EvaporationUnitSec, ExecutorSlotId, PersistenceMode, SpaceId,
+    AtlasBlueprint, DecayUnitSec, DomainRuntime, ExecutorSlotId, PersistenceMode, SpaceId,
     TopologyAtlas, WallClockSec,
 };
 use liminika_liminal::{Lacuna, Q15_UNIT};
@@ -55,7 +55,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     IntegrityPolicy, LocalStateStore, SigningKeyPair, compile_spec_to_blueprint,
-    default_host_bounds, default_host_resonance,
+    default_host_bounds, default_host_residual,
 };
 use serde_json::{Value, json};
 
@@ -315,9 +315,9 @@ fn shared_long_context_lmnk() -> &'static str {
      space eval_hub {\n\
          role = anchor\n\
          allow_bypass = true\n\
-         allow_zoom = true\n\
+         allow_unfold = true\n\
          sig_hint = 0x10203040\n\
-         evaporation_unit_sec = 3600\n\
+         decay_unit_sec = 3600\n\
      \n\
          port hub_anchor {\n\
              slot = 0\n\
@@ -359,7 +359,7 @@ fn shared_long_context_lmnk() -> &'static str {
              state = \"state/public_doc.lmnkl\"\n\
              allow_bypass = true\n\
              sig_hint = 0x22334455\n\
-             evaporation_unit_sec = 3600\n\
+             decay_unit_sec = 3600\n\
      \n\
              port doc_anchor {\n\
                  slot = 0\n\
@@ -419,7 +419,7 @@ fn shared_long_context_lmnk() -> &'static str {
              state = \"state/local_vault.lmnkl\"\n\
              allow_bypass = true\n\
              sig_hint = 0x8899AABB\n\
-             evaporation_unit_sec = 3600\n\
+             decay_unit_sec = 3600\n\
          }\n\
      \n\
          space archive_log {\n\
@@ -428,7 +428,7 @@ fn shared_long_context_lmnk() -> &'static str {
              state = \"state/archive_log.lmnkl\"\n\
              allow_bypass = true\n\
              sig_hint = 0x33445566\n\
-             evaporation_unit_sec = 3600\n\
+             decay_unit_sec = 3600\n\
          }\n\
      }\n"
 }
@@ -451,7 +451,7 @@ fn compile_shared_blueprint()
         &spec,
         "long_context_eval.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .map_err(|e| format!("shared .lmnk compile failed: {e}"))?;
     for (idx, sp) in blueprint.spaces.iter_mut().enumerate() {
@@ -489,7 +489,7 @@ fn mount_sidecar_runtime(
         blueprint,
         Box::new(store),
         lru_cap,
-        EvaporationUnitSec::new(3_600),
+        DecayUnitSec::new(3_600),
         WallClockSec::ZERO,
     )
     .map_err(|e| format!("sidecar DomainRuntime::new: {e}"))?;
@@ -523,7 +523,7 @@ fn mount_embedded_runtime(
         blueprint,
         Box::new(store),
         lru_cap,
-        EvaporationUnitSec::new(3_600),
+        DecayUnitSec::new(3_600),
         WallClockSec::ZERO,
     )
     .map_err(|e| format!("embedded DomainRuntime::new: {e}"))?;
@@ -1088,7 +1088,7 @@ fn run_single_mode(
                 );
 
                 turn_is_unobs = matches!(corp_out.regime, CorpusRegime::Unobserved);
-                turn_is_calm = (turn_is_unobs && corp_out.decision.early_calm_return)
+                turn_is_calm = (turn_is_unobs && corp_out.decision.early_nominal_return)
                     || (turn_is_unobs && out_p.contour.calm_bypass);
 
                 if out_p.egress_blocked

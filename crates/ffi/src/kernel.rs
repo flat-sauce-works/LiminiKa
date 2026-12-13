@@ -7,13 +7,13 @@
 use core::mem::size_of;
 
 use liminika_kernel::{
-    KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput, KernelMode, KernelPolicy, KernelState,
-    MAX_LANES, ResonancePolicy, SpaceTopology, ValidatedTopologyRef, step_kernel_validated,
+    KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, KernelInput, KernelMode, KernelPolicy, KernelState,
+    MAX_LANES, ResidualPolicy, SpaceTopology, ValidatedTopologyRef, step_kernel_validated,
 };
 use liminika_liminal::{BoundaryPulse, MAX_PORTS, Q7_MAX, Q15_UNIT};
 
 use crate::types::{
-    LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_CALM_RETURN,
+    LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN,
     LMNK_DECISION_FLAG_TURN_TAINT_VETOED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
     LMNK_ERR_TOPOLOGY_INVALID, LMNK_OK, LmnkKernelPolicy, LmnkKernelStepDecision,
     LmnkKernelStepParams, LmnkStatus,
@@ -25,29 +25,29 @@ fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStat
     if raw.reserved != [0; 3] {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
-    let mode = match raw.resonance.mode {
+    let mode = match raw.residual.mode {
         KERNEL_MODE_STRICT => KernelMode::Strict,
-        KERNEL_MODE_ECHO => KernelMode::Echo,
+        KERNEL_MODE_RESIDUAL => KernelMode::Residual,
         _ => return Err(LMNK_ERR_INVALID_ARGUMENT),
     };
-    let resonance = ResonancePolicy::new(
+    let residual = ResidualPolicy::new(
         mode,
-        raw.resonance.decay_shift,
-        raw.resonance.emit_cost_q7,
-        raw.resonance.floor_q7,
+        raw.residual.decay_shift,
+        raw.residual.emit_cost_q7,
+        raw.residual.floor_q7,
     );
     let mut c = 0usize;
-    while c < raw.seam_policy.tag_clauses.len() {
-        if !raw.seam_policy.tag_clauses[c].is_valid() {
+    while c < raw.junction_policy.tag_clauses.len() {
+        if !raw.junction_policy.tag_clauses[c].is_valid() {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
         c += 1;
     }
     let policy = KernelPolicy {
         bound_spec: raw.bound_spec,
-        resonance,
+        residual,
         contact_lens: raw.contact_lens,
-        seam_policy: raw.seam_policy,
+        junction_policy: raw.junction_policy,
         step_budget_limit: raw.step_budget_limit,
     };
     if !policy.is_valid() {
@@ -283,8 +283,8 @@ pub unsafe extern "C" fn lmnk_kernel_step(
         }
         if !decision_out.is_null() {
             let mut decision_flags = 0u8;
-            if decision.early_calm_return {
-                decision_flags |= LMNK_DECISION_FLAG_EARLY_CALM_RETURN;
+            if decision.early_nominal_return {
+                decision_flags |= LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN;
             }
             if decision.turn_taint_vetoed {
                 decision_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
@@ -303,10 +303,10 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 decision_flags,
                 emitted_residual_q7: decision.emitted_residual_q7,
                 budget_remaining: decision.budget_remaining,
-                seam_link_count: decision.seams.link_count,
-                seam_vetoed_pairs: decision.seams.vetoed_pairs,
-                action_clearance_count: decision.seams.action_clearances,
-                commit_clearance_count: decision.seams.commit_clearances,
+                junction_link_count: decision.junctions.link_count,
+                junction_vetoed_pairs: decision.junctions.vetoed_pairs,
+                action_clearance_count: decision.junctions.action_clearances,
+                commit_clearance_count: decision.junctions.commit_clearances,
                 reserved: [0; 3],
             };
             // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes

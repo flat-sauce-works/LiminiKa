@@ -584,11 +584,11 @@ impl<'a> Parser<'a> {
             restricts: Vec::new(),
             local_only: false,
             allow_bypass: false,
-            allow_zoom: false,
+            allow_unfold: false,
             state_path: None,
             sig_hint: 0,
-            evaporation_unit_sec: None,
-            parent_evap_epochs: None,
+            decay_unit_sec: None,
+            parent_decay_epochs: None,
             observes: Vec::new(),
             uses: Vec::new(),
             ports: Vec::new(),
@@ -709,8 +709,8 @@ impl<'a> Parser<'a> {
             "allow_bypass" => {
                 sp.allow_bypass = self.expect_bool()?;
             }
-            "allow_zoom" => {
-                sp.allow_zoom = self.expect_bool()?;
+            "allow_unfold" => {
+                sp.allow_unfold = self.expect_bool()?;
             }
             "state" => {
                 let (s, _) = self.expect_str()?;
@@ -720,13 +720,13 @@ impl<'a> Parser<'a> {
                 let (v, _) = self.expect_int()?;
                 sp.sig_hint = v;
             }
-            "evaporation_unit_sec" => {
+            "decay_unit_sec" => {
                 let (v, _) = self.expect_int()?;
-                sp.evaporation_unit_sec = Some(v);
+                sp.decay_unit_sec = Some(v);
             }
-            "parent_evap_epochs" => {
+            "parent_decay_epochs" => {
                 let (v, _) = self.expect_int()?;
-                sp.parent_evap_epochs = Some(v);
+                sp.parent_decay_epochs = Some(v);
             }
             "observes" => {
                 for (target, _) in self.parse_pipe_idents()? {
@@ -918,7 +918,6 @@ fn parse_restrict(ident: &str, span: Span) -> Result<SpecRestrict, SpecError> {
         "local_only" => Ok(SpecRestrict::LocalOnly),
         "no_egress" => Ok(SpecRestrict::NoEgress),
         "ephemeral" => Ok(SpecRestrict::Ephemeral),
-        "immutable" => Ok(SpecRestrict::Immutable),
         "pinned" => Ok(SpecRestrict::Pinned),
         other => Err(SpecError::new(
             SpecErrorKind::SyntaxError,

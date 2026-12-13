@@ -11,9 +11,9 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
     TOPOLOGY_FLAG_ALLOW_BYPASS, ValidatedTopology, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
@@ -109,9 +109,9 @@ fn build_fixture() -> (SpaceTopology, KernelPolicy) {
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Residual, 2, 16, 0),
         contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
     (topo, policy)
@@ -162,8 +162,8 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
         let guard = AllocGuard::start();
         for _ in 0..iters {
             let d_dyn = step_kernel(&topo, &policy, &mut state, &dynamic_in);
-            assert!(!d_dyn.early_calm_return);
-            assert!(d_dyn.seams.link_count > 0);
+            assert!(!d_dyn.early_nominal_return);
+            assert!(d_dyn.junctions.link_count > 0);
             assert!(d_dyn.pulse.validate_invariants());
         }
         assert_eq!(
@@ -193,7 +193,7 @@ fn counting_alloc_positive_control_canary() {
 fn release_single_path_latency_probe() {
     let (topo, policy) = build_fixture();
     let strict_policy = KernelPolicy {
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
         ..policy
     };
     let mut calm_state = KernelState::new(8_192, 0);
@@ -243,7 +243,7 @@ fn release_single_path_latency_probe() {
             &mut dyn_state,
             std::hint::black_box(&dyn_in),
         );
-        sink = sink.wrapping_add(u64::from(d.seams.link_count));
+        sink = sink.wrapping_add(u64::from(d.junctions.link_count));
     }
     let dyn_ns = (t1.elapsed().as_nanos() as f64) / (iters as f64);
 
@@ -271,7 +271,7 @@ fn release_single_path_latency_probe() {
             &mut vdyn_state,
             std::hint::black_box(&dyn_in),
         );
-        sink = sink.wrapping_add(u64::from(d.seams.link_count));
+        sink = sink.wrapping_add(u64::from(d.junctions.link_count));
     }
     let vdyn_ns = (t3.elapsed().as_nanos() as f64) / (iters as f64);
 

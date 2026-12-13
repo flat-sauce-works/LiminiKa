@@ -8,14 +8,14 @@
 //!
 //! # Single State SSOT & Hybrid Two-Layer Boundary
 //! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
-//!   `BoundBank`, `TraceBank`, `HorizonMap`, worldline clocks, and `MapTelemetryIndex`).
+//!   `BoundBank`, `TraceBank`, `PendingMap`, worldline clocks, and `MapTelemetryIndex`).
 //! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<PrebakeArtifact>`,
 //!   `Arc<SimHashEncoder>`) and lightweight text lookup memory (`ShortTextMemory`) — zero
 //!   duplicated kernel state banks.
 //! - Every [`PagedLlmRuntime::step_domain`] emits a `.lmnkc`-free [`LlmContourDirective`] via
 //!   [`LlmContourProjector`] (usable directly by sidecar runtimes such as `llama.cpp`), while
 //!   optional deep RoPE phase steering ([`SteeredPhaseOutcome`]) is produced strictly through
-//!   [`DeepRopeSteerer`] under a live `Lv.1` `Clearance<Action, SeamMatchInfo>` witness.
+//!   [`DeepRopeSteerer`] under a live `Lv.1` `Clearance<Action, JunctionMatchInfo>` witness.
 //! - Scaling from `16` to `4,096` spaces incurs **`0 B` GPU VRAM growth**: all resident slots
 //!   live in a byte-budgeted CPU RAM LRU working set backed by confined SSD `.lmnkc` caches.
 
@@ -28,11 +28,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AtlasBlueprint, DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest,
-    DomainWholeView, EXT_CACHE, EvaporationUnitSec, ExecutorSlotId, PagerError, PathGuardError,
+    AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
+    DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, PagerError, PathGuardError,
     SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
 };
-use liminika_kernel::{SeamMatchInfo, StepBudget};
+use liminika_kernel::{JunctionMatchInfo, StepBudget};
 use liminika_liminal::{Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
@@ -434,16 +434,16 @@ impl PagedLlmRuntime {
     }
 
     /// Atomically replaces the active [`TopologyAtlas`] inside [`DomainRuntime`] strictly after
-    /// consuming an affine `Lv.1` [`Clearance<Commit, SeamMatchInfo>`], synchronizing slot
+    /// consuming an affine `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`], synchronizing slot
     /// evictions into [`LlmSlotCache`].
     ///
     /// # Errors
     /// Returns [`RuntimeBridgeError`] if clearance validation, atlas auditing, or flush fails.
     pub fn commit_topology_mutation(
         &mut self,
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        default_evap: EvaporationUnitSec,
+        default_evap: DecayUnitSec,
     ) -> Result<(), RuntimeBridgeError> {
         let mut sync = SlotSyncHook {
             cache: &mut self.llm_cache,
@@ -669,13 +669,13 @@ impl PagedLlmRuntime {
                     locality_sig: prep.locality_sig,
                     residual: prep.residual,
                     text: input.prompt_text.clone(),
-                    born_epoch: record_epoch,
+                    created_epoch: record_epoch,
                     is_secret: turn_touched_secret,
                 });
             }
             if let Some(state) = self.runtime.resident_state(space_id) {
                 slot.text_memory_mut()
-                    .prune_stale(&state.trace_bank, &state.horizon_map);
+                    .prune_stale(&state.trace_bank, &state.pending_map);
             }
             if should_sediment {
                 sedimented_hypothesis = slot.text_memory().by_id(record_id).is_some();
@@ -804,14 +804,14 @@ impl PagedLlmRuntime {
                     locality_sig: prep.locality_sig,
                     residual: Vec::new(),
                     text: input.prompt_text.clone(),
-                    born_epoch: record_epoch,
+                    created_epoch: record_epoch,
                     is_secret: turn_touched_secret,
                 });
         }
         let mut prune_empty = false;
         if let Some(mem) = self.sidecar_memories.get_mut(&space_id) {
             if let Some(state) = self.runtime.resident_state(space_id) {
-                mem.prune_stale(&state.trace_bank, &state.horizon_map);
+                mem.prune_stale(&state.trace_bank, &state.pending_map);
             }
             if should_sediment {
                 sedimented_hypothesis = mem.by_id(record_id).is_some();

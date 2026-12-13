@@ -33,9 +33,9 @@ use crate::invariants::{
     HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS,
     SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES,
     SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH,
-    SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE,
-    SECTION_KIND_TOPOLOGY, SECTION_KIND_TRACE_BANK, SECTION_KIND_VECTOR_BANK,
-    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_SIGNATURE,
+    SECTION_KIND_TRACE_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
+    U64_BYTES,
 };
 
 /// Fail-closed error codes returned by container encoding and parsing.
@@ -127,7 +127,7 @@ const fn align_up_64(value: usize) -> Option<usize> {
 }
 
 /// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0900`) section namespace contract:
-/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1..=6`) only
+/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `3`, `6`; `4`/`5` reserved)
 /// - `0x0100..=0xFEFF`: open custom host namespace
 /// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
 #[inline(always)]
@@ -138,9 +138,7 @@ pub const fn is_valid_section_kind(kind: u16) -> bool {
             kind,
             SECTION_KIND_TRACE_BANK
                 | SECTION_KIND_BOUND_BANK
-                | SECTION_KIND_HORIZON_MAP
-                | SECTION_KIND_TOPOLOGY
-                | SECTION_KIND_VECTOR_BANK
+                | SECTION_KIND_PENDING_MAP
                 | SECTION_KIND_KERNEL_STATE
         )
     } else if kind >= SECTION_NS_SECURITY_MIN {
@@ -800,6 +798,19 @@ mod tests {
         assert_eq!(
             ContainerView::parse(&bad_sec_flags[..written]).unwrap_err(),
             ContainerError::Corrupted
+        );
+
+        // 8. Reserved core section IDs 4 and 5 fail closed.
+        assert!(!is_valid_section_kind(4));
+        assert!(!is_valid_section_kind(5));
+        let bad_kind = SectionInput {
+            kind: 4,
+            flags: 0,
+            payload: b"reserved4",
+        };
+        assert_eq!(
+            required_container_len(&[bad_kind]).unwrap_err(),
+            ContainerError::InvalidArgument
         );
     }
 }

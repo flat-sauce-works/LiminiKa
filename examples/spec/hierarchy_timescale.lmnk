@@ -4,24 +4,24 @@
 space root_space {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     sig_hint = 0x0A0B0C0D
-    evaporation_unit_sec = 86400
+    decay_unit_sec = 86400
 
     space domain_branch {
         parent_port = 1
         role = subspace
         allow_bypass = true
-        allow_zoom = true
+        allow_unfold = true
         sig_hint = 0x1A1B1C1D
-        evaporation_unit_sec = 3600
+        decay_unit_sec = 3600
 
         space fast_monitor {
             parent_port = 1
             role = temporal
             allow_bypass = true
             sig_hint = 0x2A2B2C2D
-            parent_evap_epochs = 4
+            parent_decay_epochs = 4
             observes = stable_baseline
         }
     }
@@ -30,7 +30,7 @@ space root_space {
         parent_port = 2
         kind = timeless
         role = timeless
-        restrict = immutable
+        restrict = pinned
         allow_bypass = true
         sig_hint = 0x3A3B3C3D
     }

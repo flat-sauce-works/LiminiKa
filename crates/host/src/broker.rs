@@ -108,14 +108,14 @@ pub struct AxisReading {
     /// Remaining capacity headroom in Q0.7 (`0..=128`; `128` = full headroom, `0` = exhausted).
     pub headroom_q7: u8,
     /// `true` when the axis has breached its upper ceiling or latched a fault.
-    pub wall_or_fault: bool,
+    pub ceiling_or_fault: bool,
 }
 
 impl AxisReading {
     /// Constructs a reading from raw Q0.7 headroom and ceiling-breach/fault state.
     #[inline(always)]
     #[must_use]
-    pub const fn new(axis: AxisId, headroom_q7: u8, wall_or_fault: bool) -> Self {
+    pub const fn new(axis: AxisId, headroom_q7: u8, ceiling_or_fault: bool) -> Self {
         let clamped = if headroom_q7 > Q7_UNIT {
             Q7_UNIT
         } else {
@@ -124,7 +124,7 @@ impl AxisReading {
         Self {
             axis,
             headroom_q7: clamped,
-            wall_or_fault,
+            ceiling_or_fault,
         }
     }
 
@@ -138,7 +138,11 @@ impl AxisReading {
         let Some(bound) = bank.axis(axis.index()) else {
             return None;
         };
-        Some(Self::new(axis, bound.headroom_q7, bound.is_wall_or_fault()))
+        Some(Self::new(
+            axis,
+            bound.headroom_q7,
+            bound.is_ceiling_or_fault(),
+        ))
     }
 }
 
@@ -243,7 +247,7 @@ pub trait BrokerDomain {
 /// Intentionally defines zero weight coefficients between domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrokerPolicy {
-    /// Axis enters pressure when `headroom_q7 <= pressure_enter_headroom_q7` or `wall_or_fault`.
+    /// Axis enters pressure when `headroom_q7 <= pressure_enter_headroom_q7` or `ceiling_or_fault`.
     pub pressure_enter_headroom_q7: u8,
     /// Axis exits pressure only when `headroom_q7 >= pressure_exit_headroom_q7` and no breach/fault.
     pub pressure_exit_headroom_q7: u8,
@@ -300,8 +304,8 @@ pub struct BrokerActionReason {
     pub axis: AxisId,
     /// Observed Q0.7 headroom on `axis` at arbitration time (`0..=128`).
     pub headroom_q7: u8,
-    /// `1` when `axis` reported a ceiling breach or external fault (`wall_or_fault`), else `0`.
-    pub wall_or_fault: u8,
+    /// `1` when `axis` reported a ceiling breach or external fault (`ceiling_or_fault`), else `0`.
+    pub ceiling_or_fault: u8,
     /// Arbitration phase that emitted the action.
     pub phase: BrokerActionPhase,
     /// Consecutive pressure hold ticks on `axis` (`0` on calm restoration).
@@ -314,8 +318,8 @@ impl BrokerActionReason {
     /// Returns `true` when the triggering axis reported a ceiling breach or fault.
     #[inline(always)]
     #[must_use]
-    pub const fn is_wall_or_fault(self) -> bool {
-        self.wall_or_fault != 0
+    pub const fn is_ceiling_or_fault(self) -> bool {
+        self.ceiling_or_fault != 0
     }
 }
 
@@ -418,7 +422,7 @@ pub struct AxisTelemetryEntry {
     /// `true` once this axis has received at least one [`AxisReading`] in `arbitrate_tick`.
     pub observed: bool,
     /// `true` when the latest folded reading reported a ceiling breach or external fault.
-    pub wall_or_fault: bool,
+    pub ceiling_or_fault: bool,
     /// `true` when this axis is currently latched inside the pressure hysteresis band.
     pub under_pressure: bool,
     /// Consecutive ticks spent inside the pressure band.
@@ -435,7 +439,7 @@ impl AxisTelemetryEntry {
         Self {
             headroom_q7: 0,
             observed: false,
-            wall_or_fault: false,
+            ceiling_or_fault: false,
             under_pressure: false,
             pressure_hold: HoldTicks::ZERO,
             calm_hold: HoldTicks::ZERO,
@@ -514,7 +518,7 @@ impl AxisTelemetrySnapshot {
     /// Returns the tightest observed [`AxisId`] among the axes selected by `axis_mask` in `O(1)`.
     ///
     /// Precedence (most urgent first):
-    /// 1. `wall_or_fault == true` over `false`
+    /// 1. `ceiling_or_fault == true` over `false`
     /// 2. `under_pressure == true` over `false`
     /// 3. Lower `headroom_q7` over higher `headroom_q7`
     /// 4. Lower [`AxisId`] index for deterministic tie-breaking.
@@ -595,8 +599,8 @@ impl AxisTelemetrySnapshot {
 
 #[inline(always)]
 const fn is_entry_tighter(cand: AxisTelemetryEntry, best: AxisTelemetryEntry) -> bool {
-    if cand.wall_or_fault != best.wall_or_fault {
-        return cand.wall_or_fault;
+    if cand.ceiling_or_fault != best.ceiling_or_fault {
+        return cand.ceiling_or_fault;
     }
     if cand.under_pressure != best.under_pressure {
         return cand.under_pressure;
@@ -673,7 +677,7 @@ impl ResourceBroker {
     ///
     /// Guarantees:
     /// - Duplicate readings for the same [`AxisId`] within one tick are conservatively folded
-    ///   (`min(headroom_q7)` clamped to `Q7_UNIT`, logical OR of `wall_or_fault`) and processed in
+    ///   (`min(headroom_q7)` clamped to `Q7_UNIT`, logical OR of `ceiling_or_fault`) and processed in
     ///   canonical ascending axis order, keeping hysteresis counts and decisions invariant to
     ///   input ordering or repeated sensor reports.
     /// - Only domains whose `axis_mask` includes the contended axis are ever touched.
@@ -701,13 +705,13 @@ impl ResourceBroker {
                 continue;
             }
             let clamped =
-                AxisReading::new(reading.axis, reading.headroom_q7, reading.wall_or_fault);
+                AxisReading::new(reading.axis, reading.headroom_q7, reading.ceiling_or_fault);
             folded[idx] = Some(match folded[idx] {
                 None => clamped,
                 Some(existing) => AxisReading {
                     axis: existing.axis,
                     headroom_q7: existing.headroom_q7.min(clamped.headroom_q7),
-                    wall_or_fault: existing.wall_or_fault || clamped.wall_or_fault,
+                    ceiling_or_fault: existing.ceiling_or_fault || clamped.ceiling_or_fault,
                 },
             });
         }
@@ -724,9 +728,9 @@ impl ResourceBroker {
             let st = &mut self.axis_states[idx];
 
             // 1. Update two-axis hysteresis (width deadband x consecutive HoldTicks).
-            let enters = reading.wall_or_fault
+            let enters = reading.ceiling_or_fault
                 || reading.headroom_q7 <= self.policy.pressure_enter_headroom_q7;
-            let exits = !reading.wall_or_fault
+            let exits = !reading.ceiling_or_fault
                 && reading.headroom_q7 >= self.policy.pressure_exit_headroom_q7;
 
             if enters {
@@ -765,7 +769,7 @@ impl ResourceBroker {
             self.telemetry_snapshot.axes[idx] = AxisTelemetryEntry {
                 headroom_q7: reading.headroom_q7,
                 observed: true,
-                wall_or_fault: reading.wall_or_fault,
+                ceiling_or_fault: reading.ceiling_or_fault,
                 under_pressure: st.under_pressure,
                 pressure_hold: st.pressure_hold,
                 calm_hold: latched_calm_hold,
@@ -782,7 +786,7 @@ impl ResourceBroker {
         self.telemetry_snapshot.recompute_global_tightest();
 
         // Pass 2: Order reported axes strictly by urgency (`is_entry_tighter`, tie-breaking by
-        // lower axis index) on the stack so severe higher-index `wall_or_fault` axes arbitrate
+        // lower axis index) on the stack so severe higher-index `ceiling_or_fault` axes arbitrate
         // before mild lower-index pressure.
         let mut axis_order = [0usize; MAX_BROKER_AXES];
         let mut order_len = 0usize;
@@ -857,7 +861,7 @@ impl ResourceBroker {
         let make_reason = |phase: BrokerActionPhase| BrokerActionReason {
             axis,
             headroom_q7: reading.headroom_q7,
-            wall_or_fault: u8::from(reading.wall_or_fault),
+            ceiling_or_fault: u8::from(reading.ceiling_or_fault),
             phase,
             pressure_hold,
             calm_hold: HoldTicks::ZERO,
@@ -1032,7 +1036,7 @@ impl ResourceBroker {
         let reason = BrokerActionReason {
             axis,
             headroom_q7: reading.headroom_q7,
-            wall_or_fault: u8::from(reading.wall_or_fault),
+            ceiling_or_fault: u8::from(reading.ceiling_or_fault),
             phase: BrokerActionPhase::CalmRestore,
             pressure_hold: HoldTicks::ZERO,
             calm_hold,
@@ -1316,7 +1320,7 @@ mod tests {
             summarize_actions(&d_axis1.actions),
             vec![(ActionKind::Evict, axis1, DomainId(3))]
         );
-        assert!(d_axis1.actions[0].reason().is_wall_or_fault());
+        assert!(d_axis1.actions[0].reason().is_ceiling_or_fault());
         assert_eq!(domains[2].elastic_slots, 1);
         assert_eq!(domains[0].elastic_slots, 1);
 
@@ -1447,9 +1451,9 @@ mod tests {
         let _ = bank.observe_all(&[32_000, 8_000], &[false, false]);
         let r0 = AxisReading::from_bound_bank(&bank, AxisId::new(0).unwrap()).unwrap();
         let r1 = AxisReading::from_bound_bank(&bank, AxisId::new(1).unwrap()).unwrap();
-        assert!(r0.wall_or_fault);
+        assert!(r0.ceiling_or_fault);
         assert!(r0.headroom_q7 < Q7_UNIT);
-        assert!(!r1.wall_or_fault);
+        assert!(!r1.ceiling_or_fault);
         assert_eq!(r1.headroom_q7, Q7_UNIT);
         assert!(AxisReading::from_bound_bank(&bank, AxisId::new(2).unwrap()).is_none());
     }
@@ -2133,7 +2137,7 @@ mod tests {
         let snap1 = *broker.telemetry_snapshot();
         assert_eq!(snap1.observed_mask, axis0.bit() | axis1.bit() | axis2.bit());
         assert_eq!(snap1.pressured_mask, axis0.bit() | axis2.bit());
-        // wall_or_fault (Axis2) takes precedence over lower non-fault headroom (Axis0).
+        // ceiling_or_fault (Axis2) takes precedence over lower non-fault headroom (Axis0).
         assert_eq!(snap1.tightest_axis, Some(axis2));
         assert_eq!(snap1.tightest_headroom_q7, 50);
         assert_eq!(
@@ -2237,7 +2241,7 @@ mod tests {
         let r0 = dec.actions[0].reason();
         assert_eq!(r0.axis, axis1);
         assert_eq!(r0.headroom_q7, 20);
-        assert!(r0.is_wall_or_fault());
+        assert!(r0.is_ceiling_or_fault());
         assert_eq!(r0.phase, BrokerActionPhase::UnfocusedElastic);
         assert_eq!(r0.pressure_hold, HoldTicks::new(1));
     }

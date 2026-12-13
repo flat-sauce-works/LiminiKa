@@ -6,20 +6,20 @@
 use std::collections::BTreeSet;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_core::{VECTOR_LEN, compose_authorized};
+use liminika_core::{VECTOR_LEN, scale_authorized};
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL,
-    PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResonancePolicy,
-    SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
-    LACUNA_CODE_UNDEFINED, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_CALM_RETURN,
-    PULSE_FLAG_FAULT, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
-    TagClause,
+    LACUNA_CODE_UNDEFINED, MAX_PORTS, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 
 struct ByteCursor<'a> {
@@ -69,8 +69,8 @@ fuzz_target!(|data: &[u8]| {
     let port_count = ((cur.next_u8() % 6) + 1) as usize;
     topo.port_count = port_count as u8;
     for p in 0..port_count {
-        let tag = cur.next_u8() & 0x1F;
-        let mut restrict = cur.next_u8() & 0x1F;
+        let tag = cur.next_u8() & POLICY_TAG_KNOWN_MASK;
+        let mut restrict = cur.next_u8() & RESTRICT_KNOWN_MASK;
         let role = if p == 0 {
             restrict |= RESTRICT_PINNED;
             PORT_ROLE_ANCHOR
@@ -109,9 +109,9 @@ fuzz_target!(|data: &[u8]| {
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: ResonancePolicy::new(
+        residual: ResidualPolicy::new(
             if (mode_byte & 0x04) != 0 {
-                KernelMode::Echo
+                KernelMode::Residual
             } else {
                 KernelMode::Strict
             },
@@ -120,7 +120,7 @@ fuzz_target!(|data: &[u8]| {
             0,
         ),
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
 
@@ -142,8 +142,8 @@ fuzz_target!(|data: &[u8]| {
             locality_sig: cur.next_u32(),
             pressure_q15: cur.next_u16() % (Q15_UNIT + 1),
             lacuna_code: lac,
-            policy_tag: cur.next_u8() & 0x1F,
-            restrict_mask: cur.next_u8() & 0x1F,
+            policy_tag: cur.next_u8() & POLICY_TAG_KNOWN_MASK,
+            restrict_mask: cur.next_u8() & RESTRICT_KNOWN_MASK,
             conflict_q7: cur.next_u8() % (Q7_MAX + 1),
             confidence_q7: cur.next_u8() % (Q7_MAX + 1),
             age_epochs: AgeEpochs::new(cur.next_u8() % 4),
@@ -218,8 +218,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(dec.lane.active_lane_mask, 0);
     }
 
-    if dec.early_calm_return {
-        assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+    if dec.early_nominal_return {
+        assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
         assert!(!dec.turn_taint_vetoed);
         assert_eq!(dec.pulse.dropped_port_mask, 0);
         assert_eq!(dec.pulse.egress_blocked_mask, 0);
@@ -235,8 +235,8 @@ fuzz_target!(|data: &[u8]| {
 
     if let Some(clearance) = dec.action_clearance() {
         let lane_vecs = [[16i8; VECTOR_LEN]; MAX_LANES];
-        let composed = compose_authorized(clearance, &dec, &lane_vecs);
-        if dec.turn_taint_vetoed || dec.early_calm_return || dec.lane.active_lane_mask == 0 {
+        let composed = scale_authorized(clearance, &dec, &lane_vecs);
+        if dec.turn_taint_vetoed || dec.early_nominal_return || dec.lane.active_lane_mask == 0 {
             assert!(composed.is_none());
         }
         if turn_blocks_egress

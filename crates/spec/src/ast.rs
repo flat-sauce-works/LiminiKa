@@ -9,7 +9,7 @@
 //!   legacy hashes).
 //! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `kind`, `role`, `tags`,
 //!   `restrict`, `local_only`, optional `state`, optional `sig_hint`, optional discrete
-//!   `evaporation_unit_sec` / `parent_evap_epochs`, optional non-unfolding `observes`).
+//!   `decay_unit_sec` / `parent_decay_epochs`, optional non-unfolding `observes`).
 //! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
 //! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
@@ -194,9 +194,7 @@ pub enum SpecRestrict {
     NoEgress,
     /// Ephemeral non-committing state (`RESTRICT_EPHEMERAL`, bit 2).
     Ephemeral,
-    /// Immutable read-only payload (`RESTRICT_IMMUTABLE`, bit 3).
-    Immutable,
-    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 4).
+    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 4; bit 3 reserved).
     Pinned,
 }
 
@@ -208,7 +206,6 @@ impl SpecRestrict {
             Self::LocalOnly => "local_only",
             Self::NoEgress => "no_egress",
             Self::Ephemeral => "ephemeral",
-            Self::Immutable => "immutable",
             Self::Pinned => "pinned",
         }
     }
@@ -220,7 +217,6 @@ impl SpecRestrict {
             Self::LocalOnly => 1 << 0,
             Self::NoEgress => 1 << 1,
             Self::Ephemeral => 1 << 2,
-            Self::Immutable => 1 << 3,
             Self::Pinned => 1 << 4,
         }
     }
@@ -294,17 +290,17 @@ pub struct SpaceDecl {
     pub allow_bypass: bool,
     /// Enables lazy fractal subspace unfolding (synthesizes a 16-port canonical hub when ports are
     /// omitted).
-    pub allow_zoom: bool,
+    pub allow_unfold: bool,
     /// Optional local-only `.lmnkl` dormant state relative path.
     pub state_path: Option<String>,
     /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant resonance matching.
     pub sig_hint: u32,
     /// Optional discrete space-local time granularity in seconds (`0` disables absence evaporation;
     /// permitted strictly at `depth <= 1`).
-    pub evaporation_unit_sec: Option<u32>,
+    pub decay_unit_sec: Option<u32>,
     /// Optional discrete parent cut-turn interval for absence evaporation (`0` disables; required
     /// for absence evaporation at `depth >= 2`).
-    pub parent_evap_epochs: Option<u32>,
+    pub parent_decay_epochs: Option<u32>,
     /// Declared space-level non-unfolding cross-boundary observation targets.
     pub observes: Vec<String>,
     /// Declared top-level resource names referenced by this space.
@@ -438,8 +434,8 @@ impl SpecDocument {
             if sp.allow_bypass {
                 out.push_str("    allow_bypass = true\n");
             }
-            if sp.allow_zoom {
-                out.push_str("    allow_zoom = true\n");
+            if sp.allow_unfold {
+                out.push_str("    allow_unfold = true\n");
             }
             if let Some(ref st) = sp.state_path {
                 out.push_str(&format!("    state = \"{st}\"\n"));
@@ -447,11 +443,11 @@ impl SpecDocument {
             if sp.sig_hint != 0 {
                 out.push_str(&format!("    sig_hint = 0x{:08X}\n", sp.sig_hint));
             }
-            if let Some(unit) = sp.evaporation_unit_sec {
-                out.push_str(&format!("    evaporation_unit_sec = {unit}\n"));
+            if let Some(unit) = sp.decay_unit_sec {
+                out.push_str(&format!("    decay_unit_sec = {unit}\n"));
             }
-            if let Some(epochs) = sp.parent_evap_epochs {
-                out.push_str(&format!("    parent_evap_epochs = {epochs}\n"));
+            if let Some(epochs) = sp.parent_decay_epochs {
+                out.push_str(&format!("    parent_decay_epochs = {epochs}\n"));
             }
             if !sp.observes.is_empty() {
                 out.push_str(&format!("    observes = {}\n", sp.observes.join(" | ")));

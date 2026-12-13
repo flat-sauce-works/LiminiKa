@@ -12,8 +12,8 @@ use liminika_kernel::{
     EnergyTrace, MIN_OVERLAP_BITS, SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
 };
 use liminika_liminal::{
-    AgeEpochs, POLICY_TAG_LOCAL_ONLY, PolicyTag, RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY,
-    RESTRICT_PINNED,
+    AgeEpochs, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, PolicyTag, RESTRICT_KNOWN_MASK,
+    RESTRICT_LOCAL_ONLY, RESTRICT_PINNED,
 };
 
 use crate::invariants::{POD_SIZE_TRACE_SLOT, TRACE_SLOT_FLAG_OCCUPIED, TRACE_SLOT_KNOWN_FLAGS};
@@ -87,7 +87,9 @@ impl TraceSlot {
                 && self.restrict_mask == 0
                 && self.age_epochs.is_fresh()
         } else {
-            self.trace.is_valid() && (self.restrict_mask & !RESTRICT_KNOWN_MASK) == 0
+            self.trace.is_valid()
+                && (self.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) == 0
+                && (self.restrict_mask & !RESTRICT_KNOWN_MASK) == 0
         }
     }
 }
@@ -189,7 +191,10 @@ pub const fn trace_slots_counts(slots: &[TraceSlot]) -> (usize, usize) {
 #[inline]
 pub const fn trace_slots_deposit(slots: &mut [TraceSlot], req: TraceDeposit) -> Option<usize> {
     let n = slots.len();
-    if n == 0 || (req.restrict_mask & !RESTRICT_KNOWN_MASK) != 0 {
+    if n == 0
+        || (req.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
+        || (req.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+    {
         return None;
     }
     let clean_restrict = req.restrict_mask;
@@ -275,7 +280,7 @@ pub const fn trace_slots_deposit(slots: &mut [TraceSlot], req: TraceDeposit) -> 
 
 /// In-place evaporation directly on a slice of [`TraceSlot`] entries (`0 alloc`, `0 copy`).
 #[inline]
-pub const fn trace_slots_evaporate_all(slots: &mut [TraceSlot], decay_shift: u8) -> usize {
+pub const fn trace_slots_decay_all(slots: &mut [TraceSlot], decay_shift: u8) -> usize {
     let mut reclaimed = 0usize;
     let mut i = 0usize;
     while i < slots.len() {
@@ -283,7 +288,7 @@ pub const fn trace_slots_evaporate_all(slots: &mut [TraceSlot], decay_shift: u8)
             slots[i].age_epochs = slots[i].age_epochs.increment();
             if !slots[i].is_pinned() {
                 let floor = slots[i].trace.floor_q7;
-                slots[i].trace.evaporate(decay_shift, floor);
+                slots[i].trace.decay(decay_shift, floor);
                 if slots[i].trace.level_q7 == 0 && floor == 0 {
                     slots[i] = TraceSlot::empty();
                     reclaimed += 1;
@@ -457,8 +462,8 @@ impl<const N: usize> TraceBank<N> {
     /// automatically reclaimed. Pinned slots (`RESTRICT_PINNED`) retain their protected floor and
     /// remain occupied. Returns the number of reclaimed slots.
     #[inline]
-    pub const fn evaporate_all(&mut self, decay_shift: u8) -> usize {
-        trace_slots_evaporate_all(&mut self.slots, decay_shift)
+    pub const fn decay_all(&mut self, decay_shift: u8) -> usize {
+        trace_slots_decay_all(&mut self.slots, decay_shift)
     }
 
     /// Recalls and consumes energy from the highest-energy occupied slot whose 4x8-bit
@@ -537,7 +542,7 @@ mod tests {
 
         // Evaporating 3 turns reclaims the unpinned trace while pinned trace remains untouched.
         for _ in 0..3 {
-            let _ = bank.evaporate_all(2);
+            let _ = bank.decay_all(2);
         }
         assert_eq!(bank.active_count(), 1);
         assert_eq!(bank.get(0).unwrap().trace.level_q7, 60);
@@ -579,7 +584,7 @@ mod tests {
         );
         // Age and reclaim slot 0 while slot 1 stays at index 1 with non-zero age and emit_count.
         for _ in 0..3 {
-            let _ = live.evaporate_all(2);
+            let _ = live.decay_all(2);
         }
         let _ = live
             .recall_and_consume(0x11_22_00_00, FULL_SIG_MASK, 1, 15, 0, 0)
@@ -596,7 +601,7 @@ mod tests {
         assert_eq!(restored, live);
 
         // Both live and restored continue identically on the next turn.
-        assert_eq!(live.evaporate_all(2), restored.evaporate_all(2));
+        assert_eq!(live.decay_all(2), restored.decay_all(2));
         assert_eq!(live, restored);
 
         // Fail-closed rejection of OOB index, unknown flags, bad trace, or dirty unoccupied slot.

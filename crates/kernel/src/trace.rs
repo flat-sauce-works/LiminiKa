@@ -5,7 +5,7 @@
 //! ([`attenuate_by_age`]).
 //!
 //! Guarantees two universal laws with `0 alloc` and `0 float`:
-//! - **Non-stalling evaporation**: every call to [`EnergyTrace::evaporate`] reduces `level_q7`
+//! - **Non-stalling decay**: every call to [`EnergyTrace::decay`] reduces `level_q7`
 //!   by at least `-1 LSB` when above `floor_q7` (no right-shift stalling).
 //! - **Energy conservation**: every call to [`EnergyTrace::emit_and_consume`] deducts
 //!   `max(emit_cost_q7, 1)` upon firing, preventing self-oscillation without external input.
@@ -27,7 +27,7 @@ use crate::invariants::{
 pub struct EnergyTrace {
     /// Current trace level in Q0.7 (`0..=127`).
     pub level_q7: u8,
-    /// Protected lower floor in Q0.7 (`0..=127`, never undercut by evaporation or consumption).
+    /// Protected lower floor in Q0.7 (`0..=127`, never undercut by decay or consumption).
     pub floor_q7: u8,
     /// Saturating count of positive depositions.
     pub deposit_count: u8,
@@ -78,7 +78,7 @@ impl EnergyTrace {
     /// Decays `level_q7` toward `max(self.floor_q7, floor_override_q7)` by `excess >> shift`
     /// with a guaranteed minimum `-1 LSB` step whenever `level_q7 > floor`.
     #[inline(always)]
-    pub const fn evaporate(&mut self, decay_shift: u8, floor_override_q7: u8) {
+    pub const fn decay(&mut self, decay_shift: u8, floor_override_q7: u8) {
         let ov = clamp_q7(floor_override_q7);
         let floor = if ov > self.floor_q7 {
             ov
@@ -187,7 +187,7 @@ pub const fn attenuate_by_age(
 /// Shared non-stalling `-1 LSB` integer decay step for Q0.7 energies toward `floor_q7`.
 ///
 /// Monotonically non-increasing: if `level_q7 <= floor_q7`, returns `level_q7` unchanged so
-/// evaporation never creates energy out of zero.
+/// decay never creates energy out of zero.
 #[inline(always)]
 #[must_use]
 pub const fn decay_q7_step(level_q7: u8, floor_q7: u8, decay_shift: u8) -> u8 {
@@ -225,10 +225,10 @@ mod tests {
     fn energy_trace_never_stalls_and_conserves_energy() {
         let mut trace = EnergyTrace::empty();
         trace.deposit(5);
-        // Even with large shift=7, evaporation strictly decreases by at least -1 LSB per step.
+        // Even with large shift=7, decay strictly decreases by at least -1 LSB per step.
         for _ in 0..5 {
             let before = trace.level_q7;
-            trace.evaporate(7, 0);
+            trace.decay(7, 0);
             assert_eq!(trace.level_q7, before - 1);
         }
         assert!(trace.is_settled());
@@ -246,9 +246,9 @@ mod tests {
         assert_eq!(attenuate_by_age(128, AgeEpochs::new(8), 3, false), 64);
         assert_eq!(attenuate_by_age(128, AgeEpochs::MAX, 1, true), 128);
 
-        // Evaporation must never create energy when `level_q7 < floor_override_q7`.
+        // Decay must never create energy when `level_q7 < floor_override_q7`.
         let mut zero_trace = EnergyTrace::empty();
-        zero_trace.evaporate(2, 16);
+        zero_trace.decay(2, 16);
         assert_eq!(zero_trace.level_q7, 0);
         assert_eq!(decay_q7_step(4, 16, 2), 4);
 

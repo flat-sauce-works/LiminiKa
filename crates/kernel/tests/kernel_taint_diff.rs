@@ -15,19 +15,19 @@
 use std::collections::BTreeSet;
 
 use liminika_kernel::{
-    ContactLens, KernelDecision, KernelInput, KernelMode, KernelPolicy, KernelState,
-    LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
     PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
     TopologyError, ValidatedTopologyRef, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_CALM_RETURN, PULSE_FLAG_FAULT, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation,
-    Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
-    ScopeFrame, TagClause, TensionKind,
+    PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_PINNED, ScopeFrame, TagClause, TensionKind,
 };
 
 #[cfg(miri)]
@@ -170,8 +170,8 @@ fn naive_reference_verify(
         if dec.pulse.clearance_code() != CLEARANCE_CODE_NONE {
             return Err("fault condition reported non-NONE pulse clearance".to_string());
         }
-        if dec.early_calm_return {
-            return Err("fault condition returned early_calm_return = true".to_string());
+        if dec.early_nominal_return {
+            return Err("fault condition returned early_nominal_return = true".to_string());
         }
         return Ok(());
     }
@@ -388,10 +388,10 @@ fn naive_reference_verify(
     }
 
     // 6. Calm early-return non-masking invariant.
-    if dec.early_calm_return {
+    if dec.early_nominal_return {
         hits.calm_return += 1;
-        if (dec.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) == 0 {
-            return Err("early_calm_return=true without PULSE_FLAG_CALM_RETURN".to_string());
+        if (dec.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) == 0 {
+            return Err("early_nominal_return=true without PULSE_FLAG_NOMINAL_RETURN".to_string());
         }
         if any_exterior
             || any_conflict
@@ -485,18 +485,18 @@ fn gen_case(
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: ResonancePolicy::new(
+        residual: ResidualPolicy::new(
             if rng.chance(1, 2) {
                 KernelMode::Strict
             } else {
-                KernelMode::Echo
+                KernelMode::Residual
             },
             2,
             16,
             0,
         ),
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
 
@@ -767,7 +767,7 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
     let mut bound = ResourceBound::new(8_000);
     bound.observe_load(spec, 28_000, false); // > ceiling
     above_ceiling_hits += 1;
-    assert!(bound.is_wall_or_fault());
+    assert!(bound.is_ceiling_or_fault());
     bound.observe_load(spec, 0, true); // fault -> headroom = 0
     assert_eq!(bound.headroom_q7, 0);
     for _ in 0..8 {
@@ -798,9 +798,9 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
 
         let policy = KernelPolicy {
             bound_spec: spec,
-            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, floor),
+            residual: ResidualPolicy::new(KernelMode::Residual, 2, 8, floor),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut st = KernelState::new(8_000, floor);
@@ -814,7 +814,7 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
         let mut calm_reached = false;
         for _ in 0..32 {
             let d = step_kernel(&topo, &policy, &mut st, &calm_in);
-            if d.early_calm_return {
+            if d.early_nominal_return {
                 calm_reached = true;
                 break;
             }
@@ -838,9 +838,9 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
 
         let policy = KernelPolicy {
             bound_spec: spec,
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut st = KernelState::new(8_000, 0);

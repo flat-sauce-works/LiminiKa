@@ -20,10 +20,10 @@ use liminika_core::{
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ContactLens, CutFaceRaw, CutShape, KERNEL_MODE_STRICT, KernelState, LANE_FLAG_BYPASS_OK,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
-    SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
+    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_STRICT, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec,
+    SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     BoundaryPulse, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
@@ -60,14 +60,14 @@ fn build_valid_policy() -> LmnkKernelPolicy {
     LmnkKernelPolicy {
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: LmnkResonancePolicy {
+        residual: LmnkResidualPolicy {
             mode: KERNEL_MODE_STRICT,
             decay_shift: 2,
             emit_cost_q7: 16,
             floor_q7: 0,
         },
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
         reserved: [0; 3],
     }
@@ -445,7 +445,7 @@ fn category2_topology_init_and_kernel_step_error_matrix() {
         );
     }
     let mut bad_mode_pol = policy;
-    bad_mode_pol.resonance.mode = 2;
+    bad_mode_pol.residual.mode = 2;
     assert_eq!(
         // SAFETY: Valid aligned storage.
         unsafe {
@@ -682,7 +682,7 @@ fn category4_state_banks_error_matrix() {
         LMNK_ERR_INVALID_ARGUMENT
     );
     let mut bad_tevap = tparams;
-    bad_tevap.op = LMNK_TRACE_OP_EVAPORATE;
+    bad_tevap.op = LMNK_TRACE_OP_DECAY;
     bad_tevap.decay_shift = 0;
     assert_eq!(
         // SAFETY: Valid aligned storage.
@@ -834,16 +834,16 @@ fn category4_state_banks_error_matrix() {
         );
     }
 
-    // ---- 3. HorizonMap ----
-    let mut hmap = LmnkHorizonMap::default();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let hparams = LmnkHorizonMapStepParams {
-        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
-        op: LMNK_HORIZON_OP_INIT,
+    // ---- 3. PendingMap ----
+    let mut hmap = LmnkPendingMap::default();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let hparams = LmnkPendingMapStepParams {
+        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+        op: LMNK_PENDING_OP_INIT,
         epoch_id: 1,
-        face: CutFaceRaw {
+        face: ChannelFaceRaw {
             channel_id: 1,
-            polarity: SEAM_POLARITY_PREDICTED,
+            polarity: JUNCTION_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::NONE,
@@ -852,26 +852,26 @@ fn category4_state_banks_error_matrix() {
             temporal_kind: 0,
             source_sig: 0xAA_BB_CC_DD,
         },
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         decay_shift: 2,
         reserved: [0; 3],
     };
-    let mut hres = LmnkHorizonMapStepResult {
-        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+    let mut hres = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
         ..Default::default()
     };
     // SAFETY: Testing NULL rejections.
     unsafe {
         assert_eq!(
-            lmnk_horizon_map_step(ptr::null_mut(), &hparams, &mut hres),
+            lmnk_pending_map_step(ptr::null_mut(), &hparams, &mut hres),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_horizon_map_step(&mut hmap, ptr::null(), &mut hres),
+            lmnk_pending_map_step(&mut hmap, ptr::null(), &mut hres),
             LMNK_ERR_NULL_POINTER
         );
         assert_eq!(
-            lmnk_horizon_map_step(&mut hmap, &hparams, ptr::null_mut()),
+            lmnk_pending_map_step(&mut hmap, &hparams, ptr::null_mut()),
             LMNK_ERR_NULL_POINTER
         );
     }
@@ -879,45 +879,45 @@ fn category4_state_banks_error_matrix() {
     unsafe {
         let base = raw.0.as_mut_ptr();
         assert_eq!(
-            lmnk_horizon_map_step(base.add(1).cast(), &hparams, &mut hres),
+            lmnk_pending_map_step(base.add(1).cast(), &hparams, &mut hres),
             LMNK_ERR_ALIGNMENT
         );
         assert_eq!(
-            lmnk_horizon_map_step(&mut hmap, base.add(1).cast(), &mut hres),
+            lmnk_pending_map_step(&mut hmap, base.add(1).cast(), &mut hres),
             LMNK_ERR_ALIGNMENT
         );
         assert_eq!(
-            lmnk_horizon_map_step(&mut hmap, &hparams, base.add(1).cast()),
+            lmnk_pending_map_step(&mut hmap, &hparams, base.add(1).cast()),
             LMNK_ERR_ALIGNMENT
         );
         assert_eq!(
-            lmnk_horizon_map_step(base.cast(), base.add(4).cast(), &mut hres),
+            lmnk_pending_map_step(base.cast(), base.add(4).cast(), &mut hres),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_horizon_map_step(base.cast(), &hparams, base.add(4).cast()),
+            lmnk_pending_map_step(base.cast(), &hparams, base.add(4).cast()),
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            lmnk_horizon_map_step(&mut hmap, base.cast(), base.add(4).cast()),
+            lmnk_pending_map_step(&mut hmap, base.cast(), base.add(4).cast()),
             LMNK_ERR_INVALID_ARGUMENT
         );
     }
-    for bad in bad_sizes::<LmnkHorizonMapStepParams>() {
+    for bad in bad_sizes::<LmnkPendingMapStepParams>() {
         let mut p = hparams;
         p.struct_size = bad;
         assert_eq!(
             // SAFETY: Valid aligned storage.
-            unsafe { lmnk_horizon_map_step(&mut hmap, &p, &mut hres) },
+            unsafe { lmnk_pending_map_step(&mut hmap, &p, &mut hres) },
             LMNK_ERR_STRUCT_SIZE
         );
     }
-    for bad in bad_sizes::<LmnkHorizonMapStepResult>() {
+    for bad in bad_sizes::<LmnkPendingMapStepResult>() {
         let mut r = hres;
         r.struct_size = bad;
         assert_eq!(
             // SAFETY: Valid aligned storage.
-            unsafe { lmnk_horizon_map_step(&mut hmap, &hparams, &mut r) },
+            unsafe { lmnk_pending_map_step(&mut hmap, &hparams, &mut r) },
             LMNK_ERR_STRUCT_SIZE
         );
     }
@@ -926,18 +926,18 @@ fn category4_state_banks_error_matrix() {
         p.reserved[idx] = 1;
         assert_eq!(
             // SAFETY: Valid aligned storage.
-            unsafe { lmnk_horizon_map_step(&mut hmap, &p, &mut hres) },
+            unsafe { lmnk_pending_map_step(&mut hmap, &p, &mut hres) },
             LMNK_ERR_INVALID_ARGUMENT
         );
     }
     let mut bad_hprobe = hparams;
-    bad_hprobe.op = LMNK_HORIZON_OP_PROBE;
-    bad_hprobe.face.polarity = SEAM_POLARITY_ACTUAL;
+    bad_hprobe.op = LMNK_PENDING_OP_PROBE;
+    bad_hprobe.face.polarity = JUNCTION_POLARITY_ACTUAL;
     bad_hprobe.face.depth = 0;
     bad_hprobe.face.temporal_kind = 99;
     assert_eq!(
         // SAFETY: Valid aligned storage.
-        unsafe { lmnk_horizon_map_step(&mut hmap, &bad_hprobe, &mut hres) },
+        unsafe { lmnk_pending_map_step(&mut hmap, &bad_hprobe, &mut hres) },
         LMNK_ERR_INVALID_ARGUMENT
     );
 }
@@ -1526,7 +1526,7 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         min_headroom_q7: 99,
         max_deficit_q7: 11,
         bottleneck_axis: 0,
-        any_wall_or_fault: 1,
+        any_ceiling_or_fault: 1,
         permit_irreversible: 0,
         reserved: [0; 3],
     };
@@ -1549,29 +1549,29 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
     assert_eq!(pod_bytes(&bbank), pod_bytes(&bbank_before));
     assert_eq!(pod_bytes(&bsum), pod_bytes(&bsum_before));
 
-    // 4. lmnk_horizon_map_step: error leaves `map_inout` and `result_out` byte-exact unchanged.
-    let mut hmap = LmnkHorizonMap::default();
-    hmap.slots[0].born_epoch = 42;
+    // 4. lmnk_pending_map_step: error leaves `map_inout` and `result_out` byte-exact unchanged.
+    let mut hmap = LmnkPendingMap::default();
+    hmap.slots[0].created_epoch = 42;
     let hmap_before = hmap;
-    let mut hres = LmnkHorizonMapStepResult {
-        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
-        born_epoch: 99,
+    let mut hres = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
+        created_epoch: 99,
         found: 1,
         ..Default::default()
     };
     let hres_before = hres;
-    let bad_hp = LmnkHorizonMapStepParams {
-        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
-        op: LMNK_HORIZON_OP_DECAY,
+    let bad_hp = LmnkPendingMapStepParams {
+        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+        op: LMNK_PENDING_OP_DECAY,
         epoch_id: 0,
-        face: CutFaceRaw::empty(),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        face: ChannelFaceRaw::empty(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         decay_shift: 0, // invalid (must be 1..=7)
         reserved: [0; 3],
     };
     assert_eq!(
         // SAFETY: Valid aligned disjoint pointers.
-        unsafe { lmnk_horizon_map_step(&mut hmap, &bad_hp, &mut hres) },
+        unsafe { lmnk_pending_map_step(&mut hmap, &bad_hp, &mut hres) },
         LMNK_ERR_INVALID_ARGUMENT
     );
     assert_eq!(pod_bytes(&hmap), pod_bytes(&hmap_before));

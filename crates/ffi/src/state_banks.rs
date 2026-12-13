@@ -2,34 +2,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Category 4: Zero-copy in-place fixed-capacity state-bank C-ABI exports
-//! (`lmnk_trace_bank_step`, `lmnk_bound_bank_observe`, `lmnk_horizon_map_step`).
+//! (`lmnk_trace_bank_step`, `lmnk_bound_bank_observe`, `lmnk_pending_map_step`).
 
 use core::mem::size_of;
 
 use liminika_core::{
     BoundSummary, NO_SLOT_INDEX, TraceDeposit, TraceSlot, bound_slice_observe_in_place,
-    bound_slice_summary, horizon_slots_len, horizon_slots_probe_actual,
-    horizon_slots_retain_predicted, horizon_slots_tick_decay, horizon_slots_validate,
-    trace_slots_counts, trace_slots_deposit, trace_slots_evaporate_all,
-    trace_slots_recall_and_consume, trace_slots_validate,
+    bound_slice_summary, pending_slots_len, pending_slots_probe_actual,
+    pending_slots_retain_predicted, pending_slots_tick_decay, pending_slots_validate,
+    trace_slots_counts, trace_slots_decay_all, trace_slots_deposit, trace_slots_recall_and_consume,
+    trace_slots_validate,
 };
 use liminika_kernel::{
-    CutFace, DECAY_SHIFT_MAX, PhysicalBoundSpec, ResourceBound, SEAM_POLARITY_ACTUAL,
-    SEAM_POLARITY_PREDICTED, SeamMatchInfo,
+    ChannelFace, DECAY_SHIFT_MAX, JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_PREDICTED,
+    JunctionMatchInfo, PhysicalBoundSpec, ResourceBound,
 };
 use liminika_liminal::{
-    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, PolicyTag, Predicted, Q7_MAX, Q15_UNIT,
-    RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
+    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, PolicyTag, Predicted,
+    Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
 use crate::types::{
     LMNK_BOUND_BANK_MAX_AXES, LMNK_BOUND_OP_INIT, LMNK_BOUND_OP_OBSERVE,
-    LMNK_ERR_CAPACITY_EXHAUSTED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
-    LMNK_HORIZON_MAP_CAPACITY, LMNK_HORIZON_OP_DECAY, LMNK_HORIZON_OP_INIT, LMNK_HORIZON_OP_PROBE,
-    LMNK_HORIZON_OP_RETAIN, LMNK_OK, LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DEPOSIT,
-    LMNK_TRACE_OP_EVAPORATE, LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBank,
-    LmnkBoundBankObserveParams, LmnkHorizonMap, LmnkHorizonMapStepParams, LmnkHorizonMapStepResult,
-    LmnkHorizonSlot, LmnkStatus, LmnkTraceBank, LmnkTraceBankStepParams, LmnkTraceBankStepResult,
+    LMNK_ERR_CAPACITY_EXHAUSTED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE, LMNK_OK,
+    LMNK_PENDING_MAP_CAPACITY, LMNK_PENDING_OP_DECAY, LMNK_PENDING_OP_INIT, LMNK_PENDING_OP_PROBE,
+    LMNK_PENDING_OP_RETAIN, LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DECAY, LMNK_TRACE_OP_DEPOSIT,
+    LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBank, LmnkBoundBankObserveParams,
+    LmnkPendingMap, LmnkPendingMapStepParams, LmnkPendingMapStepResult, LmnkPendingSlot,
+    LmnkStatus, LmnkTraceBank, LmnkTraceBankStepParams, LmnkTraceBankStepResult,
 };
 use crate::{ffi_guard, ptr_util, validate_struct_size};
 
@@ -37,7 +37,7 @@ use crate::{ffi_guard, ptr_util, validate_struct_size};
 // 1. TraceBank<16> (`lmnk_trace_bank_step`)
 // ===================================================================
 
-/// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `EVAPORATE` step directly in place on a
+/// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `DECAY` step directly in place on a
 /// caller-owned 256-byte [`LmnkTraceBank`] (`0 alloc`, `0 float`, `0` full-bank copy).
 ///
 /// # Safety
@@ -140,7 +140,8 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
 
         match p.op {
             LMNK_TRACE_OP_DEPOSIT => {
-                if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                if (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
+                    || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
                     || p.amount_q7 > Q7_MAX
                     || p.floor_q7 > Q7_MAX
                 {
@@ -176,6 +177,7 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
             LMNK_TRACE_OP_RECALL => {
                 if p.threshold_q7 > Q7_MAX
                     || p.emit_cost_q7 > Q7_MAX
+                    || (p.forbid_tags & !POLICY_TAG_KNOWN_MASK) != 0
                     || (p.forbid_restrict & !RESTRICT_KNOWN_MASK) != 0
                 {
                     return LMNK_ERR_INVALID_ARGUMENT;
@@ -210,12 +212,12 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 out.active_count = active as u16;
                 out.pinned_count = pinned as u16;
             }
-            LMNK_TRACE_OP_EVAPORATE => {
+            LMNK_TRACE_OP_DECAY => {
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
-                // SAFETY: Non-null, alignment, disjointness, and valid EVAPORATE arguments
-                // verified above; EVAPORATE requires an initialized `LmnkTraceBank`.
+                // SAFETY: Non-null, alignment, disjointness, and valid DECAY arguments
+                // verified above; DECAY requires an initialized `LmnkTraceBank`.
                 let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
                     Ok(v) => v,
                     Err(code) => return code,
@@ -223,7 +225,7 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                 if !trace_slots_validate(&bank_pod.slots) {
                     return LMNK_ERR_INVALID_STATE;
                 }
-                let reclaimed = trace_slots_evaporate_all(&mut bank_pod.slots, p.decay_shift);
+                let reclaimed = trace_slots_decay_all(&mut bank_pod.slots, p.decay_shift);
                 let (active, pinned) = trace_slots_counts(&bank_pod.slots);
                 out.active_count = active as u16;
                 out.pinned_count = pinned as u16;
@@ -428,21 +430,21 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
 }
 
 // ===================================================================
-// 3. HorizonMap<16> (`lmnk_horizon_map_step`)
+// 3. PendingMap<16> (`lmnk_pending_map_step`)
 // ===================================================================
 
 /// Executes one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step directly in place on a caller-owned
-/// 512-byte [`LmnkHorizonMap`] (`0 alloc`, `0 float`, `0` full-map copy).
+/// 512-byte [`LmnkPendingMap`] (`0 alloc`, `0 float`, `0` full-map copy).
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
 /// initialized storage for the duration of the call without mutable aliasing.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lmnk_horizon_map_step(
-    map_inout: *mut LmnkHorizonMap,
-    params: *const LmnkHorizonMapStepParams,
-    result_out: *mut LmnkHorizonMapStepResult,
+pub unsafe extern "C" fn lmnk_pending_map_step(
+    map_inout: *mut LmnkPendingMap,
+    params: *const LmnkPendingMapStepParams,
+    result_out: *mut LmnkPendingMapStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
         if let Err(code) = ptr_util::check_ptr_align(map_inout) {
@@ -456,30 +458,30 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
         }
         if ptr_util::ranges_overlap(
             map_inout.addr(),
-            size_of::<LmnkHorizonMap>(),
+            size_of::<LmnkPendingMap>(),
             params.addr(),
-            size_of::<LmnkHorizonMapStepParams>(),
+            size_of::<LmnkPendingMapStepParams>(),
         ) || ptr_util::ranges_overlap(
             map_inout.addr(),
-            size_of::<LmnkHorizonMap>(),
+            size_of::<LmnkPendingMap>(),
             result_out.addr(),
-            size_of::<LmnkHorizonMapStepResult>(),
+            size_of::<LmnkPendingMapStepResult>(),
         ) || ptr_util::ranges_overlap(
             result_out.addr(),
-            size_of::<LmnkHorizonMapStepResult>(),
+            size_of::<LmnkPendingMapStepResult>(),
             params.addr(),
-            size_of::<LmnkHorizonMapStepParams>(),
+            size_of::<LmnkPendingMapStepParams>(),
         ) {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
-        // `struct_size` before forming `&LmnkHorizonMapStepParams` so undersized caller structs
+        // `struct_size` before forming `&LmnkPendingMapStepParams` so undersized caller structs
         // fail closed without out-of-bounds dereference.
         let params_size = match unsafe { ptr_util::read_leading_struct_size(params) } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepParams>(params_size) {
+        if let Err(code) = validate_struct_size::<LmnkPendingMapStepParams>(params_size) {
             return code;
         }
         // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
@@ -488,7 +490,7 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
             Ok(v) => v,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepResult>(res_size) {
+        if let Err(code) = validate_struct_size::<LmnkPendingMapStepResult>(res_size) {
             return code;
         }
         // SAFETY: Non-null, alignment, exact `struct_size`, and disjointness verified above.
@@ -500,21 +502,21 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
             return LMNK_ERR_INVALID_ARGUMENT;
         }
 
-        let mut out = LmnkHorizonMapStepResult {
-            struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
-            match_info: SeamMatchInfo::empty(),
-            born_epoch: 0,
+        let mut out = LmnkPendingMapStepResult {
+            struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
+            match_info: JunctionMatchInfo::empty(),
+            created_epoch: 0,
             active_count: 0,
-            reaped_count: 0,
+            reclaimed_count: 0,
             found: 0,
             retained: 0,
             remaining_energy_q7: 0,
             reserved: 0,
         };
 
-        if p.op == LMNK_HORIZON_OP_INIT {
-            let init_map = LmnkHorizonMap {
-                slots: [LmnkHorizonSlot::empty(); LMNK_HORIZON_MAP_CAPACITY],
+        if p.op == LMNK_PENDING_OP_INIT {
+            let init_map = LmnkPendingMap {
+                slots: [LmnkPendingSlot::empty(); LMNK_PENDING_MAP_CAPACITY],
             };
             // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
             // forming `&mut` over uninitialized `map_inout` during `INIT`.
@@ -530,37 +532,37 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
         }
 
         match p.op {
-            LMNK_HORIZON_OP_RETAIN => {
-                if p.face.polarity != SEAM_POLARITY_PREDICTED
+            LMNK_PENDING_OP_RETAIN => {
+                if p.face.polarity != JUNCTION_POLARITY_PREDICTED
                     || p.face.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
                 {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
-                let Some(pred) = CutFace::<Predicted>::from_raw_verified(p.face) else {
+                let Some(pred) = ChannelFace::<Predicted>::from_raw_verified(p.face) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
                 // SAFETY: Non-null, alignment, disjointness, and valid RETAIN arguments verified
-                // above; RETAIN requires an initialized `LmnkHorizonMap`.
+                // above; RETAIN requires an initialized `LmnkPendingMap`.
                 let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
                     Ok(v) => v,
                     Err(code) => return code,
                 };
-                if !horizon_slots_validate(&map_pod.slots) {
+                if !pending_slots_validate(&map_pod.slots) {
                     return LMNK_ERR_INVALID_STATE;
                 }
-                let retained = horizon_slots_retain_predicted(
+                let retained = pending_slots_retain_predicted(
                     &mut map_pod.slots,
                     pred,
                     LogicalEpoch::new(p.epoch_id),
                 );
-                out.active_count = horizon_slots_len(&map_pod.slots) as u16;
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
                 out.retained = u8::from(retained);
             }
-            LMNK_HORIZON_OP_PROBE => {
+            LMNK_PENDING_OP_PROBE => {
                 let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
-                if p.face.polarity != SEAM_POLARITY_ACTUAL
+                if p.face.polarity != JUNCTION_POLARITY_ACTUAL
                     || p.face.depth != 0
                     || !p.face.shape.is_valid()
                     || (p.face.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
@@ -570,13 +572,13 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
                 let mut c = 0usize;
-                while c < p.seam_policy.tag_clauses.len() {
-                    if !p.seam_policy.tag_clauses[c].is_valid() {
+                while c < p.junction_policy.tag_clauses.len() {
+                    if !p.junction_policy.tag_clauses[c].is_valid() {
                         return LMNK_ERR_INVALID_ARGUMENT;
                     }
                     c += 1;
                 }
-                let Some(actual) = CutFace::<Actual>::actual_with_kind(
+                let Some(actual) = ChannelFace::<Actual>::actual_with_kind(
                     p.face.channel_id,
                     p.face.shape,
                     p.face.policy_tag,
@@ -588,40 +590,40 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
                 // SAFETY: Non-null, alignment, disjointness, and valid PROBE arguments verified
-                // above; PROBE requires an initialized `LmnkHorizonMap`.
+                // above; PROBE requires an initialized `LmnkPendingMap`.
                 let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
                     Ok(v) => v,
                     Err(code) => return code,
                 };
-                if !horizon_slots_validate(&map_pod.slots) {
+                if !pending_slots_validate(&map_pod.slots) {
                     return LMNK_ERR_INVALID_STATE;
                 }
                 if let Some(hit) =
-                    horizon_slots_probe_actual(&mut map_pod.slots, &actual, &p.seam_policy)
+                    pending_slots_probe_actual(&mut map_pod.slots, &actual, &p.junction_policy)
                 {
                     out.match_info = *hit.link.info();
-                    out.born_epoch = hit.born_epoch.raw();
+                    out.created_epoch = hit.created_epoch.raw();
                     out.found = 1;
                     out.remaining_energy_q7 = hit.remaining_energy_q7;
                 }
-                out.active_count = horizon_slots_len(&map_pod.slots) as u16;
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
             }
-            LMNK_HORIZON_OP_DECAY => {
+            LMNK_PENDING_OP_DECAY => {
                 if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
                 // SAFETY: Non-null, alignment, disjointness, and valid DECAY arguments verified
-                // above; DECAY requires an initialized `LmnkHorizonMap`.
+                // above; DECAY requires an initialized `LmnkPendingMap`.
                 let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
                     Ok(v) => v,
                     Err(code) => return code,
                 };
-                if !horizon_slots_validate(&map_pod.slots) {
+                if !pending_slots_validate(&map_pod.slots) {
                     return LMNK_ERR_INVALID_STATE;
                 }
-                let reaped = horizon_slots_tick_decay(&mut map_pod.slots, p.decay_shift);
-                out.active_count = horizon_slots_len(&map_pod.slots) as u16;
-                out.reaped_count = reaped as u16;
+                let reaped = pending_slots_tick_decay(&mut map_pod.slots, p.decay_shift);
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
+                out.reclaimed_count = reaped as u16;
             }
             _ => return LMNK_ERR_INVALID_ARGUMENT,
         }

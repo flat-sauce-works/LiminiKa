@@ -789,7 +789,9 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_kernel::{CutFace, CutShape, MIN_OVERLAP_BITS, SeamPolicy, match_verified};
+    use liminika_kernel::{
+        ChannelFace, ChannelMaskSpec, JunctionPolicy, MIN_OVERLAP_BITS, match_verified,
+    };
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED};
 
     #[test]
@@ -913,12 +915,12 @@ mod tests {
         idx.record_observation(s, ch1, LogicalEpoch::new(100));
         assert!(idx.has_cross_observer_resonance(s, ch0, ch1, 0));
 
-        // Even with exact 0-epoch resonance, an UNTRUSTED_IN seam still cannot mint Commit.
-        let policy = SeamPolicy::with_egress_triad();
-        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let a = CutFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
-        let b =
-            CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+        // Even with exact 0-epoch residual, an UNTRUSTED_IN seam still cannot mint Commit.
+        let policy = JunctionPolicy::with_egress_triad();
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+        let b = ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0)
+            .unwrap();
         let link = match_verified(&a, &b, &policy).unwrap();
         assert!(link.mint_commit_clearance(&policy).is_none());
     }

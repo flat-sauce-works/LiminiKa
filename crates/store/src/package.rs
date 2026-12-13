@@ -30,7 +30,7 @@ use liminika_core::{
     SectionInput, compute_crc32_ieee,
 };
 use liminika_host::{AtlasBlueprint, HOST_BOUND_AXES, TopologyAtlas, WallClockSec};
-use liminika_kernel::{PhysicalBoundSpec, ResonancePolicy};
+use liminika_kernel::{PhysicalBoundSpec, ResidualPolicy};
 use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
 use crate::integrity::{
@@ -45,7 +45,7 @@ use crate::path_guard::{
     validate_confined_relative_path, validate_local_output_path,
 };
 use crate::spec_bridge::{
-    SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
+    SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
 };
 
 /// Hard upper byte limit (`MAX_CONTAINER_BYTES = 64 MiB`) enforced for any `.lmnkp` package.
@@ -792,13 +792,13 @@ impl VerifiedPackage {
     pub fn rebuild_atlas(
         &self,
         default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
-        default_resonance: ResonancePolicy,
+        default_residual: ResidualPolicy,
     ) -> Result<(AtlasBlueprint, Arc<TopologyAtlas>), SpecCompileError> {
         let blueprint = compile_spec_to_blueprint(
             &self.document,
             LMNKP_ENTRY_SOURCE,
             default_bounds,
-            default_resonance,
+            default_residual,
         )?;
         let atlas = TopologyAtlas::from_blueprint(&blueprint)?;
         Ok((blueprint, atlas))
@@ -914,7 +914,7 @@ pub fn pack_lmnk_to_lmnkp(
         &portable_doc,
         LMNKP_ENTRY_SOURCE,
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )?;
     let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
@@ -1048,7 +1048,7 @@ pub fn verify_lmnkp(
 
     // Run full TopologyAtlas compilation and static DAG/taint audit inside `verify_lmnkp` so
     // direct library callers reject cyclic parents and indirect egress hazards fail-closed.
-    let _ = verified.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+    let _ = verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
 
     // Verify every immutable resource container embedded for the portable document.
     for res in &verified.document.resources {

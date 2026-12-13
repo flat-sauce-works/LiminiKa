@@ -17,7 +17,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, SigningKeyPair, VerifyingPublicKey,
-    compile_spec_to_blueprint, default_host_bounds, default_host_resonance, pack_lmnk_to_lmnkp,
+    compile_spec_to_blueprint, default_host_bounds, default_host_residual, pack_lmnk_to_lmnkp,
     verify_lmnkp,
 };
 
@@ -433,7 +433,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &full_doc,
         "full_stack_e2e.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )?;
     let full_atlas = TopologyAtlas::from_blueprint(&full_bp)?;
 
@@ -589,7 +589,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         + usize::from(scan.contains(SECRET_CANARY));
     let verified = verify_lmnkp(detached_pkg, &IntegrityPolicy::RequireSignature(pk))?;
     let (_, detached_atlas) =
-        verified.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+        verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     let public_base_crc32_match =
         detached_atlas.public_base_crc32() == full_atlas.public_base_crc32();
 

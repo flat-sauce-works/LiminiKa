@@ -316,7 +316,7 @@ fn run_ood_suite(
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
-        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_calm_return {
+        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
         } else {
@@ -723,7 +723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
             let out = corpus.evaluate_query_with_tokens(&q, &q_toks, &prebake, vram_q15);
             kernel_ns_sum += out.kernel_ns;
-            if out.decision.early_calm_return {
+            if out.decision.early_nominal_return {
                 byp_cnt += 1;
             }
             let body = if use_context && !out.context_text.is_empty() {
@@ -890,7 +890,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                     GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
                 });
-                (chat, steer, out.decision.early_calm_return)
+                (chat, steer, out.decision.early_nominal_return)
             } else {
                 (format_phi4_chat(None, &p.prompt), None, true)
             };

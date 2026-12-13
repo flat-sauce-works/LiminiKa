@@ -17,31 +17,32 @@ use liminika_liminal::{
     Action, BoundaryPulse, CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_NONE,
     CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED,
     LACUNA_CODE_UNOBSERVED, Lacuna, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_BOUND_CEILING,
     PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT,
-    PULSE_FLAG_FAULT, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED,
-    PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAG_TIMELESS_DOMAIN, PULSE_FLAG_TOPOLOGY_VIEW,
-    PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT, PULSE_TRIGGER_NONE,
-    PULSE_TRIGGER_POLICY_VETO, PULSE_TRIGGER_RESIDUAL_ECHO, PULSE_TRIGGER_SEAM_RESOLVED, PolicyTag,
-    PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
-    RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, TensionKind, pack_pulse_state, restrict_blocks_egress,
+    PULSE_FLAG_FAULT, PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
+    PULSE_FLAG_POLICY_VETO, PULSE_FLAG_RESIDUAL_EMITTED, PULSE_FLAG_TIMELESS_DOMAIN,
+    PULSE_FLAG_TOPOLOGY_VIEW, PULSE_TRIGGER_BOUND_CONTRACTED, PULSE_TRIGGER_FAULT,
+    PULSE_TRIGGER_JUNCTION_RESOLVED, PULSE_TRIGGER_NONE, PULSE_TRIGGER_POLICY_VETO,
+    PULSE_TRIGGER_RESIDUAL_EMITTED, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT, Q15_UNIT,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_UPWARD_TAINT_MASK, ScopeFrame, TensionKind,
+    pack_pulse_state, restrict_blocks_egress,
 };
 
 use crate::bound::{PhysicalBoundSpec, ResourceBound, StepBudget};
-use crate::imprint::{ContactLens, imprint_contacts_scoped};
+use crate::contact::{ContactLens, project_contacts_scoped};
 use crate::invariants::{
     FOCAL_TIE_KEY_SHIFT, KERNEL_STATE_RESERVED_LEN, LOCALITY_SIG_BITS, MAX_LANES, NO_LANE_SELECTED,
     PAIR_OBSERVATION_COUNT, POD_SIZE_KERNEL_STATE, TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use crate::junction::{
+    CrossKindTension, JunctionMatchInfo, JunctionPolicy, JunctionResolution, JunctionStepContext,
+    resolve_junctions_in_step,
 };
 use crate::lane_select::{
     ActiveClauseMasks, LaneSelectContext, LaneSelection, scope_write_egress_violation,
     select_best_lane,
 };
-use crate::seam::{
-    CrossKindTension, SeamMatchInfo, SeamPolicy, SeamResolution, SeamStepContext,
-    resolve_seams_in_step,
-};
-use crate::topology::{KernelMode, ResonancePolicy, SpaceTopology, ValidatedTopologyRef};
+use crate::topology::{KernelMode, ResidualPolicy, SpaceTopology, ValidatedTopologyRef};
 use crate::trace::EnergyTrace;
 
 /// Persistent cross-turn kernel state (`20 B`, `#[repr(C)]`, `0 alloc`).
@@ -108,29 +109,27 @@ pub struct KernelPolicy {
     /// Turn-cadence continuous physical bound specification (externally injected).
     pub bound_spec: PhysicalBoundSpec,
     /// Residual energy trace mode (`Strict` vs `Echo`) and decay parameters.
-    pub resonance: ResonancePolicy,
+    pub residual: ResidualPolicy,
     /// Visitor contact lens for ephemeral imprinting.
     pub contact_lens: ContactLens,
     /// Pairwise seam TCAM policy.
-    pub seam_policy: SeamPolicy,
+    pub junction_policy: JunctionPolicy,
     /// Chain-cadence discrete [`StepBudget`] limit minted fresh per turn.
     pub step_budget_limit: u8,
 }
 
 impl KernelPolicy {
-    /// Validates all sub-policies fail-closed, including every [`SeamPolicy`] tag clause.
+    /// Validates all sub-policies fail-closed, including every [`JunctionPolicy`] tag clause.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(&self) -> bool {
-        if !(self.bound_spec.is_valid()
-            && self.resonance.is_valid()
-            && self.contact_lens.is_valid())
+        if !(self.bound_spec.is_valid() && self.residual.is_valid() && self.contact_lens.is_valid())
         {
             return false;
         }
         let mut i = 0usize;
         while i < MAX_TAG_CLAUSES {
-            if !self.seam_policy.tag_clauses[i].is_valid() {
+            if !self.junction_policy.tag_clauses[i].is_valid() {
                 return false;
             }
             i += 1;
@@ -172,7 +171,7 @@ impl KernelInput {
 /// Complete single-turn decision emitted by [`step_kernel`].
 ///
 /// Intentionally non-`Copy` and non-`Clone` because it owns live affine [`Clearance`] witnesses
-/// inside [`Self::seams`].
+/// inside [`Self::junctions`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct KernelDecision {
     /// Unified 64-byte [`BoundaryPulse`] for outer folding or telemetry.
@@ -180,11 +179,11 @@ pub struct KernelDecision {
     /// Single-lane safe routing selection.
     pub lane: LaneSelection,
     /// Pairwise 3-mode seam resolution summary (`empty` on calm early return or fault).
-    pub seams: SeamResolution,
+    pub junctions: JunctionResolution,
     /// `true` when 3-Way Turn-Taint TCAM vetoed the turn's observed tag union.
     pub turn_taint_vetoed: bool,
     /// `true` when the single pipeline exited via the O(1) calm stationary early-return gate.
-    pub early_calm_return: bool,
+    pub early_nominal_return: bool,
     /// Consumptive residual energy emitted this turn (`0` in `Strict` mode).
     pub emitted_residual_q7: u8,
     /// Remaining chain [`StepBudget`] units at turn end.
@@ -195,29 +194,29 @@ impl KernelDecision {
     /// Borrows the live `Action` clearance witness for reusable in-turn actuation checks.
     #[inline(always)]
     #[must_use]
-    pub fn action_clearance(&self) -> Option<&Clearance<Action, SeamMatchInfo>> {
-        self.seams.primary_action_clearance.as_ref()
+    pub fn action_clearance(&self) -> Option<&Clearance<Action, JunctionMatchInfo>> {
+        self.junctions.primary_action_clearance.as_ref()
     }
 
     /// Borrows the live `Commit` clearance witness without consuming it.
     #[inline(always)]
     #[must_use]
-    pub fn commit_clearance(&self) -> Option<&Clearance<Commit, SeamMatchInfo>> {
-        self.seams.primary_commit_clearance.as_ref()
+    pub fn commit_clearance(&self) -> Option<&Clearance<Commit, JunctionMatchInfo>> {
+        self.junctions.primary_commit_clearance.as_ref()
     }
 
     /// Consumes and returns the one-shot `Commit` clearance witness via move semantics.
     #[inline(always)]
     #[must_use]
-    pub fn take_commit_clearance(&mut self) -> Option<Clearance<Commit, SeamMatchInfo>> {
-        self.seams.primary_commit_clearance.take()
+    pub fn take_commit_clearance(&mut self) -> Option<Clearance<Commit, JunctionMatchInfo>> {
+        self.junctions.primary_commit_clearance.take()
     }
 
     /// Returns the resolved non-veto boundary tension for this turn.
     #[inline(always)]
     #[must_use]
     pub const fn tension(&self) -> CrossKindTension {
-        self.seams.cross_kind_tension
+        self.junctions.cross_kind_tension
     }
 }
 
@@ -358,7 +357,7 @@ const fn fold_locality_signatures_many(
 /// Computes Stage-4 verified seam support per candidate lane (`0..=127`) from per-port verified
 /// seam energies so Stage 5 lane selection is directly driven by verified seam evidence.
 #[inline]
-const fn compute_seam_lane_boost(
+const fn compute_junction_lane_boost(
     topology: &SpaceTopology,
     port_verified_energy_q7: &[u8; MAX_PORTS],
 ) -> [u8; MAX_LANES] {
@@ -408,13 +407,13 @@ fn build_fault_decision(
     pulse.taint_restrict_mask = taint_restrict_mask;
     pulse.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, CLEARANCE_CODE_NONE);
     pulse.trigger_code = PULSE_TRIGGER_FAULT;
-    pulse.pulse_flags = PULSE_FLAG_FAULT | PULSE_FLAG_BOUND_WALL | extra_flags;
+    pulse.pulse_flags = PULSE_FLAG_FAULT | PULSE_FLAG_BOUND_CEILING | extra_flags;
     KernelDecision {
         pulse,
         lane: LaneSelection::empty(),
-        seams: SeamResolution::empty(),
+        junctions: JunctionResolution::empty(),
         turn_taint_vetoed: false,
-        early_calm_return: false,
+        early_nominal_return: false,
         emitted_residual_q7: 0,
         budget_remaining: 0,
     }
@@ -453,8 +452,8 @@ pub fn step_kernel(
 /// 3. **Calm Early-Return Gate**: if calm, untainted, non-exterior, zero residual emission, and
 ///    bypass-permitted, resolve one bypass-eligible safe lane in O(1) and return immediately.
 /// 4. **Contact Imprinting + 3-Mode Seam Resolution**: mint fresh chain `StepBudget`, imprint
-///    `UnmarkedResident` windows via `ContactLens`, and resolve `VerifiedLink` / `BridgedLink` /
-///    `LatentEcho` with full policy and egress enforcement.
+///    `UnclassifiedInput` windows via `ContactLens`, and resolve `VerifiedLink` / `ProvisionalLink` /
+///    `SyntheticPair` with full policy and egress enforcement.
 /// 5. **Single-Lane Safe Selection & `BoundaryPulse` Assembly**: select at most one (`k <= 1`)
 ///    highest-scoring legal lane enforcing 3-Way Turn-Taint TCAM and egress confinement.
 #[inline]
@@ -700,17 +699,17 @@ pub fn step_kernel_validated(
         }
         state
             .residual_trace
-            .evaporate(policy.resonance.decay_shift, policy.resonance.floor_q7);
+            .decay(policy.residual.decay_shift, policy.residual.floor_q7);
         if active_mask == 0 {
             0
         } else {
-            match policy.resonance.mode {
+            match policy.residual.mode {
                 KernelMode::Strict => 0,
-                KernelMode::Echo => {
+                KernelMode::Residual => {
                     if state.resource_bound.headroom_q7 > 0 {
                         state
                             .residual_trace
-                            .emit_excess_and_consume(1, policy.resonance.emit_cost_q7)
+                            .emit_excess_and_consume(1, policy.residual.emit_cost_q7)
                     } else {
                         0
                     }
@@ -740,17 +739,17 @@ pub fn step_kernel_validated(
         pulse.deficit_q7 = state.resource_bound.deficit_q7;
         pulse.budget_remaining = policy.step_budget_limit;
         pulse.pulse_flags = domain_flag
-            | if state.resource_bound.is_wall_or_fault() {
-                PULSE_FLAG_BOUND_WALL
+            | if state.resource_bound.is_ceiling_or_fault() {
+                PULSE_FLAG_BOUND_CEILING
             } else {
                 0
             };
         return KernelDecision {
             pulse,
             lane: LaneSelection::empty(),
-            seams: SeamResolution::empty(),
+            junctions: JunctionResolution::empty(),
             turn_taint_vetoed: false,
-            early_calm_return: false,
+            early_nominal_return: false,
             emitted_residual_q7: 0,
             budget_remaining: policy.step_budget_limit,
         };
@@ -783,7 +782,7 @@ pub fn step_kernel_validated(
         && emitted_residual_q7 == 0
         && !turn_taint_vetoed
         && !scope_blocks_egress
-        && (turn_taint_tags.raw() == 0 || !policy.seam_policy.is_vetoed(turn_taint_tags))
+        && (turn_taint_tags.raw() == 0 || !policy.junction_policy.is_vetoed(turn_taint_tags))
         && !has_clock_drift
         && (topology.flags & TOPOLOGY_FLAG_ALLOW_BYPASS) != 0
         && state.resource_bound.permit_irreversible(policy.bound_spec);
@@ -794,7 +793,7 @@ pub fn step_kernel_validated(
             eff_tags: &eff_tags,
             eff_restricts: &eff_restricts,
             lane_scores_q7: &input.lane_scores_q7,
-            seam_lane_boost_q7: &zero_boost,
+            junction_lane_boost_q7: &zero_boost,
             turn_taint_tags,
             turn_read_taint_blocks_egress: turn_blocks_egress,
             scope_blocks_egress,
@@ -832,13 +831,13 @@ pub fn step_kernel_validated(
                 pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
                 pulse.budget_remaining = policy.step_budget_limit;
                 pulse.pulse_flags =
-                    PULSE_FLAG_CALM_RETURN | PULSE_FLAG_OBSERVED | domain_flag | view_flag;
+                    PULSE_FLAG_NOMINAL_RETURN | PULSE_FLAG_OBSERVED | domain_flag | view_flag;
                 return KernelDecision {
                     pulse,
                     lane,
-                    seams: SeamResolution::empty(),
+                    junctions: JunctionResolution::empty(),
                     turn_taint_vetoed: false,
-                    early_calm_return: true,
+                    early_nominal_return: true,
                     emitted_residual_q7: 0,
                     budget_remaining: policy.step_budget_limit,
                 };
@@ -853,7 +852,7 @@ pub fn step_kernel_validated(
         || (turn_restrict_bits & RESTRICT_EPHEMERAL) != 0;
     let mut budget = StepBudget::new(policy.step_budget_limit);
     let emitted_trace_view = EnergyTrace::new(emitted_residual_q7, 0);
-    let pool = imprint_contacts_scoped(
+    let pool = project_contacts_scoped(
         &policy.contact_lens,
         topology,
         &input.observations,
@@ -861,7 +860,7 @@ pub fn step_kernel_validated(
         emitted_trace_view,
         &mut budget,
     );
-    let seam_ctx = SeamStepContext {
+    let junction_ctx = JunctionStepContext {
         topology,
         clauses,
         eff_tags: &eff_tags,
@@ -871,22 +870,23 @@ pub fn step_kernel_validated(
         turn_blocks_commit,
         step_epoch: state.epoch_id,
     };
-    let mut seams = resolve_seams_in_step(
+    let mut junctions = resolve_junctions_in_step(
         &pool,
-        &policy.seam_policy,
-        &seam_ctx,
+        &policy.junction_policy,
+        &junction_ctx,
         &mut budget,
-        policy.resonance.decay_shift,
+        policy.residual.decay_shift,
     );
 
     // Stage 5: Verified Seam -> Single-Lane Safe Selection & BoundaryPulse Assembly.
-    let seam_lane_boost_q7 = compute_seam_lane_boost(topology, &seams.port_verified_energy_q7);
+    let junction_lane_boost_q7 =
+        compute_junction_lane_boost(topology, &junctions.port_verified_energy_q7);
     let full_ctx = LaneSelectContext {
         observed_port_mask,
         eff_tags: &eff_tags,
         eff_restricts: &eff_restricts,
         lane_scores_q7: &input.lane_scores_q7,
-        seam_lane_boost_q7: &seam_lane_boost_q7,
+        junction_lane_boost_q7: &junction_lane_boost_q7,
         turn_taint_tags,
         turn_read_taint_blocks_egress: turn_blocks_egress,
         scope_blocks_egress,
@@ -919,8 +919,8 @@ pub fn step_kernel_validated(
         || lane.dropped_tag_violation_mask != 0
         || lane.drop_res.egress_blocked_mask != 0
         || lane.any_lane_egress_vetoed
-        || seams.vetoed_pairs > 0;
-    let bound_wall = state.resource_bound.is_wall_or_fault();
+        || junctions.vetoed_pairs > 0;
+    let bound_ceiling = state.resource_bound.is_ceiling_or_fault();
 
     // Fail-closed: revoke clearances when the turn itself is taint-vetoed, the selected lane is
     // infeasible/vetoed, a clearance port endpoint was blocked by egress confinement, or a
@@ -934,16 +934,16 @@ pub fn step_kernel_validated(
     let dropped_ports = lane.drop_res.dropped_mask;
     let resolved_ports = lane.drop_res.resolved_mask;
     if turn_revoked {
-        seams.primary_action_clearance = None;
-        seams.primary_commit_clearance = None;
-        seams.action_clearances = 0;
-        seams.commit_clearances = 0;
+        junctions.primary_action_clearance = None;
+        junctions.primary_commit_clearance = None;
+        junctions.action_clearances = 0;
+        junctions.commit_clearances = 0;
     } else {
         if turn_blocks_commit {
-            seams.primary_commit_clearance = None;
-            seams.commit_clearances = 0;
+            junctions.primary_commit_clearance = None;
+            junctions.commit_clearances = 0;
         }
-        let clearance_pair_vetoed = |info: &SeamMatchInfo| -> bool {
+        let clearance_pair_vetoed = |info: &JunctionMatchInfo| -> bool {
             let mut pair_mask = 0u16;
             if (info.left_channel as usize) < MAX_PORTS {
                 pair_mask |= 1u16 << info.left_channel;
@@ -959,17 +959,17 @@ pub fn step_kernel_validated(
             }
             false
         };
-        if let Some(ref act) = seams.primary_action_clearance
+        if let Some(ref act) = junctions.primary_action_clearance
             && clearance_pair_vetoed(act.as_ref())
         {
-            seams.primary_action_clearance = None;
-            seams.action_clearances = 0;
+            junctions.primary_action_clearance = None;
+            junctions.action_clearances = 0;
         }
-        if let Some(ref com) = seams.primary_commit_clearance
+        if let Some(ref com) = junctions.primary_commit_clearance
             && clearance_pair_vetoed(com.as_ref())
         {
-            seams.primary_commit_clearance = None;
-            seams.commit_clearances = 0;
+            junctions.primary_commit_clearance = None;
+            junctions.commit_clearances = 0;
         }
     }
 
@@ -978,10 +978,10 @@ pub fn step_kernel_validated(
     let final_tension = if any_veto {
         CrossKindTension::none()
     } else if matches!(
-        seams.cross_kind_tension.kind,
+        junctions.cross_kind_tension.kind,
         TensionKind::InterTimeless | TensionKind::TemporalTimeless
     ) {
-        seams.cross_kind_tension
+        junctions.cross_kind_tension
     } else if has_clock_drift {
         CrossKindTension {
             kind: TensionKind::ClockDrift,
@@ -1006,7 +1006,7 @@ pub fn step_kernel_validated(
     } else {
         CrossKindTension::none()
     };
-    seams.cross_kind_tension = final_tension;
+    junctions.cross_kind_tension = final_tension;
 
     let mut pulse_flags = domain_flag | view_flag;
     if any_observed {
@@ -1018,12 +1018,12 @@ pub fn step_kernel_validated(
     if any_veto {
         pulse_flags |= PULSE_FLAG_POLICY_VETO;
     }
-    if bound_wall {
-        pulse_flags |= PULSE_FLAG_BOUND_WALL;
+    if bound_ceiling {
+        pulse_flags |= PULSE_FLAG_BOUND_CEILING;
     }
-    let has_active_seam = seams.link_count > 0 && !turn_revoked;
-    if has_active_seam {
-        pulse_flags |= PULSE_FLAG_SEAM_ACTIVE;
+    let has_active_junction = junctions.link_count > 0 && !turn_revoked;
+    if has_active_junction {
+        pulse_flags |= PULSE_FLAG_JUNCTION_ACTIVE;
     }
     if emitted_residual_q7 > 0 {
         pulse_flags |= PULSE_FLAG_RESIDUAL_EMITTED;
@@ -1037,20 +1037,20 @@ pub fn step_kernel_validated(
 
     let trigger_code = if any_veto {
         PULSE_TRIGGER_POLICY_VETO
-    } else if bound_wall {
+    } else if bound_ceiling {
         PULSE_TRIGGER_BOUND_CONTRACTED
     } else if emitted_residual_q7 > 0 {
-        PULSE_TRIGGER_RESIDUAL_ECHO
-    } else if has_active_seam {
-        PULSE_TRIGGER_SEAM_RESOLVED
+        PULSE_TRIGGER_RESIDUAL_EMITTED
+    } else if has_active_junction {
+        PULSE_TRIGGER_JUNCTION_RESOLVED
     } else {
         PULSE_TRIGGER_NONE
     };
 
     let lacuna_code = folded_lacuna.code();
-    let clearance_code = if seams.primary_commit_clearance.is_some() {
+    let clearance_code = if junctions.primary_commit_clearance.is_some() {
         CLEARANCE_CODE_COMMIT
-    } else if seams.primary_action_clearance.is_some() {
+    } else if junctions.primary_action_clearance.is_some() {
         CLEARANCE_CODE_ACTION
     } else if any_observed {
         CLEARANCE_CODE_OBSERVED
@@ -1084,9 +1084,9 @@ pub fn step_kernel_validated(
     pulse.deficit_q7 = state.resource_bound.deficit_q7;
     pulse.conflict_q7 = peak_conflict_q7.min(Q7_MAX);
     pulse.residual_q7 = emitted_residual_q7.min(Q7_MAX);
-    pulse.verified_link_count = seams.verified_count;
-    pulse.bridged_link_count = seams.bridged_count;
-    pulse.latent_echo_count = seams.echo_count;
+    pulse.verified_link_count = junctions.verified_count;
+    pulse.provisional_link_count = junctions.provisional_count;
+    pulse.synthetic_pair_count = junctions.synthetic_count;
     pulse.budget_remaining = budget.remaining();
     pulse.confidence_q7 = peak_confidence_q7.min(Q7_UNIT);
     pulse.tension_q7 = final_tension.magnitude_q7.min(Q7_MAX);
@@ -1095,9 +1095,9 @@ pub fn step_kernel_validated(
     KernelDecision {
         pulse,
         lane,
-        seams,
+        junctions,
         turn_taint_vetoed,
-        early_calm_return: false,
+        early_nominal_return: false,
         emitted_residual_q7,
         budget_remaining: budget.remaining(),
     }
@@ -1127,9 +1127,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(8_192, 0);
@@ -1140,7 +1140,7 @@ mod tests {
         input.observations[0].confidence_q7 = 100;
 
         let calm = step_kernel(&topo, &policy, &mut state, &input);
-        assert!(calm.early_calm_return);
+        assert!(calm.early_nominal_return);
         assert!(calm.pulse.validate_invariants());
         assert!(calm.lane.is_selected());
 
@@ -1209,7 +1209,7 @@ mod tests {
             assert!(!bad_reserved.is_valid());
         }
 
-        // PhysicalBoundSpec, ResourceBound[0..3], ContactLens, and CutShape[0..3] reserved bytes
+        // PhysicalBoundSpec, ResourceBound[0..3], ContactLens, and ChannelMaskSpec[0..3] reserved bytes
         // must all fail validation at every byte position.
         let mut bad_bspec = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
         bad_bspec.reserved = 1;
@@ -1229,7 +1229,7 @@ mod tests {
         assert!(!bad_lens_flags.is_valid());
 
         for idx in 0..3 {
-            let mut bad_shape = crate::seam::CutShape::new(0b1111, 0, 2).unwrap();
+            let mut bad_shape = crate::junction::ChannelMaskSpec::new(0b1111, 0, 2).unwrap();
             bad_shape.reserved[idx] = 1;
             assert!(!bad_shape.is_valid());
         }
@@ -1248,9 +1248,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(0, 0);
@@ -1277,9 +1277,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1321,9 +1321,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1331,7 +1331,7 @@ mod tests {
         // (a) Completely idle scope (`active_mask == 0`): no early calm, zero budget consumed.
         let idle_in = KernelInput::empty();
         let d_idle = step_kernel(&topo, &policy, &mut state, &idle_in);
-        assert!(!d_idle.early_calm_return);
+        assert!(!d_idle.early_nominal_return);
         assert_eq!(d_idle.budget_remaining, policy.step_budget_limit);
         assert_eq!(d_idle.pulse.lacuna(), Lacuna::Unobserved);
         assert_eq!(d_idle.tension().kind, TensionKind::None);
@@ -1344,9 +1344,9 @@ mod tests {
         calm_in.observations[1].lacuna_code = Lacuna::Interior.code();
         calm_in.observations[1].confidence_q7 = 100;
         let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
-        assert!(d_calm.early_calm_return);
+        assert!(d_calm.early_nominal_return);
         assert_eq!(d_calm.budget_remaining, policy.step_budget_limit);
-        assert_eq!(d_calm.seams.link_count, 0);
+        assert_eq!(d_calm.junctions.link_count, 0);
 
         // (c) UnobservedGap: required concrete port 0 is Unobserved -> NOT calm; enters Stage 4
         //     on-demand Timeless projection (consuming budget when Exterior Timeless is present).
@@ -1356,7 +1356,7 @@ mod tests {
         gap_in.observations[1].confidence_q7 = 90;
         gap_in.observations[1].locality_sig = 0x11_22_33_44;
         let d_gap = step_kernel(&topo, &policy, &mut state, &gap_in);
-        assert!(!d_gap.early_calm_return);
+        assert!(!d_gap.early_nominal_return);
         assert!(d_gap.budget_remaining < policy.step_budget_limit);
         assert_eq!(d_gap.tension().kind, TensionKind::UnobservedGap);
         assert_eq!(d_gap.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
@@ -1379,9 +1379,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Residual, 2, 8, 0),
             contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1438,9 +1438,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x12_34_56_78, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1553,9 +1553,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x12_34_56_78, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 6,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1575,8 +1575,8 @@ mod tests {
         let mut dec = step_kernel(&topo, &policy, &mut state, &input);
         assert_eq!(dec.lane.primary_lane, 1);
         assert!(dec.lane.is_selected());
-        assert!(dec.seams.port_verified_energy_q7[0] == 105);
-        assert!(dec.seams.port_verified_energy_q7[1] == 105);
+        assert!(dec.junctions.port_verified_energy_q7[0] == 105);
+        assert!(dec.junctions.port_verified_energy_q7[1] == 105);
 
         // Action clearance is borrowable repeatedly; Commit clearance is strictly one-shot.
         let a1 = dec.action_clearance().unwrap().as_ref().link_energy_q7;
@@ -1605,9 +1605,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1664,9 +1664,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x11_22_33_44, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1688,7 +1688,7 @@ mod tests {
         let dec_untrusted = step_kernel(&topo, &policy, &mut state, &guard_in);
         assert!(dec_untrusted.action_clearance().is_some());
         assert!(dec_untrusted.commit_clearance().is_none());
-        assert_eq!(dec_untrusted.seams.commit_clearances, 0);
+        assert_eq!(dec_untrusted.junctions.commit_clearances, 0);
         assert!(dec_untrusted.lane.is_selected());
         assert_eq!(dec_untrusted.lane.primary_lane, 1);
 
@@ -1703,7 +1703,7 @@ mod tests {
         let dec_eph = step_kernel(&topo, &policy, &mut state, &eph_in);
         assert!(dec_eph.action_clearance().is_some());
         assert!(dec_eph.commit_clearance().is_none());
-        assert_eq!(dec_eph.seams.commit_clearances, 0);
+        assert_eq!(dec_eph.junctions.commit_clearances, 0);
     }
 
     #[test]
@@ -1723,9 +1723,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1776,9 +1776,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x11_22_33_44, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1795,8 +1795,8 @@ mod tests {
         assert!(!dec.lane.is_selected());
         assert!(dec.action_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
-        assert_eq!(dec.pulse.pulse_flags & PULSE_FLAG_SEAM_ACTIVE, 0);
-        assert_ne!(dec.pulse.trigger_code, PULSE_TRIGGER_SEAM_RESOLVED);
+        assert_eq!(dec.pulse.pulse_flags & PULSE_FLAG_JUNCTION_ACTIVE, 0);
+        assert_ne!(dec.pulse.trigger_code, PULSE_TRIGGER_JUNCTION_RESOLVED);
         assert_eq!(dec.tension().kind, TensionKind::UnobservedGap);
         assert_ne!(dec.tension().port_mask & (1 << 2), 0);
     }
@@ -1869,9 +1869,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0xAA_BB_CC_DD, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1891,13 +1891,13 @@ mod tests {
         input.observations[2].locality_sig = 0xAA_BB_CC_DD;
 
         let dec = step_kernel(&topo, &policy, &mut state, &input);
-        assert_eq!(dec.seams.link_count, 0);
-        assert_eq!(dec.seams.action_clearances, 0);
-        assert_eq!(dec.seams.commit_clearances, 0);
+        assert_eq!(dec.junctions.link_count, 0);
+        assert_eq!(dec.junctions.action_clearances, 0);
+        assert_eq!(dec.junctions.commit_clearances, 0);
         assert!(dec.action_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
-        assert_eq!(dec.seams.port_verified_energy_q7[1], 0);
-        assert_eq!(dec.seams.port_verified_energy_q7[2], 0);
+        assert_eq!(dec.junctions.port_verified_energy_q7[1], 0);
+        assert_eq!(dec.junctions.port_verified_energy_q7[2], 0);
         assert_eq!(dec.pulse.primary_lane, 0);
         assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
     }
@@ -1924,9 +1924,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x11_22_33_44, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -1947,8 +1947,8 @@ mod tests {
         assert_ne!(dec.lane.drop_res.egress_blocked_mask & (1 << 1), 0);
         assert!(dec.action_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
-        assert_eq!(dec.seams.action_clearances, 0);
-        assert_eq!(dec.seams.commit_clearances, 0);
+        assert_eq!(dec.junctions.action_clearances, 0);
+        assert_eq!(dec.junctions.commit_clearances, 0);
         assert_eq!(dec.pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
     }
 
@@ -1965,9 +1965,9 @@ mod tests {
 
         let base_policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x11_22_33_44, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
 
@@ -1997,7 +1997,7 @@ mod tests {
             input.observations[0].policy_tag = POLICY_TAG_UNTRUSTED_IN;
             let dec = step_kernel(&topo, &base_policy, &mut state, &input);
             assert!(
-                !dec.early_calm_return,
+                !dec.early_nominal_return,
                 "A1: calm return must not mask vetoed lane"
             );
             assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
@@ -2051,7 +2051,7 @@ mod tests {
             topo.lanes[0] = LaneSpec::new(0b1, 0b1, 64, LANE_FLAG_BYPASS_OK);
 
             let floor_policy = KernelPolicy {
-                resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 12),
+                residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 12),
                 ..base_policy
             };
             let mut state = KernelState::new(4_096, 0);
@@ -2100,7 +2100,7 @@ mod tests {
             assert!(dec.action_clearance().is_none());
         }
 
-        // A8: Corrupted KernelState or invalid SeamPolicy fails closed with PULSE_FLAG_FAULT.
+        // A8: Corrupted KernelState or invalid JunctionPolicy fails closed with PULSE_FLAG_FAULT.
         {
             let mut topo = SpaceTopology::empty();
             topo.port_count = 1;
@@ -2117,7 +2117,7 @@ mod tests {
             assert_ne!(dec_bad_state.pulse.pulse_flags & PULSE_FLAG_FAULT, 0);
 
             let mut bad_policy = base_policy;
-            bad_policy.seam_policy.tag_clauses[0] = TagClause {
+            bad_policy.junction_policy.tag_clauses[0] = TagClause {
                 watch_mask: 0,
                 bad_pattern: 1,
             };
@@ -2169,9 +2169,9 @@ mod tests {
 
             let policy = KernelPolicy {
                 bound_spec: PhysicalBoundSpec::new(20_000, 2_000, 2, 8, 32),
-                resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 10),
+                residual: ResidualPolicy::new(KernelMode::Residual, 2, 8, 10),
                 contact_lens: ContactLens::open(0x12_34_56_78, 0),
-                seam_policy: SeamPolicy::with_egress_triad(),
+                junction_policy: JunctionPolicy::with_egress_triad(),
                 step_budget_limit: 4,
             };
             let mut state = KernelState::new(4_096, 10);
@@ -2207,9 +2207,9 @@ mod tests {
 
             let policy = KernelPolicy {
                 bound_spec: PhysicalBoundSpec::new(24_000, 2_000, 2, 8, 32),
-                resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 24),
+                residual: ResidualPolicy::new(KernelMode::Residual, 2, 8, 24),
                 contact_lens: ContactLens::open(0, 0),
-                seam_policy: SeamPolicy::with_egress_triad(),
+                junction_policy: JunctionPolicy::with_egress_triad(),
                 step_budget_limit: 4,
             };
             let mut state = KernelState::new(4_096, 24);
@@ -2224,7 +2224,7 @@ mod tests {
             let mut reached_calm = false;
             for _ in 0..32 {
                 let d = step_kernel(&topo, &policy, &mut state, &calm_in);
-                if d.early_calm_return {
+                if d.early_nominal_return {
                     reached_calm = true;
                     assert_eq!(d.emitted_residual_q7, 0);
                     break;
@@ -2253,9 +2253,9 @@ mod tests {
 
             let policy = KernelPolicy {
                 bound_spec: PhysicalBoundSpec::new(24_000, 2_000, 2, 8, 32),
-                resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+                residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
                 contact_lens: ContactLens::open(0x11_22_33_44, 0),
-                seam_policy: SeamPolicy::with_egress_triad(),
+                junction_policy: JunctionPolicy::with_egress_triad(),
                 step_budget_limit: 8,
             };
             let mut state = KernelState::new(4_096, 0);
@@ -2275,8 +2275,8 @@ mod tests {
             assert_eq!(act.as_ref().left_channel, 0);
             assert_eq!(act.as_ref().right_channel, 1);
             assert_eq!(act.bound_epoch(), Some(dec.pulse.epoch_id));
-            assert_eq!(dec.seams.port_verified_energy_q7[2], 50);
-            assert_eq!(dec.seams.port_verified_energy_q7[3], 50);
+            assert_eq!(dec.junctions.port_verified_energy_q7[2], 50);
+            assert_eq!(dec.junctions.port_verified_energy_q7[3], 50);
         }
     }
 
@@ -2309,9 +2309,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_000, 2_000, 2, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Echo, 2, 8, 4),
+            residual: ResidualPolicy::new(KernelMode::Residual, 2, 8, 4),
             contact_lens: ContactLens::open(0x11_22_33_44, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 4,
         };
 
@@ -2359,7 +2359,7 @@ mod tests {
             assert_eq!(d_raw.pulse, d_val.pulse, "scenario {idx}: pulse diverged");
             assert_eq!(d_raw.lane, d_val.lane, "scenario {idx}: lane diverged");
             assert_eq!(
-                d_raw.early_calm_return, d_val.early_calm_return,
+                d_raw.early_nominal_return, d_val.early_nominal_return,
                 "scenario {idx}: calm flag diverged"
             );
             assert_eq!(

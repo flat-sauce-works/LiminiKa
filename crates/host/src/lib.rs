@@ -15,7 +15,7 @@
 //!   [`DynamicSpaceTable`] + `Clearance<Commit>` mutation gate + CSR subtrees & cross-links.
 //! - [`pager`]: Virtual-memory on-demand [`PageManager`] scaling `16 -> 256 -> 4,096` spaces
 //!   over an injected `Box<dyn SpaceStateStore>`.
-//! - [`clock`]: Two-axis host clocks (`WallClockSec`, `EvaporationUnitSec`, `AbsenceClockMode`,
+//! - [`clock`]: Two-axis host clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
 //!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
 //! - [`observer_index`]: Unified `16 B` worldline header + Tier 2 warm pool [`ObserverIndex`].
 //! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], `O(K)` [`DomainMapFilter`],

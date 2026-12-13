@@ -4,13 +4,13 @@
 //! Live GPU diagnostic harnesses:
 //! 1. CPU vs GPU RoPE numerical parity verification (standalone steering + full RoPE composition).
 //! 2. 16-slot multi-memory SimHash collision audit (pure Recall / FPR across candidate policies)
-//!    plus continuous-turn `TraceBank` / `HorizonMap` live behavior.
+//!    plus continuous-turn `TraceBank` / `PendingMap` live behavior.
 //! 3. Turn 3A deterministic greedy A/B/C controlled study isolating repetition causes.
 
 use std::time::Instant;
 
 use candle_core::{DType, Tensor};
-use liminika_core::ComposedVector64;
+use liminika_core::ScaledVector64;
 use liminika_llm::{
     LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
     SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_composed_vector_rope_steering,
@@ -106,7 +106,7 @@ pub struct RopeParityReport {
 /// `RotaryTable::apply` at non-zero position offset).
 pub fn verify_cpu_gpu_rope_parity(
     model: &Phi4MiniGguf,
-    composed: &ComposedVector64,
+    composed: &ScaledVector64,
     max_rad: f32,
 ) -> Result<RopeParityReport, Box<dyn std::error::Error>> {
     let geom = phi4_geometry();
@@ -176,7 +176,7 @@ pub fn verify_cpu_gpu_rope_parity(
 fn apply_cpu_steer_full_q(
     q_hsd: &mut [f32],
     seq_len: usize,
-    composed: &ComposedVector64,
+    composed: &ScaledVector64,
     max_rad: f32,
 ) {
     let geom = phi4_geometry();
@@ -217,7 +217,7 @@ struct PolicyAuditSpec {
 }
 
 /// Runs the 16-slot multi-memory SimHash collision audit (pure Recall/FPR table) AND a separate
-/// live continuous-turn `TraceBank` / `HorizonMap` multi-slot verification.
+/// live continuous-turn `TraceBank` / `PendingMap` multi-slot verification.
 pub fn run_simhash_16slot_audit(
     model: &Phi4MiniGguf,
     tokenizer: &Tokenizer,
@@ -597,7 +597,7 @@ pub fn run_simhash_16slot_audit(
         );
     }
 
-    // Separate live continuous-turn test inside real `LlmKernelBridge` (`TraceBank` + `HorizonMap`).
+    // Separate live continuous-turn test inside real `LlmKernelBridge` (`TraceBank` + `PendingMap`).
     println!(
         "\n--- Live Continuous-Turn Multi-Memory Bridge Run (8 deposits + 4 calm + 8 probes) ---"
     );
@@ -640,7 +640,7 @@ pub fn run_simhash_16slot_audit(
             }
         }
         let active_after_dep = bridge.trace_bank().active_count();
-        let horizon_after_dep = bridge.horizon_map().len();
+        let horizon_after_dep = bridge.pending_map().len();
 
         let mut calm_bypasses = 0usize;
         let mut calm_false_triggers = 0usize;
@@ -654,7 +654,7 @@ pub fn run_simhash_16slot_audit(
                 requests_egress: false,
                 external_fault: false,
             });
-            if out.decision.early_calm_return {
+            if out.decision.early_nominal_return {
                 calm_bypasses += 1;
             }
             if out.action_clearance_granted || out.recalled_memory.is_some() {
@@ -723,7 +723,7 @@ pub fn run_deterministic_abc_study(
     model: &mut Phi4MiniGguf,
     tokenizer: &Tokenizer,
     artifact: &PrebakeArtifact,
-    composed: &ComposedVector64,
+    composed: &ScaledVector64,
     turn1_memory: &str,
     recall_prompt: &str,
     max_tokens: usize,

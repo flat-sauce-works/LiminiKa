@@ -394,7 +394,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
     }
 
     // 4. Validate temporal kind, depth-bounded absence clocks (depth <= 1 for physical seconds,
-    //    depth >= 2 uses parent_evap_epochs only), and non-unfolding `observes` links.
+    //    depth >= 2 uses parent_decay_epochs only), and non-unfolding `observes` links.
     let space_count = doc.spaces.len();
     for (idx, sp) in doc.spaces.iter().enumerate() {
         let mut depth: usize = 0;
@@ -420,8 +420,8 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             depth = steps;
         }
 
-        let has_phys_evap = sp.evaporation_unit_sec.is_some_and(|v| v > 0);
-        let has_parent_evap = sp.parent_evap_epochs.is_some_and(|v| v > 0);
+        let has_phys_evap = sp.decay_unit_sec.is_some_and(|v| v > 0);
+        let has_parent_evap = sp.parent_decay_epochs.is_some_and(|v| v > 0);
 
         if sp.kind == SpecTemporalKind::Timeless && (has_phys_evap || has_parent_evap) {
             return Err(SpecError::new(
@@ -438,7 +438,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` cannot declare both non-zero `evaporation_unit_sec` and `parent_evap_epochs`",
+                    "space `{}` cannot declare both non-zero `decay_unit_sec` and `parent_decay_epochs`",
                     sp.name
                 ),
             ));
@@ -448,7 +448,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "space `{}` at depth >= 2 cannot declare non-zero `evaporation_unit_sec`; use `parent_evap_epochs`",
+                    "space `{}` at depth >= 2 cannot declare non-zero `decay_unit_sec`; use `parent_decay_epochs`",
                     sp.name
                 ),
             ));

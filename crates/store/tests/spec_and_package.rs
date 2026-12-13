@@ -25,9 +25,9 @@ use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
     LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, SigningKeyPair,
-    compile_lmnk_source_to_atlas, compute_digest_bytes, default_host_bounds,
-    default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections,
-    seal_container_sections_with_hash, verify_lmnkp,
+    compile_lmnk_source_to_atlas, compute_digest_bytes, default_host_bounds, default_host_residual,
+    digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections, seal_container_sections_with_hash,
+    verify_lmnkp,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -74,9 +74,9 @@ resource proj_tbl {{
 space hub_root {{
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     state = "state/hub_root.lmnkl"
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
     uses = anchor_tbl
 
     space private_before_portable {{
@@ -93,7 +93,7 @@ space hub_root {{
         role = subspace
         allow_bypass = true
         sig_hint = 0x11223344
-        evaporation_unit_sec = 600
+        decay_unit_sec = 600
         uses = proj_tbl
     }}
 }}
@@ -104,7 +104,7 @@ space hub_root {{
         &src,
         LMNKP_ENTRY_SOURCE,
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile full atlas");
     assert_eq!(atlas_full.len(), 3);
@@ -142,7 +142,7 @@ space hub_root {{
 
         // Rebuilt portable Atlas must match original full Atlas `public_base_crc32()` bit-for-bit.
         let (_bp_portable, atlas_portable) = verified
-            .rebuild_atlas(default_host_bounds(), default_host_resonance())
+            .rebuild_atlas(default_host_bounds(), default_host_residual())
             .expect("rebuild portable atlas");
         assert_eq!(atlas_portable.len(), 2);
         assert_eq!(
@@ -197,7 +197,7 @@ fn test_portable_under_local_parent_rejected_at_spec_and_atlas_layers() {
     let bad_spec = r#"
 space local_parent {
     local_only = true
-    allow_zoom = true
+    allow_unfold = true
 
     space portable_child {
         parent_port = 1
@@ -235,7 +235,7 @@ space local_parent {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "local.lmnk".to_string(),
                     state_rel: None,
@@ -254,7 +254,7 @@ space local_parent {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "portable.lmnk".to_string(),
                     state_rel: None,
@@ -387,7 +387,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             &src,
             LMNKP_ENTRY_SOURCE,
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
 
@@ -397,7 +397,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             let verified = verify_lmnkp(pkg, &policy)
                 .unwrap_or_else(|e| panic!("failed to verify {} ({algo}): {e}", path.display()));
             let (_bp_p, atlas_p) = verified
-                .rebuild_atlas(default_host_bounds(), default_host_resonance())
+                .rebuild_atlas(default_host_bounds(), default_host_residual())
                 .expect("rebuild example atlas");
             assert_eq!(
                 atlas_p.public_base_crc32(),
@@ -544,12 +544,12 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
 #[test]
 fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_timescale() {
     use liminika_host::{
-        AbsenceClockMode, DomainMapFilter, DomainRuntime, DomainStepRequest, EvaporationUnitSec,
+        AbsenceClockMode, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
         NoopStateStore, SpaceId, StaticTelemetrySource, WallClockSec,
     };
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{
-        LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_CALM_RETURN,
+        LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_NOMINAL_RETURN,
         ScopeFrame, TemporalKind,
     };
 
@@ -567,19 +567,15 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         "examples/spec/hierarchy_timescale.lmnk",
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
-        let (_doc, bp, _atlas) = compile_lmnk_source_to_atlas(
-            &src,
-            rel,
-            default_host_bounds(),
-            default_host_resonance(),
-        )
-        .expect("compile example .lmnk");
+        let (_doc, bp, _atlas) =
+            compile_lmnk_source_to_atlas(&src, rel, default_host_bounds(), default_host_residual())
+                .expect("compile example .lmnk");
 
         let mut rt = DomainRuntime::new(
             &bp,
             Box::new(NoopStateStore::new()),
             8,
-            EvaporationUnitSec::DISABLED,
+            DecayUnitSec::DISABLED,
             origin,
         )
         .expect("build DomainRuntime from example .lmnk");
@@ -640,7 +636,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                     None,
                 )
                 .expect("fast_monitor calm");
-            assert_ne!(fm_calm.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+            assert_ne!(fm_calm.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
             assert_eq!(fm_calm.timeless_links_consulted, 0);
 
             // Problem turn on fast_monitor -> consults stable_baseline once, local_epoch += 1,
@@ -687,7 +683,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
 #[test]
 fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_host::{
-        DomainRuntime, DomainStepRequest, EvaporationUnitSec, PersistenceMode, SpaceId,
+        DecayUnitSec, DomainRuntime, DomainStepRequest, PersistenceMode, SpaceId,
         StaticTelemetrySource, WallClockSec,
     };
     use liminika_kernel::{KernelInput, StepBudget};
@@ -698,8 +694,8 @@ fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
 space root {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
-    evaporation_unit_sec = 60
+    allow_unfold = true
+    decay_unit_sec = 60
     local_only = true
     state = "local/root.lmnkl"
 
@@ -707,8 +703,8 @@ space root {
         parent_port = 1
         role = subspace
         allow_bypass = true
-        allow_zoom = true
-        evaporation_unit_sec = 60
+        allow_unfold = true
+        decay_unit_sec = 60
         local_only = true
         state = "local/branch.lmnkl"
 
@@ -716,7 +712,7 @@ space root {
             parent_port = 1
             role = temporal
             allow_bypass = true
-            parent_evap_epochs = 2
+            parent_decay_epochs = 2
             local_only = true
             state = "local/leaf.lmnkl"
         }
@@ -727,7 +723,7 @@ space root {
         src,
         "parity.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile parity .lmnk");
 
@@ -751,14 +747,9 @@ space root {
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let mut rt = DomainRuntime::new(
-            &bp,
-            Box::new(store),
-            lru_cap,
-            EvaporationUnitSec::new(60),
-            origin,
-        )
-        .expect("runtime");
+        let mut rt =
+            DomainRuntime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
+                .expect("runtime");
 
         // 1. Step branch (epoch 1) and leaf (cold birth at parent_epoch=1 -> delta=0).
         let mut b = StepBudget::new(4);
@@ -961,14 +952,14 @@ space hub {
         spec_local_first,
         "local_first.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile full atlas");
     let (_, _, det_atlas) = compile_lmnk_source_to_atlas(
         &detached_doc.render_canonical(),
         "local_first.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile detached atlas");
     assert_eq!(
@@ -1103,7 +1094,7 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
                 "space root_{seed_idx} {{\n\
                  \x20   role = anchor\n\
                  \x20   allow_bypass = true\n\
-                 \x20   allow_zoom = true\n\
+                 \x20   allow_unfold = true\n\
                  \x20   sig_hint = 0x10203040\n\
                  \x20   port p_anchor {{ slot = 0 role = anchor tags = pinned_guard restrict = pinned }}\n\
                  \x20   port p_pub {{ slot = 1 role = subspace }}\n\
@@ -1160,21 +1151,21 @@ fn lmnk_metamorphic_canonical_and_local_order_invariance() {
             &doc_a,
             "a.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .expect("compile a");
         let bp_b = compile_spec_to_blueprint(
             &doc_b,
             "b.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .expect("compile b");
         let bp_det = compile_spec_to_blueprint(
             &det_a,
             "det.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .expect("compile detached");
 

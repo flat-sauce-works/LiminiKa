@@ -26,8 +26,8 @@ pub const MAX_TAG_CLAUSES: usize = 8;
 /// Sentinel lane index indicating no legal routing lane was selected (`u8::MAX = 0xFF`).
 pub const NO_LANE_SELECTED: u8 = 0xFF;
 
-/// Discrete safety invariant: minimum overlapping channel bits required for a seam coupling (`2`,
-/// preventing accidental 1-bit single-channel collisions).
+/// Discrete safety invariant: minimum overlapping channel bits required for a junction coupling
+/// (`2`, preventing accidental 1-bit single-channel collisions).
 pub const MIN_OVERLAP_BITS: u8 = 2;
 
 /// All-bits-set 16-bit channel exposure mask (`0xFFFF`).
@@ -42,8 +42,8 @@ pub const TRACE_BANK_CAPACITY: usize = MAX_PORTS;
 /// Maximum number of anonymous physical telemetry axes (`8`, exact bit width of `u8` axis masks).
 pub const BOUND_BANK_MAX_AXES: usize = 8;
 
-/// Fixed slot capacity of the standard `HorizonMap` (`MAX_PORTS = 16` slots = `512` bytes).
-pub const HORIZON_MAP_CAPACITY: usize = MAX_PORTS;
+/// Fixed slot capacity of the standard `PendingMap` (`MAX_PORTS = 16` slots = `512` bytes).
+pub const PENDING_MAP_CAPACITY: usize = MAX_PORTS;
 
 /// Byte width of a little-endian `u16` (`2`).
 pub const U16_BYTES: usize = 2;
@@ -92,7 +92,7 @@ pub const SPACE_CLUSTER_BYTES: usize = 1024;
 /// Minimum common virtual-memory page granule (`4096` bytes); larger OS pages are multiples.
 pub const PAGE_GRANULE_BYTES: usize = 4096;
 
-/// Fixed element count per composed signed vector (`ATOMIC_FRAME_BYTES = 64` bytes of `i8`).
+/// Fixed element count per scaled signed vector (`ATOMIC_FRAME_BYTES = 64` bytes of `i8`).
 pub const VECTOR_LEN: usize = ATOMIC_FRAME_BYTES;
 
 // ===================================================================
@@ -166,14 +166,9 @@ pub const SECTION_KIND_TRACE_BANK: u16 = 1;
 /// Canonical Container v3 (`0x0000_0900`) core section ID `2`: serialized `BoundBank` state.
 pub const SECTION_KIND_BOUND_BANK: u16 = 2;
 
-/// Canonical Container v3 (`0x0000_0900`) core section ID `3`: serialized `HorizonMap` state.
-pub const SECTION_KIND_HORIZON_MAP: u16 = 3;
-
-/// Canonical Container v3 (`0x0000_0900`) core section ID `4`: serialized `SpaceTopology` descriptor.
-pub const SECTION_KIND_TOPOLOGY: u16 = 4;
-
-/// Canonical Container v3 (`0x0000_0900`) core section ID `5`: reserved Q0.7 vector slot bank.
-pub const SECTION_KIND_VECTOR_BANK: u16 = 5;
+/// Canonical Container v3 (`0x0000_0900`) core section ID `3`: serialized `PendingMap` state.
+/// Core section IDs `4` and `5` are reserved.
+pub const SECTION_KIND_PENDING_MAP: u16 = 3;
 
 /// Canonical Container v3 (`0x0000_0900`) core section ID `6`: serialized `Lv.1` `KernelState` (`20` bytes LE).
 pub const SECTION_KIND_KERNEL_STATE: u16 = 6;
@@ -214,7 +209,7 @@ const _: () = {
     assert!(MAX_LANES == u8::BITS as usize);
     assert!(BOUND_BANK_MAX_AXES == u8::BITS as usize);
     assert!(TRACE_BANK_CAPACITY == MAX_PORTS);
-    assert!(HORIZON_MAP_CAPACITY == MAX_PORTS);
+    assert!(PENDING_MAP_CAPACITY == MAX_PORTS);
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
@@ -296,7 +291,7 @@ pub const POLICY_STATUS_CLEAR: u8 = 1;
 pub const POLICY_STATUS_VETOED: u8 = 2;
 
 // ===================================================================
-// 4. PolicyTag (8-Bit) & Restriction (5-Bit) Masks
+// 4. PolicyTag (8-Bit) & Restriction (4-Bit Active) Masks
 // ===================================================================
 
 /// Hazard policy tag bit `0`: member holds confidential data (`0x01`).
@@ -311,14 +306,19 @@ pub const POLICY_TAG_EGRESS_SINK: u8 = 1 << 2;
 /// Hazard policy tag bit `3`: member performs irreversible mutation (`0x08`).
 pub const POLICY_TAG_DESTRUCTIVE: u8 = 1 << 3;
 
-/// Guard policy tag bit `4`: member supplies an explicit approval gate (`0x10`).
-pub const POLICY_TAG_APPROVAL_GATE: u8 = 1 << 4;
-
-/// Guard policy tag bit `6`: member enforces a host-pinned guard (`0x40`; bit `5` reserved).
+/// Guard policy tag bit `6`: member enforces a host-pinned guard (`0x40`; bits `4..=5` reserved).
 pub const POLICY_TAG_PINNED_GUARD: u8 = 1 << 6;
 
 /// Guard policy tag bit `7`: member is confined to local-only execution (`0x80`).
 pub const POLICY_TAG_LOCAL_ONLY: u8 = 1 << 7;
+
+/// Complete bitmask of all defined `POLICY_TAG_*` bits (`0xCF`; bits `4..=5` reserved).
+pub const POLICY_TAG_KNOWN_MASK: u8 = POLICY_TAG_SECRET
+    | POLICY_TAG_UNTRUSTED_IN
+    | POLICY_TAG_EGRESS_SINK
+    | POLICY_TAG_DESTRUCTIVE
+    | POLICY_TAG_PINNED_GUARD
+    | POLICY_TAG_LOCAL_ONLY;
 
 /// Tainted egress triad mask (`SECRET | UNTRUSTED_IN | EGRESS_SINK = 0x07`).
 pub const POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK: u8 =
@@ -340,19 +340,15 @@ pub const RESTRICT_NO_EGRESS: u8 = 1 << 1;
 /// Restriction bit `2`: member state is ephemeral and must not be committed (`0x04`).
 pub const RESTRICT_EPHEMERAL: u8 = 1 << 2;
 
-/// Restriction bit `3`: member payload is read-only immutable (`0x08`).
-pub const RESTRICT_IMMUTABLE: u8 = 1 << 3;
-
-/// Restriction bit `4`: member is host-pinned and immune to attenuation or rejection (`0x10`).
+/// Restriction bit `4`: member is host-pinned and immune to attenuation or rejection (`0x10`; bit `3` reserved).
 pub const RESTRICT_PINNED: u8 = 1 << 4;
 
 /// Upward-taintable subset of restriction bits (`LOCAL_ONLY | NO_EGRESS | EPHEMERAL = 0x07`).
 pub const RESTRICT_UPWARD_TAINT_MASK: u8 =
     RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL;
 
-/// Complete bitmask of all defined restriction flags (`0x1F`).
-pub const RESTRICT_KNOWN_MASK: u8 =
-    RESTRICT_UPWARD_TAINT_MASK | RESTRICT_IMMUTABLE | RESTRICT_PINNED;
+/// Complete bitmask of all defined restriction flags (`0x17`; bit `3` and bits `5..=7` reserved).
+pub const RESTRICT_KNOWN_MASK: u8 = RESTRICT_UPWARD_TAINT_MASK | RESTRICT_PINNED;
 
 // ===================================================================
 // 5. PortObservation Flags
@@ -367,7 +363,7 @@ pub const PORT_OBS_FLAG_FAULT: u8 = 1 << 1;
 /// Observation flag bit `2`: emitting pulse carried a policy or bound veto (`0x04`).
 pub const PORT_OBS_FLAG_VETOED: u8 = 1 << 2;
 
-/// Observation flag bit `3`: emitting pulse carried active seam resolution (`0x08`).
+/// Observation flag bit `3`: emitting pulse carried active junction resolution (`0x08`).
 pub const PORT_OBS_FLAG_RESOLVED: u8 = 1 << 3;
 
 /// Observation flag bit `4`: emitting pulse carried non-veto boundary tension (`0x10`).
@@ -401,14 +397,14 @@ pub const PULSE_STATE_LACUNA_MASK: u8 = 0x03;
 /// Four-bit mask of all defined `state_code` bits (`0x0F`).
 pub const PULSE_STATE_MASK: u8 = 0x0F;
 
-/// Trigger code `0`: calm step with no special boundary reaction.
+/// Trigger code `0`: nominal step with no special boundary reaction.
 pub const PULSE_TRIGGER_NONE: u8 = 0;
 
-/// Trigger code `1`: contact imprinting and seam resolution executed.
-pub const PULSE_TRIGGER_SEAM_RESOLVED: u8 = 1;
+/// Trigger code `1`: contact channel projection and junction resolution executed.
+pub const PULSE_TRIGGER_JUNCTION_RESOLVED: u8 = 1;
 
 /// Trigger code `2`: residual consumptive energy emitted into the contact lens.
-pub const PULSE_TRIGGER_RESIDUAL_ECHO: u8 = 2;
+pub const PULSE_TRIGGER_RESIDUAL_EMITTED: u8 = 2;
 
 /// Trigger code `3`: resource bound contracted headroom or blocked irreversible action.
 pub const PULSE_TRIGGER_BOUND_CONTRACTED: u8 = 3;
@@ -428,19 +424,19 @@ pub const PULSE_FLAG_FAULT: u16 = 1 << 1;
 /// Pulse flag bit `2`: observed exterior excursion or active conflict present (`0x0004`).
 pub const PULSE_FLAG_EXTERIOR_ALERT: u16 = 1 << 2;
 
-/// Pulse flag bit `3`: calm stationary early-return path completed (`0x0008`).
-pub const PULSE_FLAG_CALM_RETURN: u16 = 1 << 3;
+/// Pulse flag bit `3`: nominal stationary early-return path completed (`0x0008`).
+pub const PULSE_FLAG_NOMINAL_RETURN: u16 = 1 << 3;
 
 /// Pulse flag bit `4`: policy clauses or egress enforcement vetoed candidate wiring (`0x0010`).
 pub const PULSE_FLAG_POLICY_VETO: u16 = 1 << 4;
 
 /// Pulse flag bit `5`: physical resource ceiling breached or headroom contracted (`0x0020`).
-pub const PULSE_FLAG_BOUND_WALL: u16 = 1 << 5;
+pub const PULSE_FLAG_BOUND_CEILING: u16 = 1 << 5;
 
-/// Pulse flag bit `6`: seam resolution produced at least one coupling (`0x0040`).
-pub const PULSE_FLAG_SEAM_ACTIVE: u16 = 1 << 6;
+/// Pulse flag bit `6`: junction resolution produced at least one coupling (`0x0040`).
+pub const PULSE_FLAG_JUNCTION_ACTIVE: u16 = 1 << 6;
 
-/// Pulse flag bit `7`: residual energy trace emitted in echo mode (`0x0080`).
+/// Pulse flag bit `7`: residual energy trace emitted in residual mode (`0x0080`).
 pub const PULSE_FLAG_RESIDUAL_EMITTED: u16 = 1 << 7;
 
 /// Pulse flag bit `8`: emitting space is configured as a clockless `Timeless` domain (`0x0100`).
@@ -459,10 +455,10 @@ pub const PULSE_FLAG_TOPOLOGY_VIEW: u16 = 1 << 11;
 pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_FAULT
     | PULSE_FLAG_EXTERIOR_ALERT
-    | PULSE_FLAG_CALM_RETURN
+    | PULSE_FLAG_NOMINAL_RETURN
     | PULSE_FLAG_POLICY_VETO
-    | PULSE_FLAG_BOUND_WALL
-    | PULSE_FLAG_SEAM_ACTIVE
+    | PULSE_FLAG_BOUND_CEILING
+    | PULSE_FLAG_JUNCTION_ACTIVE
     | PULSE_FLAG_RESIDUAL_EMITTED
     | PULSE_FLAG_TIMELESS_DOMAIN
     | PULSE_FLAG_CROSS_KIND_TENSION

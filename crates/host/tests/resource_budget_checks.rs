@@ -9,16 +9,16 @@
 
 use core::mem::{align_of, size_of};
 
-use liminika_core::{BoundBank, HorizonMap, TraceBank};
+use liminika_core::{BoundBank, PendingMap, TraceBank};
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisTelemetryEntry, AxisTelemetrySnapshot,
-    BrokerActionReason, BrokerRecencyView, DomainRuntime, DomainStepRequest, DomainWholeView,
-    EvaporationUnitSec, HostTelemetrySource, NoopStateStore, ObserverIndex, PageLocator,
+    BrokerActionReason, BrokerRecencyView, DecayUnitSec, DomainRuntime, DomainStepRequest,
+    DomainWholeView, HostTelemetrySource, NoopStateStore, ObserverIndex, PageLocator,
     SpaceBlueprint, SpaceId, SpaceWorldlineHeader, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{
     KernelDecision, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResonancePolicy,
+    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PhysicalBoundSpec, PortSpec, ResidualPolicy,
     SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
@@ -76,7 +76,7 @@ fn pod_wire_and_telemetry_size_budgets() {
     assert_eq!(size_of::<SpaceWorldlineHeader>(), 16);
     assert_eq!(align_of::<SpaceWorldlineHeader>(), 4);
     assert_eq!(size_of::<TraceBank<16>>(), 256);
-    assert_eq!(size_of::<HorizonMap<16>>(), 512);
+    assert_eq!(size_of::<PendingMap<16>>(), 512);
     assert_eq!(size_of::<BoundBank<2>>(), 32);
 
     // Physical axis telemetry POD snapshot (<= 104 B) & BrokerActionReason (12 B) & KernelDecision (<= 256 B).
@@ -106,7 +106,7 @@ fn pod_wire_and_telemetry_size_budgets() {
     );
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
-         SpaceWorldlineHeader={}B, TraceBank<16>={}B, HorizonMap<16>={}B, BoundBank<2>={}B, \
+         SpaceWorldlineHeader={}B, TraceBank<16>={}B, PendingMap<16>={}B, BoundBank<2>={}B, \
          AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, DomainWholeView={}B, \
          BrokerRecencyView={}B",
         size_of::<PortObservation>(),
@@ -115,7 +115,7 @@ fn pod_wire_and_telemetry_size_budgets() {
         size_of::<SpaceTopology>(),
         size_of::<SpaceWorldlineHeader>(),
         size_of::<TraceBank<16>>(),
-        size_of::<HorizonMap<16>>(),
+        size_of::<PendingMap<16>>(),
         size_of::<BoundBank<2>>(),
         size_of::<AxisTelemetryEntry>(),
         size_of::<AxisTelemetrySnapshot>(),
@@ -137,7 +137,7 @@ fn scale_4096_spaces_atlas_and_observer_index_ram_budgets() {
         PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
         PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
     ];
-    let resonance = ResonancePolicy::new(KernelMode::Strict, 2, 8, 0);
+    let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
 
     let mut spaces = Vec::with_capacity(SPACE_COUNT);
     for i in 0..SPACE_COUNT {
@@ -157,15 +157,13 @@ fn scale_4096_spaces_atlas_and_observer_index_ram_budgets() {
             domain_tag: (i % 64) as u16,
             topology: if is_confined { sec_topo } else { pub_topo },
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: "scale.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         });
     }
     let bp = AtlasBlueprint {
@@ -203,7 +201,7 @@ fn scale_4096_spaces_atlas_and_observer_index_ram_budgets() {
         &bp,
         Box::new(NoopStateStore),
         LRU_CAP,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("4096-space runtime");

@@ -2,34 +2,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Core type-level boundary primitives of `Lv.0`: observation [`Polarity`] ([`Actual`] vs
-//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Indivisible`] carrier,
+//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Unclassified`] carrier,
 //! and graded [`Clearance`] witnesses.
 //!
-//! An incoming value starts wrapped in [`Indivisible`], which prevents direct borrowing or
+//! An incoming value starts wrapped in [`Unclassified`], which prevents direct borrowing or
 //! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
 //! ([`Lacuna::Interior`] or [`Lacuna::Exterior`]) yields a [`Clearance`] at level [`Observed`].
 //! Higher authority levels ([`Action`], [`Commit`]) require both an unforgeable clear
 //! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict (confined to
-//! `liminika-kernel` seam resolution by an `xtask` gate), and can only ever be relaxed downward
+//! `liminika-kernel` junction resolution by an `xtask` gate), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
 //! ```
 //! use liminika_liminal::{
-//!     Action, Clearance, Commit, Indivisible, Lacuna, MAX_TAG_CLAUSES, Observed, PolicyTag,
-//!     TagClause, eval_tag_clauses,
+//!     Action, Clearance, Commit, Lacuna, MAX_TAG_CLAUSES, Observed, PolicyTag, TagClause,
+//!     Unclassified, eval_tag_clauses,
 //! };
 //!
 //! let lacuna = Lacuna::from_q7(true, 0, 4);
 //! assert_eq!(lacuna, Lacuna::Interior);
-//! let observed: Clearance<Observed, u32> = match Indivisible::new(7u32).imprint(lacuna) {
+//! let observed: Clearance<Observed, u32> = match Unclassified::new(7u32).classify(lacuna) {
 //!     Ok(c) => c,
 //!     Err(_) => unreachable!(),
 //! };
 //! assert_eq!(*observed.as_ref(), 7);
 //!
-//! assert!(Indivisible::new(7u32).imprint_with(|_| Lacuna::Unobserved).is_err());
-//! let classified: Clearance<Observed, u32> = Indivisible::new(7u32)
-//!     .imprint_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
+//! assert!(Unclassified::new(7u32).classify_with(|_| Lacuna::Unobserved).is_err());
+//! let classified: Clearance<Observed, u32> = Unclassified::new(7u32)
+//!     .classify_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
 //!     .unwrap();
 //! assert_eq!(*classified.as_ref(), 7);
 //!
@@ -44,19 +44,19 @@
 //! assert!(Clearance::<Action, u32>::mint_verified(&report, false, 7).is_none());
 //! ```
 //!
-//! 1. An [`Indivisible`] cannot stand in for a [`Clearance`] (`E0308`):
+//! 1. An [`Unclassified`] cannot stand in for a [`Clearance`] (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_liminal::{Clearance, Indivisible, Observed};
+//! use liminika_liminal::{Clearance, Observed, Unclassified};
 //! fn needs_clearance(_: Clearance<Observed, u32>) {}
-//! needs_clearance(Indivisible::new(1u32));
+//! needs_clearance(Unclassified::new(1u32));
 //! ```
 //!
 //! 2. [`Observed`] cannot be promoted to [`Action`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_liminal::{Action, Clearance, Indivisible, Lacuna, Observed};
-//! let observed: Clearance<Observed, u8> = match Indivisible::new(1u8).imprint(Lacuna::Interior) {
+//! use liminika_liminal::{Action, Clearance, Lacuna, Observed, Unclassified};
+//! let observed: Clearance<Observed, u8> = match Unclassified::new(1u8).classify(Lacuna::Interior) {
 //!     Ok(c) => c,
 //!     Err(_) => return,
 //! };
@@ -133,19 +133,19 @@
 //! report.status = 1;
 //! ```
 //!
-//! 9. An [`Indivisible`] value cannot be borrowed directly via `as_ref()` (`E0599`):
+//! 9. An [`Unclassified`] value cannot be borrowed directly via `as_ref()` (`E0599`):
 //!
 //! ```compile_fail,E0599
-//! use liminika_liminal::Indivisible;
-//! let raw = Indivisible::new(42u32);
+//! use liminika_liminal::Unclassified;
+//! let raw = Unclassified::new(42u32);
 //! let _ = raw.as_ref();
 //! ```
 //!
-//! 10. An [`Indivisible`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
+//! 10. An [`Unclassified`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
 //!
 //! ```compile_fail,E0599
-//! use liminika_liminal::Indivisible;
-//! let raw = Indivisible::new(42u32);
+//! use liminika_liminal::Unclassified;
+//! let raw = Unclassified::new(42u32);
 //! let _ = raw.into_inner();
 //! ```
 
@@ -370,20 +370,20 @@ impl Lacuna {
 }
 
 // ===================================================================
-// 3. Unvalidated Raw Carrier (`Indivisible`)
+// 3. Unvalidated Raw Carrier (`Unclassified`)
 // ===================================================================
 
 /// Zero-overhead carrier for an unvalidated value prior to [`Lacuna`] observation.
 ///
 /// The wrapped value cannot be borrowed or unwrapped directly; it can only leave this carrier via
-/// [`Indivisible::imprint`] or [`Indivisible::imprint_with`] with an observed [`Lacuna`] reading.
+/// [`Unclassified::classify`] or [`Unclassified::classify_with`] with an observed [`Lacuna`] reading.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Indivisible<T> {
+pub struct Unclassified<T> {
     value: T,
 }
 
-impl<T> Indivisible<T> {
+impl<T> Unclassified<T> {
     /// Wraps a value prior to [`Lacuna`] observation.
     #[inline(always)]
     #[must_use]
@@ -391,18 +391,18 @@ impl<T> Indivisible<T> {
         Self { value }
     }
 
-    /// Evaluates `classify(&self.value)` and lifts the value into [`Observed`] clearance only when
-    /// the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
+    /// Evaluates `classifier(&self.value)` and lifts the value into [`Observed`] clearance only
+    /// when the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
     ///
     /// # Errors
-    /// Returns `Err(self)` when `classify` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
+    /// Returns `Err(self)` when `classifier` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    pub fn imprint_with(
+    pub fn classify_with(
         self,
-        classify: impl FnOnce(&T) -> Lacuna,
+        classifier: impl FnOnce(&T) -> Lacuna,
     ) -> Result<Clearance<Observed, T>, Self> {
-        let lacuna = classify(&self.value);
-        self.imprint(lacuna)
+        let lacuna = classifier(&self.value);
+        self.classify(lacuna)
     }
 
     /// Consumes the carrier and yields [`Observed`] clearance when `lacuna` is observed; otherwise
@@ -411,7 +411,7 @@ impl<T> Indivisible<T> {
     /// # Errors
     /// Returns `Err(self)` when `lacuna` is [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    pub fn imprint(self, lacuna: Lacuna) -> Result<Clearance<Observed, T>, Self> {
+    pub fn classify(self, lacuna: Lacuna) -> Result<Clearance<Observed, T>, Self> {
         if lacuna.observed() {
             Ok(Clearance::raw(self.value))
         } else {
@@ -560,7 +560,7 @@ impl<T> Clearance<Observed, T> {
 impl<T> Clearance<Action, T> {
     /// Grants [`Action`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` junction
     /// resolution by an `xtask` gate.
     #[doc(hidden)]
     #[inline(always)]
@@ -574,7 +574,7 @@ impl<T> Clearance<Action, T> {
     }
 
     /// Grants epoch-bound [`Action`] clearance only when `report.is_clear()` and `gate_open` both
-    /// hold. Confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    /// hold. Confined to `liminika-kernel` junction resolution by an `xtask` gate.
     #[doc(hidden)]
     #[inline(always)]
     #[must_use]
@@ -595,7 +595,7 @@ impl<T> Clearance<Action, T> {
 impl<T> Clearance<Commit, T> {
     /// Grants [`Commit`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` junction
     /// resolution by an `xtask` gate.
     #[doc(hidden)]
     #[inline(always)]
@@ -609,7 +609,7 @@ impl<T> Clearance<Commit, T> {
     }
 
     /// Grants epoch-bound [`Commit`] clearance only when `report.is_clear()` and `gate_open` both
-    /// hold. Confined to `liminika-kernel` seam resolution by an `xtask` gate.
+    /// hold. Confined to `liminika-kernel` junction resolution by an `xtask` gate.
     #[doc(hidden)]
     #[inline(always)]
     #[must_use]
@@ -696,20 +696,20 @@ mod tests {
 
     #[test]
     fn contact_proof_gating_and_downward_relaxation_preserve_invariants() {
-        assert!(Indivisible::new(1u8).imprint(Lacuna::Unobserved).is_err());
-        assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
-        let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
+        assert!(Unclassified::new(1u8).classify(Lacuna::Unobserved).is_err());
+        assert!(Unclassified::new(1u8).classify(Lacuna::Undefined).is_err());
+        let obs = Unclassified::new(9u8).classify(Lacuna::Exterior).unwrap();
         assert_eq!(*obs.as_ref(), 9);
         assert_eq!(obs.map_observed(|v| u16::from(v) + 1).into_inner(), 10);
 
-        let rejected_unobs = Indivisible::new(11u8)
-            .imprint_with(|_| Lacuna::Unobserved)
+        let rejected_unobs = Unclassified::new(11u8)
+            .classify_with(|_| Lacuna::Unobserved)
             .unwrap_err();
         let rejected_undef = rejected_unobs
-            .imprint_with(|_| Lacuna::Undefined)
+            .classify_with(|_| Lacuna::Undefined)
             .unwrap_err();
         let accepted = rejected_undef
-            .imprint_with(|&v| {
+            .classify_with(|&v| {
                 if v > 10 {
                     Lacuna::Exterior
                 } else {

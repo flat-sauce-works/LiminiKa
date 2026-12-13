@@ -6,7 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use liminika_host::TopologyAtlas;
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
-use liminika_store::{compile_spec_to_blueprint, default_host_bounds, default_host_resonance};
+use liminika_store::{compile_spec_to_blueprint, default_host_bounds, default_host_residual};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = core::str::from_utf8(data)
@@ -57,7 +57,7 @@ fuzz_target!(|data: &[u8]| {
             &doc,
             "fuzz.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .ok()
         .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());
@@ -66,7 +66,7 @@ fuzz_target!(|data: &[u8]| {
             &detached,
             "fuzz.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .ok()
         .and_then(|bp| TopologyAtlas::from_blueprint(&bp).ok());

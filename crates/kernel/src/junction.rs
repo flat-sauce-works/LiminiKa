@@ -1,13 +1,13 @@
-// name: crates/kernel/src/seam.rs
+// name: crates/kernel/src/junction.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Three-mode dynamic seam resolution ([`CutFace`], [`SeamLink`], [`resolve_seams`])
+//! Three-mode dynamic seam resolution ([`ChannelFace`], [`JunctionLink`], [`resolve_junctions`])
 //! unifying confirmed physical observations ([`liminika_liminal::Actual`]) and virtual projections
 //! ([`liminika_liminal::Predicted`]) under one overlap rule (`>= MIN_OVERLAP_BITS`):
 //!
-//! 1. `Actual x Actual` -> [`SeamLink<VerifiedLink>`] (`ActionAuthorized + CommitAuthorized`)
-//! 2. `Actual x Predicted` -> [`SeamLink<BridgedLink>`] (pending explicit [`SeamLink::verify`])
-//! 3. `Predicted x Predicted` -> [`SeamLink<LatentEcho>`] (internal synthesis only; zero external
+//! 1. `Actual x Actual` -> [`JunctionLink<VerifiedLink>`] (`ActionAuthorized + CommitAuthorized`)
+//! 2. `Actual x Predicted` -> [`JunctionLink<ProvisionalLink>`] (pending explicit [`JunctionLink::verify`])
+//! 3. `Predicted x Predicted` -> [`JunctionLink<SyntheticPair>`] (internal synthesis only; zero external
 //!    action authority and zero persistent commit authority)
 //!
 //! # Compile-Time Capability Soundness
@@ -18,111 +18,111 @@
 //!
 //! ```
 //! use liminika_kernel::bound::StepBudget;
-//! use liminika_kernel::seam::{
-//!     ActionAuthorized, CutFace, CutShape, SeamLink, SeamPolicy, VerifiedLink,
-//!     match_bridged, match_latent_echo, match_verified,
+//! use liminika_kernel::junction::{
+//!     ActionAuthorized, ChannelFace, ChannelMaskSpec, JunctionLink, JunctionPolicy, VerifiedLink,
+//!     match_provisional, match_synthetic_pair, match_verified,
 //! };
 //! use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
 //!
-//! fn take_action<M: ActionAuthorized>(link: &SeamLink<M>) -> u16 {
+//! fn take_action<M: ActionAuthorized>(link: &JunctionLink<M>) -> u16 {
 //!     link.info().overlap_mask
 //! }
 //!
-//! let policy = SeamPolicy::with_egress_triad();
+//! let policy = JunctionPolicy::with_egress_triad();
 //! let mut budget = StepBudget::new(4);
-//! let a = CutFace::actual(
+//! let a = ChannelFace::actual(
 //!     1,
-//!     CutShape::new(0b0011_1100, 0, 2).unwrap(),
+//!     ChannelMaskSpec::new(0b0011_1100, 0, 2).unwrap(),
 //!     PolicyTag::new(POLICY_TAG_PINNED_GUARD),
 //!     0,
 //!     120,
 //!     0,
 //! )
 //! .unwrap();
-//! let b = CutFace::actual(
+//! let b = ChannelFace::actual(
 //!     2,
-//!     CutShape::new(0b0000_1111, 0, 2).unwrap(),
+//!     ChannelMaskSpec::new(0b0000_1111, 0, 2).unwrap(),
 //!     PolicyTag::NONE,
 //!     0,
 //!     120,
 //!     0,
 //! )
 //! .unwrap();
-//! let verified: SeamLink<VerifiedLink> = match_verified(&a, &b, &policy).unwrap();
+//! let verified: JunctionLink<VerifiedLink> = match_verified(&a, &b, &policy).unwrap();
 //! assert_eq!(take_action(&verified), 0b0000_1100);
 //! assert!(verified.mint_action_clearance(&policy).is_some());
 //! assert!(verified.mint_commit_clearance(&policy).is_some());
 //!
 //! let p1 = a.abstract_upward(&mut budget, 1).unwrap();
 //! let p2 = b.abstract_upward(&mut budget, 1).unwrap();
-//! let echo = match_latent_echo(&p1, &p2, &policy).unwrap();
+//! let echo = match_synthetic_pair(&p1, &p2, &policy).unwrap();
 //! let synth = echo.synthesize_predicted(&mut budget, 1).unwrap();
-//! let bridged = match_bridged(&a, &synth, &policy).unwrap();
+//! let bridged = match_provisional(&a, &synth, &policy).unwrap();
 //! let promoted = bridged.verify(64, &policy).unwrap();
 //! assert!(promoted.mint_action_clearance(&policy).is_some());
 //! // Synthesized Predicted cuts carry UNTRUSTED_IN and EPHEMERAL -> Commit stays refused.
 //! assert!(promoted.mint_commit_clearance(&policy).is_none());
 //! ```
 //!
-//! 1. `Predicted x Predicted` ([`LatentEcho`]) cannot grant action clearance (`E0599`):
+//! 1. `Predicted x Predicted` ([`SyntheticPair`]) cannot grant action clearance (`E0599`):
 //!
 //! ```compile_fail,E0599
 //! use liminika_kernel::bound::StepBudget;
-//! use liminika_kernel::seam::{CutFace, CutShape, SeamPolicy, match_latent_echo};
+//! use liminika_kernel::junction::{ChannelFace, ChannelMaskSpec, JunctionPolicy, match_synthetic_pair};
 //! use liminika_liminal::PolicyTag;
 //!
 //! let mut budget = StepBudget::new(4);
-//! let shape = CutShape::new(0b1111, 0, 2).unwrap();
-//! let p1 = CutFace::actual(1, shape, PolicyTag::NONE, 0, 120, 0)
+//! let shape = ChannelMaskSpec::new(0b1111, 0, 2).unwrap();
+//! let p1 = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 120, 0)
 //!     .unwrap()
 //!     .abstract_upward(&mut budget, 1)
 //!     .unwrap();
-//! let p2 = CutFace::actual(2, shape, PolicyTag::NONE, 0, 120, 0)
+//! let p2 = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 120, 0)
 //!     .unwrap()
 //!     .abstract_upward(&mut budget, 1)
 //!     .unwrap();
-//! let policy = SeamPolicy::with_egress_triad();
-//! let echo = match_latent_echo(&p1, &p2, &policy).unwrap();
+//! let policy = JunctionPolicy::with_egress_triad();
+//! let echo = match_synthetic_pair(&p1, &p2, &policy).unwrap();
 //! let _ = echo.mint_action_clearance(&policy);
 //! ```
 //!
-//! 2. `Predicted x Predicted` ([`LatentEcho`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
+//! 2. `Predicted x Predicted` ([`SyntheticPair`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_kernel::seam::{ActionAuthorized, LatentEcho, SeamLink};
-//! fn require_action<M: ActionAuthorized>(_: &SeamLink<M>) {}
-//! fn deny_echo(link: &SeamLink<LatentEcho>) {
+//! use liminika_kernel::junction::{ActionAuthorized, SyntheticPair, JunctionLink};
+//! fn require_action<M: ActionAuthorized>(_: &JunctionLink<M>) {}
+//! fn deny_echo(link: &JunctionLink<SyntheticPair>) {
 //!     require_action(link);
 //! }
 //! ```
 //!
-//! 3. `Predicted x Predicted` ([`LatentEcho`]) cannot satisfy [`CommitAuthorized`] (`E0277`):
+//! 3. `Predicted x Predicted` ([`SyntheticPair`]) cannot satisfy [`CommitAuthorized`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_kernel::seam::{CommitAuthorized, LatentEcho, SeamLink};
-//! fn require_commit<M: CommitAuthorized>(_: &SeamLink<M>) {}
-//! fn deny_echo_commit(link: &SeamLink<LatentEcho>) {
+//! use liminika_kernel::junction::{CommitAuthorized, SyntheticPair, JunctionLink};
+//! fn require_commit<M: CommitAuthorized>(_: &JunctionLink<M>) {}
+//! fn deny_echo_commit(link: &JunctionLink<SyntheticPair>) {
 //!     require_commit(link);
 //! }
 //! ```
 //!
-//! 4. Unverified `Actual x Predicted` ([`BridgedLink`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
+//! 4. Unverified `Actual x Predicted` ([`ProvisionalLink`]) cannot satisfy [`ActionAuthorized`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_kernel::seam::{ActionAuthorized, BridgedLink, SeamLink};
-//! fn require_action<M: ActionAuthorized>(_: &SeamLink<M>) {}
-//! fn deny_unverified(link: &SeamLink<BridgedLink>) {
+//! use liminika_kernel::junction::{ActionAuthorized, ProvisionalLink, JunctionLink};
+//! fn require_action<M: ActionAuthorized>(_: &JunctionLink<M>) {}
+//! fn deny_unverified(link: &JunctionLink<ProvisionalLink>) {
 //!     require_action(link);
 //! }
 //! ```
 //!
-//! 5. A [`liminika_liminal::Predicted`] [`CutFace`] cannot enter [`match_verified`] (`E0308`):
+//! 5. A [`liminika_liminal::Predicted`] [`ChannelFace`] cannot enter [`match_verified`] (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_kernel::seam::{CutFace, SeamPolicy, match_verified};
+//! use liminika_kernel::junction::{ChannelFace, JunctionPolicy, match_verified};
 //! use liminika_liminal::Predicted;
-//! fn deny_predicted(a: &CutFace<Predicted>, b: &CutFace<Predicted>) {
-//!     let _ = match_verified(a, b, &SeamPolicy::with_egress_triad());
+//! fn deny_predicted(a: &ChannelFace<Predicted>, b: &ChannelFace<Predicted>) {
+//!     let _ = match_verified(a, b, &JunctionPolicy::with_egress_triad());
 //! }
 //! ```
 
@@ -134,19 +134,20 @@ use core::mem::size_of;
 
 use liminika_liminal::{
     Action, Actual, Clearance, Commit, LogicalEpoch, MAX_PORTS, MAX_TAG_CLAUSES, Observed,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN, Polarity,
-    PolicyEvalReport, PolicyTag, Predicted, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_KNOWN_MASK,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK, TEMPORAL_KIND_TEMPORAL,
-    TEMPORAL_KIND_TIMELESS, TagClause, TemporalKind, TensionKind, eval_tag_clauses,
-    propagate_upward, restrict_blocks_egress,
+    POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_UNTRUSTED_IN,
+    Polarity, PolicyEvalReport, PolicyTag, Predicted, Q7_MAX, RESTRICT_EPHEMERAL,
+    RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    TEMPORAL_KIND_TEMPORAL, TEMPORAL_KIND_TIMELESS, TagClause, TemporalKind, TensionKind,
+    eval_tag_clauses, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::bound::StepBudget;
 use crate::invariants::{
-    CUT_SHAPE_RESERVED_LEN, IMPRINT_CONFLICT, IMPRINT_EXTERIOR, MAX_SEAMS, MIN_OVERLAP_BITS,
-    POD_SIZE_CUT_FACE_RAW, POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, POD_SIZE_SEAM_POLICY,
-    SEAM_MATCH_FLAG_TIMELESS_LEFT, SEAM_MATCH_FLAG_TIMELESS_RIGHT, SEAM_POLARITY_ACTUAL,
-    SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_CHANNEL_HASH_MASK,
+    CHANNEL_BIT_CONFLICT, CHANNEL_BIT_EXTERIOR, CHANNEL_MASK_SPEC_RESERVED_LEN,
+    JUNCTION_MATCH_FLAG_TIMELESS_LEFT, JUNCTION_MATCH_FLAG_TIMELESS_RIGHT,
+    JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_EMPTY, JUNCTION_POLARITY_PREDICTED, MAX_JUNCTIONS,
+    MIN_OVERLAP_BITS, POD_SIZE_CHANNEL_FACE_RAW, POD_SIZE_CHANNEL_MASK_SPEC,
+    POD_SIZE_JUNCTION_MATCH_INFO, POD_SIZE_JUNCTION_POLICY, SYNTH_CHANNEL_HASH_MASK,
     SYNTH_CHANNEL_HASH_MUL_LEFT, SYNTH_CHANNEL_HASH_MUL_RIGHT, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
     SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
 };
@@ -179,7 +180,7 @@ const fn confine_predicted(tags: PolicyTag, restrict_mask: u8) -> (PolicyTag, u8
 }
 
 #[inline(always)]
-const fn has_egress_conflict(info: SeamMatchInfo) -> bool {
+const fn has_egress_conflict(info: JunctionMatchInfo) -> bool {
     (restrict_blocks_egress(info.combined_restrict)
         || info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY))
         && info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK)
@@ -189,10 +190,10 @@ const fn has_egress_conflict(info: SeamMatchInfo) -> bool {
 // 1. Channel Shape & Raw Descriptor (`0 alloc`, `0 float`)
 // ===================================================================
 
-/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local [`CutFace`].
+/// Compact 8-byte (`#[repr(C)]`, zero implicit padding) bitmask geometry of a local [`ChannelFace`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct CutShape {
+pub struct ChannelMaskSpec {
     /// Active 16-bit local contact channel bitmask.
     pub channel_mask: u16,
     /// Optional subset of `channel_mask` strictly required on a matching partner.
@@ -200,11 +201,11 @@ pub struct CutShape {
     /// Minimum overlapping bit count required (`>= MIN_OVERLAP_BITS`).
     pub min_overlap_bits: u8,
     /// Explicit zero-initialized alignment padding.
-    pub reserved: [u8; CUT_SHAPE_RESERVED_LEN],
+    pub reserved: [u8; CHANNEL_MASK_SPEC_RESERVED_LEN],
 }
 
-impl CutShape {
-    /// Constructs a validated [`CutShape`], returning `None` if `channel_mask == 0`,
+impl ChannelMaskSpec {
+    /// Constructs a validated [`ChannelMaskSpec`], returning `None` if `channel_mask == 0`,
     /// `required_mask` lies outside `channel_mask`, or `min_overlap_bits < MIN_OVERLAP_BITS`.
     #[inline(always)]
     #[must_use]
@@ -220,17 +221,17 @@ impl CutShape {
             channel_mask,
             required_mask,
             min_overlap_bits,
-            reserved: [0; CUT_SHAPE_RESERVED_LEN],
+            reserved: [0; CHANNEL_MASK_SPEC_RESERVED_LEN],
         })
     }
 
-    /// Returns `true` iff this [`CutShape`] satisfies non-empty mask, subset, minimum overlap, and
+    /// Returns `true` iff this [`ChannelMaskSpec`] satisfies non-empty mask, subset, minimum overlap, and
     /// zero-reserved invariants.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self) -> bool {
         let mut i = 0usize;
-        while i < CUT_SHAPE_RESERVED_LEN {
+        while i < CHANNEL_MASK_SPEC_RESERVED_LEN {
             if self.reserved[i] != 0 {
                 return false;
             }
@@ -272,10 +273,10 @@ impl CutShape {
 }
 
 /// Compact 20-byte (`#[repr(C)]`, zero implicit padding) polarity-erased channel descriptor stored
-/// in stack-allocated [`CutPool`].
+/// in stack-allocated [`ChannelPool`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct CutFaceRaw {
+pub struct ChannelFaceRaw {
     /// Source port or synthetic residual channel identifier.
     pub channel_id: u16,
     /// `SEAM_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
@@ -283,7 +284,7 @@ pub struct CutFaceRaw {
     /// Upward abstraction / retreat depth (`0` for direct physical observations).
     pub depth: u8,
     /// Local 16-channel bitmask geometry.
-    pub shape: CutShape,
+    pub shape: ChannelMaskSpec,
     /// Effective 8-bit [`PolicyTag`] carried by this descriptor.
     pub policy_tag: PolicyTag,
     /// Upward-taintable restriction mask (`RESTRICT_UPWARD_TAINT_MASK`).
@@ -296,20 +297,20 @@ pub struct CutFaceRaw {
     pub source_sig: u32,
 }
 
-impl CutFaceRaw {
+impl ChannelFaceRaw {
     /// Returns an empty inert cut slot (`polarity = 0`).
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             channel_id: 0,
-            polarity: SEAM_POLARITY_EMPTY,
+            polarity: JUNCTION_POLARITY_EMPTY,
             depth: 0,
-            shape: CutShape {
+            shape: ChannelMaskSpec {
                 channel_mask: 0,
                 required_mask: 0,
                 min_overlap_bits: 0,
-                reserved: [0; CUT_SHAPE_RESERVED_LEN],
+                reserved: [0; CHANNEL_MASK_SPEC_RESERVED_LEN],
             },
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
@@ -326,9 +327,9 @@ impl CutFaceRaw {
     pub const fn is_valid(&self) -> bool {
         let polarity_ok = matches!(
             self.polarity,
-            SEAM_POLARITY_ACTUAL | SEAM_POLARITY_PREDICTED
+            JUNCTION_POLARITY_ACTUAL | JUNCTION_POLARITY_PREDICTED
         );
-        let pred_ok = if self.polarity == SEAM_POLARITY_PREDICTED {
+        let pred_ok = if self.polarity == JUNCTION_POLARITY_PREDICTED {
             self.depth >= 1 && !self.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
         } else {
             true
@@ -336,6 +337,7 @@ impl CutFaceRaw {
         polarity_ok
             && pred_ok
             && self.shape.is_valid()
+            && (self.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) == 0
             && (self.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0
             && self.energy_q7 > 0
             && self.energy_q7 <= Q7_MAX
@@ -343,39 +345,39 @@ impl CutFaceRaw {
     }
 }
 
-/// Polarity-typed zero-overhead wrapper (`#[repr(transparent)]`) binding a [`CutFaceRaw`] to
+/// Polarity-typed zero-overhead wrapper (`#[repr(transparent)]`) binding a [`ChannelFaceRaw`] to
 /// [`Actual`] or [`Predicted`].
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CutFace<P: Polarity> {
-    raw: CutFaceRaw,
+pub struct ChannelFace<P: Polarity> {
+    raw: ChannelFaceRaw,
     _polarity: PhantomData<P>,
 }
 
-impl<P: Polarity> CutFace<P> {
+impl<P: Polarity> ChannelFace<P> {
     /// Borrows the underlying raw descriptor immutably.
     #[inline(always)]
     #[must_use]
-    pub const fn raw(&self) -> &CutFaceRaw {
+    pub const fn raw(&self) -> &ChannelFaceRaw {
         &self.raw
     }
 
-    /// Consumes `self` into a polarity-erased [`CutFaceRaw`] for stack pooling.
+    /// Consumes `self` into a polarity-erased [`ChannelFaceRaw`] for stack pooling.
     #[inline(always)]
     #[must_use]
-    pub const fn into_raw(self) -> CutFaceRaw {
+    pub const fn into_raw(self) -> ChannelFaceRaw {
         self.raw
     }
 }
 
-impl CutFace<Actual> {
-    /// Constructs a confirmed [`Actual`] [`CutFace`] with default [`TemporalKind::Temporal`]
+impl ChannelFace<Actual> {
+    /// Constructs a confirmed [`Actual`] [`ChannelFace`] with default [`TemporalKind::Temporal`]
     /// (`energy_q7 > 0`).
     #[inline(always)]
     #[must_use]
     pub const fn actual(
         channel_id: u16,
-        shape: CutShape,
+        shape: ChannelMaskSpec,
         policy_tag: PolicyTag,
         restrict_mask: u8,
         energy_q7: u8,
@@ -392,13 +394,13 @@ impl CutFace<Actual> {
         )
     }
 
-    /// Constructs a confirmed [`Actual`] [`CutFace`] with an explicit orthogonal [`TemporalKind`]
-    /// (`1 <= energy_q7 <= Q7_MAX`, valid [`CutShape`], known upward-taint restriction bits).
+    /// Constructs a confirmed [`Actual`] [`ChannelFace`] with an explicit orthogonal [`TemporalKind`]
+    /// (`1 <= energy_q7 <= Q7_MAX`, valid [`ChannelMaskSpec`], known upward-taint restriction bits).
     #[inline(always)]
     #[must_use]
     pub const fn actual_with_kind(
         channel_id: u16,
-        shape: CutShape,
+        shape: ChannelMaskSpec,
         policy_tag: PolicyTag,
         restrict_mask: u8,
         energy_q7: u8,
@@ -408,6 +410,7 @@ impl CutFace<Actual> {
         if !shape.is_valid()
             || energy_q7 == 0
             || energy_q7 > Q7_MAX
+            || (policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
             || (restrict_mask & !RESTRICT_KNOWN_MASK) != 0
         {
             return None;
@@ -419,9 +422,9 @@ impl CutFace<Actual> {
         };
         let upward_restrict = (restrict_mask | local_res) & RESTRICT_UPWARD_TAINT_MASK;
         Some(Self {
-            raw: CutFaceRaw {
+            raw: ChannelFaceRaw {
                 channel_id,
-                polarity: SEAM_POLARITY_ACTUAL,
+                polarity: JUNCTION_POLARITY_ACTUAL,
                 depth: 0,
                 shape,
                 policy_tag,
@@ -434,7 +437,7 @@ impl CutFace<Actual> {
         })
     }
 
-    /// Projects an [`Actual`] [`CutFace`] upward into a confined [`Predicted`] descriptor,
+    /// Projects an [`Actual`] [`ChannelFace`] upward into a confined [`Predicted`] descriptor,
     /// consuming `1` unit from `budget` and decaying energy by `-1 LSB` minimum.
     ///
     /// Live `POLICY_TAG_EGRESS_SINK` cuts are physical actuators and can never be projected into
@@ -445,7 +448,7 @@ impl CutFace<Actual> {
         &self,
         budget: &mut StepBudget,
         decay_shift: u8,
-    ) -> Option<CutFace<Predicted>> {
+    ) -> Option<ChannelFace<Predicted>> {
         if self.raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) || !budget.try_consume() {
             return None;
         }
@@ -455,10 +458,10 @@ impl CutFace<Actual> {
         }
         let (policy_tag, restrict_mask) =
             confine_predicted(self.raw.policy_tag, self.raw.restrict_mask);
-        Some(CutFace {
-            raw: CutFaceRaw {
+        Some(ChannelFace {
+            raw: ChannelFaceRaw {
                 channel_id: self.raw.channel_id,
-                polarity: SEAM_POLARITY_PREDICTED,
+                polarity: JUNCTION_POLARITY_PREDICTED,
                 depth: self.raw.depth.saturating_add(1),
                 shape: self.raw.shape,
                 policy_tag,
@@ -472,9 +475,9 @@ impl CutFace<Actual> {
     }
 }
 
-impl CutFace<Predicted> {
+impl ChannelFace<Predicted> {
     /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
-    /// [`Predicted`] [`CutFace`] with default [`TemporalKind::Temporal`], consuming `1` unit from
+    /// [`Predicted`] [`ChannelFace`] with default [`TemporalKind::Temporal`], consuming `1` unit from
     /// `budget`.
     ///
     /// Explicitly refuses `POLICY_TAG_EGRESS_SINK` so an active egress actuator can never be
@@ -501,7 +504,7 @@ impl CutFace<Predicted> {
     }
 
     /// Projects an observed [`Clearance<Observed, u16>`] channel mask into a confined
-    /// [`Predicted`] [`CutFace`] carrying an explicit orthogonal [`TemporalKind`], consuming `1`
+    /// [`Predicted`] [`ChannelFace`] carrying an explicit orthogonal [`TemporalKind`], consuming `1`
     /// unit from `budget`.
     #[inline]
     #[must_use]
@@ -516,21 +519,22 @@ impl CutFace<Predicted> {
         let (policy_tag, restrict_mask) = confinement;
         let (temporal_kind, energy_q7) = kind_energy;
         if policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+            || (policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
             || energy_q7 == 0
             || energy_q7 > Q7_MAX
             || (restrict_mask & !RESTRICT_KNOWN_MASK) != 0
         {
             return None;
         }
-        let shape = CutShape::new(observed_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
+        let shape = ChannelMaskSpec::new(observed_channels.into_inner(), 0, MIN_OVERLAP_BITS)?;
         if !budget.try_consume() {
             return None;
         }
         let (confined_tags, confined_restrict) = confine_predicted(policy_tag, restrict_mask);
         Some(Self {
-            raw: CutFaceRaw {
+            raw: ChannelFaceRaw {
                 channel_id,
-                polarity: SEAM_POLARITY_PREDICTED,
+                polarity: JUNCTION_POLARITY_PREDICTED,
                 depth: 1,
                 shape,
                 policy_tag: confined_tags,
@@ -543,12 +547,12 @@ impl CutFace<Predicted> {
         })
     }
 
-    /// Builds a confined [`Predicted`] [`CutFace`] from an active validated [`EnergyTrace`].
+    /// Builds a confined [`Predicted`] [`ChannelFace`] from an active validated [`EnergyTrace`].
     #[inline]
     #[must_use]
     pub const fn from_energy_trace(
         channel_id: u16,
-        shape: CutShape,
+        shape: ChannelMaskSpec,
         trace: EnergyTrace,
         source_sig: u32,
         budget: &mut StepBudget,
@@ -558,9 +562,9 @@ impl CutFace<Predicted> {
         }
         let (policy_tag, restrict_mask) = confine_predicted(PolicyTag::NONE, 0);
         Some(Self {
-            raw: CutFaceRaw {
+            raw: ChannelFaceRaw {
                 channel_id,
-                polarity: SEAM_POLARITY_PREDICTED,
+                polarity: JUNCTION_POLARITY_PREDICTED,
                 depth: 1,
                 shape,
                 policy_tag,
@@ -573,19 +577,20 @@ impl CutFace<Predicted> {
         })
     }
 
-    /// Reconstructs a confined [`CutFace<Predicted>`] from a persisted [`CutFaceRaw`] fail-closed.
+    /// Reconstructs a confined [`ChannelFace<Predicted>`] from a persisted [`ChannelFaceRaw`] fail-closed.
     ///
-    /// Rejects non-`Predicted` polarity, zero depth, invalid [`CutShape`], live
+    /// Rejects non-`Predicted` polarity, zero depth, invalid [`ChannelMaskSpec`], live
     /// `POLICY_TAG_EGRESS_SINK`, unknown restriction bits, out-of-range energy, or unknown
     /// `temporal_kind`, and re-applies `Predicted` confinement tags and restriction rules while
     /// preserving any additional taint bits carried in `raw`.
     #[inline]
     #[must_use]
-    pub const fn from_raw_verified(raw: CutFaceRaw) -> Option<Self> {
-        if raw.polarity != SEAM_POLARITY_PREDICTED
+    pub const fn from_raw_verified(raw: ChannelFaceRaw) -> Option<Self> {
+        if raw.polarity != JUNCTION_POLARITY_PREDICTED
             || raw.depth == 0
             || !raw.shape.is_valid()
             || raw.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+            || (raw.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
             || (raw.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
             || raw.energy_q7 == 0
             || raw.energy_q7 > Q7_MAX
@@ -595,7 +600,7 @@ impl CutFace<Predicted> {
         }
         let (policy_tag, restrict_mask) = confine_predicted(raw.policy_tag, raw.restrict_mask);
         Some(Self {
-            raw: CutFaceRaw {
+            raw: ChannelFaceRaw {
                 policy_tag,
                 restrict_mask,
                 ..raw
@@ -613,42 +618,42 @@ impl CutFace<Predicted> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct VerifiedLink;
 
-/// Coupling mode marker: `Actual x Predicted` bridged discovery (requires [`SeamLink::verify`]).
+/// Coupling mode marker: `Actual x Predicted` bridged discovery (requires [`JunctionLink::verify`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct BridgedLink;
+pub struct ProvisionalLink;
 
 /// Coupling mode marker: `Predicted x Predicted` latent echo (internal synthesis only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LatentEcho;
+pub struct SyntheticPair;
 
 impl sealed::Sealed for VerifiedLink {}
-impl sealed::Sealed for BridgedLink {}
-impl sealed::Sealed for LatentEcho {}
+impl sealed::Sealed for ProvisionalLink {}
+impl sealed::Sealed for SyntheticPair {}
 
 /// Sealed trait unifying the three seam coupling modes.
-pub trait SeamMode: sealed::Sealed {}
-impl SeamMode for VerifiedLink {}
-impl SeamMode for BridgedLink {}
-impl SeamMode for LatentEcho {}
+pub trait JunctionMode: sealed::Sealed {}
+impl JunctionMode for VerifiedLink {}
+impl JunctionMode for ProvisionalLink {}
+impl JunctionMode for SyntheticPair {}
 
 /// Sealed marker trait authorizing external [`Action`] clearance (ONLY [`VerifiedLink`]).
-pub trait ActionAuthorized: SeamMode {}
+pub trait ActionAuthorized: JunctionMode {}
 impl ActionAuthorized for VerifiedLink {}
 
 /// Sealed marker trait authorizing persistent [`Commit`] clearance (ONLY [`VerifiedLink`]).
-pub trait CommitAuthorized: SeamMode {}
+pub trait CommitAuthorized: JunctionMode {}
 impl CommitAuthorized for VerifiedLink {}
 
 /// Minimal TCAM seam policy (no empirical cutoff thresholds).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SeamPolicy {
+pub struct JunctionPolicy {
     /// Stage-2 tag-level policy clauses enforced on every seam pair union.
     pub tag_clauses: [TagClause; MAX_TAG_CLAUSES],
 }
 
-impl SeamPolicy {
-    /// Returns a [`SeamPolicy`] armed with [`TagClause::TAINTED_EGRESS_TRIAD`] in slot `0`.
+impl JunctionPolicy {
+    /// Returns a [`JunctionPolicy`] armed with [`TagClause::TAINTED_EGRESS_TRIAD`] in slot `0`.
     #[inline(always)]
     #[must_use]
     pub const fn with_egress_triad() -> Self {
@@ -674,10 +679,10 @@ impl SeamPolicy {
     }
 }
 
-/// Compact 16-byte (`#[repr(C)]`, zero implicit padding) match metadata carried by [`SeamLink`].
+/// Compact 16-byte (`#[repr(C)]`, zero implicit padding) match metadata carried by [`JunctionLink`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SeamMatchInfo {
+pub struct JunctionMatchInfo {
     /// Channel identifier of the left descriptor.
     pub left_channel: u16,
     /// Channel identifier of the right descriptor.
@@ -700,8 +705,8 @@ pub struct SeamMatchInfo {
     pub shared_sig: u32,
 }
 
-impl SeamMatchInfo {
-    /// Returns an all-zero inert [`SeamMatchInfo`].
+impl JunctionMatchInfo {
+    /// Returns an all-zero inert [`JunctionMatchInfo`].
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
@@ -720,18 +725,18 @@ impl SeamMatchInfo {
     }
 }
 
-/// Mode-typed dynamic seam link (`#[repr(transparent)]` over [`SeamMatchInfo`]).
+/// Mode-typed dynamic seam link (`#[repr(transparent)]` over [`JunctionMatchInfo`]).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SeamLink<M: SeamMode> {
-    info: SeamMatchInfo,
+pub struct JunctionLink<M: JunctionMode> {
+    info: JunctionMatchInfo,
     _mode: PhantomData<M>,
 }
 
-impl<M: SeamMode> SeamLink<M> {
+impl<M: JunctionMode> JunctionLink<M> {
     #[inline(always)]
     #[must_use]
-    const fn from_info(info: SeamMatchInfo) -> Self {
+    const fn from_info(info: JunctionMatchInfo) -> Self {
         Self {
             info,
             _mode: PhantomData,
@@ -741,18 +746,18 @@ impl<M: SeamMode> SeamLink<M> {
     /// Returns the immutable match descriptor.
     #[inline(always)]
     #[must_use]
-    pub const fn info(&self) -> &SeamMatchInfo {
+    pub const fn info(&self) -> &JunctionMatchInfo {
         &self.info
     }
 }
 
-impl SeamLink<VerifiedLink> {
+impl JunctionLink<VerifiedLink> {
     #[inline(always)]
     fn mint_action_with_report(
         &self,
         report: &PolicyEvalReport,
         epoch: Option<LogicalEpoch>,
-    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+    ) -> Option<Clearance<Action, JunctionMatchInfo>> {
         let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
             && !has_egress_conflict(self.info);
         match epoch {
@@ -766,7 +771,7 @@ impl SeamLink<VerifiedLink> {
         &self,
         report: &PolicyEvalReport,
         epoch: Option<LogicalEpoch>,
-    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+    ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
         let gate_open = report.active_tag_mask() == self.info.combined_tags.raw()
             && !self.info.combined_tags.has_any(POLICY_TAG_UNTRUSTED_IN)
             && (self.info.combined_restrict & RESTRICT_EPHEMERAL) == 0
@@ -777,58 +782,58 @@ impl SeamLink<VerifiedLink> {
         }
     }
 
-    /// Grants ephemeral [`Clearance<Action, SeamMatchInfo>`] after evaluating `policy` into a
+    /// Grants ephemeral [`Clearance<Action, JunctionMatchInfo>`] after evaluating `policy` into a
     /// [`PolicyEvalReport`] witness and verifying confinement rules.
     #[inline]
     #[must_use]
     pub fn mint_action_clearance(
         &self,
-        policy: &SeamPolicy,
-    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+        policy: &JunctionPolicy,
+    ) -> Option<Clearance<Action, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_action_with_report(&report, None)
     }
 
-    /// Grants epoch-bound [`Clearance<Action, SeamMatchInfo>`] locked to `epoch` so the witness
+    /// Grants epoch-bound [`Clearance<Action, JunctionMatchInfo>`] locked to `epoch` so the witness
     /// cannot be replayed against a different turn's decision.
     #[inline]
     #[must_use]
     pub fn mint_action_clearance_at(
         &self,
-        policy: &SeamPolicy,
+        policy: &JunctionPolicy,
         epoch: LogicalEpoch,
-    ) -> Option<Clearance<Action, SeamMatchInfo>> {
+    ) -> Option<Clearance<Action, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_action_with_report(&report, Some(epoch))
     }
 
-    /// Grants persistent [`Clearance<Commit, SeamMatchInfo>`] ONLY when `policy` clears
+    /// Grants persistent [`Clearance<Commit, JunctionMatchInfo>`] ONLY when `policy` clears
     /// `combined_tags`, `UNTRUSTED_IN` and `EPHEMERAL` are absent, and no egress conflict exists.
     #[inline]
     #[must_use]
     pub fn mint_commit_clearance(
         &self,
-        policy: &SeamPolicy,
-    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+        policy: &JunctionPolicy,
+    ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_commit_with_report(&report, None)
     }
 
-    /// Grants epoch-bound persistent [`Clearance<Commit, SeamMatchInfo>`] locked to `epoch`.
+    /// Grants epoch-bound persistent [`Clearance<Commit, JunctionMatchInfo>`] locked to `epoch`.
     #[inline]
     #[must_use]
     pub fn mint_commit_clearance_at(
         &self,
-        policy: &SeamPolicy,
+        policy: &JunctionPolicy,
         epoch: LogicalEpoch,
-    ) -> Option<Clearance<Commit, SeamMatchInfo>> {
+    ) -> Option<Clearance<Commit, JunctionMatchInfo>> {
         let report = policy.eval(self.info.combined_tags);
         self.mint_commit_with_report(&report, Some(epoch))
     }
 }
 
-impl SeamLink<BridgedLink> {
-    /// Promotes a bridged `Actual x Predicted` link to [`SeamLink<VerifiedLink>`] upon positive
+impl JunctionLink<ProvisionalLink> {
+    /// Promotes a bridged `Actual x Predicted` link to [`JunctionLink<VerifiedLink>`] upon positive
     /// external corroboration (`corroboration_q7 > 0`) and clean clause evaluation.
     ///
     /// Preserves all confinement tags (`UNTRUSTED_IN`, `LOCAL_ONLY`, `EPHEMERAL`) so downstream
@@ -838,8 +843,8 @@ impl SeamLink<BridgedLink> {
     pub const fn verify(
         self,
         corroboration_q7: u8,
-        policy: &SeamPolicy,
-    ) -> Option<SeamLink<VerifiedLink>> {
+        policy: &JunctionPolicy,
+    ) -> Option<JunctionLink<VerifiedLink>> {
         if corroboration_q7 == 0 || policy.is_vetoed(self.info.combined_tags) {
             return None;
         }
@@ -850,12 +855,12 @@ impl SeamLink<BridgedLink> {
         };
         let mut info = self.info;
         info.link_energy_q7 = clamp_energy_q7(eff_energy);
-        Some(SeamLink::from_info(info))
+        Some(JunctionLink::from_info(info))
     }
 }
 
-impl SeamLink<LatentEcho> {
-    /// Synthesizes a refined [`CutFace<Predicted>`] concentrated strictly on `overlap_mask`,
+impl JunctionLink<SyntheticPair> {
+    /// Synthesizes a refined [`ChannelFace<Predicted>`] concentrated strictly on `overlap_mask`,
     /// bounded by `budget` and `-1 LSB` decay. Never escalates to `Actual` or grants clearances.
     #[inline]
     #[must_use]
@@ -863,7 +868,7 @@ impl SeamLink<LatentEcho> {
         &self,
         budget: &mut StepBudget,
         decay_shift: u8,
-    ) -> Option<CutFace<Predicted>> {
+    ) -> Option<ChannelFace<Predicted>> {
         if !budget.try_consume() {
             return None;
         }
@@ -871,14 +876,14 @@ impl SeamLink<LatentEcho> {
         if next_energy == 0 {
             return None;
         }
-        let Some(shape) = CutShape::new(self.info.overlap_mask, 0, MIN_OVERLAP_BITS) else {
+        let Some(shape) = ChannelMaskSpec::new(self.info.overlap_mask, 0, MIN_OVERLAP_BITS) else {
             return None;
         };
         let (policy_tag, restrict_mask) =
             confine_predicted(self.info.combined_tags, self.info.combined_restrict);
         let both_timeless = (self.info.match_flags
-            & (SEAM_MATCH_FLAG_TIMELESS_LEFT | SEAM_MATCH_FLAG_TIMELESS_RIGHT))
-            == (SEAM_MATCH_FLAG_TIMELESS_LEFT | SEAM_MATCH_FLAG_TIMELESS_RIGHT);
+            & (JUNCTION_MATCH_FLAG_TIMELESS_LEFT | JUNCTION_MATCH_FLAG_TIMELESS_RIGHT))
+            == (JUNCTION_MATCH_FLAG_TIMELESS_LEFT | JUNCTION_MATCH_FLAG_TIMELESS_RIGHT);
         let temporal_kind = if both_timeless {
             TEMPORAL_KIND_TIMELESS
         } else {
@@ -903,10 +908,10 @@ impl SeamLink<LatentEcho> {
                 ^ self.info.overlap_mask;
             SYNTH_DOMAIN_BIT | SYNTH_CHANNEL_HIGHER_ORDER_BIT | (mixed & SYNTH_CHANNEL_HASH_MASK)
         };
-        Some(CutFace {
-            raw: CutFaceRaw {
+        Some(ChannelFace {
+            raw: ChannelFaceRaw {
                 channel_id: synth_channel_id,
-                polarity: SEAM_POLARITY_PREDICTED,
+                polarity: JUNCTION_POLARITY_PREDICTED,
                 depth: self.info.max_depth.saturating_add(1),
                 shape,
                 policy_tag,
@@ -922,11 +927,11 @@ impl SeamLink<LatentEcho> {
 
 #[inline(always)]
 const fn build_match_info(
-    a: &CutFaceRaw,
-    b: &CutFaceRaw,
+    a: &ChannelFaceRaw,
+    b: &ChannelFaceRaw,
     overlap_mask: u16,
     combined_tags: PolicyTag,
-) -> SeamMatchInfo {
+) -> JunctionMatchInfo {
     let combined_restrict = propagate_upward(a.restrict_mask, b.restrict_mask);
     let link_energy_q7 = if a.energy_q7 < b.energy_q7 {
         a.energy_q7
@@ -938,12 +943,12 @@ const fn build_match_info(
     let b_timeless = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
     let mut match_flags = 0u8;
     if a_timeless {
-        match_flags |= SEAM_MATCH_FLAG_TIMELESS_LEFT;
+        match_flags |= JUNCTION_MATCH_FLAG_TIMELESS_LEFT;
     }
     if b_timeless {
-        match_flags |= SEAM_MATCH_FLAG_TIMELESS_RIGHT;
+        match_flags |= JUNCTION_MATCH_FLAG_TIMELESS_RIGHT;
     }
-    SeamMatchInfo {
+    JunctionMatchInfo {
         left_channel: a.channel_id,
         right_channel: b.channel_id,
         overlap_mask,
@@ -959,10 +964,10 @@ const fn build_match_info(
 
 #[inline(always)]
 const fn match_raw_pair(
-    a: &CutFaceRaw,
-    b: &CutFaceRaw,
-    policy: &SeamPolicy,
-) -> Option<SeamMatchInfo> {
+    a: &ChannelFaceRaw,
+    b: &ChannelFaceRaw,
+    policy: &JunctionPolicy,
+) -> Option<JunctionMatchInfo> {
     if a.channel_id == b.channel_id || a.energy_q7 == 0 || b.energy_q7 == 0 {
         return None;
     }
@@ -976,45 +981,45 @@ const fn match_raw_pair(
     Some(build_match_info(a, b, overlap_mask, combined_tags))
 }
 
-/// Evaluates an `Actual x Actual` pair under `policy`, yielding [`SeamLink<VerifiedLink>`].
+/// Evaluates an `Actual x Actual` pair under `policy`, yielding [`JunctionLink<VerifiedLink>`].
 #[inline]
 #[must_use]
 pub const fn match_verified(
-    a: &CutFace<Actual>,
-    b: &CutFace<Actual>,
-    policy: &SeamPolicy,
-) -> Option<SeamLink<VerifiedLink>> {
+    a: &ChannelFace<Actual>,
+    b: &ChannelFace<Actual>,
+    policy: &JunctionPolicy,
+) -> Option<JunctionLink<VerifiedLink>> {
     match match_raw_pair(&a.raw, &b.raw, policy) {
-        Some(info) => Some(SeamLink::from_info(info)),
+        Some(info) => Some(JunctionLink::from_info(info)),
         None => None,
     }
 }
 
-/// Evaluates an `Actual x Predicted` pair under `policy`, yielding [`SeamLink<BridgedLink>`].
+/// Evaluates an `Actual x Predicted` pair under `policy`, yielding [`JunctionLink<ProvisionalLink>`].
 #[inline]
 #[must_use]
-pub const fn match_bridged(
-    a: &CutFace<Actual>,
-    p: &CutFace<Predicted>,
-    policy: &SeamPolicy,
-) -> Option<SeamLink<BridgedLink>> {
+pub const fn match_provisional(
+    a: &ChannelFace<Actual>,
+    p: &ChannelFace<Predicted>,
+    policy: &JunctionPolicy,
+) -> Option<JunctionLink<ProvisionalLink>> {
     match match_raw_pair(&a.raw, &p.raw, policy) {
-        Some(info) => Some(SeamLink::from_info(info)),
+        Some(info) => Some(JunctionLink::from_info(info)),
         None => None,
     }
 }
 
 /// Evaluates an `Actual x Predicted` pair using a decayed external energy cap (`effective_p_q7`)
-/// from a retention vessel so the resulting [`SeamMatchInfo::link_energy_q7`] reflects the live
+/// from a retention vessel so the resulting [`JunctionMatchInfo::link_energy_q7`] reflects the live
 /// decayed level rather than the initial `Predicted` cut energy.
 #[inline]
 #[must_use]
-pub const fn match_bridged_with_energy(
-    a: &CutFace<Actual>,
-    p: &CutFace<Predicted>,
+pub const fn match_provisional_with_energy(
+    a: &ChannelFace<Actual>,
+    p: &ChannelFace<Predicted>,
     effective_p_q7: u8,
-    policy: &SeamPolicy,
-) -> Option<SeamLink<BridgedLink>> {
+    policy: &JunctionPolicy,
+) -> Option<JunctionLink<ProvisionalLink>> {
     let capped_p = clamp_energy_q7(effective_p_q7);
     if capped_p == 0 {
         return None;
@@ -1024,21 +1029,21 @@ pub const fn match_bridged_with_energy(
         p_eff.energy_q7 = capped_p;
     }
     match match_raw_pair(&a.raw, &p_eff, policy) {
-        Some(info) => Some(SeamLink::from_info(info)),
+        Some(info) => Some(JunctionLink::from_info(info)),
         None => None,
     }
 }
 
-/// Evaluates a `Predicted x Predicted` pair under `policy`, yielding [`SeamLink<LatentEcho>`].
+/// Evaluates a `Predicted x Predicted` pair under `policy`, yielding [`JunctionLink<SyntheticPair>`].
 #[inline]
 #[must_use]
-pub const fn match_latent_echo(
-    p1: &CutFace<Predicted>,
-    p2: &CutFace<Predicted>,
-    policy: &SeamPolicy,
-) -> Option<SeamLink<LatentEcho>> {
+pub const fn match_synthetic_pair(
+    p1: &ChannelFace<Predicted>,
+    p2: &ChannelFace<Predicted>,
+    policy: &JunctionPolicy,
+) -> Option<JunctionLink<SyntheticPair>> {
     match match_raw_pair(&p1.raw, &p2.raw, policy) {
-        Some(info) => Some(SeamLink::from_info(info)),
+        Some(info) => Some(JunctionLink::from_info(info)),
         None => None,
     }
 }
@@ -1047,32 +1052,32 @@ pub const fn match_latent_echo(
 // 3. Stack-Allocated Ephemeral Cut Pool & Single-Pass Resolution
 // ===================================================================
 
-/// Fixed-capacity stack pool of ephemeral [`CutFaceRaw`] descriptors (`0 alloc`).
+/// Fixed-capacity stack pool of ephemeral [`ChannelFaceRaw`] descriptors (`0 alloc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CutPool {
+pub struct ChannelPool {
     /// Stored raw descriptors (`0..len` are populated).
-    pub entries: [CutFaceRaw; MAX_SEAMS],
-    /// Number of populated entries (`0..=MAX_SEAMS`).
+    pub entries: [ChannelFaceRaw; MAX_JUNCTIONS],
+    /// Number of populated entries (`0..=MAX_JUNCTIONS`).
     pub len: u8,
 }
 
-impl CutPool {
-    /// Returns an empty stack [`CutPool`].
+impl ChannelPool {
+    /// Returns an empty stack [`ChannelPool`].
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            entries: [CutFaceRaw::empty(); MAX_SEAMS],
+            entries: [ChannelFaceRaw::empty(); MAX_JUNCTIONS],
             len: 0,
         }
     }
 
-    /// Appends one validated [`CutFaceRaw`] if capacity permits, returning `true` on success.
+    /// Appends one validated [`ChannelFaceRaw`] if capacity permits, returning `true` on success.
     #[inline(always)]
     #[must_use]
-    pub const fn push(&mut self, face: CutFaceRaw) -> bool {
+    pub const fn push(&mut self, face: ChannelFaceRaw) -> bool {
         let idx = self.len as usize;
-        if idx >= MAX_SEAMS || !face.is_valid() {
+        if idx >= MAX_JUNCTIONS || !face.is_valid() {
             return false;
         }
         self.entries[idx] = face;
@@ -1122,7 +1127,7 @@ const fn channel_port_bit(channel_id: u16) -> u16 {
 }
 
 #[inline(always)]
-const fn is_better_link(cand: &SeamMatchInfo, cur: &SeamMatchInfo) -> bool {
+const fn is_better_link(cand: &JunctionMatchInfo, cur: &JunctionMatchInfo) -> bool {
     cand.link_energy_q7 > cur.link_energy_q7
         || (cand.link_energy_q7 == cur.link_energy_q7 && cand.overlap_bits > cur.overlap_bits)
 }
@@ -1130,7 +1135,7 @@ const fn is_better_link(cand: &SeamMatchInfo, cur: &SeamMatchInfo) -> bool {
 /// Optional step-level policy context supplied by `step_kernel` so seam resolution rejects
 /// topology-clause, turn-taint, and egress violations BEFORE boosting lane scores or minting
 /// primary clearances.
-pub(crate) struct SeamStepContext<'a> {
+pub(crate) struct JunctionStepContext<'a> {
     pub topology: &'a SpaceTopology,
     pub clauses: ActiveClauseMasks,
     pub eff_tags: &'a [PolicyTag; MAX_PORTS],
@@ -1141,21 +1146,21 @@ pub(crate) struct SeamStepContext<'a> {
     pub step_epoch: LogicalEpoch,
 }
 
-/// Summary of single-pass pairwise seam resolution over a [`CutPool`].
+/// Summary of single-pass pairwise seam resolution over a [`ChannelPool`].
 ///
 /// Retains live affine [`Clearance`] witnesses (neither `Copy` nor `Clone`), the strongest
-/// synthesized [`CutFace<Predicted>`] descriptor, per-port verified seam support energies for
+/// synthesized [`ChannelFace<Predicted>`] descriptor, per-port verified seam support energies for
 /// Stage-5 lane selection, and non-veto [`CrossKindTension`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct SeamResolution {
+pub struct JunctionResolution {
     /// Total resolved links across all three modes.
     pub link_count: u8,
     /// Count of `Actual x Actual` verified links.
     pub verified_count: u8,
     /// Count of `Actual x Predicted` bridged links.
-    pub bridged_count: u8,
+    pub provisional_count: u8,
     /// Count of `Predicted x Predicted` latent echoes.
-    pub echo_count: u8,
+    pub synthetic_count: u8,
     /// Count of candidate pairs vetoed by tag, topology, or egress clauses.
     pub vetoed_pairs: u8,
     /// Count of `VerifiedLink` entries that legally granted `Action` clearance.
@@ -1163,27 +1168,27 @@ pub struct SeamResolution {
     /// Count of `VerifiedLink` entries that legally granted `Commit` clearance.
     pub commit_clearances: u8,
     /// Strongest live `Action` clearance witness minted during this step.
-    pub primary_action_clearance: Option<Clearance<Action, SeamMatchInfo>>,
+    pub primary_action_clearance: Option<Clearance<Action, JunctionMatchInfo>>,
     /// Strongest live `Commit` clearance witness minted during this step.
-    pub primary_commit_clearance: Option<Clearance<Commit, SeamMatchInfo>>,
-    /// Strongest refined `Predicted` cut synthesized from a `LatentEcho` pair.
-    pub top_synthesized: Option<CutFace<Predicted>>,
+    pub primary_commit_clearance: Option<Clearance<Commit, JunctionMatchInfo>>,
+    /// Strongest refined `Predicted` cut synthesized from a `SyntheticPair` pair.
+    pub top_synthesized: Option<ChannelFace<Predicted>>,
     /// Per-port maximum verified `Action`-authorized seam energy in Q0.7 (`0..=127`).
     pub port_verified_energy_q7: [u8; MAX_PORTS],
     /// Non-veto cross-kind / inter-timeless tension observed during seam resolution.
     pub cross_kind_tension: CrossKindTension,
 }
 
-impl SeamResolution {
-    /// Returns an empty zero-link [`SeamResolution`].
+impl JunctionResolution {
+    /// Returns an empty zero-link [`JunctionResolution`].
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             link_count: 0,
             verified_count: 0,
-            bridged_count: 0,
-            echo_count: 0,
+            provisional_count: 0,
+            synthetic_count: 0,
             vetoed_pairs: 0,
             action_clearances: 0,
             commit_clearances: 0,
@@ -1196,51 +1201,51 @@ impl SeamResolution {
     }
 }
 
-/// Single-pass pairwise resolution across all [`CutFaceRaw`] descriptors in `pool` (`0 alloc`,
+/// Single-pass pairwise resolution across all [`ChannelFaceRaw`] descriptors in `pool` (`0 alloc`,
 /// `0 float`).
 ///
 /// Enforces policy clauses on every pair in a single overlap/veto pass, counts `VerifiedLink` /
-/// `BridgedLink` / `LatentEcho`, retains live `Action` / `Commit` [`Clearance`] witnesses and
+/// `ProvisionalLink` / `SyntheticPair`, retains live `Action` / `Commit` [`Clearance`] witnesses and
 /// per-port verified seam support energies, preserves the strongest synthesized `Predicted` echo,
 /// and detects non-veto `TemporalTimeless` / `InterTimeless` mismatches strictly when actual
 /// non-alignment occurs.
 #[inline]
 #[must_use]
-pub fn resolve_seams(
-    pool: &CutPool,
-    policy: &SeamPolicy,
+pub fn resolve_junctions(
+    pool: &ChannelPool,
+    policy: &JunctionPolicy,
     budget: &mut StepBudget,
     decay_shift: u8,
-) -> SeamResolution {
-    resolve_seams_inner(pool, policy, None, budget, decay_shift)
+) -> JunctionResolution {
+    resolve_junctions_inner(pool, policy, None, budget, decay_shift)
 }
 
 #[inline]
 #[must_use]
-pub(crate) fn resolve_seams_in_step(
-    pool: &CutPool,
-    policy: &SeamPolicy,
-    step_ctx: &SeamStepContext<'_>,
+pub(crate) fn resolve_junctions_in_step(
+    pool: &ChannelPool,
+    policy: &JunctionPolicy,
+    step_ctx: &JunctionStepContext<'_>,
     budget: &mut StepBudget,
     decay_shift: u8,
-) -> SeamResolution {
-    resolve_seams_inner(pool, policy, Some(step_ctx), budget, decay_shift)
+) -> JunctionResolution {
+    resolve_junctions_inner(pool, policy, Some(step_ctx), budget, decay_shift)
 }
 
 #[inline(never)]
-fn resolve_seams_inner(
-    pool: &CutPool,
-    policy: &SeamPolicy,
-    step_ctx: Option<&SeamStepContext<'_>>,
+fn resolve_junctions_inner(
+    pool: &ChannelPool,
+    policy: &JunctionPolicy,
+    step_ctx: Option<&JunctionStepContext<'_>>,
     budget: &mut StepBudget,
     decay_shift: u8,
-) -> SeamResolution {
-    let mut res = SeamResolution::empty();
-    let count = (pool.len as usize).min(MAX_SEAMS);
+) -> JunctionResolution {
+    let mut res = JunctionResolution::empty();
+    let count = (pool.len as usize).min(MAX_JUNCTIONS);
 
     // Pre-pass: record valid entries, `Temporal` entries, and `Timeless` entries co-projecting
     // onto at least one `Temporal` cut in this step. Internal `step_kernel` pools are already
-    // validated on insertion by `CutPool::push`; public `resolve_seams` re-validates fail-closed.
+    // validated on insertion by `ChannelPool::push`; public `resolve_junctions` re-validates fail-closed.
     let mut valid_entry_mask = 0u32;
     let mut has_temporal_cut = false;
     let mut temporal_entry_mask = 0u32;
@@ -1303,12 +1308,12 @@ fn resolve_seams_inner(
             if a.channel_id != b.channel_id {
                 let a_tl = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
                 let b_tl = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
-                let a_act = a.polarity == SEAM_POLARITY_ACTUAL;
-                let b_act = b.polarity == SEAM_POLARITY_ACTUAL;
+                let a_act = a.polarity == JUNCTION_POLARITY_ACTUAL;
+                let b_act = b.polarity == JUNCTION_POLARITY_ACTUAL;
                 let a_disturbed =
-                    (a.shape.channel_mask & (IMPRINT_EXTERIOR | IMPRINT_CONFLICT)) != 0;
+                    (a.shape.channel_mask & (CHANNEL_BIT_EXTERIOR | CHANNEL_BIT_CONFLICT)) != 0;
                 let b_disturbed =
-                    (b.shape.channel_mask & (IMPRINT_EXTERIOR | IMPRINT_CONFLICT)) != 0;
+                    (b.shape.channel_mask & (CHANNEL_BIT_EXTERIOR | CHANNEL_BIT_CONFLICT)) != 0;
                 let pair_ports = channel_port_bit(a.channel_id) | channel_port_bit(b.channel_id);
                 let pair_energy = if a.energy_q7 < b.energy_q7 {
                     a.energy_q7
@@ -1356,7 +1361,7 @@ fn resolve_seams_inner(
                         let allow_commit = step_ctx.is_none_or(|ctx| !ctx.turn_blocks_commit);
                         if a_act && b_act {
                             res.verified_count = res.verified_count.saturating_add(1);
-                            let link = SeamLink::<VerifiedLink>::from_info(info);
+                            let link = JunctionLink::<VerifiedLink>::from_info(info);
                             if let Some(act_c) = link.mint_action_with_report(&report, step_epoch) {
                                 res.action_clearances = res.action_clearances.saturating_add(1);
                                 let ld = a.channel_id as usize;
@@ -1393,10 +1398,10 @@ fn resolve_seams_inner(
                                 }
                             }
                         } else if a_act || b_act {
-                            res.bridged_count = res.bridged_count.saturating_add(1);
+                            res.provisional_count = res.provisional_count.saturating_add(1);
                         } else {
-                            res.echo_count = res.echo_count.saturating_add(1);
-                            let echo = SeamLink::<LatentEcho>::from_info(info);
+                            res.synthetic_count = res.synthetic_count.saturating_add(1);
+                            let echo = JunctionLink::<SyntheticPair>::from_info(info);
                             if let Some(synth) = echo.synthesize_predicted(budget, decay_shift) {
                                 let replace = match res.top_synthesized {
                                     None => true,
@@ -1476,33 +1481,34 @@ fn resolve_seams_inner(
 }
 
 const _: () = {
-    assert!(size_of::<CutShape>() == POD_SIZE_CUT_SHAPE);
-    assert!(size_of::<CutFaceRaw>() == POD_SIZE_CUT_FACE_RAW);
-    assert!(size_of::<CutFace<Actual>>() == POD_SIZE_CUT_FACE_RAW);
-    assert!(size_of::<CutFace<Predicted>>() == POD_SIZE_CUT_FACE_RAW);
-    assert!(size_of::<SeamPolicy>() == POD_SIZE_SEAM_POLICY);
-    assert!(size_of::<SeamMatchInfo>() == POD_SIZE_SEAM_MATCH_INFO);
-    assert!(size_of::<SeamLink<VerifiedLink>>() == POD_SIZE_SEAM_MATCH_INFO);
+    assert!(size_of::<ChannelMaskSpec>() == POD_SIZE_CHANNEL_MASK_SPEC);
+    assert!(size_of::<ChannelFaceRaw>() == POD_SIZE_CHANNEL_FACE_RAW);
+    assert!(size_of::<ChannelFace<Actual>>() == POD_SIZE_CHANNEL_FACE_RAW);
+    assert!(size_of::<ChannelFace<Predicted>>() == POD_SIZE_CHANNEL_FACE_RAW);
+    assert!(size_of::<JunctionPolicy>() == POD_SIZE_JUNCTION_POLICY);
+    assert!(size_of::<JunctionMatchInfo>() == POD_SIZE_JUNCTION_MATCH_INFO);
+    assert!(size_of::<JunctionLink<VerifiedLink>>() == POD_SIZE_JUNCTION_MATCH_INFO);
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_liminal::{Indivisible, Lacuna, POLICY_TAG_SECRET};
+    use liminika_liminal::{Lacuna, POLICY_TAG_SECRET, Unclassified};
 
     #[test]
     fn egress_sink_cannot_be_projected_or_stamped_as_predicted() {
         let mut budget = StepBudget::new(4);
-        let shape = CutShape::new(0b0111, 0, MIN_OVERLAP_BITS).unwrap();
+        let shape = ChannelMaskSpec::new(0b0111, 0, MIN_OVERLAP_BITS).unwrap();
         let egress =
-            CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
+            ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0)
+                .unwrap();
         assert!(egress.abstract_upward(&mut budget, 1).is_none());
 
-        let observed = Indivisible::new(0b0111u16)
-            .imprint(Lacuna::Exterior)
+        let observed = Unclassified::new(0b0111u16)
+            .classify(Lacuna::Exterior)
             .unwrap();
         assert!(
-            CutFace::<Predicted>::from_observed_channels(
+            ChannelFace::<Predicted>::from_observed_channels(
                 observed,
                 2,
                 PolicyTag::new(POLICY_TAG_EGRESS_SINK),
@@ -1517,9 +1523,9 @@ mod tests {
 
     #[test]
     fn tcam_vetoes_triad_seam_pair() {
-        let policy = SeamPolicy::with_egress_triad();
-        let shape = CutShape::new(0b1111, 0, MIN_OVERLAP_BITS).unwrap();
-        let secret_untrusted = CutFace::actual(
+        let policy = JunctionPolicy::with_egress_triad();
+        let shape = ChannelMaskSpec::new(0b1111, 0, MIN_OVERLAP_BITS).unwrap();
+        let secret_untrusted = ChannelFace::actual(
             1,
             shape,
             PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
@@ -1529,15 +1535,16 @@ mod tests {
         )
         .unwrap();
         let egress =
-            CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0).unwrap();
+            ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 100, 0)
+                .unwrap();
         assert!(match_verified(&secret_untrusted, &egress, &policy).is_none());
     }
 
     #[test]
     fn predicted_from_raw_verified_roundtrips_and_rejects_tampered_inputs() {
         let mut budget = StepBudget::new(4);
-        let shape = CutShape::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
-        let seed = CutFace::actual(
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
+        let seed = ChannelFace::actual(
             7,
             shape,
             PolicyTag::new(POLICY_TAG_SECRET),
@@ -1547,46 +1554,46 @@ mod tests {
         )
         .unwrap();
         let pred = seed.abstract_upward(&mut budget, 2).unwrap();
-        let restored = CutFace::<Predicted>::from_raw_verified(pred.into_raw()).unwrap();
+        let restored = ChannelFace::<Predicted>::from_raw_verified(pred.into_raw()).unwrap();
         assert_eq!(restored, pred);
         assert!(restored.raw().policy_tag.has_any(POLICY_TAG_SECRET));
         assert!(restored.raw().policy_tag.has_any(POLICY_TAG_UNTRUSTED_IN));
 
         let mut bad = pred.into_raw();
-        bad.polarity = SEAM_POLARITY_ACTUAL;
-        assert!(CutFace::<Predicted>::from_raw_verified(bad).is_none());
+        bad.polarity = JUNCTION_POLARITY_ACTUAL;
+        assert!(ChannelFace::<Predicted>::from_raw_verified(bad).is_none());
 
         let mut bad_egress = pred.into_raw();
         bad_egress.policy_tag = bad_egress
             .policy_tag
             .union(PolicyTag::new(POLICY_TAG_EGRESS_SINK));
-        assert!(CutFace::<Predicted>::from_raw_verified(bad_egress).is_none());
+        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_egress).is_none());
 
         let mut bad_depth = pred.into_raw();
         bad_depth.depth = 0;
-        assert!(CutFace::<Predicted>::from_raw_verified(bad_depth).is_none());
+        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_depth).is_none());
 
         let mut bad_energy = pred.into_raw();
         bad_energy.energy_q7 = Q7_MAX + 1;
-        assert!(CutFace::<Predicted>::from_raw_verified(bad_energy).is_none());
+        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_energy).is_none());
 
         let mut bad_temporal = pred.into_raw();
         bad_temporal.temporal_kind = 2;
-        assert!(CutFace::<Predicted>::from_raw_verified(bad_temporal).is_none());
+        assert!(ChannelFace::<Predicted>::from_raw_verified(bad_temporal).is_none());
     }
 
     #[test]
     fn cut_face_raw_and_seam_match_info_layout_offsets_match_abi() {
         use core::mem::offset_of;
-        assert_eq!(offset_of!(CutFaceRaw, channel_id), 0);
-        assert_eq!(offset_of!(CutFaceRaw, shape), 4);
-        assert_eq!(offset_of!(CutFaceRaw, energy_q7), 14);
-        assert_eq!(offset_of!(CutFaceRaw, temporal_kind), 15);
-        assert_eq!(offset_of!(CutFaceRaw, source_sig), 16);
-        assert_eq!(offset_of!(SeamMatchInfo, left_channel), 0);
-        assert_eq!(offset_of!(SeamMatchInfo, right_channel), 2);
-        assert_eq!(offset_of!(SeamMatchInfo, link_energy_q7), 9);
-        assert_eq!(offset_of!(SeamMatchInfo, match_flags), 11);
-        assert_eq!(offset_of!(SeamMatchInfo, shared_sig), 12);
+        assert_eq!(offset_of!(ChannelFaceRaw, channel_id), 0);
+        assert_eq!(offset_of!(ChannelFaceRaw, shape), 4);
+        assert_eq!(offset_of!(ChannelFaceRaw, energy_q7), 14);
+        assert_eq!(offset_of!(ChannelFaceRaw, temporal_kind), 15);
+        assert_eq!(offset_of!(ChannelFaceRaw, source_sig), 16);
+        assert_eq!(offset_of!(JunctionMatchInfo, left_channel), 0);
+        assert_eq!(offset_of!(JunctionMatchInfo, right_channel), 2);
+        assert_eq!(offset_of!(JunctionMatchInfo, link_energy_q7), 9);
+        assert_eq!(offset_of!(JunctionMatchInfo, match_flags), 11);
+        assert_eq!(offset_of!(JunctionMatchInfo, shared_sig), 12);
     }
 }

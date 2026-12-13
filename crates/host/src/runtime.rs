@@ -11,15 +11,15 @@
 //! 2. **Flagless freeze & RAM/SSD parity**: identical pre-step absence catch-up path for both
 //!    LRU RAM hits and cold `.lmnkl` reloads, with cold-birth guards suppressing false
 //!    `ClockDrift` on first cut.
-//! 3. **Active state-bank driving**: updates `DormantSpaceState`'s `TraceBank` and `HorizonMap`
+//! 3. **Active state-bank driving**: updates `DormantSpaceState`'s `TraceBank` and `PendingMap`
 //!    (`tick_decay`, `probe_actual`, `top_synthesized` retention, `TraceBank::deposit`) in-step.
 //! 4. **Problem-triggered on-demand `Timeless` consultation**: snapshots `KernelState` (`20 B`)
-//!    before first cut, skips `CrossBoundaryLink` completely on `PULSE_FLAG_CALM_RETURN`, and on
+//!    before first cut, skips `CrossBoundaryLink` completely on `PULSE_FLAG_NOMINAL_RETURN`, and on
 //!    problem triggers consults non-unfolding targets without advancing their clocks before
 //!    re-executing cleanly from the saved `KernelState` (`local_epoch += 1` strictly once).
 //! 5. **Prior-epoch (`t - 1`) self-cognition & affine `Clearance<Commit>`**: projects self-excluded
 //!    `t - 1` telemetry into `PORT_ROLE_TOPOLOGY_VIEW` ports and requires moving an affine
-//!    `Clearance<Commit, SeamMatchInfo>` for structural topology mutations.
+//!    `Clearance<Commit, JunctionMatchInfo>` for structural topology mutations.
 //! 6. **Single read-only observation gateway ([`DomainWholeView`])**: all external inspection of
 //!    pulses, worldlines, telemetry snapshots, pager residency, clocks, physical axis headroom,
 //!    and write-only Mermaid diagrams routes strictly through [`DomainRuntime::whole_view`] or
@@ -28,17 +28,17 @@
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_core::{HorizonMap, TraceBank, TraceDeposit};
+use liminika_core::{PendingMap, TraceBank, TraceDeposit};
 use liminika_kernel::{
-    ContactLens, CrossKindTension, ImprintedCut, KernelDecision, KernelInput, KernelPolicy,
-    KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, SeamMatchInfo, SeamPolicy, StepBudget,
-    imprint_resident, step_kernel_validated, unmarked_resident,
+    ContactLens, CrossKindTension, JunctionMatchInfo, JunctionPolicy, KernelDecision, KernelInput,
+    KernelPolicy, KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, ProjectedChannel, StepBudget,
+    project_port_input, step_kernel_validated, unclassified_input,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR,
     Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
-    PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT,
-    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_OBSERVED,
+    PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
     Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_CLOCK_DRIFT, TemporalKind,
     TensionKind, pack_pulse_state, propagate_upward, restrict_blocks_egress,
@@ -46,9 +46,7 @@ use liminika_liminal::{
 
 use crate::atlas::{AtlasBlueprint, AtlasError, ExecutorSlotId, SpaceId, TopologyAtlas};
 use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
-use crate::clock::{
-    AbsenceClockMode, EvaporationUnitSec, HoldTicks, HostPhysicalClock, WallClockSec,
-};
+use crate::clock::{AbsenceClockMode, DecayUnitSec, HoldTicks, HostPhysicalClock, WallClockSec};
 use crate::domain_map::{
     MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible,
@@ -61,7 +59,7 @@ use crate::pager::{
     UnfoldedChildOutcome, count_matching_bands,
 };
 use crate::state_store::{
-    DormantSpaceState, HOST_HORIZON_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
+    DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
 };
 use crate::telemetry::HostTelemetrySource;
 use crate::whole_view::{DomainWholeView, WholeViewSources};
@@ -116,7 +114,7 @@ pub struct DomainStepOutcome {
     pub budget_remaining: u8,
     /// Current depth-0 monotonic relative physical-second epoch.
     pub physical_sec_epoch: u32,
-    /// Number of cross-turn [`liminika_core::HorizonMap`] matches on `focus_id`.
+    /// Number of cross-turn [`liminika_core::PendingMap`] matches on `focus_id`.
     pub horizon_matches: usize,
     /// `true` when `focus_id` deposited a new or refreshed entry into its `TraceBank`.
     pub trace_deposited: bool,
@@ -192,7 +190,7 @@ impl DomainRuntime {
         blueprint: &AtlasBlueprint,
         store: Box<dyn SpaceStateStore>,
         lru_capacity: usize,
-        default_evap: EvaporationUnitSec,
+        default_evap: DecayUnitSec,
         origin_unix_sec: WallClockSec,
     ) -> Result<Self, DomainRuntimeError> {
         let mut pager = PageManager::from_blueprint(blueprint, store, lru_capacity, default_evap)?;
@@ -268,7 +266,7 @@ impl DomainRuntime {
     }
 
     /// Executes one full domain turn rooted at `req.focus_id` with unified RAM/disk absence
-    /// catch-up, in-step `TraceBank`/`HorizonMap` execution, prior-epoch (`t - 1`) self-map
+    /// catch-up, in-step `TraceBank`/`PendingMap` execution, prior-epoch (`t - 1`) self-map
     /// injection, and problem-triggered on-demand `Timeless` cross-boundary consultation.
     ///
     /// # Errors
@@ -372,7 +370,7 @@ impl DomainRuntime {
     }
 
     /// Atomically replaces the active [`TopologyAtlas`] **only** after consuming an affine `Lv.1`
-    /// [`Clearance<Commit, SeamMatchInfo>`] by value.
+    /// [`Clearance<Commit, JunctionMatchInfo>`] by value.
     ///
     /// Flushes dirty persistent state, notifies `hook` of resident slot evictions, rebuilds
     /// `ObserverIndex` and `MapTelemetryIndex` for the new atlas, and re-seeds `Timeless` anchors.
@@ -382,9 +380,9 @@ impl DomainRuntime {
     /// fails.
     pub fn commit_topology_mutation(
         &mut self,
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        default_evap: EvaporationUnitSec,
+        default_evap: DecayUnitSec,
         hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
     ) -> Result<(), DomainRuntimeError> {
         self.pager
@@ -433,7 +431,7 @@ impl DomainRuntime {
         self.pager.resident_state(id)
     }
 
-    /// Non-mutating preview of `id`'s surviving `TraceBank` and `HorizonMap` after applying the
+    /// Non-mutating preview of `id`'s surviving `TraceBank` and `PendingMap` after applying the
     /// exact absence catch-up and active-turn evaporation ticks that `step_domain` will execute at
     /// `now_unix_sec`.
     ///
@@ -445,7 +443,7 @@ impl DomainRuntime {
         &self,
         id: SpaceId,
         now_unix_sec: WallClockSec,
-    ) -> Option<(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)> {
+    ) -> Option<(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)> {
         let persisted_fallback;
         let res = match self.pager.resident_state(id) {
             Some(r) => r,
@@ -457,7 +455,7 @@ impl DomainRuntime {
         let node = self.pager.atlas().node(id)?;
         let cold = self.pager.cold_spec(id)?;
         let mut trace_bank = res.trace_bank;
-        let mut horizon_map = res.horizon_map;
+        let mut pending_map = res.pending_map;
         if node.temporal_kind == TemporalKind::Temporal
             && res.meta.logical_epoch_id != LogicalEpoch::ZERO
         {
@@ -496,11 +494,11 @@ impl DomainRuntime {
             };
             let total_ticks = absence_ticks.saturating_add(1);
             for _ in 0..total_ticks {
-                let _ = trace_bank.evaporate_all(cold.resonance.decay_shift);
-                let _ = horizon_map.tick_decay(cold.resonance.decay_shift);
+                let _ = trace_bank.decay_all(cold.residual.decay_shift);
+                let _ = pending_map.tick_decay(cold.residual.decay_shift);
             }
         }
-        Some((trace_bank, horizon_map))
+        Some((trace_bank, pending_map))
     }
 
     /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
@@ -791,8 +789,8 @@ impl DomainRuntime {
                     cold.absence_mode,
                     ctx.now_unix_sec,
                     absent_parent_delta,
-                    cold.resonance.decay_shift,
-                    cold.resonance.floor_q7,
+                    cold.residual.decay_shift,
+                    cold.residual.floor_q7,
                 )
         };
 
@@ -850,9 +848,9 @@ impl DomainRuntime {
 
         let policy = KernelPolicy {
             bound_spec: cold.bound_specs[bn_idx],
-            resonance: cold.resonance,
+            residual: cold.residual,
             contact_lens: ContactLens::open(ctx.query_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
 
@@ -867,7 +865,7 @@ impl DomainRuntime {
         );
 
         let mut timeless_links_consulted = 0usize;
-        let is_calm = (decision.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0;
+        let is_calm = (decision.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
         let problem_triggered = !decision.pulse.is_fault()
             && ((!is_calm
                 && ((decision.pulse.pulse_flags
@@ -949,27 +947,27 @@ impl DomainRuntime {
         if node.temporal_kind == TemporalKind::Temporal && !decision.pulse.is_fault() {
             decision.pulse.headroom_q7 = decision.pulse.headroom_q7.min(summary.min_headroom_q7);
             decision.pulse.deficit_q7 = decision.pulse.deficit_q7.max(summary.max_deficit_q7);
-            if summary.has_wall_or_fault() {
-                decision.pulse.pulse_flags |= liminika_liminal::PULSE_FLAG_BOUND_WALL;
-                decision.pulse.pulse_flags &= !PULSE_FLAG_CALM_RETURN;
-                decision.early_calm_return = false;
+            if summary.has_ceiling_or_fault() {
+                decision.pulse.pulse_flags |= liminika_liminal::PULSE_FLAG_BOUND_CEILING;
+                decision.pulse.pulse_flags &= !PULSE_FLAG_NOMINAL_RETURN;
+                decision.early_nominal_return = false;
                 if decision.pulse.trigger_code == liminika_liminal::PULSE_TRIGGER_NONE {
                     decision.pulse.trigger_code = liminika_liminal::PULSE_TRIGGER_BOUND_CONTRACTED;
                 }
             }
         }
 
-        // Drive TraceBank & HorizonMap on concrete Temporal spaces.
+        // Drive TraceBank & PendingMap on concrete Temporal spaces.
         let mut horizon_matches = 0usize;
         let mut trace_deposited = false;
         if node.temporal_kind == TemporalKind::Temporal {
             let state = self.pager.resident_state_mut(res_idx);
-            let _ = state.trace_bank.evaporate_all(cold.resonance.decay_shift);
-            let _ = state.horizon_map.tick_decay(cold.resonance.decay_shift);
+            let _ = state.trace_bank.decay_all(cold.residual.decay_shift);
+            let _ = state.pending_map.tick_decay(cold.residual.decay_shift);
 
             // Probe retained Predicted hypotheses against observed concrete Interior ports via
             // canonical Lv.1 contact imprinting (zero hand-crafted channel masks).
-            if !state.horizon_map.is_empty() {
+            if !state.pending_map.is_empty() {
                 let active_mask = live_input.scope.active_mask();
                 let mut probe_budget = StepBudget::new(MAX_PORTS as u8);
                 let mut scan = active_mask;
@@ -985,12 +983,12 @@ impl DomainRuntime {
                     }
                     let obs = live_input.observations[p];
                     if matches!(obs.lacuna(), Lacuna::Interior) {
-                        let res = unmarked_resident(p as u16, pspec, obs);
-                        if let Some(ImprintedCut::Actual(actual_face)) =
-                            imprint_resident(&policy.contact_lens, &res, &mut probe_budget)
+                        let res = unclassified_input(p as u16, pspec, obs);
+                        if let Some(ProjectedChannel::Actual(actual_face)) =
+                            project_port_input(&policy.contact_lens, &res, &mut probe_budget)
                             && state
-                                .horizon_map
-                                .probe_actual(&actual_face, &policy.seam_policy)
+                                .pending_map
+                                .probe_actual(&actual_face, &policy.junction_policy)
                                 .is_some()
                         {
                             horizon_matches += 1;
@@ -999,9 +997,9 @@ impl DomainRuntime {
                 }
             }
 
-            if let Some(synth) = decision.seams.top_synthesized {
+            if let Some(synth) = decision.junctions.top_synthesized {
                 let _ = state
-                    .horizon_map
+                    .pending_map
                     .retain_predicted(synth, state.kernel_state.epoch_id);
             }
 
@@ -1042,8 +1040,8 @@ impl DomainRuntime {
                 && !decision.pulse.is_fault()
                 && (decision.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) == 0
             {
-                decision.pulse.pulse_flags &= !PULSE_FLAG_CALM_RETURN;
-                decision.early_calm_return = false;
+                decision.pulse.pulse_flags &= !PULSE_FLAG_NOMINAL_RETURN;
+                decision.early_nominal_return = false;
                 decision.pulse.pulse_flags |=
                     PULSE_FLAG_CLOCK_DRIFT | PULSE_FLAG_CROSS_KIND_TENSION;
                 let drift_mag = absence_ticks
@@ -1061,7 +1059,7 @@ impl DomainRuntime {
                     decision.pulse.tension_kind = TENSION_KIND_CLOCK_DRIFT;
                     decision.pulse.tension_q7 = decision.pulse.tension_q7.max(drift_mag.max(1));
                     decision.pulse.tension_port_mask |= decision.pulse.source_port_mask;
-                    decision.seams.cross_kind_tension = CrossKindTension {
+                    decision.junctions.cross_kind_tension = CrossKindTension {
                         kind: TensionKind::ClockDrift,
                         magnitude_q7: decision.pulse.tension_q7,
                         port_mask: decision.pulse.tension_port_mask,

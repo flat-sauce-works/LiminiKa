@@ -100,9 +100,11 @@ pub const HASH_HEADER_NAMES: &[&str] = &[
 pub const CPP_FORMAT_EXTS: &[&str] = &["h", "hpp", "inl", "c", "cpp", "cc", "cxx"];
 
 /// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
-/// definition and `Lv.1` seam resolution gate only).
-pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] =
-    &["crates/liminal/src/axiom.rs", "crates/kernel/src/seam.rs"];
+/// definition and `Lv.1` junction resolution gate only).
+pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] = &[
+    "crates/liminal/src/axiom.rs",
+    "crates/kernel/src/junction.rs",
+];
 
 /// Pure mathematical lookup-table files allowed to construct numeric tables while strictly
 /// forbidding any `fn` definitions, floats, or `unsafe` blocks.
@@ -888,7 +890,7 @@ pub const MONITORED_ERROR_EXCLUSIONS: &[MonitoredErrorExclusion] = &[
     MonitoredErrorExclusion {
         enum_name: "AtlasError",
         variant_name: "UntrustedMutationClearance",
-        reason: "Defense-in-depth Lv.3 guard; Lv.1 SeamLink::mint_commit_with_report already \
+        reason: "Defense-in-depth Lv.3 guard; Lv.1 JunctionLink::mint_commit_with_report already \
                  forbids UNTRUSTED_IN and RESTRICT_EPHEMERAL before minting Commit clearance.",
     },
     MonitoredErrorExclusion {

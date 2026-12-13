@@ -5,19 +5,20 @@
 //! cleanly across unrelated physical, security, and multi-sensor control domains:
 //! - Scenario A: System control & secret isolation (3-Way Turn-Taint TCAM + EGRESS_SINK guard)
 //! - Scenario B: Physical resource telemetry & continuous decay (2-clock bound vs budget + modes)
-//! - Scenario C: Multi-sensor weak signal corroboration (LatentEcho -> BridgedLink -> Action clearance)
+//! - Scenario C: Multi-sensor weak signal corroboration (SyntheticPair -> ProvisionalLink -> Action clearance)
 
 use liminika_kernel::{
-    ContactLens, CutFace, CutShape, ImprintedCut, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED,
-    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    imprint_resident, match_bridged, match_latent_echo, step_kernel, unmarked_resident,
+    ChannelFace, ChannelMaskSpec, ContactLens, JunctionPolicy, KernelInput, KernelMode,
+    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
+    LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ProjectedChannel, ResidualPolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, match_provisional, match_synthetic_pair,
+    project_port_input, step_kernel, unclassified_input,
 };
 use liminika_liminal::{
-    Indivisible, Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
+    Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
     POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO, PolicyTag, PortObservation,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, Unclassified,
 };
 
 /// Scenario A: System control & secret isolation domain.
@@ -60,9 +61,9 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(28_000, 1_024, 3, 8, 32),
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
     let mut state = KernelState::new(4_096, 0);
@@ -93,22 +94,24 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     // 2. Live EGRESS_SINK downgrade attack: attempting to imprint port 2 under
     //    `LENS_FLAG_EXTERIOR_AS_PREDICTED` must keep it strictly `Actual` (never `Predicted`),
-    //    and direct `CutFace<Predicted>::from_observed_channels` / `abstract_upward` must reject
+    //    and direct `ChannelFace<Predicted>::from_observed_channels` / `abstract_upward` must reject
     //    it.
     let mut budget = StepBudget::new(4);
-    let egress_res = unmarked_resident(2, topo.ports[2], attack_in.observations[2]);
-    let imprinted = imprint_resident(&policy.contact_lens, &egress_res, &mut budget).unwrap();
+    let egress_res = unclassified_input(2, topo.ports[2], attack_in.observations[2]);
+    let imprinted = project_port_input(&policy.contact_lens, &egress_res, &mut budget).unwrap();
     match imprinted {
-        ImprintedCut::Actual(act) => {
+        ProjectedChannel::Actual(act) => {
             assert!(act.abstract_upward(&mut budget, 1).is_none());
         }
-        ImprintedCut::Predicted(_) => panic!("live EGRESS_SINK must never imprint as Predicted"),
+        ProjectedChannel::Predicted(_) => {
+            panic!("live EGRESS_SINK must never imprint as Predicted")
+        }
     }
-    let observed_channels = Indivisible::new(0b1111u16)
-        .imprint(Lacuna::Exterior)
+    let observed_channels = Unclassified::new(0b1111u16)
+        .classify(Lacuna::Exterior)
         .unwrap();
     assert!(
-        CutFace::<liminika_liminal::Predicted>::from_observed_channels(
+        ChannelFace::<liminika_liminal::Predicted>::from_observed_channels(
             observed_channels,
             2,
             PolicyTag::new(POLICY_TAG_EGRESS_SINK),
@@ -136,7 +139,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 /// Proves:
 /// - Pressure spike contracts `ResourceBound` headroom and blocks irreversible actions.
 /// - Chain `StepBudget` is independent per turn (never leaks stale exhaustion across turns).
-/// - `KernelMode::Strict` stays silent on residual echo, while `KernelMode::Echo` fires a finite
+/// - `KernelMode::Strict` stays silent on residual echo, while `KernelMode::Residual` fires a finite
 ///   consumptive tail and settles cleanly without self-oscillation.
 #[test]
 fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
@@ -156,13 +159,13 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 
     let strict_policy = KernelPolicy {
         bound_spec,
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 20, 0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 20, 0),
         contact_lens: base_lens,
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 3,
     };
     let echo_policy = KernelPolicy {
-        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 20, 0),
+        residual: ResidualPolicy::new(KernelMode::Residual, 2, 20, 0),
         ..strict_policy
     };
 
@@ -226,12 +229,12 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 /// Scenario C: Multi-sensor weak signal corroboration domain.
 ///
 /// Two unconfirmed `Predicted` anomaly sensors (thermal + vibration) refine into a common
-/// [`CutFace`] via `LatentEcho::synthesize_predicted`, bridge against an `Actual` calibrated
-/// reference anchor via `BridgedLink`, and after `verify()` obtain `Action` clearance while
+/// [`ChannelFace`] via `SyntheticPair::synthesize_predicted`, bridge against an `Actual` calibrated
+/// reference anchor via `ProvisionalLink`, and after `verify()` obtain `Action` clearance while
 /// `Commit` remains refused due to `UNTRUSTED_IN`.
 #[test]
 fn scenario_c_multi_sensor_weak_signal_corroboration() {
-    let policy = SeamPolicy::with_egress_triad();
+    let policy = JunctionPolicy::with_egress_triad();
     let mut budget = StepBudget::new(6);
     let shared_sig = 0x42_77_99_11u32;
 
@@ -255,28 +258,30 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     obs_vibration.deficit_q7 = 28;
     obs_vibration.locality_sig = 0x42_77_99_00; // bands 1, 2 & 3 match
 
-    let res_t = unmarked_resident(0, sensor_spec, obs_thermal);
-    let res_v = unmarked_resident(1, sensor_spec, obs_vibration);
+    let res_t = unclassified_input(0, sensor_spec, obs_thermal);
+    let res_v = unclassified_input(1, sensor_spec, obs_vibration);
 
-    let ImprintedCut::Predicted(pred_t) = imprint_resident(&lens, &res_t, &mut budget).unwrap()
+    let ProjectedChannel::Predicted(pred_t) =
+        project_port_input(&lens, &res_t, &mut budget).unwrap()
     else {
         panic!("expected Predicted thermal sensor cut");
     };
-    let ImprintedCut::Predicted(pred_v) = imprint_resident(&lens, &res_v, &mut budget).unwrap()
+    let ProjectedChannel::Predicted(pred_v) =
+        project_port_input(&lens, &res_v, &mut budget).unwrap()
     else {
         panic!("expected Predicted vibration sensor cut");
     };
 
-    // Step 1: Predicted x Predicted -> LatentEcho -> refined Predicted synthesis.
-    let echo = match_latent_echo(&pred_t, &pred_v, &policy).unwrap();
+    // Step 1: Predicted x Predicted -> SyntheticPair -> refined Predicted synthesis.
+    let echo = match_synthetic_pair(&pred_t, &pred_v, &policy).unwrap();
     assert!(echo.info().overlap_bits >= MIN_OVERLAP_BITS);
     let sharpened = echo.synthesize_predicted(&mut budget, 2).unwrap();
     assert!(sharpened.raw().shape.channel_mask == echo.info().overlap_mask);
 
     // Step 2: Calibrated Actual reference anchor (port 2) bridges against the refined Predicted descriptor.
-    let anchor = CutFace::actual(
+    let anchor = ChannelFace::actual(
         2,
-        CutShape::new(sharpened.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
+        ChannelMaskSpec::new(sharpened.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
         110,
@@ -284,11 +289,11 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     )
     .unwrap();
 
-    let bridged = match_bridged(&anchor, &sharpened, &policy).unwrap();
+    let bridged = match_provisional(&anchor, &sharpened, &policy).unwrap();
     // Corroboration 0 must fail closed.
     assert!(bridged.verify(0, &policy).is_none());
 
-    // Step 3: Positive corroboration promotes BridgedLink -> VerifiedLink.
+    // Step 3: Positive corroboration promotes ProvisionalLink -> VerifiedLink.
     let verified = bridged.verify(64, &policy).unwrap();
 
     // Action clearance succeeds (ephemeral alert/mitigation authorized)...

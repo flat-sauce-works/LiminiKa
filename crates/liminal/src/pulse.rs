@@ -10,7 +10,7 @@ use crate::axiom::{Lacuna, TensionKind};
 use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, MAX_LANES, NO_LANE_SELECTED, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
+    PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_OBSERVED, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
     PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_MAX,
     TENSION_KIND_NONE,
@@ -83,12 +83,12 @@ pub struct BoundaryPulse {
     pub conflict_q7: u8,
     /// Emitted consumptive residual energy in Q0.7 (`0..=127`, offset `42`).
     pub residual_q7: u8,
-    /// Count of `Actual x Actual` verified seam links (offset `43`).
+    /// Count of `Actual x Actual` verified junction links (offset `43`).
     pub verified_link_count: u8,
-    /// Count of `Actual x Predicted` bridged seam links (offset `44`).
-    pub bridged_link_count: u8,
-    /// Count of `Predicted x Predicted` latent echo couplings (offset `45`).
-    pub latent_echo_count: u8,
+    /// Count of `Actual x Predicted` provisional junction links (offset `44`).
+    pub provisional_link_count: u8,
+    /// Count of `Predicted x Predicted` synthetic pair couplings (offset `45`).
+    pub synthetic_pair_count: u8,
     /// Remaining discrete exploration budget units at step end (offset `46`).
     pub budget_remaining: u8,
     /// Effective output confidence in Q0.7 (`0..=128`, offset `47`).
@@ -139,8 +139,8 @@ impl BoundaryPulse {
             conflict_q7: 0,
             residual_q7: 0,
             verified_link_count: 0,
-            bridged_link_count: 0,
-            latent_echo_count: 0,
+            provisional_link_count: 0,
+            synthetic_pair_count: 0,
             budget_remaining: 0,
             confidence_q7: 0,
             tension_q7: 0,
@@ -170,11 +170,12 @@ impl BoundaryPulse {
         (self.state_code >> PULSE_STATE_CLEARANCE_SHIFT) & PULSE_STATE_LACUNA_MASK
     }
 
-    /// Returns `true` when this pulse is inert (unobserved, zero seam and residual force).
+    /// Returns `true` when this pulse is inert (unobserved, zero junction and residual force).
     #[inline(always)]
     #[must_use]
     pub const fn is_inert(&self) -> bool {
-        (self.pulse_flags & (PULSE_FLAG_OBSERVED | PULSE_FLAG_SEAM_ACTIVE | PULSE_FLAG_FAULT)) == 0
+        (self.pulse_flags & (PULSE_FLAG_OBSERVED | PULSE_FLAG_JUNCTION_ACTIVE | PULSE_FLAG_FAULT))
+            == 0
             && !self.lacuna().observed()
             && self.residual_q7 == 0
             && self.confidence_q7 == 0

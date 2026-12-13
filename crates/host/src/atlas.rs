@@ -7,7 +7,7 @@
 //! O(1) turn updates).
 //!
 //! Structural mutations require consuming a
-//! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::SeamMatchInfo`]`>`
+//! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::JunctionMatchInfo`]`>`
 //! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
-    PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SpaceTopology, TopologyError,
+    JunctionMatchInfo, PhysicalBoundSpec, ResidualPolicy, SpaceTopology, TopologyError,
     ValidatedTopology, ValidatedTopologyRef,
 };
 use liminika_liminal::{
     BoundaryPulse, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, Commit, Lacuna, MAX_POLICY_CLAUSES,
     MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
+    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN,
     PULSE_FLAG_POLICY_VETO, PolicyTag, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     TemporalKind, propagate_upward, restrict_blocks_egress,
 };
@@ -111,7 +111,7 @@ pub struct SpaceBlueprint {
     /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
     pub bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
     /// Residual trace operating mode (`Strict` vs `Echo`) and evaporation parameters.
-    pub resonance: ResonancePolicy,
+    pub residual: ResidualPolicy,
     /// Backing storage locator for `.lmnk` / `.lmnkl`.
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
@@ -379,7 +379,7 @@ impl TopologyAtlas {
     /// `Arc<TopologyAtlas>` fail-closed.
     ///
     /// Enforces:
-    /// 1. Every `SpaceTopology`, `PhysicalBoundSpec`, `ResonancePolicy`, and `PageLocator` validity.
+    /// 1. Every `SpaceTopology`, `PhysicalBoundSpec`, `ResidualPolicy`, and `PageLocator` validity.
     /// 2. Unique parent-port bindings and strict acyclicity (zero cycles).
     /// 3. Pre-unfold transitive taint audit rejecting static indirect leaks of `LOCAL_ONLY` or
     ///    `SECRET | UNTRUSTED_IN` into `EGRESS_SINK` lanes.
@@ -410,7 +410,7 @@ impl TopologyAtlas {
                 }
             };
             validated_topos.push(vtopo);
-            if !sp.resonance.is_valid()
+            if !sp.residual.is_valid()
                 || sp.bound_specs.iter().any(|b| !b.is_valid())
                 || sp.topology.is_timeless_domain() != (sp.temporal_kind == TemporalKind::Timeless)
             {
@@ -780,9 +780,9 @@ impl TopologyAtlas {
     }
 
     /// Atomically constructs a replacement immutable `Arc<TopologyAtlas>` **only** after consuming
-    /// a `Lv.1`-minted [`Clearance<Commit, SeamMatchInfo>`].
+    /// a `Lv.1`-minted [`Clearance<Commit, JunctionMatchInfo>`].
     ///
-    /// Because `Clearance::mint_verified` is strictly confined to `crates/kernel/src/seam.rs`, no
+    /// Because `Clearance::mint_verified` is strictly confined to `crates/kernel/src/junction.rs`, no
     /// untrusted (`UNTRUSTED_IN`) or ephemeral (`RESTRICT_EPHEMERAL`) proposal can ever acquire
     /// commit clearance to mutate the live topology graph.
     ///
@@ -790,7 +790,7 @@ impl TopologyAtlas {
     /// Returns [`AtlasError`] if the clearance carries unexpected taint or `next_blueprint` fails
     /// structural or static safety validation.
     pub fn commit_mutation(
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
     ) -> Result<Arc<Self>, AtlasError> {
         let info = clearance.into_inner();
@@ -1053,7 +1053,7 @@ impl TopologyAtlas {
                 None => "Dormant",
                 Some(p) if p.is_fault() => "Fault",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 => "Veto",
-                Some(p) if (p.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0 => "Calm",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 => "Calm",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0 => "Exterior",
                 Some(p) if matches!(p.lacuna(), Lacuna::Interior) => "Interior",
                 Some(_) => "Dormant",

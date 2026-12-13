@@ -29,7 +29,7 @@ Verified `v0.8.0` baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR
 | **Space Scaling (`1 -> 16 -> 256` spaces)** | `4,948 -> 4,948 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`532.2 KiB`); `1.005 ms` median cold load | `4,530 -> 4,530 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`945.2 KiB`); `1.354 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
 
 - **GPU VRAM note**: `4,948 MiB` / `4,530 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
-- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`83.60 ns/step`**, full dynamic path **`279.90 ns/step`**, `16x64` vector compose **`81.65 ns`**, `step_kernel -> compose_authorized` **`396.13 ns`**, `three_state_banks_step` **`59.74 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
+- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`83.60 ns/step`**, full dynamic path **`279.90 ns/step`**, `16x64` vector compose **`81.65 ns`**, `step_kernel -> scale_authorized` **`396.13 ns`**, `three_state_banks_step` **`59.74 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
 
 Full benchmark tables, honest diagnostic notes, metric definitions, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
 
@@ -60,8 +60,8 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 ```rust
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy,
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
@@ -79,9 +79,9 @@ topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
 let policy = KernelPolicy {
     bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-    resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+    residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
     contact_lens: ContactLens::open(0, 0),
-    seam_policy: SeamPolicy::with_egress_triad(),
+    junction_policy: JunctionPolicy::with_egress_triad(),
     step_budget_limit: 4,
 };
 let mut state = KernelState::new(8_192, 0);
@@ -92,7 +92,7 @@ input.observations[0].lacuna_code = Lacuna::Interior.code();
 input.observations[0].confidence_q7 = 100;
 
 let decision = step_kernel(&topo, &policy, &mut state, &input);
-assert!(decision.early_calm_return);
+assert!(decision.early_nominal_return);
 assert_eq!(decision.pulse.epoch_id.raw(), 1);
 ```
 
@@ -139,12 +139,12 @@ let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
 space composite_hub {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     sig_hint = 0x10203040
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-    port fact_port     { slot = 1 role = subspace restrict = immutable }
+    port fact_port     { slot = 1 role = subspace restrict = pinned }
     port egress_port   { slot = 2 role = subspace tags = egress_sink }
     port local_port    { slot = 3 role = subspace }
 
@@ -163,7 +163,7 @@ space composite_hub {
         restrict = local_only | no_egress
         state = "state/history_local.lmnkl"
         allow_bypass = true
-        evaporation_unit_sec = 600
+        decay_unit_sec = 600
     }
 }
 ```
@@ -194,9 +194,9 @@ LiminiKa uses a **3-tier, 11-crate workspace** separating the domain-agnostic co
 ```
 
 - **Safety, portability, & verification**: **10 of 11** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **8/11** crates carry zero external dependencies, **6/11** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes **`2/2`**, the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)) tracks 20 load-bearing invariants, and all **41** GitHub Actions references are pinned to full 40-character commit SHAs.
-- **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) calm early return, and 3-mode seam resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
+- **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) nominal early return, and 3-mode junction resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
 - **In-memory vs. disk separation**: `crates/host` exposes `DomainRuntime` as the single host execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway and `BrokerRecencyView` for borrow-free arbitration—over `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, visibility-partitioned `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` v2) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
-- **Two-layer LLM adapter & domain-agnostic projection**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates pure continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment, while `adapters/llm` separates `.lmnkc`-free `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` from clearance-gated `DeepRopeSteerer` (`compose_authorized`).
+- **Two-layer LLM adapter & domain-agnostic projection**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates pure continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment, while `adapters/llm` separates `.lmnkc`-free `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` from clearance-gated `DeepRopeSteerer` (`scale_authorized`).
 - **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **13** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
 
 ### Documentation Map

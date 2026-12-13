@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-Rust RoPE geometry descriptors and in-place phase steering kernels bridging
-//! `Lv.2 ComposedVector64` Q0.15 steering angles onto pre-RoPE query activations (`0` `unsafe`).
+//! `Lv.2 ScaledVector64` Q0.15 steering angles onto pre-RoPE query activations (`0` `unsafe`).
 
-use liminika_core::ComposedVector64;
+use liminika_core::ScaledVector64;
 
 /// Pairing convention for Rotary Position Embeddings (RoPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,7 +125,7 @@ pub fn apply_rope_phase_deltas_f32(
     }
 }
 
-/// Converts a `Lv.2 ComposedVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
+/// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad`.
 ///
 /// Returns an all-zero vector (length `num_q_heads`) when `composed` is zero or `max_rad` is
@@ -134,7 +134,7 @@ pub fn apply_rope_phase_deltas_f32(
 #[must_use]
 pub fn composed_vector_phase_deltas_rad(
     geom: RopeGeometry,
-    composed: &ComposedVector64,
+    composed: &ScaledVector64,
     max_rad: f32,
 ) -> Vec<f32> {
     let heads = geom.num_q_heads.min(64);
@@ -149,12 +149,12 @@ pub fn composed_vector_phase_deltas_rad(
     deltas
 }
 
-/// Converts a `Lv.2 ComposedVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
+/// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad` and applies them in-place onto `q_rot_inout`.
 pub fn apply_composed_vector_rope_steering(
     geom: RopeGeometry,
     q_rot_inout: &mut [f32],
-    composed: &ComposedVector64,
+    composed: &ScaledVector64,
     max_rad: f32,
 ) {
     let deltas = composed_vector_phase_deltas_rad(geom, composed, max_rad);
@@ -183,7 +183,7 @@ mod tests {
             assert!(geom.validate().is_ok());
             let mut q: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 1.5).collect();
             let before = l2_norm(&q);
-            let mut composed = ComposedVector64::zeroed();
+            let mut composed = ScaledVector64::zeroed();
             composed.q15[0] = 16_256;
             composed.q15[1] = -24_000;
             apply_composed_vector_rope_steering(geom, &mut q, &composed, 0.25);

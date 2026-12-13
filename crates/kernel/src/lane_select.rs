@@ -208,8 +208,8 @@ pub(crate) struct LaneSelectContext<'a> {
     pub eff_restricts: &'a [u8; MAX_PORTS],
     /// Optional external per-lane scores in Q0.7 (`0..=127`).
     pub lane_scores_q7: &'a [u8; MAX_LANES],
-    /// Stage-4 verified seam support per lane in Q0.7 (`0..=127`).
-    pub seam_lane_boost_q7: &'a [u8; MAX_LANES],
+    /// Stage-4 verified junction support per lane in Q0.7 (`0..=127`).
+    pub junction_lane_boost_q7: &'a [u8; MAX_LANES],
     /// Collapsed turn-level observed [`PolicyTag`] union (3-Way Turn-Taint TCAM).
     pub turn_taint_tags: PolicyTag,
     /// `true` when any read/observed turn input carries `LOCAL_ONLY | NO_EGRESS`.
@@ -306,12 +306,12 @@ pub(crate) const fn select_best_lane(
         } else {
             ctx.lane_scores_q7[l]
         };
-        let seam = if ctx.seam_lane_boost_q7[l] > Q7_MAX {
+        let junction = if ctx.junction_lane_boost_q7[l] > Q7_MAX {
             Q7_MAX
         } else {
-            ctx.seam_lane_boost_q7[l]
+            ctx.junction_lane_boost_q7[l]
         };
-        let score = (ext as u16) + (seam as u16) + (lane.base_priority_q7 as u16);
+        let score = (ext as u16) + (junction as u16) + (lane.base_priority_q7 as u16);
         let is_bypass = (lane.lane_flags & LANE_FLAG_BYPASS_OK) != 0;
 
         if best_idx == MAX_LANES
@@ -358,7 +358,7 @@ mod tests {
         eff_tags: &'a [PolicyTag; MAX_PORTS],
         eff_restricts: &'a [u8; MAX_PORTS],
         lane_scores_q7: &'a [u8; MAX_LANES],
-        seam_lane_boost_q7: &'a [u8; MAX_LANES],
+        junction_lane_boost_q7: &'a [u8; MAX_LANES],
         turn_taint: (PolicyTag, bool),
     ) -> LaneSelectContext<'a> {
         let (turn_taint_tags, turn_read_taint_blocks_egress) = turn_taint;
@@ -369,7 +369,7 @@ mod tests {
             eff_tags,
             eff_restricts,
             lane_scores_q7,
-            seam_lane_boost_q7,
+            junction_lane_boost_q7,
             turn_taint_tags,
             turn_read_taint_blocks_egress,
             scope_blocks_egress,

@@ -354,7 +354,7 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
 }
 
 /// Confines production calls to `Clearance::mint_verified` strictly to
-/// `ALLOWED_CLEARANCE_GRANT_FILES` so downstream modules cannot bypass seam verification.
+/// `ALLOWED_CLEARANCE_GRANT_FILES` so downstream modules cannot bypass junction verification.
 pub fn scan_disallowed_clearance_grant_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
     let mut violations = Vec::new();

@@ -5,9 +5,9 @@
 //! `KernelInput` packets, telemetry sources, and [`ExecutorSlotHook`] synchronization for
 //! [`super::PagedLlmRuntime`].
 
-use liminika_core::{HorizonMap, TraceBank};
+use liminika_core::{PendingMap, TraceBank};
 use liminika_host::{
-    ExecutorSlotHook, ExecutorSlotId, HOST_HORIZON_CAP, HOST_TRACE_CAP, HostTelemetrySource,
+    ExecutorSlotHook, ExecutorSlotId, HOST_PENDING_CAP, HOST_TRACE_CAP, HostTelemetrySource,
     SlotHookError, SlotHookErrorKind, SpaceId,
 };
 use liminika_kernel::{KernelInput, SpaceTopology};
@@ -148,7 +148,7 @@ fn collect_recalled_taint(
     matched_id: u32,
     matched_sig: u32,
     matched_is_secret: bool,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)>,
+    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
 ) -> (PolicyTag, u8) {
     let mut tags = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
     let mut restrict = RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL;
@@ -177,7 +177,7 @@ fn collect_recalled_taint(
             ));
             restrict = propagate_upward(restrict, recall.restrict_mask);
         }
-        for i in 0..HOST_HORIZON_CAP {
+        for i in 0..HOST_PENDING_CAP {
             if let Some(entry) = preview_hm.get(i)
                 && entry.face.raw().source_sig == matched_id
             {
@@ -197,7 +197,7 @@ fn collect_recalled_taint(
 pub(super) fn prepare_turn_features(
     slot: &LlmSlot,
     input: &LlmTurnInput,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)>,
+    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
 ) -> PreparedTurnFeatures {
     let artifact = slot.artifact();
     let (residual, residual_ratio) = artifact.base_prior.residualize(&input.pooled_q);
@@ -280,7 +280,7 @@ pub(super) fn prepare_sidecar_features(
     locality_sig_hint: u32,
     input: &SidecarTurnInput,
     sidecar_memory: Option<&ShortTextMemory<DEFAULT_MEMORY_CAPACITY>>,
-    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, HorizonMap<HOST_HORIZON_CAP>)>,
+    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
 ) -> PreparedTurnFeatures {
     let locality_sig = input
         .explicit_locality_sig
@@ -310,7 +310,7 @@ pub(super) fn prepare_sidecar_features(
                 continue;
             }
             let dist = RademacherSimHash::hamming_distance(locality_sig, entry.locality_sig);
-            let epoch = entry.born_epoch.raw();
+            let epoch = entry.created_epoch.raw();
             let better = match best {
                 None => true,
                 Some((best_id, _, _, best_dist, best_epoch)) => {

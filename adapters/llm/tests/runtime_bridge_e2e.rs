@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
-    BrokerPolicy, CrossBoundaryLinkBlueprint, DomainId, DomainMapFilter, DomainRuntime,
-    DomainStepRequest, EvaporationUnitSec, ExecutorSlotId, HoldTicks, HostTelemetrySource,
+    BrokerPolicy, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainId, DomainMapFilter,
+    DomainRuntime, DomainStepRequest, ExecutorSlotId, HoldTicks, HostTelemetrySource,
     NoopStateStore, ObserverChannel, ObserverIndex, OffloadTier, PageLocator, ResourceBroker,
     SpaceBlueprint, SpaceId, WallClockSec,
 };
@@ -42,7 +42,7 @@ use liminika_llm::{
     SidecarTurnInput, SigMatchPolicy, SimHashMode, SlotMatchConfig, bake_from_probes,
     build_default_llm_topology, sidecar_text_locality_sig,
 };
-use liminika_store::{default_host_bounds, default_host_resonance};
+use liminika_store::{default_host_bounds, default_host_residual};
 
 static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -171,7 +171,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
     let bounds = default_host_bounds();
-    let resonance = default_host_resonance();
+    let residual = default_host_residual();
 
     spaces.push(SpaceBlueprint {
         name: "root_hub".to_string(),
@@ -184,14 +184,14 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
         domain_tag: 0,
         topology: hub_topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: "multi32.lmnk".to_string(),
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
         absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
-            EvaporationUnitSec::new(3600),
+            DecayUnitSec::new(3600),
         )),
     });
 
@@ -209,14 +209,14 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
             domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: "multi32.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(idx as u32)),
             absence_mode: Some(liminika_host::AbsenceClockMode::HostPhysicalSec(
-                EvaporationUnitSec::new(1800),
+                DecayUnitSec::new(1800),
             )),
         });
     }
@@ -238,7 +238,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "multi32.lmnk".to_string(),
                     state_rel: None,
@@ -314,7 +314,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         &blueprint,
         Box::new(NoopStateStore::new()),
         lru_cap,
-        EvaporationUnitSec::new(3600),
+        DecayUnitSec::new(3600),
         WallClockSec::new(1_700_000_000),
     )
     .expect("build 32-space DomainRuntime");
@@ -579,7 +579,7 @@ fn multihop_recursive_unfold_synchronizes_eviction_before_activation() {
         &bp,
         Box::new(NoopStateStore::new()),
         lru_cap,
-        EvaporationUnitSec::new(3600),
+        DecayUnitSec::new(3600),
         WallClockSec::new(1_700_010_000),
     )
     .expect("build DomainRuntime");
@@ -1468,7 +1468,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     timeless_topo.lanes[0] = LaneSpec::new(1, 1, 32, 0);
 
     let bounds = default_host_bounds();
-    let resonance = default_host_resonance();
+    let residual = default_host_residual();
     let bp = AtlasBlueprint {
         spaces: vec![
             SpaceBlueprint {
@@ -1482,15 +1482,13 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 domain_tag: 1,
                 topology: steering_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "hybrid.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "sidecar_contour_only".to_string(),
@@ -1503,15 +1501,13 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 domain_tag: 2,
                 topology: sidecar_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "hybrid.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "timeless_ethics".to_string(),
@@ -1524,7 +1520,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
                 domain_tag: 9,
                 topology: timeless_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "hybrid.lmnk".to_string(),
                     state_rel: None,
@@ -1551,7 +1547,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::new(1_760_000_000),
     )
     .expect("build hybrid DomainRuntime");
@@ -1779,15 +1775,13 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             domain_tag: 0,
             topology: build_default_llm_topology(),
             bound_specs: default_host_bounds(),
-            resonance: default_host_resonance(),
+            residual: default_host_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "dialogue.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -1797,7 +1791,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         t0,
     )
     .expect("build DomainRuntime");
@@ -1960,7 +1954,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         .expect("post-evap turn");
     let final_state = runtime.domain_runtime().resident_state(SpaceId(0)).unwrap();
     assert_eq!(final_state.trace_bank.active_count(), 0);
-    assert_eq!(final_state.horizon_map.len(), 0);
+    assert_eq!(final_state.pending_map.len(), 0);
     assert_eq!(
         runtime
             .llm_cache()
@@ -1969,7 +1963,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             .text_memory()
             .len(),
         0,
-        "ShortTextMemory must be pruned to 0 when all TraceBank/HorizonMap entries evaporate"
+        "ShortTextMemory must be pruned to 0 when all TraceBank/PendingMap entries evaporate"
     );
 
     let _ = fs::remove_dir_all(&tmp);
@@ -2040,15 +2034,13 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
             domain_tag: 0,
             topology: build_default_llm_topology(),
             bound_specs: default_host_bounds(),
-            resonance: default_host_resonance(),
+            residual: default_host_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "root.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2057,7 +2049,7 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
         &bp,
         Box::new(NoopStateStore::new()),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("domain runtime");
@@ -2251,15 +2243,13 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 domain_tag: 0,
                 topology: build_default_llm_topology(),
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
                 },
                 executor_slot: Some(ExecutorSlotId(0)),
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "child".to_string(),
@@ -2272,7 +2262,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 domain_tag: 0,
                 topology: child_topo,
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "child.lmnk".to_string(),
                     state_rel: None,
@@ -2289,7 +2279,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
         &bp_child,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("domain runtime");
@@ -2438,15 +2428,13 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             domain_tag: 0,
             topology: build_default_llm_topology(),
             bound_specs: default_host_bounds(),
-            resonance: default_host_resonance(),
+            residual: default_host_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "secret_recall_root.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2456,7 +2444,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("domain runtime");
@@ -2551,15 +2539,13 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             domain_tag: 0,
             topology: compact_topo,
             bound_specs: default_host_bounds(),
-            resonance: default_host_resonance(),
+            residual: default_host_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "compact_secret_leaf.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: Some(ExecutorSlotId(0)),
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -2567,7 +2553,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
         &compact_bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("compact runtime");
@@ -2925,7 +2911,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
     let bounds = default_host_bounds();
-    let res = default_host_resonance();
+    let res = default_host_residual();
     let make_sp =
         |name: &str, parent: Option<usize>, parent_port: u8, slot: u32, sig: u32| SpaceBlueprint {
             name: name.to_string(),
@@ -2946,7 +2932,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
                 leaf_topo
             },
             bound_specs: bounds,
-            resonance: res,
+            residual: res,
             page_locator: PageLocator {
                 blueprint_rel: format!("{name}.lmnk"),
                 state_rel: None,
@@ -2974,7 +2960,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
         &bp,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("host runtime")
@@ -3118,15 +3104,13 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         domain_tag: 0,
         topology: build_default_llm_topology(),
         bound_specs: default_host_bounds(),
-        resonance: default_host_resonance(),
+        residual: default_host_residual(),
         page_locator: PageLocator {
             blueprint_rel: format!("{name}.lmnk"),
             state_rel: Some(state_rel.to_string()),
         },
         executor_slot: Some(ExecutorSlotId(slot)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            10,
-        ))),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
     };
     let bp = AtlasBlueprint {
         spaces: vec![
@@ -3143,9 +3127,8 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         liminika_store::IntegrityPolicy::RequireContentHash,
     );
     // PageManager holds only 1 resident space; LlmSlotCache holds 2 warm slots.
-    let domain_rt =
-        DomainRuntime::new(&bp, Box::new(store), 1, EvaporationUnitSec::new(10), origin)
-            .expect("domain runtime");
+    let domain_rt = DomainRuntime::new(&bp, Box::new(store), 1, DecayUnitSec::new(10), origin)
+        .expect("domain runtime");
     let mut llm_cache = LlmSlotCache::new(&cache_root, fp, SlotMatchConfig::default(), 2);
     llm_cache
         .write_shared_cache("caches/shared.lmnkc", &art)
@@ -3218,7 +3201,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         "preview_surviving_banks must consult persisted state when space is cold in PageManager"
     );
 
-    // 2. After long absence (evaporation of all TraceBank/HorizonMap entries), process_llm_turn
+    // 2. After long absence (evaporation of all TraceBank/PendingMap entries), process_llm_turn
     //    must NOT fail-open recall the stale ShortTextMemory entry from warm LlmSlotCache.
     let far_future = origin.saturating_add_sec(100_000);
     let t2 = paged
@@ -3287,7 +3270,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     let make_blueprint = |include_slot_on_space0: bool| -> AtlasBlueprint {
         let topo = build_default_llm_topology();
         let bounds = default_host_bounds();
-        let resonance = default_host_resonance();
+        let residual = default_host_residual();
         AtlasBlueprint {
             spaces: (0..4u32)
                 .map(|i| SpaceBlueprint {
@@ -3309,7 +3292,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                     domain_tag: (i + 1) as u16,
                     topology: topo,
                     bound_specs: bounds,
-                    resonance,
+                    residual,
                     page_locator: PageLocator {
                         blueprint_rel: "sidecar.lmnk".to_string(),
                         state_rel: Some(format!("sidecar_{i}.lmnkl")),
@@ -3319,9 +3302,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                     } else {
                         None
                     },
-                    absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                        60,
-                    ))),
+                    absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
                 })
                 .collect(),
             cross_links: Vec::new(),
@@ -3341,7 +3322,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             IntegrityPolicy::RequireContentHash,
         )),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("paged domain runtime");
@@ -3353,7 +3334,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             IntegrityPolicy::RequireContentHash,
         )),
         16,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("unpaged domain runtime");
@@ -3590,7 +3571,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             &bp_twin,
             Box::new(NoopStateStore),
             8,
-            EvaporationUnitSec::new(60),
+            DecayUnitSec::new(60),
             origin,
         )
         .unwrap(),
@@ -3600,7 +3581,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             &bp_twin,
             Box::new(NoopStateStore),
             8,
-            EvaporationUnitSec::new(60),
+            DecayUnitSec::new(60),
             origin,
         )
         .unwrap(),
@@ -3677,7 +3658,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             &bp_with_slot,
             Box::new(NoopStateStore),
             8,
-            EvaporationUnitSec::new(60),
+            DecayUnitSec::new(60),
             origin,
         )
         .unwrap(),

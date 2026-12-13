@@ -4,7 +4,7 @@
 //! Static Bulwark 1 & Static Bulwark 2 structural anti-rot gates driven by [`crate::envelope`]:
 //! - **Bulwark 1a**: Every wire bit-flag constant (`POLICY_TAG_*`, `RESTRICT_*`, `PORT_OBS_FLAG_*`,
 //!   `PULSE_FLAG_*`, `TOPOLOGY_FLAG_*`, `PORT_ROLE_*`, `LANE_FLAG_*`, `BOUND_FLAG_*`, `LENS_FLAG_*`,
-//!   `SEAM_MATCH_FLAG_*`, `TRACE_SLOT_FLAG_*`, `CONTAINER_FLAG_*`, `LMNK_DECISION_FLAG_*`) has
+//!   `JUNCTION_MATCH_FLAG_*`, `TRACE_SLOT_FLAG_*`, `CONTAINER_FLAG_*`, `LMNK_DECISION_FLAG_*`) has
 //!   at least one live non-definition, non-`use` production reference.
 //! - **Bulwark 1b**: Every C-ABI `LMNK_ERR_*` status code (excluding `MONITORED_C_ERR_EXCLUSIONS`)
 //!   is actually emitted in `crates/ffi/src/` production code outside `lmnk_status_to_string`.

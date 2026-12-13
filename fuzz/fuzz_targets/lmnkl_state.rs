@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_TRACE_BANK, SectionInput,
 };
 use liminika_host::{LMNKL_SCHEMA_VERSION, SECTION_HOST_META, WallClockSec};
 use liminika_store::{
@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
     );
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl`
-    //    SSOT decoders (HostMeta 96B, KernelState 20B, TraceBank 256B, BoundBank 32B, HorizonMap).
+    //    SSOT decoders (HostMeta 96B, KernelState 20B, TraceBank 256B, BoundBank 32B, PendingMap).
     let Some((&mode, body)) = payload.split_first() else {
         return;
     };
@@ -110,7 +110,7 @@ fuzz_target!(|data: &[u8]| {
             payload: &bound_buf,
         },
         SectionInput {
-            kind: SECTION_KIND_HORIZON_MAP,
+            kind: SECTION_KIND_PENDING_MAP,
             flags: 0,
             payload: horizon_rem,
         },

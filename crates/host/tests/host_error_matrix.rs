@@ -8,16 +8,16 @@
 #![forbid(unsafe_code)]
 
 use liminika_host::{
-    AtlasBlueprint, AtlasError, BrokerPolicy, CrossBoundaryLinkBlueprint, DomainRuntime,
-    DomainRuntimeError, DomainStepRequest, EvaporationUnitSec, HOST_BOUND_AXES, HoldTicks,
+    AtlasBlueprint, AtlasError, BrokerPolicy, CrossBoundaryLinkBlueprint, DecayUnitSec,
+    DomainRuntime, DomainRuntimeError, DomainStepRequest, HOST_BOUND_AXES, HoldTicks,
     NoopStateStore, PageLocator, PageManager, PagerError, PathGuardError, SpaceBlueprint, SpaceId,
     StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec,
     validate_archive_relative_path, validate_path_segment,
 };
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
     TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
@@ -33,8 +33,8 @@ fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn valid_topo(with_subspace: bool) -> SpaceTopology {
@@ -79,7 +79,7 @@ fn make_space(
         domain_tag: 1,
         topology: topo,
         bound_specs: default_bounds(),
-        resonance: default_resonance(),
+        residual: default_residual(),
         page_locator: PageLocator {
             blueprint_rel: format!("{name}.lmnk"),
             state_rel: Some(format!("state/{name}.lmnkl")),
@@ -154,7 +154,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
 
     // 3. AtlasError::InvalidPolicy
     let mut bad_pol_space = make_space("root", None, 0, valid_topo(false));
-    bad_pol_space.resonance = ResonancePolicy::new(KernelMode::Strict, 0, 8, 0);
+    bad_pol_space.residual = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
     let bad_pol_bp = AtlasBlueprint {
         spaces: vec![bad_pol_space],
         cross_links: Vec::new(),
@@ -239,9 +239,9 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
     mut_topo.recompute_masks();
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: default_resonance(),
+        residual: default_residual(),
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
     let mut kstate = KernelState::new(4_096, 0);
@@ -281,7 +281,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         &empty_bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
     )
     .err()
     .expect("empty blueprint must return PagerError::Atlas");
@@ -297,7 +297,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         &good_bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("valid runtime");
@@ -350,7 +350,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         &tl_bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("timeless runtime");

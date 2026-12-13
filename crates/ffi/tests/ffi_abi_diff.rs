@@ -14,17 +14,17 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView, HorizonMap,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView, PendingMap,
     SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
     TraceBank, TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput,
-    KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, ContactLens, JUNCTION_POLARITY_ACTUAL,
+    JUNCTION_POLARITY_PREDICTED, JunctionPolicy, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT,
+    KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
+    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
@@ -231,13 +231,13 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let mode_echo = (rng.next_u32() & 1) != 0;
     let bound_spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
     let contact_lens = ContactLens::open(0, 0);
-    let seam_policy = SeamPolicy::with_egress_triad();
+    let junction_policy = JunctionPolicy::with_egress_triad();
     let ffi_policy = LmnkKernelPolicy {
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec,
-        resonance: LmnkResonancePolicy {
+        residual: LmnkResidualPolicy {
             mode: if mode_echo {
-                KERNEL_MODE_ECHO
+                KERNEL_MODE_RESIDUAL
             } else {
                 KERNEL_MODE_STRICT
             },
@@ -246,15 +246,15 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             floor_q7: init_floor,
         },
         contact_lens,
-        seam_policy,
+        junction_policy,
         step_budget_limit: 4,
         reserved: [0; 3],
     };
     let rust_policy = KernelPolicy {
         bound_spec,
-        resonance: ResonancePolicy::new(
+        residual: ResidualPolicy::new(
             if mode_echo {
-                KernelMode::Echo
+                KernelMode::Residual
             } else {
                 KernelMode::Strict
             },
@@ -263,7 +263,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
             init_floor,
         ),
         contact_lens,
-        seam_policy,
+        junction_policy,
         step_budget_limit: 4,
     };
 
@@ -337,8 +337,8 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     verify_kernel_step_parity(&ffi_pulse, &rust_dec.pulse, &ffi_state, &rust_state)
         .unwrap_or_else(|e| panic!("iter={iter}: {e}"));
     let mut exp_dec_flags = 0u8;
-    if rust_dec.early_calm_return {
-        exp_dec_flags |= LMNK_DECISION_FLAG_EARLY_CALM_RETURN;
+    if rust_dec.early_nominal_return {
+        exp_dec_flags |= LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN;
     }
     if rust_dec.turn_taint_vetoed {
         exp_dec_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
@@ -364,15 +364,18 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(ffi_dec.decision_flags, exp_dec_flags);
     assert_eq!(ffi_dec.emitted_residual_q7, rust_dec.emitted_residual_q7);
     assert_eq!(ffi_dec.budget_remaining, rust_dec.budget_remaining);
-    assert_eq!(ffi_dec.seam_link_count, rust_dec.seams.link_count);
-    assert_eq!(ffi_dec.seam_vetoed_pairs, rust_dec.seams.vetoed_pairs);
+    assert_eq!(ffi_dec.junction_link_count, rust_dec.junctions.link_count);
+    assert_eq!(
+        ffi_dec.junction_vetoed_pairs,
+        rust_dec.junctions.vetoed_pairs
+    );
     assert_eq!(
         ffi_dec.action_clearance_count,
-        rust_dec.seams.action_clearances
+        rust_dec.junctions.action_clearances
     );
     assert_eq!(
         ffi_dec.commit_clearance_count,
-        rust_dec.seams.commit_clearances
+        rust_dec.junctions.commit_clearances
     );
     assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
@@ -481,13 +484,13 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(unsafe { bsum.assume_init() }, rust_bb.summary());
     hits.bound_bank_ok += 1;
 
-    let mut hmap = LmnkHorizonMap::default();
-    let mut rust_hmap = HorizonMap::<16>::empty();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let mut hmap = LmnkPendingMap::default();
+    let mut rust_hmap = PendingMap::<16>::empty();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let sig = rng.next_u32();
-    let pred_raw = CutFaceRaw {
+    let pred_raw = ChannelFaceRaw {
         channel_id: 5,
-        polarity: SEAM_POLARITY_PREDICTED,
+        polarity: JUNCTION_POLARITY_PREDICTED,
         depth: 1,
         shape,
         policy_tag: PolicyTag::NONE,
@@ -496,29 +499,29 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         temporal_kind: 0,
         source_sig: sig,
     };
-    let mut hp = LmnkHorizonMapStepParams {
-        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
-        op: LMNK_HORIZON_OP_RETAIN,
+    let mut hp = LmnkPendingMapStepParams {
+        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+        op: LMNK_PENDING_OP_RETAIN,
         epoch_id: (iter as u32) + 1,
         face: pred_raw,
-        seam_policy,
+        junction_policy,
         decay_shift: 2,
         reserved: [0; 3],
     };
-    let mut hr = LmnkHorizonMapStepResult {
-        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+    let mut hr = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
         ..Default::default()
     };
     // SAFETY: Valid aligned disjoint buffers.
-    let hstep_st = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
+    let hstep_st = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
     assert_eq!(hstep_st, LMNK_OK);
-    let pred_face = CutFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
+    let pred_face = ChannelFace::<Predicted>::from_raw_verified(pred_raw).unwrap();
     assert!(rust_hmap.retain_predicted(pred_face, LogicalEpoch::new(hp.epoch_id)));
     assert_eq!(usize::from(hr.active_count), rust_hmap.len());
-    hp.op = LMNK_HORIZON_OP_PROBE;
-    hp.face = CutFaceRaw {
+    hp.op = LMNK_PENDING_OP_PROBE;
+    hp.face = ChannelFaceRaw {
         channel_id: 6,
-        polarity: SEAM_POLARITY_ACTUAL,
+        polarity: JUNCTION_POLARITY_ACTUAL,
         depth: 0,
         shape,
         policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -528,9 +531,9 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         source_sig: sig,
     };
     // SAFETY: Valid aligned disjoint buffers.
-    let hstep_st = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
+    let hstep_st = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
     assert_eq!(hstep_st, LMNK_OK);
-    let actual = CutFace::actual(
+    let actual = ChannelFace::actual(
         6,
         shape,
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -539,7 +542,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         sig,
     )
     .unwrap();
-    let rust_match = rust_hmap.probe_actual(&actual, &seam_policy).unwrap();
+    let rust_match = rust_hmap.probe_actual(&actual, &junction_policy).unwrap();
     assert_eq!(hr.found, 1);
     assert_eq!(hr.match_info, *rust_match.link.info());
     assert_eq!(hr.match_info.max_depth, rust_match.link.info().max_depth);
@@ -547,7 +550,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         hr.match_info.match_flags,
         rust_match.link.info().match_flags
     );
-    assert_eq!(hr.born_epoch, rust_match.born_epoch.raw());
+    assert_eq!(hr.created_epoch, rust_match.created_epoch.raw());
     assert_eq!(hr.remaining_energy_q7, rust_match.remaining_energy_q7);
     assert_eq!(hr.reserved, 0);
     hits.horizon_map_ok += 1;

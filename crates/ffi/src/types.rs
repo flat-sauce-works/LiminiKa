@@ -10,16 +10,16 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use liminika_core::{BoundSummary, HorizonSlot, TraceSlot};
+use liminika_core::{BoundSummary, PendingSlot, TraceSlot};
 use liminika_kernel::{
-    ContactLens, CutFaceRaw, CutShape, EnergyTrace, KernelState, LaneSpec, MAX_LANES,
-    PhysicalBoundSpec, PortSpec, ResourceBound, SeamMatchInfo, SeamPolicy, SpaceTopology,
+    ChannelFaceRaw, ChannelMaskSpec, ContactLens, EnergyTrace, JunctionMatchInfo, JunctionPolicy,
+    KernelState, LaneSpec, MAX_LANES, PhysicalBoundSpec, PortSpec, ResourceBound, SpaceTopology,
 };
 use liminika_liminal::{
     ABI_COMPAT_MASK, ABI_VERSION_HEX, ABI_VERSION_MAJOR, ABI_VERSION_MINOR, ABI_VERSION_PATCH,
-    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BOUND_BANK_MAX_AXES, BoundaryPulse,
-    HORIZON_MAP_CAPACITY, MAX_PORTS, PolicyClause, PortObservation, ScopeFrame,
-    TRACE_BANK_CAPACITY, TagClause,
+    ATOMIC_FRAME_BYTES, ATOMIC_OBSERVATION_BYTES, BOUND_BANK_MAX_AXES, BoundaryPulse, MAX_PORTS,
+    PENDING_MAP_CAPACITY, PolicyClause, PortObservation, ScopeFrame, TRACE_BANK_CAPACITY,
+    TagClause,
 };
 
 // ===================================================================
@@ -122,8 +122,8 @@ pub const LMNK_TRACE_BANK_CAPACITY: usize = TRACE_BANK_CAPACITY;
 /// Fixed maximum axis capacity of [`LmnkBoundBank`] (`8` physical axes).
 pub const LMNK_BOUND_BANK_MAX_AXES: usize = BOUND_BANK_MAX_AXES;
 
-/// Fixed slot capacity of [`LmnkHorizonMap`] (`16` entries = `512` bytes).
-pub const LMNK_HORIZON_MAP_CAPACITY: usize = HORIZON_MAP_CAPACITY;
+/// Fixed slot capacity of [`LmnkPendingMap`] (`16` entries = `512` bytes).
+pub const LMNK_PENDING_MAP_CAPACITY: usize = PENDING_MAP_CAPACITY;
 
 /// `lmnk_trace_bank_step` operation `0`: zero-initialize all 16 trace slots.
 pub const LMNK_TRACE_OP_INIT: u32 = 0;
@@ -135,7 +135,7 @@ pub const LMNK_TRACE_OP_DEPOSIT: u32 = 1;
 pub const LMNK_TRACE_OP_RECALL: u32 = 2;
 
 /// `lmnk_trace_bank_step` operation `3`: evaporate all occupied slots and reclaim settled ones.
-pub const LMNK_TRACE_OP_EVAPORATE: u32 = 3;
+pub const LMNK_TRACE_OP_DECAY: u32 = 3;
 
 /// `lmnk_bound_bank_observe` operation `0`: initialize `axis_count` specs and initial baselines.
 pub const LMNK_BOUND_OP_INIT: u32 = 0;
@@ -143,20 +143,20 @@ pub const LMNK_BOUND_OP_INIT: u32 = 0;
 /// `lmnk_bound_bank_observe` operation `1`: observe one turn of live samples and fault bits.
 pub const LMNK_BOUND_OP_OBSERVE: u32 = 1;
 
-/// `lmnk_horizon_map_step` operation `0`: zero-initialize all 16 horizon slots.
-pub const LMNK_HORIZON_OP_INIT: u32 = 0;
+/// `lmnk_pending_map_step` operation `0`: zero-initialize all 16 horizon slots.
+pub const LMNK_PENDING_OP_INIT: u32 = 0;
 
-/// `lmnk_horizon_map_step` operation `1`: retain a validated `Predicted` descriptor.
-pub const LMNK_HORIZON_OP_RETAIN: u32 = 1;
+/// `lmnk_pending_map_step` operation `1`: retain a validated `Predicted` descriptor.
+pub const LMNK_PENDING_OP_RETAIN: u32 = 1;
 
-/// `lmnk_horizon_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
-pub const LMNK_HORIZON_OP_PROBE: u32 = 2;
+/// `lmnk_pending_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
+pub const LMNK_PENDING_OP_PROBE: u32 = 2;
 
-/// `lmnk_horizon_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
-pub const LMNK_HORIZON_OP_DECAY: u32 = 3;
+/// `lmnk_pending_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
+pub const LMNK_PENDING_OP_DECAY: u32 = 3;
 
 /// Decision flag bit `0`: single pipeline exited via calm stationary early return (`0x01`).
-pub const LMNK_DECISION_FLAG_EARLY_CALM_RETURN: u8 = 1 << 0;
+pub const LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN: u8 = 1 << 0;
 
 /// Decision flag bit `1`: 3-Way Turn-Taint TCAM vetoed the turn's observed tag union (`0x02`).
 pub const LMNK_DECISION_FLAG_TURN_TAINT_VETOED: u8 = 1 << 1;
@@ -194,17 +194,17 @@ pub struct LmnkAbiInfo {
     pub size_trace_bank: u32,
     /// Exact byte size of `LmnkBoundBank` (`132`).
     pub size_bound_bank: u32,
-    /// Exact byte size of `LmnkHorizonMap` (`512`).
-    pub size_horizon_map: u32,
+    /// Exact byte size of `LmnkPendingMap` (`512`).
+    pub size_pending_map: u32,
     /// Zero-initialized forward-extension words (`12` bytes).
     pub reserved: [u32; 3],
 }
 
-/// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResonancePolicy` (avoids invalid Rust
+/// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResidualPolicy` (avoids invalid Rust
 /// enum discriminants when reading untrusted C memory).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LmnkResonancePolicy {
+pub struct LmnkResidualPolicy {
     /// Operating mode code (`0 = Strict`, `1 = Echo`).
     pub mode: u8,
     /// Integer evaporation shift (`1..=7`).
@@ -224,11 +224,11 @@ pub struct LmnkKernelPolicy {
     /// Turn-cadence continuous physical bound specification (`8` bytes).
     pub bound_spec: PhysicalBoundSpec,
     /// Residual energy trace mode and decay parameters (`4` bytes).
-    pub resonance: LmnkResonancePolicy,
+    pub residual: LmnkResidualPolicy,
     /// Parameter-free channel contact lens (`16` bytes).
     pub contact_lens: ContactLens,
     /// Pairwise seam TCAM policy (`16` bytes).
-    pub seam_policy: SeamPolicy,
+    pub junction_policy: JunctionPolicy,
     /// Chain-cadence discrete step budget minted fresh per turn.
     pub step_budget_limit: u8,
     /// Explicit zero-initialized reserved bytes (must be zero).
@@ -281,9 +281,9 @@ pub struct LmnkKernelStepDecision {
     /// Remaining chain step budget units at turn end (offset `16`).
     pub budget_remaining: u8,
     /// Total seam links resolved during this turn (offset `17`).
-    pub seam_link_count: u8,
-    /// Count of candidate seam pairs vetoed by `SeamPolicy` (offset `18`).
-    pub seam_vetoed_pairs: u8,
+    pub junction_link_count: u8,
+    /// Count of candidate seam pairs vetoed by `JunctionPolicy` (offset `18`).
+    pub junction_vetoed_pairs: u8,
     /// Count of verified seam links that granted `Action` clearance (offset `19`).
     pub action_clearance_count: u8,
     /// Count of verified seam links that granted `Commit` clearance (offset `20`).
@@ -410,60 +410,60 @@ pub struct LmnkBoundBankObserveParams {
     pub reserved_tail: [u8; 3],
 }
 
-/// Fixed-capacity 32-byte (`#[repr(C, align(4))]`) C-safe slot inside [`LmnkHorizonMap`],
-/// sharing the exact `Lv.2` [`HorizonSlot`] wire layout for zero-copy in-place execution.
-pub type LmnkHorizonSlot = HorizonSlot;
+/// Fixed-capacity 32-byte (`#[repr(C, align(4))]`) C-safe slot inside [`LmnkPendingMap`],
+/// sharing the exact `Lv.2` [`PendingSlot`] wire layout for zero-copy in-place execution.
+pub type LmnkPendingSlot = PendingSlot;
 
-/// Fixed-capacity 512-byte (`#[repr(C, align(4))]`) in-place `HorizonMap<16>` state POD.
+/// Fixed-capacity 512-byte (`#[repr(C, align(4))]`) in-place `PendingMap<16>` state POD.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LmnkHorizonMap {
+pub struct LmnkPendingMap {
     /// Contiguous array of 16 horizon hypothesis slots (`16 x 32 = 512` bytes).
-    pub slots: [LmnkHorizonSlot; LMNK_HORIZON_MAP_CAPACITY],
+    pub slots: [LmnkPendingSlot; LMNK_PENDING_MAP_CAPACITY],
 }
 
-impl Default for LmnkHorizonMap {
+impl Default for LmnkPendingMap {
     fn default() -> Self {
         Self {
-            slots: [LmnkHorizonSlot::default(); LMNK_HORIZON_MAP_CAPACITY],
+            slots: [LmnkPendingSlot::default(); LMNK_PENDING_MAP_CAPACITY],
         }
     }
 }
 
-/// Versioned 52-byte (`#[repr(C, align(4))]`) operation descriptor for `lmnk_horizon_map_step`.
+/// Versioned 52-byte (`#[repr(C, align(4))]`) operation descriptor for `lmnk_pending_map_step`.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LmnkHorizonMapStepParams {
-    /// Caller must initialize to `sizeof(lmnk_horizon_map_step_params_t)` (`52`).
+pub struct LmnkPendingMapStepParams {
+    /// Caller must initialize to `sizeof(lmnk_pending_map_step_params_t)` (`52`).
     pub struct_size: u32,
     /// Operation tag (`LMNK_HORIZON_OP_*`: `0=INIT`, `1=RETAIN`, `2=PROBE`, `3=DECAY`).
     pub op: u32,
     /// Logical epoch identifier (consumed on `RETAIN`).
     pub epoch_id: u32,
-    /// Input [`CutFaceRaw`] descriptor (`Predicted` on `RETAIN`, `Actual` on `PROBE`).
-    pub face: CutFaceRaw,
+    /// Input [`ChannelFaceRaw`] descriptor (`Predicted` on `RETAIN`, `Actual` on `PROBE`).
+    pub face: ChannelFaceRaw,
     /// Pairwise seam TCAM policy (consumed on `PROBE`).
-    pub seam_policy: SeamPolicy,
+    pub junction_policy: JunctionPolicy,
     /// Integer decay shift (`1..=7`, consumed on `DECAY`).
     pub decay_shift: u8,
     /// Explicit zero-initialized reserved bytes (must be zero).
     pub reserved: [u8; 3],
 }
 
-/// Versioned 32-byte (`#[repr(C, align(4))]`) result emitted by `lmnk_horizon_map_step`.
+/// Versioned 32-byte (`#[repr(C, align(4))]`) result emitted by `lmnk_pending_map_step`.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LmnkHorizonMapStepResult {
-    /// Caller must initialize to `sizeof(lmnk_horizon_map_step_result_t)` (`32`).
+pub struct LmnkPendingMapStepResult {
+    /// Caller must initialize to `sizeof(lmnk_pending_map_step_result_t)` (`32`).
     pub struct_size: u32,
     /// Bridged match metadata populated when `PROBE` matches (`zeroed` otherwise).
-    pub match_info: SeamMatchInfo,
+    pub match_info: JunctionMatchInfo,
     /// Logical epoch when the matched hypothesis was originally retained.
-    pub born_epoch: u32,
+    pub created_epoch: u32,
     /// Number of currently occupied horizon slots after this operation.
     pub active_count: u16,
     /// Number of decayed hypotheses reaped during `DECAY`.
-    pub reaped_count: u16,
+    pub reclaimed_count: u16,
     /// `1` if `PROBE` produced a bridged match, else `0`.
     pub found: u8,
     /// `1` if `RETAIN` stored the hypothesis, else `0`.
@@ -599,14 +599,14 @@ const _: () = {
     assert!(align_of::<KernelState>() == 4);
     assert!(size_of::<ContactLens>() == 16);
     assert!(align_of::<ContactLens>() == 4);
-    assert!(size_of::<SeamPolicy>() == 16);
-    assert!(align_of::<SeamPolicy>() == 1);
-    assert!(size_of::<CutShape>() == 8);
-    assert!(align_of::<CutShape>() == 2);
-    assert!(size_of::<CutFaceRaw>() == 20);
-    assert!(align_of::<CutFaceRaw>() == 4);
-    assert!(size_of::<SeamMatchInfo>() == 16);
-    assert!(align_of::<SeamMatchInfo>() == 4);
+    assert!(size_of::<JunctionPolicy>() == 16);
+    assert!(align_of::<JunctionPolicy>() == 1);
+    assert!(size_of::<ChannelMaskSpec>() == 8);
+    assert!(align_of::<ChannelMaskSpec>() == 2);
+    assert!(size_of::<ChannelFaceRaw>() == 20);
+    assert!(align_of::<ChannelFaceRaw>() == 4);
+    assert!(size_of::<JunctionMatchInfo>() == 16);
+    assert!(align_of::<JunctionMatchInfo>() == 4);
     assert!(size_of::<TraceSlot>() == 16);
     assert!(align_of::<TraceSlot>() == 4);
     assert!(size_of::<BoundSummary>() == 8);
@@ -620,18 +620,18 @@ const _: () = {
     assert!(offset_of!(LmnkAbiInfo, size_port_observation) == 24);
     assert!(offset_of!(LmnkAbiInfo, size_trace_bank) == 40);
     assert!(offset_of!(LmnkAbiInfo, size_bound_bank) == 44);
-    assert!(offset_of!(LmnkAbiInfo, size_horizon_map) == 48);
+    assert!(offset_of!(LmnkAbiInfo, size_pending_map) == 48);
     assert!(offset_of!(LmnkAbiInfo, reserved) == 52);
 
-    assert!(size_of::<LmnkResonancePolicy>() == 4);
-    assert!(align_of::<LmnkResonancePolicy>() == 1);
+    assert!(size_of::<LmnkResidualPolicy>() == 4);
+    assert!(align_of::<LmnkResidualPolicy>() == 1);
 
     assert!(size_of::<LmnkKernelPolicy>() == 52);
     assert!(align_of::<LmnkKernelPolicy>() == 4);
     assert!(offset_of!(LmnkKernelPolicy, bound_spec) == 4);
-    assert!(offset_of!(LmnkKernelPolicy, resonance) == 12);
+    assert!(offset_of!(LmnkKernelPolicy, residual) == 12);
     assert!(offset_of!(LmnkKernelPolicy, contact_lens) == 16);
-    assert!(offset_of!(LmnkKernelPolicy, seam_policy) == 32);
+    assert!(offset_of!(LmnkKernelPolicy, junction_policy) == 32);
     assert!(offset_of!(LmnkKernelPolicy, step_budget_limit) == 48);
     assert!(offset_of!(LmnkKernelPolicy, reserved) == 49);
 
@@ -680,26 +680,26 @@ const _: () = {
     assert!(offset_of!(LmnkBoundBankObserveParams, samples_q15) == 76);
     assert!(offset_of!(LmnkBoundBankObserveParams, fault_mask) == 92);
 
-    assert!(size_of::<LmnkHorizonSlot>() == 32);
-    assert!(align_of::<LmnkHorizonSlot>() == 4);
-    assert!(offset_of!(LmnkHorizonSlot, trace) == 20);
-    assert!(offset_of!(LmnkHorizonSlot, born_epoch) == 24);
-    assert!(offset_of!(LmnkHorizonSlot, occupied) == 28);
+    assert!(size_of::<LmnkPendingSlot>() == 32);
+    assert!(align_of::<LmnkPendingSlot>() == 4);
+    assert!(offset_of!(LmnkPendingSlot, trace) == 20);
+    assert!(offset_of!(LmnkPendingSlot, created_epoch) == 24);
+    assert!(offset_of!(LmnkPendingSlot, occupied) == 28);
 
-    assert!(size_of::<LmnkHorizonMap>() == 512);
-    assert!(align_of::<LmnkHorizonMap>() == 4);
+    assert!(size_of::<LmnkPendingMap>() == 512);
+    assert!(align_of::<LmnkPendingMap>() == 4);
 
-    assert!(size_of::<LmnkHorizonMapStepParams>() == 52);
-    assert!(align_of::<LmnkHorizonMapStepParams>() == 4);
-    assert!(offset_of!(LmnkHorizonMapStepParams, face) == 12);
-    assert!(offset_of!(LmnkHorizonMapStepParams, seam_policy) == 32);
-    assert!(offset_of!(LmnkHorizonMapStepParams, decay_shift) == 48);
+    assert!(size_of::<LmnkPendingMapStepParams>() == 52);
+    assert!(align_of::<LmnkPendingMapStepParams>() == 4);
+    assert!(offset_of!(LmnkPendingMapStepParams, face) == 12);
+    assert!(offset_of!(LmnkPendingMapStepParams, junction_policy) == 32);
+    assert!(offset_of!(LmnkPendingMapStepParams, decay_shift) == 48);
 
-    assert!(size_of::<LmnkHorizonMapStepResult>() == 32);
-    assert!(align_of::<LmnkHorizonMapStepResult>() == 4);
-    assert!(offset_of!(LmnkHorizonMapStepResult, match_info) == 4);
-    assert!(offset_of!(LmnkHorizonMapStepResult, born_epoch) == 20);
-    assert!(offset_of!(LmnkHorizonMapStepResult, found) == 28);
+    assert!(size_of::<LmnkPendingMapStepResult>() == 32);
+    assert!(align_of::<LmnkPendingMapStepResult>() == 4);
+    assert!(offset_of!(LmnkPendingMapStepResult, match_info) == 4);
+    assert!(offset_of!(LmnkPendingMapStepResult, created_epoch) == 20);
+    assert!(offset_of!(LmnkPendingMapStepResult, found) == 28);
 
     assert!(size_of::<LmnkContainerWriteParams>() == 24);
     assert!(align_of::<LmnkContainerWriteParams>() == 8);

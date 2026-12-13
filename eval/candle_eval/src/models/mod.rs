@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use candle_core::{DType, Device, Result as CResult, Tensor};
-use liminika_core::ComposedVector64;
+use liminika_core::ScaledVector64;
 use liminika_llm::{
     BakeConfig, PrebakeArtifact, PrebakeFingerprint, RopeGeometry, SigMatchPolicy, SimHashMode,
     active_layers_mask, bake_from_probes_with_layer_mask, composed_vector_phase_deltas_rad,
@@ -758,7 +758,7 @@ impl LiveBackend {
         &mut self,
         formatted_prompt: &str,
         offset: usize,
-        steering_vector: Option<&ComposedVector64>,
+        steering_vector: Option<&ScaledVector64>,
         prebake: Option<&PrebakeArtifact>,
         max_tokens: usize,
         capture_first_logits: bool,

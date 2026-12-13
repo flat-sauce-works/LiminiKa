@@ -18,9 +18,10 @@ use liminika_core::{
 };
 use liminika_ffi::*;
 use liminika_kernel::{
-    ContactLens, FULL_SIG_MASK, KERNEL_MODE_STRICT, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SEAM_POLARITY_ACTUAL,
-    SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ContactLens, FULL_SIG_MASK, JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_PREDICTED,
+    JunctionPolicy, KERNEL_MODE_STRICT, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN,
@@ -103,14 +104,14 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     let policy = LmnkKernelPolicy {
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: LmnkResonancePolicy {
+        residual: LmnkResidualPolicy {
             mode: KERNEL_MODE_STRICT,
             decay_shift: 2,
             emit_cost_q7: 16,
             floor_q7: 0,
         },
         contact_lens: ContactLens::open(0, 0),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
         reserved: [0; 3],
     };
@@ -182,15 +183,15 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     };
     let mut bsum = BoundSummary::default();
 
-    let mut hmap = LmnkHorizonMap::default();
-    let shape = liminika_kernel::CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let mut hp = LmnkHorizonMapStepParams {
-        struct_size: size_of::<LmnkHorizonMapStepParams>() as u32,
-        op: LMNK_HORIZON_OP_INIT,
+    let mut hmap = LmnkPendingMap::default();
+    let shape = liminika_kernel::ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let mut hp = LmnkPendingMapStepParams {
+        struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+        op: LMNK_PENDING_OP_INIT,
         epoch_id: 1,
-        face: liminika_kernel::CutFaceRaw {
+        face: liminika_kernel::ChannelFaceRaw {
             channel_id: 1,
-            polarity: SEAM_POLARITY_PREDICTED,
+            polarity: JUNCTION_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
@@ -199,12 +200,12 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
             temporal_kind: 0,
             source_sig: 0xAA_BB_CC_DD,
         },
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         decay_shift: 2,
         reserved: [0; 3],
     };
-    let mut hr = LmnkHorizonMapStepResult {
-        struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
+    let mut hr = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
         ..Default::default()
     };
 
@@ -293,7 +294,7 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     tp.emit_cost_q7 = 10;
     // SAFETY: Valid aligned TraceBank arguments.
     let s_t2 = unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) };
-    tp.op = LMNK_TRACE_OP_EVAPORATE;
+    tp.op = LMNK_TRACE_OP_DECAY;
     tp.decay_shift = 2;
     // SAFETY: Valid aligned TraceBank arguments.
     let s_t3 = unsafe { lmnk_trace_bank_step(&mut tbank, &tp, &mut tr) };
@@ -304,21 +305,21 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
     // SAFETY: Valid aligned BoundBank arguments.
     let s_b1 = unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) };
 
-    // SAFETY: Valid aligned HorizonMap arguments.
-    let s_h0 = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_HORIZON_OP_RETAIN;
-    // SAFETY: Valid aligned HorizonMap arguments.
-    let s_h1 = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_HORIZON_OP_DECAY;
-    // SAFETY: Valid aligned HorizonMap arguments.
-    let s_h2 = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
-    hp.op = LMNK_HORIZON_OP_PROBE;
-    hp.face.polarity = SEAM_POLARITY_ACTUAL;
+    // SAFETY: Valid aligned PendingMap arguments.
+    let s_h0 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
+    hp.op = LMNK_PENDING_OP_RETAIN;
+    // SAFETY: Valid aligned PendingMap arguments.
+    let s_h1 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
+    hp.op = LMNK_PENDING_OP_DECAY;
+    // SAFETY: Valid aligned PendingMap arguments.
+    let s_h2 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
+    hp.op = LMNK_PENDING_OP_PROBE;
+    hp.face.polarity = JUNCTION_POLARITY_ACTUAL;
     hp.face.depth = 0;
     hp.face.policy_tag = PolicyTag::new(POLICY_TAG_PINNED_GUARD);
     hp.face.restrict_mask = 0;
-    // SAFETY: Valid aligned HorizonMap arguments.
-    let s_h3 = unsafe { lmnk_horizon_map_step(&mut hmap, &hp, &mut hr) };
+    // SAFETY: Valid aligned PendingMap arguments.
+    let s_h3 = unsafe { lmnk_pending_map_step(&mut hmap, &hp, &mut hr) };
 
     // SAFETY: Valid aligned container arguments.
     let s_cw = unsafe {

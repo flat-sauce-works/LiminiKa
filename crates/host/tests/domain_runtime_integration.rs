@@ -11,7 +11,7 @@
 //!    `DomainMapFilter` subtree extraction.
 //! 4. `DomainRuntime` single gateway: calm skip vs problem-triggered on-demand `Timeless`
 //!    consultation with strict `local_epoch += 1` (zero double-step) and `Timeless` `+0`, initial
-//!    anchor pulse, live `TraceBank`/`HorizonMap` driving, prior-epoch (`t - 1`) self-excluded
+//!    anchor pulse, live `TraceBank`/`PendingMap` driving, prior-epoch (`t - 1`) self-excluded
 //!    `PORT_ROLE_TOPOLOGY_VIEW`, affine `Clearance<Commit>` mutation, and 2-mode escaped Mermaid.
 
 use std::cell::RefCell;
@@ -20,23 +20,23 @@ use std::rc::Rc;
 
 use liminika_core::TraceDeposit;
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DomainMapFilter,
-    DomainRuntime, DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DecayUnitSec,
+    DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState, ExecutorSlotHook,
     ExecutorSlotId, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
     PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
     StaticTelemetrySource, TelemetryScope, TopologyAtlas, WallClockSec,
     validate_archive_relative_path,
 };
 use liminika_kernel::{
-    CutFace, CutShape, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS,
-    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
-    PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK,
+    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResidualPolicy,
     SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, match_verified,
 };
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN,
-    PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_TOPOLOGY_VIEW, PolicyTag,
+    PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_TOPOLOGY_VIEW, PolicyTag,
     RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
     TensionKind,
 };
@@ -48,8 +48,8 @@ fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn make_temporal_topo(port_count: u8, with_view_port: bool) -> SpaceTopology {
@@ -124,7 +124,7 @@ fn make_space(
         domain_tag: 0,
         topology,
         bound_specs: default_bounds(),
-        resonance: default_resonance(),
+        residual: default_residual(),
         page_locator: PageLocator {
             blueprint_rel: "test.lmnk".to_string(),
             state_rel: None,
@@ -264,9 +264,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
         0,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     );
     root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
     let bp = AtlasBlueprint {
@@ -278,7 +276,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
         &bp,
         Box::new(store.clone()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("runtime");
@@ -324,9 +322,8 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     }
 
     let three_weeks_later = origin.saturating_add_sec(21 * 86_400);
-    let mut rt_reload =
-        DomainRuntime::new(&bp, Box::new(store), 4, EvaporationUnitSec::new(60), origin)
-            .expect("reloaded runtime");
+    let mut rt_reload = DomainRuntime::new(&bp, Box::new(store), 4, DecayUnitSec::new(60), origin)
+        .expect("reloaded runtime");
     let mut b2 = StepBudget::new(4);
     let out2 = rt_reload
         .step_domain(
@@ -388,9 +385,7 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
         0,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     );
     root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
     let mut child = make_space(
@@ -399,9 +394,7 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
         1,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     );
     child.page_locator.state_rel = Some("local/child.lmnkl".to_string());
     let bp = AtlasBlueprint {
@@ -417,7 +410,7 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
         &bp,
         Box::new(MemStateStore::default()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         t0,
     )
     .expect("rt_ram");
@@ -427,7 +420,7 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
         &bp,
         Box::new(MemStateStore::default()),
         1,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         t0,
     )
     .expect("rt_disk");
@@ -506,9 +499,7 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         0,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            3600,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(3600))),
     );
     let d1 = make_space(
         "d1",
@@ -516,9 +507,7 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         1,
         TemporalKind::Temporal,
         make_temporal_topo(4, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            600,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(600))),
     );
     let bad_d2 = make_space(
         "d2_bad",
@@ -526,9 +515,7 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         1,
         TemporalKind::Temporal,
         make_temporal_topo(2, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     );
     let err = TopologyAtlas::from_blueprint(&AtlasBlueprint {
         spaces: vec![d0.clone(), d1.clone(), bad_d2],
@@ -725,7 +712,7 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
         &bp,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");
@@ -760,7 +747,7 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
             None,
         )
         .expect("calm turn");
-    assert_ne!(calm_out.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+    assert_ne!(calm_out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
     assert_eq!(calm_out.timeless_links_consulted, 0);
     assert_eq!(calm_out.pulse.epoch_id, LogicalEpoch::new(1));
     assert_eq!(calm_out.pulse.domain_tag, 21);
@@ -826,7 +813,7 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
         )
         .expect("peer_a self-excluded calm");
     assert_ne!(
-        self_calm.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN,
+        self_calm.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN,
         0,
         "peer_a must exclude its own prior tension and remain calm"
     );
@@ -885,11 +872,11 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
     assert!(m2.contains("TIMELESS"));
     assert!(m2.contains("ACTIVE") || m2.contains("FROZEN"));
 
-    // 5. Affine Clearance<Commit, SeamMatchInfo> mutation consumes the witness by value.
-    let policy = SeamPolicy::with_egress_triad();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let fa = CutFace::actual(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
-    let fb = CutFace::actual(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    // 5. Affine Clearance<Commit, JunctionMatchInfo> mutation consumes the witness by value.
+    let policy = JunctionPolicy::with_egress_triad();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let fa = ChannelFace::actual(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    let fb = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
     let link = match_verified(&fa, &fb, &policy).unwrap();
     let commit_clearance = link.mint_commit_clearance(&policy).unwrap();
 
@@ -915,25 +902,20 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
         ],
         cross_links: Vec::new(),
     };
-    rt.commit_topology_mutation(
-        commit_clearance,
-        &next_bp,
-        EvaporationUnitSec::DISABLED,
-        None,
-    )
-    .expect("valid commit clearance must mutate atlas");
+    rt.commit_topology_mutation(commit_clearance, &next_bp, DecayUnitSec::DISABLED, None)
+        .expect("valid commit clearance must mutate atlas");
     assert_eq!(rt.atlas().len(), 2);
     assert_eq!(rt.atlas().name(SpaceId(0)), Some("root_v2"));
     // Verify untrusted/ephemeral seam cannot mint commit clearance in the first place.
     let untrusted =
-        CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+        ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
     let link_u = match_verified(&fa, &untrusted, &policy).unwrap();
     assert!(link_u.mint_commit_clearance(&policy).is_none());
 }
 
 #[test]
 fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual() {
-    // Space with 3 ports: slot 0 anchor, slots 1 & 2 hypothesis (Exterior -> Predicted -> LatentEcho
+    // Space with 3 ports: slot 0 anchor, slots 1 & 2 hypothesis (Exterior -> Predicted -> SyntheticPair
     // synthesizes `top_synthesized` on turn 1, then turn 2 delivers Actual Interior -> probe_actual!).
     let mut topo = SpaceTopology::empty();
     topo.port_count = 3;
@@ -966,14 +948,14 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");
     let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
 
-    // Turn 1: two Exterior observations with matching signature -> LatentEcho synthesizes a
-    // Predicted CutFace (`top_synthesized`), which DomainRuntime retains in HorizonMap!
+    // Turn 1: two Exterior observations with matching signature -> SyntheticPair synthesizes a
+    // Predicted ChannelFace (`top_synthesized`), which DomainRuntime retains in PendingMap!
     let mut input1 = KernelInput::empty();
     input1.scope = ScopeFrame::new(0b110, 0b110, 0);
     for p in [1usize, 2usize] {
@@ -997,16 +979,16 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         )
         .expect("turn 1 synthesis");
     assert!(
-        out1.decision.seams.top_synthesized.is_some(),
+        out1.decision.junctions.top_synthesized.is_some(),
         "two Exterior observations must synthesize a Predicted hypothesis"
     );
     assert_eq!(
-        rt.resident_state(SpaceId(0)).unwrap().horizon_map.len(),
+        rt.resident_state(SpaceId(0)).unwrap().pending_map.len(),
         1,
-        "DomainRuntime must retain top_synthesized in HorizonMap"
+        "DomainRuntime must retain top_synthesized in PendingMap"
     );
 
-    // Turn 2: concrete Interior observation with matching signature triggers HorizonMap::probe_actual!
+    // Turn 2: concrete Interior observation with matching signature triggers PendingMap::probe_actual!
     let mut input2 = KernelInput::empty();
     input2.scope = ScopeFrame::new(0b011, 0b011, 0);
     input2.observations[0].locality_sig = 0xAA_BB_CC_DD;
@@ -1034,9 +1016,9 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         "DomainRuntime must probe and consume retained Predicted hypothesis against Actual Interior"
     );
     assert_eq!(
-        rt.resident_state(SpaceId(0)).unwrap().horizon_map.len(),
+        rt.resident_state(SpaceId(0)).unwrap().pending_map.len(),
         0,
-        "matched hypothesis must be consumed from HorizonMap"
+        "matched hypothesis must be consumed from PendingMap"
     );
 }
 
@@ -1069,9 +1051,7 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
         0,
         TemporalKind::Temporal,
         make_temporal_topo(3, false),
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            60,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
     );
     root_sp.executor_slot = Some(ExecutorSlotId(7));
     let ethics_sp = make_space(
@@ -1095,7 +1075,7 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("runtime");
@@ -1430,7 +1410,7 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .unwrap()
@@ -1522,7 +1502,7 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
             axis,
             domain_id: DomainId(1),
             reason,
-        } if axis == AxisId::new(0).unwrap() && reason.is_wall_or_fault()
+        } if axis == AxisId::new(0).unwrap() && reason.is_ceiling_or_fault()
     ));
 }
 
@@ -1537,7 +1517,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         FULL_SIG_MASK, LANE_FLAG_EGRESS_PATH, PORT_ROLE_TIMELESS, TOPOLOGY_FLAG_TIMELESS,
     };
     use liminika_liminal::{
-        POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_BOUND_WALL,
+        POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_BOUND_CEILING,
         PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY,
         RESTRICT_NO_EGRESS,
     };
@@ -1612,7 +1592,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         &bp,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .unwrap()
@@ -1630,7 +1610,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
 
-    // Axis 1 alone breaches 20_000 (21_500 <= Axis 0's 24_000): MUST set PULSE_FLAG_BOUND_WALL!
+    // Axis 1 alone breaches 20_000 (21_500 <= Axis 0's 24_000): MUST set PULSE_FLAG_BOUND_CEILING!
     let mut b1 = StepBudget::new(4);
     let out_a1 = rt
         .step_domain(
@@ -1646,7 +1626,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         )
         .unwrap();
     assert_ne!(
-        out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_WALL,
+        out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
         0,
         "Axis 1 standalone BOUND_WALL must reach BoundaryPulse"
     );
@@ -1656,11 +1636,11 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
             .space_pulse(SpaceId(0))
             .unwrap()
             .pulse_flags
-            & PULSE_FLAG_BOUND_WALL,
+            & PULSE_FLAG_BOUND_CEILING,
         0
     );
 
-    // Axis 0 alone breaches 24_000 (26_000, Axis 1 calm at 6_000): MUST set PULSE_FLAG_BOUND_WALL!
+    // Axis 0 alone breaches 24_000 (26_000, Axis 1 calm at 6_000): MUST set PULSE_FLAG_BOUND_CEILING!
     let mut b0 = StepBudget::new(4);
     let out_a0 = rt
         .step_domain(
@@ -1676,7 +1656,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         )
         .unwrap();
     assert_ne!(
-        out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_WALL,
+        out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
         0,
         "Axis 0 standalone BOUND_WALL must reach BoundaryPulse"
     );
@@ -1816,7 +1796,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
     );
     assert_eq!(bdec.actions.len(), 1);
     assert_eq!(bdec.actions[0].axis(), axis1);
-    assert!(bdec.actions[0].reason().is_wall_or_fault());
+    assert!(bdec.actions[0].reason().is_ceiling_or_fault());
     assert_eq!(
         bdec.actions[0].reason().phase,
         BrokerActionPhase::UnfocusedElastic
@@ -1868,7 +1848,7 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
         &bp,
         Box::new(store.clone()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("rt");
@@ -1922,14 +1902,9 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
     // Cold restart with lru_capacity = 1: step leaf directly while mid is UNLOADED.
     // DomainRuntime must peek mid's persisted epoch from store without evicting leaf,
     // applying ParentTurns absence evaporation and ClockDrift accurately.
-    let mut rt_restart = DomainRuntime::new(
-        &bp,
-        Box::new(store),
-        1,
-        EvaporationUnitSec::DISABLED,
-        origin,
-    )
-    .expect("restart");
+    let mut rt_restart =
+        DomainRuntime::new(&bp, Box::new(store), 1, DecayUnitSec::DISABLED, origin)
+            .expect("restart");
     let mut b_leaf = StepBudget::new(4);
     let out_leaf = rt_restart
         .step_domain(
@@ -1946,8 +1921,8 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
         .expect("leaf post-restart");
     assert_eq!(out_leaf.absence_ticks, 40);
     assert_eq!(out_leaf.tension.kind, TensionKind::ClockDrift);
-    assert_eq!(out_leaf.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
-    assert!(!out_leaf.decision.early_calm_return);
+    assert_eq!(out_leaf.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
+    assert!(!out_leaf.decision.early_nominal_return);
     assert_eq!(
         rt_restart
             .whole_view(TelemetryScope::LocalInclusive)
@@ -1984,9 +1959,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_calm_flag() {
         0,
         TemporalKind::Temporal,
         topo,
-        Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            10,
-        ))),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
     );
     let bp = AtlasBlueprint {
         spaces: vec![space],
@@ -1997,7 +1970,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_calm_flag() {
         &bp,
         Box::new(NoopStateStore::new()),
         2,
-        EvaporationUnitSec::new(10),
+        DecayUnitSec::new(10),
         origin,
     )
     .expect("rt");
@@ -2124,7 +2097,7 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("rt");
@@ -2236,7 +2209,7 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");
@@ -2356,7 +2329,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
             &bp,
             Box::new(shared_store.clone()),
             4,
-            EvaporationUnitSec::DISABLED,
+            DecayUnitSec::DISABLED,
             origin,
         )
         .expect("rt1");
@@ -2446,7 +2419,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
             fail_root: std::sync::atomic::AtomicBool::new(true),
         }),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("rt2");
@@ -2622,7 +2595,7 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         origin,
     )
     .expect("runtime");

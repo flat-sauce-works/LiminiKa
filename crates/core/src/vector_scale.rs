@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic single-vector 64-element signed Q0.7/Q0.15 headroom scaler
-//! ([`ComposedVector64`], [`scale_vector_64_q7`], [`compose_authorized`]).
+//! ([`ScaledVector64`], [`scale_vector_64_q7`], [`scale_authorized`]).
 //!
 //! Scales the single adopted lane's 64-element signed vector by `headroom_q7` in one branchless
 //! pass (`0 fdiv`, `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under
@@ -10,35 +10,35 @@
 //!
 //! # Compile-Time Clearance Enforcement
 //!
-//! 1. An [`liminika_liminal::Observed`] clearance cannot authorize [`compose_authorized`] (`E0308`):
+//! 1. An [`liminika_liminal::Observed`] clearance cannot authorize [`scale_authorized`] (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_core::{VECTOR_LEN, compose_authorized};
-//! use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+//! use liminika_core::{VECTOR_LEN, scale_authorized};
+//! use liminika_kernel::{KernelDecision, MAX_LANES, JunctionMatchInfo};
 //! use liminika_liminal::{Clearance, Observed};
 //!
 //! fn deny_observed(
-//!     obs: &Clearance<Observed, SeamMatchInfo>,
+//!     obs: &Clearance<Observed, JunctionMatchInfo>,
 //!     dec: &KernelDecision,
 //!     vecs: &[[i8; VECTOR_LEN]; MAX_LANES],
 //! ) {
-//!     let _ = compose_authorized(obs, dec, vecs);
+//!     let _ = scale_authorized(obs, dec, vecs);
 //! }
 //! ```
 //!
-//! 2. A raw [`liminika_kernel::SeamLink`] cannot bypass [`liminika_liminal::Clearance`] into
-//! [`compose_authorized`] (`E0308`):
+//! 2. A raw [`liminika_kernel::JunctionLink`] cannot bypass [`liminika_liminal::Clearance`] into
+//! [`scale_authorized`] (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_core::{VECTOR_LEN, compose_authorized};
-//! use liminika_kernel::{KernelDecision, MAX_LANES, SeamLink, VerifiedLink};
+//! use liminika_core::{VECTOR_LEN, scale_authorized};
+//! use liminika_kernel::{KernelDecision, MAX_LANES, JunctionLink, VerifiedLink};
 //!
 //! fn deny_raw_link(
-//!     link: &SeamLink<VerifiedLink>,
+//!     link: &JunctionLink<VerifiedLink>,
 //!     dec: &KernelDecision,
 //!     vecs: &[[i8; VECTOR_LEN]; MAX_LANES],
 //! ) {
-//!     let _ = compose_authorized(link, dec, vecs);
+//!     let _ = scale_authorized(link, dec, vecs);
 //! }
 //! ```
 
@@ -47,18 +47,18 @@
 use core::mem::{align_of, size_of};
 
 use liminika_kernel::{
-    KernelDecision, MAX_LANES, SYNTH_CHANNEL_HIGHER_ORDER_BIT, SYNTH_CHANNEL_PAIR_SHIFT,
-    SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT, SeamMatchInfo,
+    JunctionMatchInfo, KernelDecision, MAX_LANES, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
+    SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
 };
 use liminika_liminal::{
     ATOMIC_FRAME_BYTES, Action, Clearance, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
     POLICY_TAG_LOCAL_ONLY, Q7_SHIFT, Q7_UNIT, restrict_blocks_egress,
 };
 
-use crate::invariants::{I32_SIGN_SHIFT, POD_SIZE_COMPOSED_VECTOR64, Q7_SIGNED_MIN_I8, VECTOR_LEN};
+use crate::invariants::{I32_SIGN_SHIFT, POD_SIZE_SCALED_VECTOR64, Q7_SIGNED_MIN_I8, VECTOR_LEN};
 
 /// Dual-precision 192-byte (`#[repr(C, align(64))]`, zero implicit padding) output of
-/// [`scale_vector_64_q7`] and [`compose_authorized`].
+/// [`scale_vector_64_q7`] and [`scale_authorized`].
 ///
 /// Both arrays are derived in one branchless pass from the integer product:
 /// - `q7`: symmetric signed Q0.7 elements in `[-127, 127]`.
@@ -66,15 +66,15 @@ use crate::invariants::{I32_SIGN_SHIFT, POD_SIZE_COMPOSED_VECTOR64, Q7_SIGNED_MI
 ///   quantization-to-zero dead zones under physical headroom contraction.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComposedVector64 {
+pub struct ScaledVector64 {
     /// Symmetric signed Q0.7 elements (`[-127, 127]`).
     pub q7: [i8; VECTOR_LEN],
     /// Sub-LSB symmetric signed Q0.15 elements (`[-32512, 32512]`).
     pub q15: [i16; VECTOR_LEN],
 }
 
-impl ComposedVector64 {
-    /// Returns an all-zero fail-closed [`ComposedVector64`].
+impl ScaledVector64 {
+    /// Returns an all-zero fail-closed [`ScaledVector64`].
     #[inline(always)]
     #[must_use]
     pub const fn zeroed() -> Self {
@@ -99,7 +99,7 @@ impl ComposedVector64 {
     }
 }
 
-impl Default for ComposedVector64 {
+impl Default for ScaledVector64 {
     #[inline(always)]
     fn default() -> Self {
         Self::zeroed()
@@ -118,8 +118,8 @@ const fn select_i8(cond: bool, a: i8, b: i8) -> i8 {
 /// (`128`), emitting exact half-ULP symmetric-rounded `q7` and sub-LSB `q15` outputs.
 #[inline]
 #[must_use]
-pub const fn scale_vector_64_q7(vec: &[i8; VECTOR_LEN], scale_q7: u8) -> ComposedVector64 {
-    let mut out = ComposedVector64::zeroed();
+pub const fn scale_vector_64_q7(vec: &[i8; VECTOR_LEN], scale_q7: u8) -> ScaledVector64 {
+    let mut out = ScaledVector64::zeroed();
     if scale_q7 == 0 {
         return out;
     }
@@ -170,8 +170,8 @@ const fn channel_touches_blocked(channel_id: u16, blocked: u16) -> bool {
 const fn scale_selected_lane_vector(
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
-) -> Option<ComposedVector64> {
-    if decision.early_calm_return
+) -> Option<ScaledVector64> {
+    if decision.early_nominal_return
         || decision.turn_taint_vetoed
         || decision.pulse.is_fault()
         || !decision.lane.policy_report.is_clear()
@@ -191,7 +191,7 @@ const fn scale_selected_lane_vector(
 
 /// Clearance-gated `Lv.1 kernel -> Lv.2 core` bridge scaling the single adopted lane's 64-element
 /// vector by `decision.pulse.headroom_q7` strictly when a live epoch-bound `Lv.1`-minted
-/// [`Clearance<Action, SeamMatchInfo>`] witness is presented against an eligible [`KernelDecision`].
+/// [`Clearance<Action, JunctionMatchInfo>`] witness is presented against an eligible [`KernelDecision`].
 ///
 /// Rejects fail-closed (`None`) if the witness carries zero energy, does not match
 /// `decision.pulse.epoch_id`, touches a port blocked by egress confinement (including
@@ -200,11 +200,11 @@ const fn scale_selected_lane_vector(
 /// calm, faulted, vetoed, infeasible, or lacks a valid single adopted lane.
 #[inline]
 #[must_use]
-pub const fn compose_authorized(
-    clearance: &Clearance<Action, SeamMatchInfo>,
+pub const fn scale_authorized(
+    clearance: &Clearance<Action, JunctionMatchInfo>,
     decision: &KernelDecision,
     lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
-) -> Option<ComposedVector64> {
+) -> Option<ScaledVector64> {
     let info = clearance.as_ref();
     if info.link_energy_q7 == 0 {
         return None;
@@ -233,8 +233,8 @@ pub const fn compose_authorized(
 }
 
 const _: () = {
-    assert!(size_of::<ComposedVector64>() == POD_SIZE_COMPOSED_VECTOR64);
-    assert!(align_of::<ComposedVector64>() == ATOMIC_FRAME_BYTES);
+    assert!(size_of::<ScaledVector64>() == POD_SIZE_SCALED_VECTOR64);
+    assert!(align_of::<ScaledVector64>() == ATOMIC_FRAME_BYTES);
 };
 
 #[cfg(test)]
@@ -245,8 +245,8 @@ mod tests {
 
     #[test]
     fn vector_scale_layout_symmetry_and_zero_scale() {
-        assert_eq!(offset_of!(ComposedVector64, q7), 0);
-        assert_eq!(offset_of!(ComposedVector64, q15), 64);
+        assert_eq!(offset_of!(ScaledVector64, q7), 0);
+        assert_eq!(offset_of!(ScaledVector64, q15), 64);
 
         let mut vec = [0i8; VECTOR_LEN];
         vec[0] = i8::MIN;
@@ -271,11 +271,11 @@ mod tests {
     }
 
     #[test]
-    fn compose_authorized_rejects_vetoed_infeasible_and_egress_blocked_decisions() {
+    fn scale_authorized_rejects_vetoed_infeasible_and_egress_blocked_decisions() {
         use liminika_kernel::{
-            ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LaneSpec,
-            PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
-            SpaceTopology, step_kernel,
+            ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+            LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology,
+            step_kernel,
         };
         use liminika_liminal::{LACUNA_CODE_INTERIOR, PolicyEvalReport, PolicyTag, ScopeFrame};
 
@@ -289,9 +289,9 @@ mod tests {
 
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
             contact_lens: ContactLens::open(0x12_34_56_78, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 8,
         };
         let mut state = KernelState::new(4_096, 0);
@@ -309,20 +309,20 @@ mod tests {
             .action_clearance()
             .expect("clean decision must mint action clearance");
         let lane_vecs = [[16i8; VECTOR_LEN]; MAX_LANES];
-        let scaled = compose_authorized(witness, &clean_dec, &lane_vecs).unwrap();
+        let scaled = scale_authorized(witness, &clean_dec, &lane_vecs).unwrap();
         assert_eq!(scaled.q7[0], 16);
         assert_eq!(scaled.q15[0], 16 * 256);
 
         // 0. Cross-turn replay rejection: witness bound to epoch 1 fails against epoch 2.
         let next_dec = step_kernel(&topo, &policy, &mut state, &input);
         assert_ne!(next_dec.pulse.epoch_id, clean_dec.pulse.epoch_id);
-        assert!(compose_authorized(witness, &next_dec, &lane_vecs).is_none());
+        assert!(scale_authorized(witness, &next_dec, &lane_vecs).is_none());
 
         // 1. Unverified or vetoed lane policy report -> rejected even at matching epoch.
         let mut unverified_dec = step_kernel(&topo, &policy, &mut state, &input);
         unverified_dec.lane.policy_report = PolicyEvalReport::unverified_with_tags(PolicyTag::NONE);
         let unv_w = unverified_dec.action_clearance().unwrap();
-        assert!(compose_authorized(unv_w, &unverified_dec, &lane_vecs).is_none());
+        assert!(scale_authorized(unv_w, &unverified_dec, &lane_vecs).is_none());
 
         let mut vetoed_dec = step_kernel(&topo, &policy, &mut state, &input);
         let mut veto_clauses = [liminika_liminal::TagClause::disabled(); 8];
@@ -333,13 +333,13 @@ mod tests {
         );
         assert!(vetoed_dec.lane.policy_report.is_vetoed());
         let veto_w = vetoed_dec.action_clearance().unwrap();
-        assert!(compose_authorized(veto_w, &vetoed_dec, &lane_vecs).is_none());
+        assert!(scale_authorized(veto_w, &vetoed_dec, &lane_vecs).is_none());
 
         // 2. Infeasible drop result -> rejected at matching epoch.
         let mut infeasible_dec = step_kernel(&topo, &policy, &mut state, &input);
         infeasible_dec.lane.drop_res.feasible = false;
         let inf_w = infeasible_dec.action_clearance().unwrap();
-        assert!(compose_authorized(inf_w, &infeasible_dec, &lane_vecs).is_none());
+        assert!(scale_authorized(inf_w, &infeasible_dec, &lane_vecs).is_none());
 
         // 3. Egress-blocked channel touching witness seam -> rejected at matching epoch.
         let mut blocked_dec = step_kernel(&topo, &policy, &mut state, &input);
@@ -347,7 +347,7 @@ mod tests {
         let blk_right = blk_w.as_ref().right_channel;
         blocked_dec.pulse.egress_blocked_mask = 1 << blk_right;
         assert!(
-            compose_authorized(
+            scale_authorized(
                 blocked_dec.action_clearance().unwrap(),
                 &blocked_dec,
                 &lane_vecs
@@ -359,7 +359,7 @@ mod tests {
         let mut egress_dec = step_kernel(&topo, &policy, &mut state, &input);
         egress_dec.pulse.active_tag_mask |= POLICY_TAG_EGRESS_SINK | POLICY_TAG_LOCAL_ONLY;
         assert!(
-            compose_authorized(
+            scale_authorized(
                 egress_dec.action_clearance().unwrap(),
                 &egress_dec,
                 &lane_vecs

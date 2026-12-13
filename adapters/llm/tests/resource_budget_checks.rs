@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, DomainRuntime, EvaporationUnitSec, ExecutorSlotId,
-    NoopStateStore, PageLocator, SpaceBlueprint, SpaceId, WallClockSec,
+    AbsenceClockMode, AtlasBlueprint, DecayUnitSec, DomainRuntime, ExecutorSlotId, NoopStateStore,
+    PageLocator, SpaceBlueprint, SpaceId, WallClockSec,
 };
 use liminika_kernel::PORT_ROLE_ANCHOR;
 use liminika_liminal::{Lacuna, TemporalKind};
@@ -28,7 +28,7 @@ use liminika_llm::{
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, RademacherSimHash, SimHashEncoder, SimHashProjection,
 };
-use liminika_store::{default_host_bounds, default_host_resonance};
+use liminika_store::{default_host_bounds, default_host_residual};
 
 static BUDGET_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -162,15 +162,13 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             domain_tag: 1,
             topology: build_default_llm_topology(),
             bound_specs: default_host_bounds(),
-            resonance: default_host_resonance(),
+            residual: default_host_residual(),
             page_locator: PageLocator {
                 blueprint_rel: "sidecar_budget.lmnk".to_string(),
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                60,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
         }],
         cross_links: Vec::new(),
     };
@@ -179,7 +177,7 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
         &bp,
         Box::new(NoopStateStore),
         4,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         origin,
     )
     .expect("sidecar domain runtime");

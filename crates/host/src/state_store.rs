@@ -12,11 +12,11 @@
 
 use std::fmt;
 
-use liminika_core::{BoundBank, HorizonMap, TraceBank};
+use liminika_core::{BoundBank, PendingMap, TraceBank};
 use liminika_kernel::KernelState;
-use liminika_liminal::{BoundaryPulse, HORIZON_MAP_CAPACITY, LogicalEpoch, TRACE_BANK_CAPACITY};
+use liminika_liminal::{BoundaryPulse, LogicalEpoch, PENDING_MAP_CAPACITY, TRACE_BANK_CAPACITY};
 
-use crate::clock::{AbsenceClockMode, EvaporationUnitSec, WallClockSec};
+use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
 
@@ -29,8 +29,8 @@ pub const LMNKL_SCHEMA_VERSION: u32 = 2;
 /// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`TRACE_BANK_CAPACITY = 16`).
 pub const HOST_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
 
-/// Default stack capacity of [`HorizonMap`] persisted inside `.lmnkl` (`HORIZON_MAP_CAPACITY = 16`).
-pub const HOST_HORIZON_CAP: usize = HORIZON_MAP_CAPACITY;
+/// Default stack capacity of [`PendingMap`] persisted inside `.lmnkl` (`PENDING_MAP_CAPACITY = 16`).
+pub const HOST_PENDING_CAP: usize = PENDING_MAP_CAPACITY;
 
 /// Upper cap on absence evaporation ticks applied on reload (`255`).
 pub const MAX_ABSENCE_TICKS: u32 = 255;
@@ -44,8 +44,8 @@ pub struct HostMeta {
     pub logical_epoch_id: LogicalEpoch,
     /// Host wall-clock timestamp in Unix seconds when this state was last active.
     pub last_active_unix_sec: WallClockSec,
-    /// Seconds per absence evaporation tick (`EvaporationUnitSec::DISABLED` disables evaporation).
-    pub evaporation_unit_sec: EvaporationUnitSec,
+    /// Seconds per absence evaporation tick (`DecayUnitSec::DISABLED` disables evaporation).
+    pub decay_unit_sec: DecayUnitSec,
     /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed on reload.
     pub topology_crc32: u32,
     /// Parent space's `local_epoch` observed at this space's prior active cut (flagless freeze).
@@ -68,12 +68,12 @@ pub struct DormantSpaceState {
     /// `Lv.2` multi-axis physical resource bound bank.
     pub bound_bank: BoundBank<HOST_BOUND_AXES>,
     /// `Lv.2` cross-turn unresolved `Predicted` hypothesis map.
-    pub horizon_map: HorizonMap<HOST_HORIZON_CAP>,
+    pub pending_map: PendingMap<HOST_PENDING_CAP>,
 }
 
 impl DormantSpaceState {
     /// Applies `ticks` (capped at [`MAX_ABSENCE_TICKS`]) of absence evaporation across
-    /// [`TraceBank`], [`HorizonMap`], and [`KernelState::residual_trace`], returning the exact
+    /// [`TraceBank`], [`PendingMap`], and [`KernelState::residual_trace`], returning the exact
     /// tick count applied (`0..=255`).
     ///
     /// `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
@@ -85,11 +85,11 @@ impl DormantSpaceState {
     ) -> u32 {
         let clamped = ticks.min(MAX_ABSENCE_TICKS);
         for _ in 0..clamped {
-            let _ = self.trace_bank.evaporate_all(decay_shift);
-            let _ = self.horizon_map.tick_decay(decay_shift);
+            let _ = self.trace_bank.decay_all(decay_shift);
+            let _ = self.pending_map.tick_decay(decay_shift);
             self.kernel_state
                 .residual_trace
-                .evaporate(decay_shift, residual_floor_q7);
+                .decay(decay_shift, residual_floor_q7);
         }
         clamped
     }
@@ -134,17 +134,17 @@ impl DormantSpaceState {
     /// returning the number of logical evaporation ticks applied (`0..=255`).
     ///
     /// - Clock rollback (`now < last_active_unix_sec`) yields `0` ticks (safe fail-closed).
-    /// - `evaporation_unit_sec == 0` yields `0` ticks (deterministic test mode).
+    /// - `decay_unit_sec == 0` yields `0` ticks (deterministic test mode).
     /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
-    pub fn apply_absence_evaporation(
+    pub fn apply_absence_decay(
         &mut self,
         now_unix_sec: WallClockSec,
         decay_shift: u8,
         residual_floor_q7: u8,
     ) -> u32 {
-        let ticks = now_unix_sec.evaporation_ticks_since(
+        let ticks = now_unix_sec.decay_ticks_since(
             self.meta.last_active_unix_sec,
-            self.meta.evaporation_unit_sec,
+            self.meta.decay_unit_sec,
             MAX_ABSENCE_TICKS,
         );
         let applied = self.apply_absence_ticks(ticks, decay_shift, residual_floor_q7);

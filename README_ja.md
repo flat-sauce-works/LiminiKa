@@ -29,7 +29,7 @@
 | **多空間スケーリング（`1 -> 16 -> 256` 空間）** | ボード全体 VRAM `4,948 -> 4,948 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`532.2 KiB`）、コールド読込中央値 `1.005 ms` | ボード全体 VRAM `4,530 -> 4,530 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`945.2 KiB`）、コールド読込中央値 `1.354 ms` | フルスタック E2E（`full_stack_e2e`） |
 
 - **GPU VRAM 値の補足**：`4,948 MiB` / `4,530 MiB` は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・CUDA コンテキスト・OS/WDDM オーバーヘッド込み）であり、LiminiKa の空間スロット追加による VRAM 増分は **`0 B`** です。
-- **純粋 CPU カーネル（`+avx2,+fma`、`0 unsafe`、`0 alloc`）**：`step_kernel` 平常時（早期リターン） **`83.60 ns/step`**、動的フル経路 **`279.90 ns/step`**、`16x64` ベクトル合成 **`81.65 ns`**、`step_kernel -> compose_authorized` **`396.13 ns`**、`three_state_banks_step` **`59.74 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
+- **純粋 CPU カーネル（`+avx2,+fma`、`0 unsafe`、`0 alloc`）**：`step_kernel` 平常時（早期リターン） **`83.60 ns/step`**、動的フル経路 **`279.90 ns/step`**、`16x64` ベクトル合成 **`81.65 ns`**、`step_kernel -> scale_authorized` **`396.13 ns`**、`three_state_banks_step` **`59.74 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
 
 詳細な数値表・観測上の注記・指標定義・再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
 
@@ -60,8 +60,8 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 ```rust
 use liminika_kernel::{
-    ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+    ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PhysicalBoundSpec, PortSpec, ResidualPolicy,
     SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
@@ -79,9 +79,9 @@ topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
 let policy = KernelPolicy {
     bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-    resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+    residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
     contact_lens: ContactLens::open(0, 0),
-    seam_policy: SeamPolicy::with_egress_triad(),
+    junction_policy: JunctionPolicy::with_egress_triad(),
     step_budget_limit: 4,
 };
 let mut state = KernelState::new(8_192, 0);
@@ -92,7 +92,7 @@ input.observations[0].lacuna_code = Lacuna::Interior.code();
 input.observations[0].confidence_q7 = 100;
 
 let decision = step_kernel(&topo, &policy, &mut state, &input);
-assert!(decision.early_calm_return);
+assert!(decision.early_nominal_return);
 assert_eq!(decision.pulse.epoch_id.raw(), 1);
 ```
 
@@ -139,12 +139,12 @@ let _ = (outcome.input_lacuna, outcome.egress_blocked, outcome.steering_vector);
 space composite_hub {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     sig_hint = 0x10203040
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
 
     port core_anchor   { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-    port fact_port     { slot = 1 role = subspace restrict = immutable }
+    port fact_port     { slot = 1 role = subspace restrict = pinned }
     port egress_port   { slot = 2 role = subspace tags = egress_sink }
     port local_port    { slot = 3 role = subspace }
 
@@ -163,7 +163,7 @@ space composite_hub {
         restrict = local_only | no_egress
         state = "state/history_local.lmnkl"
         allow_bypass = true
-        evaporation_unit_sec = 600
+        decay_unit_sec = 600
     }
 }
 ```
@@ -196,7 +196,7 @@ LiminiKa はドメイン非依存コア基盤と公式アダプタを分離す�
 - **安全性・移植性・検証**：11 クレート中 **10** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・`catch_unwind`）のみに限定しています。**8/11** クレートが外部依存ゼロ、**6/11** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`UB = 0`**、ネイティブ C11/C++20 CTest **`2/2`** 通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で 20 件の主要不変量を自動検証し、CI の全 **41** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
 - **インメモリ処理とディスク I/O の分離**：`crates/host` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView` および調停用 `BrokerRecencyView` を含む）の下に `TopologyAtlas`・`DynamicSpaceTable`・`PageManager`・可視性分離型 `ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` v2）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
-- **2 層ハイブリッド LLM アダプタ ＆ ドメイン非依存射影基盤**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学（PCA・層化帰無較正・SimHash・2D Procrustes・Gram 整列）を分離し、`adapters/llm` では `.lmnkc` 非依存の `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` と `Clearance<Action>` 必須の `DeepRopeSteerer`（`compose_authorized`）を明確に分離しています。
+- **2 層ハイブリッド LLM アダプタ ＆ ドメイン非依存射影基盤**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学（PCA・層化帰無較正・SimHash・2D Procrustes・Gram 整列）を分離し、`adapters/llm` では `.lmnkc` 非依存の `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` と `Clearance<Action>` 必須の `DeepRopeSteerer`（`scale_authorized`）を明確に分離しています。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **13 関数** C-ABI を提供します。
 
 ### ドキュメント一覧

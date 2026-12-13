@@ -10,11 +10,11 @@
 //! - [`aligned`]: 64-byte atomic-frame alignment wrapper [`Aligned64`].
 //! - [`crc32`]: Pure integrity-only 16 KB Slice-by-16 IEEE 802.3 CRC32 (separated from locality).
 //! - [`vector_scale`]: Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and
-//!   clearance-gated `KernelDecision` bridge (`compose_authorized`).
+//!   clearance-gated `KernelDecision` bridge (`scale_authorized`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
 //! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
-//! - [`horizon_map`]: Cross-turn unresolved seam map [`HorizonMap`].
+//! - [`pending_map`]: Cross-turn unresolved junction map [`PendingMap`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -30,10 +30,10 @@ pub mod container;
 pub mod crc32;
 /// Pure mathematical 16 KB Slice-by-16 CRC32 lookup table (zero executable functions).
 mod crc32_lut;
-/// Cross-turn unresolved `Predicted` seam discovery bank.
-pub mod horizon_map;
 /// Single ledger of irreducible `Lv.2` mathematical, structural, and framing invariants.
 pub mod invariants;
+/// Cross-turn unresolved `Predicted` junction discovery bank.
+pub mod pending_map;
 /// Long-term consumptive decay memory bank.
 pub mod trace_bank;
 /// Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and `KernelDecision` bridge.
@@ -43,7 +43,7 @@ pub use self::aligned::*;
 pub use self::bound_bank::*;
 pub use self::container::*;
 pub use self::crc32::*;
-pub use self::horizon_map::*;
 pub use self::invariants::*;
+pub use self::pending_map::*;
 pub use self::trace_bank::*;
 pub use self::vector_scale::*;

@@ -404,7 +404,7 @@ impl<'a> DomainWholeView<'a> {
                 continue;
             }
             let entry = self.axis_telemetry.axes[idx];
-            let status = if entry.wall_or_fault {
+            let status = if entry.ceiling_or_fault {
                 "WALL_OR_FAULT"
             } else if entry.under_pressure {
                 "PRESSURE"

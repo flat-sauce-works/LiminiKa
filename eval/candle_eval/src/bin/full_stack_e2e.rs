@@ -32,10 +32,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use liminika_host::{
-    AtlasBlueprint, DomainRuntime, DomainStepRequest, EvaporationUnitSec, ExecutorSlotId,
+    AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainStepRequest, ExecutorSlotId,
     PersistenceMode, SpaceId, TopologyAtlas, WallClockSec,
 };
-use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
+use liminika_kernel::{KernelMode, ResidualPolicy, StepBudget};
 use liminika_llm::{
     CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
     LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
@@ -43,7 +43,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, LocalStateStore, SigningKeyPair,
-    VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
+    VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
     pack_lmnk_to_lmnkp, verify_lmnkp,
 };
 
@@ -387,7 +387,7 @@ fn eval_ood_probe(
     let (q, toks) = backend.extract_macro_micro(prompt, prebake.layer_mask)?;
     let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
     let is_unobs = matches!(out.regime, CorpusRegime::Unobserved);
-    let early = out.decision.early_calm_return;
+    let early = out.decision.early_nominal_return;
     if is_unobs && early {
         return Ok(OodRecord {
             unobserved: true,
@@ -522,7 +522,7 @@ pub(crate) fn mount_paged_runtime(
             sp.page_locator.state_rel = Some(format!("state/{}.lmnkl", sp.name));
         }
         if sp.name == "domain_en_primary" {
-            sp.resonance = ResonancePolicy::new(KernelMode::Echo, 2, 8, 0);
+            sp.residual = ResidualPolicy::new(KernelMode::Residual, 2, 8, 0);
         }
     }
     let store = LocalStateStore::new(
@@ -535,7 +535,7 @@ pub(crate) fn mount_paged_runtime(
         &bp,
         Box::new(store),
         cfg.lru_cap,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::ZERO,
     )?;
     let mut llm_cache = LlmSlotCache::new(
@@ -694,7 +694,7 @@ fn run_proof1_paired_accuracy(
         &full_doc,
         "full_stack_e2e.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )?;
     let full_atlas = TopologyAtlas::from_blueprint(&full_bp)?;
 
@@ -743,7 +743,7 @@ fn run_proof1_paired_accuracy(
         verified_pkg.integrity.algorithm
     );
     let (portable_bp, portable_atlas) =
-        verified_pkg.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+        verified_pkg.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     if portable_atlas.public_base_crc32() != full_atlas.public_base_crc32() {
         return Err(format!(
             "public_base_crc32 mismatch: full=0x{:08X} pkg=0x{:08X}",

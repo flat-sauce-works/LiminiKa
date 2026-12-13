@@ -16,10 +16,9 @@ pub use liminika_liminal::{
     CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
     CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_SIGNATURE_BYTES, CONTAINER_VERSION_V09,
     MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST,
-    SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP,
-    SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY,
-    SECTION_KIND_TRACE_BANK, SECTION_KIND_VECTOR_BANK, SECTION_NS_SECURITY_MIN,
-    SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES, VECTOR_LEN,
+    SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE,
+    SECTION_KIND_PENDING_MAP, SECTION_KIND_SIGNATURE, SECTION_KIND_TRACE_BANK,
+    SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES, U64_BYTES, VECTOR_LEN,
 };
 
 // ===================================================================
@@ -144,8 +143,8 @@ pub const BOUND_SUMMARY_RESERVED_LEN: usize = 3;
 /// Exact byte size of `Aligned64<u8>` (`ATOMIC_FRAME_BYTES = 64` bytes).
 pub const POD_SIZE_ALIGNED64: usize = ATOMIC_FRAME_BYTES;
 
-/// Exact byte size of `ComposedVector64` (`192` bytes, `align(64)`).
-pub const POD_SIZE_COMPOSED_VECTOR64: usize = 192;
+/// Exact byte size of `ScaledVector64` (`192` bytes, `align(64)`).
+pub const POD_SIZE_SCALED_VECTOR64: usize = 192;
 
 /// Exact byte size of `TraceSlot` (`16` bytes, `align(4)`).
 pub const POD_SIZE_TRACE_SLOT: usize = 16;
@@ -153,17 +152,17 @@ pub const POD_SIZE_TRACE_SLOT: usize = 16;
 /// Exact byte size of `BoundSummary` (`8` bytes, `align(1)`).
 pub const POD_SIZE_BOUND_SUMMARY: usize = 8;
 
-/// Exact byte size of `RetentionVessel` (`8` bytes, `align(4)`).
-pub const POD_SIZE_RETENTION_VESSEL: usize = 8;
+/// Exact byte size of `RetentionState` (`8` bytes, `align(4)`).
+pub const POD_SIZE_RETENTION_STATE: usize = 8;
 
-/// Exact byte size of `HorizonEntry` (`28` bytes, `align(4)`).
-pub const POD_SIZE_HORIZON_ENTRY: usize = 28;
+/// Exact byte size of `PendingEntry` (`28` bytes, `align(4)`).
+pub const POD_SIZE_PENDING_ENTRY: usize = 28;
 
-/// Exact byte size of `HorizonSlot` (`32` bytes, `align(4)`).
-pub const POD_SIZE_HORIZON_SLOT: usize = 32;
+/// Exact byte size of `PendingSlot` (`32` bytes, `align(4)`).
+pub const POD_SIZE_PENDING_SLOT: usize = 32;
 
 /// Sentinel slot index indicating no trace slot matched (`0xFFFF`).
 pub const NO_SLOT_INDEX: u16 = u16::MAX;
 
-/// Zero-initialized reserved tail length inside each 32-byte `HorizonSlot` (`3` bytes).
-pub const HORIZON_SLOT_RESERVED_LEN: usize = 3;
+/// Zero-initialized reserved tail length inside each 32-byte `PendingSlot` (`3` bytes).
+pub const PENDING_SLOT_RESERVED_LEN: usize = 3;

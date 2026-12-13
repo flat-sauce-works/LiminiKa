@@ -5,8 +5,8 @@
 //! fail-closed persistent local state store ([`LocalStateStore`]).
 //!
 //! - Uses **strictly** `Lv.1`/`Lv.2` SSOT verified restore APIs (`KernelState::from_verified_parts`,
-//!   `TraceBank::restore_slot`, `BoundBank::from_parts`, `CutFace::<Predicted>::from_raw_verified`,
-//!   `HorizonEntry::from_verified_parts`, `HorizonMap::restore_entry`).
+//!   `TraceBank::restore_slot`, `BoundBank::from_parts`, `ChannelFace::<Predicted>::from_raw_verified`,
+//!   `PendingEntry::from_verified_parts`, `PendingMap::restore_entry`).
 //! - Implements [`liminika_host::SpaceStateStore`] so `liminika-host::PageManager` remains
 //!   pure in-memory, `0`-dependency, and WASM-compatible.
 
@@ -19,17 +19,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
-    HorizonEntry, HorizonMap, MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
+    MAX_CONTAINER_BYTES, POD_SIZE_TRACE_SLOT, PendingEntry, PendingMap, SECTION_KIND_BOUND_BANK,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_TRACE_BANK, SectionInput,
     TraceBank, TraceSlot,
 };
 use liminika_host::{
-    DormantSpaceState, EvaporationUnitSec, HOST_BOUND_AXES, HOST_HORIZON_CAP, HOST_TRACE_CAP,
-    HostMeta, LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META, SpaceStateStore,
-    StateStoreError, WallClockSec,
+    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
+    LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META, SpaceStateStore, StateStoreError,
+    WallClockSec,
 };
 use liminika_kernel::{
-    CutFace, CutFaceRaw, CutShape, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
+    ChannelFace, ChannelFaceRaw, ChannelMaskSpec, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
     PhysicalBoundSpec, ResourceBound,
 };
 use liminika_liminal::{
@@ -146,7 +146,7 @@ pub fn encode_lmnkl(
     let kstate_bytes = encode_kernel_state(&state.kernel_state);
     let trace_bytes = encode_trace_bank(&state.trace_bank);
     let bound_bytes = encode_bound_bank(&state.bound_bank);
-    let horizon_bytes = encode_horizon_map(&state.horizon_map);
+    let horizon_bytes = encode_pending_map(&state.pending_map);
 
     let sections = [
         SectionInput {
@@ -170,7 +170,7 @@ pub fn encode_lmnkl(
             payload: &bound_bytes,
         },
         SectionInput {
-            kind: SECTION_KIND_HORIZON_MAP,
+            kind: SECTION_KIND_PENDING_MAP,
             flags: 0,
             payload: &horizon_bytes,
         },
@@ -247,16 +247,16 @@ pub fn decode_lmnkl(
     let bound_bank = decode_bound_bank(bound_raw)?;
 
     let (_, horizon_raw) = view
-        .find_section(SECTION_KIND_HORIZON_MAP)
+        .find_section(SECTION_KIND_PENDING_MAP)
         .ok_or_else(|| StateIoError::InvalidSectionPayload("missing horizon map".to_string()))?;
-    let horizon_map = decode_horizon_map(horizon_raw)?;
+    let pending_map = decode_pending_map(horizon_raw)?;
 
     Ok(DormantSpaceState {
         meta,
         kernel_state,
         trace_bank,
         bound_bank,
-        horizon_map,
+        pending_map,
     })
 }
 
@@ -569,8 +569,8 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     out[41] = p.conflict_q7;
     out[42] = p.residual_q7;
     out[43] = p.verified_link_count;
-    out[44] = p.bridged_link_count;
-    out[45] = p.latent_echo_count;
+    out[44] = p.provisional_link_count;
+    out[45] = p.synthetic_pair_count;
     out[46] = p.budget_remaining;
     out[47] = p.confidence_q7;
     out[48] = p.tension_q7;
@@ -613,8 +613,8 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         conflict_q7: b[41],
         residual_q7: b[42],
         verified_link_count: b[43],
-        bridged_link_count: b[44],
-        latent_echo_count: b[45],
+        provisional_link_count: b[44],
+        synthetic_pair_count: b[45],
         budget_remaining: b[46],
         confidence_q7: b[47],
         tension_q7: b[48],
@@ -634,7 +634,7 @@ fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
     out[0..4].copy_from_slice(&m.schema_version.to_le_bytes());
     out[4..8].copy_from_slice(&m.logical_epoch_id.to_le_bytes());
     out[8..16].copy_from_slice(&m.last_active_unix_sec.to_le_bytes());
-    out[16..20].copy_from_slice(&m.evaporation_unit_sec.to_le_bytes());
+    out[16..20].copy_from_slice(&m.decay_unit_sec.to_le_bytes());
     out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
     out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
     out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
@@ -655,7 +655,7 @@ fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
         last_active_unix_sec: WallClockSec::from_le_bytes([
             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
         ]),
-        evaporation_unit_sec: EvaporationUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
+        decay_unit_sec: DecayUnitSec::from_le_bytes([b[16], b[17], b[18], b[19]]),
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
         last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
         phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
@@ -814,16 +814,16 @@ fn decode_bound_bank(b: &[u8]) -> Result<BoundBank<HOST_BOUND_AXES>, StateIoErro
     })
 }
 
-fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
+fn encode_pending_map(map: &PendingMap<HOST_PENDING_CAP>) -> Vec<u8> {
     let mut count = 0u16;
-    for idx in 0..HOST_HORIZON_CAP {
+    for idx in 0..HOST_PENDING_CAP {
         if map.get(idx).is_some() {
             count += 1;
         }
     }
     let mut out = Vec::with_capacity(2 + (count as usize) * HORIZON_RECORD_BYTES);
     out.extend_from_slice(&count.to_le_bytes());
-    for idx in 0..HOST_HORIZON_CAP {
+    for idx in 0..HOST_PENDING_CAP {
         if let Some(entry) = map.get(idx) {
             let r = entry.face.raw();
             out.extend_from_slice(&(idx as u16).to_le_bytes());
@@ -839,35 +839,35 @@ fn encode_horizon_map(map: &HorizonMap<HOST_HORIZON_CAP>) -> Vec<u8> {
             out.push(r.energy_q7);
             out.push(r.temporal_kind);
             out.extend_from_slice(&r.source_sig.to_le_bytes());
-            out.extend_from_slice(&encode_energy_trace(&entry.vessel.trace));
-            out.extend_from_slice(&entry.vessel.born_epoch.to_le_bytes());
+            out.extend_from_slice(&encode_energy_trace(&entry.retention.trace));
+            out.extend_from_slice(&entry.retention.created_epoch.to_le_bytes());
         }
     }
     out
 }
 
-fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoError> {
+fn decode_pending_map(b: &[u8]) -> Result<PendingMap<HOST_PENDING_CAP>, StateIoError> {
     if b.len() < 2 {
         return Err(StateIoError::InvalidSectionPayload(
             "horizon map header truncated".to_string(),
         ));
     }
     let count = u16::from_le_bytes([b[0], b[1]]) as usize;
-    if count > HOST_HORIZON_CAP || b.len() != 2 + count * HORIZON_RECORD_BYTES {
+    if count > HOST_PENDING_CAP || b.len() != 2 + count * HORIZON_RECORD_BYTES {
         return Err(StateIoError::InvalidSectionPayload(
             "horizon map record length mismatch".to_string(),
         ));
     }
-    let mut map = HorizonMap::empty();
+    let mut map = PendingMap::empty();
     for rec_i in 0..count {
         let off = 2 + rec_i * HORIZON_RECORD_BYTES;
         let sl = &b[off..off + HORIZON_RECORD_BYTES];
         let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
-        let raw = CutFaceRaw {
+        let raw = ChannelFaceRaw {
             channel_id: u16::from_le_bytes([sl[2], sl[3]]),
             polarity: sl[4],
             depth: sl[5],
-            shape: CutShape {
+            shape: ChannelMaskSpec {
                 channel_mask: u16::from_le_bytes([sl[6], sl[7]]),
                 required_mask: u16::from_le_bytes([sl[8], sl[9]]),
                 min_overlap_bits: sl[10],
@@ -880,17 +880,17 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
             source_sig: u32::from_le_bytes([sl[18], sl[19], sl[20], sl[21]]),
         };
         let trace = decode_energy_trace(&sl[22..26]);
-        let born_epoch = LogicalEpoch::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
+        let created_epoch = LogicalEpoch::from_le_bytes([sl[26], sl[27], sl[28], sl[29]]);
 
-        let face = CutFace::<Predicted>::from_raw_verified(raw).ok_or_else(|| {
+        let face = ChannelFace::<Predicted>::from_raw_verified(raw).ok_or_else(|| {
             StateIoError::InvalidSectionPayload(format!(
-                "CutFace::<Predicted>::from_raw_verified rejected record {rec_i}"
+                "ChannelFace::<Predicted>::from_raw_verified rejected record {rec_i}"
             ))
         })?;
         let entry =
-            HorizonEntry::from_verified_parts(face, trace, born_epoch).ok_or_else(|| {
+            PendingEntry::from_verified_parts(face, trace, created_epoch).ok_or_else(|| {
                 StateIoError::InvalidSectionPayload(format!(
-                    "HorizonEntry::from_verified_parts rejected record {rec_i}"
+                    "PendingEntry::from_verified_parts rejected record {rec_i}"
                 ))
             })?;
         if map.get(slot_idx).is_some() {
@@ -900,7 +900,7 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
         }
         if !map.restore_entry(slot_idx, entry) {
             return Err(StateIoError::InvalidSectionPayload(format!(
-                "HorizonMap::restore_entry rejected slot {slot_idx}"
+                "PendingMap::restore_entry rejected slot {slot_idx}"
             )));
         }
     }
@@ -910,15 +910,15 @@ fn decode_horizon_map(b: &[u8]) -> Result<HorizonMap<HOST_HORIZON_CAP>, StateIoE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use liminika_kernel::{CutShape, MIN_OVERLAP_BITS, SEAM_POLARITY_PREDICTED};
+    use liminika_kernel::{ChannelMaskSpec, JUNCTION_POLARITY_PREDICTED, MIN_OVERLAP_BITS};
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL};
 
     #[test]
     fn decode_horizon_map_rejects_duplicate_slot_index() {
-        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
             channel_id: 1,
-            polarity: SEAM_POLARITY_PREDICTED,
+            polarity: JUNCTION_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
@@ -928,17 +928,17 @@ mod tests {
             source_sig: 0x1122_3344,
         })
         .unwrap();
-        let mut map = HorizonMap::<HOST_HORIZON_CAP>::empty();
+        let mut map = PendingMap::<HOST_PENDING_CAP>::empty();
         assert!(map.retain_predicted(face, LogicalEpoch::new(3)));
 
         // Encode a valid 1-entry payload, then duplicate its 30-byte record with count = 2.
-        let one = encode_horizon_map(&map);
+        let one = encode_pending_map(&map);
         let mut dup = Vec::with_capacity(2 + 2 * HORIZON_RECORD_BYTES);
         dup.extend_from_slice(&2u16.to_le_bytes());
         dup.extend_from_slice(&one[2..]);
         dup.extend_from_slice(&one[2..]);
 
-        let err = decode_horizon_map(&dup).unwrap_err();
+        let err = decode_pending_map(&dup).unwrap_err();
         assert!(
             matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate horizon slot index")),
             "unexpected error: {err:?}"
@@ -965,10 +965,10 @@ mod tests {
         pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
         assert!(pulse.validate_invariants());
 
-        let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-        let tl_face = CutFace::<Predicted>::from_raw_verified(CutFaceRaw {
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let tl_face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
             channel_id: 2,
-            polarity: SEAM_POLARITY_PREDICTED,
+            polarity: JUNCTION_POLARITY_PREDICTED,
             depth: 1,
             shape,
             policy_tag: PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
@@ -978,7 +978,7 @@ mod tests {
             source_sig: 0xAA_BB_CC_DD,
         })
         .unwrap();
-        let mut hmap = HorizonMap::<HOST_HORIZON_CAP>::empty();
+        let mut hmap = PendingMap::<HOST_PENDING_CAP>::empty();
         assert!(hmap.retain_predicted(tl_face, LogicalEpoch::new(7)));
 
         let mut kstate = KernelState::new(4_000, 0);
@@ -992,7 +992,7 @@ mod tests {
                 schema_version: LMNKL_SCHEMA_VERSION,
                 logical_epoch_id: LogicalEpoch::new(7),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
-                evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+                decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: 0xDEAD_BEEF,
                 last_seen_parent_epoch: LogicalEpoch::new(42),
                 phase_window_bits: 0b1010_0101,
@@ -1001,7 +1001,7 @@ mod tests {
             kernel_state: kstate,
             trace_bank: TraceBank::empty(),
             bound_bank: BoundBank::new(bounds, [4_000, 4_000]).unwrap(),
-            horizon_map: hmap,
+            pending_map: hmap,
         };
 
         let bytes = encode_lmnkl(&state, None).expect("encode v2 .lmnkl");
@@ -1009,7 +1009,7 @@ mod tests {
             decode_lmnkl(&bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap();
         assert_eq!(decoded, state);
         assert_eq!(
-            decoded.horizon_map.get(0).unwrap().face.raw().temporal_kind,
+            decoded.pending_map.get(0).unwrap().face.raw().temporal_kind,
             TEMPORAL_KIND_TIMELESS
         );
 

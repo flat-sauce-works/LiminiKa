@@ -12,14 +12,14 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use liminika_core::{
-    BoundBank, HorizonMap, TraceBank, TraceDeposit, VECTOR_LEN, compose_authorized,
+    BoundBank, PendingMap, TraceBank, TraceDeposit, VECTOR_LEN, scale_authorized,
     scale_vector_64_q7,
 };
 use liminika_kernel::{
-    ContactLens, CutFace, CutShape, FULL_SIG_MASK, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ChannelFace, ChannelMaskSpec, ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput,
+    KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED,
+    LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
+    PortSpec, ResidualPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
     ValidatedTopology, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
@@ -119,9 +119,9 @@ fn build_pipeline_fixture() -> (
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
-        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Residual, 2, 16, 0),
         contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
 
@@ -167,11 +167,11 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
     )
     .unwrap();
     let mut tbank: TraceBank<8> = TraceBank::empty();
-    let mut hmap: HorizonMap<8> = HorizonMap::empty();
+    let mut hmap: PendingMap<8> = PendingMap::empty();
 
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let actual_a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
-    let actual_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let actual_a = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let actual_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
 
     let iters = if cfg!(miri) { 4 } else { 128 };
     let guard = AllocGuard::start();
@@ -181,7 +181,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
         let clearance = dec
             .action_clearance()
             .expect("verified anchor seam must mint Action clearance");
-        let composed = compose_authorized(clearance, &dec, &lane_vecs).unwrap();
+        let composed = scale_authorized(clearance, &dec, &lane_vecs).unwrap();
         assert!(!composed.is_zero());
 
         let summary = bbank.observe_all(&[10_000, 9_000, 8_000], &[false, false, false]);
@@ -195,7 +195,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
             amount_q7: 40,
             floor_q7: 0,
         });
-        let _ = tbank.evaporate_all(2);
+        let _ = tbank.decay_all(2);
         let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
 
         let mut budget = StepBudget::new(2);
@@ -203,7 +203,7 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
             let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
         }
         let _ = hmap.tick_decay(2);
-        let _ = hmap.probe_actual(&actual_b, &policy.seam_policy);
+        let _ = hmap.probe_actual(&actual_b, &policy.junction_policy);
     }
 
     assert_eq!(
@@ -247,14 +247,14 @@ fn release_lv2_core_latency_probe() {
     }
     let scale_ns = (t_scale.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 1B. Standalone single-lane compose_authorized (64B headroom scaler).
+    // 1B. Standalone single-lane scale_authorized (64B headroom scaler).
     let ref_dec = step_kernel(&topo, &policy, &mut kstate, &input);
     let ref_clearance = ref_dec
         .action_clearance()
         .expect("fixture must mint Action clearance");
     let t_auth = Instant::now();
     for _ in 0..iters {
-        if let Some(v) = compose_authorized(
+        if let Some(v) = scale_authorized(
             std::hint::black_box(ref_clearance),
             std::hint::black_box(&ref_dec),
             std::hint::black_box(&lane_vecs),
@@ -264,7 +264,7 @@ fn release_lv2_core_latency_probe() {
     }
     let auth_ns = (t_auth.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 2. End-to-end step_kernel (dynamic) -> compose_authorized.
+    // 2. End-to-end step_kernel (dynamic) -> scale_authorized.
     let t_e2e = Instant::now();
     for _ in 0..iters {
         let dec = step_kernel(
@@ -274,14 +274,14 @@ fn release_lv2_core_latency_probe() {
             std::hint::black_box(&input),
         );
         if let Some(clearance) = dec.action_clearance()
-            && let Some(v) = compose_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
+            && let Some(v) = scale_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
         {
             sink = sink.wrapping_add(i64::from(v.q15[0]));
         }
     }
     let e2e_ns = (t_e2e.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 2B. End-to-end step_kernel_validated (dynamic) -> compose_authorized.
+    // 2B. End-to-end step_kernel_validated (dynamic) -> scale_authorized.
     let t_ve2e = Instant::now();
     for _ in 0..iters {
         let dec = step_kernel_validated(
@@ -291,14 +291,14 @@ fn release_lv2_core_latency_probe() {
             std::hint::black_box(&input),
         );
         if let Some(clearance) = dec.action_clearance()
-            && let Some(v) = compose_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
+            && let Some(v) = scale_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
         {
             sink = sink.wrapping_add(i64::from(v.q15[0]));
         }
     }
     let ve2e_ns = (t_ve2e.elapsed().as_nanos() as f64) / (iters as f64);
 
-    // 3. Three fixed-capacity state banks step (BoundBank<3> + TraceBank<8> + HorizonMap<8>).
+    // 3. Three fixed-capacity state banks step (BoundBank<3> + TraceBank<8> + PendingMap<8>).
     let mut bbank = BoundBank::new(
         [
             PhysicalBoundSpec::new(24_000, 2_000, 2, 12, 32),
@@ -309,10 +309,10 @@ fn release_lv2_core_latency_probe() {
     )
     .unwrap();
     let mut tbank: TraceBank<8> = TraceBank::empty();
-    let mut hmap: HorizonMap<8> = HorizonMap::empty();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
-    let actual_a = CutFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
-    let actual_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let mut hmap: PendingMap<8> = PendingMap::empty();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let actual_a = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
+    let actual_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78).unwrap();
 
     let t_org = Instant::now();
     for step in 0..iters {
@@ -325,14 +325,14 @@ fn release_lv2_core_latency_probe() {
             amount_q7: 40,
             floor_q7: 0,
         });
-        let _ = tbank.evaporate_all(2);
+        let _ = tbank.decay_all(2);
         let _ = tbank.recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 10, 0, 0);
         let mut budget = StepBudget::new(2);
         if let Some(pred) = actual_a.abstract_upward(&mut budget, 2) {
             let _ = hmap.retain_predicted(pred, liminika_liminal::LogicalEpoch::new(step as u32));
         }
         let _ = hmap.tick_decay(2);
-        if let Some(hit) = hmap.probe_actual(&actual_b, &policy.seam_policy) {
+        if let Some(hit) = hmap.probe_actual(&actual_b, &policy.junction_policy) {
             sink = sink.wrapping_add(i64::from(hit.remaining_energy_q7));
         }
         sink = sink.wrapping_add(i64::from(s.min_headroom_q7));

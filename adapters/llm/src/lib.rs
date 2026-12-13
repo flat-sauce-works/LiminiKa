@@ -9,8 +9,8 @@
 //!   ([`LlmContourProjector`] -> [`LlmContourDirective`]) suitable for external sidecar runtimes
 //!   (e.g., `llama.cpp`) with zero model-weight hooks.
 //! - **Deep RoPE steering layer ([`steerer`])**: Clearance-gated [`DeepRopeSteerer`] requiring a
-//!   borrowed `Lv.1` `Clearance<Action, SeamMatchInfo>` witness into `Lv.2`
-//!   [`liminika_core::compose_authorized`] over a verified `.lmnkc` [`PrebakeArtifact`].
+//!   borrowed `Lv.1` `Clearance<Action, JunctionMatchInfo>` witness into `Lv.2`
+//!   [`liminika_core::scale_authorized`] over a verified `.lmnkc` [`PrebakeArtifact`].
 //!
 //! # Feature Flags
 //! - `runtime` *(enabled by default)*: Enables `runtime_bridge` (`LlmSlotCache`,
@@ -111,9 +111,9 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use liminika_host::{
         AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, AxisTelemetryEntry,
-        AxisTelemetrySnapshot, BrokerDomain, BrokerPolicy, BrokerRecencyView, DomainId,
-        DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome, DomainStepRequest,
-        DomainWholeView, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
+        AxisTelemetrySnapshot, BrokerDomain, BrokerPolicy, BrokerRecencyView, DecayUnitSec,
+        DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
+        DomainStepRequest, DomainWholeView, ExecutorSlotHook, ExecutorSlotId, HoldTicks,
         HostTelemetrySource, MapTelemetrySnapshot, NoopStateStore, ObserverIndex, PageLocator,
         PageManager, PersistenceMode, PulseVisibility, ResourceBroker, SlotHookError,
         SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, TelemetryScope, TopologyAtlas,
@@ -126,6 +126,6 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use liminika_store::{
         IntegrityPolicy, LocalStateStore, compile_lmnk_source_to_atlas, compile_spec_to_blueprint,
-        default_host_bounds, default_host_resonance,
+        default_host_bounds, default_host_residual,
     };
 }
