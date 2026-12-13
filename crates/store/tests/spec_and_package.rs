@@ -17,7 +17,7 @@ use liminika_host::{
     AtlasBlueprint, AtlasError, PageLocator, SpaceBlueprint, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{
-    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
     PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, TagClause};
@@ -216,7 +216,7 @@ space local_parent {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
@@ -585,7 +585,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         .expect("build DomainRuntime from example .lmnk");
 
         let mut calm_in = KernelInput::empty();
-        calm_in.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        calm_in.scope = ScopeFrame::new(0b01, 0b01, 0);
         calm_in.observations[0].locality_sig = 0x0A0B_0C0D;
         calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         calm_in.observations[0].confidence_q7 = 100;
@@ -646,7 +646,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
             // Problem turn on fast_monitor -> consults stable_baseline once, local_epoch += 1,
             // and stable_baseline stays at epoch 0.
             let mut prob_in = calm_in;
-            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0, 0);
+            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0);
             prob_in.observations[1].locality_sig = 0x3A3B_3C3D;
             prob_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
             prob_in.observations[1].conflict_q7 = 48;
@@ -714,7 +714,7 @@ space root {
 
         space leaf {
             parent_port = 1
-            role = hypothesis
+            role = temporal
             allow_bypass = true
             parent_evap_epochs = 2
             local_only = true
@@ -738,7 +738,7 @@ space root {
 
     let make_in = |sig: u32| {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
         inp.observations[0].locality_sig = sig;
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[0].confidence_q7 = 100;
@@ -951,7 +951,7 @@ space hub {
 
     space pub_rules {
         kind = timeless
-        role = timeless | read_only
+        role = timeless
     }
 }
 "#;

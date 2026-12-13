@@ -86,7 +86,7 @@ space vault {
 space root {
     role = anchor
     port a { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
-    port out { slot = 1 role = hypothesis tags = egress_sink }
+    port out { slot = 1 role = temporal tags = egress_sink }
     lane l { ports = a | out required = a egress_path = true }
 }
 "#;

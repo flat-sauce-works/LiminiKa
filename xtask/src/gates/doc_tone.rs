@@ -200,7 +200,7 @@ mod tests {
 
         let clean_md = concat!(
             "> [!NOTE]\n",
-            "> Verified `#![no_std]` and `#![forbid(unsafe_code)]` with `LMNK_CONTAINER_MAGIC` ",
+            "> Verified `#![no_std]` and `#![forbid(unsafe_code)]` with `LMNK_CONTAINER_SIGNATURE` ",
             "(`magic` member) format signature, category, liminal, heartbeat, synchronize, chr.\n",
             "[![Core: no_std](https://img.shields.io/badge/Core-%23!%5Bno__std%5D-blue.svg)](#arch)\n",
             "Inspired by *Doki Doki Literature Club!* (*Limina* + *Monika*).\n",

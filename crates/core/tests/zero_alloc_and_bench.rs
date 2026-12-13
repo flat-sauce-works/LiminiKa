@@ -12,15 +12,15 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use liminika_core::{
-    BoundBank, ComposeRequest, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_authorized, compose_signed_slots_16x64,
+    BoundBank, HorizonMap, TraceBank, TraceDeposit, VECTOR_LEN, compose_authorized,
+    scale_vector_64_q7,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, KernelInput, KernelMode, KernelPolicy,
-    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LENS_FLAG_STAMP_RESIDUAL,
-    LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    KernelState, LANE_FLAG_BYPASS_OK, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    ValidatedTopology, step_kernel, step_kernel_validated,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED,
@@ -103,12 +103,12 @@ fn build_pipeline_fixture() -> (
     topo.ports[2] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
@@ -120,16 +120,13 @@ fn build_pipeline_fixture() -> (
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32),
         resonance: ResonancePolicy::new(KernelMode::Echo, 2, 16, 0),
-        contact_lens: ContactLens::open(
-            0x12_34_56_78,
-            LENS_FLAG_STAMP_RESIDUAL | LENS_FLAG_EXTERIOR_AS_PREDICTED,
-        ),
+        contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
         seam_policy: SeamPolicy::with_egress_triad(),
         step_budget_limit: 4,
     };
 
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
+    input.scope = ScopeFrame::new(1, 0b1111, 0b1111);
     input.load_sample_q15 = 8_192;
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
@@ -234,34 +231,21 @@ fn counting_alloc_positive_control_canary() {
 #[ignore = "manual release latency probe"]
 fn release_lv2_core_latency_probe() {
     let (topo, policy, input, lane_vecs) = build_pipeline_fixture();
+    let vtopo = ValidatedTopology::try_new(topo).expect("fixture topology must be valid");
     let mut kstate = KernelState::new(8_192, 0);
-
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    for (s, row) in slots.iter_mut().enumerate() {
-        for (e, cell) in row.iter_mut().enumerate() {
-            *cell = (((s as i32) * 19 - (e as i32) * 7) % 120) as i8;
-        }
-    }
-    let req = ComposeRequest {
-        weights_q7: [40, 35, 25, 28, 12, 10, 18, 9, 50, 11, 8, 7, 19, 23, 5, 3],
-        slot_count: 16,
-        source_mask: 0xFFFF,
-        pull_mask: 0x00FF,
-        reject_mask: 0xFF00,
-        global_scale_q7: 96,
-    };
+    let mut vkstate = KernelState::new(8_192, 0);
 
     let iters: u64 = 500_000;
     let mut sink: i64 = 0;
 
-    // 1. Standalone 16x64 safe composer (legacy 0x0000_0800 C-ABI reference).
-    let t_comp = Instant::now();
+    // 1. Standalone 64B Q0.7 headroom scaler.
+    let sample_vec = lane_vecs[0];
+    let t_scale = Instant::now();
     for _ in 0..iters {
-        let out =
-            compose_signed_slots_16x64(std::hint::black_box(&slots), std::hint::black_box(&req));
+        let out = scale_vector_64_q7(std::hint::black_box(&sample_vec), std::hint::black_box(96));
         sink = sink.wrapping_add(i64::from(out.q15[0]));
     }
-    let comp_ns = (t_comp.elapsed().as_nanos() as f64) / (iters as f64);
+    let scale_ns = (t_scale.elapsed().as_nanos() as f64) / (iters as f64);
 
     // 1B. Standalone single-lane compose_authorized (64B headroom scaler).
     let ref_dec = step_kernel(&topo, &policy, &mut kstate, &input);
@@ -296,6 +280,23 @@ fn release_lv2_core_latency_probe() {
         }
     }
     let e2e_ns = (t_e2e.elapsed().as_nanos() as f64) / (iters as f64);
+
+    // 2B. End-to-end step_kernel_validated (dynamic) -> compose_authorized.
+    let t_ve2e = Instant::now();
+    for _ in 0..iters {
+        let dec = step_kernel_validated(
+            std::hint::black_box(vtopo.as_ref()),
+            std::hint::black_box(&policy),
+            &mut vkstate,
+            std::hint::black_box(&input),
+        );
+        if let Some(clearance) = dec.action_clearance()
+            && let Some(v) = compose_authorized(clearance, &dec, std::hint::black_box(&lane_vecs))
+        {
+            sink = sink.wrapping_add(i64::from(v.q15[0]));
+        }
+    }
+    let ve2e_ns = (t_ve2e.elapsed().as_nanos() as f64) / (iters as f64);
 
     // 3. Three fixed-capacity state banks step (BoundBank<3> + TraceBank<8> + HorizonMap<8>).
     let mut bbank = BoundBank::new(
@@ -345,8 +346,9 @@ fn release_lv2_core_latency_probe() {
     };
     std::hint::black_box(sink);
     println!(
-        "LV2_RELEASE_LATENCY ({target_tag}): compose_16x64={comp_ns:.2} ns, \
+        "LV2_RELEASE_LATENCY ({target_tag}): scale_vector_64_q7={scale_ns:.2} ns, \
          compose_authorized_64={auth_ns:.2} ns, kernel_to_compose={e2e_ns:.2} ns, \
+         validated_kernel_to_compose={ve2e_ns:.2} ns, \
          three_state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

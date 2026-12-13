@@ -24,7 +24,7 @@ The root workspace contains **11 crates** organized into three tiers (see [`ARCH
   - `crates/host` (`liminika-host`): `0 ext`, `0 std::fs`, WASM in-memory host substrate.
   - `crates/store` (`liminika-store`): cold persistence & sole crate with 5 audited crypto crates.
   - `crates/cli` (`liminika-cli`): core `liminika` CLI binary (`0` LLM).
-  - `crates/ffi` (`liminika-ffi`): minimal 14-function `0x0000_0800` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
+  - `crates/ffi` (`liminika-ffi`): minimal 13-function `0x0000_0900` C-ABI (`cdylib` + `staticlib` + `rlib`, `0 ext`, `0 alloc`, `0 float`, `0 void*`).
 - **Official Adapters (`adapters/`)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM domain-agnostic continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core; includes `.lmnkc`-free `process_sidecar_turn`).
@@ -80,7 +80,7 @@ Run `cargo run --locked -p liminika-cli -- --help` for full option details (`che
 
 ## 4. Native C11 / C++20 C-ABI Build & CTest (`ffi/`)
 
-Build `liminika-ffi` in release mode first so CMake can link the 14 exported C-ABI symbols:
+Build `liminika-ffi` in release mode first so CMake can link the 13 exported C-ABI symbols:
 
 ```bash
 cargo build --locked --release -p liminika-ffi

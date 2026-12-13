@@ -87,8 +87,8 @@ impl<const N: usize> BoundBank<N> {
     }
 
     /// Reconstructs a persisted [`BoundBank`] fail-closed from explicit axis specs and live
-    /// [`ResourceBound`] states, preserving contracted `headroom_q7`, `deficit_q7`,
-    /// `breach_streak`, and `BOUND_FLAG_WALL`/`BOUND_FLAG_FAULT` latches.
+    /// [`ResourceBound`] states, preserving contracted `headroom_q7`, `deficit_q7`, and
+    /// `BOUND_FLAG_WALL`/`BOUND_FLAG_FAULT` latches.
     ///
     /// Returns `None` if `N == 0`, `N > BOUND_BANK_MAX_AXES`, or any `spec` or `bound` fails
     /// validation.
@@ -159,47 +159,91 @@ impl<const N: usize> BoundBank<N> {
     #[inline]
     #[must_use]
     pub const fn summary(&self) -> BoundSummary {
-        let (min_hr, max_def, breached) = ResourceBound::fold_bank(&self.bounds);
-        let mut bottleneck = 0usize;
-        let mut best_wall = false;
-        let mut best_denies_irrev = false;
-        let mut best_hr = Q7_UNIT;
-        let mut all_permit = true;
-        let mut i = 0usize;
-        while i < N {
-            let b = self.bounds[i];
-            let wall = b.is_wall_or_fault();
-            let permit = b.permit_irreversible(self.specs[i]);
-            let denies = !permit;
-            if !permit {
-                all_permit = false;
-            }
-            let tighter = if i == 0 {
-                true
-            } else if wall != best_wall {
-                wall
-            } else if denies != best_denies_irrev {
-                denies
-            } else {
-                b.headroom_q7 < best_hr
-            };
-            if tighter {
-                bottleneck = i;
-                best_wall = wall;
-                best_denies_irrev = denies;
-                best_hr = b.headroom_q7;
-            }
-            i += 1;
-        }
-        BoundSummary {
-            min_headroom_q7: min_hr,
-            max_deficit_q7: max_def,
-            bottleneck_axis: bottleneck as u8,
-            any_wall_or_fault: breached as u8,
-            permit_irreversible: all_permit as u8,
-            reserved: [0; BOUND_SUMMARY_RESERVED_LEN],
-        }
+        bound_slice_summary(&self.specs, &self.bounds)
     }
+}
+
+/// Computes the folded [`BoundSummary`] directly over parallel `specs` and `bounds` slices
+/// (`0 alloc`, `0 copy`).
+#[inline]
+#[must_use]
+pub const fn bound_slice_summary(
+    specs: &[PhysicalBoundSpec],
+    bounds: &[ResourceBound],
+) -> BoundSummary {
+    let n = if specs.len() < bounds.len() {
+        specs.len()
+    } else {
+        bounds.len()
+    };
+    let (min_hr, max_def, breached) = ResourceBound::fold_bank(bounds);
+    let mut bottleneck = 0usize;
+    let mut best_wall = false;
+    let mut best_denies_irrev = false;
+    let mut best_hr = Q7_UNIT;
+    let mut all_permit = true;
+    let mut i = 0usize;
+    while i < n {
+        let b = bounds[i];
+        let wall = b.is_wall_or_fault();
+        let permit = b.permit_irreversible(specs[i]);
+        let denies = !permit;
+        if !permit {
+            all_permit = false;
+        }
+        let tighter = if i == 0 {
+            true
+        } else if wall != best_wall {
+            wall
+        } else if denies != best_denies_irrev {
+            denies
+        } else {
+            b.headroom_q7 < best_hr
+        };
+        if tighter {
+            bottleneck = i;
+            best_wall = wall;
+            best_denies_irrev = denies;
+            best_hr = b.headroom_q7;
+        }
+        i += 1;
+    }
+    BoundSummary {
+        min_headroom_q7: min_hr,
+        max_deficit_q7: max_def,
+        bottleneck_axis: bottleneck as u8,
+        any_wall_or_fault: breached as u8,
+        permit_irreversible: all_permit as u8,
+        reserved: [0; BOUND_SUMMARY_RESERVED_LEN],
+    }
+}
+
+/// Validates and updates parallel `specs`/`bounds` slices in-place (`0 alloc`, `0 copy`).
+#[inline]
+pub const fn bound_slice_observe_in_place(
+    specs: &[PhysicalBoundSpec],
+    bounds: &mut [ResourceBound],
+    samples_q15: &[u16],
+    fault_mask: u8,
+) -> Option<BoundSummary> {
+    let n = specs.len();
+    if n == 0 || n > BOUND_BANK_MAX_AXES || bounds.len() != n || samples_q15.len() < n {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < n {
+        if !specs[i].is_valid() || !bounds[i].is_valid() {
+            return None;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < n {
+        let fault = ((fault_mask >> j) & 1) != 0;
+        bounds[j].observe_load(specs[j], samples_q15[j], fault);
+        j += 1;
+    }
+    Some(bound_slice_summary(specs, bounds))
 }
 
 const _: () = {

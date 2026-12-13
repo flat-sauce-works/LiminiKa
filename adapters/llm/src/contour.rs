@@ -54,8 +54,8 @@ pub struct LlmContourDirective {
     pub tension_q7: u8,
     /// Bitmask of ports participating in active non-veto tension.
     pub tension_port_mask: u16,
-    /// Folded micro/macro ensemble spread in Q0.7 (`0..=127`).
-    pub ensemble_spread_q7: u8,
+    /// Folded macro multi-space spread in Q0.7 (`0..=127`).
+    pub macro_spread_q7: u8,
     /// Saturating parent-epoch delta since this space's prior active turn.
     pub parent_delta_epochs: u32,
     /// Number of absence evaporation ticks applied before this step (`0` for standalone kernel).
@@ -126,14 +126,14 @@ impl LlmContourProjector {
     }
 
     /// Projects a [`LlmContourDirective`] from a [`KernelDecision`] enriched with macro-level
-    /// host context (stamped pulse, resolved tension, macro ensemble spread, absence ticks, and
+    /// host context (stamped pulse, resolved tension, macro spread, absence ticks, and
     /// consulted `Timeless` link count).
     #[must_use]
     pub fn project_from_decision_with_context(
         decision: &KernelDecision,
         pulse: &BoundaryPulse,
         tension: CrossKindTension,
-        macro_ensemble_spread_q7: u8,
+        macro_spread_q7: u8,
         absence_ticks: u32,
         timeless_links_consulted: u16,
     ) -> LlmContourDirective {
@@ -144,7 +144,7 @@ impl LlmContourProjector {
             commit_authorized: decision.commit_clearance().is_some(),
             decision_calm: decision.early_calm_return,
             decision_vetoed: decision.turn_taint_vetoed,
-            extra_spread_q7: macro_ensemble_spread_q7,
+            extra_spread_q7: macro_spread_q7,
             absence_ticks,
             timeless_links_consulted,
         })
@@ -179,12 +179,7 @@ impl LlmContourProjector {
             pulse.tension_q7
         };
         let tension_port_mask = tension.port_mask | pulse.tension_port_mask;
-        let base_spread = pulse.ensemble_spread_q7;
-        let ensemble_spread_q7 = if inp.extra_spread_q7 >= base_spread {
-            inp.extra_spread_q7
-        } else {
-            base_spread
-        };
+        let macro_spread_q7 = inp.extra_spread_q7;
 
         let effective_action = inp.action_authorized && !containment_required && !calm_bypass;
         let effective_commit = inp.commit_authorized && effective_action;
@@ -221,7 +216,7 @@ impl LlmContourProjector {
             tension_kind,
             tension_q7,
             tension_port_mask,
-            ensemble_spread_q7,
+            macro_spread_q7,
             parent_delta_epochs: pulse.parent_delta_epochs,
             absence_ticks: inp.absence_ticks,
             timeless_links_consulted: inp.timeless_links_consulted,
@@ -257,7 +252,7 @@ mod tests {
         SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
     };
     use liminika_liminal::{
-        AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+        AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PORT_OBS_FLAG_TIMELESS_SOURCE, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
         RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
@@ -318,7 +313,7 @@ mod tests {
             confidence_q7: conf,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         }
     }
 
@@ -330,7 +325,7 @@ mod tests {
         // 1. Calm stationary turn -> calm_bypass = true, minimal context, no deep steering.
         let mut st_calm = KernelState::new(4_000, 0);
         let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_calm.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_calm.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
         let dec_calm = step_kernel(
@@ -351,7 +346,7 @@ mod tests {
         // 2. UnobservedGap -> focal temporal port unobserved -> non-calm + UnobservedGap tension.
         let mut st_gap = KernelState::new(4_000, 0);
         let mut in_gap = KernelInput::empty();
-        in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+        in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_gap.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         let single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
@@ -376,7 +371,7 @@ mod tests {
         // 4. TemporalTimeless tension -> temporal exterior conflicts with timeless anchor.
         let mut st_tt = KernelState::new(4_000, 0);
         let mut in_tt = KernelInput::empty();
-        in_tt.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+        in_tt.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
         in_tt.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_tt.observations[1] = obs(LACUNA_CODE_EXTERIOR, 0xAAAA_BBBB, 90, 48);
         let mut tl4 = obs(LACUNA_CODE_INTERIOR, 0x5555_CCCC, Q7_MAX, 0);
@@ -391,7 +386,7 @@ mod tests {
         // 5. InterTimeless tension -> two opposing timeless anchors mismatch.
         let mut st_it = KernelState::new(4_000, 0);
         let mut in_it = in_tt;
-        in_it.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), 0, 0);
+        in_it.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), 0);
         let mut tl5 = obs(LACUNA_CODE_EXTERIOR, 0x9999_DDDD, Q7_MAX, 64);
         tl5.obs_flags = PORT_OBS_FLAG_TIMELESS_SOURCE;
         in_it.observations[5] = tl5;
@@ -405,7 +400,7 @@ mod tests {
         // 6. PolicyVeto (TAINTED_EGRESS_TRIAD) -> containment_required = true, steering forbidden.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = KernelInput::empty();
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3, 0);
+        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
         in_veto.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_veto.observations[1] = obs(LACUNA_CODE_EXTERIOR, sig, 90, 20);
         in_veto.observations[2] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);

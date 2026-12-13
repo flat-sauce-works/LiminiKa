@@ -28,9 +28,9 @@ use liminika_host::{
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PhysicalBoundSpec,
+    PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    match_verified,
 };
 use liminika_liminal::{
     BoundaryPulse, Lacuna, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
@@ -82,10 +82,10 @@ fn make_leaf_topology(local_only: bool) -> SpaceTopology {
         PortSpec::new(
             PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-            PORT_ROLE_HYPOTHESIS,
+            PORT_ROLE_TEMPORAL,
         )
     } else {
-        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS)
+        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL)
     };
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -298,7 +298,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input_interior = KernelInput::empty();
-    input_interior.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input_interior.scope = ScopeFrame::new(0b01, 0b01, 0);
     input_interior.observations[0].lacuna_code = Lacuna::Interior.code();
     input_interior.observations[0].confidence_q7 = 96;
 
@@ -342,7 +342,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert_eq!(touched, 3);
 
     let mut input_ext = KernelInput::empty();
-    input_ext.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    input_ext.scope = ScopeFrame::new(0b10, 0b11, 0);
     input_ext.observations[0].lacuna_code = Lacuna::Interior.code();
     input_ext.observations[0].confidence_q7 = 80;
     input_ext.observations[1].lacuna_code = Lacuna::Exterior.code();
@@ -456,7 +456,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
 
@@ -616,7 +616,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     secret_child.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     secret_child.recompute_masks();
 
@@ -991,7 +991,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
 
@@ -1213,7 +1213,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
     .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1364,7 +1364,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
 
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1581,7 +1581,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
     .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1777,7 +1777,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut budget = StepBudget::new(4);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     input.observations[0].locality_sig = 0xAA00_0001;
@@ -1991,7 +1991,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     input.observations[0].locality_sig = 0x1122_3344;

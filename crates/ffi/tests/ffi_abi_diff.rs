@@ -1,7 +1,7 @@
 // name: crates/ffi/tests/ffi_abi_diff.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic differential verifier for `INV-17` (all 14 `0x0000_0800` C-ABI exports vs safe
+//! Deterministic differential verifier for `INV-17` (all 13 `0x0000_0900` C-ABI exports vs safe
 //! Rust bit-exact parity + adversarial pointer/size/alignment/overlap/uninit Miri stress).
 //!
 //! Supports `LMNK_DIFF_SEED=0x...` for single-seed counterexample replay and `LMNK_DIFF_ITERS=<n>`
@@ -14,24 +14,32 @@ use core::ptr;
 
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL,
-    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ComposeRequest, ComposedVector64,
-    ContainerView, HorizonMap, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK, SLOT_COUNT, SectionInput, TraceBank, TraceDeposit, VECTOR_LEN,
-    compose_signed_slots_16x64, encode_container, required_container_len,
+    CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT, ContainerView, HorizonMap,
+    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE, SECTION_KIND_TRACE_BANK, SectionInput,
+    TraceBank, TraceDeposit, encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
     ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput,
     KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec,
-    MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_TEMPORAL,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED,
-    SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LACUNA_CODE_UNOBSERVED,
     LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, Q7_UNIT, Q15_UNIT,
+    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT,
     RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_PINNED, ScopeFrame, TagClause,
+};
+
+const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
+    ceiling_q15: 0,
+    floor_q15: 0,
+    ema_shift: 0,
+    recovery_q7: 0,
+    min_headroom_q7: 0,
+    reserved: 0,
 };
 
 #[cfg(miri)]
@@ -89,7 +97,6 @@ struct FfiDiffHitCounts {
     handshake_ok: usize,
     topology_ok: usize,
     kernel_step_ok: usize,
-    compose_ok: usize,
     trace_bank_ok: usize,
     bound_bank_ok: usize,
     horizon_map_ok: usize,
@@ -109,7 +116,6 @@ impl FfiDiffHitCounts {
             ("handshake_ok", self.handshake_ok),
             ("topology_ok", self.topology_ok),
             ("kernel_step_ok", self.kernel_step_ok),
-            ("compose_ok", self.compose_ok),
             ("trace_bank_ok", self.trace_bank_ok),
             ("bound_bank_ok", self.bound_bank_ok),
             ("horizon_map_ok", self.horizon_map_ok),
@@ -194,12 +200,12 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         } else {
             0
         },
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 2;
@@ -226,7 +232,6 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let bound_spec = PhysicalBoundSpec::new(24_576, 2_048, 3, 8, 32);
     let contact_lens = ContactLens::open(0, 0);
     let seam_policy = SeamPolicy::with_egress_triad();
-    let max_k = ((rng.next_u32() % 4) + 1) as u8;
     let ffi_policy = LmnkKernelPolicy {
         struct_size: size_of::<LmnkKernelPolicy>() as u32,
         bound_spec,
@@ -243,8 +248,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         contact_lens,
         seam_policy,
         step_budget_limit: 4,
-        max_k,
-        reserved: [0; 2],
+        reserved: [0; 3],
     };
     let rust_policy = KernelPolicy {
         bound_spec,
@@ -268,7 +272,6 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         ((rng.next_u32() & 0x07) | 1) as u16,
         ((rng.next_u32() & 0x07) | 1) as u16,
         (rng.next_u32() & 0x07) as u16,
-        0,
     );
     rust_input.load_sample_q15 = (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16;
     rust_input.external_fault = rng.next_u32().is_multiple_of(11);
@@ -333,75 +336,25 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     let ffi_pulse = unsafe { ffi_pulse_uninit.assume_init() };
     verify_kernel_step_parity(&ffi_pulse, &rust_dec.pulse, &ffi_state, &rust_state)
         .unwrap_or_else(|e| panic!("iter={iter}: {e}"));
-    assert_eq!(ffi_dec.primary_lane, rust_dec.ensemble.primary_lane);
-    assert_eq!(ffi_dec.active_lane_mask, rust_dec.ensemble.active_lane_mask);
-    let mut expected_weights = [0u8; MAX_LANES];
-    if rust_dec.ensemble.ensemble_k > 0 && usize::from(rust_dec.ensemble.primary_lane) < MAX_LANES {
-        expected_weights[usize::from(rust_dec.ensemble.primary_lane)] = Q7_UNIT;
-    }
-    assert_eq!(ffi_dec.lane_weights_q7, expected_weights);
-    assert_eq!(ffi_dec.reserved, 0);
+    assert_eq!(ffi_dec.primary_lane, rust_dec.lane.primary_lane);
+    assert_eq!(ffi_dec.active_lane_mask, rust_dec.lane.active_lane_mask);
+    assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
 
-    // 3. Composer export (1 export: lmnk_compose_signed_slots_16x64).
-    let slot_count = ((rng.next_u32() % 5) + 1) as u8;
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    let mut flat = [0i8; SLOT_COUNT * VECTOR_LEN];
-    for s in 0..usize::from(slot_count) {
-        let seed_val = (rng.next_u32() & 0xFF) as i8;
-        for e in 0..VECTOR_LEN {
-            let v = seed_val.wrapping_add((e as i8).wrapping_mul(3));
-            slots[s][e] = v;
-            flat[s * VECTOR_LEN + e] = v;
-        }
-    }
-    let mut weights = [0u8; SLOT_COUNT];
-    for w in weights.iter_mut().take(usize::from(slot_count)) {
-        *w = (rng.next_u32() & 0x7F) as u8;
-    }
-    let rust_req = ComposeRequest {
-        weights_q7: weights,
-        slot_count,
-        source_mask: (rng.next_u32() & 0x1F) as u16,
-        pull_mask: (rng.next_u32() & 0x1F) as u16,
-        reject_mask: (rng.next_u32() & 0x1F) as u16,
-        global_scale_q7: (rng.next_u32() % 129) as u8,
-    };
-    let rust_vec = compose_signed_slots_16x64(&slots, &rust_req);
-    let ffi_cparams = LmnkComposeSlotsParams {
-        struct_size: size_of::<LmnkComposeSlotsParams>() as u32,
-        weights_q7: weights,
-        source_mask: rust_req.source_mask,
-        pull_mask: rust_req.pull_mask,
-        reject_mask: rust_req.reject_mask,
-        slot_count,
-        global_scale_q7: rust_req.global_scale_q7,
-        reserved: [0; 4],
-    };
-    let mut ffi_vec = MaybeUninit::<ComposedVector64>::uninit();
-    // SAFETY: Aligned disjoint buffers with exact length `flat.len()`.
-    let compose_st = unsafe {
-        lmnk_compose_signed_slots_16x64(
-            flat.as_ptr(),
-            flat.len(),
-            &ffi_cparams,
-            ffi_vec.as_mut_ptr(),
-        )
-    };
-    assert_eq!(compose_st, LMNK_OK);
-    // SAFETY: `lmnk_compose_signed_slots_16x64` fully initializes `out` on `LMNK_OK`.
-    assert_eq!(unsafe { ffi_vec.assume_init() }, rust_vec);
-    hits.compose_ok += 1;
-
-    // 4. State bank exports (3 exports: trace_bank_step, bound_bank_observe, horizon_map_step).
+    // 3. State bank exports (3 exports: trace_bank_step, bound_bank_observe, horizon_map_step).
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
+    let sig_trace = rng.next_u32();
     let mut tp = LmnkTraceBankStepParams {
         struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
         op: LMNK_TRACE_OP_DEPOSIT,
         id: (iter as u32) + 1,
-        locality_sig: rng.next_u32(),
-        policy_tag: POLICY_TAG_PINNED_GUARD,
+        locality_sig: sig_trace,
+        policy_tag: if (iter & 1) == 0 {
+            POLICY_TAG_SECRET
+        } else {
+            POLICY_TAG_PINNED_GUARD
+        },
         restrict_mask: RESTRICT_PINNED,
         amount_q7: 64,
         floor_q7: 16,
@@ -423,22 +376,51 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         floor_q7: tp.floor_q7,
     });
     assert_eq!(tbank.slots[0], *rust_tbank.get(0).unwrap());
+
+    // Recall with `forbid_tags` / `forbid_restrict` differential parity.
+    let recall_tp = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_RECALL,
+        locality_sig: sig_trace,
+        sig_band_mask: 0xFFFF_FFFF,
+        threshold_q7: 16,
+        emit_cost_q7: 8,
+        forbid_tags: POLICY_TAG_SECRET,
+        forbid_restrict: RESTRICT_LOCAL_ONLY,
+        ..Default::default()
+    };
+    // SAFETY: Valid aligned disjoint buffers.
+    let recall_st = unsafe { lmnk_trace_bank_step(&mut tbank, &recall_tp, &mut tr) };
+    assert_eq!(recall_st, LMNK_OK);
+    let rust_recall = rust_tbank.recall_and_consume(
+        sig_trace,
+        0xFFFF_FFFF,
+        16,
+        8,
+        POLICY_TAG_SECRET,
+        RESTRICT_LOCAL_ONLY,
+    );
+    assert_eq!(tr.found == 1, rust_recall.is_some());
+    assert_eq!(tbank.slots[0], *rust_tbank.get(0).unwrap());
     hits.trace_bank_ok += 1;
 
     let mut bbank = LmnkBoundBank {
         axis_count: 0,
         reserved: [0; 3],
-        specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); LMNK_BOUND_BANK_MAX_AXES],
+        specs: [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES],
         bounds: [liminika_kernel::ResourceBound::default(); LMNK_BOUND_BANK_MAX_AXES],
     };
     let s0 = (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16;
     let s1 = (rng.next_u32() % (u32::from(Q15_UNIT) + 1)) as u16;
+    let mut bspecs = [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES];
+    bspecs[0] = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
+    bspecs[1] = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
     let bp = LmnkBoundBankObserveParams {
         struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
         op: LMNK_BOUND_OP_INIT,
         axis_count: 2,
         reserved: [0; 3],
-        specs: bbank.specs,
+        specs: bspecs,
         samples_q15: [s0, s1, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
         reserved_tail: [0; 3],
@@ -735,7 +717,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
 }
 
 #[test]
-fn inv17_ffi_c_abi_14_export_differential_and_adversarial_sweep() {
+fn inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep() {
     let seeds: Vec<u64> = if let Some(single) = parse_env_u64("LMNK_DIFF_SEED") {
         vec![single]
     } else {

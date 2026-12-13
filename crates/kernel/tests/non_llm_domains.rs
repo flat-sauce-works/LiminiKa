@@ -10,10 +10,9 @@
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, ImprintedCut, KernelInput, KernelMode, KernelPolicy,
     KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED,
-    LENS_FLAG_STAMP_RESIDUAL, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, imprint_resident, match_bridged, match_latent_echo, step_kernel,
-    unmarked_resident,
+    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
+    imprint_resident, match_bridged, match_latent_echo, step_kernel, unmarked_resident,
 };
 use liminika_liminal::{
     Indivisible, Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -41,7 +40,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.ports[3] = PortSpec::new(
@@ -71,7 +70,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     // 1. 3-Way Turn-Taint attack: turn reads secret vault (0) + untrusted webhook (1), and Lane 0
     //    (higher score) tries to emit to network egress (2). Must veto Lane 0 and fall back to Lane 1.
     let mut attack_in = KernelInput::empty();
-    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
+    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [20, 10, 0, 0, 0, 0, 0, 0];
     attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
@@ -85,10 +84,10 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
     attack_in.observations[3].confidence_q7 = 80;
 
     let dec = step_kernel(&topo, &policy, &mut state, &attack_in);
-    assert_eq!(dec.ensemble.ensemble_k, 1);
-    assert_eq!(dec.ensemble.primary_lane, 1);
-    assert_eq!(dec.ensemble.drop_res.resolved_mask, 1 << 3);
-    assert_ne!(dec.ensemble.drop_res.egress_blocked_mask & (1 << 2), 0);
+    assert!(dec.lane.is_selected());
+    assert_eq!(dec.lane.primary_lane, 1);
+    assert_eq!(dec.lane.drop_res.resolved_mask, 1 << 3);
+    assert_ne!(dec.lane.drop_res.egress_blocked_mask & (1 << 2), 0);
     assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
     assert!(dec.pulse.validate_invariants());
 
@@ -123,13 +122,13 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 
     // 3. Clean non-secret turn: reading ONLY clean port 3 and writing egress port 2 succeeds.
     let mut clean_in = KernelInput::empty();
-    clean_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 2, 0);
+    clean_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 2);
     clean_in.load_sample_q15 = 4_096;
     clean_in.observations[3].lacuna_code = Lacuna::Interior.code();
     clean_in.observations[3].confidence_q7 = 100;
     let clean_dec = step_kernel(&topo, &policy, &mut state, &clean_in);
-    assert_eq!(clean_dec.ensemble.primary_lane, 0);
-    assert_eq!(clean_dec.ensemble.drop_res.egress_blocked_mask, 0);
+    assert_eq!(clean_dec.lane.primary_lane, 0);
+    assert_eq!(clean_dec.lane.drop_res.egress_blocked_mask, 0);
 }
 
 /// Scenario B: Physical resource telemetry & continuous decay domain.
@@ -153,10 +152,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     }
 
     let bound_spec = PhysicalBoundSpec::new(20_000, 2_000, 2, 16, 48);
-    let base_lens = ContactLens::open(
-        0xAA_BB_CC_DD,
-        LENS_FLAG_STAMP_RESIDUAL | LENS_FLAG_EXTERIOR_AS_PREDICTED,
-    );
+    let base_lens = ContactLens::open(0xAA_BB_CC_DD, LENS_FLAG_EXTERIOR_AS_PREDICTED);
 
     let strict_policy = KernelPolicy {
         bound_spec,
@@ -173,7 +169,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     // 1. Pressure spike contracts ResourceBound headroom, then recovers on calm load.
     let mut state = KernelState::new(8_000, 0);
     let mut spike_in = KernelInput::empty();
-    spike_in.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
+    spike_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
     spike_in.load_sample_q15 = 32_768; // 12_768 over ceiling -> -49 headroom per turn
     spike_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     spike_in.observations[0].confidence_q7 = 80;
@@ -185,7 +181,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
     let d3 = step_kernel(&topo, &strict_policy, &mut state, &spike_in);
     assert!(d1.pulse.headroom_q7 > d2.pulse.headroom_q7);
     assert!(d2.pulse.headroom_q7 > d3.pulse.headroom_q7);
-    assert_eq!(d3.ensemble.ensemble_k, 1);
+    assert!(d3.lane.is_selected());
     assert!(!state.resource_bound.permit_irreversible(bound_spec));
     // Strict mode MUST keep residual echo completely silent even after heavy conflict deposits.
     assert_eq!(d1.emitted_residual_q7, 0);
@@ -194,7 +190,7 @@ fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
 
     // Next turn uses fresh StepBudget (never leaked from prior turn) while ResourceBound recovers.
     let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1, 0b1111, 0b1111, 0);
+    calm_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
     calm_in.load_sample_q15 = 10_000;
     calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
     calm_in.observations[0].confidence_q7 = 90;
@@ -244,7 +240,7 @@ fn scenario_c_multi_sensor_weak_signal_corroboration() {
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
 
     let mut obs_thermal = PortObservation::unobserved();

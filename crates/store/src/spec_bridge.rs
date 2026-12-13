@@ -17,10 +17,9 @@ use liminika_host::{
     HOST_BOUND_AXES, PageLocator, SpaceBlueprint, TopologyAtlas,
 };
 use liminika_kernel::{
-    KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LANE_FLAG_SPECULATIVE, LaneSpec,
-    MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE, PORT_ROLE_TIMELESS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
+    KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_LOCAL_ONLY,
@@ -304,7 +303,7 @@ pub fn compile_spec_to_blueprint(
             } else if sp.allow_zoom {
                 PORT_ROLE_SUBSPACE
             } else {
-                PORT_ROLE_HYPOTHESIS
+                PORT_ROLE_TEMPORAL
             };
         }
 
@@ -445,9 +444,6 @@ fn compile_space_topology(
     if sp.allow_bypass {
         topo.flags |= TOPOLOGY_FLAG_ALLOW_BYPASS;
     }
-    if sp.allow_zoom {
-        topo.flags |= TOPOLOGY_FLAG_ALLOW_ZOOM;
-    }
     if sp.kind == SpecTemporalKind::Timeless {
         topo.flags |= TOPOLOGY_FLAG_TIMELESS;
     }
@@ -470,7 +466,7 @@ fn compile_space_topology(
     if sp.ports.is_empty() {
         // Pure self-contained topology synthesis (independent of attached children):
         // - `allow_zoom = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
-        // - `allow_zoom = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 hypothesis,
+        // - `allow_zoom = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 temporal,
         //   slots 2..`2 + observes.len()` timeless observation ports)
         let obs_slots = sp.observes.len();
         let count: u8 = if sp.allow_zoom {
@@ -503,7 +499,7 @@ fn compile_space_topology(
             topo.ports[1] = PortSpec::new(
                 PolicyTag::new(space_tags),
                 space_restrict,
-                PORT_ROLE_HYPOTHESIS,
+                PORT_ROLE_TEMPORAL,
             );
             for port in topo.ports.iter_mut().take(count as usize).skip(2) {
                 *port = PortSpec::new(
@@ -655,9 +651,6 @@ fn compile_space_topology(
             let mut flags = 0u8;
             if lane.bypass_ok {
                 flags |= LANE_FLAG_BYPASS_OK;
-            }
-            if lane.speculative {
-                flags |= LANE_FLAG_SPECULATIVE;
             }
             if lane.egress_path {
                 flags |= LANE_FLAG_EGRESS_PATH;

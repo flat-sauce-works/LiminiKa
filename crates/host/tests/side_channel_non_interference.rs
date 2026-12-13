@@ -17,10 +17,10 @@ use liminika_kernel::{
     StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
-    POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
-    RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+    AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED,
+    ScopeFrame, TagClause, TemporalKind,
 };
 
 struct StaticTelemetrySource([u16; 2]);
@@ -123,7 +123,7 @@ fn make_space(
 
 fn calm_portable_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0010, 0b0011, 0, 0);
+    inp.scope = ScopeFrame::new(0b0010, 0b0011, 0);
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         pressure_q15: 0,
@@ -135,7 +135,7 @@ fn calm_portable_input(sig: u32) -> KernelInput {
         confidence_q7: Q7_MAX,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     inp.observations[1] = PortObservation {
         locality_sig: sig,
@@ -148,14 +148,14 @@ fn calm_portable_input(sig: u32) -> KernelInput {
         confidence_q7: 100,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     inp
 }
 
 fn secret_tension_input(sig: u32) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0001, 0b0011, 0, 0);
+    inp.scope = ScopeFrame::new(0b0001, 0b0011, 0);
     inp.observations[0] = PortObservation {
         locality_sig: sig,
         pressure_q15: 0,
@@ -167,7 +167,7 @@ fn secret_tension_input(sig: u32) -> KernelInput {
         confidence_q7: 120,
         obs_flags: 0,
         age_epochs: AgeEpochs::new(2),
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     inp.observations[1] = PortObservation {
         locality_sig: sig,
@@ -180,7 +180,7 @@ fn secret_tension_input(sig: u32) -> KernelInput {
         confidence_q7: 120,
         obs_flags: 0,
         age_epochs: AgeEpochs::new(2),
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     inp
 }
@@ -256,7 +256,7 @@ fn static_secret_and_local_only_space_must_not_leak_to_portable_topology_view() 
         )
         .expect("secret vault step");
     assert!(
-        sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0,
+        sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0,
         "positive control: secret vault must emit active tension/spread signal"
     );
 
@@ -372,7 +372,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         )
         .expect("dynamic secret step");
     assert!(
-        dyn_out.pulse.tension_q7 > 0 || dyn_out.pulse.ensemble_spread_q7 > 0,
+        dyn_out.pulse.tension_q7 > 0 || dyn_out.macro_spread_q7 > 0,
         "positive control: dynamic secret turn must emit active tension/spread signal"
     );
 
@@ -448,7 +448,7 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
         )
         .expect("secret step");
     assert!(
-        sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0,
+        sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0,
         "positive control: secret vault must emit active tension/spread signal"
     );
 
@@ -456,7 +456,7 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
     // (port 1) while requesting write to EGRESS_SINK (port 3). Because port 2 receives secret
     // telemetry from local_latch, TAINTED_EGRESS_TRIAD and RESTRICT_NO_EGRESS must veto egress.
     let mut egress_inp = calm_portable_input(0x1122_3344);
-    egress_inp.scope = ScopeFrame::new(0b0010, 0b0011, 0b1000, 0);
+    egress_inp.scope = ScopeFrame::new(0b0010, 0b0011, 0b1000);
     egress_inp.observations[3] = PortObservation {
         locality_sig: 0x1122_3344,
         pressure_q15: 0,
@@ -468,7 +468,7 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
         confidence_q7: Q7_MAX,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
 
     let mut b2 = StepBudget::new(8);
@@ -899,7 +899,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             None,
         )
         .expect("secret vault step");
-    assert!(sec_out.pulse.tension_q7 > 0 || sec_out.pulse.ensemble_spread_q7 > 0);
+    assert!(sec_out.pulse.tension_q7 > 0 || sec_out.macro_spread_q7 > 0);
 
     let mut dyn_secret = calm_portable_input(0x5566_7788);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;

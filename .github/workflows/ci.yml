@@ -547,7 +547,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Configure CMake (Linux with AVX2 enabled)
+      - name: Configure CMake (Linux)
         if: runner.os == 'Linux'
         run: |
           if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
@@ -556,13 +556,12 @@ jobs:
               CMAKE_EXTRA_ARGS+=(-GNinja)
             fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DLIMINIKA_ENABLE_AVX2=ON \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
           else
             echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
           fi
 
-      - name: Configure CMake (Windows with AVX2 enabled)
+      - name: Configure CMake (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -576,13 +575,13 @@ jobs:
             if (Get-Command ninja -ErrorAction SilentlyContinue) {
               $cmakeArgs += "-GNinja"
             }
-            cmake -B build -S ffi @cmakeArgs -DLIMINIKA_ENABLE_AVX2=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            cmake -B build -S ffi @cmakeArgs -DCMAKE_BUILD_TYPE=RelWithDebInfo
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
           }
 
-      - name: Configure CMake (macOS with NEON enabled)
+      - name: Configure CMake (macOS)
         if: runner.os == 'macOS'
         run: |
           if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
@@ -591,7 +590,6 @@ jobs:
               CMAKE_EXTRA_ARGS+=(-GNinja)
             fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DLIMINIKA_ENABLE_NEON=ON \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
           else
             echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
@@ -638,7 +636,6 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cmake -B build-asan -S ffi -GNinja \
-            -DLIMINIKA_ENABLE_AVX2=ON \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \
             -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g" \

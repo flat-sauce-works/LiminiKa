@@ -494,13 +494,12 @@ pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
 pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
     "crates/ffi/src/lib.rs",
     "crates/ffi/src/kernel.rs",
-    "crates/ffi/src/compose.rs",
     "crates/ffi/src/state_banks.rs",
     "crates/ffi/src/container.rs",
 ];
 
 /// Strict upper ceiling on audited `unsafe { ... }` blocks across `crates/ffi/src/`.
-pub const MAX_FFI_UNSAFE_BLOCKS: usize = 61;
+pub const MAX_FFI_UNSAFE_BLOCKS: usize = 57;
 
 /// Minimum non-whitespace character count required after `SAFETY:` in `// SAFETY:` comments.
 pub const MIN_SAFETY_COMMENT_BODY_CHARS: usize = 12;
@@ -906,12 +905,9 @@ pub struct MonitoredCErrExclusion {
     pub reason: &'static str,
 }
 
-/// Intentionally reserved C-ABI `0x0000_0800` error macros not directly returned by any export.
-pub const MONITORED_C_ERR_EXCLUSIONS: &[MonitoredCErrExclusion] = &[MonitoredCErrExclusion {
-    macro_name: "LMNK_ERR_EGRESS_BLOCKED",
-    reason: "Reserved status code in C-ABI 0x0000_0800; lmnk_kernel_step returns LMNK_OK and \
-             reports blocked ports via BoundaryPulse::egress_blocked_mask.",
-}];
+/// Intentionally reserved C-ABI `0x0000_0900` error macros not directly returned by any export
+/// (empty: every live `LMNK_ERR_*` macro is returned and asserted in tests).
+pub const MONITORED_C_ERR_EXCLUSIONS: &[MonitoredCErrExclusion] = &[];
 
 /// External input format boundary requiring both deterministic corruption regression tests and a
 /// live `fuzz/fuzz_targets/` harness.

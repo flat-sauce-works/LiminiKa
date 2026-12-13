@@ -10,8 +10,8 @@
 //! 2. **Boundary classification & provenance** ([`Lacuna`], [`Polarity`]): separates unobserved
 //!    inputs, in-band/out-of-band observations, and faults, and distinguishes [`Actual`] live
 //!    observations from [`Predicted`] hypotheses at the type level.
-//! 3. **Clockless logical epoch** ([`epoch`]): monotonic [`LogicalEpoch`], 16-bit wire tag
-//!    [`EpochLow16`], and saturating [`AgeEpochs`] with zero wall-clock dependency.
+//! 3. **Clockless logical epoch** ([`epoch`]): monotonic [`LogicalEpoch`] and saturating
+//!    [`AgeEpochs`] with zero wall-clock dependency.
 //! 4. **Policy, scope & graded authority** ([`policy`], [`scope`], [`Clearance`]): 8-bit
 //!    [`PolicyTag`], monotonic upward restrictions, directed [`ScopeFrame`], 16-byte
 //!    [`PortObservation`], and downward-only [`Clearance`] witnesses (`Observed` <= `Action` <=

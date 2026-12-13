@@ -84,7 +84,7 @@ fuzz_target!(|data: &[u8]| {
         // Synchronize kernel_state.epoch_id with HostMeta.logical_epoch_id and zero reserved.
         kstate_buf[0..4].copy_from_slice(&meta_buf[4..8]);
         if (mode & 0x02) != 0 {
-            kstate_buf[18..20].fill(0);
+            kstate_buf[16..20].fill(0);
         }
     }
 

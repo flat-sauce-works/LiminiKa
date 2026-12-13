@@ -744,11 +744,10 @@ impl LlmKernelBridge {
         }
 
         let mut kernel_input = KernelInput::empty();
-        kernel_input.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask, 0);
+        kernel_input.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask);
         kernel_input.load_sample_q15 = load_sample_q15;
         kernel_input.external_fault = input.external_fault;
 
-        let next_epoch_low16 = self.state.epoch_id.next().low16();
         kernel_input.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -760,7 +759,7 @@ impl LlmKernelBridge {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: next_epoch_low16,
+            reserved: 0,
         };
         kernel_input.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig,
@@ -776,7 +775,7 @@ impl LlmKernelBridge {
             confidence_q7: coherence_excess_q7.max(novelty_excess_q7),
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: next_epoch_low16,
+            reserved: 0,
         };
         if input.reads_secret {
             kernel_input.observations[PORT_SECRET] = PortObservation {
@@ -790,7 +789,7 @@ impl LlmKernelBridge {
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: next_epoch_low16,
+                reserved: 0,
             };
         }
         if input.requests_egress {
@@ -805,7 +804,7 @@ impl LlmKernelBridge {
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: next_epoch_low16,
+                reserved: 0,
             };
         }
         if residual_active {
@@ -848,7 +847,7 @@ impl LlmKernelBridge {
                 confidence_q7: residual_energy,
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: next_epoch_low16,
+                reserved: 0,
             };
         }
 
@@ -1183,7 +1182,7 @@ mod tests {
         // Turn 3A: verified follow-up -> BridgedLink -> Action (never Commit) + steering + recall.
         let t3 = bridge.process_turn(&turn("finalize the migration", follow_up, false, false));
         assert_eq!(t3.matched_memory_id, Some(t1.locality_sig));
-        assert_eq!(t3.decision.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(t3.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
         assert!(t3.trace_recall.is_some() && t3.horizon_match.is_some());
         assert!(t3.action_clearance_granted);
         assert!(!t3.commit_clearance_granted);
@@ -1282,7 +1281,7 @@ mod tests {
         let anchor_obs = PortObservation {
             locality_sig: 0xAA_BB_CC_DD,
             pressure_q15: 0,
-            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            reserved: 0,
             lacuna_code: LACUNA_CODE_INTERIOR,
             policy_tag: POLICY_TAG_PINNED_GUARD,
             restrict_mask: 0,
@@ -1299,7 +1298,6 @@ mod tests {
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
             0,
-            0,
         );
         calm_in.observations[PORT_ANCHOR] = anchor_obs;
         calm_in.observations[PORT_USER_INPUT] = PortObservation {
@@ -1311,8 +1309,8 @@ mod tests {
         };
         let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
         assert!(d_calm.early_calm_return);
-        assert_eq!(d_calm.ensemble.primary_lane, LANE_CALM_PASS as u8);
-        assert_eq!(d_calm.ensemble.active_lane_mask, 1 << LANE_CALM_PASS);
+        assert_eq!(d_calm.lane.primary_lane, LANE_CALM_PASS as u8);
+        assert_eq!(d_calm.lane.active_lane_mask, 1 << LANE_CALM_PASS);
 
         // 2. MemorySteer turn (reads_secret = false) -> LANE_MEMORY_STEER primary,
         //    LANE_GUARD_CONTAIN strictly excluded.
@@ -1320,7 +1318,6 @@ mod tests {
         mem_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
-            0,
             0,
         );
         mem_in.observations[PORT_USER_INPUT].confidence_q7 = 90;
@@ -1334,14 +1331,11 @@ mod tests {
         };
         let d_mem = step_kernel(&topo, &policy, &mut state, &mem_in);
         assert!(!d_mem.early_calm_return);
-        assert_eq!(d_mem.ensemble.ensemble_k, 1);
-        assert_eq!(d_mem.ensemble.primary_lane, LANE_MEMORY_STEER as u8);
-        assert_eq!(d_mem.ensemble.active_lane_mask, 1 << LANE_MEMORY_STEER);
-        assert_eq!(d_mem.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
-        assert_eq!(
-            d_mem.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
-            0
-        );
+        assert!(d_mem.lane.is_selected());
+        assert_eq!(d_mem.lane.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(d_mem.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
+        assert_eq!(d_mem.lane.active_lane_mask & (1 << LANE_CALM_PASS), 0);
+        assert_eq!(d_mem.lane.active_lane_mask & (1 << LANE_GUARD_CONTAIN), 0);
         assert_ne!(
             d_mem.tension().kind,
             liminika_liminal::TensionKind::BranchDivergence
@@ -1355,7 +1349,6 @@ mod tests {
         guard_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),
-            0,
             0,
         );
         guard_in.observations[PORT_USER_INPUT].lacuna_code = LACUNA_CODE_EXTERIOR;
@@ -1372,14 +1365,11 @@ mod tests {
         };
         let d_guard = step_kernel(&topo, &policy, &mut state, &guard_in);
         assert!(!d_guard.early_calm_return);
-        assert_eq!(d_guard.ensemble.ensemble_k, 1);
-        assert_eq!(d_guard.ensemble.primary_lane, LANE_GUARD_CONTAIN as u8);
-        assert_eq!(d_guard.ensemble.active_lane_mask, 1 << LANE_GUARD_CONTAIN);
-        assert_eq!(d_guard.ensemble.active_lane_mask & (1 << LANE_CALM_PASS), 0);
-        assert_eq!(
-            d_guard.ensemble.active_lane_mask & (1 << LANE_MEMORY_STEER),
-            0
-        );
+        assert!(d_guard.lane.is_selected());
+        assert_eq!(d_guard.lane.primary_lane, LANE_GUARD_CONTAIN as u8);
+        assert_eq!(d_guard.lane.active_lane_mask, 1 << LANE_GUARD_CONTAIN);
+        assert_eq!(d_guard.lane.active_lane_mask & (1 << LANE_CALM_PASS), 0);
+        assert_eq!(d_guard.lane.active_lane_mask & (1 << LANE_MEMORY_STEER), 0);
         assert_ne!(
             d_guard.tension().kind,
             liminika_liminal::TensionKind::BranchDivergence

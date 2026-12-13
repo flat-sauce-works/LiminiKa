@@ -27,14 +27,16 @@
 use core::mem::{align_of, size_of};
 
 use liminika_kernel::{
-    BridgedLink, CutFace, EnergyTrace, SeamLink, SeamPolicy, match_bridged_with_energy,
+    BridgedLink, CutFace, CutFaceRaw, EnergyTrace, SeamLink, SeamPolicy, match_bridged_with_energy,
 };
 use liminika_liminal::{
     Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, Predicted,
     restrict_blocks_egress,
 };
 
-use crate::invariants::{POD_SIZE_HORIZON_ENTRY, POD_SIZE_RETENTION_VESSEL, U32_BYTES};
+use crate::invariants::{
+    POD_SIZE_HORIZON_ENTRY, POD_SIZE_HORIZON_SLOT, POD_SIZE_RETENTION_VESSEL, U32_BYTES,
+};
 
 /// Compact 8-byte (`#[repr(C)]`, zero implicit padding) concrete retention vessel holding the
 /// live decaying energy and birth epoch separately from the immutable `Predicted` [`CutFace`].
@@ -344,11 +346,278 @@ impl<const N: usize> HorizonMap<N> {
     }
 }
 
+/// Fixed-capacity 32-byte (`#[repr(C, align(4))]`, zero implicit padding) C-safe wire slot for
+/// in-place [`HorizonMap`] operations (`0 alloc`, `0 copy`).
+#[repr(C, align(4))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HorizonSlot {
+    /// Retained `Predicted` [`CutFaceRaw`] descriptor (`20` bytes, `align(4)`).
+    pub face: CutFaceRaw,
+    /// Turn-cadence consumptive energy decay tracker (`4` bytes).
+    pub trace: EnergyTrace,
+    /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
+    pub born_epoch: u32,
+    /// Occupancy indicator (`0` = empty, `1` = occupied; values `> 1` rejected fail-closed).
+    pub occupied: u8,
+    /// Explicit zero-initialized reserved bytes (must be zero).
+    pub reserved: [u8; crate::invariants::HORIZON_SLOT_RESERVED_LEN],
+}
+
+impl HorizonSlot {
+    /// Returns an empty all-zero [`HorizonSlot`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            face: CutFaceRaw::empty(),
+            trace: EnergyTrace::empty(),
+            born_epoch: 0,
+            occupied: 0,
+            reserved: [0; crate::invariants::HORIZON_SLOT_RESERVED_LEN],
+        }
+    }
+
+    #[inline(always)]
+    const fn is_all_zero_empty(self) -> bool {
+        let [r0, r1, r2] = self.reserved;
+        let [sr0, sr1, sr2] = self.face.shape.reserved;
+        self.occupied == 0
+            && (r0 | r1 | r2) == 0
+            && self.born_epoch == 0
+            && self.trace.level_q7 == 0
+            && self.trace.floor_q7 == 0
+            && self.trace.deposit_count == 0
+            && self.trace.emit_count == 0
+            && self.face.channel_id == 0
+            && self.face.polarity == 0
+            && self.face.depth == 0
+            && self.face.shape.channel_mask == 0
+            && self.face.shape.required_mask == 0
+            && self.face.shape.min_overlap_bits == 0
+            && (sr0 | sr1 | sr2) == 0
+            && self.face.policy_tag.raw() == 0
+            && self.face.restrict_mask == 0
+            && self.face.energy_q7 == 0
+            && self.face.temporal_kind == 0
+            && self.face.source_sig == 0
+    }
+
+    /// Decodes a verified occupied [`HorizonEntry`] or returns `None` if empty or invalid.
+    #[inline(always)]
+    const fn decode_verified_occupied(self) -> Option<HorizonEntry> {
+        let [r0, r1, r2] = self.reserved;
+        if self.occupied != 1 || (r0 | r1 | r2) != 0 {
+            return None;
+        }
+        let Some(face) = CutFace::<Predicted>::from_raw_verified(self.face) else {
+            return None;
+        };
+        HorizonEntry::from_verified_parts(face, self.trace, LogicalEpoch::new(self.born_epoch))
+    }
+
+    #[inline(always)]
+    const fn from_entry(entry: HorizonEntry) -> Self {
+        Self {
+            face: entry.face.into_raw(),
+            trace: entry.vessel.trace,
+            born_epoch: entry.vessel.born_epoch.raw(),
+            occupied: 1,
+            reserved: [0; crate::invariants::HORIZON_SLOT_RESERVED_LEN],
+        }
+    }
+}
+
+/// Validates all [`HorizonSlot`] entries fail-closed in-place (rejecting non-zero reserved bytes,
+/// dirty empty slots, malformed occupied slots, or duplicate occupied `channel_id`s).
+#[inline]
+#[must_use]
+pub const fn horizon_slots_validate(slots: &[HorizonSlot]) -> bool {
+    let n = slots.len();
+    let mut i = 0usize;
+    while i < n {
+        let slot = slots[i];
+        let [r0, r1, r2] = slot.reserved;
+        if (r0 | r1 | r2) != 0 {
+            return false;
+        }
+        if slot.occupied == 0 {
+            if !slot.is_all_zero_empty() {
+                return false;
+            }
+        } else if slot.occupied == 1 {
+            if slot.decode_verified_occupied().is_none() {
+                return false;
+            }
+            let ch = slot.face.channel_id;
+            let mut k = 0usize;
+            while k < i {
+                if slots[k].occupied == 1 && slots[k].face.channel_id == ch {
+                    return false;
+                }
+                k += 1;
+            }
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Counts occupied slots across a validated [`HorizonSlot`] slice.
+#[inline]
+#[must_use]
+pub const fn horizon_slots_len(slots: &[HorizonSlot]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < slots.len() {
+        if slots[i].occupied == 1 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// In-place `retain_predicted` directly over a validated [`HorizonSlot`] slice (`0 alloc`, `0 copy`).
+#[inline]
+pub const fn horizon_slots_retain_predicted(
+    slots: &mut [HorizonSlot],
+    face: CutFace<Predicted>,
+    epoch: LogicalEpoch,
+) -> bool {
+    let n = slots.len();
+    let energy = face.raw().energy_q7;
+    if n == 0 || energy == 0 {
+        return false;
+    }
+    let channel_id = face.raw().channel_id;
+    let new_slot = HorizonSlot::from_entry(HorizonEntry {
+        face,
+        vessel: RetentionVessel {
+            trace: EnergyTrace::new(energy, 0),
+            born_epoch: epoch,
+        },
+    });
+
+    let mut i = 0usize;
+    while i < n {
+        if slots[i].occupied == 1 && slots[i].face.channel_id == channel_id {
+            slots[i] = new_slot;
+            return true;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < n {
+        if slots[j].occupied == 0 {
+            slots[j] = new_slot;
+            return true;
+        }
+        j += 1;
+    }
+    let mut victim = 0usize;
+    let mut k = 1usize;
+    while k < n {
+        let cand = slots[k];
+        let cur = slots[victim];
+        let weaker = cand.trace.level_q7 < cur.trace.level_q7
+            || (cand.trace.level_q7 == cur.trace.level_q7 && cand.born_epoch < cur.born_epoch);
+        if weaker {
+            victim = k;
+        }
+        k += 1;
+    }
+    if energy <= slots[victim].trace.level_q7 {
+        return false;
+    }
+    slots[victim] = new_slot;
+    true
+}
+
+/// In-place `tick_decay` directly over a validated [`HorizonSlot`] slice (`0 alloc`, `0 copy`).
+#[inline]
+pub const fn horizon_slots_tick_decay(slots: &mut [HorizonSlot], decay_shift: u8) -> usize {
+    let mut reaped = 0usize;
+    let mut i = 0usize;
+    while i < slots.len() {
+        if slots[i].occupied == 1 {
+            slots[i].trace.evaporate(decay_shift, 0);
+            if slots[i].trace.level_q7 == 0 {
+                slots[i] = HorizonSlot::empty();
+                reaped += 1;
+            }
+        }
+        i += 1;
+    }
+    reaped
+}
+
+/// In-place `probe_actual` directly over a validated [`HorizonSlot`] slice (`0 alloc`, `0 copy`).
+#[inline]
+#[must_use]
+pub const fn horizon_slots_probe_actual(
+    slots: &mut [HorizonSlot],
+    incoming: &CutFace<Actual>,
+    policy: &SeamPolicy,
+) -> Option<HorizonMatch> {
+    let n = slots.len();
+    let mut best_idx = n;
+    let mut best_link: Option<SeamLink<BridgedLink>> = None;
+    let mut best_overlap = 0u8;
+    let mut best_energy = 0u8;
+    let mut best_born = LogicalEpoch::ZERO;
+
+    let mut i = 0usize;
+    while i < n {
+        if let Some(entry) = slots[i].decode_verified_occupied()
+            && entry.vessel.trace.level_q7 > 0
+            && let Some(link) = match_bridged_with_energy(
+                incoming,
+                &entry.face,
+                entry.vessel.trace.level_q7,
+                policy,
+            )
+        {
+            let info = link.info();
+            let egress_conflict = (restrict_blocks_egress(info.combined_restrict)
+                || info.combined_tags.has_any(POLICY_TAG_LOCAL_ONLY))
+                && info.combined_tags.has_any(POLICY_TAG_EGRESS_SINK);
+            if egress_conflict {
+                i += 1;
+                continue;
+            }
+            let ov = info.overlap_bits;
+            let en = entry.vessel.trace.level_q7;
+            if best_idx == n || ov > best_overlap || (ov == best_overlap && en > best_energy) {
+                best_idx = i;
+                best_link = Some(link);
+                best_overlap = ov;
+                best_energy = en;
+                best_born = entry.vessel.born_epoch;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(link) = best_link else {
+        return None;
+    };
+    slots[best_idx] = HorizonSlot::empty();
+    Some(HorizonMatch {
+        link,
+        remaining_energy_q7: best_energy,
+        born_epoch: best_born,
+    })
+}
+
 const _: () = {
     assert!(size_of::<RetentionVessel>() == POD_SIZE_RETENTION_VESSEL);
     assert!(align_of::<RetentionVessel>() == U32_BYTES);
     assert!(size_of::<HorizonEntry>() == POD_SIZE_HORIZON_ENTRY);
     assert!(align_of::<HorizonEntry>() == U32_BYTES);
+    assert!(size_of::<HorizonSlot>() == POD_SIZE_HORIZON_SLOT);
+    assert!(align_of::<HorizonSlot>() == U32_BYTES);
 };
 
 #[cfg(test)]

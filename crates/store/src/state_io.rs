@@ -559,25 +559,23 @@ fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
     out[30..32].copy_from_slice(&p.domain_tag.to_le_bytes());
     out[32] = p.active_lane_mask;
     out[33] = p.primary_lane;
-    out[34] = p.ensemble_k;
-    out[35] = p.tag_violation_mask;
-    out[36] = p.active_tag_mask;
-    out[37] = p.taint_restrict_mask;
-    out[38] = p.state_code;
-    out[39] = p.trigger_code;
-    out[40] = p.headroom_q7;
-    out[41] = p.deficit_q7;
-    out[42] = p.conflict_q7;
-    out[43] = p.residual_q7;
-    out[44] = p.verified_link_count;
-    out[45] = p.bridged_link_count;
-    out[46] = p.latent_echo_count;
-    out[47] = p.budget_remaining;
-    out[48] = p.confidence_q7;
-    out[49] = p.tension_q7;
-    out[50] = p.tension_kind;
-    out[51] = p.ensemble_spread_q7;
-    out[52..64].copy_from_slice(&p.reserved);
+    out[34] = p.tag_violation_mask;
+    out[35] = p.active_tag_mask;
+    out[36] = p.taint_restrict_mask;
+    out[37] = p.state_code;
+    out[38] = p.trigger_code;
+    out[39] = p.headroom_q7;
+    out[40] = p.deficit_q7;
+    out[41] = p.conflict_q7;
+    out[42] = p.residual_q7;
+    out[43] = p.verified_link_count;
+    out[44] = p.bridged_link_count;
+    out[45] = p.latent_echo_count;
+    out[46] = p.budget_remaining;
+    out[47] = p.confidence_q7;
+    out[48] = p.tension_q7;
+    out[49] = p.tension_kind;
+    out[50..64].copy_from_slice(&p.reserved);
     out
 }
 
@@ -588,7 +586,7 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         ));
     }
     let mut reserved = [0u8; PULSE_RESERVED_LEN];
-    reserved.copy_from_slice(&b[52..64]);
+    reserved.copy_from_slice(&b[50..64]);
     let pulse = BoundaryPulse {
         epoch_id: LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]),
         locality_sig: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
@@ -605,24 +603,22 @@ fn decode_pulse_le(b: &[u8]) -> Result<BoundaryPulse, StateIoError> {
         domain_tag: u16::from_le_bytes([b[30], b[31]]),
         active_lane_mask: b[32],
         primary_lane: b[33],
-        ensemble_k: b[34],
-        tag_violation_mask: b[35],
-        active_tag_mask: b[36],
-        taint_restrict_mask: b[37],
-        state_code: b[38],
-        trigger_code: b[39],
-        headroom_q7: b[40],
-        deficit_q7: b[41],
-        conflict_q7: b[42],
-        residual_q7: b[43],
-        verified_link_count: b[44],
-        bridged_link_count: b[45],
-        latent_echo_count: b[46],
-        budget_remaining: b[47],
-        confidence_q7: b[48],
-        tension_q7: b[49],
-        tension_kind: b[50],
-        ensemble_spread_q7: b[51],
+        tag_violation_mask: b[34],
+        active_tag_mask: b[35],
+        taint_restrict_mask: b[36],
+        state_code: b[37],
+        trigger_code: b[38],
+        headroom_q7: b[39],
+        deficit_q7: b[40],
+        conflict_q7: b[41],
+        residual_q7: b[42],
+        verified_link_count: b[43],
+        bridged_link_count: b[44],
+        latent_echo_count: b[45],
+        budget_remaining: b[46],
+        confidence_q7: b[47],
+        tension_q7: b[48],
+        tension_kind: b[49],
         reserved,
     };
     if !pulse.validate_invariants() {
@@ -672,9 +668,8 @@ fn encode_resource_bound(rb: &ResourceBound) -> [u8; 8] {
     out[0..2].copy_from_slice(&rb.baseline_q15.to_le_bytes());
     out[2] = rb.headroom_q7;
     out[3] = rb.deficit_q7;
-    out[4] = rb.breach_streak;
-    out[5] = rb.status_flags;
-    out[6..8].copy_from_slice(&rb.reserved);
+    out[4] = rb.status_flags;
+    out[5..8].copy_from_slice(&rb.reserved);
     out
 }
 
@@ -683,9 +678,8 @@ fn decode_resource_bound(b: &[u8]) -> ResourceBound {
         baseline_q15: u16::from_le_bytes([b[0], b[1]]),
         headroom_q7: b[2],
         deficit_q7: b[3],
-        breach_streak: b[4],
-        status_flags: b[5],
-        reserved: [b[6], b[7]],
+        status_flags: b[4],
+        reserved: [b[5], b[6], b[7]],
     }
 }
 
@@ -707,8 +701,7 @@ fn encode_kernel_state(ks: &KernelState) -> [u8; KERNEL_STATE_BYTES] {
     out[0..4].copy_from_slice(&ks.epoch_id.to_le_bytes());
     out[4..12].copy_from_slice(&encode_resource_bound(&ks.resource_bound));
     out[12..16].copy_from_slice(&encode_energy_trace(&ks.residual_trace));
-    out[16..18].copy_from_slice(&ks.prev_active_mask.to_le_bytes());
-    out[18..20].copy_from_slice(&ks.reserved.to_le_bytes());
+    out[16..20].copy_from_slice(&ks.reserved);
     out
 }
 
@@ -718,8 +711,7 @@ fn decode_kernel_state(b: &[u8]) -> Result<KernelState, StateIoError> {
             "kernel state must be 20 bytes".to_string(),
         ));
     }
-    let reserved = u16::from_le_bytes([b[18], b[19]]);
-    if reserved != 0 {
+    if b[16..20] != [0u8; 4] {
         return Err(StateIoError::InvalidSectionPayload(
             "kernel state reserved bytes non-zero".to_string(),
         ));
@@ -727,13 +719,11 @@ fn decode_kernel_state(b: &[u8]) -> Result<KernelState, StateIoError> {
     let epoch_id = LogicalEpoch::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let resource_bound = decode_resource_bound(&b[4..12]);
     let residual_trace = decode_energy_trace(&b[12..16]);
-    let prev_active_mask = u16::from_le_bytes([b[16], b[17]]);
-    KernelState::from_verified_parts(epoch_id, resource_bound, residual_trace, prev_active_mask)
-        .ok_or_else(|| {
-            StateIoError::InvalidSectionPayload(
-                "KernelState::from_verified_parts rejected persisted state".to_string(),
-            )
-        })
+    KernelState::from_verified_parts(epoch_id, resource_bound, residual_trace).ok_or_else(|| {
+        StateIoError::InvalidSectionPayload(
+            "KernelState::from_verified_parts rejected persisted state".to_string(),
+        )
+    })
 }
 
 fn encode_trace_bank(bank: &TraceBank<HOST_TRACE_CAP>) -> Vec<u8> {
@@ -960,8 +950,8 @@ mod tests {
         use liminika_core::BoundBank;
         use liminika_kernel::PhysicalBoundSpec;
         use liminika_liminal::{
-            PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT, PULSE_FLAG_TIMELESS_DOMAIN,
-            TEMPORAL_KIND_TIMELESS, TENSION_KIND_INTER_TIMELESS,
+            PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_TIMELESS_DOMAIN, TEMPORAL_KIND_TIMELESS,
+            TENSION_KIND_INTER_TIMELESS,
         };
 
         let mut pulse = BoundaryPulse::zeroed();
@@ -970,11 +960,9 @@ mod tests {
         pulse.parent_delta_epochs = 13;
         pulse.tension_port_mask = 0b0110;
         pulse.domain_tag = 0x0042;
-        pulse.pulse_flags =
-            PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_CROSS_KIND_TENSION | PULSE_FLAG_ENSEMBLE_SPLIT;
+        pulse.pulse_flags = PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_CROSS_KIND_TENSION;
         pulse.tension_q7 = 88;
         pulse.tension_kind = TENSION_KIND_INTER_TIMELESS;
-        pulse.ensemble_spread_q7 = 48;
         assert!(pulse.validate_invariants());
 
         let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();

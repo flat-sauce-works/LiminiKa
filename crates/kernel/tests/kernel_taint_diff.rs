@@ -17,10 +17,9 @@ use std::collections::BTreeSet;
 use liminika_kernel::{
     ContactLens, KernelDecision, KernelInput, KernelMode, KernelPolicy, KernelState,
     LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
-    PORT_ROLE_HYPOTHESIS, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS, TopologyError,
-    step_kernel,
+    PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
+    TopologyError, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
@@ -270,7 +269,7 @@ fn naive_reference_verify(
         if dec.action_clearance().is_some() || dec.commit_clearance().is_some() {
             return Err("TAINTED_EGRESS_TRIAD turn leaked Action/Commit clearance".to_string());
         }
-        if dec.ensemble.ensemble_k != 0 || dec.pulse.selected_port_mask != 0 {
+        if dec.lane.is_selected() || dec.pulse.selected_port_mask != 0 {
             return Err("TAINTED_EGRESS_TRIAD turn selected a non-empty lane/port set".to_string());
         }
     }
@@ -283,7 +282,7 @@ fn naive_reference_verify(
         .enumerate()
         .take(usize::from(topo.lane_count).min(MAX_LANES))
     {
-        if ((dec.ensemble.active_lane_mask >> l) & 1) == 0 {
+        if ((dec.lane.active_lane_mask >> l) & 1) == 0 {
             continue;
         }
         for p in 0..port_cnt {
@@ -351,13 +350,13 @@ fn naive_reference_verify(
             }
         }
         if ((lane_blocks && lane_has_egress) || scope_blocks_egress)
-            && ((dec.ensemble.active_lane_mask >> l) & 1) != 0
+            && ((dec.lane.active_lane_mask >> l) & 1) != 0
         {
             return Err(format!("blocked egress lane {l} remained active"));
         }
     }
     if scope_blocks_egress && !active_ports.is_empty() {
-        if dec.ensemble.ensemble_k != 0 {
+        if dec.lane.is_selected() {
             return Err("scope write-egress violation still adopted a lane".to_string());
         }
         if dec.pulse.egress_blocked_mask == 0 {
@@ -367,10 +366,10 @@ fn naive_reference_verify(
             return Err("scope write-egress violation leaked live clearance".to_string());
         }
     }
-    if dec.ensemble.ensemble_k > 1 {
+    if dec.lane.active_lane_mask.count_ones() > 1 {
         return Err(format!(
-            "single-lane kernel adopted ensemble_k={} (> 1)",
-            dec.ensemble.ensemble_k
+            "single-lane kernel adopted active_lane_mask=0x{:02X} (> 1 lane)",
+            dec.lane.active_lane_mask
         ));
     }
     if (topo.flags & TOPOLOGY_FLAG_TIMELESS) != 0 && state_after != state_before {
@@ -381,7 +380,7 @@ fn naive_reference_verify(
         if (dec.pulse.selected_port_mask & dec.pulse.egress_blocked_mask) != 0 {
             return Err("selected_port_mask overlapped egress_blocked_mask".to_string());
         }
-        if dec.ensemble.ensemble_k == 0
+        if !dec.lane.is_selected()
             && (dec.action_clearance().is_some() || dec.commit_clearance().is_some())
         {
             return Err("all-blocked egress turn leaked live clearance".to_string());
@@ -428,9 +427,9 @@ fn gen_case(
     topo.flags = if timeless_domain {
         TOPOLOGY_FLAG_TIMELESS
     } else if rng.chance(3, 4) || mode_bucket == 0 {
-        TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM
+        TOPOLOGY_FLAG_ALLOW_BYPASS
     } else {
-        TOPOLOGY_FLAG_ALLOW_ZOOM
+        0
     };
 
     topo.port_count = 5;
@@ -455,7 +454,7 @@ fn gen_case(
         } else {
             0
         },
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(
         PolicyTag::new(if rng.chance(2, 3) || matches!(mode_bucket, 1 | 2) {
@@ -464,7 +463,7 @@ fn gen_case(
             0
         }),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[3] = PortSpec::new(
         PolicyTag::NONE,
@@ -514,18 +513,10 @@ fn gen_case(
     match mode_bucket {
         0 => {
             // Guaranteed calm interior path.
-            topo.ports[1] = PortSpec::new(
-                PolicyTag::NONE,
-                0,
-                PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
-            );
-            topo.ports[2] = PortSpec::new(
-                PolicyTag::NONE,
-                0,
-                PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
-            );
+            topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+            topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
             topo.recompute_masks();
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0, 0);
+            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
             input.observations[0] = PortObservation {
                 locality_sig: 0x1111_0001 ^ rng.next_u32(),
                 pressure_q15: 4_096,
@@ -537,7 +528,7 @@ fn gen_case(
         }
         1 => {
             // Guaranteed TAINTED_EGRESS_TRIAD veto.
-            input.scope = ScopeFrame::new(0b00001, 0b00111, 0b00100, 0);
+            input.scope = ScopeFrame::new(0b00001, 0b00111, 0b00100);
             for obs in input.observations.iter_mut().take(3) {
                 obs.lacuna_code = LACUNA_CODE_EXTERIOR;
                 obs.confidence_q7 = 96;
@@ -548,7 +539,7 @@ fn gen_case(
         }
         2 => {
             // Guaranteed LOCAL_ONLY / NO_EGRESS + EGRESS_SINK egress block.
-            input.scope = ScopeFrame::new(0b00001, 0b00011, 0b00100, 0);
+            input.scope = ScopeFrame::new(0b00001, 0b00011, 0b00100);
             input.lane_scores_q7[1] = 120;
             input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
             input.observations[0].confidence_q7 = 100;
@@ -559,20 +550,20 @@ fn gen_case(
         }
         3 => {
             // Guaranteed UnobservedGap on focal temporal port.
-            input.scope = ScopeFrame::new(0b00011, 0b00011, 0, 0);
+            input.scope = ScopeFrame::new(0b00011, 0b00011, 0);
             input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
             input.observations[0].confidence_q7 = 90;
             input.observations[1].lacuna_code = LACUNA_CODE_UNOBSERVED;
         }
         4 => {
             // Guaranteed Timeless freeze.
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0, 0);
+            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
             input.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
             input.observations[0].conflict_q7 = 64;
         }
         5 => {
             // Guaranteed fail-closed fault rejection.
-            input.scope = ScopeFrame::new(0b00001, 0b00001, 0, 0);
+            input.scope = ScopeFrame::new(0b00001, 0b00001, 0);
             if rng.chance(1, 2) {
                 input.external_fault = true;
             } else {
@@ -584,7 +575,7 @@ fn gen_case(
             let raw_f = (rng.next_u32() & 0x1F) as u16;
             let raw_r = (rng.next_u32() & 0x1F) as u16;
             let raw_w = (rng.next_u32() & 0x1F) as u16;
-            input.scope = ScopeFrame::new(raw_f, raw_r, raw_w, 0);
+            input.scope = ScopeFrame::new(raw_f, raw_r, raw_w);
             for obs in input.observations.iter_mut().take(5) {
                 let lac = match rng.next_u32() % 5 {
                     0 => LACUNA_CODE_UNOBSERVED,
@@ -803,7 +794,7 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
         let mut st = KernelState::new(8_000, floor);
         st.residual_trace.deposit(60);
         let mut calm_in = KernelInput::empty();
-        calm_in.scope = ScopeFrame::new(0b1, 0b1, 0, 0);
+        calm_in.scope = ScopeFrame::new(0b1, 0b1, 0);
         calm_in.load_sample_q15 = 8_000;
         calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         calm_in.observations[0].confidence_q7 = 100;
@@ -842,7 +833,7 @@ fn bulwark5_regime_hit_count_convergence_and_idle_recovery_properties() {
         };
         let mut st = KernelState::new(8_000, 0);
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0b10, 0);
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0b10);
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
         let dec = step_kernel(&topo, &policy, &mut st, &inp);

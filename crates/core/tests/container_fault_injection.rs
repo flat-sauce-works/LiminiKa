@@ -2,22 +2,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style byte-level fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation) for the
-//! `Lv.2` `.lmnkc` / `LMNK` binary container format plus an independent `i64` arithmetic reference
-//! differential check for `compose_signed_slots_16x64` / `compose_authorized` (`0 unsafe`, Miri-safe).
+//! `Lv.2` `.lmnkc` / `LMNK` Container v3 (`0x0000_0900`) format plus an independent `i64`
+//! arithmetic reference differential check for `scale_vector_64_q7` / `compose_authorized`
+//! (`0 unsafe`, Miri-safe).
 
 #![forbid(unsafe_code)]
 
 use liminika_core::{
     CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, ComposeRequest, ContainerError, ContainerView,
+    CONTAINER_FLAG_SNAPSHOT, CONTAINER_HEADER_BYTES, ContainerError, ContainerView,
     SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_TRACE_BANK, SLOT_COUNT, SectionInput, VECTOR_LEN, compose_authorized,
-    compose_signed_slots_16x64, encode_container, required_container_len,
+    SECTION_KIND_TRACE_BANK, SectionInput, VECTOR_LEN, compose_authorized, encode_container,
+    required_container_len, scale_vector_64_q7,
 };
 use liminika_kernel::{
     ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
+    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
     TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
@@ -189,11 +190,9 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     );
     hits.err_invalid_arg += 1;
 
-    // 4. Silent Bitrot across header (0..64), table padding, and payloads.
-    // Note: At raw Lv.2 (CRC32-only), SectionEntry::{kind, flags} (bytes 0..4 of each 16B entry)
-    // are sealed at Lv.3 by `liminika-store` BLAKE3/SHA-256 content hashes (tested in
-    // `crates/store/tests/fault_injection_store.rs`). All header bytes, section offsets/lengths/
-    // payload CRCs, zero-padding bytes, and payload bytes are verified here at Lv.2.
+    // 4. Exhaustive 100% Silent Bitrot across EVERY byte of Container v3 (header 0..64, section
+    //    table entries including `kind` and `flags` via `section_table_crc32`, table padding, and
+    //    all payload bytes).
     let table_end = CONTAINER_HEADER_BYTES + 3 * SECTION_ENTRY_BYTES;
     let table_pad_end = (table_end + 63) & !63;
 
@@ -204,23 +203,18 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
 
     let mut off = 0usize;
     while off < valid.len() {
-        let in_table_kind_or_flags = off >= CONTAINER_HEADER_BYTES
-            && off < table_end
-            && ((off - CONTAINER_HEADER_BYTES) % SECTION_ENTRY_BYTES) < 4;
-        if !in_table_kind_or_flags {
-            let mut buf = valid.clone();
-            buf[off] ^= 1u8 << ((off % 8) as u8);
-            assert!(
-                ContainerView::parse(&buf).is_err(),
-                "1-bit bitrot at offset {off} must fail closed in ContainerView::parse"
-            );
-            if off < CONTAINER_HEADER_BYTES {
-                hits.bitrot_header += 1;
-            } else if off >= table_end && off < table_pad_end {
-                hits.bitrot_padding += 1;
-            } else if off >= table_pad_end {
-                hits.bitrot_payload += 1;
-            }
+        let mut buf = valid.clone();
+        buf[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            ContainerView::parse(&buf).is_err(),
+            "1-bit bitrot at offset {off} must fail closed in ContainerView::parse"
+        );
+        if off < CONTAINER_HEADER_BYTES {
+            hits.bitrot_header += 1;
+        } else if off >= table_end && off < table_pad_end {
+            hits.bitrot_padding += 1;
+        } else if off >= table_pad_end {
+            hits.bitrot_payload += 1;
         }
         off += bit_step;
     }
@@ -232,107 +226,56 @@ fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     assert!(ContainerFaultHits::default().assert_all_hit().is_err());
 }
 
-/// Independent `i64` arithmetic reference model for `compose_signed_slots_16x64` (avoids restoring
-/// division and bitmask tricks).
-fn naive_compose_reference(
-    slots: &[[i8; VECTOR_LEN]; SLOT_COUNT],
-    req: &ComposeRequest,
+/// Independent `i64` arithmetic reference model for `scale_vector_64_q7`.
+fn naive_scale_reference(
+    vec_q7: &[i8; VECTOR_LEN],
+    scale_q7: u8,
 ) -> ([i8; VECTOR_LEN], [i16; VECTOR_LEN]) {
-    let sc = usize::from(req.slot_count).min(SLOT_COUNT);
-    if sc == 0 || req.global_scale_q7 == 0 {
+    let scale = i64::from(scale_q7.min(128));
+    if scale == 0 {
         return ([0; VECTOR_LEN], [0; VECTOR_LEN]);
     }
-    let mut signed_w = [0i64; SLOT_COUNT];
-    let mut w_source = 0i64;
-    let mut w_active = 0i64;
-    for k in 0..sc {
-        let in_src = ((req.source_mask >> k) & 1) != 0;
-        let is_pull = ((req.pull_mask >> k) & 1) != 0;
-        let is_rej = ((req.reject_mask >> k) & 1) != 0;
-        let w = i64::from(req.weights_q7[k]);
-        if in_src {
-            w_source += w;
-        }
-        if is_pull && !is_rej {
-            w_active += w;
-            signed_w[k] = w;
-        } else if is_rej && !is_pull {
-            w_active += w;
-            signed_w[k] = -w;
-        }
-    }
-    let denom = w_source.max(w_active);
-    if denom == 0 || w_active == 0 {
-        return ([0; VECTOR_LEN], [0; VECTOR_LEN]);
-    }
-    // Exact direct i64 division matching `round((min(scale_q7, 128) * 2^15) / denom)` (no
-    // restoring-division or branchless bit-twiddling).
-    let scale = i64::from(req.global_scale_q7.min(128));
-    let mult_q22 = ((scale << 15) + (denom / 2)) / denom;
-
     let mut q7 = [0i8; VECTOR_LEN];
     let mut q15 = [0i16; VECTOR_LEN];
     for e in 0..VECTOR_LEN {
-        let mut acc = 0i64;
-        for k in 0..sc {
-            let v = if slots[k][e] == i8::MIN {
-                -127i64
-            } else {
-                i64::from(slots[k][e])
-            };
-            acc += v * signed_w[k];
-        }
-        let prod = acc * mult_q22;
-        let rounded_q15 = if prod >= 0 {
-            (prod + (1i64 << 13)) >> 14
+        let v = if vec_q7[e] == i8::MIN {
+            -127i64
         } else {
-            -(((-prod) + (1i64 << 13)) >> 14)
+            i64::from(vec_q7[e])
         };
+        let prod = v * scale;
+        q15[e] = (prod << 1).clamp(-32_512, 32_512) as i16;
         let rounded_q7 = if prod >= 0 {
-            (prod + (1i64 << 21)) >> 22
+            (prod + 64) >> 7
         } else {
-            -(((-prod) + (1i64 << 21)) >> 22)
+            -(((-prod) + 64) >> 7)
         };
-        q15[e] = rounded_q15.clamp(-32_512, 32_512) as i16;
         q7[e] = rounded_q7.clamp(-127, 127) as i8;
     }
     (q7, q15)
 }
 
 #[test]
-fn compose_signed_slots_and_compose_authorized_match_independent_i64_reference() {
+fn scale_vector_and_compose_authorized_match_independent_i64_reference() {
     let mut rng = SplitMix64::new(0x0C02_0008_CAFE_0001);
     #[cfg(miri)]
-    let iters = 16usize;
+    let iters = 32usize;
     #[cfg(not(miri))]
-    let iters = 128usize;
+    let iters = 256usize;
 
     for iter in 0..iters {
-        let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-        for row in &mut slots {
-            let base = (rng.next_u32() & 0xFF) as i8;
-            for (e, cell) in row.iter_mut().enumerate() {
-                *cell = if e == 0 && (iter % 5 == 0) {
-                    i8::MIN
-                } else {
-                    base.wrapping_add((e as i8).wrapping_mul(5))
-                };
-            }
+        let mut vec_q7 = [0i8; VECTOR_LEN];
+        let base = (rng.next_u32() & 0xFF) as i8;
+        for (e, cell) in vec_q7.iter_mut().enumerate() {
+            *cell = if e == 0 && (iter % 5 == 0) {
+                i8::MIN
+            } else {
+                base.wrapping_add((e as i8).wrapping_mul(5))
+            };
         }
-        let mut weights = [0u8; SLOT_COUNT];
-        for w in &mut weights {
-            *w = (rng.next_u32() & 0xFF) as u8;
-        }
-        let req = ComposeRequest {
-            weights_q7: weights,
-            slot_count: (rng.next_u32() % 17) as u8,
-            source_mask: (rng.next_u32() & 0xFFFF) as u16,
-            pull_mask: (rng.next_u32() & 0xFFFF) as u16,
-            reject_mask: (rng.next_u32() & 0xFFFF) as u16,
-            global_scale_q7: (rng.next_u32() % 129) as u8,
-        };
-        let got = compose_signed_slots_16x64(&slots, &req);
-        let (exp_q7, exp_q15) = naive_compose_reference(&slots, &req);
+        let scale_q7 = (rng.next_u32() % 200) as u8;
+        let got = scale_vector_64_q7(&vec_q7, scale_q7);
+        let (exp_q7, exp_q15) = naive_scale_reference(&vec_q7, scale_q7);
         assert_eq!(got.q15, exp_q15, "iter={iter}: q15 diverged from i64 ref");
         assert_eq!(got.q7, exp_q7, "iter={iter}: q7 diverged from i64 ref");
     }
@@ -351,12 +294,12 @@ fn compose_signed_slots_and_compose_authorized_match_independent_i64_reference()
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET),
         RESTRICT_LOCAL_ONLY,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 2;
@@ -375,7 +318,7 @@ fn compose_signed_slots_and_compose_authorized_match_independent_i64_reference()
 
     // Mint a legitimate Action clearance on a non-egress exterior turn.
     let mut active_in = KernelInput::empty();
-    active_in.scope = ScopeFrame::new(0b011, 0b011, 0, 0);
+    active_in.scope = ScopeFrame::new(0b011, 0b011, 0);
     active_in.observations[0] = PortObservation {
         locality_sig: 0xAA_BB_CC_DD,
         lacuna_code: LACUNA_CODE_INTERIOR,
@@ -398,7 +341,7 @@ fn compose_signed_slots_and_compose_authorized_match_independent_i64_reference()
 
     // Cross-decision replay against a Triad-vetoed turn MUST fail closed (`None`).
     let mut veto_in = active_in;
-    veto_in.scope = ScopeFrame::new(0b001, 0b111, 0b100, 0);
+    veto_in.scope = ScopeFrame::new(0b001, 0b111, 0b100);
     veto_in.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
     veto_in.observations[2].lacuna_code = LACUNA_CODE_EXTERIOR;
     let veto_dec = step_kernel(&topo, &policy, &mut state, &veto_in);

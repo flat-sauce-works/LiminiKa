@@ -26,14 +26,14 @@ use liminika_host::{
     SpaceBlueprint, SpaceId, WallClockSec,
 };
 use liminika_kernel::{
-    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PortSpec, SpaceTopology,
-    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
+    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PortSpec, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
-    MAX_PORTS, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation,
-    Q7_MAX, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind, TensionKind,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, MAX_PORTS,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, Q7_MAX,
+    RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind, TensionKind,
 };
 use liminika_llm::{
     BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_CALM_PASS, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER,
@@ -70,7 +70,7 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 fn build_hub_topology() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = MAX_PORTS as u8;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
@@ -95,7 +95,7 @@ fn build_leaf_topology() -> SpaceTopology {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 1, 64, LANE_FLAG_BYPASS_OK);
@@ -231,7 +231,7 @@ fn build_32_space_blueprint() -> AtlasBlueprint {
                 name: format!("leaf_{next_idx}"),
                 parent: Some(parent_idx),
                 parent_port: slot as u8,
-                role_flags: PORT_ROLE_HYPOTHESIS,
+                role_flags: PORT_ROLE_TEMPORAL,
                 temporal_kind: liminika_liminal::TemporalKind::Temporal,
                 is_local_only: false,
                 locality_sig_hint: space_sig(next_idx as u32),
@@ -269,9 +269,9 @@ fn calm_kernel_input(query_sig: u32) -> KernelInput {
         confidence_q7: 120,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
-    input.scope = ScopeFrame::new(1, 1, 0, 0);
+    input.scope = ScopeFrame::new(1, 1, 0);
     input
 }
 
@@ -1579,7 +1579,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     // 1. `.lmnkc`-free sidecar space (`SpaceId(1)`, `executor_slot = None`) succeeds with zero
     //    slot cache loads, consults `Timeless` on exterior conflict, and emits `LlmContourDirective`.
     let mut sidecar_in = KernelInput::empty();
-    sidecar_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+    sidecar_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
     sidecar_in.observations[0] = PortObservation {
         locality_sig: 0x5566_7788,
         pressure_q15: 0,
@@ -1591,7 +1591,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         confidence_q7: Q7_MAX,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     sidecar_in.observations[1] = PortObservation {
         locality_sig: 0x1234_5678,
@@ -1604,7 +1604,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         confidence_q7: 96,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     let mut b1 = StepBudget::new(4);
     let sidecar_out = runtime
@@ -1640,7 +1640,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     //    overrides -> produces both `LlmContourDirective` and `DeepRopeSteerer` phase deltas, while
     //    updating `DomainRuntime`'s single `TraceBank` and `ObserverIndex`.
     let mut deep_in = KernelInput::empty();
-    deep_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+    deep_in.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
     deep_in.observations[0] = sidecar_in.observations[0];
     deep_in.observations[0].locality_sig = 0x1122_3344;
     deep_in.observations[1] = PortObservation {
@@ -1654,7 +1654,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         confidence_q7: 100,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     deep_in.observations[4] = PortObservation {
         locality_sig: 0x1122_3344,
@@ -1667,7 +1667,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         confidence_q7: 80,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     assert_eq!(deep_in.lane_scores_q7, [0; liminika_kernel::MAX_LANES]);
     let mut b2 = StepBudget::new(4);
@@ -1857,7 +1857,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         assert_ne!(out.domain_outcome.pulse.locality_sig, anchor_sig);
         assert_eq!(out.domain_outcome.pulse.locality_sig, out.locality_sig);
         assert_eq!(
-            out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+            out.domain_outcome.decision.lane.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
             0,
             "LANE_GUARD_CONTAIN must never mix in when reads_secret == false"
         );
@@ -1910,11 +1910,11 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         )
         .expect("recall turn");
     assert_eq!(
-        recall_out.domain_outcome.decision.ensemble.primary_lane,
+        recall_out.domain_outcome.decision.lane.primary_lane,
         LANE_MEMORY_STEER as u8
     );
     assert_eq!(
-        recall_out.domain_outcome.decision.ensemble.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
+        recall_out.domain_outcome.decision.lane.active_lane_mask & (1 << LANE_GUARD_CONTAIN),
         0
     );
 
@@ -1936,7 +1936,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         )
         .expect("calm turn");
     assert_eq!(
-        calm_out.domain_outcome.decision.ensemble.primary_lane,
+        calm_out.domain_outcome.decision.lane.primary_lane,
         LANE_CALM_PASS as u8
     );
 
@@ -2992,7 +2992,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
 
     let make_calm = |sig: u32| {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
         inp.observations[0].locality_sig = sig;
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[0].confidence_q7 = 100;
@@ -3187,7 +3187,7 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
     // (simulating LlmBrokerDomain::restore_one or direct runtime step where LlmSlotCache stays
     // warm for slot 0 while PageManager is cold for SpaceId(0)).
     let mut calm_inp = KernelInput::empty();
-    calm_inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    calm_inp.scope = ScopeFrame::new(0b01, 0b01, 0);
     calm_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     calm_inp.observations[0].confidence_q7 = 100;
     let telemetry = CalmTelemetry;

@@ -24,7 +24,7 @@ use liminika_host::{
     StateStoreError, WallClockSec, compute_topology_crc32,
 };
 use liminika_kernel::{
-    KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
+    KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
     PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
@@ -66,7 +66,7 @@ fn sample_topology() -> SpaceTopology {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
         RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -423,9 +423,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     // Trigger SpecCompileError::TopologyLimit when compiled space exceeds `MAX_PORTS` (16).
     let mut full_ports_src = String::from("space root {\n    role = anchor\n");
     for i in 0..16 {
-        full_ports_src.push_str(&format!(
-            "    port p{i} {{ slot = {i} role = hypothesis }}\n"
-        ));
+        full_ports_src.push_str(&format!("    port p{i} {{ slot = {i} role = temporal }}\n"));
     }
     full_ports_src.push_str("}\n");
     let mut full_doc = parse_and_validate_lmnk(&full_ports_src).expect("parse 16-port doc");

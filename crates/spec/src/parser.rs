@@ -826,7 +826,6 @@ impl<'a> Parser<'a> {
             ports: Vec::new(),
             required: Vec::new(),
             bypass_ok: false,
-            speculative: false,
             egress_path: false,
             span: kw_span,
         };
@@ -856,7 +855,6 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "bypass_ok" => decl.bypass_ok = self.expect_bool()?,
-                "speculative" => decl.speculative = self.expect_bool()?,
                 "egress_path" => decl.egress_path = self.expect_bool()?,
                 other => {
                     return Err(SpecError::new(
@@ -886,9 +884,7 @@ fn parse_temporal_kind(ident: &str, span: Span) -> Result<SpecTemporalKind, Spec
 fn parse_role(ident: &str, span: Span) -> Result<SpecPortRole, SpecError> {
     match ident {
         "anchor" => Ok(SpecPortRole::Anchor),
-        "hypothesis" => Ok(SpecPortRole::Hypothesis),
         "subspace" => Ok(SpecPortRole::Subspace),
-        "read_only" => Ok(SpecPortRole::ReadOnly),
         "residual" => Ok(SpecPortRole::Residual),
         "temporal" => Ok(SpecPortRole::Temporal),
         "timeless" => Ok(SpecPortRole::Timeless),

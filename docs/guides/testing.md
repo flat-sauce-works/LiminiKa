@@ -28,7 +28,7 @@ cargo xtask --check-copyleft
 
 ## 2. Static Verification Envelope (`cargo xtask`)
 
-Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner.rs}`) enforces structural, purity, and verification-envelope invariants across all 10 workspace crates:
+Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces structural, purity, and verification-envelope invariants across all 11 workspace crates:
 
 ```bash
 cargo xtask --check --hotspots
@@ -163,12 +163,14 @@ done
 
 ### Continuous Fuzzing (`fuzz/`)
 
-`fuzz/` is an isolated Cargo workspace defining four `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
+`fuzz/` is an isolated Cargo workspace defining six `libfuzzer-sys` targets under `fuzz/fuzz_targets/`:
 
 - `lmnk_spec`: `.lmnk` lexer, parser, validator, `detach_local()`, canonical renderer, `compile_spec_to_blueprint()`, and `TopologyAtlas::from_blueprint()`.
-- `lmnkc_container`: Untrusted `LMNK` `0x0000_0700` binary container parsing (`ContainerView::parse`).
+- `lmnkc_container`: Untrusted `LMNK` Container v3 (`0x0000_0900`) binary container parsing (`ContainerView::parse`).
 - `lmnkl_state`: Untrusted `.lmnkl` dormant state decoding and 4-section epoch parity checks.
 - `lmnkp_package`: Untrusted `.lmnkp` Store-ZIP parsing and three-stage validation check.
+- `kernel_taint_diff`: Differential `Lv.1` kernel taint & confinement verification against an independent naive set model (`INV-08`).
+- `ffi_abi_diff`: Differential `0x0000_0900` 13-export C-ABI parity verification against safe Rust (`INV-17`).
 
 Run on Linux/macOS with nightly `cargo-fuzz`:
 

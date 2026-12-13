@@ -1,15 +1,16 @@
 // name: crates/ffi/src/container.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 5: Generic `LMNK` `0x0000_0700` 64B-aligned binary container C-ABI exports
-//! (`lmnk_container_write`, `lmnk_container_verify`, `lmnk_container_find_section`).
+//! Category 5: Generic `LMNK` Container v3 (`0x0000_0900`) 64B-aligned binary container C-ABI
+//! exports (`lmnk_container_write`, `lmnk_container_verify`, `lmnk_container_find_section`).
 
 use core::mem::size_of;
 use core::ptr;
 
 use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_KNOWN_FLAGS, ContainerError,
-    ContainerView, MAX_CONTAINER_SECTIONS, SectionInput, encode_container, required_container_len,
+    ContainerView, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SectionInput,
+    encode_container_with_len, required_container_len,
 };
 
 use crate::types::{
@@ -30,11 +31,14 @@ fn map_container_err(err: ContainerError) -> LmnkStatus {
     }
 }
 
-/// Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` `0x0000_0700` binary
-/// container inside caller-owned `out_buf` (`0 alloc`, `0 void*`).
+/// Encodes `section_count` typed payload slices into a 64B-aligned `LMNK` Container v3
+/// (`0x0000_0900`) binary container inside caller-owned `out_buf` (`0 alloc`, `0 void*`).
 ///
-/// If `out_capacity` is smaller than the required container byte length, writes the exact required
-/// byte count into `*out_written` and returns [`LMNK_ERR_BUFFER_TOO_SMALL`].
+/// Size-query mode: passing `out_buf == NULL` with `out_capacity == 0` validates inputs, writes
+/// the exact required container byte length into `*out_written`, and returns
+/// [`LMNK_ERR_BUFFER_TOO_SMALL`]. Passing `out_buf == NULL` with `out_capacity > 0` returns
+/// [`crate::types::LMNK_ERR_NULL_POINTER`]. If `out_capacity` is smaller than required, writes the required byte
+/// length into `*out_written` without touching `out_buf` and returns [`LMNK_ERR_BUFFER_TOO_SMALL`].
 ///
 /// # Safety
 /// Every non-null pointer must satisfy alignment and validity requirements. When `section_count`
@@ -59,7 +63,8 @@ pub unsafe extern "C" fn lmnk_container_write(
         if let Err(code) = ptr_util::check_ptr_align(out_written) {
             return code;
         }
-        if let Err(code) = ptr_util::check_ptr_align(out_buf) {
+        let is_size_query = out_buf.is_null() && out_capacity == 0;
+        if !is_size_query && let Err(code) = ptr_util::check_ptr_align(out_buf) {
             return code;
         }
         if out_capacity > (isize::MAX as usize) {
@@ -70,8 +75,9 @@ pub unsafe extern "C" fn lmnk_container_write(
         let written_size = size_of::<usize>();
         let params_addr = params.addr();
         let params_size_full = size_of::<LmnkContainerWriteParams>();
-        if ptr_util::ranges_overlap(out_addr, out_capacity, written_addr, written_size)
-            || ptr_util::ranges_overlap(out_addr, out_capacity, params_addr, params_size_full)
+        if (!is_size_query
+            && (ptr_util::ranges_overlap(out_addr, out_capacity, written_addr, written_size)
+                || ptr_util::ranges_overlap(out_addr, out_capacity, params_addr, params_size_full)))
             || ptr_util::ranges_overlap(written_addr, written_size, params_addr, params_size_full)
         {
             return LMNK_ERR_INVALID_ARGUMENT;
@@ -115,7 +121,13 @@ pub unsafe extern "C" fn lmnk_container_write(
                 return code;
             }
             let sections_bytes = section_count.saturating_mul(size_of::<LmnkSectionInput>());
-            if ptr_util::ranges_overlap(out_addr, out_capacity, sections.addr(), sections_bytes)
+            if (!is_size_query
+                && ptr_util::ranges_overlap(
+                    out_addr,
+                    out_capacity,
+                    sections.addr(),
+                    sections_bytes,
+                ))
                 || ptr_util::ranges_overlap(
                     written_addr,
                     written_size,
@@ -139,30 +151,44 @@ pub unsafe extern "C" fn lmnk_container_write(
             payload: &[],
         }; MAX_CONTAINER_SECTIONS as usize];
 
+        let mut total_payload_bytes = 0usize;
         let mut i = 0usize;
         while i < section_count {
             let entry = raw_sections[i];
             if entry.reserved != 0 || entry.payload_len == 0 {
                 return LMNK_ERR_INVALID_ARGUMENT;
             }
+            // Enforce `MAX_CONTAINER_BYTES` BEFORE calling `read_slice` so oversized lengths
+            // never form an out-of-bounds Rust slice over caller memory.
+            if entry.payload_len > MAX_CONTAINER_BYTES {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            total_payload_bytes = total_payload_bytes.saturating_add(entry.payload_len);
+            if total_payload_bytes > MAX_CONTAINER_BYTES {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
             if let Err(code) = ptr_util::check_ptr_align(entry.payload) {
                 return code;
             }
-            if ptr_util::ranges_overlap(
-                out_addr,
-                out_capacity,
-                entry.payload.addr(),
-                entry.payload_len,
-            ) || ptr_util::ranges_overlap(
-                written_addr,
-                written_size,
-                entry.payload.addr(),
-                entry.payload_len,
-            ) {
+            if (!is_size_query
+                && ptr_util::ranges_overlap(
+                    out_addr,
+                    out_capacity,
+                    entry.payload.addr(),
+                    entry.payload_len,
+                ))
+                || ptr_util::ranges_overlap(
+                    written_addr,
+                    written_size,
+                    entry.payload.addr(),
+                    entry.payload_len,
+                )
+            {
                 return LMNK_ERR_INVALID_ARGUMENT;
             }
-            // SAFETY: `read_slice` validates non-null, alignment, and bounds; caller guarantees
-            // `entry.payload_len` readable bytes at `entry.payload`.
+            // SAFETY: `read_slice` validates non-null, alignment, and bounds; `entry.payload_len`
+            // was verified `<= MAX_CONTAINER_BYTES`; caller guarantees `entry.payload_len`
+            // readable bytes at `entry.payload`.
             let payload = match unsafe { ptr_util::read_slice(entry.payload, entry.payload_len) } {
                 Ok(s) => s,
                 Err(code) => return code,
@@ -190,17 +216,19 @@ pub unsafe extern "C" fn lmnk_container_write(
         }
         // SAFETY: Non-null, alignment, `out_capacity >= required`, and disjointness from `params`,
         // `out_written`, `sections`, and every section payload were verified above. Zeroing
-        // `[..required]` first ensures `&mut [u8]` never exposes uninitialized caller memory.
+        // `[..required]` once initializes potentially uninitialized caller memory for `&mut [u8]`,
+        // while `encode_container_with_len` writes header/table/payloads without a second memset.
         let out_slice = match unsafe { ptr_util::zero_and_slice_mut(out_buf, required) } {
             Ok(s) => s,
             Err(code) => return code,
         };
 
-        match encode_container(
+        match encode_container_with_len(
             p.container_flags,
             p.topology_crc32,
             p.timestamp_epoch_sec,
             active,
+            required,
             out_slice,
         ) {
             Ok(written) => {
@@ -215,9 +243,9 @@ pub unsafe extern "C" fn lmnk_container_write(
     })
 }
 
-/// Exhaustively verifies a `LMNK` `0x0000_0700` binary container buffer (format signature, version,
-/// flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces, and all header/section CRC32s)
-/// and populates `report_out` (`0 alloc`, `0 void*`).
+/// Exhaustively verifies a `LMNK` Container v3 (`0x0000_0900`) binary container buffer (format
+/// signature, version, flags, `LOCAL`/`PORTABLE` isolation, 64B alignment, namespaces, and all
+/// header, section-table, and payload CRC32s) and populates `report_out` (`0 alloc`, `0 void*`).
 ///
 /// # Safety
 /// `bytes` must reference `byte_len` readable bytes and `report_out` must be aligned, writable
@@ -266,7 +294,7 @@ pub unsafe extern "C" fn lmnk_container_verify(
         let hdr = view.header();
         let report = LmnkContainerVerifyReport {
             struct_size: size_of::<LmnkContainerVerifyReport>() as u32,
-            magic: hdr.magic,
+            signature: hdr.signature,
             version: hdr.version,
             topology_crc32: hdr.topology_crc32,
             container_flags: hdr.container_flags,
@@ -274,11 +302,12 @@ pub unsafe extern "C" fn lmnk_container_verify(
             total_size: hdr.total_size,
             timestamp_epoch_sec: hdr.timestamp_epoch_sec,
             header_crc32: hdr.header_crc32,
+            section_table_crc32: hdr.section_table_crc32,
             section_count: hdr.section_count,
             header_size: hdr.header_size,
             is_local: u8::from((hdr.container_flags & CONTAINER_FLAG_LOCAL) != 0),
             is_portable: u8::from((hdr.container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0),
-            reserved: [0; 14],
+            reserved: [0; 10],
         };
         // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids forming
         // `&mut` over uninitialized tail members.
@@ -289,8 +318,8 @@ pub unsafe extern "C" fn lmnk_container_verify(
     })
 }
 
-/// Verifies a `LMNK` `0x0000_0700` binary container buffer and returns a zero-copy typed view of
-/// section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`).
+/// Verifies a `LMNK` Container v3 (`0x0000_0900`) binary container buffer and returns a zero-copy
+/// typed view of section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`).
 ///
 /// Returns [`LMNK_ERR_NOT_FOUND`] when the container is valid but `kind` is absent.
 ///

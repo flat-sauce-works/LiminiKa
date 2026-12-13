@@ -12,12 +12,11 @@ use liminika_host::{
     SpaceBlueprint,
 };
 use liminika_kernel::{
-    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM,
+    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    AgeEpochs, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
     PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 use liminika_store::{default_host_bounds, default_host_resonance};
@@ -393,7 +392,7 @@ pub fn space_sig(space_idx: u32) -> u32 {
 fn build_hub_topology() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = MAX_PORTS as u8;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
@@ -418,7 +417,7 @@ fn build_leaf_topology() -> SpaceTopology {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 1, 64, LANE_FLAG_BYPASS_OK);
@@ -481,7 +480,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
             } else if is_hub {
                 PORT_ROLE_SUBSPACE
             } else {
-                PORT_ROLE_HYPOTHESIS
+                PORT_ROLE_TEMPORAL
             },
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
@@ -534,10 +533,10 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         confidence_q7: 120,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     input.load_sample_q15 = vram_q15;
-    input.scope = ScopeFrame::new(1, 1, 0, 0);
+    input.scope = ScopeFrame::new(1, 1, 0);
     input
 }
 
@@ -556,8 +555,8 @@ pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         confidence_q7: 110,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
-    input.scope = ScopeFrame::new(0b11, 1, 0, 0);
+    input.scope = ScopeFrame::new(0b11, 1, 0);
     input
 }

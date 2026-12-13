@@ -4,8 +4,8 @@
 //! Mechanical Rust (`crates/{liminal,kernel,core,ffi}`) <-> C header
 //! (`ffi/include/liminika/lmnk_types.h`) wire-constant parity verifier.
 //!
-//! Ensures every numeric `#define LMNK_*` macro in `lmnk_types.h` matches its canonical Rust
-//! constant bit-for-bit without drifting across C-ABI `0x0000_0800`.
+//! Ensures every numeric `#define LMNK_*` macro and `LMNK_ABI_VERSION_STRING` in `lmnk_types.h`
+//! matches its canonical Rust constant bit-for-bit without drifting across C-ABI `0x0000_0900`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,10 +38,7 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
     ("LMNK_CAP_SIMD_WASM128", "LMNK_CAP_SIMD_WASM128"),
     ("LMNK_CAP_ZERO_ALLOC_CORE", "LMNK_CAP_ZERO_ALLOC_CORE"),
     ("LMNK_CAP_ZERO_FLOAT_KERNEL", "LMNK_CAP_ZERO_FLOAT_KERNEL"),
-    (
-        "LMNK_CAP_CONTAINER_V07_BLAKE3",
-        "LMNK_CAP_CONTAINER_V07_BLAKE3",
-    ),
+    ("LMNK_CAP_CONTAINER_V3_CRC32", "LMNK_CAP_CONTAINER_V3_CRC32"),
     ("LMNK_OK", "LMNK_OK"),
     ("LMNK_ERR_INVALID_ARGUMENT", "LMNK_ERR_INVALID_ARGUMENT"),
     ("LMNK_ERR_BUFFER_TOO_SMALL", "LMNK_ERR_BUFFER_TOO_SMALL"),
@@ -57,7 +54,6 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
         "LMNK_ERR_CONTAINER_CORRUPTED",
     ),
     ("LMNK_ERR_TOPOLOGY_INVALID", "LMNK_ERR_TOPOLOGY_INVALID"),
-    ("LMNK_ERR_EGRESS_BLOCKED", "LMNK_ERR_EGRESS_BLOCKED"),
     (
         "LMNK_ERR_LOCAL_CONTAMINATION",
         "LMNK_ERR_LOCAL_CONTAMINATION",
@@ -87,10 +83,6 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
         "LMNK_DECISION_FLAG_TURN_TAINT_VETOED",
     ),
     (
-        "LMNK_DECISION_FLAG_UNION_VETOED",
-        "LMNK_DECISION_FLAG_UNION_VETOED",
-    ),
-    (
         "LMNK_DECISION_FLAG_BYPASS_OK",
         "LMNK_DECISION_FLAG_BYPASS_OK",
     ),
@@ -104,7 +96,7 @@ const EXPLICIT_C_TO_RUST_MAP: &[(&str, &str)] = &[
     ("LMNK_HORIZON_OP_RETAIN", "LMNK_HORIZON_OP_RETAIN"),
     ("LMNK_HORIZON_OP_PROBE", "LMNK_HORIZON_OP_PROBE"),
     ("LMNK_HORIZON_OP_DECAY", "LMNK_HORIZON_OP_DECAY"),
-    ("LMNK_CONTAINER_MAGIC", "CONTAINER_SIGNATURE"),
+    ("LMNK_CONTAINER_SIGNATURE", "CONTAINER_SIGNATURE"),
     ("LMNK_SECTION_TRACE_BANK", "SECTION_KIND_TRACE_BANK"),
     ("LMNK_SECTION_BOUND_BANK", "SECTION_KIND_BOUND_BANK"),
     ("LMNK_SECTION_HORIZON_MAP", "SECTION_KIND_HORIZON_MAP"),
@@ -131,10 +123,15 @@ enum Tok {
 }
 
 fn tokenize_expr(raw: &str) -> Result<Vec<Tok>, String> {
-    let cleaned = raw.replace("(lmnk_status_t)", " ").replace(
-        "u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES)",
-        "0x4B4E4D4C",
-    );
+    let cleaned = raw
+        .replace("(lmnk_status_t)", " ")
+        .replace(
+            "u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES)",
+            "0x4B4E4D4C",
+        )
+        .replace("u8::MAX", "0xFF")
+        .replace("u16::MAX", "0xFFFF")
+        .replace("u32::MAX", "0xFFFFFFFF");
     let bytes = cleaned.as_bytes();
     let n = bytes.len();
     let mut out = Vec::new();
@@ -451,7 +448,28 @@ pub fn parse_c_header_defines(header_text: &str) -> Result<BTreeMap<String, i128
     }
 }
 
-/// Compares all numeric `#define LMNK_*` macros parsed from `header_text` against `rust_consts`.
+/// Extracts the quoted string value of `#define LMNK_ABI_VERSION_STRING "..."` from `lmnk_types.h`.
+pub fn parse_c_abi_version_string(header_text: &str) -> Option<String> {
+    for raw_line in header_text.lines() {
+        let no_comment = strip_comments_preserve_lines(raw_line);
+        let trimmed = no_comment.trim();
+        let Some(after_def) = trimmed.strip_prefix("#define") else {
+            continue;
+        };
+        let rest = after_def.trim_start();
+        let Some(after_name) = rest.strip_prefix("LMNK_ABI_VERSION_STRING") else {
+            continue;
+        };
+        let body = after_name.trim();
+        if let Some(inner) = body.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+/// Compares all numeric `#define LMNK_*` macros and `LMNK_ABI_VERSION_STRING` parsed from
+/// `header_text` against `rust_consts`.
 pub fn audit_c_header_against_rust_consts(
     header_text: &str,
     rust_consts: &BTreeMap<String, i128>,
@@ -469,6 +487,30 @@ pub fn audit_c_header_against_rust_consts(
 
     let explicit_map: BTreeMap<&str, &str> = EXPLICIT_C_TO_RUST_MAP.iter().copied().collect();
     let mut violations = Vec::new();
+
+    if let (Some(&maj), Some(&min), Some(&pat)) = (
+        rust_consts.get("LMNK_ABI_VERSION_MAJOR"),
+        rust_consts.get("LMNK_ABI_VERSION_MINOR"),
+        rust_consts.get("LMNK_ABI_VERSION_PATCH"),
+    ) {
+        let expected_ver = format!("{maj}.{min}.{pat}");
+        match parse_c_abi_version_string(header_text) {
+            Some(c_ver) if c_ver == expected_ver => {}
+            Some(c_ver) => violations.push(format!(
+                "C-header parity gate: `LMNK_ABI_VERSION_STRING` (\"{c_ver}\") disagrees with \
+                 Rust version \"{expected_ver}\""
+            )),
+            None => violations.push(format!(
+                "C-header parity gate: missing `#define LMNK_ABI_VERSION_STRING \"{expected_ver}\"` \
+                 in {C_TYPES_HEADER_REL_PATH}"
+            )),
+        }
+    } else {
+        violations.push(
+            "C-header parity gate: missing Rust LMNK_ABI_VERSION_MAJOR/MINOR/PATCH constants"
+                .to_string(),
+        );
+    }
 
     for (c_name, &c_val) in &c_consts {
         if c_name == "LMNK_ABI_COMPAT_VERSION_HEX" {
@@ -538,7 +580,30 @@ pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
             )];
         }
     };
-    audit_c_header_against_rust_consts(&header_text, &rust_consts)
+    let mut violations = audit_c_header_against_rust_consts(&header_text, &rust_consts);
+
+    // Also verify `crates/ffi/src/lib.rs` `ABI_VERSION_CSTR` matches `MAJOR.MINOR.PATCH`.
+    if let (Some(&maj), Some(&min), Some(&pat)) = (
+        rust_consts.get("LMNK_ABI_VERSION_MAJOR"),
+        rust_consts.get("LMNK_ABI_VERSION_MINOR"),
+        rust_consts.get("LMNK_ABI_VERSION_PATCH"),
+    ) {
+        let expected_cstr = format!("c\"{maj}.{min}.{pat}\"");
+        match fs::read_to_string(repo_root.join("crates/ffi/src/lib.rs")) {
+            Ok(lib_src) => {
+                if !lib_src.contains(&expected_cstr) {
+                    violations.push(format!(
+                        "C-header parity gate: `crates/ffi/src/lib.rs` missing `{expected_cstr}` \
+                         matching LMNK_ABI_VERSION_MAJOR/MINOR/PATCH"
+                    ));
+                }
+            }
+            Err(e) => violations.push(format!(
+                "C-header parity gate: failed to read `crates/ffi/src/lib.rs`: {e}"
+            )),
+        }
+    }
+    violations
 }
 
 #[cfg(test)]
@@ -578,6 +643,18 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("LMNK_MAX_PORTS") && v.contains("32")),
             "expected drift violation on LMNK_MAX_PORTS, got: {drift_hits:?}"
+        );
+        // Positive control 2: mutating `LMNK_ABI_VERSION_STRING` must also fail closed.
+        let drifted_ver = header.replace(
+            "#define LMNK_ABI_VERSION_STRING \"0.9.0\"",
+            "#define LMNK_ABI_VERSION_STRING \"0.8.0\"",
+        );
+        let ver_hits = audit_c_header_against_rust_consts(&drifted_ver, &rust_consts);
+        assert!(
+            ver_hits
+                .iter()
+                .any(|v| v.contains("LMNK_ABI_VERSION_STRING") && v.contains("0.8.0")),
+            "expected drift violation on LMNK_ABI_VERSION_STRING, got: {ver_hits:?}"
         );
     }
 }

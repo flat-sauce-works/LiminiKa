@@ -18,7 +18,7 @@ space limina_root {
 
     space shared_reference {
         parent_port = 2
-        role = subspace | read_only
+        role = subspace
         restrict = immutable
         allow_bypass = true
         sig_hint = 0x21222324

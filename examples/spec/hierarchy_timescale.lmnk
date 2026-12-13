@@ -18,7 +18,7 @@ space root_space {
 
         space fast_monitor {
             parent_port = 1
-            role = hypothesis | temporal
+            role = temporal
             allow_bypass = true
             sig_hint = 0x2A2B2C2D
             parent_evap_epochs = 4
@@ -29,7 +29,7 @@ space root_space {
     space stable_baseline {
         parent_port = 2
         kind = timeless
-        role = read_only | timeless
+        role = timeless
         restrict = immutable
         allow_bypass = true
         sig_hint = 0x3A3B3C3D

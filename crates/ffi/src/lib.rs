@@ -1,13 +1,12 @@
 // name: crates/ffi/src/lib.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0800`) over the pure LiminiKa
+//! Minimal zero-allocation, zero-external-dependency C-ABI (`0x0000_0900`) over the pure LiminiKa
 //! kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 //!
 //! Design guarantees:
-//! - **14 `extern "C"` exports** covering handshake, single-path spatial kernel, 16x64 signed
-//!   vector composition, three in-place fixed-capacity state banks, and `LMNK` `0x0000_0700` binary
-//!   containers.
+//! - **13 `extern "C"` exports** covering handshake, single-path spatial kernel, three in-place
+//!   fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0900`) binary containers.
 //! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
 //! - **Isolated FFI boundary**: `crates/ffi` is the sole workspace crate permitted minimal audited
@@ -22,24 +21,20 @@ use core::ffi::{CStr, c_char};
 use core::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use liminika_core::ComposedVector64;
 use liminika_kernel::{KernelState, SpaceTopology};
 use liminika_liminal::{
-    BoundaryPulse, CONTAINER_SIGNATURE, CONTAINER_VERSION_V07, PortObservation,
+    BoundaryPulse, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09, PortObservation,
 };
 
-/// 16-slot x 64-element signed vector composer FFI export.
-pub mod compose;
-/// Generic `LMNK` `0x0000_0700` 64B-aligned binary container FFI exports.
+/// Generic `LMNK` Container v3 (`0x0000_0900`) 64B-aligned binary container FFI exports.
 pub mod container;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `HorizonMap`).
 pub mod state_banks;
-/// Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding POD layouts.
+/// Canonical `0x0000_0900` C-ABI constants, status codes, and zero-padding POD layouts.
 pub mod types;
 
-pub use self::compose::lmnk_compose_signed_slots_16x64;
 pub use self::container::{
     lmnk_container_find_section, lmnk_container_verify, lmnk_container_write,
 };
@@ -47,7 +42,7 @@ pub use self::kernel::{lmnk_kernel_state_init, lmnk_kernel_step, lmnk_topology_v
 pub use self::state_banks::{lmnk_bound_bank_observe, lmnk_horizon_map_step, lmnk_trace_bank_step};
 pub use self::types::*;
 
-const ABI_VERSION_CSTR: &CStr = c"0.8.0";
+const ABI_VERSION_CSTR: &CStr = c"0.9.0";
 
 /// Wraps an FFI body in `std::panic::catch_unwind`, converting any panic into
 /// [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
@@ -237,7 +232,7 @@ const fn compiled_capability_flags() -> u64 {
     let mut caps = LMNK_CAP_SWAR_BASELINE
         | LMNK_CAP_ZERO_ALLOC_CORE
         | LMNK_CAP_ZERO_FLOAT_KERNEL
-        | LMNK_CAP_CONTAINER_V07_BLAKE3;
+        | LMNK_CAP_CONTAINER_V3_CRC32;
     if cfg!(target_feature = "avx2") {
         caps |= LMNK_CAP_SIMD_AVX2;
     }
@@ -254,14 +249,14 @@ const fn compiled_capability_flags() -> u64 {
 // Category 1: Version Handshake & Diagnostics (4 exports)
 // ===================================================================
 
-/// Returns the packed hexadecimal ABI version (`0x0000_0800`).
+/// Returns the packed hexadecimal ABI version (`0x0000_0900`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
     LMNK_ABI_VERSION_HEX
 }
 
-/// Returns a static NUL-terminated UTF-8 version string (`"0.8.0"`).
+/// Returns a static NUL-terminated UTF-8 version string (`"0.9.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {
@@ -285,7 +280,6 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
         LMNK_ERR_NOT_FOUND => c"LMNK_ERR_NOT_FOUND",
         LMNK_ERR_CONTAINER_CORRUPTED => c"LMNK_ERR_CONTAINER_CORRUPTED",
         LMNK_ERR_TOPOLOGY_INVALID => c"LMNK_ERR_TOPOLOGY_INVALID",
-        LMNK_ERR_EGRESS_BLOCKED => c"LMNK_ERR_EGRESS_BLOCKED",
         LMNK_ERR_LOCAL_CONTAMINATION => c"LMNK_ERR_LOCAL_CONTAMINATION",
         LMNK_ERR_STRUCT_SIZE => c"LMNK_ERR_STRUCT_SIZE",
         _ => c"LMNK_ERR_UNKNOWN",
@@ -318,17 +312,16 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             struct_size: size_of::<LmnkAbiInfo>() as u32,
             abi_version_hex: LMNK_ABI_VERSION_HEX,
             capability_flags: compiled_capability_flags(),
-            container_magic: CONTAINER_SIGNATURE,
-            container_version_hex: CONTAINER_VERSION_V07,
+            container_signature: CONTAINER_SIGNATURE,
+            container_version_hex: CONTAINER_VERSION_V09,
             size_port_observation: size_of::<PortObservation>() as u32,
             size_boundary_pulse: size_of::<BoundaryPulse>() as u32,
             size_space_topology: size_of::<SpaceTopology>() as u32,
             size_kernel_state: size_of::<KernelState>() as u32,
-            size_composed_vector64: size_of::<ComposedVector64>() as u32,
             size_trace_bank: size_of::<LmnkTraceBank>() as u32,
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
             size_horizon_map: size_of::<LmnkHorizonMap>() as u32,
-            reserved: [0; 2],
+            reserved: [0; 3],
         };
         // SAFETY: Non-null and alignment validated above; caller guarantees exclusive writable
         // storage for `LmnkAbiInfo`.

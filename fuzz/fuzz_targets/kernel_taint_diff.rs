@@ -9,10 +9,9 @@ use libfuzzer_sys::fuzz_target;
 use liminika_core::{VECTOR_LEN, compose_authorized};
 use liminika_kernel::{
     ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
-    ResonancePolicy, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS, step_kernel,
+    LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_RESIDUAL,
+    PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResonancePolicy,
+    SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, CLEARANCE_CODE_NONE, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
@@ -62,9 +61,9 @@ fuzz_target!(|data: &[u8]| {
     topo.flags = if is_timeless {
         TOPOLOGY_FLAG_TIMELESS
     } else if (mode_byte & 0x02) != 0 {
-        TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM
+        TOPOLOGY_FLAG_ALLOW_BYPASS
     } else {
-        TOPOLOGY_FLAG_ALLOW_ZOOM
+        0
     };
 
     let port_count = ((cur.next_u8() % 6) + 1) as usize;
@@ -82,7 +81,7 @@ fuzz_target!(|data: &[u8]| {
                 }
         } else {
             match cur.next_u8() % 3 {
-                0 => PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+                0 => PORT_ROLE_TEMPORAL,
                 1 => PORT_ROLE_RESIDUAL | PORT_ROLE_TEMPORAL,
                 _ => PORT_ROLE_TIMELESS,
             }
@@ -133,7 +132,6 @@ fuzz_target!(|data: &[u8]| {
         cur.next_u16() & valid_mask,
         cur.next_u16() & valid_mask,
         cur.next_u16() & valid_mask,
-        0,
     );
     input.load_sample_q15 = cur.next_u16() % (Q15_UNIT + 1);
     input.external_fault = (mode_byte & 0x08) != 0;
@@ -174,7 +172,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    assert!(dec.ensemble.ensemble_k <= 1);
+    assert!(dec.lane.active_lane_mask.count_ones() <= 1);
     if is_timeless {
         assert_eq!(state_after, state_before);
         assert_eq!(dec.emitted_residual_q7, 0);
@@ -217,7 +215,7 @@ fuzz_target!(|data: &[u8]| {
         assert_ne!(dec.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
         assert!(dec.action_clearance().is_none());
         assert!(dec.commit_clearance().is_none());
-        assert_eq!(dec.ensemble.ensemble_k, 0);
+        assert_eq!(dec.lane.active_lane_mask, 0);
     }
 
     if dec.early_calm_return {
@@ -227,8 +225,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(dec.pulse.egress_blocked_mask, 0);
     }
 
-    if dec.ensemble.ensemble_k > 0 {
-        let primary = usize::from(dec.ensemble.primary_lane);
+    if dec.lane.active_lane_mask != 0 {
+        let primary = usize::from(dec.lane.primary_lane);
         assert!(primary < lane_count);
         if turn_blocks_egress {
             assert_eq!(topo.lanes[primary].flags & LANE_FLAG_EGRESS_PATH, 0);
@@ -238,7 +236,7 @@ fuzz_target!(|data: &[u8]| {
     if let Some(clearance) = dec.action_clearance() {
         let lane_vecs = [[16i8; VECTOR_LEN]; MAX_LANES];
         let composed = compose_authorized(clearance, &dec, &lane_vecs);
-        if dec.turn_taint_vetoed || dec.early_calm_return || dec.ensemble.ensemble_k == 0 {
+        if dec.turn_taint_vetoed || dec.early_calm_return || dec.lane.active_lane_mask == 0 {
             assert!(composed.is_none());
         }
         if turn_blocks_egress

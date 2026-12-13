@@ -29,10 +29,9 @@ use liminika_host::{
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS,
-    PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
-    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResonancePolicy,
-    SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM,
-    TOPOLOGY_FLAG_TIMELESS, match_verified,
+    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
+    PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, match_verified,
 };
 use liminika_liminal::{
     LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
@@ -56,7 +55,7 @@ fn default_resonance() -> ResonancePolicy {
 fn make_temporal_topo(port_count: u8, with_view_port: bool) -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = port_count;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
@@ -174,7 +173,7 @@ impl SpaceStateStore for MemStateStore {
 
 fn calm_input(sig: u32) -> KernelInput {
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].locality_sig = sig;
     input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     input.observations[0].confidence_q7 = 100;
@@ -183,7 +182,7 @@ fn calm_input(sig: u32) -> KernelInput {
 
 fn exterior_problem_input(sig: u32) -> KernelInput {
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b11, 0b11, 0, 0);
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
     input.observations[0].locality_sig = sig;
     input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     input.observations[0].confidence_q7 = 100;
@@ -578,7 +577,7 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
     egress_topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     egress_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
     egress_topo.recompute_masks();
@@ -944,8 +943,8 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
-    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
@@ -976,7 +975,7 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
     // Turn 1: two Exterior observations with matching signature -> LatentEcho synthesizes a
     // Predicted CutFace (`top_synthesized`), which DomainRuntime retains in HorizonMap!
     let mut input1 = KernelInput::empty();
-    input1.scope = ScopeFrame::new(0b110, 0b110, 0, 0);
+    input1.scope = ScopeFrame::new(0b110, 0b110, 0);
     for p in [1usize, 2usize] {
         input1.observations[p].locality_sig = 0xAA_BB_CC_DD;
         input1.observations[p].lacuna_code = LACUNA_CODE_EXTERIOR;
@@ -1009,7 +1008,7 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
 
     // Turn 2: concrete Interior observation with matching signature triggers HorizonMap::probe_actual!
     let mut input2 = KernelInput::empty();
-    input2.scope = ScopeFrame::new(0b011, 0b011, 0, 0);
+    input2.scope = ScopeFrame::new(0b011, 0b011, 0);
     input2.observations[0].locality_sig = 0xAA_BB_CC_DD;
     input2.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     input2.observations[0].confidence_q7 = 100;
@@ -1105,7 +1104,7 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
 
     // Turn 1: cold-birth calm step establishes logical_epoch == 1.
     let mut calm = KernelInput::empty();
-    calm.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    calm.scope = ScopeFrame::new(0b01, 0b01, 0);
     calm.observations[0].locality_sig = 0x1122_3344;
     calm.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     calm.observations[0].confidence_q7 = 100;
@@ -1174,7 +1173,6 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     p_a.epoch_id = LogicalEpoch::new(1);
     p_a.tension_q7 = 80;
     p_a.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-    p_a.ensemble_spread_q7 = 40;
     p_a.parent_delta_epochs = 20;
     idx.record_pulse(TelemetryPulseUpdate {
         space_id: child_a,
@@ -1192,7 +1190,6 @@ fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_
     p_b.epoch_id = LogicalEpoch::new(1);
     p_b.tension_q7 = 30;
     p_b.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-    p_b.ensemble_spread_q7 = 10;
     p_b.parent_delta_epochs = 10;
     idx.record_pulse(TelemetryPulseUpdate {
         space_id: child_b,
@@ -1284,14 +1281,13 @@ fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtr
         p.epoch_id = LogicalEpoch::new(1);
         p.tension_q7 = 10 + (i as u8) * 2;
         p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
-        p.ensemble_spread_q7 = 5 + (i as u8);
         p.parent_delta_epochs = 5 + i * 2;
         idx.record_pulse(TelemetryPulseUpdate {
             space_id: sid,
             subtree_root: sub,
             temporal_kind: TemporalKind::Temporal,
             pulse: &p,
-            macro_spread_q7: p.ensemble_spread_q7,
+            macro_spread_q7: 5 + (i as u8),
             visibility: PulseVisibility::Public,
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
@@ -1630,7 +1626,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
     .unwrap();
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
 
@@ -1705,7 +1701,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
 
     // Secret + egress_blocked propagates to LocalInclusive view while PublicOnly redacts it.
     let mut eg_in = KernelInput::empty();
-    eg_in.scope = ScopeFrame::new(0b01, 0b01, 0b10, 0);
+    eg_in.scope = ScopeFrame::new(0b01, 0b01, 0b10);
     eg_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     eg_in.observations[0].confidence_q7 = 100;
     eg_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
@@ -1975,7 +1971,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_calm_flag() {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, PORT_ROLE_TEMPORAL);
     topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -2045,7 +2041,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_calm_flag() {
 
     // Step 3: huge jump (+200_000s) + TAINTED_EGRESS_TRIAD veto -> PolicyVeto must NOT get ClockDrift.
     let mut veto_in = KernelInput::empty();
-    veto_in.scope = ScopeFrame::new(0b010, 0b111, 0b100, 0);
+    veto_in.scope = ScopeFrame::new(0b010, 0b111, 0b100);
     veto_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     veto_in.observations[0].confidence_q7 = 100;
     veto_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
@@ -2082,9 +2078,9 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    root_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    root_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     root_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
-    root_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    root_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     root_topo.recompute_masks();
     root_topo.lane_count = 1;
     root_topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, 0);
@@ -2134,7 +2130,7 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
     .expect("rt");
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+    inp.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 127;
     inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
@@ -2246,7 +2242,7 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
     .expect("runtime");
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
     inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
@@ -2365,7 +2361,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         )
         .expect("rt1");
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[0].confidence_q7 = 100;
         inp.observations[0].locality_sig = 0x11_22_33_44;
@@ -2455,7 +2451,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
     )
     .expect("rt2");
     let mut inp_child = KernelInput::empty();
-    inp_child.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    inp_child.scope = ScopeFrame::new(0b01, 0b01, 0);
     inp_child.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp_child.observations[0].confidence_q7 = 100;
     inp_child.observations[0].locality_sig = 0x11_22_33_44;
@@ -2632,7 +2628,7 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
     .expect("runtime");
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b00_0001, 0b01_0001, 0b00_1000, 0);
+    inp.scope = ScopeFrame::new(0b00_0001, 0b01_0001, 0b00_1000);
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
     inp.observations[0].locality_sig = 0x1122_3344;

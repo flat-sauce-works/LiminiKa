@@ -1,7 +1,7 @@
-// name: crates/kernel/src/ensemble.rs
+// name: crates/kernel/src/lane_select.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Single-lane safe routing (`select_safe_ensemble`) enforcing 3-Way Turn-Taint TCAM and
+//! Single-lane safe routing (`select_best_lane`) enforcing 3-Way Turn-Taint TCAM and
 //! egress confinement (`0 alloc`, `0 float`).
 
 #![forbid(unsafe_code)]
@@ -86,22 +86,20 @@ pub struct DropResolution {
     pub feasible: bool,
 }
 
-/// Output of single-lane safe routing (`ensemble_k` is `0` or `1`).
+/// Output of single-lane safe routing (`k <= 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnsembleSelection {
+pub struct LaneSelection {
     /// Winning legal primary lane (`0..8`) or [`NO_LANE_SELECTED`].
     pub primary_lane: u8,
     /// 8-bit bitmask of the adopted lane (`0` or one-hot `1 << primary_lane`).
     pub active_lane_mask: u8,
-    /// Number of adopted lanes (`0` or `1`).
-    pub ensemble_k: u8,
     /// Candidate union wiring mask across evaluated eligible lanes before veto drops.
     pub candidate_mask: u16,
     /// Final safe port wiring and drop summary.
     pub drop_res: DropResolution,
     /// TCAM [`PolicyEvalReport`] for the winning lane (or last vetoed candidate).
     pub policy_report: PolicyEvalReport,
-    /// `true` when `ensemble_k == 1` and the winning lane carries `LANE_FLAG_BYPASS_OK`.
+    /// `true` when a lane was adopted and carries `LANE_FLAG_BYPASS_OK`.
     pub bypass_ok: bool,
     /// `true` when any candidate lane or scope write triggered egress confinement veto.
     pub any_lane_egress_vetoed: bool,
@@ -111,15 +109,14 @@ pub struct EnsembleSelection {
     pub dropped_tag_violation_mask: u8,
 }
 
-impl EnsembleSelection {
-    /// Returns an empty fail-closed [`EnsembleSelection`].
+impl LaneSelection {
+    /// Returns an empty fail-closed [`LaneSelection`].
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             primary_lane: NO_LANE_SELECTED,
             active_lane_mask: 0,
-            ensemble_k: 0,
             candidate_mask: 0,
             drop_res: DropResolution {
                 resolved_mask: 0,
@@ -133,6 +130,13 @@ impl EnsembleSelection {
             dropped_clause_mask: 0,
             dropped_tag_violation_mask: 0,
         }
+    }
+
+    /// Returns `true` when a single legal routing lane was adopted (`k == 1`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_selected(&self) -> bool {
+        self.active_lane_mask != 0
     }
 }
 
@@ -193,9 +197,9 @@ pub(crate) const fn violates_egress_confinement(
     (blocked, if blocked { egress_ports } else { 0 })
 }
 
-/// Borrowed turn context supplied to [`select_safe_ensemble`].
+/// Borrowed turn context supplied to [`select_best_lane`].
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EnsembleContext<'a> {
+pub(crate) struct LaneSelectContext<'a> {
     /// Bitmask of active ports with observed [`liminika_liminal::Lacuna`] readings.
     pub observed_port_mask: u16,
     /// Merged per-port policy tags (`static | observed`).
@@ -223,12 +227,12 @@ pub(crate) struct EnsembleContext<'a> {
 /// recorded deterministically and never masked by a higher-scoring bypass lane.
 #[inline]
 #[must_use]
-pub(crate) const fn select_safe_ensemble(
+pub(crate) const fn select_best_lane(
     topology: &SpaceTopology,
-    ctx: &EnsembleContext<'_>,
+    ctx: &LaneSelectContext<'_>,
     clauses: ActiveClauseMasks,
-) -> EnsembleSelection {
-    let mut sel = EnsembleSelection::empty();
+) -> LaneSelection {
+    let mut sel = LaneSelection::empty();
     let mut last_report = PolicyEvalReport::unverified_with_tags(ctx.turn_taint_tags);
 
     // Unconditionally enforce hoisted scope write-egress block even when `lane_count == 0`
@@ -326,7 +330,6 @@ pub(crate) const fn select_safe_ensemble(
         let winner = topology.lanes[best_idx];
         sel.primary_lane = best_idx as u8;
         sel.active_lane_mask = 1u8 << best_idx;
-        sel.ensemble_k = 1;
         sel.drop_res.resolved_mask = winner.port_mask;
         sel.drop_res.dropped_mask &= !winner.port_mask;
         sel.drop_res.egress_blocked_mask &= !winner.port_mask;
@@ -357,11 +360,11 @@ mod tests {
         lane_scores_q7: &'a [u8; MAX_LANES],
         seam_lane_boost_q7: &'a [u8; MAX_LANES],
         turn_taint: (PolicyTag, bool),
-    ) -> EnsembleContext<'a> {
+    ) -> LaneSelectContext<'a> {
         let (turn_taint_tags, turn_read_taint_blocks_egress) = turn_taint;
         let (scope_blocks_egress, scope_egress_mask) =
             scope_write_egress_violation(scope, eff_restricts, eff_tags);
-        EnsembleContext {
+        LaneSelectContext {
             observed_port_mask,
             eff_tags,
             eff_restricts,
@@ -396,7 +399,7 @@ mod tests {
         let zero_boost = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1, 0b11, 0, 0),
+            ScopeFrame::new(1, 0b11, 0),
             0b111,
             &tags,
             &restricts,
@@ -405,8 +408,8 @@ mod tests {
             (PolicyTag::NONE, false),
         );
 
-        let sel = select_safe_ensemble(&topo, &ctx, clauses);
-        assert_eq!(sel.ensemble_k, 1);
+        let sel = select_best_lane(&topo, &ctx, clauses);
+        assert!(sel.is_selected());
         assert_eq!(sel.primary_lane, 0);
         assert_eq!(sel.active_lane_mask, 1 << 0);
         assert_eq!(sel.drop_res.resolved_mask, (1 << 0) | (1 << 1));
@@ -423,7 +426,6 @@ mod tests {
         );
         topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
         topo.recompute_masks();
-        // Zero lanes configured.
         topo.lane_count = 0;
 
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
@@ -434,7 +436,7 @@ mod tests {
         let zero = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1 << 0, 1 << 0, 1 << 1, 0),
+            ScopeFrame::new(1 << 0, 1 << 0, 1 << 1),
             0b11,
             &tags,
             &restricts,
@@ -442,8 +444,8 @@ mod tests {
             &zero,
             (tags[0], true),
         );
-        let sel = select_safe_ensemble(&topo, &ctx, clauses);
-        assert_eq!(sel.ensemble_k, 0);
+        let sel = select_best_lane(&topo, &ctx, clauses);
+        assert!(!sel.is_selected());
         assert!(!sel.drop_res.feasible);
         assert_eq!(sel.drop_res.egress_blocked_mask, 1 << 1);
         assert_eq!(sel.drop_res.dropped_mask, 1 << 1);
@@ -466,7 +468,7 @@ mod tests {
         let zero = [0u8; MAX_LANES];
         let clauses = ActiveClauseMasks::scan(&topo);
         let ctx = build_ctx(
-            ScopeFrame::new(1 << 0, 0b11, 0, 0),
+            ScopeFrame::new(1 << 0, 0b11, 0),
             0b11,
             &tags,
             &restricts,
@@ -474,8 +476,8 @@ mod tests {
             &zero,
             (PolicyTag::NONE, true),
         );
-        let sel = select_safe_ensemble(&topo, &ctx, clauses);
-        assert_eq!(sel.ensemble_k, 1);
+        let sel = select_best_lane(&topo, &ctx, clauses);
+        assert!(sel.is_selected());
         assert_eq!(sel.primary_lane, 1);
         assert_eq!(sel.drop_res.resolved_mask, 1 << 0);
         assert_eq!(sel.drop_res.egress_blocked_mask, 1 << 1);
@@ -500,7 +502,7 @@ mod tests {
 
         let boost_bypass_wins = [127, 0, 0, 0, 0, 0, 0, 0];
         let ctx1 = build_ctx(
-            ScopeFrame::new(0b001, 0b011, 0, 0),
+            ScopeFrame::new(0b001, 0b011, 0),
             0b011,
             &tags,
             &restricts,
@@ -508,14 +510,14 @@ mod tests {
             &boost_bypass_wins,
             (PolicyTag::NONE, false),
         );
-        let sel1 = select_safe_ensemble(&topo, &ctx1, clauses);
-        assert_eq!(sel1.ensemble_k, 1);
+        let sel1 = select_best_lane(&topo, &ctx1, clauses);
+        assert!(sel1.is_selected());
         assert_eq!(sel1.primary_lane, 0);
         assert!(sel1.bypass_ok);
 
         let boost_tie = [16, 0, 0, 0, 0, 0, 0, 0];
         let ctx2 = build_ctx(
-            ScopeFrame::new(0b001, 0b011, 0, 0),
+            ScopeFrame::new(0b001, 0b011, 0),
             0b011,
             &tags,
             &restricts,
@@ -523,8 +525,8 @@ mod tests {
             &boost_tie,
             (PolicyTag::NONE, false),
         );
-        let sel2 = select_safe_ensemble(&topo, &ctx2, clauses);
-        assert_eq!(sel2.ensemble_k, 1);
+        let sel2 = select_best_lane(&topo, &ctx2, clauses);
+        assert!(sel2.is_selected());
         assert_eq!(sel2.primary_lane, 1);
         assert!(!sel2.bypass_ok);
     }

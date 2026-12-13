@@ -9,12 +9,12 @@
 
 #![deny(missing_docs)]
 
-use liminika_liminal::{ATOMIC_FRAME_BYTES, FULL_CHANNEL_MASK, MAX_PORTS};
+use liminika_liminal::ATOMIC_FRAME_BYTES;
 pub use liminika_liminal::{
     CONTAINER_ALIGN, CONTAINER_ALIGN_MASK, CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_IMMUTABLE,
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE, CONTAINER_FLAG_SNAPSHOT,
     CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
-    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_SIGNATURE_BYTES, CONTAINER_VERSION_V07,
+    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_SIGNATURE_BYTES, CONTAINER_VERSION_V09,
     MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST,
     SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY,
@@ -23,50 +23,14 @@ pub use liminika_liminal::{
 };
 
 // ===================================================================
-// 1. Non-Saturating 16x64 Signed Vector Composer Scales & Widths
+// 1. Single-Vector Q0.7/Q0.15 Headroom Scaler Bounds & Shifts
 // ===================================================================
-
-/// Maximum number of signed input slots composed in one batch (`MAX_PORTS = 16`).
-pub const SLOT_COUNT: usize = MAX_PORTS;
 
 /// Symmetric signed Q0.7 lower bound (`-127`, excluding asymmetric `i8::MIN = -128`).
 pub const Q7_SIGNED_MIN_I8: i8 = -127;
 
-/// Symmetric signed Q0.7 lower bound widened to `i32` (`-127`).
-pub const Q7_SIGNED_MIN_I32: i32 = -127;
-
-/// Symmetric signed Q0.7 upper bound widened to `i32` (`127`).
-pub const Q7_SIGNED_MAX_I32: i32 = 127;
-
-/// Symmetric sub-LSB signed Q0.15 upper bound (`127 * 256 = 32512`).
-pub const Q15_SIGNED_MAX_I32: i32 = 32_512;
-
-/// Symmetric sub-LSB signed Q0.15 lower bound (`-127 * 256 = -32512`).
-pub const Q15_SIGNED_MIN_I32: i32 = -32_512;
-
-/// Fractional bit width of the intermediate Q22 reciprocal multiplier (`22`).
-pub const Q22_SHIFT: i32 = 22;
-
-/// Half-ULP symmetric rounding bias for Q22 -> Q0.7 extraction (`1 << 21`).
-pub const Q22_ROUND_HALF: i32 = 1 << 21;
-
-/// Right shift converting Q22 product into sub-LSB Q0.15 (`22 - 8 = 14`).
-pub const Q14_SHIFT: i32 = 14;
-
-/// Half-ULP symmetric rounding bias for Q22 -> Q0.15 extraction (`1 << 13`).
-pub const Q14_ROUND_HALF: i32 = 1 << 13;
-
-/// Numerator shift inside restoring binary division (`2^15 = 32768`, yielding Q22 with `/ 128`).
-pub const RESTORING_DIV_NUM_SHIFT: u32 = 15;
-
-/// Exact bit-iteration count of branchless restoring division (`128 * 2^15 + 2040 < 2^23`).
-pub const RESTORING_DIV_BITS: u32 = 23;
-
 /// Arithmetic right shift extracting the all-ones/all-zeros sign mask of an `i32` (`31`).
 pub const I32_SIGN_SHIFT: i32 = 31;
-
-/// Full 16-slot active mask (`FULL_CHANNEL_MASK = 0xFFFF`).
-pub const ALL_SLOTS_MASK: u16 = FULL_CHANNEL_MASK;
 
 // ===================================================================
 // 2. IEEE 802.3 CRC32 Integrity Constants (Strictly Integrity-Only)
@@ -104,9 +68,6 @@ pub const CRC32_SLICE4_IDX: [usize; CRC32_STEP_4] = [3, 2, 1, 0];
 // 3. Generic 64B-Aligned Binary Container Framing & Offsets
 // ===================================================================
 
-/// Backward-compatible alias for [`CONTAINER_SIGNATURE`] (`0x4B4E_4D4C` = ASCII `"LMNK"` LE).
-pub const CONTAINER_MAGIC: u32 = CONTAINER_SIGNATURE;
-
 /// Header byte offset of `version` (`4`).
 pub const HDR_OFF_VERSION: usize = 4;
 
@@ -131,8 +92,11 @@ pub const HDR_OFF_SECTION_COUNT: usize = 36;
 /// Header byte offset of `header_size` (`38`).
 pub const HDR_OFF_HEADER_SIZE: usize = 38;
 
-/// Header byte offset of `reserved_future` (`40`).
-pub const HDR_OFF_RESERVED: usize = 40;
+/// Header byte offset of `section_table_crc32` (`40`).
+pub const HDR_OFF_SECTION_TABLE_CRC32: usize = 40;
+
+/// Header byte offset of `reserved_future` (`44`).
+pub const HDR_OFF_RESERVED: usize = 44;
 
 /// Header byte offset of `header_crc32` (`60`).
 pub const HDR_OFF_HEADER_CRC32: usize = 60;
@@ -194,3 +158,12 @@ pub const POD_SIZE_RETENTION_VESSEL: usize = 8;
 
 /// Exact byte size of `HorizonEntry` (`28` bytes, `align(4)`).
 pub const POD_SIZE_HORIZON_ENTRY: usize = 28;
+
+/// Exact byte size of `HorizonSlot` (`32` bytes, `align(4)`).
+pub const POD_SIZE_HORIZON_SLOT: usize = 32;
+
+/// Sentinel slot index indicating no trace slot matched (`0xFFFF`).
+pub const NO_SLOT_INDEX: u16 = u16::MAX;
+
+/// Zero-initialized reserved tail length inside each 32-byte `HorizonSlot` (`3` bytes).
+pub const HORIZON_SLOT_RESERVED_LEN: usize = 3;

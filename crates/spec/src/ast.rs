@@ -100,12 +100,8 @@ impl SpecTemporalKind {
 pub enum SpecPortRole {
     /// Reference anchor (`PORT_ROLE_ANCHOR`).
     Anchor,
-    /// Unverified hypothesis/external input (`PORT_ROLE_HYPOTHESIS`).
-    Hypothesis,
     /// Folded child subspace (`PORT_ROLE_SUBSPACE`).
     Subspace,
-    /// Read-only observation port (`PORT_ROLE_READ_ONLY`).
-    ReadOnly,
     /// Externalized residual energy port (`PORT_ROLE_RESIDUAL`).
     Residual,
     /// Temporal self-history port (`PORT_ROLE_TEMPORAL`).
@@ -122,9 +118,7 @@ impl SpecPortRole {
     pub const fn keyword(self) -> &'static str {
         match self {
             Self::Anchor => "anchor",
-            Self::Hypothesis => "hypothesis",
             Self::Subspace => "subspace",
-            Self::ReadOnly => "read_only",
             Self::Residual => "residual",
             Self::Temporal => "temporal",
             Self::Timeless => "timeless",
@@ -137,13 +131,11 @@ impl SpecPortRole {
     pub const fn bit(self) -> u8 {
         match self {
             Self::Anchor => 1 << 0,
-            Self::Hypothesis => 1 << 1,
-            Self::Subspace => 1 << 2,
-            Self::ReadOnly => 1 << 3,
-            Self::Residual => 1 << 4,
-            Self::Temporal => 1 << 5,
-            Self::Timeless => 1 << 6,
-            Self::TopologyView => 1 << 7,
+            Self::Subspace => 1 << 1,
+            Self::Residual => 1 << 2,
+            Self::Temporal => 1 << 3,
+            Self::Timeless => 1 << 4,
+            Self::TopologyView => 1 << 5,
         }
     }
 }
@@ -264,8 +256,6 @@ pub struct LaneDecl {
     pub required: Vec<String>,
     /// Whether calm stationary early-return bypass is permitted (`LANE_FLAG_BYPASS_OK`).
     pub bypass_ok: bool,
-    /// Whether this lane is exploratory (`LANE_FLAG_SPECULATIVE`).
-    pub speculative: bool,
     /// Whether this lane targets an external egress path (`LANE_FLAG_EGRESS_PATH`).
     pub egress_path: bool,
     /// Source span of the `lane` keyword.
@@ -302,7 +292,8 @@ pub struct SpaceDecl {
     pub local_only: bool,
     /// Enables calm stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
     pub allow_bypass: bool,
-    /// Enables lazy fractal subspace unfolding (`TOPOLOGY_FLAG_ALLOW_ZOOM`).
+    /// Enables lazy fractal subspace unfolding (synthesizes a 16-port canonical hub when ports are
+    /// omitted).
     pub allow_zoom: bool,
     /// Optional local-only `.lmnkl` dormant state relative path.
     pub state_path: Option<String>,
@@ -507,9 +498,6 @@ impl SpecDocument {
                 }
                 if l.bypass_ok {
                     out.push_str("        bypass_ok = true\n");
-                }
-                if l.speculative {
-                    out.push_str("        speculative = true\n");
                 }
                 if l.egress_path {
                     out.push_str("        egress_path = true\n");

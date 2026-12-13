@@ -8,9 +8,9 @@ use core::mem::size_of;
 
 use liminika_kernel::{
     KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, KernelInput, KernelMode, KernelPolicy, KernelState,
-    MAX_ENSEMBLE_K, MAX_LANES, ResonancePolicy, SpaceTopology, step_kernel,
+    MAX_LANES, ResonancePolicy, SpaceTopology, ValidatedTopologyRef, step_kernel_validated,
 };
-use liminika_liminal::{BoundaryPulse, Q7_MAX, Q7_UNIT, Q15_UNIT};
+use liminika_liminal::{BoundaryPulse, MAX_PORTS, Q7_MAX, Q15_UNIT};
 
 use crate::types::{
     LMNK_DECISION_FLAG_BYPASS_OK, LMNK_DECISION_FLAG_EARLY_CALM_RETURN,
@@ -22,7 +22,7 @@ use crate::{ffi_guard, ptr_util, validate_struct_size};
 
 fn decode_kernel_policy(raw: &LmnkKernelPolicy) -> Result<KernelPolicy, LmnkStatus> {
     validate_struct_size::<LmnkKernelPolicy>(raw.struct_size)?;
-    if raw.reserved != [0; 2] || raw.max_k == 0 || raw.max_k > MAX_ENSEMBLE_K {
+    if raw.reserved != [0; 3] {
         return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
     let mode = match raw.resonance.mode {
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn lmnk_kernel_state_init(
 /// place and emitting a 64-byte (`align(64)`) [`BoundaryPulse`] into `pulse_out`.
 ///
 /// `decision_out` is optional (`NULL` permitted); when non-`NULL`, caller must initialize
-/// `decision_out->struct_size = sizeof(lmnk_kernel_step_decision_t)` (`32`).
+/// `decision_out->struct_size = sizeof(lmnk_kernel_step_decision_t)` (`24`).
 ///
 /// # Safety
 /// Every non-null pointer must satisfy its type's alignment and point to valid initialized
@@ -231,18 +231,41 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             Ok(v) => v,
             Err(code) => return code,
         };
-        if step_params.reserved != 0 || step_params.external_fault > 1 {
+        if step_params.reserved != 0
+            || step_params.external_fault > 1
+            || step_params.load_sample_q15 > Q15_UNIT
+        {
             return LMNK_ERR_INVALID_ARGUMENT;
         }
-        if topo.validate().is_err() {
-            return LMNK_ERR_TOPOLOGY_INVALID;
+        let mut l = 0usize;
+        while l < MAX_LANES {
+            if step_params.lane_scores_q7[l] > Q7_MAX {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            l += 1;
         }
+        let mut p = 0usize;
+        while p < MAX_PORTS {
+            if step_params.observations[p].reserved != 0 {
+                return LMNK_ERR_INVALID_ARGUMENT;
+            }
+            p += 1;
+        }
+        let Ok(validated_topo) = ValidatedTopologyRef::try_from_ref(topo) else {
+            return LMNK_ERR_TOPOLOGY_INVALID;
+        };
         let decoded_policy = match decode_kernel_policy(raw_policy) {
             Ok(p) => p,
             Err(code) => return code,
         };
         if !state.is_valid() {
             return LMNK_ERR_INVALID_STATE;
+        }
+        if !step_params
+            .scope
+            .is_valid(validated_topo.inner().valid_port_mask)
+        {
+            return LMNK_ERR_INVALID_ARGUMENT;
         }
 
         let input = KernelInput {
@@ -252,7 +275,7 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             external_fault: step_params.external_fault != 0,
             lane_scores_q7: step_params.lane_scores_q7,
         };
-        let decision = step_kernel(topo, &decoded_policy, state, &input);
+        let decision = step_kernel_validated(validated_topo, &decoded_policy, state, &input);
         // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes without
         // requiring prior initialization of `pulse_out`.
         if let Err(code) = unsafe { ptr_util::write_out(pulse_out, decision.pulse) } {
@@ -266,26 +289,17 @@ pub unsafe extern "C" fn lmnk_kernel_step(
             if decision.turn_taint_vetoed {
                 decision_flags |= LMNK_DECISION_FLAG_TURN_TAINT_VETOED;
             }
-            if decision.ensemble.bypass_ok {
+            if decision.lane.bypass_ok {
                 decision_flags |= LMNK_DECISION_FLAG_BYPASS_OK;
-            }
-            let mut lane_weights_q7 = [0u8; MAX_LANES];
-            if decision.ensemble.ensemble_k == 1
-                && (decision.ensemble.primary_lane as usize) < MAX_LANES
-            {
-                lane_weights_q7[decision.ensemble.primary_lane as usize] = Q7_UNIT;
             }
             let dec_val = LmnkKernelStepDecision {
                 struct_size: size_of::<LmnkKernelStepDecision>() as u32,
-                resolved_port_mask: decision.ensemble.drop_res.resolved_mask,
-                dropped_port_mask: decision.ensemble.drop_res.dropped_mask,
-                egress_blocked_mask: decision.ensemble.drop_res.egress_blocked_mask,
-                candidate_mask: decision.ensemble.candidate_mask,
-                lane_weights_q7,
-                primary_lane: decision.ensemble.primary_lane,
-                active_lane_mask: decision.ensemble.active_lane_mask,
-                ensemble_k: decision.ensemble.ensemble_k,
-                target_k: 1,
+                resolved_port_mask: decision.lane.drop_res.resolved_mask,
+                dropped_port_mask: decision.lane.drop_res.dropped_mask,
+                egress_blocked_mask: decision.lane.drop_res.egress_blocked_mask,
+                candidate_mask: decision.lane.candidate_mask,
+                primary_lane: decision.lane.primary_lane,
+                active_lane_mask: decision.lane.active_lane_mask,
                 decision_flags,
                 emitted_residual_q7: decision.emitted_residual_q7,
                 budget_remaining: decision.budget_remaining,
@@ -293,7 +307,7 @@ pub unsafe extern "C" fn lmnk_kernel_step(
                 seam_vetoed_pairs: decision.seams.vetoed_pairs,
                 action_clearance_count: decision.seams.action_clearances,
                 commit_clearance_count: decision.seams.commit_clearances,
-                reserved: 0,
+                reserved: [0; 3],
             };
             // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes
             // without requiring prior initialization of tail members.

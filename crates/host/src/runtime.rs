@@ -32,7 +32,7 @@ use liminika_core::{HorizonMap, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, CrossKindTension, ImprintedCut, KernelDecision, KernelInput, KernelPolicy,
     KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, SeamMatchInfo, SeamPolicy, StepBudget,
-    imprint_resident, step_kernel, unmarked_resident,
+    imprint_resident, step_kernel_validated, unmarked_resident,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR,
@@ -100,8 +100,8 @@ pub struct DomainStepOutcome {
     pub pulse: BoundaryPulse,
     /// Resolved non-veto boundary tension for `focus_id`.
     pub tension: CrossKindTension,
-    /// Macro ensemble spread in Q0.7 folded across competing resonant child subspaces (`0..=127`).
-    pub macro_ensemble_spread_q7: u8,
+    /// Macro spread in Q0.7 folded across competing resonant child subspaces (`0..=127`).
+    pub macro_spread_q7: u8,
     /// Number of absence evaporation ticks applied to `focus_id` before stepping (`0..=255`).
     pub absence_ticks: u32,
     /// Number of non-unfolding `CrossBoundaryLink` targets consulted on demand (`0` on calm).
@@ -355,7 +355,7 @@ impl DomainRuntime {
             decision: focus_exec.decision,
             pulse,
             tension,
-            macro_ensemble_spread_q7: focus_exec.macro_spread_q7,
+            macro_spread_q7: focus_exec.macro_spread_q7,
             absence_ticks: focus_exec.absence_ticks,
             timeless_links_consulted: focus_exec.timeless_links_consulted,
             unfolded_children: ctx.unfolded,
@@ -722,11 +722,12 @@ impl DomainRuntime {
             .atlas()
             .node(id)
             .ok_or(PagerError::UnknownSpace(id))?;
-        let topology = *self
+        let validated_topology = self
             .pager
             .atlas()
-            .topology(id)
+            .validated_topology_owned(id)
             .ok_or(PagerError::UnknownSpace(id))?;
+        let topology = *validated_topology.inner();
         let cold = self
             .pager
             .cold_spec(id)
@@ -858,8 +859,8 @@ impl DomainRuntime {
         // Save 20 B KernelState snapshot before first-pass cut so an on-demand Timeless re-cut
         // advances `local_epoch` by strictly +1 with zero duplicate residual/bound mutation.
         let saved_kernel_state: KernelState = self.pager.resident_state_mut(res_idx).kernel_state;
-        let mut decision = step_kernel(
-            &topology,
+        let mut decision = step_kernel_validated(
+            validated_topology.as_ref(),
             &policy,
             &mut self.pager.resident_state_mut(res_idx).kernel_state,
             &live_input,
@@ -933,8 +934,8 @@ impl DomainRuntime {
                 if timeless_links_consulted > 0 {
                     // Roll back 20 B KernelState and execute a single clean re-cut.
                     self.pager.resident_state_mut(res_idx).kernel_state = saved_kernel_state;
-                    decision = step_kernel(
-                        &topology,
+                    decision = step_kernel_validated(
+                        validated_topology.as_ref(),
                         &policy,
                         &mut self.pager.resident_state_mut(res_idx).kernel_state,
                         &enriched_input,

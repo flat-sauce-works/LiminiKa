@@ -21,9 +21,9 @@
 use std::collections::BTreeSet;
 
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, EpochLow16, LACUNA_CODE_EXTERIOR, LogicalEpoch,
-    POLICY_TAG_DESTRUCTIVE, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
-    PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_ENSEMBLE_SPLIT,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LogicalEpoch, POLICY_TAG_DESTRUCTIVE,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_MACRO_SPLIT,
     PolicyTag, PortObservation, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     TemporalKind, TensionKind, propagate_upward, restrict_blocks_egress,
 };
@@ -140,8 +140,8 @@ pub struct TensionEntry {
     pub tension_q7: u8,
     /// Discriminated non-veto tension kind.
     pub tension_kind: TensionKind,
-    /// Effective ensemble spread in Q0.7 (`0..=127`).
-    pub ensemble_spread_q7: u8,
+    /// Effective macro multi-space spread in Q0.7 (`0..=127`).
+    pub macro_spread_q7: u8,
     /// Space-local epoch when this tension was recorded.
     pub epoch_id: LogicalEpoch,
     /// Propagated hazard/confinement [`PolicyTag`] carried by this entry.
@@ -161,18 +161,18 @@ impl TensionEntry {
             locality_sig: 0,
             tension_q7: 0,
             tension_kind: TensionKind::None,
-            ensemble_spread_q7: 0,
+            macro_spread_q7: 0,
             epoch_id: LogicalEpoch::ZERO,
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
         }
     }
 
-    /// Returns `true` when this entry carries active tension or ensemble spread.
+    /// Returns `true` when this entry carries active tension or macro spread.
     #[inline(always)]
     #[must_use]
     pub const fn is_active(self) -> bool {
-        self.space_id.0 != u32::MAX && (self.tension_q7 > 0 || self.ensemble_spread_q7 > 0)
+        self.space_id.0 != u32::MAX && (self.tension_q7 > 0 || self.macro_spread_q7 > 0)
     }
 }
 
@@ -303,7 +303,7 @@ impl SpaceTelemetryRecord {
             locality_sig: self.locality_sig,
             tension_q7: self.tension_q7,
             tension_kind: self.tension_kind,
-            ensemble_spread_q7: self.spread_q7,
+            macro_spread_q7: self.spread_q7,
             epoch_id: self.epoch_id,
             policy_tag: self.policy_tag,
             restrict_mask: self.restrict_mask,
@@ -377,7 +377,7 @@ impl TelemetryPlane {
         if idx >= self.records.len() {
             return;
         }
-        let eff_spread = pulse.ensemble_spread_q7.max(macro_spread_q7);
+        let eff_spread = macro_spread_q7;
         let eff_tension = pulse.tension_q7;
         let has_signal = eff_tension > 0 || eff_spread > 0;
         let tension_kind = pulse.decoded_tension_kind().unwrap_or(TensionKind::None);
@@ -424,7 +424,7 @@ impl TelemetryPlane {
             locality_sig: pulse.locality_sig,
             tension_q7: eff_tension,
             tension_kind,
-            ensemble_spread_q7: eff_spread,
+            macro_spread_q7: eff_spread,
             epoch_id: pulse.epoch_id,
             policy_tag,
             restrict_mask,
@@ -463,16 +463,15 @@ impl TelemetryPlane {
             agg_tags = agg_tags.union(entry.policy_tag);
             agg_restrict = propagate_upward(agg_restrict, entry.restrict_mask);
             if entry.tension_q7 > peak_tension_q7
-                || (entry.tension_q7 == peak_tension_q7
-                    && entry.ensemble_spread_q7 > peak_spread_q7)
+                || (entry.tension_q7 == peak_tension_q7 && entry.macro_spread_q7 > peak_spread_q7)
             {
                 peak_sig = entry.locality_sig;
             }
             if entry.tension_q7 > peak_tension_q7 {
                 peak_tension_q7 = entry.tension_q7;
             }
-            if entry.ensemble_spread_q7 > peak_spread_q7 {
-                peak_spread_q7 = entry.ensemble_spread_q7;
+            if entry.macro_spread_q7 > peak_spread_q7 {
+                peak_spread_q7 = entry.macro_spread_q7;
             }
         }
 
@@ -502,13 +501,13 @@ impl TelemetryPlane {
             obs_flags |= PORT_OBS_FLAG_CROSS_KIND_TENSION;
         }
         if peak_spread_q7 > 0 {
-            obs_flags |= PORT_OBS_FLAG_ENSEMBLE_SPLIT;
+            obs_flags |= PORT_OBS_FLAG_MACRO_SPLIT;
         }
 
         PortObservation {
             locality_sig: peak_sig,
             pressure_q15,
-            source_epoch_low16: EpochLow16::new(latch.completed_epoch.raw() as u16),
+            reserved: 0,
             lacuna_code: LACUNA_CODE_EXTERIOR,
             policy_tag: agg_tags.raw(),
             restrict_mask: agg_restrict,
@@ -914,7 +913,7 @@ struct SubtreePulseUpdate {
 
 #[inline(always)]
 const fn tension_sort_key(entry: TensionEntry) -> u16 {
-    ((entry.tension_q7 as u16) << 8) | (entry.ensemble_spread_q7 as u16)
+    ((entry.tension_q7 as u16) << 8) | (entry.macro_spread_q7 as u16)
 }
 
 /// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` in `O(K)` (full local
@@ -1112,17 +1111,14 @@ fn append_live_node_line(
     };
 
     let mut extra = String::new();
-    if let Some(p) = pulse {
-        if p.tension_q7 > 0 {
-            extra.push_str(&format!(
-                " T:{:?}({})",
-                p.decoded_tension_kind().unwrap_or(TensionKind::None),
-                p.tension_q7
-            ));
-        }
-        if p.ensemble_spread_q7 > 0 {
-            extra.push_str(&format!(" spr={}", p.ensemble_spread_q7));
-        }
+    if let Some(p) = pulse
+        && p.tension_q7 > 0
+    {
+        extra.push_str(&format!(
+            " T:{:?}({})",
+            p.decoded_tension_kind().unwrap_or(TensionKind::None),
+            p.tension_q7
+        ));
     }
 
     out.push_str(&format!(

@@ -27,10 +27,9 @@ use liminika_host::{
     StaticTelemetrySource, TelemetryScope, WallClockSec, WarmPoolViewStats,
 };
 use liminika_kernel::{
-    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, StepBudget,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
+    KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec,
+    ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch,
@@ -341,22 +340,18 @@ fn default_resonance() -> ResonancePolicy {
 fn make_portable_egress_view_topo() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
     );
-    topo.ports[1] = PortSpec::new(
-        PolicyTag::NONE,
-        0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
-    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -368,22 +363,18 @@ fn make_portable_egress_view_topo() -> SpaceTopology {
 fn make_hub_topo() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 7;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
     );
-    topo.ports[1] = PortSpec::new(
-        PolicyTag::NONE,
-        0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
-    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
     topo.ports[3] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_EGRESS_SINK),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[4] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
     topo.ports[5] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
@@ -407,7 +398,7 @@ fn make_secret_vault_topo() -> SpaceTopology {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
         RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TOPOLOGY_VIEW);
     topo.recompute_masks();
@@ -537,7 +528,7 @@ fn build_mixed_blueprint() -> AtlasBlueprint {
 
 fn make_public_input(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0, 0);
+    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
     inp.observations[0].locality_sig = sig;
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
@@ -554,7 +545,7 @@ fn make_public_input(sig: u32, exterior: bool, conflict_q7: u8) -> KernelInput {
 
 fn make_secret_vault_input(sig: u32, conflict_q7: u8) -> KernelInput {
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0, 0);
+    inp.scope = ScopeFrame::new(0b0011, 0b0111, 0);
     inp.observations[0].locality_sig = sig;
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 110;

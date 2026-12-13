@@ -71,7 +71,7 @@ fn take_slice<'a>(src: &'a [u8], cursor: &mut usize, max_len: usize) -> &'a [u8]
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Raw byte path (tests magic, alignment, span, and CRC32 rejection).
+    // 1. Raw byte path (tests signature, version, alignment, span, and CRC32 rejection).
     let _ = ContainerView::parse(data);
     let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
     let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);

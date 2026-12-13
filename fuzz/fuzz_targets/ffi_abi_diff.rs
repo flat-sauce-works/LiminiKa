@@ -9,22 +9,29 @@ use core::ptr;
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{
     Aligned64, BoundBank, BoundSummary, CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_SNAPSHOT,
-    ComposeRequest, ComposedVector64, ContainerView, HorizonMap, SECTION_KIND_KERNEL_STATE,
-    SLOT_COUNT, SectionInput, TraceBank, TraceDeposit, VECTOR_LEN, compose_signed_slots_16x64,
+    ContainerView, HorizonMap, SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, TraceDeposit,
     encode_container, required_container_len,
 };
 use liminika_ffi::*;
 use liminika_kernel::{
     ContactLens, CutFace, CutFaceRaw, CutShape, KERNEL_MODE_STRICT, KernelInput, KernelMode,
     KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_HYPOTHESIS, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResonancePolicy,
-    SEAM_POLARITY_ACTUAL, SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology,
-    TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResonancePolicy, SEAM_POLARITY_ACTUAL,
+    SEAM_POLARITY_PREDICTED, SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
 };
 use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_PINNED_GUARD,
     PolicyTag, PortObservation, Predicted, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_PINNED,
     ScopeFrame, TagClause,
+};
+
+const ZERO_BOUND_SPEC: PhysicalBoundSpec = PhysicalBoundSpec {
+    ceiling_q15: 0,
+    floor_q15: 0,
+    ema_shift: 0,
+    recovery_q7: 0,
+    min_headroom_q7: 0,
+    reserved: 0,
 };
 
 struct ByteCursor<'a> {
@@ -84,7 +91,7 @@ fuzz_target!(|data: &[u8]| {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(cur.next_u8() & 0x1F),
         cur.next_u8() & 0x07,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -120,8 +127,7 @@ fuzz_target!(|data: &[u8]| {
         contact_lens,
         seam_policy,
         step_budget_limit: 4,
-        max_k: 4,
-        reserved: [0; 2],
+        reserved: [0; 3],
     };
     let rust_policy = KernelPolicy {
         bound_spec,
@@ -136,7 +142,6 @@ fuzz_target!(|data: &[u8]| {
         (cur.next_u8() & 0x03) as u16,
         (cur.next_u8() & 0x03) as u16,
         (cur.next_u8() & 0x03) as u16,
-        0,
     );
     rust_input.load_sample_q15 = cur.next_u16() % (Q15_UNIT + 1);
     rust_input.external_fault = (cur.next_u8() & 1) != 0;
@@ -186,46 +191,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(ffi_pulse, rust_dec.pulse);
     assert_eq!(ffi_state, rust_state);
 
-    // 3. Composer export parity.
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    let mut flat = [0i8; SLOT_COUNT * VECTOR_LEN];
-    let seed_b = cur.next_u8() as i8;
-    for e in 0..VECTOR_LEN {
-        let v = seed_b.wrapping_add(e as i8);
-        slots[0][e] = v;
-        flat[e] = v;
-    }
-    let mut weights = [0u8; SLOT_COUNT];
-    weights[0] = cur.next_u8();
-    let req = ComposeRequest {
-        weights_q7: weights,
-        slot_count: 1,
-        source_mask: 1,
-        pull_mask: 1,
-        reject_mask: 0,
-        global_scale_q7: cur.next_u8() % 129,
-    };
-    let ffi_cparams = LmnkComposeSlotsParams {
-        struct_size: size_of::<LmnkComposeSlotsParams>() as u32,
-        weights_q7: weights,
-        source_mask: 1,
-        pull_mask: 1,
-        reject_mask: 0,
-        slot_count: 1,
-        global_scale_q7: req.global_scale_q7,
-        reserved: [0; 4],
-    };
-    let mut ffi_vec = ComposedVector64::zeroed();
-    let comp_st = {
-        // SAFETY: Aligned disjoint buffers with exact length `flat.len()`.
-        unsafe {
-            lmnk_compose_signed_slots_16x64(flat.as_ptr(), flat.len(), &ffi_cparams, &mut ffi_vec)
-        }
-    };
-    assert_eq!(comp_st, LMNK_OK);
-    assert_eq!(ffi_vec, compose_signed_slots_16x64(&slots, &req));
-
-    // 4. State bank exports parity (TraceBank, BoundBank, HorizonMap).
+    // 3. State bank exports parity (TraceBank, BoundBank, HorizonMap).
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
     let sig = cur.next_u32();
@@ -262,15 +228,17 @@ fuzz_target!(|data: &[u8]| {
     let mut bbank = LmnkBoundBank {
         axis_count: 0,
         reserved: [0; 3],
-        specs: [PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40); LMNK_BOUND_BANK_MAX_AXES],
+        specs: [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES],
         bounds: [liminika_kernel::ResourceBound::default(); LMNK_BOUND_BANK_MAX_AXES],
     };
+    let mut bspecs = [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES];
+    bspecs[0] = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
     let bp = LmnkBoundBankObserveParams {
         struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
         op: LMNK_BOUND_OP_INIT,
         axis_count: 1,
         reserved: [0; 3],
-        specs: bbank.specs,
+        specs: bspecs,
         samples_q15: [load0, 0, 0, 0, 0, 0, 0, 0],
         fault_mask: 0,
         reserved_tail: [0; 3],

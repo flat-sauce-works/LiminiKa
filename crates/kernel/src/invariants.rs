@@ -12,7 +12,7 @@
 
 use liminika_liminal::MAX_PORTS;
 pub use liminika_liminal::{
-    FULL_CHANNEL_MASK, FULL_SIG_MASK, MAX_ENSEMBLE_K, MAX_LANES, MIN_OVERLAP_BITS, NO_LANE_SELECTED,
+    FULL_CHANNEL_MASK, FULL_SIG_MASK, MAX_LANES, MIN_OVERLAP_BITS, NO_LANE_SELECTED,
 };
 
 // ===================================================================
@@ -46,9 +46,6 @@ pub const LOCALITY_SIG_BITS: usize = 32;
 /// Minimum simultaneous `Timeless` projections required to observe `InterTimeless` mismatch (`2`).
 pub const MIN_INTER_TIMELESS_COUNT: u32 = 2;
 
-/// Minimum simultaneously adopted lanes required for non-zero ensemble divergence (`2`).
-pub const MIN_SPLIT_LANES: u8 = 2;
-
 /// Exact observation count for the O(1) pairwise weighted-majority signature short-circuit (`2`).
 pub const PAIR_OBSERVATION_COUNT: u8 = 2;
 
@@ -80,65 +77,49 @@ pub const HALVING_ZERO_CAP: u32 = 8;
 // 2. Topology, Port Role, Lane & Mode Flags
 // ===================================================================
 
-/// Topology flag bit `0`: enables lazy fractal zoom-in hints on subspace ports (`0x01`).
-pub const TOPOLOGY_FLAG_ALLOW_ZOOM: u8 = 1 << 0;
+/// Topology flag bit `0`: allows calm stationary early return inside `step_kernel` (`0x01`).
+pub const TOPOLOGY_FLAG_ALLOW_BYPASS: u8 = 1 << 0;
 
-/// Topology flag bit `1`: allows calm stationary early return inside `step_kernel` (`0x02`).
-pub const TOPOLOGY_FLAG_ALLOW_BYPASS: u8 = 1 << 1;
+/// Topology flag bit `1`: marks this space as a clockless `Timeless` domain (`0x02`).
+pub const TOPOLOGY_FLAG_TIMELESS: u8 = 1 << 1;
 
-/// Topology flag bit `2`: marks this space as a clockless `Timeless` domain (`0x04`).
-pub const TOPOLOGY_FLAG_TIMELESS: u8 = 1 << 2;
-
-/// Bitmask of all defined `TOPOLOGY_FLAG_*` bits (`0x07`).
-pub const TOPOLOGY_KNOWN_FLAGS: u8 =
-    TOPOLOGY_FLAG_ALLOW_ZOOM | TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_TIMELESS;
+/// Bitmask of all defined `TOPOLOGY_FLAG_*` bits (`0x03`; bits `2..=7` reserved).
+pub const TOPOLOGY_KNOWN_FLAGS: u8 = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_TIMELESS;
 
 /// Port role bit `0`: reference anchor port of the space (`0x01`).
 pub const PORT_ROLE_ANCHOR: u8 = 1 << 0;
 
-/// Port role bit `1`: unverified external signal or hypothesis port (`0x02`).
-pub const PORT_ROLE_HYPOTHESIS: u8 = 1 << 1;
+/// Port role bit `1`: folded child space eligible for fractal zoom-in (`0x02`).
+pub const PORT_ROLE_SUBSPACE: u8 = 1 << 1;
 
-/// Port role bit `2`: folded child space eligible for fractal zoom-in (`0x04`).
-pub const PORT_ROLE_SUBSPACE: u8 = 1 << 2;
+/// Port role bit `2`: externalized residual energy port (never self-deposits, `0x04`).
+pub const PORT_ROLE_RESIDUAL: u8 = 1 << 2;
 
-/// Port role bit `3`: read-only observation port (`0x08`).
-pub const PORT_ROLE_READ_ONLY: u8 = 1 << 3;
+/// Port role bit `3`: temporal self-history observation port (`0x08`).
+pub const PORT_ROLE_TEMPORAL: u8 = 1 << 3;
 
-/// Port role bit `4`: externalized residual energy port (never self-deposits, `0x10`).
-pub const PORT_ROLE_RESIDUAL: u8 = 1 << 4;
+/// Port role bit `4`: passive clockless abstract port (`0x10`).
+pub const PORT_ROLE_TIMELESS: u8 = 1 << 4;
 
-/// Port role bit `5`: temporal self-history observation port (`0x20`).
-pub const PORT_ROLE_TEMPORAL: u8 = 1 << 5;
+/// Port role bit `5`: read-only topology-view telemetry port (`0x20`).
+pub const PORT_ROLE_TOPOLOGY_VIEW: u8 = 1 << 5;
 
-/// Port role bit `6`: passive clockless abstract port (`0x40`).
-pub const PORT_ROLE_TIMELESS: u8 = 1 << 6;
-
-/// Port role bit `7`: read-only topology-view telemetry port (`0x80`).
-pub const PORT_ROLE_TOPOLOGY_VIEW: u8 = 1 << 7;
-
-/// Bitmask of all defined `PORT_ROLE_*` bits (`0xFF`).
+/// Bitmask of all defined `PORT_ROLE_*` bits (`0x3F`; bits `6..=7` reserved).
 pub const PORT_ROLE_KNOWN_MASK: u8 = PORT_ROLE_ANCHOR
-    | PORT_ROLE_HYPOTHESIS
     | PORT_ROLE_SUBSPACE
-    | PORT_ROLE_READ_ONLY
     | PORT_ROLE_RESIDUAL
     | PORT_ROLE_TEMPORAL
     | PORT_ROLE_TIMELESS
     | PORT_ROLE_TOPOLOGY_VIEW;
 
-/// Lane flag bit `0`: lane represents an exploratory speculative branch (`0x01`).
-pub const LANE_FLAG_SPECULATIVE: u8 = 1 << 0;
+/// Lane flag bit `0`: lane is eligible for calm stationary early return (`0x01`).
+pub const LANE_FLAG_BYPASS_OK: u8 = 1 << 0;
 
-/// Lane flag bit `1`: lane is eligible for calm stationary early return (`0x02`).
-pub const LANE_FLAG_BYPASS_OK: u8 = 1 << 1;
+/// Lane flag bit `1`: lane targets an external egress path (`0x02`).
+pub const LANE_FLAG_EGRESS_PATH: u8 = 1 << 1;
 
-/// Lane flag bit `2`: lane targets an external egress path (`0x04`).
-pub const LANE_FLAG_EGRESS_PATH: u8 = 1 << 2;
-
-/// Bitmask of all defined `LANE_FLAG_*` bits (`0x07`).
-pub const LANE_KNOWN_FLAGS: u8 =
-    LANE_FLAG_SPECULATIVE | LANE_FLAG_BYPASS_OK | LANE_FLAG_EGRESS_PATH;
+/// Bitmask of all defined `LANE_FLAG_*` bits (`0x03`; bits `2..=7` reserved).
+pub const LANE_KNOWN_FLAGS: u8 = LANE_FLAG_BYPASS_OK | LANE_FLAG_EGRESS_PATH;
 
 /// `KernelMode` discriminant `0`: strict isolation mode (zero residual echo emission).
 pub const KERNEL_MODE_STRICT: u8 = 0;
@@ -180,9 +161,6 @@ pub const BOUND_FLAG_FAULT: u8 = 1 << 2;
 /// Bitmask of all defined `BOUND_FLAG_*` status bits (`0x07`).
 pub const BOUND_KNOWN_FLAGS: u8 = BOUND_FLAG_WALL | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT;
 
-/// Budget status bit `0`: discrete `StepBudget` limit was reached (`0x01`).
-pub const BUDGET_FLAG_EXHAUSTED: u8 = 1 << 0;
-
 /// Local imprint bit `0`: resident is observed (`Interior | Exterior`, `0x0001`).
 pub const IMPRINT_OBSERVED: u16 = 1 << 0;
 
@@ -222,14 +200,11 @@ pub const IMPRINT_TAG_MATCH: u16 = 1 << 11;
 /// Local imprint bits `12..16`: 4 independent 8-bit `locality_sig` band matches (`0xF000`).
 pub const IMPRINT_SIGNATURE_BAND_MASK: u16 = 0xF000;
 
-/// Lens flag bit `0`: allow imprinting `EnergyTrace` as a confined `Predicted` cut (`0x01`).
-pub const LENS_FLAG_STAMP_RESIDUAL: u8 = 1 << 0;
+/// Lens flag bit `0`: demote `Lacuna::Exterior` non-egress residents to `Predicted` (`0x01`).
+pub const LENS_FLAG_EXTERIOR_AS_PREDICTED: u8 = 1 << 0;
 
-/// Lens flag bit `1`: demote `Lacuna::Exterior` non-egress residents to `Predicted` (`0x02`).
-pub const LENS_FLAG_EXTERIOR_AS_PREDICTED: u8 = 1 << 1;
-
-/// Bitmask of all defined `LENS_FLAG_*` bits (`0x03`).
-pub const LENS_KNOWN_FLAGS: u8 = LENS_FLAG_STAMP_RESIDUAL | LENS_FLAG_EXTERIOR_AS_PREDICTED;
+/// Bitmask of all defined `LENS_FLAG_*` bits (`0x01`; bits `1..=7` reserved).
+pub const LENS_KNOWN_FLAGS: u8 = LENS_FLAG_EXTERIOR_AS_PREDICTED;
 
 /// Seam polarity discriminant `0`: empty slot.
 pub const SEAM_POLARITY_EMPTY: u8 = 0;
@@ -240,24 +215,27 @@ pub const SEAM_POLARITY_ACTUAL: u8 = 1;
 /// Seam polarity discriminant `2`: virtual projection or hypothesis (`Predicted`).
 pub const SEAM_POLARITY_PREDICTED: u8 = 2;
 
-/// Seam match flag bit `0`: coupled pair crossed `Temporal` vs `Timeless` kinds (`0x01`).
-pub const SEAM_MATCH_FLAG_CROSS_KIND: u8 = 1 << 0;
+/// Seam match flag bit `0`: left descriptor originated from a `Timeless` kind (`0x01`).
+pub const SEAM_MATCH_FLAG_TIMELESS_LEFT: u8 = 1 << 0;
 
-/// Seam match flag bit `1`: left descriptor originated from a `Timeless` kind (`0x02`).
-pub const SEAM_MATCH_FLAG_TIMELESS_LEFT: u8 = 1 << 1;
+/// Seam match flag bit `1`: right descriptor originated from a `Timeless` kind (`0x02`).
+pub const SEAM_MATCH_FLAG_TIMELESS_RIGHT: u8 = 1 << 1;
 
-/// Seam match flag bit `2`: right descriptor originated from a `Timeless` kind (`0x04`).
-pub const SEAM_MATCH_FLAG_TIMELESS_RIGHT: u8 = 1 << 2;
-
-/// Bitmask of all defined `SEAM_MATCH_FLAG_*` bits (`0x07`).
+/// Bitmask of all defined `SEAM_MATCH_FLAG_*` bits (`0x03`; bits `2..=7` reserved).
 pub const SEAM_MATCH_KNOWN_FLAGS: u8 =
-    SEAM_MATCH_FLAG_CROSS_KIND | SEAM_MATCH_FLAG_TIMELESS_LEFT | SEAM_MATCH_FLAG_TIMELESS_RIGHT;
+    SEAM_MATCH_FLAG_TIMELESS_LEFT | SEAM_MATCH_FLAG_TIMELESS_RIGHT;
 
 /// Reserved tail byte count inside 8-byte `LaneSpec` (`2` bytes).
 pub const LANE_RESERVED_LEN: usize = 2;
 
-/// Reserved tail byte count inside 8-byte `ResourceBound` (`2` bytes).
-pub const RESOURCE_BOUND_RESERVED_LEN: usize = 2;
+/// Reserved tail byte count inside 8-byte `ResourceBound` (`3` bytes, offsets `5..8`).
+pub const RESOURCE_BOUND_RESERVED_LEN: usize = 3;
+
+/// Reserved tail byte count inside 4-byte `StepBudget` (`2` bytes, offsets `2..4`).
+pub const STEP_BUDGET_RESERVED_LEN: usize = 2;
+
+/// Reserved tail byte count inside 20-byte `KernelState` (`4` bytes, offsets `16..20`).
+pub const KERNEL_STATE_RESERVED_LEN: usize = 4;
 
 /// Reserved tail byte count inside 8-byte `CutShape` (`3` bytes).
 pub const CUT_SHAPE_RESERVED_LEN: usize = 3;

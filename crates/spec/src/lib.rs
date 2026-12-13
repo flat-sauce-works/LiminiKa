@@ -278,7 +278,7 @@ space root {
 
     space shared_rules {
         kind = timeless
-        role = timeless | read_only
+        role = timeless
     }
 }
 "#;

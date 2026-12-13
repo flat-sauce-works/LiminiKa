@@ -17,9 +17,6 @@ pub const MAX_PORTS: usize = 16;
 /// Maximum number of candidate routing lanes in one topology (exact bit width of `u8`).
 pub const MAX_LANES: usize = 8;
 
-/// Maximum simultaneous ensemble width (`4` lanes = half of `MAX_LANES`, exact cache packing).
-pub const MAX_ENSEMBLE_K: u8 = 4;
-
 /// Maximum number of 16-bit member-mask clauses evaluated in one batch (matches `u16` result).
 pub const MAX_POLICY_CLAUSES: usize = 16;
 
@@ -72,9 +69,6 @@ pub const Q7_FAULT_BIT: u8 = 0x80;
 /// Unit scale (`1.0`) in unsigned Q0.15 fixed-point pressure arithmetic (`2^15 = 32768`).
 pub const Q15_UNIT: u16 = 32_768;
 
-/// Low 16-bit extraction mask for epoch truncation (`0xFFFF`).
-pub const LOW16_MASK: u32 = 0xFFFF;
-
 // ===================================================================
 // 2. Power-of-Four Wire-Layout Hierarchy (`16 B -> 64 B -> 256 B -> 1 KiB -> 4 KiB`)
 // ===================================================================
@@ -111,8 +105,8 @@ pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
 /// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
 pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
 
-/// Clean-slate `v0.7` generic container format version (`0x0000_0700`).
-pub const CONTAINER_VERSION_V07: u32 = 0x0000_0700;
+/// Clean-slate `v0.9` generic container format version (`0x0000_0900`, unified with C-ABI).
+pub const CONTAINER_VERSION_V09: u32 = 0x0000_0900;
 
 /// Fixed byte size of `ContainerHeader` (`ATOMIC_FRAME_BYTES = 64` bytes = 1 cache line).
 pub const CONTAINER_HEADER_BYTES: usize = ATOMIC_FRAME_BYTES;
@@ -135,8 +129,8 @@ pub const MAX_CONTAINER_SECTIONS: u16 = 32;
 /// Hard upper byte ceiling enforced fail-closed by container parsing (`64 MiB`).
 pub const MAX_CONTAINER_BYTES: usize = 64 * 1024 * 1024;
 
-/// Reserved tail bytes inside `ContainerHeader` (`20` bytes).
-pub const CONTAINER_RESERVED_LEN: usize = 20;
+/// Reserved tail bytes inside `ContainerHeader` (`16` bytes, offsets `44..60`).
+pub const CONTAINER_RESERVED_LEN: usize = 16;
 
 /// Container flag bit `0`: generic runtime state snapshot (`0x01`).
 pub const CONTAINER_FLAG_SNAPSHOT: u32 = 1 << 0;
@@ -193,16 +187,16 @@ pub const SECTION_KIND_SIGNATURE: u16 = 0xFF02;
 /// Reserved security section ID `0xFF03`: cryptographic BLAKE3 content hash (`32` bytes).
 pub const SECTION_KIND_BLAKE3_DIGEST: u16 = 0xFF03;
 
-/// Major version of the LiminiKa `0x0000_0800` C-ABI (`0`).
+/// Major version of the LiminiKa `0x0000_0900` C-ABI (`0`).
 pub const ABI_VERSION_MAJOR: u32 = 0;
 
-/// Minor version of the LiminiKa `0x0000_0800` C-ABI (`8`).
-pub const ABI_VERSION_MINOR: u32 = 8;
+/// Minor version of the LiminiKa `0x0000_0900` C-ABI (`9`).
+pub const ABI_VERSION_MINOR: u32 = 9;
 
-/// Patch version of the LiminiKa `0x0000_0800` C-ABI (`0`).
+/// Patch version of the LiminiKa `0x0000_0900` C-ABI (`0`).
 pub const ABI_VERSION_PATCH: u32 = 0;
 
-/// Packed hexadecimal C-ABI version (`0x0000_0800`).
+/// Packed hexadecimal C-ABI version (`0x0000_0900`).
 pub const ABI_VERSION_HEX: u32 =
     (ABI_VERSION_MAJOR << 16) | (ABI_VERSION_MINOR << 8) | ABI_VERSION_PATCH;
 
@@ -224,7 +218,8 @@ const _: () = {
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
-    assert!(ABI_VERSION_HEX == 0x0000_0800);
+    assert!(CONTAINER_VERSION_V09 == ABI_VERSION_HEX);
+    assert!(ABI_VERSION_HEX == 0x0000_0900);
     assert!(CONTAINER_HEADER_BYTES == ATOMIC_FRAME_BYTES);
     assert!(SECTION_ENTRY_BYTES == ATOMIC_OBSERVATION_BYTES);
     assert!(ATOMIC_OBSERVATION_BYTES.is_power_of_two());
@@ -319,10 +314,7 @@ pub const POLICY_TAG_DESTRUCTIVE: u8 = 1 << 3;
 /// Guard policy tag bit `4`: member supplies an explicit approval gate (`0x10`).
 pub const POLICY_TAG_APPROVAL_GATE: u8 = 1 << 4;
 
-/// Guard policy tag bit `5`: member executes inside an isolated sandbox (`0x20`).
-pub const POLICY_TAG_SANDBOX_ISOLATED: u8 = 1 << 5;
-
-/// Guard policy tag bit `6`: member enforces a host-pinned guard (`0x40`).
+/// Guard policy tag bit `6`: member enforces a host-pinned guard (`0x40`; bit `5` reserved).
 pub const POLICY_TAG_PINNED_GUARD: u8 = 1 << 6;
 
 /// Guard policy tag bit `7`: member is confined to local-only execution (`0x80`).
@@ -363,14 +355,8 @@ pub const RESTRICT_KNOWN_MASK: u8 =
     RESTRICT_UPWARD_TAINT_MASK | RESTRICT_IMMUTABLE | RESTRICT_PINNED;
 
 // ===================================================================
-// 5. ScopeFrame & PortObservation Flags
+// 5. PortObservation Flags
 // ===================================================================
-
-/// Scope flag bit `0`: enforces non-empty `read_mask` and `write_mask` validation (`0x0001`).
-pub const SCOPE_FLAG_STRICT_READ_WRITE: u16 = 1 << 0;
-
-/// Bitmask of all defined `SCOPE_FLAG_*` bits (`0x0001`).
-pub const SCOPE_KNOWN_FLAGS: u16 = SCOPE_FLAG_STRICT_READ_WRITE;
 
 /// Observation flag bit `0`: signal originated from another space boundary (`0x01`).
 pub const PORT_OBS_FLAG_CROSS_SPACE: u8 = 1 << 0;
@@ -390,8 +376,8 @@ pub const PORT_OBS_FLAG_CROSS_KIND_TENSION: u8 = 1 << 4;
 /// Observation flag bit `5`: signal originated from a `Timeless` domain (`0x20`).
 pub const PORT_OBS_FLAG_TIMELESS_SOURCE: u8 = 1 << 5;
 
-/// Observation flag bit `6`: emitting pulse carried multi-lane ensemble split (`0x40`).
-pub const PORT_OBS_FLAG_ENSEMBLE_SPLIT: u8 = 1 << 6;
+/// Observation flag bit `6`: topology view observed macro multi-space competition spread (`0x40`).
+pub const PORT_OBS_FLAG_MACRO_SPLIT: u8 = 1 << 6;
 
 /// Bitmask of all defined `PORT_OBS_FLAG_*` bits (`0x7F`; bit `7` reserved).
 pub const PORT_OBS_KNOWN_FLAGS: u8 = PORT_OBS_FLAG_CROSS_SPACE
@@ -400,7 +386,7 @@ pub const PORT_OBS_KNOWN_FLAGS: u8 = PORT_OBS_FLAG_CROSS_SPACE
     | PORT_OBS_FLAG_RESOLVED
     | PORT_OBS_FLAG_CROSS_KIND_TENSION
     | PORT_OBS_FLAG_TIMELESS_SOURCE
-    | PORT_OBS_FLAG_ENSEMBLE_SPLIT;
+    | PORT_OBS_FLAG_MACRO_SPLIT;
 
 // ===================================================================
 // 6. BoundaryPulse Codes & Flags
@@ -463,16 +449,13 @@ pub const PULSE_FLAG_TIMELESS_DOMAIN: u16 = 1 << 8;
 /// Pulse flag bit `9`: non-veto boundary tension detected during arbitration (`0x0200`).
 pub const PULSE_FLAG_CROSS_KIND_TENSION: u16 = 1 << 9;
 
-/// Pulse flag bit `10`: multi-lane ensemble split (`ensemble_spread_q7 > 0`, `0x0400`).
-pub const PULSE_FLAG_ENSEMBLE_SPLIT: u16 = 1 << 10;
+/// Pulse flag bit `10`: temporal clock drift or age gap observed (`0x0400`).
+pub const PULSE_FLAG_CLOCK_DRIFT: u16 = 1 << 10;
 
-/// Pulse flag bit `11`: temporal clock drift or age gap observed (`0x0800`).
-pub const PULSE_FLAG_CLOCK_DRIFT: u16 = 1 << 11;
+/// Pulse flag bit `11`: topology-view telemetry port participated in this step (`0x0800`).
+pub const PULSE_FLAG_TOPOLOGY_VIEW: u16 = 1 << 11;
 
-/// Pulse flag bit `12`: topology-view telemetry port participated in this step (`0x1000`).
-pub const PULSE_FLAG_TOPOLOGY_VIEW: u16 = 1 << 12;
-
-/// Bitmask of all defined `PULSE_FLAG_*` bits (`0x1FFF`; bits `13..=15` reserved).
+/// Bitmask of all defined `PULSE_FLAG_*` bits (`0x0FFF`; bits `12..=15` reserved).
 pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_FAULT
     | PULSE_FLAG_EXTERIOR_ALERT
@@ -483,15 +466,14 @@ pub const PULSE_KNOWN_FLAGS: u16 = PULSE_FLAG_OBSERVED
     | PULSE_FLAG_RESIDUAL_EMITTED
     | PULSE_FLAG_TIMELESS_DOMAIN
     | PULSE_FLAG_CROSS_KIND_TENSION
-    | PULSE_FLAG_ENSEMBLE_SPLIT
     | PULSE_FLAG_CLOCK_DRIFT
     | PULSE_FLAG_TOPOLOGY_VIEW;
 
-/// Bitmask of reserved upper `pulse_flags` bits that must remain zero (`0xE000`).
+/// Bitmask of reserved upper `pulse_flags` bits that must remain zero (`0xF000`).
 pub const PULSE_FLAGS_RESERVED_MASK: u16 = !PULSE_KNOWN_FLAGS;
 
-/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`12` bytes, offset `52`).
-pub const PULSE_RESERVED_LEN: usize = 12;
+/// Zeroed reserved tail bytes inside the 64-byte `BoundaryPulse` (`14` bytes, offset `50`).
+pub const PULSE_RESERVED_LEN: usize = 14;
 
 // ===================================================================
 // 7. Compile-Time POD Byte Sizes
@@ -520,12 +502,6 @@ pub const POD_SIZE_SCOPE_FRAME: usize = 8;
 
 /// Exact byte size of `LogicalEpoch` (`4` bytes, `#[repr(transparent)]` over `u32`).
 pub const POD_SIZE_LOGICAL_EPOCH: usize = 4;
-
-/// Exact byte size of `EpochLow16` (`2` bytes, `#[repr(transparent)]` over `u16`).
-pub const POD_SIZE_EPOCH_LOW16: usize = 2;
-
-/// Half-span threshold for modular 16-bit serial-number ordering (`2^15 = 32_768`).
-pub const EPOCH_LOW16_HALF_SPAN: u16 = 1 << 15;
 
 /// Exact byte size of `AgeEpochs` (`1` byte, `#[repr(transparent)]` over `u8`).
 pub const POD_SIZE_AGE_EPOCHS: usize = 1;

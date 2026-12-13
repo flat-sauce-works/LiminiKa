@@ -57,7 +57,7 @@ pub const GPU_VRAM_DELTA_BYTES: usize = 0;
 
 impl LlmContourProjector {
     /// Projects a [`LlmContourDirective`] directly from a full `Lv.3` [`DomainStepOutcome`],
-    /// incorporating macro ensemble spread, absence evaporation ticks, and on-demand `Timeless`
+    /// incorporating macro spread, absence evaporation ticks, and on-demand `Timeless`
     /// cross-boundary consultations.
     #[must_use]
     pub fn project_from_outcome(outcome: &DomainStepOutcome) -> LlmContourDirective {
@@ -66,7 +66,7 @@ impl LlmContourProjector {
             &outcome.decision,
             &outcome.pulse,
             outcome.tension,
-            outcome.macro_ensemble_spread_q7,
+            outcome.macro_spread_q7,
             outcome.absence_ticks,
             timeless_count,
         )

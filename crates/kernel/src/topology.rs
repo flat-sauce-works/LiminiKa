@@ -324,6 +324,7 @@ impl SpaceTopology {
         while i < p_cnt {
             let p = self.ports[i];
             if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
                 || p.reserved != 0
                 || (p.is_temporal() && p.is_timeless())
             {
@@ -401,6 +402,76 @@ impl SpaceTopology {
     }
 }
 
+/// Owned type-level proof that a [`SpaceTopology`] passed [`SpaceTopology::validate`].
+///
+/// Immutable after construction so long-lived hosts (`TopologyAtlas` / `DomainRuntime`) can
+/// validate each topology once at load time and call [`crate::step_kernel_validated`] without
+/// repeating per-step validation.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedTopology(SpaceTopology);
+
+/// Zero-copy borrowed type-level proof that a `&'a SpaceTopology` passed
+/// [`SpaceTopology::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedTopologyRef<'a>(&'a SpaceTopology);
+
+impl ValidatedTopology {
+    /// Validates `topology` fail-closed and wraps it in a [`ValidatedTopology`] proof handle.
+    ///
+    /// # Errors
+    /// Returns [`TopologyError`] when `topology` fails [`SpaceTopology::validate`].
+    #[inline]
+    pub const fn try_new(topology: SpaceTopology) -> Result<Self, TopologyError> {
+        match topology.validate() {
+            Ok(()) => Ok(Self(topology)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borrows this owned proof as a zero-copy [`ValidatedTopologyRef`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> ValidatedTopologyRef<'_> {
+        ValidatedTopologyRef(&self.0)
+    }
+
+    /// Borrows the underlying validated [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn inner(&self) -> &SpaceTopology {
+        &self.0
+    }
+
+    /// Consumes the proof wrapper and returns the inner [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn into_inner(self) -> SpaceTopology {
+        self.0
+    }
+}
+
+impl<'a> ValidatedTopologyRef<'a> {
+    /// Validates a borrowed [`SpaceTopology`] fail-closed and returns a zero-copy proof handle.
+    ///
+    /// # Errors
+    /// Returns [`TopologyError`] when `topology` fails [`SpaceTopology::validate`].
+    #[inline]
+    pub const fn try_from_ref(topology: &'a SpaceTopology) -> Result<Self, TopologyError> {
+        match topology.validate() {
+            Ok(()) => Ok(Self(topology)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borrows the underlying validated [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn inner(self) -> &'a SpaceTopology {
+        self.0
+    }
+}
+
 const _: () = {
     assert!(size_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
     assert!(align_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
@@ -410,7 +481,7 @@ const _: () = {
     assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
     assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
     assert!(size_of::<SpaceTopology>() == POD_SIZE_SPACE_TOPOLOGY);
-    assert!(PORT_ROLE_KNOWN_MASK == u8::MAX);
+    assert!(size_of::<ValidatedTopology>() == POD_SIZE_SPACE_TOPOLOGY);
 };
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use liminika_host::{
 };
 use liminika_kernel::{
     CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PhysicalBoundSpec, PortSpec,
+    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec,
     ResonancePolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
@@ -56,10 +56,10 @@ fn make_leaf_topology(local_only: bool) -> SpaceTopology {
         PortSpec::new(
             PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-            PORT_ROLE_HYPOTHESIS,
+            PORT_ROLE_TEMPORAL,
         )
     } else {
-        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS)
+        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL)
     };
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -286,7 +286,7 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     .expect("runtime1");
     let telemetry = StaticTelemetrySource::new([5_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     let mut budget = StepBudget::new(2);

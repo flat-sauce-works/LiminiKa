@@ -10,13 +10,13 @@ Live maps: [`ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) | [`
 ### Core Runtime (`crates/` — 0 LLM/DB/network code)
 
 - `crates/liminal` (`liminika-liminal`, Lv.0): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `Polarity`, `TemporalKind`, `TensionKind`, `Indivisible`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`.
-- `crates/kernel` (`liminika-kernel`, Lv.1): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel()`, `SpaceTopology`, `ResourceBound`, `StepBudget`, `EnergyTrace`, `ContactLens`.
-- `crates/core` (`liminika-core`, Lv.2): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `compose_authorized`, `LMNK` `0x0000_0700`, `TraceBank`/`BoundBank`/`HorizonMap`.
+- `crates/kernel` (`liminika-kernel`, Lv.1): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel()`, `ValidatedTopology`, `SpaceTopology`, `ResourceBound`, `StepBudget`, `EnergyTrace`, `ContactLens`, `lane_select`.
+- `crates/core` (`liminika-core`, Lv.2): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale` (`compose_authorized`), `LMNK` v3 (`0x0000_0900`), `TraceBank`/`BoundBank`/`HorizonMap`.
 - `crates/spec` (`liminika-spec`, Lv.3): `std`, `0 unsafe`/`float`/`fs`/deps, WASM — `.lmnk` parser, validator, `detach_local()`, canonical renderer.
 - `crates/host` (`liminika-host`, Lv.3): `std`, `0 unsafe`/`fs`/`ext`, WASM — `DomainRuntime` + `DomainWholeView`, `TopologyAtlas`, `PageManager`, `ObserverIndex`, `MapTelemetryIndex`, `ResourceBroker` (`BrokerRecencyView`), `whole_view_dst`.
 - `crates/store` (`liminika-store`, Lv.3): `std`, `0 unsafe`, sole 5 crypto crates (`blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`), path guard, `.lmnkl` v2 `LocalStateStore`, `.lmnkp`.
 - `crates/cli` (`liminika-cli`, Lv.3): `std`, `0 unsafe`/direct ext/`0 LLM` (`check`/`pack`/`verify`/`inspect`/`keygen`).
-- `crates/ffi` (`liminika-ffi`, Lv.3): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — 14-fn `0x0000_0800` C-ABI over `Lv.0..=Lv.2`.
+- `crates/ffi` (`liminika-ffi`, Lv.3): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — 13-fn `0x0000_0900` C-ABI over `Lv.0..=Lv.2`.
 
 ### Official Adapters, Tooling & Isolated Workspaces
 

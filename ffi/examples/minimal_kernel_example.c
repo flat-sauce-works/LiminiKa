@@ -3,10 +3,10 @@
 
 /**
  * @file minimal_kernel_example.c
- * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.8.0 (`0x00000800`) C-ABI.
+ * @brief Minimal domain-agnostic C11 walkthrough of the LiminiKa v0.9.0 (`0x00000900`) C-ABI.
  *
  * Demonstrates zero-allocation caller-owned POD execution across ABI handshake, topology
- * validation, spatial kernel arbitration, and `LMNK` `0x00000700` binary container I/O.
+ * validation, spatial kernel arbitration, and `LMNK` Container v3 (`0x00000900`) binary I/O.
  */
 
 #include <liminika/lmnk_abi.h>
@@ -79,7 +79,6 @@ int main(void) {
     policy.seam_policy.tag_clauses[0].watch_mask = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
     policy.seam_policy.tag_clauses[0].bad_pattern = (uint8_t)LMNK_POLICY_TAG_TAINTED_EGRESS_TRIAD;
     policy.step_budget_limit = 4U;
-    policy.max_k = 4U;
 
     lmnk_kernel_step_params_t params;
     memset(&params, 0, sizeof(params));
@@ -104,7 +103,7 @@ int main(void) {
         return 5;
     }
 
-    /* 4. Pack the kernel state into a 64B-aligned LMNK v0.7.0 container and verify */
+    /* 4. Pack the kernel state into a 64B-aligned LMNK Container v3 and verify */
     uint8_t state_bytes[sizeof(lmnk_kernel_state_t)];
     memcpy(state_bytes, &state, sizeof(state_bytes));
 

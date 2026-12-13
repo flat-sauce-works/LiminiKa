@@ -79,7 +79,6 @@ lane_decl     := "lane" IDENT "{" lane_item* "}" ;
 lane_item     := "ports" "=" IDENT ( "|" IDENT )*
                | "required" "=" IDENT ( "|" IDENT )*
                | "bypass_ok" "=" BOOL
-               | "speculative" "=" BOOL
                | "egress_path" "=" BOOL ;
 ```
 
@@ -88,7 +87,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | Category | Keywords | Corresponding `Lv.0` / `Lv.1` Bit |
 | :--- | :--- | :--- |
 | **`kind`** (`SpecTemporalKind`) | `temporal` (default), `timeless` | `TemporalKind::{Temporal, Timeless}` / `TOPOLOGY_FLAG_TIMELESS` |
-| **`role`** (`SpecPortRole`) | `anchor`, `hypothesis`, `subspace`, `read_only`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`1<<0`..`1<<7`) |
+| **`role`** (`SpecPortRole`) | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0xF5`) |
 | **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`1<<0..3`, `1<<6..7`) |
 | **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `immutable`, `pinned` | `RESTRICT_*` (`1<<0`..`1<<4`) |
 | **Resource digest** (`SpecHash`) | `blake3` (64 hex chars, normalized to lowercase; default), `sha256` (64 hex chars, normalized to lowercase; compat) | `0xFF03` / `0xFF01` |

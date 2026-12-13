@@ -1,7 +1,7 @@
 // name: crates/ffi/src/types.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Canonical `0x0000_0800` C-ABI constants, status codes, and zero-padding `#[repr(C)]` POD
+//! Canonical `0x0000_0900` C-ABI constants, status codes, and zero-padding `#[repr(C)]` POD
 //! structures shared 1:1 with `ffi/include/liminika/lmnk_types.h`.
 //!
 //! Every C-facing struct in this module uses fixed-width integer primitives only (zero Rust enums,
@@ -10,7 +10,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use liminika_core::{BoundSummary, ComposedVector64, ContainerHeader, SectionEntry, TraceSlot};
+use liminika_core::{BoundSummary, HorizonSlot, TraceSlot};
 use liminika_kernel::{
     ContactLens, CutFaceRaw, CutShape, EnergyTrace, KernelState, LaneSpec, MAX_LANES,
     PhysicalBoundSpec, PortSpec, ResourceBound, SeamMatchInfo, SeamPolicy, SpaceTopology,
@@ -26,16 +26,16 @@ use liminika_liminal::{
 // 1. ABI Version & Capability Constants
 // ===================================================================
 
-/// Major version of the LiminiKa `0x0000_0800` C-ABI.
+/// Major version of the LiminiKa `0x0000_0900` C-ABI.
 pub const LMNK_ABI_VERSION_MAJOR: u32 = ABI_VERSION_MAJOR;
 
-/// Minor version of the LiminiKa `0x0000_0800` C-ABI.
+/// Minor version of the LiminiKa `0x0000_0900` C-ABI.
 pub const LMNK_ABI_VERSION_MINOR: u32 = ABI_VERSION_MINOR;
 
-/// Patch version of the LiminiKa `0x0000_0800` C-ABI.
+/// Patch version of the LiminiKa `0x0000_0900` C-ABI.
 pub const LMNK_ABI_VERSION_PATCH: u32 = ABI_VERSION_PATCH;
 
-/// Packed hexadecimal ABI version (`0x0000_0800`).
+/// Packed hexadecimal ABI version (`0x0000_0900`).
 pub const LMNK_ABI_VERSION_HEX: u32 = ABI_VERSION_HEX;
 
 /// Compatibility mask matching major and minor ABI version bytes (`0xFFFF_FF00`).
@@ -59,8 +59,9 @@ pub const LMNK_CAP_ZERO_ALLOC_CORE: u64 = 1 << 4;
 /// Capability bit `5`: strictly zero floating-point arithmetic across all kernel & bank paths.
 pub const LMNK_CAP_ZERO_FLOAT_KERNEL: u64 = 1 << 5;
 
-/// Capability bit `6`: container codec supports `LMNK` `0x0000_0700` including BLAKE3 `0xFF03`.
-pub const LMNK_CAP_CONTAINER_V07_BLAKE3: u64 = 1 << 6;
+/// Capability bit `6`: container codec supports `LMNK` Container v3 (`0x0000_0900`) with full
+/// header, section-table, and payload CRC32 verification.
+pub const LMNK_CAP_CONTAINER_V3_CRC32: u64 = 1 << 6;
 
 // ===================================================================
 // 2. Status Codes (`lmnk_status_t = i32`)
@@ -87,7 +88,7 @@ pub const LMNK_ERR_NULL_POINTER: LmnkStatus = -5;
 /// Caller-supplied state POD violated structural or invariant constraints.
 pub const LMNK_ERR_INVALID_STATE: LmnkStatus = -6;
 
-/// Container or payload format version did not match `0x0000_0700`.
+/// Container or payload format version did not match `0x0000_0900`.
 pub const LMNK_ERR_VERSION_MISMATCH: LmnkStatus = -7;
 
 /// Pointer argument did not satisfy the target type's required byte alignment.
@@ -104,9 +105,6 @@ pub const LMNK_ERR_CONTAINER_CORRUPTED: LmnkStatus = -50;
 
 /// `SpaceTopology` failed fail-closed structural, mask, flag, or TCAM clause validation.
 pub const LMNK_ERR_TOPOLOGY_INVALID: LmnkStatus = -52;
-
-/// Operation was blocked by egress confinement rules.
-pub const LMNK_ERR_EGRESS_BLOCKED: LmnkStatus = -101;
 
 /// `CONTAINER_FLAG_LOCAL` contaminated a `CONTAINER_FLAG_PORTABLE_PACKAGE` container.
 pub const LMNK_ERR_LOCAL_CONTAMINATION: LmnkStatus = -102;
@@ -163,14 +161,11 @@ pub const LMNK_DECISION_FLAG_EARLY_CALM_RETURN: u8 = 1 << 0;
 /// Decision flag bit `1`: 3-Way Turn-Taint TCAM vetoed the turn's observed tag union (`0x02`).
 pub const LMNK_DECISION_FLAG_TURN_TAINT_VETOED: u8 = 1 << 1;
 
-/// Decision flag bit `2`: individually legal lane was rejected by union safety checks (`0x04`).
-pub const LMNK_DECISION_FLAG_UNION_VETOED: u8 = 1 << 2;
-
-/// Decision flag bit `3`: winning single lane carried `LANE_FLAG_BYPASS_OK` (`0x08`).
-pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 3;
+/// Decision flag bit `2`: winning single lane carried `LANE_FLAG_BYPASS_OK` (`0x04`).
+pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 2;
 
 // ===================================================================
-// 4. Versioned Handshake, Kernel, Composer, State-Bank & Container PODs
+// 4. Versioned Handshake, Kernel, State-Bank & Container PODs
 // ===================================================================
 
 /// Versioned 64-byte (`align(8)`) ABI handshake and layout summary populated by `lmnk_abi_info`.
@@ -179,13 +174,13 @@ pub const LMNK_DECISION_FLAG_BYPASS_OK: u8 = 1 << 3;
 pub struct LmnkAbiInfo {
     /// Caller must initialize to `sizeof(lmnk_abi_info_t)` (`64`).
     pub struct_size: u32,
-    /// Packed hexadecimal ABI version (`0x0000_0800`).
+    /// Packed hexadecimal ABI version (`0x0000_0900`).
     pub abi_version_hex: u32,
     /// Bitwise OR of `LMNK_CAP_*` compile-time and architectural capability flags.
     pub capability_flags: u64,
     /// Binary container format signature (`0x4B4E_4D4C`, ASCII `"LMNK"` little-endian).
-    pub container_magic: u32,
-    /// Binary container format version (`0x0000_0700`).
+    pub container_signature: u32,
+    /// Binary container format version (`0x0000_0900`).
     pub container_version_hex: u32,
     /// Exact byte size of `PortObservation` (`16`).
     pub size_port_observation: u32,
@@ -195,16 +190,14 @@ pub struct LmnkAbiInfo {
     pub size_space_topology: u32,
     /// Exact byte size of `KernelState` (`20`).
     pub size_kernel_state: u32,
-    /// Exact byte size of `ComposedVector64` (`192`).
-    pub size_composed_vector64: u32,
     /// Exact byte size of `LmnkTraceBank` (`256`).
     pub size_trace_bank: u32,
     /// Exact byte size of `LmnkBoundBank` (`132`).
     pub size_bound_bank: u32,
     /// Exact byte size of `LmnkHorizonMap` (`512`).
     pub size_horizon_map: u32,
-    /// Zero-initialized forward-extension words (`8` bytes).
-    pub reserved: [u32; 2],
+    /// Zero-initialized forward-extension words (`12` bytes).
+    pub reserved: [u32; 3],
 }
 
 /// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResonancePolicy` (avoids invalid Rust
@@ -238,10 +231,8 @@ pub struct LmnkKernelPolicy {
     pub seam_policy: SeamPolicy,
     /// Chain-cadence discrete step budget minted fresh per turn.
     pub step_budget_limit: u8,
-    /// Upper cap on simultaneous ensemble width (`1..=4`).
-    pub max_k: u8,
     /// Explicit zero-initialized reserved bytes (must be zero).
-    pub reserved: [u8; 2],
+    pub reserved: [u8; 3],
 }
 
 /// Versioned 280-byte (`#[repr(C, align(4))]`) per-turn input packet for `lmnk_kernel_step`.
@@ -264,12 +255,12 @@ pub struct LmnkKernelStepParams {
     pub lane_scores_q7: [u8; MAX_LANES],
 }
 
-/// Optional versioned 32-byte (`#[repr(C, align(4))]`) detailed decision report emitted alongside
+/// Optional versioned 24-byte (`#[repr(C, align(4))]`) detailed decision report emitted alongside
 /// the 64-byte `BoundaryPulse` by `lmnk_kernel_step`.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkKernelStepDecision {
-    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`32`, offset `0`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_step_decision_t)` (`24`, offset `0`).
     pub struct_size: u32,
     /// Final legal port wiring mask (offset `4`).
     pub resolved_port_mask: u16,
@@ -277,56 +268,28 @@ pub struct LmnkKernelStepDecision {
     pub dropped_port_mask: u16,
     /// Ports blocked specifically by egress confinement (offset `8`).
     pub egress_blocked_mask: u16,
-    /// Candidate union wiring mask before veto drops (offset `10`).
+    /// Candidate port mask before veto drops (offset `10`).
     pub candidate_mask: u16,
-    /// Exact integer Q0.7 lane weights (sum == `128` whenever `ensemble_k >= 1`, offset `12`).
-    pub lane_weights_q7: [u8; MAX_LANES],
-    /// Primary winning lane (`0..8`, or `0xFF` when none, offset `20`).
+    /// Primary winning lane (`0..8`, or `0xFF` when none, offset `12`).
     pub primary_lane: u8,
-    /// 8-bit bitmask of adopted lanes (offset `21`).
+    /// 8-bit bitmask of adopted lane (at most one bit set, offset `13`).
     pub active_lane_mask: u8,
-    /// Number of adopted lanes (`0..=4`, offset `22`).
-    pub ensemble_k: u8,
-    /// Requested target `K` prior to union safety packing (`1..=4`, offset `23`).
-    pub target_k: u8,
-    /// Bitwise OR of `LMNK_DECISION_FLAG_*` booleans (bits `0..=3`; bits `4..=7` reserved, offset `24`).
+    /// Bitwise OR of `LMNK_DECISION_FLAG_*` booleans (bits `0..=2`; bits `3..=7` reserved, offset `14`).
     pub decision_flags: u8,
-    /// Consumptive residual energy emitted this turn (`0` in `Strict` mode, offset `25`).
+    /// Consumptive residual energy emitted this turn (`0` in `Strict` mode, offset `15`).
     pub emitted_residual_q7: u8,
-    /// Remaining chain step budget units at turn end (offset `26`).
+    /// Remaining chain step budget units at turn end (offset `16`).
     pub budget_remaining: u8,
-    /// Total seam links resolved during this turn (offset `27`).
+    /// Total seam links resolved during this turn (offset `17`).
     pub seam_link_count: u8,
-    /// Count of candidate seam pairs vetoed by `SeamPolicy` (offset `28`).
+    /// Count of candidate seam pairs vetoed by `SeamPolicy` (offset `18`).
     pub seam_vetoed_pairs: u8,
-    /// Count of verified seam links that granted `Action` clearance (offset `29`).
+    /// Count of verified seam links that granted `Action` clearance (offset `19`).
     pub action_clearance_count: u8,
-    /// Count of verified seam links that granted `Commit` clearance (offset `30`).
+    /// Count of verified seam links that granted `Commit` clearance (offset `20`).
     pub commit_clearance_count: u8,
-    /// Explicit zero-initialized reserved byte (offset `31`).
-    pub reserved: u8,
-}
-
-/// Versioned 32-byte (`#[repr(C, align(4))]`) descriptor for `lmnk_compose_signed_slots_16x64`.
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LmnkComposeSlotsParams {
-    /// Caller must initialize to `sizeof(lmnk_compose_slots_params_t)` (`32`).
-    pub struct_size: u32,
-    /// Per-slot unsigned weight magnitudes (`0..=255`).
-    pub weights_q7: [u8; MAX_PORTS],
-    /// Bitmask of source slots contributing to the baseline denominator `W_source`.
-    pub source_mask: u16,
-    /// Bitmask of positively weighted slots (`+w`).
-    pub pull_mask: u16,
-    /// Bitmask of negatively weighted slots (`-w`; overlaps with `pull_mask` cancel to `0`).
-    pub reject_mask: u16,
-    /// Number of valid populated slots (`0..=16`).
-    pub slot_count: u8,
-    /// Global Q0.7 contraction scale (`0..=128`; values `> 128` rejected fail-closed).
-    pub global_scale_q7: u8,
-    /// Explicit zero-initialized reserved bytes (must be zero).
-    pub reserved: [u8; 4],
+    /// Explicit zero-initialized reserved bytes (offset `21..24`).
+    pub reserved: [u8; 3],
 }
 
 /// Fixed-capacity 256-byte (`#[repr(C, align(4))]`) in-place `TraceBank<16>` state POD.
@@ -373,8 +336,12 @@ pub struct LmnkTraceBankStepParams {
     pub emit_cost_q7: u8,
     /// Integer decay right-shift (`1..=7`) for `EVAPORATE`.
     pub decay_shift: u8,
+    /// Forbidden `PolicyTag` bits rejected during `RECALL` (e.g. `POLICY_TAG_SECRET`).
+    pub forbid_tags: u8,
+    /// Forbidden `RESTRICT_*` bits rejected during `RECALL` (e.g. `RESTRICT_LOCAL_ONLY`).
+    pub forbid_restrict: u8,
     /// Explicit zero-initialized reserved bytes (must be zero).
-    pub reserved: [u8; 5],
+    pub reserved: [u8; 3],
 }
 
 /// Versioned 24-byte (`#[repr(C, align(4))]`) result emitted by `lmnk_trace_bank_step`.
@@ -443,21 +410,9 @@ pub struct LmnkBoundBankObserveParams {
     pub reserved_tail: [u8; 3],
 }
 
-/// Fixed-capacity 32-byte (`#[repr(C, align(4))]`) C-safe slot inside [`LmnkHorizonMap`].
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LmnkHorizonSlot {
-    /// Retained `Predicted` [`CutFaceRaw`] descriptor (`20` bytes, `align(4)`).
-    pub face: CutFaceRaw,
-    /// Turn-cadence consumptive energy decay tracker (`4` bytes).
-    pub trace: EnergyTrace,
-    /// Logical epoch when this hypothesis entered the horizon (`4` bytes).
-    pub born_epoch: u32,
-    /// Occupancy indicator (`0` = empty, `1` = occupied; values `> 1` rejected fail-closed).
-    pub occupied: u8,
-    /// Explicit zero-initialized reserved bytes (must be zero).
-    pub reserved: [u8; 3],
-}
+/// Fixed-capacity 32-byte (`#[repr(C, align(4))]`) C-safe slot inside [`LmnkHorizonMap`],
+/// sharing the exact `Lv.2` [`HorizonSlot`] wire layout for zero-copy in-place execution.
+pub type LmnkHorizonSlot = HorizonSlot;
 
 /// Fixed-capacity 512-byte (`#[repr(C, align(4))]`) in-place `HorizonMap<16>` state POD.
 #[repr(C, align(4))]
@@ -527,7 +482,7 @@ pub struct LmnkSectionInput {
     pub payload: *const u8,
     /// Non-zero payload byte length.
     pub payload_len: usize,
-    /// Section kind identifier obeying `0x0000_0700` namespace rules.
+    /// Section kind identifier obeying `0x0000_0900` namespace rules.
     pub kind: u16,
     /// Per-section auxiliary flags.
     pub flags: u16,
@@ -559,8 +514,8 @@ pub struct LmnkContainerVerifyReport {
     /// Caller must initialize to `sizeof(lmnk_container_verify_report_t)` (`64`).
     pub struct_size: u32,
     /// Validated container format signature (`0x4B4E_4D4C`).
-    pub magic: u32,
-    /// Validated container format version (`0x0000_0700`).
+    pub signature: u32,
+    /// Validated container format version (`0x0000_0900`).
     pub version: u32,
     /// Bound topology integrity CRC32 (`0` if unbound).
     pub topology_crc32: u32,
@@ -574,6 +529,8 @@ pub struct LmnkContainerVerifyReport {
     pub timestamp_epoch_sec: u64,
     /// Validated header IEEE 802.3 CRC32.
     pub header_crc32: u32,
+    /// Validated section-table IEEE 802.3 CRC32 (`0` when `section_count == 0`).
+    pub section_table_crc32: u32,
     /// Number of validated sections (`0..=32`).
     pub section_count: u16,
     /// Fixed header byte size (`64`).
@@ -583,7 +540,7 @@ pub struct LmnkContainerVerifyReport {
     /// `1` if `CONTAINER_FLAG_PORTABLE_PACKAGE` is set, else `0`.
     pub is_portable: u8,
     /// Explicit zero-initialized reserved tail bytes.
-    pub reserved: [u8; 14],
+    pub reserved: [u8; 10],
 }
 
 /// Versioned zero-copy section view emitted by `lmnk_container_find_section` (`0 void*`).
@@ -650,24 +607,21 @@ const _: () = {
     assert!(align_of::<CutFaceRaw>() == 4);
     assert!(size_of::<SeamMatchInfo>() == 16);
     assert!(align_of::<SeamMatchInfo>() == 4);
-    assert!(size_of::<ComposedVector64>() == 192);
-    assert!(align_of::<ComposedVector64>() == 64);
     assert!(size_of::<TraceSlot>() == 16);
     assert!(align_of::<TraceSlot>() == 4);
     assert!(size_of::<BoundSummary>() == 8);
     assert!(align_of::<BoundSummary>() == 1);
-    assert!(size_of::<ContainerHeader>() == 64);
-    assert!(align_of::<ContainerHeader>() == 64);
-    assert!(size_of::<SectionEntry>() == 16);
-    assert!(align_of::<SectionEntry>() == 16);
 
     // FFI versioned parameter, state, and report structs.
     assert!(size_of::<LmnkAbiInfo>() == 64);
     assert!(align_of::<LmnkAbiInfo>() == 8);
     assert!(offset_of!(LmnkAbiInfo, capability_flags) == 8);
+    assert!(offset_of!(LmnkAbiInfo, container_signature) == 16);
     assert!(offset_of!(LmnkAbiInfo, size_port_observation) == 24);
-    assert!(offset_of!(LmnkAbiInfo, size_horizon_map) == 52);
-    assert!(offset_of!(LmnkAbiInfo, reserved) == 56);
+    assert!(offset_of!(LmnkAbiInfo, size_trace_bank) == 40);
+    assert!(offset_of!(LmnkAbiInfo, size_bound_bank) == 44);
+    assert!(offset_of!(LmnkAbiInfo, size_horizon_map) == 48);
+    assert!(offset_of!(LmnkAbiInfo, reserved) == 52);
 
     assert!(size_of::<LmnkResonancePolicy>() == 4);
     assert!(align_of::<LmnkResonancePolicy>() == 1);
@@ -679,7 +633,7 @@ const _: () = {
     assert!(offset_of!(LmnkKernelPolicy, contact_lens) == 16);
     assert!(offset_of!(LmnkKernelPolicy, seam_policy) == 32);
     assert!(offset_of!(LmnkKernelPolicy, step_budget_limit) == 48);
-    assert!(offset_of!(LmnkKernelPolicy, reserved) == 50);
+    assert!(offset_of!(LmnkKernelPolicy, reserved) == 49);
 
     assert!(size_of::<LmnkKernelStepParams>() == 280);
     assert!(align_of::<LmnkKernelStepParams>() == 4);
@@ -688,23 +642,16 @@ const _: () = {
     assert!(offset_of!(LmnkKernelStepParams, load_sample_q15) == 268);
     assert!(offset_of!(LmnkKernelStepParams, lane_scores_q7) == 272);
 
-    assert!(size_of::<LmnkKernelStepDecision>() == 32);
+    assert!(size_of::<LmnkKernelStepDecision>() == 24);
     assert!(align_of::<LmnkKernelStepDecision>() == 4);
     assert!(offset_of!(LmnkKernelStepDecision, resolved_port_mask) == 4);
     assert!(offset_of!(LmnkKernelStepDecision, candidate_mask) == 10);
-    assert!(offset_of!(LmnkKernelStepDecision, lane_weights_q7) == 12);
-    assert!(offset_of!(LmnkKernelStepDecision, primary_lane) == 20);
-    assert!(offset_of!(LmnkKernelStepDecision, decision_flags) == 24);
-    assert!(offset_of!(LmnkKernelStepDecision, action_clearance_count) == 29);
-    assert!(offset_of!(LmnkKernelStepDecision, commit_clearance_count) == 30);
-    assert!(offset_of!(LmnkKernelStepDecision, reserved) == 31);
-
-    assert!(size_of::<LmnkComposeSlotsParams>() == 32);
-    assert!(align_of::<LmnkComposeSlotsParams>() == 4);
-    assert!(offset_of!(LmnkComposeSlotsParams, weights_q7) == 4);
-    assert!(offset_of!(LmnkComposeSlotsParams, source_mask) == 20);
-    assert!(offset_of!(LmnkComposeSlotsParams, slot_count) == 26);
-    assert!(offset_of!(LmnkComposeSlotsParams, reserved) == 28);
+    assert!(offset_of!(LmnkKernelStepDecision, primary_lane) == 12);
+    assert!(offset_of!(LmnkKernelStepDecision, active_lane_mask) == 13);
+    assert!(offset_of!(LmnkKernelStepDecision, decision_flags) == 14);
+    assert!(offset_of!(LmnkKernelStepDecision, action_clearance_count) == 19);
+    assert!(offset_of!(LmnkKernelStepDecision, commit_clearance_count) == 20);
+    assert!(offset_of!(LmnkKernelStepDecision, reserved) == 21);
 
     assert!(size_of::<LmnkTraceBank>() == 256);
     assert!(align_of::<LmnkTraceBank>() == 4);
@@ -712,7 +659,9 @@ const _: () = {
     assert!(size_of::<LmnkTraceBankStepParams>() == 32);
     assert!(align_of::<LmnkTraceBankStepParams>() == 4);
     assert!(offset_of!(LmnkTraceBankStepParams, policy_tag) == 20);
-    assert!(offset_of!(LmnkTraceBankStepParams, reserved) == 27);
+    assert!(offset_of!(LmnkTraceBankStepParams, forbid_tags) == 27);
+    assert!(offset_of!(LmnkTraceBankStepParams, forbid_restrict) == 28);
+    assert!(offset_of!(LmnkTraceBankStepParams, reserved) == 29);
 
     assert!(size_of::<LmnkTraceBankStepResult>() == 24);
     assert!(align_of::<LmnkTraceBankStepResult>() == 4);
@@ -758,10 +707,13 @@ const _: () = {
 
     assert!(size_of::<LmnkContainerVerifyReport>() == 64);
     assert!(align_of::<LmnkContainerVerifyReport>() == 8);
+    assert!(offset_of!(LmnkContainerVerifyReport, signature) == 4);
     assert!(offset_of!(LmnkContainerVerifyReport, total_size) == 24);
     assert!(offset_of!(LmnkContainerVerifyReport, header_crc32) == 40);
-    assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 48);
-    assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 50);
+    assert!(offset_of!(LmnkContainerVerifyReport, section_table_crc32) == 44);
+    assert!(offset_of!(LmnkContainerVerifyReport, section_count) == 48);
+    assert!(offset_of!(LmnkContainerVerifyReport, is_local) == 52);
+    assert!(offset_of!(LmnkContainerVerifyReport, reserved) == 54);
 
     // Pointer-carrying transient descriptors: exact zero-padding and alignment across pointer widths.
     assert!(size_of::<LmnkSectionInput>() == size_of::<*const u8>() + size_of::<usize>() + 8);

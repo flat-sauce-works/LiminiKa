@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic non-LLM integration tests spanning `Lv.0 liminal -> Lv.1 kernel -> Lv.2 core`:
-//! - Test 1: `step_kernel` -> non-saturating 16x64 composer bridge (calm skip, 0-bit union-veto
+//! - Test 1: `step_kernel` -> non-saturating 64B vector scaler bridge (calm skip, 0-bit veto
 //!   leakage, monotonic headroom contraction, scale-monotonic non-saturation sweep)
 //! - Test 2: 3-axis physical telemetry `BoundBank` + long-term `TraceBank` (spike/recovery,
 //!   evaporation, pinned floor/eviction protection, energy-conserving recall)
@@ -11,16 +11,16 @@
 //!   plus automatic reaping of expired hypotheses)
 
 use liminika_core::{
-    BoundBank, ComposeRequest, HorizonEntry, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit,
-    VECTOR_LEN, compose_authorized, compose_signed_slots_16x64,
+    BoundBank, HorizonEntry, HorizonMap, TraceBank, TraceDeposit, VECTOR_LEN, compose_authorized,
+    scale_vector_64_q7,
 };
 use liminika_kernel::{
     ContactLens, CutFace, CutShape, FULL_SIG_MASK, ImprintedCut, KernelInput, KernelMode,
     KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
     LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_HYPOTHESIS, PhysicalBoundSpec, PortSpec, ResonancePolicy, SYNTH_DOMAIN_BIT,
-    SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, imprint_resident,
-    match_latent_echo, step_kernel, unmarked_resident,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResonancePolicy, SYNTH_DOMAIN_BIT, SeamPolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, imprint_resident, match_latent_echo,
+    step_kernel, unmarked_resident,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -41,7 +41,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.ports[3] = PortSpec::new(
@@ -77,7 +77,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     // 1. Calm turn triggers early return -> composer skips completely (`None`).
     let mut calm_state = KernelState::new(4_096, 0);
     let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3, 0);
+    calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3);
     calm_in.load_sample_q15 = 4_096;
     calm_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
     calm_in.observations[3].lacuna_code = Lacuna::Interior.code();
@@ -90,7 +90,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     //    is legally adopted as the single best safe lane -> composed output must equal +40 (0-bit leak).
     let mut state = KernelState::new(4_096, 0);
     let mut attack_in = KernelInput::empty();
-    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
+    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [30, 15, 20, 0, 0, 0, 0, 0];
     attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
@@ -103,9 +103,9 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
 
     let full_dec = step_kernel(&topo, &policy, &mut state, &attack_in);
     assert!(!full_dec.early_calm_return);
-    assert_eq!(full_dec.ensemble.ensemble_k, 1);
-    assert_eq!(full_dec.ensemble.primary_lane, 0);
-    assert_eq!(full_dec.ensemble.active_lane_mask & (1 << 1), 0);
+    assert!(full_dec.lane.is_selected());
+    assert_eq!(full_dec.lane.primary_lane, 0);
+    assert_eq!(full_dec.lane.active_lane_mask & (1 << 1), 0);
     let full_clearance = full_dec
         .action_clearance()
         .expect("verified anchor seam must mint Action clearance");
@@ -120,7 +120,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     // 2B. Clean verified seam turn mints Action clearance and authorizes `compose_authorized`.
     let mut clean_state = KernelState::new(4_096, 0);
     let mut clean_in = KernelInput::empty();
-    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3, 0);
+    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3);
     clean_in.load_sample_q15 = 4_096;
     clean_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     clean_in.observations[0].confidence_q7 = 90;
@@ -162,26 +162,16 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     assert!(!contracted_vec.is_zero());
 
     // 4. Exhaustive non-saturation and sign-symmetry sweep across scales and extreme i8 values.
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    for (s, row) in slots.iter_mut().enumerate() {
-        for (e, cell) in row.iter_mut().enumerate() {
-            let val = ((s as i32) * 37 - (e as i32) * 19 + 11) % 256 - 128;
-            *cell = val as i8;
-        }
+    let mut vec = [0i8; VECTOR_LEN];
+    for (e, cell) in vec.iter_mut().enumerate() {
+        let val = ((e as i32) * 37 - 19 + 11) % 256 - 128;
+        *cell = val as i8;
     }
-    slots[0][0] = i8::MIN;
-    slots[15][63] = i8::MIN;
+    vec[0] = i8::MIN;
+    vec[63] = i8::MIN;
     let mut prev_energy: i64 = 0;
     for scale in [1u8, 7, 32, 64, 97, 128] {
-        let req = ComposeRequest {
-            weights_q7: [128, 64, 32, 16, 8, 4, 2, 1, 99, 51, 27, 13, 7, 3, 1, 255],
-            slot_count: 16,
-            source_mask: 0xFFFF,
-            pull_mask: 0x5555,
-            reject_mask: 0xAAAA,
-            global_scale_q7: scale,
-        };
-        let out = compose_signed_slots_16x64(&slots, &req);
+        let out = scale_vector_64_q7(&vec, scale);
         let energy: i64 = out.q15.iter().map(|&v| i64::from(v.abs())).sum();
         assert!(energy >= prev_energy);
         prev_energy = energy;
@@ -290,7 +280,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
 
     // Turn t = 1: Two weak Predicted anomaly sensors form a refined LatentEcho (SYNTH_DOMAIN_BIT)
@@ -385,7 +375,7 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -405,7 +395,7 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     //    trace aging/emission, horizon decay, residual trace accumulation).
     let mut kstate_live = KernelState::new(8_000, 2);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    input.scope = ScopeFrame::new(0b10, 0b11, 0);
     input.load_sample_q15 = 30_000;
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
@@ -459,7 +449,6 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         kstate_live.epoch_id,
         kstate_live.resource_bound,
         kstate_live.residual_trace,
-        kstate_live.prev_active_mask,
     )
     .unwrap();
     let mut bbank_restored =

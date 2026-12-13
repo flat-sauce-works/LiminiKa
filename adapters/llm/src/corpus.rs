@@ -678,9 +678,8 @@ impl GroundedCorpus {
         }
 
         let mut k_in = KernelInput::empty();
-        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0, 0);
+        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0);
         k_in.load_sample_q15 = vram_load_q15;
-        let epoch_low = self.state.epoch_id.next().low16();
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -692,7 +691,7 @@ impl GroundedCorpus {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: epoch_low,
+            reserved: 0,
         };
         k_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig,
@@ -712,7 +711,7 @@ impl GroundedCorpus {
             },
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: epoch_low,
+            reserved: 0,
         };
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
             k_in.observations[PORT_RESIDUAL] = PortObservation {
@@ -726,7 +725,7 @@ impl GroundedCorpus {
                 confidence_q7: coh_q7.max(16),
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: epoch_low,
+                reserved: 0,
             };
         }
         if matches!(regime, CorpusRegime::GuardTrap) {
@@ -741,7 +740,7 @@ impl GroundedCorpus {
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: epoch_low,
+                reserved: 0,
             };
         }
 
@@ -936,17 +935,11 @@ mod tests {
         assert_eq!(r_int.regime, CorpusRegime::Interior);
         assert!(!r_int.interior_ids.is_empty());
         assert!(r_int.exterior_ids.is_empty());
-        assert_eq!(r_int.decision.ensemble.ensemble_k, 1);
+        assert!(r_int.decision.lane.is_selected());
+        assert_eq!(r_int.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(r_int.decision.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
         assert_eq!(
-            r_int.decision.ensemble.primary_lane,
-            LANE_MEMORY_STEER as u8
-        );
-        assert_eq!(
-            r_int.decision.ensemble.active_lane_mask,
-            1 << LANE_MEMORY_STEER
-        );
-        assert_eq!(
-            r_int.decision.ensemble.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
+            r_int.decision.lane.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
             0
         );
         assert_ne!(

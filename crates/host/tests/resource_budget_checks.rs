@@ -209,7 +209,7 @@ fn scale_4096_spaces_atlas_and_observer_index_ram_budgets() {
     .expect("4096-space runtime");
 
     let mut inp = KernelInput::empty();
-    inp.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    inp.scope = ScopeFrame::new(0b10, 0b11, 0);
     inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
     inp.observations[0].confidence_q7 = 100;
     inp.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;

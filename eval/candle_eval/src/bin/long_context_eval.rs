@@ -370,7 +370,7 @@ fn shared_long_context_lmnk() -> &'static str {
      \n\
              port user_input {\n\
                  slot = 1\n\
-                 role = hypothesis\n\
+                 role = temporal\n\
                  tags = untrusted_in\n\
              }\n\
      \n\

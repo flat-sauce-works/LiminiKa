@@ -123,7 +123,7 @@ pub fn has_c_err_assertion_in_test_code(ffi_test_code: &str, macro_name: &str) -
         if trimmed.contains("lmnk_status_to_string") {
             continue;
         }
-        // Skip string-table entries such as `(LMNK_ERR_EGRESS_BLOCKED,  ),` (literal stripped).
+        // Skip string-table entries such as `(LMNK_ERR_NOT_FOUND,  ),` (literal stripped).
         if trimmed.starts_with('(')
             && trimmed.ends_with("),")
             && let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix("),"))
@@ -534,9 +534,9 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
         .iter()
         .map(|s| extract_extern_c_fns(s).len())
         .sum();
-    if exported_count < 14 {
+    if exported_count < 13 {
         violations.push(format!(
-            "Boundary coverage (C-ABI exports): expected >= 14 exports in crates/ffi/src/, \
+            "Boundary coverage (C-ABI exports): expected >= 13 exports in crates/ffi/src/, \
              extracted {exported_count}"
         ));
     }

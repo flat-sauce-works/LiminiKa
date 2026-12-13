@@ -7,17 +7,16 @@
 use core::mem::{align_of, size_of};
 
 use crate::axiom::Lacuna;
-use crate::epoch::{AgeEpochs, EpochLow16};
+use crate::epoch::AgeEpochs;
 use crate::invariants::{
     ATOMIC_OBSERVATION_BYTES, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, MAX_PORTS, NESTING_FANOUT, POD_SIZE_SCOPE_FRAME,
     POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, PORT_OBS_FLAG_CROSS_KIND_TENSION,
-    PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_ENSEMBLE_SPLIT, PORT_OBS_FLAG_FAULT,
-    PORT_OBS_FLAG_RESOLVED, PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED,
-    PORT_OBS_KNOWN_FLAGS, PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_ENSEMBLE_SPLIT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO, PULSE_FLAG_SEAM_ACTIVE,
-    PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_KNOWN_MASK,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, SCOPE_FLAG_STRICT_READ_WRITE, SCOPE_KNOWN_FLAGS,
+    PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_FAULT, PORT_OBS_FLAG_RESOLVED,
+    PORT_OBS_FLAG_TIMELESS_SOURCE, PORT_OBS_FLAG_VETOED, PORT_OBS_KNOWN_FLAGS,
+    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_OBSERVED, PULSE_FLAG_POLICY_VETO,
+    PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAG_TIMELESS_DOMAIN, Q7_FAULT_BIT, Q7_MAX, Q7_UNIT, Q15_UNIT,
+    RESTRICT_KNOWN_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
 };
 use crate::policy::{PolicyTag, propagate_upward, restrict_blocks_egress};
 use crate::pulse::BoundaryPulse;
@@ -33,8 +32,8 @@ pub struct ScopeFrame {
     pub read_mask: u16,
     /// Bitmask of ports written as targets during this step (egress or mutation sinks).
     pub write_mask: u16,
-    /// Bitwise OR of `SCOPE_FLAG_*` behavioral flags.
-    pub flags: u16,
+    /// Explicit zero-initialized reserved word (must be zero).
+    pub reserved: u16,
 }
 
 impl ScopeFrame {
@@ -42,18 +41,18 @@ impl ScopeFrame {
     #[inline(always)]
     #[must_use]
     pub const fn empty() -> Self {
-        Self::new(0, 0, 0, 0)
+        Self::new(0, 0, 0)
     }
 
-    /// Constructs a [`ScopeFrame`] with explicit focal, read, write, and flag bitmasks.
+    /// Constructs a [`ScopeFrame`] with explicit focal, read, and write bitmasks.
     #[inline(always)]
     #[must_use]
-    pub const fn new(focal_mask: u16, read_mask: u16, write_mask: u16, flags: u16) -> Self {
+    pub const fn new(focal_mask: u16, read_mask: u16, write_mask: u16) -> Self {
         Self {
             focal_mask,
             read_mask,
             write_mask,
-            flags,
+            reserved: 0,
         }
     }
 
@@ -71,18 +70,11 @@ impl ScopeFrame {
         self.active_mask() == 0
     }
 
-    /// Validates structural invariants against a populated `valid_port_mask`.
+    /// Validates structural invariants against a populated `valid_port_mask` and zero `reserved`.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self, valid_port_mask: u16) -> bool {
-        let flags_ok = (self.flags & !SCOPE_KNOWN_FLAGS) == 0;
-        let ports_ok = (self.active_mask() & !valid_port_mask) == 0;
-        let strict = (self.flags & SCOPE_FLAG_STRICT_READ_WRITE) != 0;
-        let strict_ok = !strict
-            || ((self.read_mask != 0)
-                & (self.write_mask != 0)
-                & ((self.focal_mask & !(self.read_mask | self.write_mask)) == 0));
-        flags_ok & ports_ok & strict_ok
+        (self.reserved == 0) & ((self.active_mask() & !valid_port_mask) == 0)
     }
 
     /// Returns `true` when any read port carries `NO_EGRESS` or `LOCAL_ONLY` while the write set
@@ -125,8 +117,8 @@ pub struct PortObservation {
     pub locality_sig: u32,
     /// Externally baseline-subtracted instantaneous pressure excess in Q0.15 (`0..=32768`, offset `4`).
     pub pressure_q15: u16,
-    /// Low 16 bits of the emitting logical epoch identifier (offset `6`).
-    pub source_epoch_low16: EpochLow16,
+    /// Explicit zero-initialized reserved word (must be zero, offset `6`).
+    pub reserved: u16,
     /// Encoded [`Lacuna`] state (`0=Unobserved`, `1=Interior`, `2=Exterior`, `3=Undefined`, offset `8`).
     pub lacuna_code: u8,
     /// Effective 8-bit [`PolicyTag`] bitset (offset `9`).
@@ -153,7 +145,7 @@ impl PortObservation {
         Self {
             locality_sig: 0,
             pressure_q15: 0,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
             lacuna_code: LACUNA_CODE_UNOBSERVED,
             policy_tag: 0,
             restrict_mask: 0,
@@ -180,13 +172,14 @@ impl PortObservation {
     }
 
     /// Returns `true` when this observation carries a terminal fault, `Lacuna::Undefined`,
-    /// out-of-range fixed-point values (`conflict_q7` fault bit / `> Q7_MAX`, `pressure_q15 >
-    /// Q15_UNIT`, `deficit_q7 > Q7_UNIT`, `confidence_q7 > Q7_UNIT`), or unknown restriction /
-    /// reserved `obs_flags` bits.
+    /// non-zero `reserved` bytes, out-of-range fixed-point values (`conflict_q7` fault bit /
+    /// `> Q7_MAX`, `pressure_q15 > Q15_UNIT`, `deficit_q7 > Q7_UNIT`, `confidence_q7 > Q7_UNIT`),
+    /// or unknown restriction / reserved `obs_flags` bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_fault(self) -> bool {
-        ((self.obs_flags & (PORT_OBS_FLAG_FAULT | !PORT_OBS_KNOWN_FLAGS)) != 0)
+        (self.reserved != 0)
+            | ((self.obs_flags & (PORT_OBS_FLAG_FAULT | !PORT_OBS_KNOWN_FLAGS)) != 0)
             | ((self.conflict_q7 & Q7_FAULT_BIT) != 0)
             | (self.pressure_q15 > Q15_UNIT)
             | (self.deficit_q7 > Q7_UNIT)
@@ -248,9 +241,6 @@ impl PortObservation {
         if (pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN) != 0 {
             obs_flags |= PORT_OBS_FLAG_TIMELESS_SOURCE;
         }
-        if (pulse.pulse_flags & PULSE_FLAG_ENSEMBLE_SPLIT) != 0 {
-            obs_flags |= PORT_OBS_FLAG_ENSEMBLE_SPLIT;
-        }
         let pressure_q15 = if pulse.pressure_q15 > Q15_UNIT {
             Q15_UNIT
         } else {
@@ -278,7 +268,7 @@ impl PortObservation {
         Self {
             locality_sig: pulse.locality_sig,
             pressure_q15,
-            source_epoch_low16: pulse.epoch_id.low16(),
+            reserved: 0,
             lacuna_code,
             policy_tag: propagated_tags,
             restrict_mask: propagate_upward(pulse.taint_restrict_mask, local_taint),
@@ -310,9 +300,10 @@ mod tests {
     #[test]
     fn scope_and_port_observation_layout_zero_padding() {
         assert_eq!(offset_of!(ScopeFrame, write_mask), 4);
+        assert_eq!(offset_of!(ScopeFrame, reserved), 6);
         assert_eq!(offset_of!(PortObservation, locality_sig), 0);
         assert_eq!(offset_of!(PortObservation, pressure_q15), 4);
-        assert_eq!(offset_of!(PortObservation, source_epoch_low16), 6);
+        assert_eq!(offset_of!(PortObservation, reserved), 6);
         assert_eq!(offset_of!(PortObservation, lacuna_code), 8);
         assert_eq!(offset_of!(PortObservation, obs_flags), 14);
         assert_eq!(offset_of!(PortObservation, age_epochs), 15);
@@ -324,12 +315,15 @@ mod tests {
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
         restricts[0] = RESTRICT_NO_EGRESS;
         tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
-        let scope = ScopeFrame::new(1, 0b01, 0b100, 0);
+        let scope = ScopeFrame::new(1, 0b01, 0b100);
         assert!(scope.blocks_write_egress(&restricts, &tags));
-        assert!(!ScopeFrame::new(1, 0b10, 0b100, 0).blocks_write_egress(&restricts, &tags));
-        assert!(!ScopeFrame::new(1, 0b01, 0b010, 0).blocks_write_egress(&restricts, &tags));
+        assert!(!ScopeFrame::new(1, 0b10, 0b100).blocks_write_egress(&restricts, &tags));
+        assert!(!ScopeFrame::new(1, 0b01, 0b010).blocks_write_egress(&restricts, &tags));
         assert!(scope.is_valid(0b111));
         assert!(!scope.is_valid(0b011));
+        let mut bad_scope = scope;
+        bad_scope.reserved = 1;
+        assert!(!bad_scope.is_valid(0b111));
     }
 
     #[test]
@@ -342,8 +336,7 @@ mod tests {
         pulse.pulse_flags = PULSE_FLAG_OBSERVED
             | PULSE_FLAG_SEAM_ACTIVE
             | PULSE_FLAG_CROSS_KIND_TENSION
-            | PULSE_FLAG_TIMELESS_DOMAIN
-            | PULSE_FLAG_ENSEMBLE_SPLIT;
+            | PULSE_FLAG_TIMELESS_DOMAIN;
         let emitted = PolicyTag::new(
             POLICY_TAG_SECRET
                 | POLICY_TAG_UNTRUSTED_IN
@@ -356,19 +349,21 @@ mod tests {
         assert_eq!(obs.locality_sig, 0xA1B2_C3D4);
         assert!(obs.is_timeless_source());
         assert_ne!(obs.obs_flags & PORT_OBS_FLAG_CROSS_KIND_TENSION, 0);
-        assert_ne!(obs.obs_flags & PORT_OBS_FLAG_ENSEMBLE_SPLIT, 0);
         assert_eq!(
             obs.policy_tag,
             POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN | POLICY_TAG_LOCAL_ONLY
         );
         assert_eq!(obs.restrict_mask, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
-        assert_eq!(obs.source_epoch_low16, EpochLow16::new(0x002A));
+        assert_eq!(obs.reserved, 0);
 
-        // Out-of-range lacuna_code (>= 3) or reserved obs_flags bit 7 triggers fail-closed fault.
+        // Out-of-range lacuna_code (>= 3), non-zero reserved, or reserved obs_flags triggers fault.
         let mut bad_lac = obs;
         bad_lac.lacuna_code = 4;
         assert_eq!(bad_lac.lacuna(), Lacuna::Undefined);
         assert!(bad_lac.is_fault());
+        let mut bad_res = obs;
+        bad_res.reserved = 1;
+        assert!(bad_res.is_fault());
         let mut bad_flag = obs;
         bad_flag.obs_flags |= 0x80;
         assert!(bad_flag.is_fault());
@@ -412,7 +407,7 @@ mod tests {
 
         // Corrupted pulse (invalid numeric bound or reserved flag) must fail closed as fault.
         let mut bad_pulse = BoundaryPulse::zeroed();
-        bad_pulse.pulse_flags = PULSE_FLAG_OBSERVED | (1 << 13);
+        bad_pulse.pulse_flags = PULSE_FLAG_OBSERVED | (1 << 12);
         bad_pulse.pressure_q15 = Q15_UNIT + 1;
         bad_pulse.confidence_q7 = 100;
         let fault =
@@ -427,7 +422,7 @@ mod tests {
         let mut tags = [PolicyTag::NONE; MAX_PORTS];
         tags[0] = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
         tags[2] = PolicyTag::new(POLICY_TAG_EGRESS_SINK);
-        let scope = ScopeFrame::new(1, 0b01, 0b100, 0);
+        let scope = ScopeFrame::new(1, 0b01, 0b100);
         assert!(scope.blocks_write_egress(&restricts, &tags));
     }
 }

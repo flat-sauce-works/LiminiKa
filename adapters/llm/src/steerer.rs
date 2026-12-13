@@ -46,7 +46,7 @@ pub struct SteeredPhaseOutcome {
     pub layer_mask: u64,
     /// Verified seam energy carried by the authorizing [`Clearance<Action, SeamMatchInfo>`].
     pub link_energy_q7: u8,
-    /// Adopted safe lane bitmask from [`KernelDecision::ensemble`].
+    /// Adopted safe lane bitmask from [`KernelDecision::lane`].
     pub active_lane_mask: u8,
 }
 
@@ -117,7 +117,7 @@ impl DeepRopeSteerer {
             phase_deltas_rad,
             layer_mask,
             link_energy_q7: clearance.as_ref().link_energy_q7,
-            active_lane_mask: decision.ensemble.active_lane_mask,
+            active_lane_mask: decision.lane.active_lane_mask,
         })
     }
 
@@ -150,7 +150,7 @@ mod tests {
         ResonancePolicy, SeamPolicy, step_kernel,
     };
     use liminika_liminal::{
-        AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+        AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
         ScopeFrame,
@@ -219,7 +219,7 @@ mod tests {
         // 1. Authorized non-calm turn with verified Actual x Actual seam -> produces phase deltas.
         let mut st_auth = KernelState::new(4_000, 0);
         let mut in_auth = KernelInput::empty();
-        in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+        in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
         in_auth.observations[0] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,
@@ -231,7 +231,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_auth.observations[1] = PortObservation {
             locality_sig: sig,
@@ -244,7 +244,7 @@ mod tests {
             confidence_q7: 96,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_auth.observations[4] = PortObservation {
             locality_sig: sig,
@@ -257,7 +257,7 @@ mod tests {
             confidence_q7: 80,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         let dec_auth = step_kernel(&topo, &policy, &mut st_auth, &in_auth);
         let clearance = dec_auth
@@ -273,7 +273,7 @@ mod tests {
         // 2. Calm turn -> zero clearance -> steer_decision returns None.
         let mut st_calm = KernelState::new(4_000, 0);
         let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_calm.observations[0] = in_auth.observations[0];
         in_calm.observations[1] = in_auth.observations[1];
         let dec_calm = step_kernel(&topo, &policy, &mut st_calm, &in_calm);
@@ -286,7 +286,7 @@ mod tests {
         // 3. PolicyVeto (TAINTED_EGRESS_TRIAD) -> zero clearance -> steer_decision returns None.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = in_auth;
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3, 0);
+        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
         in_veto.observations[2] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,
@@ -298,7 +298,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_veto.observations[3] = PortObservation {
             locality_sig: sig,
@@ -311,7 +311,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         let dec_veto = step_kernel(&topo, &policy, &mut st_veto, &in_veto);
         assert!(dec_veto.turn_taint_vetoed);

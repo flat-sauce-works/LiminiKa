@@ -9,8 +9,8 @@
 //! - [`invariants`]: Single ledger of irreducible `Lv.2` constants.
 //! - [`aligned`]: 64-byte atomic-frame alignment wrapper [`Aligned64`].
 //! - [`crc32`]: Pure integrity-only 16 KB Slice-by-16 IEEE 802.3 CRC32 (separated from locality).
-//! - [`compose`]: Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and clearance-gated
-//!   `KernelDecision` bridge (`compose_authorized`).
+//! - [`vector_scale`]: Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and
+//!   clearance-gated `KernelDecision` bridge (`compose_authorized`).
 //! - [`container`]: Fail-closed 64B-aligned generic binary container codec.
 //! - [`trace_bank`]: Long-term consumptive decay memory bank [`TraceBank`].
 //! - [`bound_bank`]: Multi-axis turn-cadence physical bound bank [`BoundBank`].
@@ -24,8 +24,6 @@
 pub mod aligned;
 /// Multi-axis turn-cadence physical resource bound bank.
 pub mod bound_bank;
-/// Non-saturating 16x64 signed Q0.7/Q0.15 vector composer and `KernelDecision` bridge.
-pub mod compose;
 /// Fail-closed 64B-aligned generic binary container codec.
 pub mod container;
 /// Integrity-only IEEE 802.3 CRC32 verification.
@@ -38,12 +36,14 @@ pub mod horizon_map;
 pub mod invariants;
 /// Long-term consumptive decay memory bank.
 pub mod trace_bank;
+/// Single-vector 64-element signed Q0.7/Q0.15 headroom scaler and `KernelDecision` bridge.
+pub mod vector_scale;
 
 pub use self::aligned::*;
 pub use self::bound_bank::*;
-pub use self::compose::*;
 pub use self::container::*;
 pub use self::crc32::*;
 pub use self::horizon_map::*;
 pub use self::invariants::*;
 pub use self::trace_bank::*;
+pub use self::vector_scale::*;

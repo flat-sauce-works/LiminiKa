@@ -16,9 +16,9 @@ use liminika_host::{
 };
 use liminika_kernel::{
     ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
-    PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology,
-    StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
+    PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
+    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
+    TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
     BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD,
@@ -46,11 +46,7 @@ fn valid_topo(with_subspace: bool) -> SpaceTopology {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
     );
-    topo.ports[1] = PortSpec::new(
-        PolicyTag::NONE,
-        0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
-    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     if with_subspace {
         topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE | PORT_ROLE_TEMPORAL);
     }
@@ -238,7 +234,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
     mut_topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS | PORT_ROLE_TEMPORAL,
+        PORT_ROLE_TEMPORAL,
     );
     mut_topo.recompute_masks();
     let policy = KernelPolicy {
@@ -250,7 +246,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
     };
     let mut kstate = KernelState::new(4_096, 0);
     let mut kinput = KernelInput::empty();
-    kinput.scope = ScopeFrame::new(0b011, 0b011, 0, 0);
+    kinput.scope = ScopeFrame::new(0b011, 0b011, 0);
     kinput.observations[0] = PortObservation {
         locality_sig: 0xAA_BB_CC_DD,
         lacuna_code: LACUNA_CODE_INTERIOR,

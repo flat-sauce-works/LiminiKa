@@ -142,15 +142,15 @@ use liminika_liminal::{
 };
 
 use crate::bound::StepBudget;
-use crate::ensemble::ActiveClauseMasks;
 use crate::invariants::{
     CUT_SHAPE_RESERVED_LEN, IMPRINT_CONFLICT, IMPRINT_EXTERIOR, MAX_SEAMS, MIN_OVERLAP_BITS,
     POD_SIZE_CUT_FACE_RAW, POD_SIZE_CUT_SHAPE, POD_SIZE_SEAM_MATCH_INFO, POD_SIZE_SEAM_POLICY,
-    SEAM_MATCH_FLAG_CROSS_KIND, SEAM_MATCH_FLAG_TIMELESS_LEFT, SEAM_MATCH_FLAG_TIMELESS_RIGHT,
-    SEAM_POLARITY_ACTUAL, SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_CHANNEL_HASH_MASK,
+    SEAM_MATCH_FLAG_TIMELESS_LEFT, SEAM_MATCH_FLAG_TIMELESS_RIGHT, SEAM_POLARITY_ACTUAL,
+    SEAM_POLARITY_EMPTY, SEAM_POLARITY_PREDICTED, SYNTH_CHANNEL_HASH_MASK,
     SYNTH_CHANNEL_HASH_MUL_LEFT, SYNTH_CHANNEL_HASH_MUL_RIGHT, SYNTH_CHANNEL_HIGHER_ORDER_BIT,
     SYNTH_CHANNEL_PAIR_SHIFT, SYNTH_CHANNEL_PORT_NIBBLE_MASK, SYNTH_DOMAIN_BIT,
 };
+use crate::lane_select::ActiveClauseMasks;
 use crate::topology::SpaceTopology;
 use crate::trace::{EnergyTrace, decay_q7_step};
 
@@ -937,9 +937,6 @@ const fn build_match_info(
     let a_timeless = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
     let b_timeless = b.temporal_kind == TEMPORAL_KIND_TIMELESS;
     let mut match_flags = 0u8;
-    if a_timeless != b_timeless {
-        match_flags |= SEAM_MATCH_FLAG_CROSS_KIND;
-    }
     if a_timeless {
         match_flags |= SEAM_MATCH_FLAG_TIMELESS_LEFT;
     }

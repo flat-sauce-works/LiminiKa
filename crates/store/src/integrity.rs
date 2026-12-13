@@ -893,7 +893,7 @@ pub fn compute_container_digest(
     let mut hasher = StreamHasher::new(algo);
     hasher.update(CONTAINER_HASH_DOMAIN);
     hasher.update(&algo.section_kind().to_le_bytes());
-    hasher.update(&header.magic.to_le_bytes());
+    hasher.update(&header.signature.to_le_bytes());
     hasher.update(&header.version.to_le_bytes());
     hasher.update(&header.topology_crc32.to_le_bytes());
     hasher.update(&header.container_flags.to_le_bytes());
@@ -985,8 +985,8 @@ pub fn seal_container_sections_with_hash(
     }
     let timestamp_epoch_sec = timestamp.raw();
     let pseudo_header = ContainerHeader {
-        magic: liminika_core::CONTAINER_SIGNATURE,
-        version: liminika_core::CONTAINER_VERSION_V07,
+        signature: liminika_core::CONTAINER_SIGNATURE,
+        version: liminika_core::CONTAINER_VERSION_V09,
         topology_crc32,
         container_flags,
         total_size: 0,
@@ -994,6 +994,7 @@ pub fn seal_container_sections_with_hash(
         section_table_offset: liminika_core::CONTAINER_HEADER_BYTES as u32,
         section_count: 0,
         header_size: liminika_core::CONTAINER_HEADER_BYTES as u16,
+        section_table_crc32: 0,
         reserved_future: [0; liminika_core::CONTAINER_RESERVED_LEN],
         header_crc32: 0,
     };
@@ -1648,8 +1649,8 @@ mod tests {
             .collect();
 
         let hdr = ContainerHeader {
-            magic: liminika_core::CONTAINER_SIGNATURE,
-            version: liminika_core::CONTAINER_VERSION_V07,
+            signature: liminika_core::CONTAINER_SIGNATURE,
+            version: liminika_core::CONTAINER_VERSION_V09,
             topology_crc32: 0x1234_ABCD,
             container_flags: CONTAINER_FLAG_SNAPSHOT,
             total_size: 0,
@@ -1657,6 +1658,7 @@ mod tests {
             section_table_offset: liminika_core::CONTAINER_HEADER_BYTES as u32,
             section_count: 2,
             header_size: liminika_core::CONTAINER_HEADER_BYTES as u16,
+            section_table_crc32: 0,
             reserved_future: [0; liminika_core::CONTAINER_RESERVED_LEN],
             header_crc32: 0,
         };
@@ -1682,7 +1684,7 @@ mod tests {
             let mut ref_buf = Vec::new();
             ref_buf.extend_from_slice(CONTAINER_HASH_DOMAIN);
             ref_buf.extend_from_slice(&algo.section_kind().to_le_bytes());
-            ref_buf.extend_from_slice(&hdr.magic.to_le_bytes());
+            ref_buf.extend_from_slice(&hdr.signature.to_le_bytes());
             ref_buf.extend_from_slice(&hdr.version.to_le_bytes());
             ref_buf.extend_from_slice(&hdr.topology_crc32.to_le_bytes());
             ref_buf.extend_from_slice(&hdr.container_flags.to_le_bytes());

@@ -1,11 +1,12 @@
-// name: crates/core/src/compose/mod.rs
+// name: crates/core/src/vector_scale.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic non-saturating 16-slot x 64-element signed Q0.7/Q0.15 vector composer
-//! ([`ComposedVector64`], [`compose_signed_slots_16x64`], [`compose_authorized`]).
+//! Domain-agnostic single-vector 64-element signed Q0.7/Q0.15 headroom scaler
+//! ([`ComposedVector64`], [`scale_vector_64_q7`], [`compose_authorized`]).
 //!
-//! Normalizes by `max(W_source, W_active)` via loop-hoisted integer restoring division (`0 fdiv`,
-//! `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under `+avx2,+fma`.
+//! Scales the single adopted lane's 64-element signed vector by `headroom_q7` in one branchless
+//! pass (`0 fdiv`, `0 idiv`, `0 float`, `0 alloc`, `0 unsafe`), auto-vectorizing cleanly under
+//! `+avx2,+fma`.
 //!
 //! # Compile-Time Clearance Enforcement
 //!
@@ -51,20 +52,18 @@ use liminika_kernel::{
 };
 use liminika_liminal::{
     ATOMIC_FRAME_BYTES, Action, Clearance, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, restrict_blocks_egress,
+    POLICY_TAG_LOCAL_ONLY, Q7_SHIFT, Q7_UNIT, restrict_blocks_egress,
 };
 
-use crate::invariants::{ALL_SLOTS_MASK, POD_SIZE_COMPOSED_VECTOR64, SLOT_COUNT, VECTOR_LEN};
-
-mod scalar;
+use crate::invariants::{I32_SIGN_SHIFT, POD_SIZE_COMPOSED_VECTOR64, Q7_SIGNED_MIN_I8, VECTOR_LEN};
 
 /// Dual-precision 192-byte (`#[repr(C, align(64))]`, zero implicit padding) output of
-/// [`compose_signed_slots_16x64`].
+/// [`scale_vector_64_q7`] and [`compose_authorized`].
 ///
-/// Both arrays are derived in one branchless pass from the wide `i32` Q22 accumulator:
+/// Both arrays are derived in one branchless pass from the integer product:
 /// - `q7`: symmetric signed Q0.7 elements in `[-127, 127]`.
 /// - `q15`: sub-LSB signed Q0.15 elements in `[-32512, 32512]` (`256 = 1 Q0.7 LSB`), preventing
-///   quantization-to-zero dead zones under fractional slot weights or bound contractions.
+///   quantization-to-zero dead zones under physical headroom contraction.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComposedVector64 {
@@ -107,80 +106,43 @@ impl Default for ComposedVector64 {
     }
 }
 
-/// Request descriptor for [`compose_signed_slots_16x64`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComposeRequest {
-    /// Per-slot unsigned weight magnitudes (`0..=255`).
-    pub weights_q7: [u8; SLOT_COUNT],
-    /// Number of valid populated slots (`0..=16`).
-    pub slot_count: u8,
-    /// Bitmask of source slots contributing to the baseline denominator `W_source`.
-    pub source_mask: u16,
-    /// Bitmask of positively weighted slots (`+w`).
-    pub pull_mask: u16,
-    /// Bitmask of negatively weighted slots (`-w`; overlaps with `pull_mask` cancel to `0`).
-    pub reject_mask: u16,
-    /// Global Q0.7 contraction scale (`0..=128`; `0` yields zero output).
-    pub global_scale_q7: u8,
+#[inline(always)]
+const fn select_i8(cond: bool, a: i8, b: i8) -> i8 {
+    let mask = 0u8.wrapping_sub(cond as u8);
+    (((a as u8) & mask) | ((b as u8) & !mask)) as i8
 }
 
-#[inline]
-const fn prepare_weights_and_mult(req: &ComposeRequest) -> Option<([i32; SLOT_COUNT], i32)> {
-    let max_slots = SLOT_COUNT as u8;
-    let valid_mask: u16 = if req.slot_count >= max_slots {
-        ALL_SLOTS_MASK
-    } else if req.slot_count == 0 {
-        0
-    } else {
-        (1u16 << req.slot_count) - 1
-    };
-
-    let eff_pull = (req.pull_mask & !req.reject_mask) & valid_mask;
-    let eff_reject = (req.reject_mask & !req.pull_mask) & valid_mask;
-    let active_mask = eff_pull | eff_reject;
-    if active_mask == 0 || req.global_scale_q7 == 0 {
-        return None;
-    }
-
-    let eff_source = req.source_mask & valid_mask;
-    let mut w_source: u32 = 0;
-    let mut w_active: u32 = 0;
-    let mut signed_weights = [0i32; SLOT_COUNT];
-    let mut k = 0usize;
-    while k < SLOT_COUNT {
-        let bit = 1u16 << k;
-        let w = req.weights_q7[k] as u32;
-        let in_source = (eff_source & bit) != 0;
-        let is_pull = (eff_pull & bit) != 0;
-        let is_reject = (eff_reject & bit) != 0;
-        w_source += scalar::select_u32(in_source, w, 0);
-        w_active += scalar::select_u32(is_pull | is_reject, w, 0);
-        let w_i32 = w as i32;
-        signed_weights[k] =
-            scalar::select_i32(is_pull, w_i32, scalar::select_i32(is_reject, -w_i32, 0));
-        k += 1;
-    }
-
-    let denom = scalar::select_u32(w_source >= w_active, w_source, w_active);
-    if denom == 0 {
-        return None;
-    }
-    let mult_q22 = scalar::restoring_div_round_q22(req.global_scale_q7, denom) as i32;
-    Some((signed_weights, mult_q22))
-}
-
-/// Composes up to `16` signed Q0.7 vectors (`16 x 64`) without intermediate `i8` saturation
-/// (`0 alloc`, `0 float`, `0 fdiv`, `0 idiv`, `0 unsafe`).
+/// Branchless single-vector Q0.7/Q0.15 headroom scaler (`0 alloc`, `0 float`, `0 div`, `0 unsafe`).
+///
+/// Clamps asymmetric `i8::MIN` (`-128`) symmetrically to `-127` and caps `scale_q7` at `Q7_UNIT`
+/// (`128`), emitting exact half-ULP symmetric-rounded `q7` and sub-LSB `q15` outputs.
 #[inline]
 #[must_use]
-pub const fn compose_signed_slots_16x64(
-    slots: &[[i8; VECTOR_LEN]; SLOT_COUNT],
-    req: &ComposeRequest,
-) -> ComposedVector64 {
-    let Some((signed_weights, mult_q22)) = prepare_weights_and_mult(req) else {
-        return ComposedVector64::zeroed();
+pub const fn scale_vector_64_q7(vec: &[i8; VECTOR_LEN], scale_q7: u8) -> ComposedVector64 {
+    let mut out = ComposedVector64::zeroed();
+    if scale_q7 == 0 {
+        return out;
+    }
+    let scale = if scale_q7 > Q7_UNIT {
+        Q7_UNIT as i32
+    } else {
+        scale_q7 as i32
     };
-    scalar::compose_signed_slots_16x64_scalar_core(slots, &signed_weights, mult_q22)
+    let round_half = 1i32 << (Q7_SHIFT - 1);
+    let mut elem = 0usize;
+    while elem < VECTOR_LEN {
+        let raw = vec[elem];
+        let q = select_i8(raw == i8::MIN, Q7_SIGNED_MIN_I8, raw) as i32;
+        let prod = q * scale;
+        let sign = prod >> I32_SIGN_SHIFT;
+        let abs_p = (prod ^ sign).wrapping_sub(sign);
+        let mag_q7 = (abs_p + round_half) >> Q7_SHIFT;
+        let rounded_q7 = (mag_q7 ^ sign).wrapping_sub(sign);
+        out.q7[elem] = rounded_q7 as i8;
+        out.q15[elem] = (prod << 1) as i16;
+        elem += 1;
+    }
+    out
 }
 
 #[inline(always)]
@@ -212,16 +174,16 @@ const fn scale_selected_lane_vector(
     if decision.early_calm_return
         || decision.turn_taint_vetoed
         || decision.pulse.is_fault()
-        || !decision.ensemble.policy_report.is_clear()
-        || !decision.ensemble.drop_res.feasible
-        || decision.ensemble.ensemble_k != 1
-        || (decision.ensemble.primary_lane as usize) >= MAX_LANES
-        || decision.ensemble.active_lane_mask != (1u8 << decision.ensemble.primary_lane)
+        || !decision.lane.policy_report.is_clear()
+        || !decision.lane.drop_res.feasible
+        || !decision.lane.is_selected()
+        || (decision.lane.primary_lane as usize) >= MAX_LANES
+        || decision.lane.active_lane_mask != (1u8 << decision.lane.primary_lane)
     {
         return None;
     }
-    let lane_idx = decision.ensemble.primary_lane as usize;
-    Some(scalar::scale_single_vector_64_q7(
+    let lane_idx = decision.lane.primary_lane as usize;
+    Some(scale_vector_64_q7(
         &lane_vectors[lane_idx],
         decision.pulse.headroom_q7,
     ))
@@ -282,50 +244,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composer_layout_symmetry_and_cancellation() {
+    fn vector_scale_layout_symmetry_and_zero_scale() {
         assert_eq!(offset_of!(ComposedVector64, q7), 0);
         assert_eq!(offset_of!(ComposedVector64, q15), 64);
 
-        let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-        for (s, row) in slots.iter_mut().enumerate() {
-            for (e, cell) in row.iter_mut().enumerate() {
-                let raw = ((s as i32) * 17 - (e as i32) * 5 + 31) % 256 - 128;
-                *cell = raw as i8;
-            }
-        }
-        // Extreme i8::MIN (-128) must sanitize symmetrically to -127.
-        slots[0][0] = i8::MIN;
-        slots[1][0] = 127;
-        let sym_req = ComposeRequest {
-            weights_q7: [64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            slot_count: 2,
-            source_mask: 0b11,
-            pull_mask: 0b11,
-            reject_mask: 0,
-            global_scale_q7: 128,
-        };
-        let sym_out = compose_signed_slots_16x64(&slots, &sym_req);
-        assert_eq!(sym_out.q7[0], 0);
-        assert_eq!(sym_out.q15[0], 0);
+        let mut vec = [0i8; VECTOR_LEN];
+        vec[0] = i8::MIN;
+        vec[1] = 127;
+        vec[2] = -64;
+        vec[3] = 64;
+        let full = scale_vector_64_q7(&vec, Q7_UNIT);
+        assert_eq!(full.q7[0], -127);
+        assert_eq!(full.q15[0], -127 * 256);
+        assert_eq!(full.q7[1], 127);
+        assert_eq!(full.q15[1], 127 * 256);
+        assert_eq!(full.q7[2], -64);
+        assert_eq!(full.q7[3], 64);
 
-        let req = ComposeRequest {
-            weights_q7: [40, 35, 25, 28, 12, 0, 18, 9, 50, 11, 0, 7, 19, 23, 5, 3],
-            slot_count: 16,
-            source_mask: 0xFFFF,
-            pull_mask: 0b0011_0101_1010_1111,
-            reject_mask: 0b1100_1010_0101_0000,
-            global_scale_q7: 96,
-        };
-        let out = compose_signed_slots_16x64(&slots, &req);
-        assert!(!out.is_zero());
+        let half = scale_vector_64_q7(&vec, 64);
+        assert_eq!(half.q7[0], -64);
+        assert_eq!(half.q7[1], 64);
+        assert_eq!(half.q7[2], -32);
+        assert_eq!(half.q7[3], 32);
 
-        // Overlapping pull & reject bits cancel identically to zero.
-        let cancel_req = ComposeRequest {
-            pull_mask: 0b0011,
-            reject_mask: 0b0011,
-            ..req
-        };
-        assert!(compose_signed_slots_16x64(&slots, &cancel_req).is_zero());
+        assert!(scale_vector_64_q7(&vec, 0).is_zero());
     }
 
     #[test]
@@ -354,7 +296,7 @@ mod tests {
         };
         let mut state = KernelState::new(4_096, 0);
         let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(0b01, 0b11, 0, 0);
+        input.scope = ScopeFrame::new(0b01, 0b11, 0);
         input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         input.observations[0].confidence_q7 = 100;
         input.observations[0].locality_sig = 0x12_34_56_78;
@@ -371,32 +313,31 @@ mod tests {
         assert_eq!(scaled.q7[0], 16);
         assert_eq!(scaled.q15[0], 16 * 256);
 
-        // 0. Cross-turn replay rejection (A-16): witness bound to epoch 1 fails against epoch 2.
+        // 0. Cross-turn replay rejection: witness bound to epoch 1 fails against epoch 2.
         let next_dec = step_kernel(&topo, &policy, &mut state, &input);
         assert_ne!(next_dec.pulse.epoch_id, clean_dec.pulse.epoch_id);
         assert!(compose_authorized(witness, &next_dec, &lane_vecs).is_none());
 
-        // 1. Unverified or vetoed ensemble policy report -> rejected even at matching epoch.
+        // 1. Unverified or vetoed lane policy report -> rejected even at matching epoch.
         let mut unverified_dec = step_kernel(&topo, &policy, &mut state, &input);
-        unverified_dec.ensemble.policy_report =
-            PolicyEvalReport::unverified_with_tags(PolicyTag::NONE);
+        unverified_dec.lane.policy_report = PolicyEvalReport::unverified_with_tags(PolicyTag::NONE);
         let unv_w = unverified_dec.action_clearance().unwrap();
         assert!(compose_authorized(unv_w, &unverified_dec, &lane_vecs).is_none());
 
         let mut vetoed_dec = step_kernel(&topo, &policy, &mut state, &input);
         let mut veto_clauses = [liminika_liminal::TagClause::disabled(); 8];
         veto_clauses[0] = liminika_liminal::TagClause::TAINTED_EGRESS_TRIAD;
-        vetoed_dec.ensemble.policy_report = liminika_liminal::eval_tag_clauses(
+        vetoed_dec.lane.policy_report = liminika_liminal::eval_tag_clauses(
             PolicyTag::new(liminika_liminal::POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK),
             &veto_clauses,
         );
-        assert!(vetoed_dec.ensemble.policy_report.is_vetoed());
+        assert!(vetoed_dec.lane.policy_report.is_vetoed());
         let veto_w = vetoed_dec.action_clearance().unwrap();
         assert!(compose_authorized(veto_w, &vetoed_dec, &lane_vecs).is_none());
 
         // 2. Infeasible drop result -> rejected at matching epoch.
         let mut infeasible_dec = step_kernel(&topo, &policy, &mut state, &input);
-        infeasible_dec.ensemble.drop_res.feasible = false;
+        infeasible_dec.lane.drop_res.feasible = false;
         let inf_w = infeasible_dec.action_clearance().unwrap();
         assert!(compose_authorized(inf_w, &infeasible_dec, &lane_vecs).is_none());
 
@@ -414,7 +355,7 @@ mod tests {
             .is_none()
         );
 
-        // 4. Symmetric pulse EGRESS_SINK + LOCAL_ONLY taint -> rejected fail-closed (A-02).
+        // 4. Symmetric pulse EGRESS_SINK + LOCAL_ONLY taint -> rejected fail-closed.
         let mut egress_dec = step_kernel(&topo, &policy, &mut state, &input);
         egress_dec.pulse.active_tag_mask |= POLICY_TAG_EGRESS_SINK | POLICY_TAG_LOCAL_ONLY;
         assert!(

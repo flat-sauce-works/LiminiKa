@@ -17,7 +17,7 @@ space composite_hub {
 
     port fact_port {
         slot = 1
-        role = subspace | read_only
+        role = subspace
         restrict = immutable
     }
 
@@ -47,7 +47,7 @@ space composite_hub {
 
     space fact_archive {
         parent_port = fact_port
-        role = subspace | read_only
+        role = subspace
         restrict = immutable
         allow_bypass = true
         sig_hint = 0x20304050

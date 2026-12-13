@@ -346,7 +346,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/zero_alloc.rs",
-                fn_name: "all_14_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
+                fn_name: "all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -768,7 +768,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-17",
         slug: "ffi-c-abi-parity",
-        title: "14-Export C11/C++20 C-ABI (0x0000_0800) Rust Parity & UB Freedom",
+        title: "13-Export C11/C++20 C-ABI (0x0000_0900) Rust Parity & UB Freedom",
         scope: "Lv.3 FFI + C/C++",
         failure_symptom: concat!(
             "C/C++ header layout drifts from Rust ABI, FFI decision diverges from Rust ",
@@ -800,7 +800,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "crates/ffi/tests/ffi_abi_diff.rs",
-                fn_name: "inv17_ffi_c_abi_14_export_differential_and_adversarial_sweep",
+                fn_name: "inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep",
                 allow_ignored: false,
             },
             VerificationAnchor::FuzzTarget {

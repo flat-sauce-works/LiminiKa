@@ -249,7 +249,7 @@ pub enum TensionKind {
     TemporalTimeless = TENSION_KIND_TEMPORAL_TIMELESS,
     /// Indirect mismatch between two `Timeless` abstractions co-projected onto one concrete cut.
     InterTimeless = TENSION_KIND_INTER_TIMELESS,
-    /// Non-veto multi-lane divergence (`ensemble_spread_q7 > 0`).
+    /// Non-veto macro branch divergence (`macro_spread_q7 > 0`).
     BranchDivergence = TENSION_KIND_BRANCH_DIVERGENCE,
     /// Observed temporal age gap or parent-clock drift.
     ClockDrift = TENSION_KIND_CLOCK_DRIFT,

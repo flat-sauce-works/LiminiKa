@@ -31,8 +31,8 @@ pub const fn restrict_blocks_egress(restrict_mask: u8) -> bool {
 /// Compact 1-byte (`#[repr(transparent)]`) policy tag bitset attached to each port.
 ///
 /// Bits `0..4` classify dataflow and mutation hazards (`SECRET`, `UNTRUSTED_IN`, `EGRESS_SINK`,
-/// `DESTRUCTIVE`); bits `4..8` classify protective qualifiers (`APPROVAL_GATE`,
-/// `SANDBOX_ISOLATED`, `PINNED_GUARD`, `LOCAL_ONLY`).
+/// `DESTRUCTIVE`); bits `4, 6, 7` classify protective qualifiers (`APPROVAL_GATE`, `PINNED_GUARD`,
+/// `LOCAL_ONLY`), and bit `5` is reserved.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PolicyTag(u8);

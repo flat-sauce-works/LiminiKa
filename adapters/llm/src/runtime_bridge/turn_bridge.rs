@@ -395,7 +395,7 @@ pub(super) fn build_topology_turn_input(
         if prep.matched_memory_id.is_some() {
             read_mask |= 1u16 << PORT_RESIDUAL;
         }
-        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask, 0);
+        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask);
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: prep.anchor_sig,
             pressure_q15: 0,
@@ -407,7 +407,7 @@ pub(super) fn build_topology_turn_input(
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            reserved: 0,
         };
         k_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig: prep.locality_sig,
@@ -420,7 +420,7 @@ pub(super) fn build_topology_turn_input(
             confidence_q7: obs_conf,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            reserved: 0,
         };
         if flags.reads_secret {
             k_in.observations[PORT_SECRET] = PortObservation {
@@ -434,7 +434,7 @@ pub(super) fn build_topology_turn_input(
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: AgeEpochs::ZERO,
-                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+                reserved: 0,
             };
         }
         if flags.requests_egress {
@@ -449,7 +449,7 @@ pub(super) fn build_topology_turn_input(
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: AgeEpochs::ZERO,
-                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+                reserved: 0,
             };
         }
         if prep.matched_memory_id.is_some() {
@@ -464,7 +464,7 @@ pub(super) fn build_topology_turn_input(
                 confidence_q7: prep.coherence_excess_q7.max(1),
                 obs_flags: 0,
                 age_epochs: AgeEpochs::ZERO,
-                source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+                reserved: 0,
             };
         }
         return k_in;
@@ -480,12 +480,7 @@ pub(super) fn build_topology_turn_input(
     };
     read_mask &= topology.valid_port_mask;
     let focal_mask = (1u16 << input_port) & topology.valid_port_mask;
-    k_in.scope = ScopeFrame::new(
-        focal_mask,
-        read_mask,
-        write_mask & topology.valid_port_mask,
-        0,
-    );
+    k_in.scope = ScopeFrame::new(focal_mask, read_mask, write_mask & topology.valid_port_mask);
 
     if topology.port_count >= 2 {
         k_in.observations[0] = PortObservation {
@@ -499,7 +494,7 @@ pub(super) fn build_topology_turn_input(
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+            reserved: 0,
         };
     }
 
@@ -532,7 +527,7 @@ pub(super) fn build_topology_turn_input(
         confidence_q7: compact_conf,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: liminika_liminal::EpochLow16::ZERO,
+        reserved: 0,
     };
     k_in
 }

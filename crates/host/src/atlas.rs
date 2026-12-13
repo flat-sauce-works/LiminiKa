@@ -17,6 +17,7 @@ use std::sync::Arc;
 use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
     PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SpaceTopology, TopologyError,
+    ValidatedTopology, ValidatedTopologyRef,
 };
 use liminika_liminal::{
     BoundaryPulse, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, Commit, Lacuna, MAX_POLICY_CLAUSES,
@@ -369,7 +370,7 @@ pub struct TopologyAtlas {
     dfs_order: Box<[SpaceId]>,
     names: Box<[String]>,
     locators: Box<[PageLocator]>,
-    topology_templates: Box<[SpaceTopology]>,
+    topology_templates: Box<[ValidatedTopology]>,
     topology_indices: Box<[u16]>,
 }
 
@@ -393,17 +394,22 @@ impl TopologyAtlas {
         }
 
         let mut topo_crcs = Vec::with_capacity(n);
+        let mut validated_topos = Vec::with_capacity(n);
         let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree: Vec<usize> = vec![0; n];
 
         for (idx, sp) in blueprint.spaces.iter().enumerate() {
-            if let Err(error) = sp.topology.validate() {
-                return Err(AtlasError::InvalidTopology {
-                    space_index: idx,
-                    error,
-                });
-            }
+            let vtopo = match ValidatedTopology::try_new(sp.topology) {
+                Ok(v) => v,
+                Err(error) => {
+                    return Err(AtlasError::InvalidTopology {
+                        space_index: idx,
+                        error,
+                    });
+                }
+            };
+            validated_topos.push(vtopo);
             if !sp.resonance.is_valid()
                 || sp.bound_specs.iter().any(|b| !b.is_valid())
                 || sp.topology.is_timeless_domain() != (sp.temporal_kind == TemporalKind::Timeless)
@@ -693,7 +699,7 @@ impl TopologyAtlas {
         let mut nodes = Vec::with_capacity(n);
         let mut names = Vec::with_capacity(n);
         let mut locators = Vec::with_capacity(n);
-        let mut topology_templates: Vec<SpaceTopology> = Vec::new();
+        let mut topology_templates: Vec<ValidatedTopology> = Vec::new();
         let mut topology_indices: Vec<u16> = Vec::with_capacity(n);
         let mut crc_buckets: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
 
@@ -702,13 +708,13 @@ impl TopologyAtlas {
             let bucket = crc_buckets.entry(topo_crc).or_default();
             let tmpl_idx = if let Some(&existing) = bucket
                 .iter()
-                .find(|&&ti| topology_templates[usize::from(ti)] == sp.topology)
+                .find(|&&ti| *topology_templates[usize::from(ti)].inner() == sp.topology)
             {
                 existing
             } else {
                 let next_idx = u16::try_from(topology_templates.len())
                     .map_err(|_| AtlasError::TopologyTemplateOverflow)?;
-                topology_templates.push(sp.topology);
+                topology_templates.push(validated_topos[idx]);
                 bucket.push(next_idx);
                 next_idx
             };
@@ -969,7 +975,27 @@ impl TopologyAtlas {
     #[must_use]
     pub fn topology(&self, id: SpaceId) -> Option<&SpaceTopology> {
         let &tmpl_idx = self.topology_indices.get(id.index())?;
-        self.topology_templates.get(usize::from(tmpl_idx))
+        self.topology_templates
+            .get(usize::from(tmpl_idx))
+            .map(ValidatedTopology::inner)
+    }
+
+    /// Borrows the deduplicated pre-validated [`ValidatedTopologyRef`] proof assigned to `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn validated_topology(&self, id: SpaceId) -> Option<ValidatedTopologyRef<'_>> {
+        let &tmpl_idx = self.topology_indices.get(id.index())?;
+        self.topology_templates
+            .get(usize::from(tmpl_idx))
+            .map(ValidatedTopology::as_ref)
+    }
+
+    /// Returns a copy of the pre-validated [`ValidatedTopology`] proof assigned to `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn validated_topology_owned(&self, id: SpaceId) -> Option<ValidatedTopology> {
+        let &tmpl_idx = self.topology_indices.get(id.index())?;
+        self.topology_templates.get(usize::from(tmpl_idx)).copied()
     }
 
     /// Returns the number of unique deduplicated [`SpaceTopology`] templates held by this atlas.

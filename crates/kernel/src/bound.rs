@@ -18,9 +18,9 @@ use core::mem::size_of;
 use liminika_liminal::{Q7_UNIT, Q15_UNIT};
 
 use crate::invariants::{
-    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, BUDGET_FLAG_EXHAUSTED,
-    EMA_SHIFT_MAX, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET,
-    Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
+    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, EMA_SHIFT_MAX,
+    POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT,
+    RESOURCE_BOUND_RESERVED_LEN, STEP_BUDGET_RESERVED_LEN,
 };
 
 // ===================================================================
@@ -88,17 +88,15 @@ impl PhysicalBoundSpec {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceBound {
-    /// Integer EMA baseline of observed load in Q0.15 (`0..=32768`).
+    /// Integer EMA baseline of observed load in Q0.15 (`0..=32768`, offset `0`).
     pub baseline_q15: u16,
-    /// Current physical headroom in Q0.7 (`0..=128`; `128` = full capacity, `0` = exhausted).
+    /// Current physical headroom in Q0.7 (`0..=128`; `128` = full capacity, `0` = exhausted, offset `2`).
     pub headroom_q7: u8,
-    /// Current scarcity/deficit magnitude in Q0.7 (`0..=128`).
+    /// Current scarcity/deficit magnitude in Q0.7 (`0..=128`, offset `3`).
     pub deficit_q7: u8,
-    /// Consecutive turns breaching the upper ceiling (`0..=255`).
-    pub breach_streak: u8,
-    /// Bitwise OR of `BOUND_FLAG_*` status bits.
+    /// Bitwise OR of `BOUND_FLAG_*` status bits (offset `4`).
     pub status_flags: u8,
-    /// Explicit zero-initialized reserved bytes.
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `5..8`).
     pub reserved: [u8; RESOURCE_BOUND_RESERVED_LEN],
 }
 
@@ -123,7 +121,6 @@ impl ResourceBound {
             baseline_q15: clamped,
             headroom_q7: Q7_UNIT,
             deficit_q7: 0,
-            breach_streak: 0,
             status_flags: 0,
             reserved: [0; RESOURCE_BOUND_RESERVED_LEN],
         }
@@ -136,12 +133,12 @@ impl ResourceBound {
     #[must_use]
     pub const fn is_valid(self) -> bool {
         let fault_ok = (self.status_flags & BOUND_FLAG_FAULT) == 0 || self.headroom_q7 == 0;
+        let [r0, r1, r2] = self.reserved;
         (self.baseline_q15 <= Q15_UNIT)
             & (self.headroom_q7 <= Q7_UNIT)
             & (self.deficit_q7 <= Q7_UNIT)
             & ((self.status_flags & !BOUND_KNOWN_FLAGS) == 0)
-            & (self.reserved[0] == 0)
-            & (self.reserved[1] == 0)
+            & ((r0 | r1 | r2) == 0)
             & fault_ok
     }
 
@@ -182,7 +179,6 @@ impl ResourceBound {
             let drop = if raw_drop == 0 { 1 } else { raw_drop };
             self.headroom_q7 = self.headroom_q7.saturating_sub(drop);
             self.deficit_q7 = 0;
-            self.breach_streak = self.breach_streak.saturating_add(1);
             self.status_flags |= BOUND_FLAG_WALL;
         } else if sample < spec.floor_q15 {
             let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
@@ -200,7 +196,6 @@ impl ResourceBound {
             } else {
                 next_def
             };
-            self.breach_streak = 0;
             self.status_flags |= BOUND_FLAG_FLOOR;
         } else {
             let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
@@ -210,7 +205,6 @@ impl ResourceBound {
                 recovered
             };
             self.deficit_q7 = self.deficit_q7.saturating_sub(spec.recovery_q7);
-            self.breach_streak = 0;
         }
     }
 
@@ -272,10 +266,8 @@ pub struct StepBudget {
     pub limit: u8,
     /// Discrete units consumed so far in this chain (`0..=limit`).
     pub used: u8,
-    /// Bitwise OR of `BUDGET_FLAG_*` indicators.
-    pub status_flags: u8,
-    /// Explicit zero-initialized reserved byte.
-    pub reserved: u8,
+    /// Explicit zero-initialized reserved bytes (must be zero).
+    pub reserved: [u8; STEP_BUDGET_RESERVED_LEN],
 }
 
 impl StepBudget {
@@ -286,8 +278,7 @@ impl StepBudget {
         Self {
             limit,
             used: 0,
-            status_flags: if limit == 0 { BUDGET_FLAG_EXHAUSTED } else { 0 },
-            reserved: 0,
+            reserved: [0; STEP_BUDGET_RESERVED_LEN],
         }
     }
 
@@ -296,13 +287,9 @@ impl StepBudget {
     #[must_use]
     pub const fn try_consume(&mut self) -> bool {
         if self.used >= self.limit {
-            self.status_flags |= BUDGET_FLAG_EXHAUSTED;
             return false;
         }
         self.used += 1;
-        if self.used >= self.limit {
-            self.status_flags |= BUDGET_FLAG_EXHAUSTED;
-        }
         true
     }
 
@@ -324,11 +311,6 @@ impl StepBudget {
     #[inline(always)]
     pub const fn reset(&mut self) {
         self.used = 0;
-        self.status_flags = if self.limit == 0 {
-            BUDGET_FLAG_EXHAUSTED
-        } else {
-            0
-        };
     }
 }
 
