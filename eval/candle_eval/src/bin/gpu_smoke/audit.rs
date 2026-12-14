@@ -683,7 +683,7 @@ pub fn run_simhash_16slot_audit(
             }
         }
         println!(
-            "  {label}: deposited={}/8 (trace={}, horizon={}) | calm_bypass={}/4 \
+            "  {label}: deposited={}/8 (trace={}, horizon={}) | nominal_bypass={}/4 \
              calm_FP={}/4 | recall_ok={}/{} recall_wrong={}/{}",
             deposited_slots.len(),
             active_after_dep,

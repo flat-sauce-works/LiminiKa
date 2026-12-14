@@ -21,7 +21,7 @@ use liminika_liminal::{
 
 use crate::bridge::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
-    PORT_USER_INPUT, build_default_llm_topology,
+    PORT_USER_INPUT, build_confined_llm_topology,
 };
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::{
@@ -279,7 +279,7 @@ impl GroundedCorpus {
             return None;
         }
         let simhash = SimHashEncoder::from_projection(dim, &prebake.simhash_projection)?;
-        let topology = build_default_llm_topology();
+        let topology = build_confined_llm_topology();
         if topology.validate().is_err() {
             return None;
         }

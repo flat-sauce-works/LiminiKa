@@ -852,18 +852,27 @@ pub const MAX_DECLASSIFY_CALLS: usize = 5;
 pub const MIN_CONFINEMENT_COMMENT_BODY_CHARS: usize = 12;
 
 /// Trait names prohibited inside `#[derive(...)]` on any `Confined*` type or entry in
-/// [`CONFINED_SECRET_TYPE_NAMES`] (prevents raw debug dumping, short-circuit equality timing
-/// side-channels, and accidental hash-key leakage).
-pub const CONFINED_FORBIDDEN_DERIVES: &[&str] = &["Debug", "PartialEq", "Eq", "Hash"];
+/// [`CONFINED_SECRET_TYPE_NAMES`] (prevents raw debug dumping, serialization, short-circuit
+/// equality timing side-channels, and accidental hash-key leakage).
+pub const CONFINED_FORBIDDEN_DERIVES: &[&str] =
+    &["Debug", "Display", "Serialize", "PartialEq", "Eq", "Hash"];
 
 /// Explicitly registered secret-bearing type identifiers subject to [`CONFINED_FORBIDDEN_DERIVES`]
 /// alongside every `Confined*`-prefixed struct or enum.
 pub const CONFINED_SECRET_TYPE_NAMES: &[&str] = &[
     "ConfinedText",
     "ConfinedWireBody",
+    "ConfinedTurnResult",
     "BoundaryTextItem",
     "LoopbackConfinedRequest",
     "SigningKeyPair",
+    "ShortTextEntry",
+    "LlmTurnInput",
+    "SidecarTurnInput",
+    "OverlayTransientState",
+    "OverlayPool",
+    "UpwardInterpreter",
+    "StreamArbiter",
 ];
 
 /// Raw heap string/path/byte-buffer type names forbidden inside `forbid_raw_string` security
@@ -909,12 +918,12 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "crates/host/src/path_policy.rs",
         enum_name: "PathGuardError",
-        forbid_raw_string: false,
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/state_store.rs",
         enum_name: "StateStoreError",
-        forbid_raw_string: false,
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/atlas.rs",
@@ -939,6 +948,11 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "crates/host/src/overlay.rs",
         enum_name: "OverlayError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "crates/store/src/fs_io.rs",
+        enum_name: "LocalFileIoError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {

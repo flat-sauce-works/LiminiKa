@@ -23,8 +23,9 @@ use liminika_host::{
     DomainStepRequest, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES,
     HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager,
     PagerError, PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-    SpaceStateStore, StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec,
-    compute_topology_crc32, validate_archive_relative_path,
+    SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
+    StaticTelemetrySource, TelemetryScope, TopologyAtlas, WallClockSec, compute_topology_crc32,
+    validate_archive_relative_path,
 };
 use liminika_kernel::{
     ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, KernelState,
@@ -108,17 +109,26 @@ impl SpaceStateStore for MemoryStateStore {
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         let Some(state) = self.entries.borrow().get(rel_path).cloned() else {
             return Ok(None);
         };
-        if state.meta.topology_crc32 != expected_topology_crc32 {
-            return Err(StateStoreError::VerificationFailed(format!(
-                "topology_crc32 mismatch: expected 0x{expected_topology_crc32:08X}, found 0x{:08X}",
-                state.meta.topology_crc32
-            )));
+        if state.meta.topology_crc32 != expect.topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if state.meta.space_binding_crc32 != expect.space_binding_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch,
+            ));
+        }
+        if !expect.is_local_only && state.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
+            ));
         }
         Ok(Some(state))
     }
@@ -585,11 +595,11 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         atlas_with_local.public_base_crc32()
     );
     assert_ne!(
-        atlas_base.active_map_crc32(),
-        atlas_with_local.active_map_crc32()
+        atlas_base.map_crc32(TelemetryScope::LocalInclusive),
+        atlas_with_local.map_crc32(TelemetryScope::LocalInclusive)
     );
 
-    let mmd = atlas_with_local.render_mermaid(None);
+    let mmd = atlas_with_local.render_mermaid(None, TelemetryScope::LocalInclusive);
     assert!(mmd.starts_with("flowchart TD\n"));
     assert!(mmd.contains("local_vault [LocalOnly, Dormant]"));
     assert!(mmd.contains("S0 -->|\"p2"));
@@ -643,7 +653,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
-                is_local_only: false,
+                is_local_only: true,
                 locality_sig_hint: 0,
                 domain_tag: 0,
                 topology: secret_child,
@@ -672,10 +682,12 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     let dummy_state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: 0,
             logical_epoch_id: LogicalEpoch::ZERO,
             last_active_unix_sec: WallClockSec::new(100),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: compute_topology_crc32(&pub_child_topo),
+            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -1085,10 +1097,12 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     let mut disabled_state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: 0,
             logical_epoch_id: LogicalEpoch::MAX,
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -1134,7 +1148,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         fn load_state(
             &self,
             _rel_path: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             Ok(None)
         }
@@ -1144,7 +1158,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             _rel_path: &str,
             _state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
-            Err(StateStoreError::Io("simulated disk full".to_string()))
+            Err(StateStoreError::Io(std::io::ErrorKind::StorageFull))
         }
     }
 
@@ -1266,7 +1280,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         fn load_state(
             &self,
             rel_path: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             Ok(self.0.borrow().get(rel_path).cloned())
         }
@@ -1297,12 +1311,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             slot: ExecutorSlotId,
         ) -> Result<(), SlotHookError> {
             if self.fail_slot == Some(slot) {
-                return Err(SlotHookError::new(
-                    self.fail_kind,
-                    space_id,
-                    slot,
-                    "simulated slot activation failure",
-                ));
+                return Err(SlotHookError::new(self.fail_kind, space_id, slot, None));
             }
             self.activated.push(slot);
             Ok(())
@@ -1508,7 +1517,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                     SlotHookErrorKind::Corrupted,
                     space_id,
                     slot,
-                    "child payload corrupted",
+                    None,
                 ));
             }
             Ok(())
@@ -1662,7 +1671,7 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
     };
 
     let atlas = TopologyAtlas::from_blueprint(&bp).expect("atlas");
-    let mmd = atlas.render_mermaid(None);
+    let mmd = atlas.render_mermaid(None, TelemetryScope::LocalInclusive);
     let lines: Vec<&str> = mmd.lines().collect();
     // Exact line count: header + 2 nodes + 1 edge (embedded \n/\r must never split lines).
     assert_eq!(lines.len(), 4, "unexpected Mermaid lines:\n{mmd}");
@@ -1885,11 +1894,11 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         fn load_state(
             &self,
             state_rel: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             if state_rel == self.fail_rel {
                 return Err(StateStoreError::VerificationFailed(
-                    "simulated corrupt .lmnkl".to_string(),
+                    StateVerificationFailure::ContainerCorrupted,
                 ));
             }
             Ok(None)

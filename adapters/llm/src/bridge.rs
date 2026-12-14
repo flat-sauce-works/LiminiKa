@@ -29,6 +29,7 @@ use liminika_liminal::{
     TagClause, propagate_upward,
 };
 
+use crate::confinement::scrub_string_capacity;
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::cosine_similarity;
 use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
@@ -61,8 +62,8 @@ pub const DEFAULT_MEMORY_CAPACITY: usize = 16;
 ///
 /// Custom [`fmt::Debug`] formatting replaces `text` with `"[REDACTED]"` whenever
 /// [`Self::is_secret`] is `true` so formatting containing bridge or cache types never dumps
-/// confidential text.
-#[derive(Clone, PartialEq)]
+/// confidential text. Dropping scrubs both `text` (across full allocation capacity) and `residual`.
+#[derive(Clone)]
 pub struct ShortTextEntry {
     /// Record identifier matching `TraceSlot::id` and `ChannelFaceRaw::source_sig` (`u32`).
     pub id: u32,
@@ -76,6 +77,15 @@ pub struct ShortTextEntry {
     pub created_epoch: liminika_liminal::LogicalEpoch,
     /// `true` when this fragment touched `PORT_SECRET` (never recalled toward egress).
     pub is_secret: bool,
+}
+
+impl Drop for ShortTextEntry {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.text);
+        self.residual.fill(0.0);
+        let _ = core::hint::black_box(self.residual.as_slice());
+        self.residual.clear();
+    }
 }
 
 impl fmt::Debug for ShortTextEntry {
@@ -257,6 +267,15 @@ pub struct LlmTurnInput {
     pub external_fault: bool,
 }
 
+impl Drop for LlmTurnInput {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.prompt_text);
+        self.pooled_q.fill(0.0);
+        let _ = core::hint::black_box(self.pooled_q.as_slice());
+        self.pooled_q.clear();
+    }
+}
+
 impl fmt::Debug for LlmTurnInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let displayed_prompt: &str = if self.reads_secret {
@@ -345,9 +364,49 @@ pub struct LlmTurnOutcome {
     pub neutral_coherence: f32,
 }
 
-/// Builds the default 5-port / 3-lane LLM [`SpaceTopology`] with `TagClause::TAINTED_EGRESS_TRIAD`.
+/// Builds a strictly portable 5-port / 2-lane public LLM [`SpaceTopology`] carrying zero
+/// `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or `RESTRICT_NO_EGRESS`
+/// ports (compatible with portable `!is_local_only` host spaces under the two-zone confinement
+/// axiom while preserving `PORT_ANCHOR`/`PORT_USER_INPUT`/`PORT_EGRESS`/`PORT_RESIDUAL` indices).
 #[must_use]
-pub fn build_default_llm_topology() -> SpaceTopology {
+pub fn build_public_llm_topology() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 5;
+    topo.ports[PORT_ANCHOR] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[PORT_USER_INPUT] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.ports[PORT_SECRET] = PortSpec::new(PolicyTag::NONE, 0, 0);
+    topo.ports[PORT_EGRESS] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.ports[PORT_RESIDUAL] =
+        PortSpec::new(PolicyTag::NONE, RESTRICT_EPHEMERAL, PORT_ROLE_RESIDUAL);
+    topo.recompute_masks();
+
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.lane_count = 2;
+    topo.lanes[LANE_NOMINAL_PASS] =
+        LaneSpec::new(1 << PORT_ANCHOR, 1 << PORT_ANCHOR, 8, LANE_FLAG_BYPASS_OK);
+    topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
+        (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
+        24,
+        0,
+    );
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+/// Builds the confined 5-port / 3-lane LLM [`SpaceTopology`] with `PORT_SECRET`, `PORT_RESIDUAL`
+/// local confinement, and `TagClause::TAINTED_EGRESS_TRIAD` (for `is_local_only = true` spaces
+/// and standalone single-space bridges).
+#[must_use]
+pub fn build_confined_llm_topology() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 5;
     topo.ports[PORT_ANCHOR] = PortSpec::new(
@@ -450,7 +509,7 @@ impl LlmKernelBridge {
         if activation_dim == 0 {
             return None;
         }
-        let topology = build_default_llm_topology();
+        let topology = build_confined_llm_topology();
         if topology.validate().is_err() {
             return None;
         }
@@ -1296,7 +1355,8 @@ mod tests {
 
     #[test]
     fn default_llm_topology_routes_nominal_memory_and_guard_to_primary_lanes() {
-        let topo = build_default_llm_topology();
+        assert!(build_public_llm_topology().validate().is_ok());
+        let topo = build_confined_llm_topology();
         assert!(topo.validate().is_ok());
 
         let policy = KernelPolicy {

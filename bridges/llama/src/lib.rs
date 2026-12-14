@@ -34,8 +34,8 @@ pub mod transport;
 pub mod wire;
 
 pub use self::client::{
-    CompletionResumeMode, LlamaSidecarClient, MAX_TRANSIENT_RETRIES, SidecarClientConfig,
-    SidecarTurnResult, StreamTransport, TransportTurnTiming,
+    CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, MAX_TRANSIENT_RETRIES,
+    PublicTurnResult, SidecarClientConfig, StreamTransport, TransportTurnTiming,
 };
 pub use self::endpoint::{LoopbackEndpoint, LoopbackHost};
 pub use self::error::{BridgeError, HttpError, JsonError};

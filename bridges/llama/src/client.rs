@@ -9,11 +9,13 @@
 //! - Bounded closed-loop streaming control with [`crate::stream_arbiter::StreamArbiter`] and
 //!   `EventSink` integration.
 
-use core::hint::black_box;
+use core::fmt;
 
 use liminika_host::{AxisId, AxisReading};
 use liminika_liminal::{Lacuna, LogicalEpoch, TensionKind};
-use liminika_llm::confinement::{PackScope, PublicText};
+use liminika_llm::confinement::{
+    ConfinedText, PackScope, PublicText, REDACTED_LABEL, scrub_string_capacity,
+};
 use liminika_llm::diagnostics::{
     DiagnosticEventCode, EventSink, LatencyPressureConfig, LatencyPressureFilter,
     LatencyPressureSample, SanitizedEvent,
@@ -75,10 +77,11 @@ pub trait StreamTransport {
     ) -> Result<u16, BridgeError>;
 }
 
-/// Outcome returned by [`LlamaSidecarClient`] after completing a public or confined turn.
+/// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
+/// (`run_public_turn` or `run_public_arbitrated_turn`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidecarTurnResult {
-    /// Final accumulated response text from the completing attempt.
+pub struct PublicTurnResult {
+    /// Final accumulated public response text from the completing attempt.
     pub text: String,
     /// Number of HTTP attempts executed (including transient retries and stream-arbiter rewinds).
     pub attempts: u8,
@@ -90,6 +93,81 @@ pub struct SidecarTurnResult {
     pub kv_tainted_by_confined: bool,
     /// `true` when `cache_prompt: false` was enforced on the outgoing request.
     pub cache_prompt_forced_off: bool,
+}
+
+/// Move-only outcome returned by [`LlamaSidecarClient::run_confined_turn`].
+///
+/// Seals the response payload inside [`ConfinedText`] (`0` `Clone`, `0` `PartialEq`/`Eq`/`Hash`,
+/// constant `"[REDACTED]"` `Debug`/`Display`) so confined model responses cannot accidentally flow
+/// into public result handlers, logs, or equality checks:
+///
+/// ```compile_fail,E0308
+/// use liminika_bridge_llama::client::{ConfinedTurnResult, PublicTurnResult};
+///
+/// fn publish(_res: PublicTurnResult) {}
+/// fn reject_confined(res: ConfinedTurnResult) {
+///     publish(res);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use liminika_bridge_llama::client::ConfinedTurnResult;
+///
+/// fn assert_clone<T: Clone>() {}
+/// fn reject_clone() {
+///     assert_clone::<ConfinedTurnResult>();
+/// }
+/// ```
+pub struct ConfinedTurnResult {
+    text: ConfinedText,
+    /// Number of HTTP attempts executed (including transient retries).
+    pub attempts: u8,
+    /// Number of stream-arbiter rewinds performed (`0` for non-arbitrated confined turns).
+    pub rewinds_performed: u8,
+    /// Latest confined-partition normalized latency pressure sample.
+    pub latency_sample: LatencyPressureSample,
+    /// Current state of the KV cache taint latch after this turn.
+    pub kv_tainted_by_confined: bool,
+    /// Always `true` (`cache_prompt: false` is locked at the type level for confined turns).
+    pub cache_prompt_forced_off: bool,
+}
+
+impl ConfinedTurnResult {
+    /// Borrows the sealed [`ConfinedText`] response payload.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &ConfinedText {
+        &self.text
+    }
+
+    /// Consumes this turn result and returns the sealed [`ConfinedText`] response payload.
+    #[inline]
+    #[must_use]
+    pub fn into_text(self) -> ConfinedText {
+        self.text
+    }
+}
+
+impl fmt::Debug for ConfinedTurnResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ConfinedTurnResult {{ text: {:?}, attempts: {}, rewinds_performed: {}, \
+             latency_sample: {:?}, kv_tainted_by_confined: {}, cache_prompt_forced_off: {} }}",
+            REDACTED_LABEL,
+            self.attempts,
+            self.rewinds_performed,
+            self.latency_sample,
+            self.kv_tainted_by_confined,
+            self.cache_prompt_forced_off,
+        )
+    }
+}
+
+impl fmt::Display for ConfinedTurnResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
 }
 
 /// Configuration for [`LlamaSidecarClient`].
@@ -213,7 +291,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         request: &PublicCompletionRequest,
         sink: &mut S,
-    ) -> Result<SidecarTurnResult, BridgeError> {
+    ) -> Result<PublicTurnResult, BridgeError> {
         let force_no_cache = self.kv_tainted_by_confined;
         let body = request.encode_json_body(force_no_cache)?;
         let (text, attempts, timing) = self.execute_with_bounded_retry(
@@ -231,7 +309,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             PackScope::PublicOnly,
             sink,
         );
-        Ok(SidecarTurnResult {
+        Ok(PublicTurnResult {
             text,
             attempts,
             rewinds_performed: 0,
@@ -256,7 +334,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         &mut self,
         request: &LoopbackConfinedRequest,
         sink: &mut S,
-    ) -> Result<SidecarTurnResult, BridgeError> {
+    ) -> Result<ConfinedTurnResult, BridgeError> {
         if request.dialect == InferenceDialect::OpenAiChatCompletions
             && !request.allow_unverified_openai_dialect
         {
@@ -326,8 +404,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             PackScope::LocalInclusive,
             sink,
         );
-        Ok(SidecarTurnResult {
-            text,
+        Ok(ConfinedTurnResult {
+            text: ConfinedText::new(text),
             attempts,
             rewinds_performed: 0,
             latency_sample: sample,
@@ -348,7 +426,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         arbiter: &mut StreamArbiter,
         token_counter: F,
         sink: &mut S,
-    ) -> Result<SidecarTurnResult, BridgeError>
+    ) -> Result<PublicTurnResult, BridgeError>
     where
         F: Fn(&str) -> usize,
         S: EventSink,
@@ -457,7 +535,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 continue;
             }
 
-            return Ok(SidecarTurnResult {
+            return Ok(PublicTurnResult {
                 text: accumulated,
                 attempts: total_attempts,
                 rewinds_performed,
@@ -669,9 +747,7 @@ impl PartialTextGuard {
 impl Drop for PartialTextGuard {
     fn drop(&mut self) {
         if self.1 {
-            let mut bytes = core::mem::take(&mut self.0).into_bytes();
-            bytes.fill(0);
-            let _ = black_box(bytes.as_slice());
+            scrub_string_capacity(&mut self.0);
         }
     }
 }

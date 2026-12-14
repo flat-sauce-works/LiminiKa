@@ -40,7 +40,7 @@ use liminika_llm::{
     LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
     PrebakeFingerprint, RademacherSimHash, RopeGeometry, RopeLayout, RuntimeBridgeError,
     SidecarTurnInput, SigMatchPolicy, SimHashMode, SlotMatchConfig, bake_from_probes,
-    build_default_llm_topology, sidecar_text_locality_sig,
+    build_confined_llm_topology, build_public_llm_topology, sidecar_text_locality_sig,
 };
 use liminika_store::{default_host_bounds, default_host_residual};
 
@@ -369,7 +369,7 @@ fn multi_space_lru_paging_preserves_exact_accuracy_zero_vram_and_fingerprint_gua
         })
         .expect("initial step on leaf 5");
     assert_eq!(init_step.gpu_vram_delta_bytes, 0);
-    assert!(init_step.contour.calm_bypass);
+    assert!(init_step.contour.nominal_bypass);
     assert!(init_step.steered.is_none());
     assert!(runtime.llm_cache().is_resident(target_slot));
 
@@ -1429,7 +1429,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     // Space 0: `.lmnkc`-backed temporal space (uses default 5-port LLM topology + timeless cross-link).
     // Space 1: `.lmnkc`-free sidecar temporal space (`executor_slot: None`, emits contour only).
     // Space 2: passive `Timeless` anchor consulted on demand when Space 0 hits a problem trigger.
-    let mut steering_topo = build_default_llm_topology();
+    let mut steering_topo = build_public_llm_topology();
     steering_topo.port_count = 6;
     steering_topo.ports[5] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
     steering_topo.recompute_masks();
@@ -1655,8 +1655,8 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
         locality_sig: 0x1122_3344,
         pressure_q15: 0,
         lacuna_code: LACUNA_CODE_EXTERIOR,
-        policy_tag: liminika_liminal::POLICY_TAG_LOCAL_ONLY,
-        restrict_mask: liminika_liminal::RESTRICT_LOCAL_ONLY | liminika_liminal::RESTRICT_EPHEMERAL,
+        policy_tag: 0,
+        restrict_mask: liminika_liminal::RESTRICT_EPHEMERAL,
         conflict_q7: 0,
         deficit_q7: 0,
         confidence_q7: 80,
@@ -1695,7 +1695,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert!(
         runtime
             .domain_runtime()
-            .resident_state(SpaceId(0))
+            .resident_state(SpaceId(0), liminika_host::TelemetryScope::LocalInclusive)
             .unwrap()
             .trace_bank
             .active_count()
@@ -1775,7 +1775,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             is_local_only: false,
             locality_sig_hint: 0x1122_3344,
             domain_tag: 0,
-            topology: build_default_llm_topology(),
+            topology: build_public_llm_topology(),
             bound_specs: default_host_bounds(),
             residual: default_host_residual(),
             page_locator: PageLocator {
@@ -1869,7 +1869,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
     );
     let trace_count = runtime
         .domain_runtime()
-        .resident_state(SpaceId(0))
+        .resident_state(SpaceId(0), liminika_host::TelemetryScope::LocalInclusive)
         .unwrap()
         .trace_bank
         .active_count();
@@ -1954,7 +1954,10 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
             far_future,
         )
         .expect("post-evap turn");
-    let final_state = runtime.domain_runtime().resident_state(SpaceId(0)).unwrap();
+    let final_state = runtime
+        .domain_runtime()
+        .resident_state(SpaceId(0), liminika_host::TelemetryScope::LocalInclusive)
+        .unwrap();
     assert_eq!(final_state.trace_bank.active_count(), 0);
     assert_eq!(final_state.pending_map.len(), 0);
     assert_eq!(
@@ -2033,7 +2036,7 @@ fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantin
             is_local_only: false,
             locality_sig_hint: 0x1122_3344,
             domain_tag: 0,
-            topology: build_default_llm_topology(),
+            topology: build_public_llm_topology(),
             bound_specs: default_host_bounds(),
             residual: default_host_residual(),
             page_locator: PageLocator {
@@ -2242,7 +2245,7 @@ fn failed_step_on_resident_space_preserves_existing_short_text_memory() {
                 is_local_only: false,
                 locality_sig_hint: 0x1122_3344,
                 domain_tag: 0,
-                topology: build_default_llm_topology(),
+                topology: build_public_llm_topology(),
                 bound_specs: default_host_bounds(),
                 residual: default_host_residual(),
                 page_locator: PageLocator {
@@ -2424,10 +2427,10 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             parent_port: 0,
             role_flags: 0,
             temporal_kind: TemporalKind::Temporal,
-            is_local_only: false,
+            is_local_only: true,
             locality_sig_hint: 0,
             domain_tag: 0,
-            topology: build_default_llm_topology(),
+            topology: build_confined_llm_topology(),
             bound_specs: default_host_bounds(),
             residual: default_host_residual(),
             page_locator: PageLocator {
@@ -2535,7 +2538,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
             parent_port: 0,
             role_flags: 0,
             temporal_kind: TemporalKind::Temporal,
-            is_local_only: false,
+            is_local_only: true,
             locality_sig_hint: 0,
             domain_tag: 0,
             topology: compact_topo,
@@ -3100,10 +3103,10 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
         parent_port: 0,
         role_flags: 0,
         temporal_kind: TemporalKind::Temporal,
-        is_local_only: false,
+        is_local_only: true,
         locality_sig_hint: 0,
         domain_tag: 0,
-        topology: build_default_llm_topology(),
+        topology: build_confined_llm_topology(),
         bound_specs: default_host_bounds(),
         residual: default_host_residual(),
         page_locator: PageLocator {
@@ -3190,14 +3193,23 @@ fn preview_surviving_banks_and_recall_taint_stay_intact_when_pager_is_cold_and_s
             None,
         )
         .expect("step space 1");
-    assert!(paged.domain_runtime().resident_state(SpaceId(0)).is_none());
+    assert!(
+        paged
+            .domain_runtime()
+            .resident_state(SpaceId(0), liminika_host::TelemetryScope::LocalInclusive)
+            .is_none()
+    );
     assert!(paged.llm_cache().is_resident(ExecutorSlotId(0)));
 
     // 1. preview_surviving_banks MUST fall back to persisted state instead of returning None!
     assert!(
         paged
             .domain_runtime()
-            .preview_surviving_banks(SpaceId(0), origin.saturating_add_sec(2))
+            .preview_surviving_banks(
+                SpaceId(0),
+                origin.saturating_add_sec(2),
+                liminika_host::TelemetryScope::LocalInclusive,
+            )
             .is_some(),
         "preview_surviving_banks must consult persisted state when space is cold in PageManager"
     );
@@ -3269,7 +3281,8 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     assert!(dbg_str.contains("[REDACTED]"));
 
     let make_blueprint = |include_slot_on_space0: bool| -> AtlasBlueprint {
-        let topo = build_default_llm_topology();
+        let pub_topo = build_public_llm_topology();
+        let conf_topo = build_confined_llm_topology();
         let bounds = default_host_bounds();
         let residual = default_host_residual();
         AtlasBlueprint {
@@ -3291,7 +3304,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
                     is_local_only: i == 3,
                     locality_sig_hint: 0x1000_0001 + i,
                     domain_tag: (i + 1) as u16,
-                    topology: topo,
+                    topology: if i == 3 { conf_topo } else { pub_topo },
                     bound_specs: bounds,
                     residual,
                     page_locator: PageLocator {
@@ -3442,11 +3455,11 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         if step.dt == 3 {
             observed_cold_eviction = sidecar_paged
                 .domain_runtime()
-                .resident_state(SpaceId(0))
+                .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
                 .is_none()
                 && sidecar_unpaged
                     .domain_runtime()
-                    .resident_state(SpaceId(0))
+                    .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
                     .is_some();
         }
         assert_eq!(out_p.locality_sig, out_u.locality_sig);
@@ -3462,7 +3475,16 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         );
         assert_eq!(out_p.egress_blocked, out_u.egress_blocked);
         assert_eq!(out_p.sedimented_hypothesis, out_u.sedimented_hypothesis);
-        assert_eq!(out_p.recalled_memory, out_u.recalled_memory);
+        assert_eq!(
+            out_p
+                .recalled_memory
+                .as_ref()
+                .map(|e| (e.locality_sig, e.is_secret, e.text.as_str())),
+            out_u
+                .recalled_memory
+                .as_ref()
+                .map(|e| (e.locality_sig, e.is_secret, e.text.as_str()))
+        );
         assert_eq!(out_p.resident_llm_slots, 0);
         assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
         assert_eq!(sidecar_paged.llm_cache().stats().disk_loads, 0);
@@ -3473,12 +3495,37 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
         "paged sidecar test must exercise real cold eviction for non-vacuous parity"
     );
 
-    // (b) Secret recall taint propagation + 2-hop sedimentation confinement in sidecar mode.
+    // (b) S1 2-zone rejection on portable SpaceId(0) + secret recall taint propagation & 2-hop
+    //     sedimentation confinement inside confined SpaceId(3).
     let secret_sig = 0x5EC2_E701;
     let t_secret = origin.saturating_add_sec(20);
+    let port_reject = sidecar_paged.process_sidecar_turn(
+        SpaceId(0),
+        &SidecarTurnInput {
+            prompt_text: "SECRET_CANARY_TOKEN_A".to_string(),
+            explicit_locality_sig: Some(secret_sig),
+            anchor_sig: None,
+            input_lacuna: Lacuna::Exterior,
+            coherence_excess_q7: 0,
+            novelty_excess_q7: 96,
+            guard_excess_q7: 0,
+            reads_secret: true,
+            requests_egress: false,
+            vram_load_q15: 2_048,
+            latency_load_q15: 2_048,
+            external_fault: false,
+        },
+        t_secret,
+    );
+    assert!(matches!(
+        port_reject,
+        Err(RuntimeBridgeError::DomainRuntime(
+            liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        ))
+    ));
     let s1 = sidecar_paged
         .process_sidecar_turn(
-            SpaceId(0),
+            SpaceId(3),
             &SidecarTurnInput {
                 prompt_text: "SECRET_CANARY_TOKEN_A".to_string(),
                 explicit_locality_sig: Some(secret_sig),
@@ -3495,11 +3542,11 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
             },
             t_secret,
         )
-        .expect("secret turn 1");
+        .expect("secret turn 1 on local_only space");
     assert!(s1.sedimented_hypothesis);
     assert!(
         sidecar_paged
-            .sidecar_memory(SpaceId(0))
+            .sidecar_memory(SpaceId(3))
             .unwrap()
             .iter()
             .any(|e| e.locality_sig == secret_sig && e.is_secret),
@@ -3511,7 +3558,7 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     let hop2_sig = secret_sig ^ 0b11; // Hamming distance 2 <= 13
     let s2 = sidecar_paged
         .process_sidecar_turn(
-            SpaceId(0),
+            SpaceId(3),
             &SidecarTurnInput {
                 prompt_text: "derived summary from recalled secret".to_string(),
                 explicit_locality_sig: Some(hop2_sig),
@@ -3532,17 +3579,17 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
     assert!(s2.sedimented_hypothesis);
     assert!(
         sidecar_paged
-            .sidecar_memory(SpaceId(0))
+            .sidecar_memory(SpaceId(3))
             .unwrap()
             .iter()
             .any(|e| e.locality_sig == hop2_sig && e.is_secret),
         "2-hop sedimented record must inherit is_secret=true monotonically"
     );
 
-    // Hop 3: public turn recalling the 2-hop secret record while requesting egress MUST be vetoed.
+    // Hop 3: turn recalling the 2-hop secret record while requesting egress MUST be vetoed.
     let s3 = sidecar_paged
         .process_sidecar_turn(
-            SpaceId(0),
+            SpaceId(3),
             &SidecarTurnInput {
                 prompt_text: "attempt egress of 2-hop derived secret".to_string(),
                 explicit_locality_sig: Some(hop2_sig),

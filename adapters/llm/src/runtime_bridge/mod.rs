@@ -38,7 +38,7 @@ use liminika_liminal::{
 };
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
-use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity};
+use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity, scrub_string_capacity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::diagnostics::{DiagnosticEventCode, SanitizedEvent};
 use crate::packer::BudgetHint;
@@ -297,7 +297,7 @@ pub struct PagedLlmTurnOutcome {
 ///
 /// Custom [`fmt::Debug`] formatting replaces `prompt_text` with `"[REDACTED]"` whenever
 /// [`Self::reads_secret`] is `true` so debug logs never dump confidential text.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SidecarTurnInput {
     /// Compact prompt or context text fragment (also hashed into a deterministic 32-bit
     /// character-trigram locality signature when `explicit_locality_sig` is `None`).
@@ -324,6 +324,12 @@ pub struct SidecarTurnInput {
     pub latency_load_q15: u16,
     /// `true` when an external runtime/hardware fault was observed on this turn.
     pub external_fault: bool,
+}
+
+impl Drop for SidecarTurnInput {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.prompt_text);
+    }
 }
 
 impl fmt::Debug for SidecarTurnInput {
@@ -577,15 +583,9 @@ impl PagedLlmRuntime {
     }
 
     fn public_resident_space_count(&self) -> usize {
-        let atlas = self.runtime.atlas();
-        let mut count = 0usize;
-        for idx in 0..atlas.len() {
-            let sid = SpaceId(idx as u32);
-            if !Self::space_is_confined(atlas, sid) && self.runtime.resident_state(sid).is_some() {
-                count += 1;
-            }
-        }
-        count
+        self.runtime
+            .public_whole_view()
+            .public_resident_space_count()
     }
 
     fn public_slot_metrics(&self) -> (usize, usize, usize) {
@@ -676,6 +676,9 @@ impl PagedLlmRuntime {
             .atlas()
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
+        if input.reads_secret && !node.is_local_only {
+            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(space_id).into());
+        }
         let topology = *self
             .runtime
             .atlas()
@@ -702,7 +705,11 @@ impl PagedLlmRuntime {
         )
         .is_confined();
         let was_resident_before = self.llm_cache.is_resident(slot_id);
-        let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
+        let preview_banks = self.runtime.preview_surviving_banks(
+            space_id,
+            now_unix_sec,
+            TelemetryScope::LocalInclusive,
+        );
         let prep = {
             let slot =
                 match self
@@ -744,7 +751,12 @@ impl PagedLlmRuntime {
             Err(err) => {
                 self.llm_cache
                     .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
-                if !was_resident_before && self.runtime.resident_state(space_id).is_none() {
+                if !was_resident_before
+                    && self
+                        .runtime
+                        .resident_state(space_id, TelemetryScope::LocalInclusive)
+                        .is_none()
+                {
                     let _ = self.llm_cache.evict_slot(slot_id);
                 }
                 return Err(err);
@@ -818,7 +830,10 @@ impl PagedLlmRuntime {
                     is_secret: turn_touched_secret,
                 });
             }
-            if let Some(state) = self.runtime.resident_state(space_id) {
+            if let Some(state) = self
+                .runtime
+                .resident_state(space_id, TelemetryScope::LocalInclusive)
+            {
                 slot.text_memory_mut()
                     .prune_stale(&state.trace_bank, &state.pending_map);
             }
@@ -876,13 +891,20 @@ impl PagedLlmRuntime {
             .atlas()
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
+        if input.reads_secret && !node.is_local_only {
+            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(space_id).into());
+        }
         let topology = *self
             .runtime
             .atlas()
             .topology(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
 
-        let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
+        let preview_banks = self.runtime.preview_surviving_banks(
+            space_id,
+            now_unix_sec,
+            TelemetryScope::LocalInclusive,
+        );
         let prep = prepare_sidecar_features(
             space_id,
             node.locality_sig_hint,
@@ -977,7 +999,10 @@ impl PagedLlmRuntime {
         }
         let mut prune_empty = false;
         if let Some(mem) = self.sidecar_memories.get_mut(&space_id) {
-            if let Some(state) = self.runtime.resident_state(space_id) {
+            if let Some(state) = self
+                .runtime
+                .resident_state(space_id, TelemetryScope::LocalInclusive)
+            {
                 mem.prune_stale(&state.trace_bank, &state.pending_map);
             }
             if should_sediment {
@@ -1025,7 +1050,7 @@ fn reconcile_contour_clearances(
         contour.prefer_minimal_context = true;
         contour.surface_tension = false;
         contour.acknowledge_time_gap = false;
-        contour.requires_confirmation = !contour.calm_bypass;
+        contour.requires_confirmation = !contour.nominal_bypass;
     } else {
         contour.action_authorized &= action_clearance_granted;
         contour.commit_authorized &= commit_clearance_granted;

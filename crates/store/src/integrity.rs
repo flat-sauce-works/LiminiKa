@@ -1328,7 +1328,7 @@ mod tests {
                 .expect_err("symlink target must be rejected");
             assert!(matches!(
                 err,
-                IntegrityError::PathGuard(PathGuardError::SymlinkComponent(_))
+                IntegrityError::PathGuard(PathGuardError::SymlinkComponent { .. })
             ));
             assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
         }
@@ -1521,7 +1521,7 @@ mod tests {
                 .expect_err("symlink target must be rejected");
             assert!(matches!(
                 err,
-                IntegrityError::PathGuard(PathGuardError::SymlinkComponent(_))
+                IntegrityError::PathGuard(PathGuardError::SymlinkComponent { .. })
             ));
             assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
         }

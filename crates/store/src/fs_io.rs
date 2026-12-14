@@ -82,8 +82,9 @@ const UNIX_O_NOFOLLOW: i32 = 0x0100;
 ))]
 const UNIX_O_NOFOLLOW: i32 = 0;
 
-/// Structured fail-closed error returned by exported `liminika-store` thin-shell file operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Structured fail-closed error returned by exported `liminika-store` thin-shell file operations
+/// (`Copy`, zero raw strings or host paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalFileIoError {
     /// Path failed Track A or Track B validation or traversed a symlink/reparse point.
     PathGuard(PathGuardError),
@@ -91,13 +92,10 @@ pub enum LocalFileIoError {
     AlreadyExists,
     /// Read payload exceeded the caller-supplied byte ceiling.
     LimitExceeded,
-    /// Underlying OS I/O or entropy error carrying both its [`std::io::ErrorKind`] and a diagnostic
-    /// summary (callers in confined contexts should inspect only `kind`).
+    /// Underlying OS I/O or entropy error exposing strictly its coarse [`std::io::ErrorKind`].
     Io {
         /// Standard I/O error kind.
         kind: std::io::ErrorKind,
-        /// Human-readable error description.
-        message: String,
     },
 }
 
@@ -107,7 +105,7 @@ impl fmt::Display for LocalFileIoError {
             Self::PathGuard(e) => write!(f, "path guard error: {e}"),
             Self::AlreadyExists => f.write_str("target file already exists"),
             Self::LimitExceeded => f.write_str("file exceeds configured byte ceiling"),
-            Self::Io { message, .. } => write!(f, "local file I/O error: {message}"),
+            Self::Io { kind } => write!(f, "local file I/O error: {kind:?}"),
         }
     }
 }
@@ -141,20 +139,14 @@ impl From<FsIoError> for LocalFileIoError {
     fn from(err: FsIoError) -> Self {
         match err {
             FsIoError::PathGuard(pg) => Self::PathGuard(pg),
-            FsIoError::Rng(message) => Self::Io {
+            FsIoError::Rng(_) | FsIoError::Io(_) => Self::Io {
                 kind: std::io::ErrorKind::Other,
-                message,
             },
             FsIoError::LimitExceeded => Self::LimitExceeded,
-            FsIoError::NotFound(message) => Self::Io {
+            FsIoError::NotFound(_) => Self::Io {
                 kind: std::io::ErrorKind::NotFound,
-                message,
             },
-            FsIoError::Io(message) => Self::Io {
-                kind: std::io::ErrorKind::Other,
-                message,
-            },
-            FsIoError::IoKind(kind, message) => Self::Io { kind, message },
+            FsIoError::IoKind(kind, _) => Self::Io { kind },
         }
     }
 }
@@ -226,13 +218,9 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), FsIoError> {
         match fs::symlink_metadata(base) {
             Ok(meta) => {
                 if is_symlink_or_reparse_point(&meta) {
-                    let label = base
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("<parent>");
-                    return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent(
-                        label.to_string(),
-                    )));
+                    return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent {
+                        depth: 0,
+                    }));
                 }
                 if !meta.is_dir() {
                     return Err(FsIoError::IoKind(
@@ -260,27 +248,22 @@ fn ensure_safe_dir_all(dir: &Path) -> Result<(), FsIoError> {
     }
 
     let mut cur = base.to_path_buf();
-    for seg in missing_tail.into_iter().rev() {
+    for (idx, seg) in missing_tail.into_iter().rev().enumerate() {
         cur.push(&seg);
         match fs::create_dir(&cur) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(FsIoError::IoKind(e.kind(), e.to_string())),
         }
-        let label = seg.to_str().unwrap_or("<dir>");
-        reject_symlink_or_reparse_at(&cur, label)?;
+        reject_symlink_or_reparse_at(&cur, idx + 1)?;
     }
 
     let final_meta =
         fs::symlink_metadata(dir).map_err(|e| FsIoError::IoKind(e.kind(), e.to_string()))?;
     if is_symlink_or_reparse_point(&final_meta) {
-        let label = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("<parent>");
-        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent(
-            label.to_string(),
-        )));
+        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !final_meta.is_dir() {
         return Err(FsIoError::IoKind(
@@ -306,9 +289,9 @@ fn open_regular_file_nofollow(
         Err(e) => return Err(FsIoError::IoKind(e.kind(), e.to_string())),
     };
     if is_symlink_or_reparse_point(&pre_meta) {
-        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent(
-            label.to_string(),
-        )));
+        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !pre_meta.file_type().is_file() {
         return Err(FsIoError::IoKind(
@@ -351,9 +334,9 @@ fn open_regular_file_nofollow(
         .metadata()
         .map_err(|e| FsIoError::IoKind(e.kind(), e.to_string()))?;
     if is_symlink_or_reparse_point(&fd_meta) {
-        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent(
-            label.to_string(),
-        )));
+        return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent {
+            depth: 0,
+        }));
     }
     if !fd_meta.file_type().is_file() {
         return Err(FsIoError::IoKind(
@@ -520,10 +503,7 @@ pub fn read_confined_regular_file(
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|e| LocalFileIoError::Io {
-            kind: e.kind(),
-            message: e.to_string(),
-        })?;
+        .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
     if (bytes.len() as u64) > max_bytes {
         return Err(LocalFileIoError::LimitExceeded);
     }
@@ -572,11 +552,10 @@ fn create_csprng_temp_file(
 
 fn write_atomic_csprng_file(
     path: &Path,
-    label: &str,
     bytes: &[u8],
     owner_only_unix: bool,
 ) -> Result<(), FsIoError> {
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
 
@@ -592,7 +571,7 @@ fn write_atomic_csprng_file(
             .map_err(|e| FsIoError::IoKind(e.kind(), e.to_string()))?;
     }
 
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     rename_with_retry(&tmp_path, path).map_err(|e| FsIoError::IoKind(e.kind(), e.to_string()))?;
     guard.disarm();
     Ok(())
@@ -615,8 +594,7 @@ pub fn write_atomic_local_file(
     overwrite: bool,
 ) -> Result<(), LocalFileIoError> {
     validate_local_output_path(path)?;
-    let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
 
@@ -627,24 +605,17 @@ pub fn write_atomic_local_file(
                 return Err(LocalFileIoError::AlreadyExists);
             }
             Err(e) => {
-                return Err(LocalFileIoError::Io {
-                    kind: e.kind(),
-                    message: e.to_string(),
-                });
+                return Err(LocalFileIoError::Io { kind: e.kind() });
             }
         };
-        file.write_all(bytes).map_err(|e| LocalFileIoError::Io {
-            kind: e.kind(),
-            message: e.to_string(),
-        })?;
-        file.sync_all().map_err(|e| LocalFileIoError::Io {
-            kind: e.kind(),
-            message: e.to_string(),
-        })?;
+        file.write_all(bytes)
+            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
+        file.sync_all()
+            .map_err(|e| LocalFileIoError::Io { kind: e.kind() })?;
         return Ok(());
     }
 
-    write_atomic_csprng_file(path, label, bytes, false)?;
+    write_atomic_csprng_file(path, bytes, false)?;
     Ok(())
 }
 
@@ -664,11 +635,7 @@ pub fn write_atomic_confined_file(
     }
     ensure_safe_dir_all(root)?;
     let target = validate_confined_relative_path(root, rel_path)?;
-    let label = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("confined");
-    write_atomic_csprng_file(&target, label, bytes, false)?;
+    write_atomic_csprng_file(&target, bytes, false)?;
     Ok(target)
 }
 
@@ -676,30 +643,22 @@ pub fn write_atomic_confined_file(
 /// file, `sync_all`, symlink/reparse checks, and `rename_with_retry`.
 pub(crate) fn write_atomic_key_public(
     path: &Path,
-    default_label: &str,
+    _default_label: &str,
     bytes: &[u8],
 ) -> Result<(), FsIoError> {
     validate_local_output_path(path)?;
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(default_label);
-    write_atomic_csprng_file(path, label, bytes, false)
+    write_atomic_csprng_file(path, bytes, false)
 }
 
 /// Atomically writes a serialized package buffer to `output` with path validation, symlink/reparse
 /// rejection, CSPRNG sibling temp-file `sync_all`, and retry-backed atomic rename.
 pub(crate) fn write_atomic_package_file(
     output: &Path,
-    default_label: &str,
+    _default_label: &str,
     bytes: &[u8],
 ) -> Result<(), FsIoError> {
     validate_local_output_path(output)?;
-    let label = output
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(default_label);
-    write_atomic_csprng_file(output, label, bytes, false)
+    write_atomic_csprng_file(output, bytes, false)
 }
 
 /// Atomically writes confined `.lmnkl` state bytes beneath `root_dir/rel_path`, cleaning stale
@@ -712,14 +671,10 @@ pub(crate) fn write_atomic_confined_state(
     encoded: &[u8],
 ) -> Result<PathBuf, FsIoError> {
     let target = validate_confined_relative_path(root_dir, rel_path)?;
-    let label = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state.lmnkl");
-    reject_symlink_or_reparse_at(&target, label)?;
+    reject_symlink_or_reparse_at(&target, 0)?;
 
     let legacy_tmp = append_suffix(&target, ".tmp");
-    reject_symlink_or_reparse_at(&legacy_tmp, ".tmp")?;
+    reject_symlink_or_reparse_at(&legacy_tmp, 0)?;
     if let Ok(meta) = fs::symlink_metadata(&legacy_tmp) {
         if meta.is_dir() {
             return Err(FsIoError::Io(format!(
@@ -730,7 +685,7 @@ pub(crate) fn write_atomic_confined_state(
         fs::remove_file(&legacy_tmp).map_err(|e| FsIoError::Io(e.to_string()))?;
     }
 
-    write_atomic_csprng_file(&target, label, encoded, true)?;
+    write_atomic_csprng_file(&target, encoded, true)?;
     Ok(target)
 }
 
@@ -738,7 +693,7 @@ pub(crate) fn write_atomic_confined_state(
 /// reparse-point, or directory destinations.
 pub(crate) fn quarantine_corrupt_file(target: &Path) {
     let corrupt_path = append_suffix(target, ".corrupt");
-    if reject_symlink_or_reparse_at(&corrupt_path, ".corrupt").is_err() {
+    if reject_symlink_or_reparse_at(&corrupt_path, 0).is_err() {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(&corrupt_path) {
@@ -760,21 +715,16 @@ pub(crate) fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
 /// Atomically writes a secret signing seed with platform owner-only ACL / permission hardening.
 pub(crate) fn write_atomic_secret_seed(path: &Path, seed: &[u8]) -> Result<(), FsIoError> {
     validate_local_output_path(path)?;
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("signing_key");
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
-    write_secret_seed_platform(parent_dir, path, label, seed)
+    write_secret_seed_platform(parent_dir, path, seed)
 }
 
 #[cfg(unix)]
 fn write_secret_seed_platform(
     parent_dir: &Path,
     path: &Path,
-    label: &str,
     seed: &[u8],
 ) -> Result<(), FsIoError> {
     let (tmp_path, file) = create_csprng_temp_file(parent_dir, path, true)?;
@@ -785,7 +735,7 @@ fn write_secret_seed_platform(
             .map_err(|e| FsIoError::Io(e.to_string()))?;
         file.sync_all().map_err(|e| FsIoError::Io(e.to_string()))?;
     }
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     fs::rename(&tmp_path, path).map_err(|e| FsIoError::Io(e.to_string()))?;
     guard.disarm();
     Ok(())
@@ -820,12 +770,14 @@ pub(crate) fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, FsIoErro
 
     let root_path = Path::new(sys_root_str);
     let mut cur = PathBuf::new();
+    let mut depth = 0usize;
     for comp in root_path.components() {
         match comp {
             Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
             Component::Normal(seg) => {
                 cur.push(seg);
-                reject_symlink_or_reparse_at(&cur, seg.to_str().unwrap_or("SystemRoot"))?;
+                depth = depth.saturating_add(1);
+                reject_symlink_or_reparse_at(&cur, depth)?;
             }
             Component::CurDir | Component::ParentDir => {
                 return Err(FsIoError::Io(
@@ -836,9 +788,11 @@ pub(crate) fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, FsIoErro
     }
 
     cur.push("System32");
-    reject_symlink_or_reparse_at(&cur, "System32")?;
+    depth = depth.saturating_add(1);
+    reject_symlink_or_reparse_at(&cur, depth)?;
     cur.push(tool_name);
-    reject_symlink_or_reparse_at(&cur, tool_name)?;
+    depth = depth.saturating_add(1);
+    reject_symlink_or_reparse_at(&cur, depth)?;
 
     let meta = fs::symlink_metadata(&cur).map_err(|e| {
         FsIoError::Io(format!(
@@ -935,7 +889,6 @@ fn current_windows_owner_sid(whoami_exe: &Path) -> Result<String, FsIoError> {
 fn write_secret_seed_platform(
     parent_dir: &Path,
     path: &Path,
-    label: &str,
     seed: &[u8],
 ) -> Result<(), FsIoError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -957,7 +910,7 @@ fn write_secret_seed_platform(
     }
     let mut guard = TempFileGuard::armed(tmp_path.clone());
 
-    reject_symlink_or_reparse_at(&tmp_path, label)?;
+    reject_symlink_or_reparse_at(&tmp_path, 0)?;
     let abs_tmp = if tmp_path.is_absolute() {
         tmp_path.clone()
     } else {
@@ -993,7 +946,7 @@ fn write_secret_seed_platform(
     // Post-ACL verification: confirm icacls inspection succeeds, owner full-control `:(F)` is
     // present, and no broad world/users ACEs (`Everyone`, `BUILTIN\Users`, `Authenticated Users`)
     // remain attached. Also re-verify no reparse point was substituted during ACL hardening.
-    reject_symlink_or_reparse_at(&tmp_path, label)?;
+    reject_symlink_or_reparse_at(&tmp_path, 0)?;
     let verify_out = std::process::Command::new(&icacls_exe)
         .arg(&abs_tmp)
         .arg("/L")
@@ -1027,9 +980,9 @@ fn write_secret_seed_platform(
             || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || !meta.file_type().is_file()
         {
-            return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent(
-                label.to_string(),
-            )));
+            return Err(FsIoError::PathGuard(PathGuardError::SymlinkComponent {
+                depth: 0,
+            }));
         }
         file.set_len(0).map_err(|e| FsIoError::Io(e.to_string()))?;
         file.write_all(seed)
@@ -1037,7 +990,7 @@ fn write_secret_seed_platform(
         file.sync_all().map_err(|e| FsIoError::Io(e.to_string()))?;
     }
 
-    reject_symlink_or_reparse_at(path, label)?;
+    reject_symlink_or_reparse_at(path, 0)?;
     rename_with_retry(&tmp_path, path).map_err(|e| FsIoError::Io(e.to_string()))?;
     guard.disarm();
     Ok(())
@@ -1045,10 +998,9 @@ fn write_secret_seed_platform(
 
 #[cfg(not(any(unix, windows)))]
 fn write_secret_seed_platform(
-    parent_dir: &Path,
+    _parent_dir: &Path,
     path: &Path,
-    label: &str,
     seed: &[u8],
 ) -> Result<(), FsIoError> {
-    write_atomic_csprng_file(path, label, seed, false)
+    write_atomic_csprng_file(path, seed, true)
 }

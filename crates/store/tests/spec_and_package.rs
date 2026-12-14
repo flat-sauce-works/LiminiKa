@@ -151,9 +151,9 @@ space hub_root {{
             "public_base_crc32 must stay bit-for-bit invariant across --detach-local"
         );
         assert_ne!(
-            atlas_portable.active_map_crc32(),
-            atlas_full.active_map_crc32(),
-            "active_map_crc32 must reflect detached local overlay"
+            atlas_portable.map_crc32(liminika_host::TelemetryScope::LocalInclusive),
+            atlas_full.map_crc32(liminika_host::TelemetryScope::LocalInclusive),
+            "full map_crc32 must reflect detached local overlay"
         );
 
         // Sealed immutable resource payloads match byte-for-byte and are 64B-aligned.
@@ -684,7 +684,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
 }
 
 #[test]
-fn real_disk_lmnkl_v2_epoch_reload_matches_ram_lru_hit_bit_exact() {
+fn real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_host::{
         DecayUnitSec, DomainRuntime, DomainStepRequest, PersistenceMode, SpaceId,
         StaticTelemetrySource, WallClockSec,
@@ -803,7 +803,7 @@ space root {
                 .unwrap();
         }
 
-        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v2 reload (lru_cap=1).
+        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v3 reload (lru_cap=1).
         let mut b = StepBudget::new(4);
         let out = rt
             .step_domain(
@@ -822,7 +822,10 @@ space root {
             .whole_view(liminika_host::TelemetryScope::LocalInclusive)
             .space_epoch_header(SpaceId(2))
             .unwrap();
-        let st = rt.resident_state(SpaceId(2)).unwrap().clone();
+        let st = rt
+            .resident_state(SpaceId(2), liminika_host::TelemetryScope::LocalInclusive)
+            .unwrap()
+            .clone();
         (out, hdr, st)
     };
 

@@ -23,7 +23,7 @@ use liminika_liminal::{Lacuna, TemporalKind};
 use liminika_llm::{
     BakeConfig, GPU_VRAM_DELTA_BYTES, LlmSlotCache, PagedLlmRuntime, PrebakeArtifact,
     PrebakeFingerprint, RopeGeometry, RopeLayout, SidecarTurnInput, SigMatchPolicy, SimHashMode,
-    SlotMatchConfig, bake_from_probes, build_default_llm_topology,
+    SlotMatchConfig, bake_from_probes, build_public_llm_topology,
 };
 use liminika_projection::{
     DEFAULT_SIMHASH_SEED, RademacherSimHash, SimHashEncoder, SimHashProjection,
@@ -160,7 +160,7 @@ fn sidecar_turn_zero_lmnkc_cache_footprint_and_zero_vram_delta() {
             is_local_only: false,
             locality_sig_hint: 0x51DE_0001,
             domain_tag: 1,
-            topology: build_default_llm_topology(),
+            topology: build_public_llm_topology(),
             bound_specs: default_host_bounds(),
             residual: default_host_residual(),
             page_locator: PageLocator {

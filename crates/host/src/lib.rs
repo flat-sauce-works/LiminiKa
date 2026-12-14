@@ -18,7 +18,7 @@
 //! - [`clock`]: Two-axis host clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
 //!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
 //! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`] +
-//!   heartbeat-resistant `deviation_window_bits`.
+//!   heartbeat-resistant deviation windows.
 //! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], two-plane
 //!   [`BoundaryStrain`], `O(K)` [`DomainMapFilter`], and two-mode escaped Mermaid view projection.
 //! - [`overlay`]: Bounded `local_only` [`OverlayPool`] (`OverlayHandle`, `EphemeralOverlay`,
@@ -53,6 +53,7 @@ pub mod runtime;
 pub mod state_store;
 /// Domain-agnostic host physical telemetry source trait.
 pub mod telemetry;
+mod turn_tx;
 /// Visibility-scoped, zero-copy read-only whole-view projection (`DomainWholeView`).
 pub mod whole_view;
 

@@ -17,7 +17,7 @@ use liminika_kernel::KernelState;
 use liminika_liminal::{
     BoundaryPulse, LogicalEpoch, PENDING_MAP_CAPACITY, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TRACE_BANK_CAPACITY,
-    restrict_blocks_egress,
+    restrict_blocks_egress, scrub_bytes_in_place,
 };
 
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
@@ -27,8 +27,19 @@ use crate::telemetry::HOST_BOUND_AXES;
 /// Host custom section ID `0x0100`: `.lmnkl` host metadata and dormant `64 B` [`BoundaryPulse`].
 pub const SECTION_HOST_META: u16 = 0x0100;
 
-/// Current `.lmnkl` host metadata schema version (`2`).
-pub const LMNKL_SCHEMA_VERSION: u32 = 2;
+/// Current `.lmnkl` host metadata schema version (`3`, `112 B` with `origin_flags` and
+/// `space_binding_crc32`).
+pub const LMNKL_SCHEMA_VERSION: u32 = 3;
+
+/// `HostMeta::origin_flags` bit `0`: space originated from a `local_only` space (irreversible).
+pub const HOST_META_FLAG_LOCAL_ONLY: u32 = 1 << 0;
+
+/// `HostMeta::origin_flags` bit `1`: monotonic latch set permanently once any confidential input,
+/// pulse, trace, or pending entry has been recorded on this state snapshot.
+pub const HOST_META_FLAG_EVER_CONFIDENTIAL: u32 = 1 << 1;
+
+/// Known valid bitmask for [`HostMeta::origin_flags`] (bits `2..31` fail closed if non-zero).
+pub const HOST_META_KNOWN_FLAGS: u32 = HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL;
 
 /// Default stack capacity of [`TraceBank`] persisted inside `.lmnkl` (`TRACE_BANK_CAPACITY = 16`).
 pub const HOST_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
@@ -39,10 +50,46 @@ pub const HOST_PENDING_CAP: usize = PENDING_MAP_CAPACITY;
 /// Upper cap on absence decay ticks applied on reload (`255`).
 pub const MAX_ABSENCE_TICKS: u32 = 255;
 
-/// Host-only metadata stored in section `0x0100` of a `.lmnkl` local state container.
+/// Overwrites the full allocated capacity of `buf` (`0..buf.capacity()`) with zeroes via
+/// [`liminika_liminal::scrub_bytes_in_place`] (`0 unsafe`) and clears its length.
+///
+/// ```
+/// use liminika_host::scrub_vec_capacity;
+///
+/// let mut buf = Vec::with_capacity(32);
+/// buf.extend_from_slice(b"ephemeral-secret");
+/// scrub_vec_capacity(&mut buf);
+/// assert!(buf.is_empty());
+/// ```
+pub fn scrub_vec_capacity(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        scrub_bytes_in_place(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Overwrites the full allocated capacity of `s` with zeroes via [`scrub_vec_capacity`] without
+/// `unsafe` (`core::mem::take` into owned bytes).
+///
+/// ```
+/// use liminika_host::scrub_string_capacity;
+///
+/// let mut secret = String::with_capacity(64);
+/// secret.push_str("local-confined-buffer");
+/// scrub_string_capacity(&mut secret);
+/// assert!(secret.is_empty());
+/// ```
+pub fn scrub_string_capacity(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    scrub_vec_capacity(&mut bytes);
+}
+
+/// Host-only metadata stored in section `0x0100` of a `.lmnkl` v3 local state container (`112 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMeta {
-    /// Host metadata schema version ([`LMNKL_SCHEMA_VERSION`]).
+    /// Host metadata schema version ([`LMNKL_SCHEMA_VERSION`] = `3`).
     pub schema_version: u32,
     /// Logical epoch identifier mirrored from [`KernelState::epoch_id`].
     pub logical_epoch_id: LogicalEpoch,
@@ -56,6 +103,12 @@ pub struct HostMeta {
     pub last_seen_parent_epoch: LogicalEpoch,
     /// Recent 32-parent-turn co-activity bitmask persisted across process restarts.
     pub phase_window_bits: u32,
+    /// Monotonic origin and confidentiality latch flags ([`HOST_META_FLAG_LOCAL_ONLY`] and
+    /// [`HOST_META_FLAG_EVER_CONFIDENTIAL`]; unknown bits rejected fail-closed).
+    pub origin_flags: u32,
+    /// Structural space-identity binding CRC32 over `(LMNKL-BIND-V3, space_name, parent_name,
+    /// is_local_only, ascii_lowercase(state_rel))` defeating cross-space `.lmnkl` swaps.
+    pub space_binding_crc32: u32,
     /// Latest dormant `64 B` [`BoundaryPulse`] for zero-unfold startup seeding.
     pub last_pulse: BoundaryPulse,
 }
@@ -160,14 +213,20 @@ impl DormantSpaceState {
     }
 
     /// Returns `true` when this dormant snapshot carries any persisted confidential or
-    /// `local_only` marker (`POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`,
-    /// or `RESTRICT_NO_EGRESS`) inside `meta.last_pulse`, occupied `trace_bank` slots, or active
-    /// `pending_map` entries.
+    /// `local_only` marker (`HOST_META_FLAG_LOCAL_ONLY`, `HOST_META_FLAG_EVER_CONFIDENTIAL`,
+    /// `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
+    /// `RESTRICT_NO_EGRESS`) inside `meta`, `meta.last_pulse`, occupied `trace_bank` slots, or
+    /// active `pending_map` entries.
     #[must_use]
     pub fn has_confidential_markers(&self) -> bool {
         const CONF_TAGS: u8 = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
         const CONF_RESTRICT: u8 = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
 
+        if (self.meta.origin_flags & (HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL))
+            != 0
+        {
+            return true;
+        }
         let pulse = &self.meta.last_pulse;
         if PolicyTag::new(pulse.active_tag_mask).has_any(CONF_TAGS)
             || restrict_blocks_egress(pulse.taint_restrict_mask)
@@ -185,15 +244,16 @@ impl DormantSpaceState {
                 return true;
             }
         }
+        // Every `Predicted` entry in `PendingMap` unconditionally carries `POLICY_TAG_LOCAL_ONLY |
+        // RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS | RESTRICT_EPHEMERAL` from `Lv.1`
+        // `confine_predicted()` to prevent speculative egress; only `POLICY_TAG_SECRET` indicates
+        // secret content inside a `PendingMap` entry (while `local_only` spaces always set
+        // `HOST_META_FLAG_LOCAL_ONLY` in `meta.origin_flags`).
         for idx in 0..HOST_PENDING_CAP {
-            if let Some(entry) = self.pending_map.get(idx) {
-                let raw = entry.face.raw();
-                if raw.policy_tag.has_any(CONF_TAGS)
-                    || restrict_blocks_egress(raw.restrict_mask)
-                    || (raw.restrict_mask & CONF_RESTRICT) != 0
-                {
-                    return true;
-                }
+            if let Some(entry) = self.pending_map.get(idx)
+                && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
+            {
+                return true;
             }
         }
         false
@@ -210,17 +270,74 @@ pub enum PersistenceMode {
     Ephemeral,
 }
 
+/// Expected space-binding and confinement metadata enforced fail-closed when loading `.lmnkl` v3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateLoadExpectation {
+    /// Expected `SpaceTopology` IEEE CRC32.
+    pub topology_crc32: u32,
+    /// Expected space-identity binding CRC32 (`compute_space_binding_crc32`).
+    pub space_binding_crc32: u32,
+    /// Static confinement zone of the target space (`false` rejects any confidential/local state).
+    pub is_local_only: bool,
+}
+
+/// Structured fail-closed verification failure category reported by [`StateStoreError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateVerificationFailure {
+    /// Underlying `Lv.2` container header, section directory, or CRC32 check failed.
+    ContainerCorrupted,
+    /// Cryptographic digest or Ed25519 signature policy check failed.
+    IntegrityFailed,
+    /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
+    MissingLocalSnapshotFlags,
+    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
+    UnsupportedSchema,
+    /// Persisted `topology_crc32` disagreed with the active blueprint topology.
+    TopologyCrcMismatch,
+    /// Persisted `space_binding_crc32` disagreed with the target space identity.
+    SpaceBindingCrcMismatch,
+    /// Attempted to downgrade-load a `local_only` or ever-confidential snapshot into a public space.
+    ConfidentialDowngradeDenied,
+    /// Unknown `origin_flags` bits or non-zero reserved bytes were present in `HostMeta` v3.
+    ReservedBitsNonZero,
+    /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore invariants.
+    InvalidSectionPayload,
+}
+
+impl fmt::Display for StateVerificationFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::ContainerCorrupted => "container framing or CRC32 check failed",
+            Self::IntegrityFailed => "cryptographic integrity policy verification failed",
+            Self::MissingLocalSnapshotFlags => {
+                "container missing CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT"
+            }
+            Self::UnsupportedSchema => "unsupported .lmnkl schema version",
+            Self::TopologyCrcMismatch => "topology_crc32 mismatch",
+            Self::SpaceBindingCrcMismatch => "space_binding_crc32 mismatch",
+            Self::ConfidentialDowngradeDenied => {
+                "confidential or local_only snapshot cannot downgrade-load into a public space"
+            }
+            Self::ReservedBitsNonZero => "non-zero reserved bytes or unknown origin_flags bits",
+            Self::InvalidSectionPayload => "invalid or truncated .lmnkl section payload",
+        };
+        f.write_str(msg)
+    }
+}
+
 /// Structured fail-closed error returned across the [`SpaceStateStore`] boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Strictly `Copy` and free of raw strings (`NoRawStringInSecurityError` / `Envelope Axiom M3b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateStoreError {
     /// Attempted to persist state while configured in [`PersistenceMode::Ephemeral`].
     EphemeralPersistDenied,
     /// Relative path failed `path_policy` or confined path guard validation.
     PathGuard(PathGuardError),
-    /// Persisted state failed integrity, topology CRC32, schema, or state-bank invariant checks.
-    VerificationFailed(String),
-    /// Backing storage I/O error.
-    Io(String),
+    /// Persisted state failed integrity, topology/binding CRC32, schema, or confinement checks.
+    VerificationFailed(StateVerificationFailure),
+    /// Backing storage OS I/O error kind (zero raw path text).
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for StateStoreError {
@@ -228,10 +345,10 @@ impl fmt::Display for StateStoreError {
         match self {
             Self::EphemeralPersistDenied => f.write_str("persistence denied in ephemeral mode"),
             Self::PathGuard(e) => write!(f, "path guard error: {e}"),
-            Self::VerificationFailed(msg) => {
-                write!(f, "persisted state verification failed: {msg}")
+            Self::VerificationFailed(reason) => {
+                write!(f, "persisted state verification failed: {reason}")
             }
-            Self::Io(msg) => write!(f, "state store I/O error: {msg}"),
+            Self::Io(kind) => write!(f, "state store I/O error ({kind:?})"),
         }
     }
 }
@@ -253,16 +370,17 @@ pub trait SpaceStateStore {
     /// Returns the configured [`PersistenceMode`].
     fn mode(&self) -> PersistenceMode;
 
-    /// Loads and verifies dormant space state for `rel_path`.
+    /// Loads and verifies dormant space state for `rel_path` against `expect`.
     ///
     /// Returns `Ok(None)` when no persisted state exists yet for `rel_path`.
     ///
     /// # Errors
-    /// Returns [`StateStoreError`] on invalid relative path, I/O error, or verification failure.
+    /// Returns [`StateStoreError`] on invalid relative path, I/O error, or verification/confinement
+    /// failure.
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError>;
 
     /// Persists `state` at `rel_path`.
@@ -296,7 +414,7 @@ impl SpaceStateStore for NoopStateStore {
     fn load_state(
         &self,
         rel_path: &str,
-        _expected_topology_crc32: u32,
+        _expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         Ok(None)

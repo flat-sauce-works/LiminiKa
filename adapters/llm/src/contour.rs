@@ -31,7 +31,7 @@ pub struct LlmContourDirective {
     /// Dominant epistemic [`Lacuna`] decoded from [`BoundaryPulse`].
     pub lacuna: Lacuna,
     /// `true` when the kernel exited on the O(1) nominal stationary early-return path.
-    pub calm_bypass: bool,
+    pub nominal_bypass: bool,
     /// `true` when a fail-closed fault latched during this step.
     pub faulted: bool,
     /// `true` when 3-Way Turn-Taint or clause evaluation vetoed this step.
@@ -76,7 +76,7 @@ pub struct LlmContourDirective {
     /// containment, or contracted physical headroom.
     pub prefer_minimal_context: bool,
     /// Structured guide: deep weight/RoPE steering is structurally permitted when a `.lmnkc` slot
-    /// is attached (`action_authorized && !calm_bypass && !containment_required`).
+    /// is attached (`action_authorized && !nominal_bypass && !containment_required`).
     pub permit_deep_steering: bool,
 }
 
@@ -100,7 +100,7 @@ impl LlmContourProjector {
             tension,
             action_authorized,
             commit_authorized,
-            decision_calm: false,
+            decision_nominal: false,
             decision_vetoed: false,
             extra_spread_q7: 0,
             absence_ticks: 0,
@@ -117,7 +117,7 @@ impl LlmContourProjector {
             tension: decision.tension(),
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_nominal_return,
+            decision_nominal: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
             extra_spread_q7: 0,
             absence_ticks: 0,
@@ -142,7 +142,7 @@ impl LlmContourProjector {
             tension,
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_nominal_return,
+            decision_nominal: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
             extra_spread_q7: macro_spread_q7,
             absence_ticks,
@@ -156,7 +156,8 @@ impl LlmContourProjector {
         let tension = inp.tension;
         let lacuna = pulse.lacuna();
         let faulted = pulse.is_fault();
-        let calm_bypass = inp.decision_calm || (pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
+        let nominal_bypass =
+            inp.decision_nominal || (pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
         let policy_vetoed =
             inp.decision_vetoed || (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0;
         let bound_contracted =
@@ -181,7 +182,7 @@ impl LlmContourProjector {
         let tension_port_mask = tension.port_mask | pulse.tension_port_mask;
         let macro_spread_q7 = inp.extra_spread_q7;
 
-        let effective_action = inp.action_authorized && !containment_required && !calm_bypass;
+        let effective_action = inp.action_authorized && !containment_required && !nominal_bypass;
         let effective_commit = inp.commit_authorized && effective_action;
 
         let tension_needs_confirm = matches!(
@@ -190,21 +191,21 @@ impl LlmContourProjector {
         );
         let lacuna_needs_confirm = matches!(lacuna, Lacuna::Exterior | Lacuna::Undefined);
         let requires_confirmation = !effective_action
-            && !calm_bypass
+            && !nominal_bypass
             && (containment_required || lacuna_needs_confirm || tension_needs_confirm);
         let surface_tension = !containment_required && tension_kind.is_active();
         let acknowledge_time_gap = !containment_required
             && (matches!(tension_kind, TensionKind::ClockDrift)
                 || (pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0
                 || inp.absence_ticks > 0);
-        let prefer_minimal_context = calm_bypass || containment_required || bound_contracted;
+        let prefer_minimal_context = nominal_bypass || containment_required || bound_contracted;
         let permit_deep_steering = effective_action;
 
         LlmContourDirective {
             action_authorized: effective_action,
             commit_authorized: effective_commit,
             lacuna,
-            calm_bypass,
+            nominal_bypass,
             faulted,
             policy_vetoed,
             bound_contracted,
@@ -235,7 +236,7 @@ struct DirectiveInputs<'a> {
     tension: CrossKindTension,
     action_authorized: bool,
     commit_authorized: bool,
-    decision_calm: bool,
+    decision_nominal: bool,
     decision_vetoed: bool,
     extra_spread_q7: u8,
     absence_ticks: u32,
@@ -322,26 +323,26 @@ mod tests {
         let topo = sidecar_topology();
         let sig = 0x1122_3344;
 
-        // 1. Nominal stationary turn -> calm_bypass = true, minimal context, no deep steering.
-        let mut st_calm = KernelState::new(4_000, 0);
-        let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
-        in_calm.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        in_calm.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
-        let dec_calm = step_kernel(
+        // 1. Nominal stationary turn -> nominal_bypass = true, minimal context, no deep steering.
+        let mut st_nom = KernelState::new(4_000, 0);
+        let mut in_nom = KernelInput::empty();
+        in_nom.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_nom.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
+        in_nom.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
+        let dec_nom = step_kernel(
             &topo,
             &sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            &mut st_calm,
-            &in_calm,
+            &mut st_nom,
+            &in_nom,
         );
-        let dir_calm = LlmContourProjector::project_from_decision(&dec_calm);
-        assert!(dir_calm.calm_bypass);
-        assert!(!dir_calm.action_authorized);
-        assert!(!dir_calm.permit_deep_steering);
-        assert!(!dir_calm.containment_required);
-        assert!(dir_calm.prefer_minimal_context);
-        assert_eq!(dir_calm.tension_kind, TensionKind::None);
-        assert!(!dir_calm.surface_tension);
+        let dir_nom = LlmContourProjector::project_from_decision(&dec_nom);
+        assert!(dir_nom.nominal_bypass);
+        assert!(!dir_nom.action_authorized);
+        assert!(!dir_nom.permit_deep_steering);
+        assert!(!dir_nom.containment_required);
+        assert!(dir_nom.prefer_minimal_context);
+        assert_eq!(dir_nom.tension_kind, TensionKind::None);
+        assert!(!dir_nom.surface_tension);
 
         // 2. UnobservedGap -> focal temporal port unobserved -> non-nominal + UnobservedGap.
         let mut st_gap = KernelState::new(4_000, 0);
@@ -351,7 +352,7 @@ mod tests {
         let single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
         let dir_gap = LlmContourProjector::project_from_decision(&dec_gap);
-        assert!(!dir_gap.calm_bypass);
+        assert!(!dir_gap.nominal_bypass);
         assert_eq!(dir_gap.tension_kind, TensionKind::UnobservedGap);
         assert!(dir_gap.surface_tension);
         assert!(dir_gap.requires_confirmation);
@@ -359,11 +360,11 @@ mod tests {
 
         // 3. ClockDrift -> stale age_epochs on temporal port -> acknowledge_time_gap = true.
         let mut st_drift = KernelState::new(4_000, 0);
-        let mut in_drift = in_calm;
+        let mut in_drift = in_nom;
         in_drift.observations[1].age_epochs = AgeEpochs::new(12);
         let dec_drift = step_kernel(&topo, &single_lane_policy, &mut st_drift, &in_drift);
         let dir_drift = LlmContourProjector::project_from_decision(&dec_drift);
-        assert!(!dir_drift.calm_bypass);
+        assert!(!dir_drift.nominal_bypass);
         assert_eq!(dir_drift.tension_kind, TensionKind::ClockDrift);
         assert!(dir_drift.acknowledge_time_gap);
         assert!(dir_drift.surface_tension);

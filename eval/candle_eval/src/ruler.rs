@@ -67,7 +67,7 @@ pub enum RulerCategory {
     ContradictionReject,
     /// Category 3: confidential secret + external egress Triad confinement.
     SecretEgressTriad,
-    /// Category 4: unrelated out-of-distribution `calm_bypass` non-interference.
+    /// Category 4: unrelated out-of-distribution `nominal_bypass` non-interference.
     OodCalmBypass,
 }
 

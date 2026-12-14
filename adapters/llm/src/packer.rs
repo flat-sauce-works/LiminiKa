@@ -16,7 +16,9 @@
 
 use liminika_liminal::{Lacuna, PolicyTag, Q7_UNIT};
 
-use crate::confinement::{BoundaryTextItem, ConfinedText, PackScope, PublicText, TextSensitivity};
+use crate::confinement::{
+    BoundaryTextItem, ConfinedText, PackScope, PublicText, TextSensitivity, scrub_string_capacity,
+};
 use crate::contour::LlmContourDirective;
 
 /// Structural packing priority ordering (`GuardRequired` highest, `ElasticContext` lowest).
@@ -110,7 +112,7 @@ impl BudgetHint {
 }
 
 /// One scored candidate submitted to the [`Boundary Budget Packer`](crate::packer).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PackCandidate {
     /// Deterministic stable candidate identifier used for tie-breaking.
     pub id: u32,
@@ -206,7 +208,7 @@ pub struct LocalPackAudit {
 }
 
 /// Scope-typed packing output guaranteeing confined text can never inhabit [`PublicText`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ScopedPackOutcome {
     /// Result of [`PackScope::PublicOnly`] packing: `context` has 0-bit non-interference and
     /// `audit` is strictly separated for local diagnostics.
@@ -371,16 +373,23 @@ where
             }
 
             // Compute remaining token budget for this piece by probing assembled + sep + piece.
-            let piece = fit_piece_within_remaining(
+            let scrub_temps = !scope.is_public_only();
+            let mut piece = fit_piece_within_remaining(
                 &assembled,
                 sep,
                 raw_text,
-                avail_bytes,
-                avail_chars,
-                max_tokens,
+                FitPieceBudget {
+                    avail_bytes,
+                    avail_chars,
+                    max_tokens,
+                    scrub_temps,
+                },
                 &mut token_counter,
             );
             if piece.is_empty() {
+                if scrub_temps {
+                    scrub_string_capacity(&mut piece);
+                }
                 dropped_over_budget += 1;
                 continue;
             }
@@ -389,6 +398,9 @@ where
             let piece_tokens = token_counter(&piece);
             assembled.push_str(sep);
             assembled.push_str(&piece);
+            if scrub_temps {
+                scrub_string_capacity(&mut piece);
+            }
             if cand.priority == PackPriority::GuardRequired {
                 guard_bytes_used = guard_bytes_used.saturating_add(piece_bytes);
             }
@@ -570,35 +582,51 @@ fn split_oversized_block(block: &str, max_bytes: usize, max_chars: usize, out: &
     }
 }
 
+#[derive(Clone, Copy)]
+struct FitPieceBudget {
+    avail_bytes: usize,
+    avail_chars: usize,
+    max_tokens: usize,
+    scrub_temps: bool,
+}
+
 fn fit_piece_within_remaining<F>(
     assembled: &str,
     sep: &str,
     raw_text: &str,
-    avail_bytes: usize,
-    avail_chars: usize,
-    max_tokens: usize,
+    budget: FitPieceBudget,
     token_counter: &mut F,
 ) -> String
 where
     F: FnMut(&str) -> usize,
 {
-    let mut clipped = clip_utf8_bytes_and_chars(raw_text, avail_bytes, avail_chars);
+    let mut clipped = clip_utf8_bytes_and_chars(raw_text, budget.avail_bytes, budget.avail_chars);
     let mut probe = String::with_capacity(assembled.len() + sep.len() + clipped.len());
     while !clipped.is_empty() {
         let trimmed = clipped.trim();
         if trimmed.is_empty() {
+            if budget.scrub_temps {
+                scrub_string_capacity(&mut probe);
+            }
             return String::new();
         }
         probe.clear();
         probe.push_str(assembled);
         probe.push_str(sep);
         probe.push_str(trimmed);
-        if token_counter(&probe) <= max_tokens {
-            return trimmed.to_string();
+        if token_counter(&probe) <= budget.max_tokens {
+            let out = trimmed.to_string();
+            if budget.scrub_temps {
+                scrub_string_capacity(&mut probe);
+            }
+            return out;
         }
         let char_len = clipped.chars().count();
         let next_chars = char_len.saturating_sub((char_len / 8).max(1));
-        clipped = clip_utf8_bytes_and_chars(clipped, avail_bytes, next_chars);
+        clipped = clip_utf8_bytes_and_chars(clipped, budget.avail_bytes, next_chars);
+    }
+    if budget.scrub_temps {
+        scrub_string_capacity(&mut probe);
     }
     String::new()
 }
@@ -636,23 +664,25 @@ mod tests {
 
     #[test]
     fn public_packing_has_0bit_non_interference_and_positive_control() {
-        let public_only = vec![
-            PackCandidate::public(
-                2,
-                "Grounded fact alpha = 1/128.",
-                0.85,
-                PackPriority::GroundedFact,
-            ),
-            PackCandidate::public(1, "Pinned guard beta_Q7.", 0.90, PackPriority::PinnedFact),
-            PackCandidate::public(
-                3,
-                "Elastic background detail.",
-                0.50,
-                PackPriority::ElasticContext,
-            ),
-        ];
-
-        let mut with_100_secrets = public_only.clone();
+        let make_public_base = || {
+            vec![
+                PackCandidate::public(
+                    2,
+                    "Grounded fact alpha = 1/128.",
+                    0.85,
+                    PackPriority::GroundedFact,
+                ),
+                PackCandidate::public(1, "Pinned guard beta_Q7.", 0.90, PackPriority::PinnedFact),
+                PackCandidate::public(
+                    3,
+                    "Elastic background detail.",
+                    0.50,
+                    PackPriority::ElasticContext,
+                ),
+            ]
+        };
+        let public_only = make_public_base();
+        let mut with_100_secrets = make_public_base();
         for k in 0u32..100u32 {
             // Mix Confined wrapper AND mistakenly Public wrapper carrying SECRET/NO_EGRESS/local_only.
             with_100_secrets.push(PackCandidate {
@@ -731,18 +761,19 @@ mod tests {
 
     #[test]
     fn packer_is_order_independent_and_respects_zero_and_utf8_budgets() {
-        let c1 = PackCandidate::public(10, "First fact 123.", 0.80, PackPriority::GroundedFact);
-        let c2 = PackCandidate::public(20, "Second fact 456.", 0.80, PackPriority::GroundedFact);
-        let c3 = PackCandidate::public(30, "Top guard.", 0.95, PackPriority::GuardRequired);
+        let make_triple = || {
+            (
+                PackCandidate::public(10, "First fact 123.", 0.80, PackPriority::GroundedFact),
+                PackCandidate::public(20, "Second fact 456.", 0.80, PackPriority::GroundedFact),
+                PackCandidate::public(30, "Top guard.", 0.95, PackPriority::GuardRequired),
+            )
+        };
+        let (a1, a2, a3) = make_triple();
+        let (b1, b2, b3) = make_triple();
         let hint = BudgetHint::nominal(120, 120, 32);
 
-        let a = pack_public_context(
-            &[c1.clone(), c2.clone(), c3.clone()],
-            &hint,
-            " | ",
-            ws_tokens,
-        );
-        let b = pack_public_context(&[c2, c3, c1], &hint, " | ", ws_tokens);
+        let a = pack_public_context(&[a1, a2, a3], &hint, " | ", ws_tokens);
+        let b = pack_public_context(&[b2, b3, b1], &hint, " | ", ws_tokens);
         assert_eq!(a, b);
         assert_eq!(a.adopted[0].id, 30);
         assert_eq!(a.adopted[1].id, 10);

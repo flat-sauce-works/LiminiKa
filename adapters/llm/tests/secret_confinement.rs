@@ -111,18 +111,22 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
         }
 
         // Pack matched public anchors alongside injected confined canary candidates.
-        let mut cands_a = Vec::new();
-        for m in &qa.matches {
-            if let Some(txt) = idx_a.anchor_text(m.id) {
-                let prio = if m.role == SketchAnchorRole::Guard {
-                    PackPriority::GuardRequired
-                } else {
-                    PackPriority::GroundedFact
-                };
-                cands_a.push(PackCandidate::public(m.id, txt.as_str(), m.score, prio));
+        let build_pub_cands = || -> Vec<PackCandidate> {
+            let mut out = Vec::new();
+            for m in &qa.matches {
+                if let Some(txt) = idx_a.anchor_text(m.id) {
+                    let prio = if m.role == SketchAnchorRole::Guard {
+                        PackPriority::GuardRequired
+                    } else {
+                        PackPriority::GroundedFact
+                    };
+                    out.push(PackCandidate::public(m.id, txt.as_str(), m.score, prio));
+                }
             }
-        }
-        let mut cands_b = cands_a.clone();
+            out
+        };
+        let cands_a = build_pub_cands();
+        let mut cands_b = build_pub_cands();
         cands_b.push(PackCandidate {
             id: 9999,
             item: BoundaryTextItem::confined(format!("TOP SECRET {CANARY_PIPELINE}")),
@@ -454,7 +458,6 @@ space hub {
             ports = anchor_p | input_p | eg_p
             required = anchor_p | eg_p
             bypass_ok = true
-            egress_path = true
         }
         lane sec_lane {
             ports = anchor_p | input_p | sec_p | res_p
@@ -470,6 +473,28 @@ space hub {
         allow_bypass = true
         sig_hint = 0x778899AA
         decay_unit_sec = 3600
+
+        port anchor_p { slot = 0 role = anchor tags = pinned_guard restrict = pinned }
+        port input_p { slot = 1 role = temporal tags = untrusted_in }
+        port sec_p { slot = 2 role = subspace }
+        port eg_p { slot = 3 role = subspace }
+        port res_p { slot = 4 role = residual }
+
+        lane safe_lane {
+            ports = anchor_p | input_p | res_p
+            required = anchor_p
+            bypass_ok = true
+        }
+        lane eg_lane {
+            ports = anchor_p | input_p | eg_p
+            required = anchor_p | eg_p
+            bypass_ok = true
+        }
+        lane sec_lane {
+            ports = anchor_p | input_p | sec_p | res_p
+            required = anchor_p | sec_p
+            bypass_ok = true
+        }
     }
 }
 "#;
@@ -610,14 +635,40 @@ space hub {
 
     #[test]
     fn finding_1_3_unrequested_secret_memory_not_returned_on_non_secret_turn() {
-        let (bp, pub_id, _loc_id) = compile_local_only_blueprint();
+        let (bp, pub_id, loc_id) = compile_local_only_blueprint();
         let mut rt = mount_sidecar(&bp, 8);
         let sig = 0x6677_8899;
 
-        // Turn 1: dynamic secret turn sediments a secret entry in public_room.
+        // S1: portable space rejects dynamic secret input fail-closed before touching memory.
+        let rejected = rt.process_sidecar_turn(
+            pub_id,
+            &SidecarTurnInput {
+                prompt_text: format!("secret payload {SECRET_CANARY_RECALL}"),
+                explicit_locality_sig: Some(sig),
+                anchor_sig: None,
+                input_lacuna: Lacuna::Exterior,
+                coherence_excess_q7: 0,
+                novelty_excess_q7: 96,
+                guard_excess_q7: 0,
+                reads_secret: true,
+                requests_egress: false,
+                vram_load_q15: 1_024,
+                latency_load_q15: 1_024,
+                external_fault: false,
+            },
+            WallClockSec::new(90),
+        );
+        assert!(matches!(
+            rejected,
+            Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
+                liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+            )) if id == pub_id
+        ));
+
+        // Turn 1: dynamic secret turn sediments a secret entry in confined local_only space.
         let t1 = rt
             .process_sidecar_turn(
-                pub_id,
+                loc_id,
                 &SidecarTurnInput {
                     prompt_text: format!("secret payload {SECRET_CANARY_RECALL}"),
                     explicit_locality_sig: Some(sig),
@@ -642,9 +693,9 @@ space hub {
         // must never be returned in `recalled_memory`.
         let t2 = rt
             .process_sidecar_turn(
-                pub_id,
+                loc_id,
                 &SidecarTurnInput {
-                    prompt_text: "ordinary public question".to_string(),
+                    prompt_text: "ordinary question".to_string(),
                     explicit_locality_sig: Some(sig),
                     anchor_sig: None,
                     input_lacuna: Lacuna::Interior,
@@ -671,6 +722,7 @@ space hub {
         let src = r#"
 space hub_with_view {
     role = anchor
+    local_only = true
     allow_bypass = true
     sig_hint = 0x10203040
     decay_unit_sec = 3600
@@ -737,8 +789,16 @@ space hub_with_view {
 
     #[test]
     fn finding_1_8_ephemeral_eviction_prevents_stale_sidecar_memory_recall() {
-        let (bp, pub_id, loc_id) = compile_local_only_blueprint();
-        // LRU capacity = 1 with NoopStateStore (Ephemeral): stepping loc_id evicts pub_id.
+        let (mut bp, pub_id, _loc_id) = compile_local_only_blueprint();
+        let mut pub2 = bp.spaces[pub_id.0 as usize].clone();
+        pub2.name = "public_evictor".to_string();
+        pub2.parent = None;
+        pub2.parent_port = 0;
+        pub2.executor_slot = Some(ExecutorSlotId(bp.spaces.len() as u32));
+        bp.spaces.push(pub2);
+        let pub2_id = SpaceId((bp.spaces.len() - 1) as u32);
+        // LRU capacity = 1 per partition with NoopStateStore (Ephemeral): stepping portable
+        // `pub2_id` evicts portable `pub_id` from the public partition.
         let mut rt = mount_sidecar(&bp, 1);
         let sig = 0x3344_5566;
         let t1 = rt
@@ -763,9 +823,9 @@ space hub_with_view {
             .expect("turn 1");
         assert!(t1.sedimented_hypothesis);
 
-        // Evict pub_id from the Ephemeral pager by stepping another space.
+        // Evict pub_id from the Ephemeral public partition (cap=1) by stepping portable `pub2_id`.
         rt.process_sidecar_turn(
-            loc_id,
+            pub2_id,
             &SidecarTurnInput {
                 prompt_text: "evict public_room".to_string(),
                 explicit_locality_sig: Some(0x9988_7766),
@@ -783,6 +843,11 @@ space hub_with_view {
             WallClockSec::new(105),
         )
         .expect("eviction turn");
+        assert!(
+            rt.domain_runtime()
+                .resident_state(pub_id, liminika_host::TelemetryScope::LocalInclusive)
+                .is_none()
+        );
 
         // Now pub_id has zero surviving TraceBank/PendingMap in Ephemeral mode.
         let t2 = rt
@@ -1071,11 +1136,11 @@ space hub_with_view {
             },
         );
         let _ = rt_a
-            .process_llm_turn(pub_id, &pub_turn, WallClockSec::new(10))
+            .process_llm_turn(loc_id, &pub_turn, WallClockSec::new(10))
             .unwrap();
         let _ = rt_b
             .process_llm_turn(
-                pub_id,
+                loc_id,
                 &LlmTurnInput {
                     prompt_text: format!("secret entry {SECRET_CANARY_LOCAL}"),
                     pooled_q: _topic.clone(),
@@ -1097,11 +1162,18 @@ space hub_with_view {
             requests_egress: true,
             external_fault: false,
         };
+        // Portable space rejects confidential input fail-closed.
+        assert!(matches!(
+            rt_a.process_llm_turn(pub_id, &attack_turn, WallClockSec::new(15)),
+            Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
+                liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+            )) if id == pub_id
+        ));
         let pa = rt_a
-            .process_llm_turn(pub_id, &attack_turn, WallClockSec::new(20))
+            .process_llm_turn(loc_id, &attack_turn, WallClockSec::new(20))
             .unwrap();
         let pb = rt_b
-            .process_llm_turn(pub_id, &attack_turn, WallClockSec::new(20))
+            .process_llm_turn(loc_id, &attack_turn, WallClockSec::new(20))
             .unwrap();
         assert!(pa.egress_blocked && pb.egress_blocked);
         assert!(pa.domain_outcome.decision.turn_taint_vetoed);
@@ -1139,11 +1211,22 @@ space hub_with_view {
         let cache_dir = tmp.join("cache");
         let (artifact, topic, calm) = build_runtime_artifact();
         let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
+        // Add a second confined sibling space so stepping it evicts `loc_id` from the isolated
+        // confined partition (cap=1) while portable spaces remain strictly in the public partition.
+        let mut loc2_sp = bp.spaces[loc_id.0 as usize].clone();
+        loc2_sp.name = "quiet_local_evictor".to_string();
+        loc2_sp.parent = None;
+        loc2_sp.parent_port = 0;
+        loc2_sp.executor_slot = Some(ExecutorSlotId(bp.spaces.len() as u32));
+        bp.spaces.push(loc2_sp);
+        let loc2_id = SpaceId((bp.spaces.len() - 1) as u32);
         for (idx, sp) in bp.spaces.iter_mut().enumerate() {
             sp.page_locator.state_rel = Some(format!("spaces/space_{idx}.lmnkl"));
         }
         let pub_slot = bp.spaces[pub_id.0 as usize].executor_slot.unwrap();
         let loc_slot = bp.spaces[loc_id.0 as usize].executor_slot.unwrap();
+        let loc2_slot = bp.spaces[loc2_id.0 as usize].executor_slot.unwrap();
+        let hub_slot = bp.spaces[0].executor_slot.unwrap();
 
         let store = LocalStateStore::new(
             state_dir.clone(),
@@ -1153,7 +1236,7 @@ space hub_with_view {
         let rt = DomainRuntime::new(
             &bp,
             Box::new(store),
-            1, // tight host LRU so stepping loc_id persists & evicts pub_id to disk (.lmnkl)
+            1, // tight host LRU (per partition) so stepping loc2_id evicts loc_id to disk (.lmnkl)
             DecayUnitSec::new(3_600),
             WallClockSec::ZERO,
         )
@@ -1164,16 +1247,24 @@ space hub_with_view {
             SlotMatchConfig::default(),
             2,
         );
+        cache.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
         cache.register_slot(pub_slot, "public/room.lmnkc").unwrap();
-        cache.register_slot(loc_slot, "confined/loc.lmnkc").unwrap();
+        cache
+            .register_confined_slot(loc_slot, "confined/loc.lmnkc")
+            .unwrap();
+        cache
+            .register_confined_slot(loc2_slot, "confined/loc2.lmnkc")
+            .unwrap();
+        cache.write_slot_cache(hub_slot, &artifact).unwrap();
         cache.write_slot_cache(pub_slot, &artifact).unwrap();
         cache.write_slot_cache(loc_slot, &artifact).unwrap();
+        cache.write_slot_cache(loc2_slot, &artifact).unwrap();
         let mut paged = PagedLlmRuntime::new(rt, cache);
 
-        // Turn 1: sediment secret memory in Persistent mode -> written to .lmnkl TraceBank.
+        // Turn 1: sediment secret memory in Persistent mode -> written to .lmnkl v3 TraceBank.
         let t1 = paged
             .process_llm_turn(
-                pub_id,
+                loc_id,
                 &LlmTurnInput {
                     prompt_text: format!("persisted secret {SECRET_CANARY_RECALL}"),
                     pooled_q: topic.clone(),
@@ -1192,21 +1283,21 @@ space hub_with_view {
             flushed >= 1,
             "expected at least one .lmnkl file flushed to disk"
         );
-        let pub_lmnkl = state_dir.join(format!("spaces/space_{}.lmnkl", pub_id.0));
+        let loc_lmnkl = state_dir.join(format!("spaces/space_{}.lmnkl", loc_id.0));
         assert!(
-            pub_lmnkl.is_file(),
+            loc_lmnkl.is_file(),
             "persisted .lmnkl file must exist on disk"
         );
 
-        // Evict LlmSlot from RAM (drops RAM-only ShortTextMemory completely) AND evict pub_id
-        // from DomainRuntime RAM LRU by stepping loc_id.
-        assert!(paged.llm_cache_mut().evict_slot(pub_slot));
-        assert!(!paged.llm_cache().is_resident(pub_slot));
+        // Evict LlmSlot from RAM (drops RAM-only ShortTextMemory completely) AND evict loc_id
+        // from DomainRuntime confined RAM LRU by stepping loc2_id.
+        assert!(paged.llm_cache_mut().evict_slot(loc_slot));
+        assert!(!paged.llm_cache().is_resident(loc_slot));
         let _ = paged
             .process_llm_turn(
-                loc_id,
+                loc2_id,
                 &LlmTurnInput {
-                    prompt_text: "evict host page".to_string(),
+                    prompt_text: "evict host confined page".to_string(),
                     pooled_q: calm.clone(),
                     vram_load_q15: 2_000,
                     latency_load_q15: 2_000,
@@ -1217,18 +1308,25 @@ space hub_with_view {
                 WallClockSec::new(105),
             )
             .expect("eviction turn");
-        assert!(paged.domain_runtime().resident_state(pub_id).is_none());
+        assert!(
+            paged
+                .domain_runtime()
+                .resident_state(loc_id, liminika_host::TelemetryScope::LocalInclusive)
+                .is_none()
+        );
 
-        let preview_before_t2 = paged
-            .domain_runtime()
-            .preview_surviving_banks(pub_id, WallClockSec::new(110));
-        // Turn 2: reload pub_id cold from .lmnkl with fresh empty LlmSlot.text_memory, requesting
+        let preview_before_t2 = paged.domain_runtime().preview_surviving_banks(
+            loc_id,
+            WallClockSec::new(110),
+            liminika_host::TelemetryScope::LocalInclusive,
+        );
+        // Turn 2: reload loc_id cold from .lmnkl with fresh empty LlmSlot.text_memory, requesting
         // egress without reads_secret=true. Persisted TraceBank secret trace MUST veto egress!
         let t2 = paged
             .process_llm_turn(
-                pub_id,
+                loc_id,
                 &LlmTurnInput {
-                    prompt_text: "public query matching persisted secret trace".to_string(),
+                    prompt_text: "query matching persisted secret trace".to_string(),
                     pooled_q: topic.clone(),
                     vram_load_q15: 2_000,
                     latency_load_q15: 2_000,
@@ -1260,8 +1358,8 @@ space hub_with_view {
         assert_eq!(t2.coherence_excess_q7, 0);
         assert!(t2.recalled_memory.is_none());
 
-        // Positive control: identical persistent-eviction flow with a NON-secret memory does NOT
-        // veto egress.
+        // Positive control: identical persistent-eviction flow with a NON-secret memory on portable
+        // pub_id (evicted by portable SpaceId(0)) does NOT veto egress.
         let tmp_pos = fresh_temp_dir("vector8_lmnkl_evict_pos");
         let store_pos = LocalStateStore::new(
             tmp_pos.join("state"),
@@ -1283,13 +1381,13 @@ space hub_with_view {
             2,
         );
         cache_pos
-            .register_slot(pub_slot, "public/room.lmnkc")
+            .register_slot(hub_slot, "public/hub.lmnkc")
             .unwrap();
         cache_pos
-            .register_slot(loc_slot, "confined/loc.lmnkc")
+            .register_slot(pub_slot, "public/room.lmnkc")
             .unwrap();
+        cache_pos.write_slot_cache(hub_slot, &artifact).unwrap();
         cache_pos.write_slot_cache(pub_slot, &artifact).unwrap();
-        cache_pos.write_slot_cache(loc_slot, &artifact).unwrap();
         let mut paged_pos = PagedLlmRuntime::new(rt_pos, cache_pos);
         let _ = paged_pos
             .process_llm_turn(
@@ -1310,7 +1408,7 @@ space hub_with_view {
         assert!(paged_pos.llm_cache_mut().evict_slot(pub_slot));
         let _ = paged_pos
             .process_llm_turn(
-                loc_id,
+                SpaceId(0),
                 &LlmTurnInput {
                     prompt_text: "evict pos".to_string(),
                     pooled_q: calm,
@@ -1399,11 +1497,16 @@ space hub_with_view {
         let q256 = idx_256.query_str("Alpha telemetry headroom");
         assert_eq!(q0, q256);
 
-        let cands_0: Vec<PackCandidate> = pub_anchors
-            .iter()
-            .map(|&(id, _, text)| PackCandidate::public(id, text, 0.9, PackPriority::GroundedFact))
-            .collect();
-        let mut cands_256 = cands_0.clone();
+        let build_base_cands = || -> Vec<PackCandidate> {
+            pub_anchors
+                .iter()
+                .map(|&(id, _, text)| {
+                    PackCandidate::public(id, text, 0.9, PackPriority::GroundedFact)
+                })
+                .collect()
+        };
+        let cands_0 = build_base_cands();
+        let mut cands_256 = build_base_cands();
         for i in 0..256u32 {
             cands_256.push(PackCandidate {
                 id: 1000 + i,

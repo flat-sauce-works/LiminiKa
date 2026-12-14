@@ -10,9 +10,10 @@ use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_BOUND_BANK,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_TRACE_BANK, SectionInput,
 };
-use liminika_host::{LMNKL_SCHEMA_VERSION, SECTION_HOST_META, WallClockSec};
+use liminika_host::{LMNKL_SCHEMA_VERSION, SECTION_HOST_META, StateLoadExpectation, WallClockSec};
 use liminika_store::{
-    IntegrityPolicy, SigningKeyPair, VerifyingPublicKey, decode_lmnkl, seal_container_sections,
+    IntegrityPolicy, SigningKeyPair, VerifyingPublicKey, decode_lmnkl_for_space,
+    seal_container_sections,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -20,7 +21,7 @@ static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
     LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
 
-const HOST_META_BYTES: usize = 96;
+const HOST_META_BYTES: usize = 112;
 const KERNEL_STATE_BYTES: usize = 20;
 const TRACE_BANK_BYTES: usize = 256;
 const BOUND_BANK_BYTES: usize = 32;
@@ -36,25 +37,37 @@ fn fill_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Raw byte path with decoupled 4-byte expected topology CRC32.
-    let (expected_crc, payload) = if let Some((head, tail)) = data.split_at_checked(4) {
-        (
-            u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
-            tail,
-        )
-    } else {
-        (0, data)
+    // 1. Raw byte path with decoupled 4-byte expected topology CRC32 and 4-byte space_binding_crc32.
+    let (expected_crc, expected_binding_crc, payload) =
+        if let Some((head, tail)) = data.split_at_checked(8) {
+            (
+                u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
+                u32::from_le_bytes([head[4], head[5], head[6], head[7]]),
+                tail,
+            )
+        } else {
+            (0, 0, data)
+        };
+    let expect_local = StateLoadExpectation {
+        topology_crc32: expected_crc,
+        space_binding_crc32: expected_binding_crc,
+        is_local_only: true,
     };
-    let _ = decode_lmnkl(payload, expected_crc, &IntegrityPolicy::AllowUnsigned);
-    let _ = decode_lmnkl(payload, expected_crc, &IntegrityPolicy::RequireContentHash);
-    let _ = decode_lmnkl(
+    let expect_public = StateLoadExpectation {
+        topology_crc32: expected_crc,
+        space_binding_crc32: expected_binding_crc,
+        is_local_only: false,
+    };
+    let _ = decode_lmnkl_for_space(payload, expect_local, &IntegrityPolicy::AllowUnsigned);
+    let _ = decode_lmnkl_for_space(payload, expect_public, &IntegrityPolicy::RequireContentHash);
+    let _ = decode_lmnkl_for_space(
         payload,
-        expected_crc,
+        expect_local,
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
     );
 
-    // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl`
-    //    SSOT decoders (HostMeta 96B, KernelState 20B, TraceBank 256B, BoundBank 32B, PendingMap).
+    // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl` v3
+    //    SSOT decoders (HostMeta 112B, KernelState 20B, TraceBank 256B, BoundBank 32B, PendingMap).
     let Some((&mode, body)) = payload.split_first() else {
         return;
     };
@@ -74,12 +87,15 @@ fuzz_target!(|data: &[u8]| {
     };
 
     if (mode & 0x01) != 0 {
-        // Stamp valid schema version and matching topology_crc32 to pass outer HostMeta guards.
+        // Stamp valid v3 schema version, topology_crc32, space_binding_crc32, and zero reserved.
         meta_buf[0..4].copy_from_slice(&LMNKL_SCHEMA_VERSION.to_le_bytes());
         meta_buf[20..24].copy_from_slice(&expected_crc.to_le_bytes());
+        meta_buf[32..36].copy_from_slice(&((u32::from(mode >> 4)) & 0x03).to_le_bytes());
+        meta_buf[36..40].copy_from_slice(&expected_binding_crc.to_le_bytes());
+        meta_buf[40..48].fill(0);
         if (mode & 0x02) != 0 {
             // Zero the 64-byte embedded BoundaryPulse so fuzzing reaches the 4 state banks.
-            meta_buf[32..96].fill(0);
+            meta_buf[48..112].fill(0);
         }
         // Synchronize kernel_state.epoch_id with HostMeta.logical_epoch_id and zero reserved.
         kstate_buf[0..4].copy_from_slice(&meta_buf[4..8]);
@@ -133,6 +149,11 @@ fuzz_target!(|data: &[u8]| {
         } else {
             IntegrityPolicy::RequireContentHash
         };
-        let _ = decode_lmnkl(&sealed, expected_crc, &policy);
+        let expect = if (mode & 0x08) != 0 {
+            expect_public
+        } else {
+            expect_local
+        };
+        let _ = decode_lmnkl_for_space(&sealed, expect, &policy);
     }
 });

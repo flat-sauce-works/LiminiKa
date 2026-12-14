@@ -20,9 +20,11 @@ use liminika_core::{
     TraceBank, TraceSlot,
 };
 use liminika_host::{
-    DecayUnitSec, DormantSpaceState, EXT_LOCAL_STATE, HOST_BOUND_AXES, HOST_PENDING_CAP,
-    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META,
-    SpaceStateStore, StateStoreError, WallClockSec,
+    DecayUnitSec, DormantSpaceState, EXT_LOCAL_STATE, HOST_BOUND_AXES,
+    HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_KNOWN_FLAGS, HOST_PENDING_CAP, HOST_TRACE_CAP,
+    HostMeta, LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META, SpaceStateStore,
+    StateLoadExpectation, StateStoreError, StateVerificationFailure, WallClockSec,
+    scrub_vec_capacity,
 };
 use liminika_kernel::{
     ChannelFace, ChannelFaceRaw, ChannelMaskSpec, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
@@ -42,13 +44,13 @@ use crate::integrity::{
 };
 use crate::path_guard::PathGuardError;
 
-const HOST_META_BYTES: usize = 96;
+const HOST_META_BYTES: usize = 112;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
 const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
 const PENDING_RECORD_BYTES: usize = 30;
 
-/// Structured fail-closed error returned by `.lmnkl` codec and [`LocalStateStore`].
+/// Structured fail-closed error returned by `.lmnkl` v3 codec and [`LocalStateStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateIoError {
     /// Underlying `Lv.2` container error.
@@ -57,11 +59,11 @@ pub enum StateIoError {
     Integrity(IntegrityError),
     /// Path guard validation error.
     PathGuard(PathGuardError),
-    /// Filesystem I/O failure.
-    Io(String),
+    /// Filesystem I/O failure exposing strictly its coarse [`std::io::ErrorKind`].
+    Io(std::io::ErrorKind),
     /// Container lacked mandatory `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT` flags.
     MissingLocalSnapshotFlags,
-    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`].
+    /// Host metadata schema version disagreed with [`LMNKL_SCHEMA_VERSION`] (`3`).
     UnsupportedSchema(u32),
     /// Persisted `topology_crc32` disagreed with the expected blueprint topology.
     TopologyCrcMismatch {
@@ -70,13 +72,22 @@ pub enum StateIoError {
         /// Observed CRC32 inside the `.lmnkl` container.
         found: u32,
     },
+    /// Persisted `space_binding_crc32` disagreed with the expected target space identity.
+    SpaceBindingCrcMismatch {
+        /// Expected space binding CRC32 from the active atlas node.
+        expected: u32,
+        /// Observed space binding CRC32 inside the `.lmnkl` v3 `HostMeta`.
+        found: u32,
+    },
+    /// `HostMeta` carried unknown `origin_flags` bits or non-zero `reserved` bytes.
+    ReservedBitsNonZero,
     /// Required section was absent, truncated, or failed `Lv.1`/`Lv.2` SSOT restore validation.
     InvalidSectionPayload(String),
     /// Attempted to persist state while store is configured in [`PersistenceMode::Ephemeral`].
     EphemeralPersistDenied,
     /// Attempted to downgrade-load a `.lmnkl` snapshot carrying persisted confidential or
-    /// `local_only` markers (`POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`,
-    /// or `RESTRICT_NO_EGRESS`) into a strictly non-`local_only` public target space.
+    /// `local_only` markers (`origin_flags`, `last_pulse`, `trace_bank`, or `pending_map`) into a
+    /// strictly non-`local_only` public target space.
     ConfidentialDowngradeDenied,
 }
 
@@ -86,7 +97,7 @@ impl fmt::Display for StateIoError {
             Self::Container(e) => write!(f, "container error: {e:?}"),
             Self::Integrity(e) => write!(f, "integrity error: {e}"),
             Self::PathGuard(e) => write!(f, "path guard error: {e}"),
-            Self::Io(msg) => write!(f, "state I/O error: {msg}"),
+            Self::Io(kind) => write!(f, "state I/O error: {kind:?}"),
             Self::MissingLocalSnapshotFlags => f.write_str(
                 ".lmnkl container missing CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT",
             ),
@@ -95,6 +106,13 @@ impl fmt::Display for StateIoError {
                 f,
                 ".lmnkl topology_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
             ),
+            Self::SpaceBindingCrcMismatch { expected, found } => write!(
+                f,
+                ".lmnkl space_binding_crc32 mismatch: expected 0x{expected:08X}, found 0x{found:08X}"
+            ),
+            Self::ReservedBitsNonZero => {
+                f.write_str(".lmnkl HostMeta reserved bits or unknown origin_flags non-zero")
+            }
             Self::InvalidSectionPayload(msg) => write!(f, "invalid .lmnkl section payload: {msg}"),
             Self::EphemeralPersistDenied => {
                 f.write_str("disk persistence denied in ephemeral mode")
@@ -132,10 +150,9 @@ impl From<FsIoError> for StateIoError {
         match e {
             FsIoError::PathGuard(pg) => Self::PathGuard(pg),
             FsIoError::LimitExceeded => Self::Container(ContainerError::Corrupted),
-            FsIoError::Rng(msg)
-            | FsIoError::NotFound(msg)
-            | FsIoError::Io(msg)
-            | FsIoError::IoKind(_, msg) => Self::Io(msg),
+            FsIoError::NotFound(_) => Self::Io(std::io::ErrorKind::NotFound),
+            FsIoError::Rng(_) | FsIoError::Io(_) => Self::Io(std::io::ErrorKind::Other),
+            FsIoError::IoKind(kind, _) => Self::Io(kind),
         }
     }
 }
@@ -145,23 +162,59 @@ impl From<StateIoError> for StateStoreError {
         match err {
             StateIoError::EphemeralPersistDenied => Self::EphemeralPersistDenied,
             StateIoError::PathGuard(e) => Self::PathGuard(e),
-            StateIoError::Io(msg) => Self::Io(msg),
-            other => Self::VerificationFailed(other.to_string()),
+            StateIoError::Io(kind) => Self::Io(kind),
+            StateIoError::Container(_) => {
+                Self::VerificationFailed(StateVerificationFailure::ContainerCorrupted)
+            }
+            StateIoError::Integrity(_) => {
+                Self::VerificationFailed(StateVerificationFailure::IntegrityFailed)
+            }
+            StateIoError::MissingLocalSnapshotFlags => {
+                Self::VerificationFailed(StateVerificationFailure::MissingLocalSnapshotFlags)
+            }
+            StateIoError::UnsupportedSchema(_) => {
+                Self::VerificationFailed(StateVerificationFailure::UnsupportedSchema)
+            }
+            StateIoError::TopologyCrcMismatch { .. } => {
+                Self::VerificationFailed(StateVerificationFailure::TopologyCrcMismatch)
+            }
+            StateIoError::SpaceBindingCrcMismatch { .. } => {
+                Self::VerificationFailed(StateVerificationFailure::SpaceBindingCrcMismatch)
+            }
+            StateIoError::ReservedBitsNonZero => {
+                Self::VerificationFailed(StateVerificationFailure::ReservedBitsNonZero)
+            }
+            StateIoError::InvalidSectionPayload(_) => {
+                Self::VerificationFailed(StateVerificationFailure::InvalidSectionPayload)
+            }
+            StateIoError::ConfidentialDowngradeDenied => {
+                Self::VerificationFailed(StateVerificationFailure::ConfidentialDowngradeDenied)
+            }
         }
     }
 }
 
-/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` bytes sealed with
+/// Encodes [`DormantSpaceState`] into canonical Little-Endian `.lmnkl` v3 bytes sealed with
 /// `CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL`, BLAKE3 (`0xFF03`), and optional Ed25519
 /// signature (`0xFF02`).
 ///
+/// Monotonically latches `HOST_META_FLAG_EVER_CONFIDENTIAL` whenever `state` carries any
+/// confidential marker, and rejects unknown `origin_flags` bits fail-closed.
+///
 /// # Errors
-/// Returns [`StateIoError`] if sealing or container framing fails.
+/// Returns [`StateIoError`] if `origin_flags` carries reserved bits or sealing/framing fails.
 pub fn encode_lmnkl(
     state: &DormantSpaceState,
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, StateIoError> {
-    let meta_bytes = encode_host_meta(&state.meta);
+    if (state.meta.origin_flags & !HOST_META_KNOWN_FLAGS) != 0 {
+        return Err(StateIoError::ReservedBitsNonZero);
+    }
+    let mut meta_to_encode = state.meta;
+    if state.has_confidential_markers() {
+        meta_to_encode.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+    }
+    let meta_bytes = encode_host_meta(&meta_to_encode);
     let kstate_bytes = encode_kernel_state(&state.kernel_state);
     let trace_bytes = encode_trace_bank(&state.trace_bank);
     let bound_bytes = encode_bound_bank(&state.bound_bank);
@@ -205,15 +258,25 @@ pub fn encode_lmnkl(
     Ok(sealed)
 }
 
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer, reconstructing all four state sections
-/// via `Lv.1`/`Lv.2` SSOT verified restore APIs.
+/// Parses and fail-closed verifies a `.lmnkl` v3 byte buffer against [`StateLoadExpectation`],
+/// enforcing schema v3 (`112 B` `HostMeta`), `topology_crc32`, irreversible confidential-to-public
+/// downgrade denial, and per-space `space_binding_crc32`.
+///
+/// Verification order:
+/// 1. Cryptographic container integrity, `CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT`, and
+///    `topology_crc32` + v3 schema (`UnsupportedSchema` on v1/v2).
+/// 2. State-bank SSOT verified restoration (`KernelState`, `TraceBank`, `BoundBank`, `PendingMap`).
+/// 3. Irreversible confidential downgrade barrier (`ConfidentialDowngradeDenied` when
+///    `!expect.is_local_only && state.has_confidential_markers()`).
+/// 4. Per-space identity binding (`SpaceBindingCrcMismatch` when `meta.space_binding_crc32 !=
+///    expect.space_binding_crc32`).
 ///
 /// # Errors
-/// Returns [`StateIoError`] on CRC32/integrity failure, missing `LOCAL | SNAPSHOT` flags,
-/// `topology_crc32` mismatch, or invalid state-bank invariants.
-pub fn decode_lmnkl(
+/// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, reserved bits,
+/// state-bank, confidential downgrade-load, or space-binding mismatch violations.
+pub fn decode_lmnkl_for_space(
     bytes: &[u8],
-    expected_topology_crc32: u32,
+    expect: StateLoadExpectation,
     policy: &IntegrityPolicy,
 ) -> Result<DormantSpaceState, StateIoError> {
     let _report = verify_container_integrity(bytes, policy)?;
@@ -223,9 +286,9 @@ pub fn decode_lmnkl(
     if (hdr.container_flags & req_flags) != req_flags {
         return Err(StateIoError::MissingLocalSnapshotFlags);
     }
-    if hdr.topology_crc32 != expected_topology_crc32 {
+    if hdr.topology_crc32 != expect.topology_crc32 {
         return Err(StateIoError::TopologyCrcMismatch {
-            expected: expected_topology_crc32,
+            expected: expect.topology_crc32,
             found: hdr.topology_crc32,
         });
     }
@@ -234,12 +297,9 @@ pub fn decode_lmnkl(
         StateIoError::InvalidSectionPayload("missing 0x0100 host meta".to_string())
     })?;
     let meta = decode_host_meta(meta_raw)?;
-    if meta.schema_version != LMNKL_SCHEMA_VERSION {
-        return Err(StateIoError::UnsupportedSchema(meta.schema_version));
-    }
-    if meta.topology_crc32 != expected_topology_crc32 {
+    if meta.topology_crc32 != expect.topology_crc32 {
         return Err(StateIoError::TopologyCrcMismatch {
-            expected: expected_topology_crc32,
+            expected: expect.topology_crc32,
             found: meta.topology_crc32,
         });
     }
@@ -270,41 +330,27 @@ pub fn decode_lmnkl(
         .ok_or_else(|| StateIoError::InvalidSectionPayload("missing pending map".to_string()))?;
     let pending_map = decode_pending_map(pending_raw)?;
 
-    Ok(DormantSpaceState {
+    let state = DormantSpaceState {
         meta,
         kernel_state,
         trace_bank,
         bound_bank,
         pending_map,
-    })
-}
-
-/// Parses and fail-closed verifies a `.lmnkl` byte buffer for a target space with static
-/// `target_is_local_only` confinement, rejecting confidential-to-public downgrade loads without
-/// altering the `.lmnkl` v2 wire format.
-///
-/// When `target_is_local_only == false`, any persisted `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`,
-/// `RESTRICT_LOCAL_ONLY`, or `RESTRICT_NO_EGRESS` marker inside `last_pulse`, `trace_bank`, or
-/// `pending_map` fails closed with [`StateIoError::ConfidentialDowngradeDenied`].
-///
-/// # Errors
-/// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, state-bank, or
-/// confidential downgrade-load violations.
-pub fn decode_lmnkl_for_space(
-    bytes: &[u8],
-    expected_topology_crc32: u32,
-    policy: &IntegrityPolicy,
-    target_is_local_only: bool,
-) -> Result<DormantSpaceState, StateIoError> {
-    let state = decode_lmnkl(bytes, expected_topology_crc32, policy)?;
-    if !target_is_local_only && state.has_confidential_markers() {
+    };
+    if !expect.is_local_only && state.has_confidential_markers() {
         return Err(StateIoError::ConfidentialDowngradeDenied);
+    }
+    if state.meta.space_binding_crc32 != expect.space_binding_crc32 {
+        return Err(StateIoError::SpaceBindingCrcMismatch {
+            expected: expect.space_binding_crc32,
+            found: state.meta.space_binding_crc32,
+        });
     }
     Ok(state)
 }
 
-/// Disk-backed `.lmnkl` state store enforcing `path_guard`, atomic writes, `.corrupt`
-/// quarantine on tampered/mismatched loads, optional Ed25519 signing, and hard refusal in
+/// Disk-backed `.lmnkl` v3 state store enforcing `path_guard`, atomic writes, `.corrupt`
+/// quarantine on tampered/corrupted loads, optional Ed25519 signing, and hard refusal in
 /// [`PersistenceMode::Ephemeral`].
 #[derive(Debug)]
 pub struct LocalStateStore {
@@ -351,7 +397,8 @@ impl LocalStateStore {
         self.mode
     }
 
-    /// Atomically saves `state` to `rel_path` beneath `root_dir` (`.tmp` -> `sync_all` -> rename).
+    /// Atomically saves `state` to `rel_path` beneath `root_dir` (`.tmp` -> `sync_all` -> rename),
+    /// scrubbing the encoded buffer across full capacity before return.
     ///
     /// # Errors
     /// Returns [`StateIoError::EphemeralPersistDenied`] in ephemeral mode, or path/encoding/I/O
@@ -364,59 +411,32 @@ impl LocalStateStore {
         if self.mode == PersistenceMode::Ephemeral {
             return Err(StateIoError::EphemeralPersistDenied);
         }
-        let encoded = encode_lmnkl(state, self.signing_key.as_ref())?;
-        let target =
-            write_atomic_confined_state(&self.root_dir, rel_path, EXT_LOCAL_STATE, &encoded)?;
+        let mut encoded = encode_lmnkl(state, self.signing_key.as_ref())?;
+        let res = write_atomic_confined_state(&self.root_dir, rel_path, EXT_LOCAL_STATE, &encoded);
+        scrub_vec_capacity(&mut encoded);
+        let target = res?;
         Ok(target)
     }
 
-    /// Loads and verifies `.lmnkl` state from `rel_path`.
+    /// Loads and verifies `.lmnkl` v3 state from `rel_path` against `expect`, enforcing the
+    /// irreversible confidential downgrade barrier and per-space identity binding.
     ///
-    /// Returns `Ok(None)` when the file does not yet exist (blank dormant space). On CRC32,
-    /// integrity, flag, or `topology_crc32` failure, quarantines the offending file to
-    /// `<file>.corrupt` (in persistent mode) and returns `Err(...)` fail-closed.
-    ///
-    /// # Errors
-    /// Returns [`StateIoError`] on path guard rejection, I/O error, or verification failure.
-    pub fn load_state_file(
-        &self,
-        rel_path: &str,
-        expected_topology_crc32: u32,
-    ) -> Result<Option<DormantSpaceState>, StateIoError> {
-        self.load_state_file_inner(rel_path, expected_topology_crc32, None)
-    }
-
-    /// Loads and verifies `.lmnkl` state from `rel_path` while enforcing an irreversible
-    /// confidentiality barrier against loading secret/`local_only` snapshots into a public
-    /// (`target_is_local_only == false`) space.
-    ///
-    /// Returns `Err(StateIoError::ConfidentialDowngradeDenied)` without quarantining the valid
-    /// on-disk `.lmnkl` file so the original confidential state remains intact for its rightful
-    /// `local_only` owner.
+    /// Returns `Ok(None)` when the file does not yet exist (blank dormant space).
+    /// Returns `Err(StateIoError::ConfidentialDowngradeDenied)` or
+    /// `Err(StateIoError::SpaceBindingCrcMismatch { .. })` **without** quarantining the valid
+    /// on-disk `.lmnkl` file so another space cannot destroy its rightful owner's persisted state.
+    /// Other integrity/framing/schema/topology errors quarantine `<file>.corrupt` in persistent
+    /// mode.
     ///
     /// # Errors
-    /// Returns [`StateIoError`] on path guard rejection, I/O error, verification failure, or
-    /// confidential downgrade attempt.
+    /// Returns [`StateIoError`] on path guard rejection, I/O error, verification failure,
+    /// confidential downgrade attempt, or space-binding mismatch.
     pub fn load_state_file_for_space(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
-        target_is_local_only: bool,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateIoError> {
-        self.load_state_file_inner(
-            rel_path,
-            expected_topology_crc32,
-            Some(target_is_local_only),
-        )
-    }
-
-    fn load_state_file_inner(
-        &self,
-        rel_path: &str,
-        expected_topology_crc32: u32,
-        target_is_local_only: Option<bool>,
-    ) -> Result<Option<DormantSpaceState>, StateIoError> {
-        let Some((target, bytes)) =
+        let Some((target, mut bytes)) =
             (match read_confined_bounded_file(&self.root_dir, rel_path, MAX_CONTAINER_BYTES as u64)
             {
                 Ok(opt) => opt,
@@ -431,20 +451,14 @@ impl LocalStateStore {
         else {
             return Ok(None);
         };
-        let decoded = match target_is_local_only {
-            Some(is_local) => decode_lmnkl_for_space(
-                &bytes,
-                expected_topology_crc32,
-                &self.integrity_policy,
-                is_local,
-            ),
-            None => decode_lmnkl(&bytes, expected_topology_crc32, &self.integrity_policy),
-        };
+        let decoded = decode_lmnkl_for_space(&bytes, expect, &self.integrity_policy);
+        scrub_vec_capacity(&mut bytes);
         match decoded {
             Ok(state) => Ok(Some(state)),
-            Err(StateIoError::ConfidentialDowngradeDenied) => {
-                Err(StateIoError::ConfidentialDowngradeDenied)
-            }
+            Err(
+                err @ (StateIoError::ConfidentialDowngradeDenied
+                | StateIoError::SpaceBindingCrcMismatch { .. }),
+            ) => Err(err),
             Err(err) => {
                 if self.mode == PersistenceMode::Persistent {
                     quarantine_corrupt_file(&target);
@@ -464,9 +478,9 @@ impl SpaceStateStore for LocalStateStore {
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
-        self.load_state_file(rel_path, expected_topology_crc32)
+        self.load_state_file_for_space(rel_path, expect)
             .map_err(StateStoreError::from)
     }
 
@@ -572,19 +586,39 @@ fn encode_host_meta(m: &HostMeta) -> [u8; HOST_META_BYTES] {
     out[20..24].copy_from_slice(&m.topology_crc32.to_le_bytes());
     out[24..28].copy_from_slice(&m.last_seen_parent_epoch.to_le_bytes());
     out[28..32].copy_from_slice(&m.phase_window_bits.to_le_bytes());
-    out[32..96].copy_from_slice(&encode_pulse_le(&m.last_pulse));
+    out[32..36].copy_from_slice(&m.origin_flags.to_le_bytes());
+    out[36..40].copy_from_slice(&m.space_binding_crc32.to_le_bytes());
+    // Bytes 40..48 are strictly zero-initialized reserved bytes.
+    out[48..112].copy_from_slice(&encode_pulse_le(&m.last_pulse));
     out
 }
 
 fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
+    if b.len() < 4 {
+        return Err(StateIoError::InvalidSectionPayload(format!(
+            "host meta truncated: expected {HOST_META_BYTES} bytes, got {}",
+            b.len()
+        )));
+    }
+    let schema_version = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if schema_version != LMNKL_SCHEMA_VERSION {
+        return Err(StateIoError::UnsupportedSchema(schema_version));
+    }
     if b.len() != HOST_META_BYTES {
         return Err(StateIoError::InvalidSectionPayload(format!(
             "host meta expected {HOST_META_BYTES} bytes, got {}",
             b.len()
         )));
     }
+    let origin_flags = u32::from_le_bytes([b[32], b[33], b[34], b[35]]);
+    if (origin_flags & !HOST_META_KNOWN_FLAGS) != 0 {
+        return Err(StateIoError::ReservedBitsNonZero);
+    }
+    if b[40..48] != [0u8; 8] {
+        return Err(StateIoError::ReservedBitsNonZero);
+    }
     Ok(HostMeta {
-        schema_version: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        schema_version,
         logical_epoch_id: LogicalEpoch::from_le_bytes([b[4], b[5], b[6], b[7]]),
         last_active_unix_sec: WallClockSec::from_le_bytes([
             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
@@ -593,7 +627,9 @@ fn decode_host_meta(b: &[u8]) -> Result<HostMeta, StateIoError> {
         topology_crc32: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
         last_seen_parent_epoch: LogicalEpoch::from_le_bytes([b[24], b[25], b[26], b[27]]),
         phase_window_bits: u32::from_le_bytes([b[28], b[29], b[30], b[31]]),
-        last_pulse: decode_pulse_le(&b[32..96])?,
+        origin_flags,
+        space_binding_crc32: u32::from_le_bytes([b[36], b[37], b[38], b[39]]),
+        last_pulse: decode_pulse_le(&b[48..112])?,
     })
 }
 
@@ -884,8 +920,9 @@ mod tests {
     }
 
     #[test]
-    fn lmnkl_v2_roundtrips_new_pulse_and_temporal_kind_and_rejects_v1() {
+    fn lmnkl_v3_roundtrips_and_rejects_v2_and_binding_mismatch_and_reserved_bits() {
         use liminika_core::BoundBank;
+        use liminika_host::{HOST_META_FLAG_LOCAL_ONLY, compute_space_binding_crc32};
         use liminika_kernel::PhysicalBoundSpec;
         use liminika_liminal::{
             PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_TIMELESS_DOMAIN, TEMPORAL_KIND_TIMELESS,
@@ -925,6 +962,12 @@ mod tests {
             PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
             PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
         ];
+        let bind_crc = compute_space_binding_crc32("root", None, false, Some("spaces/root.lmnkl"));
+        let expect = StateLoadExpectation {
+            topology_crc32: 0xDEAD_BEEF,
+            space_binding_crc32: bind_crc,
+            is_local_only: false,
+        };
         let state = DormantSpaceState {
             meta: HostMeta {
                 schema_version: LMNKL_SCHEMA_VERSION,
@@ -934,6 +977,8 @@ mod tests {
                 topology_crc32: 0xDEAD_BEEF,
                 last_seen_parent_epoch: LogicalEpoch::new(42),
                 phase_window_bits: 0b1010_0101,
+                origin_flags: 0,
+                space_binding_crc32: bind_crc,
                 last_pulse: pulse,
             },
             kernel_state: kstate,
@@ -942,22 +987,62 @@ mod tests {
             pending_map: hmap,
         };
 
-        let bytes = encode_lmnkl(&state, None).expect("encode v2 .lmnkl");
+        let bytes = encode_lmnkl(&state, None).expect("encode v3 .lmnkl");
         let decoded =
-            decode_lmnkl(&bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap();
+            decode_lmnkl_for_space(&bytes, expect, &IntegrityPolicy::RequireContentHash).unwrap();
         assert_eq!(decoded, state);
         assert_eq!(
             decoded.pending_map.get(0).unwrap().face.raw().temporal_kind,
             TEMPORAL_KIND_TIMELESS
         );
 
-        // Legacy schema v1 container must fail closed with `UnsupportedSchema(1)`.
+        // Wrong space_binding_crc32 must fail closed with `SpaceBindingCrcMismatch`.
+        let wrong_expect = StateLoadExpectation {
+            space_binding_crc32: bind_crc ^ 1,
+            ..expect
+        };
+        assert_eq!(
+            decode_lmnkl_for_space(&bytes, wrong_expect, &IntegrityPolicy::RequireContentHash)
+                .unwrap_err(),
+            StateIoError::SpaceBindingCrcMismatch {
+                expected: bind_crc ^ 1,
+                found: bind_crc,
+            }
+        );
+
+        // Legacy schema v2 container must fail closed with `UnsupportedSchema(2)`.
         let mut legacy = state.clone();
-        legacy.meta.schema_version = 1;
-        let v1_bytes = encode_lmnkl(&legacy, None).expect("encode v1 fixture");
-        let err =
-            decode_lmnkl(&v1_bytes, 0xDEAD_BEEF, &IntegrityPolicy::RequireContentHash).unwrap_err();
-        assert_eq!(err, StateIoError::UnsupportedSchema(1));
+        legacy.meta.schema_version = 2;
+        let v2_bytes = encode_lmnkl(&legacy, None).expect("encode v2 fixture");
+        let err = decode_lmnkl_for_space(&v2_bytes, expect, &IntegrityPolicy::RequireContentHash)
+            .unwrap_err();
+        assert_eq!(err, StateIoError::UnsupportedSchema(2));
+
+        // Reserved origin_flags bit must fail closed on encode AND decode.
+        let mut bad_flags = state.clone();
+        bad_flags.meta.origin_flags = 1u32 << 5;
+        assert_eq!(
+            encode_lmnkl(&bad_flags, None).unwrap_err(),
+            StateIoError::ReservedBitsNonZero
+        );
+        let mut raw_meta = encode_host_meta(&state.meta);
+        raw_meta[40] = 0x01;
+        assert_eq!(
+            decode_host_meta(&raw_meta).unwrap_err(),
+            StateIoError::ReservedBitsNonZero
+        );
+        let mut local_origin = state.clone();
+        local_origin.meta.origin_flags = HOST_META_FLAG_LOCAL_ONLY;
+        let local_origin_bytes = encode_lmnkl(&local_origin, None).expect("encode local origin");
+        assert_eq!(
+            decode_lmnkl_for_space(
+                &local_origin_bytes,
+                expect,
+                &IntegrityPolicy::RequireContentHash
+            )
+            .unwrap_err(),
+            StateIoError::ConfidentialDowngradeDenied
+        );
 
         // Repeated atomic saves overwrite cleanly and leave zero temporary files behind.
         let tmp_dir =
@@ -978,10 +1063,21 @@ mod tests {
             .expect("overwrite atomic save");
         assert_eq!(p1, p2);
         let reloaded = store
-            .load_state_file("spaces/root.lmnkl", 0xDEAD_BEEF)
+            .load_state_file_for_space("spaces/root.lmnkl", expect)
             .expect("reload")
             .expect("present");
         assert_eq!(reloaded.meta.last_seen_parent_epoch, LogicalEpoch::new(99));
+        // SpaceBindingCrcMismatch must NOT quarantine the rightful owner's valid file.
+        assert_eq!(
+            store
+                .load_state_file_for_space("spaces/root.lmnkl", wrong_expect)
+                .unwrap_err(),
+            StateIoError::SpaceBindingCrcMismatch {
+                expected: bind_crc ^ 1,
+                found: bind_crc,
+            }
+        );
+        assert!(p2.is_file());
         let entries: Vec<_> = fs::read_dir(tmp_dir.join("spaces"))
             .expect("read spaces dir")
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -992,7 +1088,21 @@ mod tests {
 
     #[test]
     fn confidential_lmnkl_downgrade_load_fails_closed_for_public_space_and_passes_local_only() {
+        use liminika_host::compute_space_binding_crc32;
+
         let crc = 0xCAFE_1234;
+        let bind_crc =
+            compute_space_binding_crc32("secret", None, true, Some("spaces/secret.lmnkl"));
+        let expect_pub = StateLoadExpectation {
+            topology_crc32: crc,
+            space_binding_crc32: bind_crc,
+            is_local_only: false,
+        };
+        let expect_local = StateLoadExpectation {
+            topology_crc32: crc,
+            space_binding_crc32: bind_crc,
+            is_local_only: true,
+        };
         let policy = IntegrityPolicy::RequireContentHash;
         let bound_bank = BoundBank::new(
             [PhysicalBoundSpec::new(16_384, 4_096, 2, 4, 8); HOST_BOUND_AXES],
@@ -1010,6 +1120,8 @@ mod tests {
                 topology_crc32: crc,
                 last_seen_parent_epoch: LogicalEpoch::new(2),
                 phase_window_bits: 0b101,
+                origin_flags: 0,
+                space_binding_crc32: bind_crc,
                 last_pulse: BoundaryPulse::zeroed(),
             },
             kernel_state: ks,
@@ -1021,8 +1133,8 @@ mod tests {
         // Positive control: clean public state loads cleanly for both public and local_only targets.
         let clean_bytes = encode_lmnkl(&base_state, None).expect("encode clean");
         assert!(!base_state.has_confidential_markers());
-        assert!(decode_lmnkl_for_space(&clean_bytes, crc, &policy, false).is_ok());
-        assert!(decode_lmnkl_for_space(&clean_bytes, crc, &policy, true).is_ok());
+        assert!(decode_lmnkl_for_space(&clean_bytes, expect_pub, &policy).is_ok());
+        assert!(decode_lmnkl_for_space(&clean_bytes, expect_local, &policy).is_ok());
 
         // Case 1: secret/no-egress marker in `last_pulse`.
         let mut pulse_secret = base_state.clone();
@@ -1031,10 +1143,14 @@ mod tests {
         assert!(pulse_secret.has_confidential_markers());
         let pulse_bytes = encode_lmnkl(&pulse_secret, None).expect("encode pulse secret");
         assert_eq!(
-            decode_lmnkl_for_space(&pulse_bytes, crc, &policy, false).unwrap_err(),
+            decode_lmnkl_for_space(&pulse_bytes, expect_pub, &policy).unwrap_err(),
             StateIoError::ConfidentialDowngradeDenied
         );
-        assert!(decode_lmnkl_for_space(&pulse_bytes, crc, &policy, true).is_ok());
+        let reloaded_local = decode_lmnkl_for_space(&pulse_bytes, expect_local, &policy).unwrap();
+        assert_ne!(
+            reloaded_local.meta.origin_flags & HOST_META_FLAG_EVER_CONFIDENTIAL,
+            0
+        );
 
         // Case 2: secret/local_only marker persisted in `trace_bank`.
         let mut trace_secret = base_state.clone();
@@ -1058,10 +1174,10 @@ mod tests {
         assert!(trace_secret.has_confidential_markers());
         let trace_bytes = encode_lmnkl(&trace_secret, None).expect("encode trace secret");
         assert_eq!(
-            decode_lmnkl_for_space(&trace_bytes, crc, &policy, false).unwrap_err(),
+            decode_lmnkl_for_space(&trace_bytes, expect_pub, &policy).unwrap_err(),
             StateIoError::ConfidentialDowngradeDenied
         );
-        assert!(decode_lmnkl_for_space(&trace_bytes, crc, &policy, true).is_ok());
+        assert!(decode_lmnkl_for_space(&trace_bytes, expect_local, &policy).is_ok());
 
         // Case 3: secret marker persisted in `pending_map` + disk LocalStateStore leaves file intact.
         let mut pend_secret = base_state;
@@ -1101,7 +1217,7 @@ mod tests {
             .expect("save secret lmnkl");
         assert_eq!(
             store
-                .load_state_file_for_space("spaces/secret.lmnkl", crc, false)
+                .load_state_file_for_space("spaces/secret.lmnkl", expect_pub)
                 .unwrap_err(),
             StateIoError::ConfidentialDowngradeDenied
         );
@@ -1110,7 +1226,7 @@ mod tests {
         assert!(saved.is_file());
         assert!(
             store
-                .load_state_file_for_space("spaces/secret.lmnkl", crc, true)
+                .load_state_file_for_space("spaces/secret.lmnkl", expect_local)
                 .expect("local_only reload")
                 .is_some()
         );

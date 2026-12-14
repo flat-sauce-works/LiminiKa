@@ -341,7 +341,9 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
         )
         .expect("control step");
 
-    // World B: portable_peer_a runs a turn carrying dynamic POLICY_TAG_SECRET + RESTRICT_NO_EGRESS.
+    // World B: portable_peer_a attempts a turn carrying dynamic POLICY_TAG_SECRET + RESTRICT_NO_EGRESS.
+    // Under the two-zone confinement axiom, DomainRuntime rejects confidential input targeting a
+    // portable space fail-closed BEFORE touching clocks, telemetry, or residency.
     let mut rt_adv = DomainRuntime::new(
         &bp,
         Box::new(NoopStateStore::new()),
@@ -358,7 +360,7 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
 
     let mut b_dyn = StepBudget::new(8);
-    let dyn_out = rt_adv
+    let dyn_err = rt_adv
         .step_domain(
             DomainStepRequest {
                 focus_id: SpaceId(0),
@@ -370,10 +372,10 @@ fn dynamic_secret_turn_on_portable_space_must_not_leak_to_peer_topology_view() {
             },
             None,
         )
-        .expect("dynamic secret step");
-    assert!(
-        dyn_out.pulse.tension_q7 > 0 || dyn_out.macro_spread_q7 > 0,
-        "positive control: dynamic secret turn must emit active tension/spread signal"
+        .expect_err("portable space must reject dynamic secret input fail-closed");
+    assert_eq!(
+        dyn_err,
+        liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
     );
 
     let mut b_obs = StepBudget::new(8);
@@ -500,8 +502,10 @@ fn local_topology_view_must_propagate_secret_taint_into_egress_veto() {
 fn observer_index_partitioned_tier2_blocks_confined_eviction_and_bounds_ram() {
     // 1. Minimum warm_capacity = 2 with confined spaces: [0..1] public, [1..2] confined.
     let mut idx = ObserverIndex::with_confined_spaces(8, 2, &[SpaceId(1), SpaceId(2)]);
-    assert_eq!(idx.public_warm_capacity(), 1);
-    assert_eq!(idx.confined_warm_capacity(), 1);
+    let pub_stats_init = idx.warm_pool_stats(TelemetryScope::PublicOnly);
+    let loc_stats_init = idx.warm_pool_stats(TelemetryScope::LocalInclusive);
+    assert_eq!(pub_stats_init.capacity, 1);
+    assert_eq!(loc_stats_init.capacity, 2);
     assert!(!idx.is_confined_space(SpaceId(0)));
     assert!(idx.is_confined_space(SpaceId(1)));
     assert!(idx.is_confined_space(SpaceId(2)));
@@ -515,60 +519,92 @@ fn observer_index_partitioned_tier2_blocks_confined_eviction_and_bounds_ram() {
     idx.record_observation(pub_space, ch0, LogicalEpoch::new(10));
     idx.record_observation(pub_space, ch1, LogicalEpoch::new(20));
     assert_eq!(
-        idx.channel_epoch(pub_space, ch0),
+        idx.channel_epoch(pub_space, ch0, TelemetryScope::PublicOnly),
         Some(LogicalEpoch::new(10))
     );
-    assert_eq!(idx.public_warm_occupied_count(), 1);
+    assert_eq!(idx.warm_pool_stats(TelemetryScope::PublicOnly).occupied, 1);
 
     // Flood confined partition so confined evictions happen repeatedly.
     idx.record_observation(sec_a, ch0, LogicalEpoch::new(30));
     idx.record_observation(sec_a, ch1, LogicalEpoch::new(40));
     idx.record_observation(sec_b, ch0, LogicalEpoch::new(50));
     idx.record_observation(sec_b, ch1, LogicalEpoch::new(60));
-    assert_eq!(idx.confined_warm_evictions(), 1);
-    assert_eq!(idx.public_warm_evictions(), 0);
-    assert_eq!(idx.public_warm_occupied_count(), 1);
+    assert_eq!(
+        idx.warm_pool_stats(TelemetryScope::LocalInclusive)
+            .evictions,
+        1
+    );
+    assert_eq!(idx.warm_pool_stats(TelemetryScope::PublicOnly).evictions, 0);
+    assert_eq!(idx.warm_pool_stats(TelemetryScope::PublicOnly).occupied, 1);
+    // Confined space queries under PublicOnly fail closed to None.
+    assert_eq!(
+        idx.channel_epoch(sec_a, ch0, TelemetryScope::PublicOnly),
+        None
+    );
 
     // Public space's Tier-2 slot & exact per-channel epoch remain 100% intact.
     assert_eq!(
-        idx.channel_epoch(pub_space, ch0),
+        idx.channel_epoch(pub_space, ch0, TelemetryScope::PublicOnly),
         Some(LogicalEpoch::new(10)),
         "confined multi-observer churn must never evict a public space's Tier-2 warm slot"
     );
     assert_eq!(
-        idx.channel_epoch(pub_space, ch1),
+        idx.channel_epoch(pub_space, ch1, TelemetryScope::PublicOnly),
         Some(LogicalEpoch::new(20))
     );
 
     // 2. Boundary warm_capacity = 1: public keeps 1 slot, confined degrades cleanly to Tier-1.
     let mut tiny = ObserverIndex::with_confined_spaces(4, 1, &[SpaceId(1)]);
-    assert_eq!(tiny.public_warm_capacity(), 1);
-    assert_eq!(tiny.confined_warm_capacity(), 0);
+    assert_eq!(tiny.warm_pool_stats(TelemetryScope::PublicOnly).capacity, 1);
+    assert_eq!(
+        tiny.warm_pool_stats(TelemetryScope::LocalInclusive)
+            .capacity,
+        1
+    );
     tiny.record_observation(SpaceId(0), ch0, LogicalEpoch::new(10));
     tiny.record_observation(SpaceId(0), ch1, LogicalEpoch::new(20));
     tiny.record_observation(SpaceId(1), ch0, LogicalEpoch::new(90));
     tiny.record_observation(SpaceId(1), ch1, LogicalEpoch::new(95));
     assert_eq!(
-        tiny.channel_epoch(SpaceId(0), ch0),
+        tiny.channel_epoch(SpaceId(0), ch0, TelemetryScope::PublicOnly),
         Some(LogicalEpoch::new(10))
     );
     assert_eq!(
-        tiny.channel_epoch(SpaceId(1), ch0),
+        tiny.channel_epoch(SpaceId(1), ch0, TelemetryScope::LocalInclusive),
         Some(LogicalEpoch::new(95))
     );
-    assert_eq!(tiny.public_warm_evictions(), 0);
+    assert_eq!(
+        tiny.warm_pool_stats(TelemetryScope::PublicOnly).evictions,
+        0
+    );
 
     // 3. 4,096-space partitioned RAM footprint includes Tier-1 headers (64 KiB), macro epochs
     //    (16 KiB), heartbeat-resistant deviation window entries (32 KiB), warm pool, and +512 B
     //    confined bitmap.
     let big_256 = ObserverIndex::with_confined_spaces(4_096, 256, &[SpaceId(4_095)]);
-    assert_eq!(big_256.public_warm_capacity(), 192);
-    assert_eq!(big_256.confined_warm_capacity(), 64);
+    assert_eq!(
+        big_256.warm_pool_stats(TelemetryScope::PublicOnly).capacity,
+        192
+    );
+    assert_eq!(
+        big_256
+            .warm_pool_stats(TelemetryScope::LocalInclusive)
+            .capacity,
+        256
+    );
     assert_eq!(big_256.estimated_ram_bytes(), 132_096 + 512);
 
     let big_512 = ObserverIndex::with_confined_spaces(4_096, 512, &[SpaceId(4_095)]);
-    assert_eq!(big_512.public_warm_capacity(), 384);
-    assert_eq!(big_512.confined_warm_capacity(), 128);
+    assert_eq!(
+        big_512.warm_pool_stats(TelemetryScope::PublicOnly).capacity,
+        384
+    );
+    assert_eq!(
+        big_512
+            .warm_pool_stats(TelemetryScope::LocalInclusive)
+            .capacity,
+        512
+    );
     assert_eq!(big_512.estimated_ram_bytes(), 149_504 + 512);
 }
 
@@ -586,7 +622,7 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
                     SlotHookErrorKind::Unavailable,
                     space_id,
                     slot,
-                    "injected rollback failure",
+                    None,
                 ));
             }
             Ok(())
@@ -677,14 +713,18 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
     assert_eq!(*pub_after.live_telemetry(), pub_snap_before);
     assert_eq!(*pub_after.prior_telemetry(), pub_prior_before);
 
-    // PublicOnly live Mermaid must also redact dynamically confidential pulse badges.
+    // Under the two-zone confinement axiom, dynamic confidential input targeting a portable space
+    // is rejected fail-closed before touching clocks, epochs, pulses, or live Mermaid output.
+    let m_pub_before_secret = rt
+        .public_whole_view()
+        .render_live_mermaid(DomainMapFilter::All);
     let mut dyn_secret = calm_portable_input(0x1122_3344);
     dyn_secret.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
     dyn_secret.observations[1].conflict_q7 = 100;
     dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
     let mut b3 = StepBudget::new(8);
-    let _ = rt
+    let secret_err = rt
         .step_domain(
             DomainStepRequest {
                 focus_id: SpaceId(0),
@@ -696,28 +736,23 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
             },
             None,
         )
-        .expect("dynamic secret step");
+        .expect_err("portable space must reject dynamic secret input fail-closed");
+    assert_eq!(
+        secret_err,
+        liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+    );
     let m_pub_live = rt
         .public_whole_view()
         .render_live_mermaid(DomainMapFilter::All);
-    assert!(
-        rt.public_whole_view()
-            .space_epoch_header(SpaceId(0))
-            .is_none(),
-        "PublicOnly space_epoch_header must redact dynamically confidential turns"
-    );
+    assert_eq!(m_pub_live, m_pub_before_secret);
     assert!(!m_pub_live.contains("secret_vault"));
     assert!(
         !m_pub_live.contains("T:"),
-        "PublicOnly live Mermaid must not display tension badges from dynamic secret pulses"
+        "PublicOnly live Mermaid must not display tension badges from rejected secret probes"
     );
-    assert!(
-        !m_pub_live.contains("e=") && !m_pub_live.contains("w=0x"),
-        "PublicOnly live Mermaid must not expose worldline epoch/window for dynamic secret turns: {m_pub_live}"
-    );
-    assert!(
-        !m_pub_live.contains("[TEMPORAL]") && m_pub_live.contains("[COLD]"),
-        "PublicOnly live Mermaid must keep redacted dynamic secret spaces indistinguishable from COLD: {m_pub_live}"
+    assert_eq!(
+        rt.public_whole_view().effective_macro_epoch(),
+        pub_ep_before
     );
 }
 
@@ -916,7 +951,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     dyn_secret.observations[1].policy_tag |= POLICY_TAG_SECRET;
     dyn_secret.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
     let mut b_dyn = StepBudget::new(8);
-    let _ = rt_adv
+    let dyn_err = rt_adv
         .step_domain(
             DomainStepRequest {
                 focus_id: SpaceId(1),
@@ -928,7 +963,11 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             },
             None,
         )
-        .expect("dynamic secret peer step");
+        .expect_err("portable peer must reject dynamic secret input fail-closed");
+    assert_eq!(
+        dyn_err,
+        liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(1))
+    );
 
     let mut b_pub = StepBudget::new(8);
     let _ = rt_adv
@@ -962,10 +1001,10 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     );
     assert!(loc_adv.space_pulse(SpaceId(2)).is_some());
     assert!(loc_adv.physical_clock().is_some());
-    assert_eq!(loc_adv.effective_macro_epoch(), LogicalEpoch::new(3));
+    assert_eq!(loc_adv.effective_macro_epoch(), LogicalEpoch::new(2));
     assert_eq!(
         loc_adv.space_last_active_macro_epoch(SpaceId(0)),
-        Some(LogicalEpoch::new(3))
+        Some(LogicalEpoch::new(2))
     );
     let loc_mermaid = loc_adv.render_live_mermaid_with_axes(DomainMapFilter::All);
     assert!(loc_mermaid.contains("secret_local_vault"));
@@ -973,7 +1012,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert!(loc_mermaid.contains("Axis 0"));
 
     // PublicOnly whole view must have ZERO leakage of secret_local_vault, global macro_epoch,
-    // wall-clock high-water, or dynamic-secret pulses, while surfacing shared physical headroom.
+    // wall-clock high-water, or rejected dynamic-secret probes, while surfacing shared physical headroom.
     let pub_ctrl = rt_control.public_whole_view();
     let pub_adv = rt_adv.public_whole_view();
     assert_eq!(pub_adv.scope(), TelemetryScope::PublicOnly);
@@ -996,10 +1035,16 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(pub_adv.space_epoch_header(SpaceId(2)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(0)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(2)), None);
-    // Dynamic secret turn on portable_peer (SpaceId(1)) must also be redacted from PublicOnly
-    // pulse and worldline views.
-    assert_eq!(pub_adv.space_pulse(SpaceId(1)), None);
-    assert_eq!(pub_adv.space_epoch_header(SpaceId(1)), None);
+    // Rejected dynamic secret probe on portable_peer (SpaceId(1)) must leave SpaceId(1) bit-identical
+    // to the clean control world (never stepped or mutated).
+    assert_eq!(
+        pub_adv.space_pulse(SpaceId(1)),
+        pub_ctrl.space_pulse(SpaceId(1))
+    );
+    assert_eq!(
+        pub_adv.space_epoch_header(SpaceId(1)),
+        pub_ctrl.space_epoch_header(SpaceId(1))
+    );
     assert_eq!(
         pub_adv.space_pulse(SpaceId(0)),
         pub_ctrl.space_pulse(SpaceId(0))
@@ -1216,19 +1261,31 @@ fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only
     let loc_v0 = world_0.whole_view(TelemetryScope::LocalInclusive);
     let loc_v256 = world_256.whole_view(TelemetryScope::LocalInclusive);
 
-    // 1. PublicOnly atlas selection & visible_space_count: strictly identical 0-touch scan count.
+    // 1. PublicOnly atlas selection & visible_space_count: strictly identical 0-touch scan count
+    //    across All, Subtree, AND BoundedSubtree, plus O(1) public_resident_space_count invariance.
     assert_eq!(pub_v0.visible_space_count(), PUBLIC_COUNT);
     assert_eq!(pub_v256.visible_space_count(), PUBLIC_COUNT);
-    let (pub_ids_0, pub_nodes_scanned_0) =
-        pub_v0.filter_spaces_with_scan_count(DomainMapFilter::All);
-    let (pub_ids_256, pub_nodes_scanned_256) =
-        pub_v256.filter_spaces_with_scan_count(DomainMapFilter::All);
-    assert_eq!(pub_ids_0, pub_ids_256);
-    assert_eq!(pub_nodes_scanned_0, PUBLIC_COUNT);
     assert_eq!(
-        pub_nodes_scanned_0, pub_nodes_scanned_256,
-        "PublicOnly atlas scan must not touch any of the 256 local_only spaces"
+        pub_v0.public_resident_space_count(),
+        pub_v256.public_resident_space_count()
     );
+    for filter in [
+        DomainMapFilter::All,
+        DomainMapFilter::Subtree(SpaceId(0)),
+        DomainMapFilter::BoundedSubtree {
+            root: SpaceId(0),
+            max_depth: 1,
+        },
+    ] {
+        let (pub_ids_0, pub_nodes_scanned_0) = pub_v0.filter_spaces_with_scan_count(filter);
+        let (pub_ids_256, pub_nodes_scanned_256) = pub_v256.filter_spaces_with_scan_count(filter);
+        assert_eq!(pub_ids_0, pub_ids_256);
+        assert_eq!(pub_nodes_scanned_0, pub_ids_0.len());
+        assert_eq!(
+            pub_nodes_scanned_0, pub_nodes_scanned_256,
+            "PublicOnly atlas scan ({filter:?}) must not touch any of the 256 local_only spaces"
+        );
+    }
 
     // Positive control: LocalInclusive atlas scan visits all 256 extra local_only spaces.
     let (_, loc_nodes_scanned_0) = loc_v0.filter_spaces_with_scan_count(DomainMapFilter::All);

@@ -23,9 +23,9 @@ use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DecayUnitSec,
     DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState, ExecutorSlotHook,
     ExecutorSlotId, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
-    PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
-    StaticTelemetrySource, TelemetryScope, TopologyAtlas, WallClockSec,
-    validate_archive_relative_path,
+    PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
+    StateStoreError, StateVerificationFailure, StaticTelemetrySource, TelemetryScope,
+    TopologyAtlas, WallClockSec, validate_archive_relative_path,
 };
 use liminika_kernel::{
     ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK,
@@ -147,16 +147,26 @@ impl SpaceStateStore for MemStateStore {
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         let guard = self.files.borrow();
         let Some(st) = guard.get(rel_path) else {
             return Ok(None);
         };
-        if st.meta.topology_crc32 != expected_topology_crc32 {
+        if st.meta.topology_crc32 != expect.topology_crc32 {
             return Err(StateStoreError::VerificationFailed(
-                "crc mismatch".to_string(),
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if st.meta.space_binding_crc32 != expect.space_binding_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch,
+            ));
+        }
+        if !expect.is_local_only && st.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
             ));
         }
         Ok(Some(st.clone()))
@@ -209,7 +219,8 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
         let _ = idx.record_step(evening, Some(LogicalEpoch::new(turn)));
     }
     let now_pe = LogicalEpoch::new(17);
-    let (both, either) = idx.phase_coactivity(morning, evening, now_pe);
+    let (both, either) =
+        idx.phase_coactivity(morning, evening, now_pe, TelemetryScope::LocalInclusive);
     assert_eq!(both, 0, "opposite-phase siblings must have 0 co-activity");
     assert_eq!(either, 8, "union must retain all 8 active turns");
 
@@ -218,22 +229,33 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     for turn in 1..=4u32 {
         let _ = idx.record_step(burst_old, Some(LogicalEpoch::new(turn)));
     }
-    let burst_header_before = *idx.header(burst_old).unwrap();
+    let burst_header_before = *idx
+        .header(burst_old, TelemetryScope::LocalInclusive)
+        .unwrap();
     for turn in [40u32, 44, 48] {
         let _ = idx.record_step(steady, Some(LogicalEpoch::new(turn)));
     }
     assert_eq!(
-        idx.effective_phase_window(burst_old, LogicalEpoch::new(48)),
+        idx.effective_phase_window(
+            burst_old,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        ),
         0
     );
     assert_eq!(
-        *idx.header(burst_old).unwrap(),
+        *idx.header(burst_old, TelemetryScope::LocalInclusive)
+            .unwrap(),
         burst_header_before,
         "effective_phase_window must never mutate dormant header"
     );
     assert_eq!(
-        idx.effective_phase_window(steady, LogicalEpoch::new(48))
-            .count_ones(),
+        idx.effective_phase_window(
+            steady,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        )
+        .count_ones(),
         3
     );
 
@@ -245,8 +267,12 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     assert_eq!(d1, 45);
     // Parent still at epoch 48 -> steady's phase window stays completely intact.
     assert_eq!(
-        idx.effective_phase_window(steady, LogicalEpoch::new(48))
-            .count_ones(),
+        idx.effective_phase_window(
+            steady,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        )
+        .count_ones(),
         3
     );
 
@@ -342,7 +368,9 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     assert_ne!(out2.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
     assert_eq!(out2.tension.kind, TensionKind::ClockDrift);
 
-    let st = rt_reload.resident_state(SpaceId(0)).unwrap();
+    let st = rt_reload
+        .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+        .unwrap();
     let pinned_still_intact = (0..16)
         .filter_map(|i| st.trace_bank.get(i))
         .any(|s| s.is_occupied() && s.id == 777 && s.trace.level_q7 == 90);
@@ -366,14 +394,19 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
     for _ in 0..500 {
         let _ = idx.record_step(SpaceId(0), None);
     }
-    assert_eq!(idx.local_epoch(SpaceId(0)), LogicalEpoch::new(500));
+    assert_eq!(
+        idx.local_epoch(SpaceId(0), TelemetryScope::LocalInclusive),
+        LogicalEpoch::new(500)
+    );
     assert_eq!(
         idx.parent_delta_preview(SpaceId(1), Some(LogicalEpoch::new(500))),
         0
     );
     let cold_delta = idx.record_step(SpaceId(1), Some(LogicalEpoch::new(500)));
     assert_eq!(cold_delta, 0);
-    let hdr = idx.header(SpaceId(1)).unwrap();
+    let hdr = idx
+        .header(SpaceId(1), TelemetryScope::LocalInclusive)
+        .unwrap();
     assert_eq!(hdr.local_epoch, LogicalEpoch::new(1));
     assert_eq!(hdr.last_seen_parent_epoch, LogicalEpoch::new(500));
     assert_eq!(hdr.phase_window_bits, 1);
@@ -470,7 +503,10 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
                 None,
             )
             .unwrap();
-        let state = rt.resident_state(SpaceId(1)).unwrap().clone();
+        let state = rt
+            .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .clone();
         let hdr = rt
             .whole_view(TelemetryScope::LocalInclusive)
             .space_epoch_header(SpaceId(1))
@@ -631,30 +667,39 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
         make_timeless_topo(),
         None,
     );
-    let atlas = TopologyAtlas::from_blueprint(&AtlasBlueprint {
+    let valid_bp = AtlasBlueprint {
         spaces: vec![d0, d1, d2_ok, sibling],
         cross_links: vec![CrossBoundaryLinkBlueprint {
             observer: 2,
             local_port: 1,
             target: 3,
         }],
-    })
-    .expect("valid atlas");
+    };
+    let atlas = TopologyAtlas::from_blueprint(&valid_bp).expect("valid atlas");
     assert_eq!(atlas.node(SpaceId(2)).unwrap().subtree_root, SpaceId(1));
     assert_eq!(atlas.node(SpaceId(2)).unwrap().depth, 2);
+    let rt_filter = DomainRuntime::new(
+        &valid_bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_700_000_000),
+    )
+    .expect("filter runtime");
+    let view_filter = rt_filter.whole_view(TelemetryScope::LocalInclusive);
     assert_eq!(
-        atlas.filter_spaces(DomainMapFilter::Subtree(SpaceId(1))),
+        view_filter.filter_spaces(DomainMapFilter::Subtree(SpaceId(1))),
         vec![SpaceId(1), SpaceId(2)]
     );
     assert_eq!(
-        atlas.filter_spaces(DomainMapFilter::BoundedSubtree {
+        view_filter.filter_spaces(DomainMapFilter::BoundedSubtree {
             root: SpaceId(0),
             max_depth: 1,
         }),
         vec![SpaceId(0), SpaceId(1), SpaceId(3)]
     );
     assert_eq!(
-        atlas.filter_spaces(DomainMapFilter::All),
+        view_filter.filter_spaces(DomainMapFilter::All),
         vec![SpaceId(0), SpaceId(1), SpaceId(2), SpaceId(3)]
     );
 }
@@ -753,7 +798,7 @@ fn domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_an
     assert_eq!(calm_out.pulse.domain_tag, 21);
     assert!(calm_out.trace_deposited);
     assert!(
-        rt.resident_state(SpaceId(1))
+        rt.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
             .unwrap()
             .trace_bank
             .active_count()
@@ -983,7 +1028,10 @@ fn domain_runtime_drives_pending_map_synthesis_retention_decay_and_probe_actual(
         "two Exterior observations must synthesize a Predicted hypothesis"
     );
     assert_eq!(
-        rt.resident_state(SpaceId(0)).unwrap().pending_map.len(),
+        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .pending_map
+            .len(),
         1,
         "DomainRuntime must retain top_synthesized in PendingMap"
     );
@@ -1016,7 +1064,10 @@ fn domain_runtime_drives_pending_map_synthesis_retention_decay_and_probe_actual(
         "DomainRuntime must probe and consume retained Predicted hypothesis against Actual Interior"
     );
     assert_eq!(
-        rt.resident_state(SpaceId(0)).unwrap().pending_map.len(),
+        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .pending_map
+            .len(),
         0,
         "matched hypothesis must be consumed from PendingMap"
     );
@@ -1953,7 +2004,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
     topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
     topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
 
-    let space = make_space(
+    let mut space = make_space(
         "root",
         None,
         0,
@@ -1961,6 +2012,7 @@ fn host_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
         topo,
         Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
     );
+    space.is_local_only = true;
     let bp = AtlasBlueprint {
         spaces: vec![space],
         cross_links: Vec::new(),
@@ -2131,7 +2183,9 @@ fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pul
     assert_eq!(out.timeless_links_consulted, 1);
     assert_eq!(out.pulse.locality_sig, 0x12_34_56_78);
     assert_ne!(out.tension.kind, TensionKind::UnobservedGap);
-    let st = rt.resident_state(SpaceId(0)).expect("resident");
+    let st = rt
+        .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+        .expect("resident");
     let deposited_focal = (0..16)
         .filter_map(|i| st.trace_bank.get(i))
         .any(|s| s.is_occupied() && s.id == 0x12_34_56_78);
@@ -2159,7 +2213,7 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
                     SlotHookErrorKind::Io,
                     space_id,
                     slot,
-                    "injected sibling activation failure",
+                    None,
                 ));
             }
             Ok(())
@@ -2285,7 +2339,10 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
         a_step_before
     );
     assert_eq!(
-        rt.resident_state(SpaceId(1)).unwrap().meta.logical_epoch_id,
+        rt.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .meta
+            .logical_epoch_id,
         LogicalEpoch::new(1)
     );
     assert_eq!(*view_after.live_telemetry(), live_before);
@@ -2389,7 +2446,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         fn load_state(
             &self,
             state_rel: &str,
-            expected_topology_crc32: u32,
+            expect: StateLoadExpectation,
         ) -> Result<Option<liminika_host::DormantSpaceState>, liminika_host::StateStoreError>
         {
             if state_rel == "root.lmnkl"
@@ -2398,10 +2455,10 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
                     .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(liminika_host::StateStoreError::Io(
-                    "injected transient parent read failure".to_string(),
+                    std::io::ErrorKind::Interrupted,
                 ));
             }
-            self.inner.load_state(state_rel, expected_topology_crc32)
+            self.inner.load_state(state_rel, expect)
         }
         fn save_state(
             &self,
@@ -2453,7 +2510,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
         "parent must remain unloaded in ObserverIndex"
     );
     assert!(
-        rt2.resident_state(SpaceId(1))
+        rt2.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
             .expect("child must be resident")
             .trace_bank
             .active_count()
@@ -2461,7 +2518,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
     );
 
     let (preview_tb, _preview_hm) = rt2
-        .preview_surviving_banks(SpaceId(1), origin)
+        .preview_surviving_banks(SpaceId(1), origin, TelemetryScope::LocalInclusive)
         .expect("resident child preview");
     assert_eq!(
         preview_tb.active_count(),
@@ -2559,13 +2616,7 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
     // closed inside the narrower child (`PULSE_FLAG_FAULT`, zero clearances) rather than silently
     // truncating upper-port taint.
     let parent_topo = make_temporal_topo(6, false);
-    let mut child_topo = make_temporal_topo(4, false);
-    child_topo.ports[3] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
-        0,
-        PORT_ROLE_SUBSPACE,
-    );
-    child_topo.recompute_masks();
+    let child_topo = make_temporal_topo(4, false);
 
     let mut parent = make_space(
         "wide_parent",
@@ -2575,6 +2626,7 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
         parent_topo,
         None,
     );
+    parent.is_local_only = true;
     parent.locality_sig_hint = 0x1122_3344;
     let mut child = make_space(
         "narrow_child",
@@ -2584,6 +2636,7 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
         child_topo,
         None,
     );
+    child.is_local_only = true;
     child.locality_sig_hint = 0x1122_3344;
 
     let bp = AtlasBlueprint {
@@ -2656,7 +2709,7 @@ fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_over
                     SlotHookErrorKind::Io,
                     space_id,
                     slot,
-                    "injected tight-LRU sibling failure",
+                    None,
                 ));
             }
             Ok(())
@@ -2733,7 +2786,7 @@ fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_over
     )
     .expect("warm child_a");
     let pre_state = rt
-        .resident_state(SpaceId(1))
+        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
         .expect("child_a resident before turn")
         .clone();
     assert_eq!(pre_state.kernel_state.epoch_id, LogicalEpoch::new(1));
@@ -2758,7 +2811,7 @@ fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_over
 
     // INV-11: child_a's pre-turn Ephemeral DormantSpaceState MUST still be resident & exact!
     let post_state = rt
-        .resident_state(SpaceId(1))
+        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
         .expect("child_a pre-turn Ephemeral state must not be dropped on tight-LRU rollback");
     assert_eq!(
         post_state.kernel_state.epoch_id,

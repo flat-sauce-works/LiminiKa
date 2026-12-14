@@ -20,11 +20,12 @@ use std::rc::Rc;
 use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BoundaryStrain, BrokerAction,
     BrokerDomain, BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec,
-    DomainId, DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState,
-    ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES,
-    MapTelemetrySnapshot, NoopStateStore, OffloadTier, OverlaySpawnRequest, PageLocator,
-    PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
-    SpaceStateStore, StateStoreError, StaticTelemetrySource, TelemetryScope, WallClockSec,
+    DomainId, DomainMapFilter, DomainRuntime, DomainRuntimeError, DomainStepRequest,
+    DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES, HoldTicks,
+    MAX_BROKER_AXES, MapTelemetrySnapshot, NoopStateStore, OffloadTier, OverlaySpawnRequest,
+    PageLocator, PagerError, PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind,
+    SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation, StateStoreError,
+    StateVerificationFailure, StaticTelemetrySource, TelemetryScope, WallClockSec,
     WarmPoolViewStats,
 };
 use liminika_kernel::{
@@ -254,12 +255,12 @@ impl SpaceStateStore for FaultyMemStore {
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         let mut inner = self.inner.borrow_mut();
         if inner.fail_next_load {
             inner.fail_next_load = false;
-            return Err(StateStoreError::Io("injected load fault".to_string()));
+            return Err(StateStoreError::Io(std::io::ErrorKind::Interrupted));
         }
         let Some(mut st) = inner.entries.get(rel_path).cloned() else {
             return Ok(None);
@@ -268,11 +269,20 @@ impl SpaceStateStore for FaultyMemStore {
             inner.corrupt_next_load = false;
             st.meta.topology_crc32 ^= 0x0001_0001;
         }
-        if st.meta.topology_crc32 != expected_topology_crc32 {
-            return Err(StateStoreError::VerificationFailed(format!(
-                "topology CRC32 mismatch: expected 0x{expected_topology_crc32:08X}, got 0x{:08X}",
-                st.meta.topology_crc32
-            )));
+        if st.meta.topology_crc32 != expect.topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if st.meta.space_binding_crc32 != expect.space_binding_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch,
+            ));
+        }
+        if !expect.is_local_only && st.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
+            ));
         }
         inner.loads += 1;
         Ok(Some(st))
@@ -282,14 +292,12 @@ impl SpaceStateStore for FaultyMemStore {
         let mut inner = self.inner.borrow_mut();
         if inner.fail_next_save {
             inner.fail_next_save = false;
-            return Err(StateStoreError::Io("injected save fault".to_string()));
+            return Err(StateStoreError::Io(std::io::ErrorKind::StorageFull));
         }
         if let Some(rem) = inner.fail_after_saves {
             if rem == 0 {
                 inner.fail_after_saves = None;
-                return Err(StateStoreError::Io(
-                    "injected partial multi-save fault".to_string(),
-                ));
+                return Err(StateStoreError::Io(std::io::ErrorKind::WriteZero));
             }
             inner.fail_after_saves = Some(rem - 1);
         }
@@ -316,7 +324,7 @@ impl ExecutorSlotHook for SelectiveSlotHook {
                 SlotHookErrorKind::Unavailable,
                 space_id,
                 slot,
-                "injected dst slot fault",
+                None,
             ));
         }
         Ok(())
@@ -585,7 +593,7 @@ struct PublicViewDigest {
     overlay_summary_exposed: bool,
     promoted_overlays_exposed: bool,
     public_base_crc32: u32,
-    active_map_crc32: u32,
+    public_map_crc32: u32,
     warm_stats: WarmPoolViewStats,
     visible_count: usize,
     resident_count_exposed: bool,
@@ -618,7 +626,7 @@ fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
         overlay_summary_exposed: v.overlay_summary().is_some(),
         promoted_overlays_exposed: v.promoted_overlays().is_some(),
         public_base_crc32: rt.atlas().public_base_crc32(),
-        active_map_crc32: rt.atlas().active_map_crc32(),
+        public_map_crc32: rt.atlas().map_crc32(TelemetryScope::PublicOnly),
         warm_stats: v.warm_pool_stats(),
         visible_count: v.visible_space_count(),
         resident_count_exposed: v.resident_space_count().is_some(),
@@ -1306,43 +1314,59 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
             inp.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
         }
 
+        let pre_pub_digest = capture_public_digest(&rt);
         let mut budget = StepBudget::new(4);
-        let out = rt
-            .step_domain(
-                DomainStepRequest {
-                    focus_id: SpaceId(op.space_idx),
-                    base_input: &inp,
-                    query_sig: SECRET_CANARY_SIG,
-                    telemetry: &telemetry,
-                    hop_budget: &mut budget,
-                    now_unix_sec: WallClockSec::new(clock_sec),
-                },
-                None,
-            )
-            .expect("taint step");
+        let step_res = rt.step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(op.space_idx),
+                base_input: &inp,
+                query_sig: SECRET_CANARY_SIG,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: WallClockSec::new(clock_sec),
+            },
+            None,
+        );
 
-        // Triad check on portable spaces with explicit EGRESS_SINK port.
-        if op.space_idx != 4 && op.inject_secret && op.inject_untrusted && op.request_egress {
-            if out.decision.action_clearance().is_some()
-                || out.decision.commit_clearance().is_some()
+        // Two-zone S1 axiom: confidential input into any portable space must fail closed before
+        // any state mutation, leaving the PublicOnly digest bit-exact unchanged.
+        if op.space_idx != 4 && op.inject_secret {
+            if step_res.as_ref().err()
+                != Some(&DomainRuntimeError::ConfidentialInputInPortableSpace(
+                    SpaceId(op.space_idx),
+                ))
             {
                 return Some(FailureReport {
                     kind: FailureKind::TaintLeak,
                     detail: format!(
-                        "op #{idx} space {}: triad granted clearance despite SECRET+UNTRUSTED+EGRESS",
+                        "op #{idx} space {}: portable space failed to reject confidential input",
                         op.space_idx
                     ),
                 });
             }
-            if !out.decision.turn_taint_vetoed && out.pulse.egress_blocked_mask == 0 {
+            if capture_public_digest(&rt) != pre_pub_digest {
                 return Some(FailureReport {
                     kind: FailureKind::TaintLeak,
                     detail: format!(
-                        "op #{idx} space {}: triad neither vetoed nor blocked egress port",
+                        "op #{idx} space {}: rejected confidential input mutated PublicOnly digest",
                         op.space_idx
                     ),
                 });
             }
+            continue;
+        }
+
+        let out = step_res.expect("taint step");
+        if op.space_idx == 4
+            && op.inject_untrusted
+            && op.request_egress
+            && (out.decision.action_clearance().is_some()
+                || out.decision.commit_clearance().is_some())
+        {
+            return Some(FailureReport {
+                kind: FailureKind::TaintLeak,
+                detail: format!("op #{idx} vault: granted clearance despite SECRET+UNTRUSTED"),
+            });
         }
 
         let pub_v = rt.public_whole_view();
@@ -1357,22 +1381,6 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
                 kind: FailureKind::TaintLeak,
                 detail: format!("op #{idx}: confined vault visible through PublicOnly"),
             });
-        }
-        // Dynamic secret turn on a portable space must be redacted by PublicOnly pulse/step views.
-        if op.space_idx != 4 && op.inject_secret {
-            let sid = SpaceId(op.space_idx);
-            if pub_v.space_pulse(sid).is_some()
-                || pub_v.space_step_count(sid).is_some()
-                || pub_v.space_lacuna(sid).is_some()
-            {
-                return Some(FailureReport {
-                    kind: FailureKind::TaintLeak,
-                    detail: format!(
-                        "op #{idx}: dynamic confidential pulse on space {} leaked via PublicOnly",
-                        op.space_idx
-                    ),
-                });
-            }
         }
         let m_live = pub_v.render_live_mermaid(DomainMapFilter::All);
         let m_static = pub_v.render_static_mermaid(DomainMapFilter::All);
@@ -2054,7 +2062,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
 
 #[derive(Debug, Default)]
 struct DstHitCounts {
-    calm_return: usize,
+    nominal_return: usize,
     dynamic_step: usize,
     eviction: usize,
     rollback_preserved: usize,
@@ -2066,12 +2074,18 @@ struct DstHitCounts {
     cross_space_observes: usize,
     lru_metamorphic_steps: usize,
     cold_restart_non_interference: usize,
+    confidential_portable_reject: usize,
+    confined_unfold_blocked: usize,
+    public_partition_non_interference_eviction: usize,
+    overlay_lifecycle: usize,
+    space_binding_crc_mismatch: usize,
+    confidential_downgrade_denied: usize,
 }
 
 impl DstHitCounts {
     fn assert_all_hit(&self) -> Result<(), String> {
         for (label, count) in [
-            ("calm_return", self.calm_return),
+            ("nominal_return", self.nominal_return),
             ("dynamic_step", self.dynamic_step),
             ("eviction", self.eviction),
             ("rollback_preserved", self.rollback_preserved),
@@ -2085,6 +2099,24 @@ impl DstHitCounts {
             (
                 "cold_restart_non_interference",
                 self.cold_restart_non_interference,
+            ),
+            (
+                "confidential_portable_reject",
+                self.confidential_portable_reject,
+            ),
+            ("confined_unfold_blocked", self.confined_unfold_blocked),
+            (
+                "public_partition_non_interference_eviction",
+                self.public_partition_non_interference_eviction,
+            ),
+            ("overlay_lifecycle", self.overlay_lifecycle),
+            (
+                "space_binding_crc_mismatch",
+                self.space_binding_crc_mismatch,
+            ),
+            (
+                "confidential_downgrade_denied",
+                self.confidential_downgrade_denied,
             ),
         ] {
             if count == 0 {
@@ -2162,7 +2194,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
                 base_pulse = Some(out.pulse);
                 base_absence = Some(out.absence_ticks);
                 if (out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 {
-                    hits.calm_return += 1;
+                    hits.nominal_return += 1;
                 } else {
                     hits.dynamic_step += 1;
                 }
@@ -2500,7 +2532,359 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
     );
     hits.cold_restart_non_interference += 1;
 
-    // Self-assert all 12 DST transition categories were hit >= 1 time, plus positive control!
+    // E. 6 Security-Transition Hit-Count Guards (2-zone confinement, 2-partition pager, overlay,
+    //    space-binding CRC32, and downgrade rejection).
+    {
+        // E1. Confidential input into portable space fails closed with 0-bit PublicOnly invariance.
+        let mut sec_in = make_public_input(0x7700_0001, true, 32);
+        sec_in.observations[1].policy_tag |= POLICY_TAG_SECRET;
+        sec_in.observations[1].restrict_mask |= RESTRICT_NO_EGRESS;
+        let pre_pub = capture_public_digest(&cold_a);
+        let mut b_sec = StepBudget::new(4);
+        assert_eq!(
+            cold_a
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &sec_in,
+                        query_sig: 0x7700_0001,
+                        telemetry: &telemetry,
+                        hop_budget: &mut b_sec,
+                        now_unix_sec: origin.saturating_add_sec(250),
+                    },
+                    None,
+                )
+                .unwrap_err(),
+            DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+        );
+        assert_eq!(capture_public_digest(&cold_a), pre_pub);
+        hits.confidential_portable_reject += 1;
+
+        // E2. Portable parent refuses to unfold a resonant local_only child.
+        let mut pub_parent_topo = make_hub_topo();
+        pub_parent_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+        pub_parent_topo.recompute_masks();
+        let unfold_bp = AtlasBlueprint {
+            spaces: vec![
+                SpaceBlueprint {
+                    name: "pub_parent".to_string(),
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0x8800_0001,
+                    domain_tag: 1,
+                    topology: pub_parent_topo,
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "pub_parent.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                },
+                SpaceBlueprint {
+                    name: "confined_child".to_string(),
+                    parent: Some(0),
+                    parent_port: 4,
+                    role_flags: PORT_ROLE_SUBSPACE,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0x8800_0001,
+                    domain_tag: 2,
+                    topology: make_secret_vault_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "confined_child.lmnk".to_string(),
+                        state_rel: None,
+                    },
+                    executor_slot: None,
+                    absence_mode: None,
+                },
+            ],
+            cross_links: Vec::new(),
+        };
+        let mut unfold_rt = DomainRuntime::new(
+            &unfold_bp,
+            Box::new(NoopStateStore::new()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("unfold_rt");
+        let mut b_unf = StepBudget::new(6);
+        let unf_out = unfold_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &make_public_input(0x8800_0001, false, 0),
+                    query_sig: 0x8800_0001,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b_unf,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step portable parent");
+        assert!(unf_out.unfolded_children.is_empty());
+        assert_eq!(
+            unfold_rt
+                .whole_view(TelemetryScope::LocalInclusive)
+                .space_epoch_header(SpaceId(1))
+                .unwrap()
+                .local_epoch,
+            LogicalEpoch::ZERO
+        );
+        hits.confined_unfold_blocked += 1;
+
+        // E3. 2-partition PageManager non-interference: confined LRU churn never evicts public.
+        let part_bp = AtlasBlueprint {
+            spaces: vec![
+                SpaceBlueprint {
+                    name: "pub_a".to_string(),
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0x9100_0001,
+                    domain_tag: 1,
+                    topology: make_portable_egress_view_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "pub_a.lmnk".to_string(),
+                        state_rel: Some("state/pub_a.lmnkl".to_string()),
+                    },
+                    executor_slot: Some(ExecutorSlotId(1)),
+                    absence_mode: None,
+                },
+                SpaceBlueprint {
+                    name: "pub_b".to_string(),
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: false,
+                    locality_sig_hint: 0x9100_0002,
+                    domain_tag: 2,
+                    topology: make_portable_egress_view_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "pub_b.lmnk".to_string(),
+                        state_rel: Some("state/pub_b.lmnkl".to_string()),
+                    },
+                    executor_slot: Some(ExecutorSlotId(2)),
+                    absence_mode: None,
+                },
+                SpaceBlueprint {
+                    name: "conf_a".to_string(),
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0x9200_0001,
+                    domain_tag: 3,
+                    topology: make_portable_egress_view_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "conf_a.lmnk".to_string(),
+                        state_rel: Some("state/conf_a.lmnkl".to_string()),
+                    },
+                    executor_slot: Some(ExecutorSlotId(3)),
+                    absence_mode: None,
+                },
+                SpaceBlueprint {
+                    name: "conf_b".to_string(),
+                    parent: None,
+                    parent_port: 0,
+                    role_flags: PORT_ROLE_ANCHOR,
+                    temporal_kind: TemporalKind::Temporal,
+                    is_local_only: true,
+                    locality_sig_hint: 0x9200_0002,
+                    domain_tag: 4,
+                    topology: make_portable_egress_view_topo(),
+                    bound_specs: default_bounds(),
+                    residual: default_residual(),
+                    page_locator: PageLocator {
+                        blueprint_rel: "conf_b.lmnk".to_string(),
+                        state_rel: Some("state/conf_b.lmnkl".to_string()),
+                    },
+                    executor_slot: Some(ExecutorSlotId(4)),
+                    absence_mode: None,
+                },
+            ],
+            cross_links: Vec::new(),
+        };
+        let part_store = FaultyMemStore::default();
+        let mut part_rt = DomainRuntime::new(
+            &part_bp,
+            Box::new(part_store.clone()),
+            1,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("part_rt");
+        let mut bp0 = StepBudget::new(4);
+        let _ = part_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &make_public_input(0x9100_0001, true, 16),
+                    query_sig: 0x9100_0001,
+                    telemetry: &telemetry,
+                    hop_budget: &mut bp0,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("step pub_a");
+        let mut conf_evictions = 0usize;
+        for (idx_turn, cid) in [SpaceId(2), SpaceId(3), SpaceId(2)].into_iter().enumerate() {
+            let mut bc = StepBudget::new(4);
+            let out = part_rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: cid,
+                        base_input: &make_public_input(0x9200_0001 + idx_turn as u32, true, 20),
+                        query_sig: 0x9200_0001 + idx_turn as u32,
+                        telemetry: &telemetry,
+                        hop_budget: &mut bc,
+                        now_unix_sec: origin.saturating_add_sec(10 + idx_turn as u64),
+                    },
+                    None,
+                )
+                .expect("step confined");
+            conf_evictions += out.evictions;
+        }
+        assert!(conf_evictions > 0);
+        assert_eq!(part_rt.public_whole_view().public_resident_space_count(), 1);
+        let mut bp0_again = StepBudget::new(4);
+        let pub_again = part_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &make_public_input(0x9100_0001, true, 16),
+                    query_sig: 0x9100_0001,
+                    telemetry: &telemetry,
+                    hop_budget: &mut bp0_again,
+                    now_unix_sec: origin.saturating_add_sec(20),
+                },
+                None,
+            )
+            .expect("pub_a still resident");
+        assert_eq!(pub_again.evictions, 0);
+        hits.public_partition_non_interference_eviction += conf_evictions;
+
+        // E4. Ephemeral overlay lifecycle (spawn -> step -> delete -> 0 residue).
+        let ov_handle = part_rt
+            .spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
+                SpaceId(2),
+                0x9300_0001,
+            ))
+            .expect("spawn overlay");
+        let _ = part_rt
+            .step_ephemeral_overlay(
+                ov_handle,
+                &make_public_input(0x9300_0001, true, 24),
+                &telemetry,
+            )
+            .expect("step overlay");
+        part_rt
+            .delete_ephemeral_overlay_state(ov_handle)
+            .expect("delete overlay");
+        assert_eq!(
+            part_rt
+                .whole_view(TelemetryScope::LocalInclusive)
+                .has_overlay_residue(),
+            Some(false)
+        );
+        hits.overlay_lifecycle += 1;
+
+        // E5. Space-binding CRC32 mismatch (same topology, swapped space file -> fail-closed).
+        part_rt.flush_all().expect("flush part_rt");
+        let pub_a_state = part_store
+            .inner
+            .borrow()
+            .entries
+            .get("state/pub_a.lmnkl")
+            .cloned()
+            .expect("pub_a saved");
+        part_store
+            .inner
+            .borrow_mut()
+            .entries
+            .insert("state/pub_b.lmnkl".to_string(), pub_a_state);
+        let mut b_swap = StepBudget::new(4);
+        let swap_err = part_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &make_public_input(0x9100_0002, true, 16),
+                    query_sig: 0x9100_0002,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b_swap,
+                    now_unix_sec: origin.saturating_add_sec(30),
+                },
+                None,
+            )
+            .expect_err("swapped space_binding_crc32 must fail closed");
+        assert!(matches!(
+            swap_err,
+            DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch
+            )))
+        ));
+        hits.space_binding_crc_mismatch += 1;
+
+        // E6. Confidential downgrade denied (confidential origin_flags loaded into portable space).
+        let mut conf_a_state = part_store
+            .inner
+            .borrow()
+            .entries
+            .get("state/conf_a.lmnkl")
+            .cloned()
+            .expect("conf_a saved");
+        conf_a_state.meta.space_binding_crc32 = part_rt
+            .atlas()
+            .node(SpaceId(1))
+            .unwrap()
+            .space_binding_crc32;
+        part_store
+            .inner
+            .borrow_mut()
+            .entries
+            .insert("state/pub_b.lmnkl".to_string(), conf_a_state);
+        let mut b_down = StepBudget::new(4);
+        let down_err = part_rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &make_public_input(0x9100_0002, true, 16),
+                    query_sig: 0x9100_0002,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b_down,
+                    now_unix_sec: origin.saturating_add_sec(40),
+                },
+                None,
+            )
+            .expect_err("confidential origin state into portable space must fail closed");
+        assert!(matches!(
+            down_err,
+            DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied
+            )))
+        ));
+        hits.confidential_downgrade_denied += 1;
+    }
+
+    // Self-assert all 18 DST transition categories were hit >= 1 time, plus positive control!
     hits.assert_all_hit().expect("DST Hit-Count Guard");
     assert!(
         DstHitCounts::default().assert_all_hit().is_err(),

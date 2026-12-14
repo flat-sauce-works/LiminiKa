@@ -358,5 +358,97 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     assert!(cli_json.contains("\"passed\": false"));
     assert!(cli_json.contains("\"kind\": \"public_seal_contamination\""));
 
+    // 3. Entry-name whitelist rejects arbitrary unpermitted entries in a public .lmnkp.
+    let (_, _, pub_atlas) = liminika_store::compile_lmnk_source_to_atlas(
+        clean_spec,
+        LMNKP_ENTRY_SOURCE,
+        liminika_store::default_host_bounds(),
+        liminika_store::default_host_residual(),
+    )
+    .expect("compile clean spec");
+    let clean_manifest = format!(
+        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
+         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
+         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
+         \"source_entry\": \"source.lmnk\"\n}}\n",
+        pub_atlas.public_base_crc32(),
+    );
+    let mut extra_builder = LmnkPackageBuilder::new();
+    extra_builder
+        .add_entry(
+            LMNKP_ENTRY_MANIFEST,
+            clean_manifest.as_bytes().to_vec(),
+            false,
+        )
+        .expect("manifest");
+    extra_builder
+        .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
+        .expect("source");
+    extra_builder
+        .add_entry("notes/extra_blob.txt", b"unexpected".to_vec(), false)
+        .expect("extra entry");
+    let extra_bytes = extra_builder
+        .build_sealed(HashAlgorithm::Blake3, None)
+        .expect("build extra pkg");
+    let extra_res =
+        verify_lmnkp_public_seal_bytes(&extra_bytes, &IntegrityPolicy::RequireContentHash);
+    assert!(
+        extra_res.is_err() || !extra_res.as_ref().unwrap().passed,
+        "undeclared surplus entry must fail package/public-seal verification"
+    );
+
+    // 4. Case-insensitive Windows drive, UNC, and Unix root host path fragments are all rejected.
+    for frag in [
+        "c:\\users\\bob\\vault",
+        "\\\\fileserver\\share\\secret",
+        "/etc/passwd",
+        "/var/private/state",
+    ] {
+        let spec = format!(
+            "// name: clean.lmnk\n// SPDX-License-Identifier: MIT OR Apache-2.0\n\
+             // hint: {frag}\nspace pub_root {{ role = anchor allow_bypass = true }}\n"
+        );
+        let mut b = LmnkPackageBuilder::new();
+        b.add_entry(
+            LMNKP_ENTRY_MANIFEST,
+            clean_manifest.as_bytes().to_vec(),
+            false,
+        )
+        .expect("manifest");
+        b.add_entry(LMNKP_ENTRY_SOURCE, spec.into_bytes(), false)
+            .expect("source");
+        let pkg = b.build_sealed(HashAlgorithm::Blake3, None).expect("build");
+        let seal = verify_lmnkp_public_seal_bytes(&pkg, &IntegrityPolicy::RequireContentHash)
+            .expect("seal check");
+        assert!(
+            !seal.passed,
+            "host path fragment `{frag}` must fail public seal"
+        );
+    }
+
+    // 5. Manifest carrying confidential marker (`"secret"` / `"no_egress"`) is rejected.
+    let secret_manifest = format!(
+        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
+         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
+         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
+         \"source_entry\": \"source.lmnk\",\n  \"tag\": \"secret\"\n}}\n",
+        pub_atlas.public_base_crc32(),
+    );
+    let mut m_builder = LmnkPackageBuilder::new();
+    m_builder
+        .add_entry(LMNKP_ENTRY_MANIFEST, secret_manifest.into_bytes(), false)
+        .expect("manifest");
+    m_builder
+        .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), false)
+        .expect("source");
+    let m_pkg = m_builder
+        .build_sealed(HashAlgorithm::Blake3, None)
+        .expect("build");
+    let m_res = verify_lmnkp_public_seal_bytes(&m_pkg, &IntegrityPolicy::RequireContentHash);
+    assert!(
+        m_res.is_err() || !m_res.as_ref().unwrap().passed,
+        "manifest carrying confidential marker must fail verification"
+    );
+
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -821,8 +821,8 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
             ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
         );
         assert_eq!(
-            c.run_confined_turn(&default_openai, &mut s),
-            Err(BridgeError::ConfinedDialectUnsupported)
+            c.run_confined_turn(&default_openai, &mut s).unwrap_err(),
+            BridgeError::ConfinedDialectUnsupported
         );
         assert!(c.transport().captured_bodies.is_empty());
 
@@ -835,6 +835,9 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         let r_opt = c
             .run_confined_turn(&opt_in, &mut s)
             .expect("explicit opt-in succeeds");
+        let r_opt_dbg = format!("{r_opt:?}");
+        assert!(r_opt_dbg.contains(REDACTED_LABEL) && !r_opt_dbg.contains("openai-ok"));
+        assert_eq!(format!("{r_opt}"), REDACTED_LABEL);
         assert!(r_opt.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
 
         // Even a subsequent native /completion turn with matching id_slot + 200 erase cannot
@@ -957,8 +960,8 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         conf.dedicated_slot_id = Some(5);
         // World B confined fault (exhausted 503 retries -> latches confined latency fault)
         assert_eq!(
-            cb.run_confined_turn(&conf, &mut sb),
-            Err(BridgeError::RetryBudgetExhausted { last_status: 503 })
+            cb.run_confined_turn(&conf, &mut sb).unwrap_err(),
+            BridgeError::RetryBudgetExhausted { last_status: 503 }
         );
         assert!(cb.confined_latency_sample().ceiling_or_fault);
         // World B confined success with exact slot erase

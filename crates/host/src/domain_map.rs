@@ -1120,13 +1120,6 @@ const fn tension_sort_key(entry: TensionEntry) -> u16 {
     ((entry.tension_q7 as u16) << 8) | (entry.macro_spread_q7 as u16)
 }
 
-/// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` in `O(K)` (full local
-/// host view).
-#[must_use]
-pub fn render_static_domain_map_mermaid(atlas: &TopologyAtlas, filter: DomainMapFilter) -> String {
-    render_static_domain_map_mermaid_scoped(atlas, filter, TelemetryScope::LocalInclusive)
-}
-
 /// Renders Mode 1 (Static Blueprint) Mermaid `flowchart TD` over `filter` and `scope` in `O(K)`.
 ///
 /// Under [`TelemetryScope::PublicOnly`], statically local-only or secret-tainted spaces and any
@@ -1269,13 +1262,16 @@ fn append_live_node_line(
         TemporalKind::Timeless => String::from("TIMELESS"),
         TemporalKind::Temporal if dynamic_redacted => String::from("COLD"),
         TemporalKind::Temporal => {
-            let hdr = observer_index.header(id).copied().unwrap_or_default();
+            let hdr = observer_index
+                .header(id, scope)
+                .copied()
+                .unwrap_or_default();
             if hdr.is_unstepped() {
                 String::from("COLD")
             } else if let Some(parent_id) = node.parent {
-                let pe = observer_index.local_epoch(parent_id);
+                let pe = observer_index.local_epoch(parent_id, scope);
                 let dt_p = pe.elapsed_since(hdr.last_seen_parent_epoch);
-                let eff_w = observer_index.effective_phase_window(id, pe);
+                let eff_w = observer_index.effective_phase_window(id, pe, scope);
                 if dt_p == 0 {
                     format!("ACTIVE e={} w=0x{:08X}", hdr.local_epoch.raw(), eff_w)
                 } else {

@@ -138,7 +138,7 @@ impl DeepRopeSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{LANE_MEMORY_STEER, build_default_llm_topology};
+    use crate::bridge::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
     use crate::pooling::{
         BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn steers_strictly_with_action_clearance_and_returns_none_on_veto_or_nominal() {
-        let topo = build_default_llm_topology();
+        let topo = build_confined_llm_topology();
         let artifact = test_artifact();
         let sig = 0x2468_ACE0;
         let policy = KernelPolicy {

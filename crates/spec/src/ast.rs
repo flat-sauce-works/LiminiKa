@@ -523,15 +523,20 @@ fn escape_lmnk_str(raw: &str) -> String {
 
 impl SpaceDecl {
     /// Returns `true` when this space is structurally local-only (via `local_only = true`,
-    /// `tags = local_only`, or `restrict = local_only` on the space or any of its ports).
+    /// `tags = local_only | secret`, or `restrict = local_only | no_egress` on the space or any
+    /// of its ports).
     #[must_use]
     pub fn is_local_only_effective(&self) -> bool {
         self.local_only
             || self.tags.contains(&SpecPolicyTag::LocalOnly)
+            || self.tags.contains(&SpecPolicyTag::Secret)
             || self.restricts.contains(&SpecRestrict::LocalOnly)
+            || self.restricts.contains(&SpecRestrict::NoEgress)
             || self.ports.iter().any(|p| {
                 p.tags.contains(&SpecPolicyTag::LocalOnly)
+                    || p.tags.contains(&SpecPolicyTag::Secret)
                     || p.restricts.contains(&SpecRestrict::LocalOnly)
+                    || p.restricts.contains(&SpecRestrict::NoEgress)
             })
     }
 }

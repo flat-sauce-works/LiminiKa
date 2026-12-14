@@ -20,8 +20,10 @@
 //!   best-effort process-memory scrubbing; OS kernel socket buffers and downstream server memory
 //!   remain outside this crate's process memory boundary.
 
-use core::hint::black_box;
 use std::io::{Read, Write};
+
+use liminika_liminal::scrub_bytes_in_place;
+use liminika_llm::confinement::{scrub_string_capacity, scrub_vec_capacity};
 
 use crate::endpoint::LoopbackEndpoint;
 use crate::error::{BridgeError, HttpError};
@@ -84,9 +86,7 @@ impl ScrubBytes {
 
     #[inline]
     fn scrub_and_clear(&mut self) {
-        self.0.fill(0);
-        let _ = black_box(self.0.as_slice());
-        self.0.clear();
+        scrub_vec_capacity(&mut self.0);
     }
 }
 
@@ -108,8 +108,7 @@ impl<const N: usize> ScrubStack<N> {
 
 impl<const N: usize> Drop for ScrubStack<N> {
     fn drop(&mut self) {
-        self.0.fill(0);
-        let _ = black_box(self.0.as_slice());
+        scrub_bytes_in_place(&mut self.0);
     }
 }
 
@@ -129,9 +128,7 @@ impl ScrubText {
 
     #[inline]
     fn scrub_and_clear(&mut self) {
-        let mut bytes = core::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        let _ = black_box(bytes.as_slice());
+        scrub_string_capacity(&mut self.0);
     }
 }
 

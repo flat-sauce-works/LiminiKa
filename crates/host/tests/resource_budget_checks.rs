@@ -234,10 +234,19 @@ fn scale_4096_spaces_atlas_and_observer_index_ram_budgets() {
     let local_view = rt.whole_view(TelemetryScope::LocalInclusive);
     let public_view = rt.public_whole_view();
     assert!(
-        local_view.resident_space_count().unwrap() <= LRU_CAP,
-        "resident spaces must remain strictly <= lru_capacity"
+        public_view.public_resident_space_count() <= LRU_CAP,
+        "public LRU partition must remain strictly <= lru_capacity"
+    );
+    assert!(
+        local_view.confined_resident_space_count().unwrap() <= LRU_CAP,
+        "confined LRU partition must remain strictly <= lru_capacity"
+    );
+    assert!(
+        local_view.resident_space_count().unwrap() <= LRU_CAP * 2,
+        "combined two-partition resident spaces must remain strictly <= 2 * lru_capacity"
     );
     assert!(public_view.resident_space_count().is_none());
+    assert!(public_view.confined_resident_space_count().is_none());
     assert!(public_view.estimated_index_ram_bytes().is_none());
     let index_ram = local_view.estimated_index_ram_bytes().unwrap();
     assert!(

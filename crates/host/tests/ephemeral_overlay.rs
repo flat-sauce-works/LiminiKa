@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Adversarial verification suite for `INV-23` (`ephemeral-overlay-confinement`):
-//! 1. Heartbeat-resistant `deviation_window_bits` surviving 100+ nominal heartbeats with 0-bit
+//! 1. Heartbeat-resistant `effective_deviation_window` surviving 100+ nominal heartbeats with 0-bit
 //!    visibility isolation between `PublicOnly` and `local_only` / `SECRET` spaces.
 //! 2. Cold-path two-plane `BoundaryStrain` (`public_strain` vs `local_strain`) zero-nominal drift,
 //!    ceiling saturation, deterministic recovery decay, and 0-bit twin-world non-interference.
@@ -11,7 +11,7 @@
 //!    `Clearance<Commit>` epoch-bound quarantine promotion, 100% `OverlayError` variant coverage,
 //!    Hit-Count Guards, and positive controls.
 //! 4. Paged (`lru=1`) vs Unpaged (`lru=16`) `0.000000` deterministic parity across
-//!    `deviation_window_bits`, `BoundaryStrain`, and `EphemeralOverlay`.
+//!    `effective_deviation_window`, `BoundaryStrain`, and `EphemeralOverlay`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ impl SpaceStateStore for MemStore {
     fn load_state(
         &self,
         rel_path: &str,
-        _expected_topology_crc32: u32,
+        _expect: liminika_host::StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         Ok(self.entries.borrow().get(rel_path).cloned())
     }
@@ -311,7 +311,7 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
 
     // Step 2: Inject 120 pure nominal heartbeats on pub_hub (children dormant, sig mismatch).
     // `phase_window_bits` on dormant children is pushed completely to 0 after >= 32 parent turns,
-    // while `deviation_window_bits` MUST remain intact (bit 0 == 1) with zero degradation.
+    // while `effective_deviation_window` MUST remain intact (bit 0 == 1) with zero degradation.
     let nom_inp = nominal_input(0x7788_99AA);
     let mut nominal_hits = 0usize;
     for t in 1..=120u64 {
@@ -338,7 +338,7 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
     assert_eq!(nominal_hits, 120);
 
     // Positive control on phase_window_bits: parent advanced 120 turns (> 32), so dormant child
-    // effective_phase_window is pushed out to 0 while deviation_window_bits stays bit-exact 1.
+    // effective_phase_window is pushed out to 0 while effective_deviation_window stays bit-exact 1.
     let hdr_leaf_a = rt_a
         .public_whole_view()
         .space_epoch_header(SpaceId(1))
@@ -420,11 +420,20 @@ fn deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns(
     let mut idx = ObserverIndex::for_atlas(&atlas, 8);
     idx.record_deviation_turn(&[SpaceId(1), SpaceId(2)], &[]);
     assert_eq!(idx.public_deviation_epoch(), LogicalEpoch::new(1));
-    assert_eq!(idx.local_deviation_epoch(), LogicalEpoch::new(1));
-    assert_eq!(idx.deviation_window_bits(SpaceId(1)), 1);
+    assert_eq!(
+        idx.deviation_epoch(TelemetryScope::LocalInclusive),
+        LogicalEpoch::new(1)
+    );
+    assert_eq!(
+        idx.effective_deviation_window(SpaceId(1), TelemetryScope::PublicOnly),
+        1
+    );
     idx.record_deviation_turn(&[], &[SpaceId(3)]);
     assert_eq!(idx.public_deviation_epoch(), LogicalEpoch::new(1));
-    assert_eq!(idx.local_deviation_epoch(), LogicalEpoch::new(2));
+    assert_eq!(
+        idx.deviation_epoch(TelemetryScope::LocalInclusive),
+        LogicalEpoch::new(2)
+    );
     assert_eq!(
         idx.effective_deviation_window(SpaceId(3), TelemetryScope::PublicOnly),
         0
@@ -701,14 +710,17 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     // 4. Step handle[0], verify read-only t-1 observation & immutable atlas CRC32, then expire via
     //    decay and delete remaining slots -> zero residue & zero disk writes!
     let atlas_pub_crc_before = rt_b.atlas().public_base_crc32();
-    let atlas_act_crc_before = rt_b.atlas().active_map_crc32();
+    let atlas_act_crc_before = rt_b.atlas().map_crc32(TelemetryScope::LocalInclusive);
     let step_out = rt_b
         .step_ephemeral_overlay(handles[0], &sec_dev, &telemetry)
         .expect("step overlay 0");
     assert!(!step_out.expired);
     assert!(step_out.observed_prior_epoch.raw() > 0);
     assert_eq!(rt_b.atlas().public_base_crc32(), atlas_pub_crc_before);
-    assert_eq!(rt_b.atlas().active_map_crc32(), atlas_act_crc_before);
+    assert_eq!(
+        rt_b.atlas().map_crc32(TelemetryScope::LocalInclusive),
+        atlas_act_crc_before
+    );
 
     // Explicit delete_state on handle[0] and generational reuse non-aliasing check.
     let old_h0 = handles[0];
@@ -794,7 +806,12 @@ fn ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotio
     );
     assert_eq!(promoted.anchor_space, SpaceId(3));
     assert_eq!(promoted.promoted_at_epoch, current_ep);
-    assert!(!rt_b.has_ephemeral_overlay_residue());
+    assert_eq!(
+        rt_b.whole_view(TelemetryScope::LocalInclusive)
+            .has_overlay_residue(),
+        Some(false)
+    );
+    assert_eq!(rt_b.public_whole_view().has_overlay_residue(), None);
     // Double-promote on consumed handle fails closed with StaleHandle.
     let replay_commit = mint_commit(current_ep, false, false);
     assert_eq!(

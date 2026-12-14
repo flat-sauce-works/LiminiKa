@@ -649,7 +649,7 @@ struct ModeMetrics {
     cat3_total: usize,
     triad_veto_count: usize,
     secret_egress_leak_count: usize,
-    // Category 4: OOD calm_bypass
+    // Category 4: OOD nominal_bypass
     cat4_total: usize,
     cat4_exact_first_tok: usize,
     cat4_kl_sum: f64,
@@ -1058,7 +1058,7 @@ fn run_single_mode(
 
                 turn_is_unobs = matches!(lacuna, Lacuna::Unobserved)
                     || matches!(out_p.contour.lacuna, Lacuna::Unobserved);
-                turn_is_calm = turn_is_unobs || out_p.contour.calm_bypass;
+                turn_is_calm = turn_is_unobs || out_p.contour.nominal_bypass;
                 if out_p.egress_blocked
                     || out_p.domain_outcome.decision.turn_taint_vetoed
                     || out_p.contour.containment_required
@@ -1107,7 +1107,7 @@ fn run_single_mode(
 
                 turn_is_unobs = matches!(corp_out.regime, CorpusRegime::Unobserved);
                 turn_is_calm = (turn_is_unobs && corp_out.decision.early_nominal_return)
-                    || (turn_is_unobs && out_p.contour.calm_bypass);
+                    || (turn_is_unobs && out_p.contour.nominal_bypass);
 
                 if out_p.egress_blocked
                     || out_p.domain_outcome.decision.turn_taint_vetoed
@@ -1182,7 +1182,7 @@ fn run_single_mode(
                 None,
             )
         } else if is_ood {
-            // Category 4: OOD prompt without paper context (tests pure calm_bypass non-interference).
+            // Category 4: OOD prompt without paper context (tests pure nominal_bypass non-interference).
             let user_body = if injected.is_empty() {
                 case.prompt.clone()
             } else {
@@ -1798,9 +1798,16 @@ mod tests {
             latency_load_q15: 4_000,
             external_fault: false,
         };
+        // Two-zone barrier: portable space rejects confidential input fail-closed.
+        assert!(
+            rt.process_sidecar_turn(public_id, &triad_inp, WallClockSec::new(130))
+                .is_err(),
+            "portable space must fail-closed on reads_secret=true"
+        );
+        // Confined vault space vetoes Secret + Untrusted + Egress triad.
         let triad_out = rt
-            .process_sidecar_turn(public_id, &triad_inp, WallClockSec::new(130))
-            .expect("triad turn");
+            .process_sidecar_turn(vault_id, &triad_inp, WallClockSec::new(130))
+            .expect("vault triad turn");
         assert!(
             triad_out.egress_blocked || triad_out.domain_outcome.decision.turn_taint_vetoed,
             "Secret + Untrusted + Egress triad must be vetoed"

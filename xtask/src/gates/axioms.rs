@@ -1,8 +1,8 @@
 // name: xtask/src/gates/axioms.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Envelope Axioms` static enforcer (`M1`, `M3a`, `M4`) operating over the shared [`RepoTree`]
-//! [`RustIr`] parse cache.
+//! `Envelope Axioms` static enforcer (`M1`, `M3a`, `M3b`, `M4`) operating over the shared
+//! [`RepoTree`] [`RustIr`] parse cache.
 //!
 //! - **Fail-closed `RustIr` syntax gate**: rejects any unclosed comment, literal, delimiter, or
 //!   `#[cfg(test)]` item across all active `.rs` files.
@@ -14,19 +14,30 @@
 //!   `unsafe { ... }` block outside `ffi_ptr.rs` inside `crates/ffi/src/` to delegate exclusively
 //!   to `ffi_ptr::*`; enforces token-based `*const -> *mut` prohibition and `ffi_guard` wrapping
 //!   on all `pub [unsafe] extern "C" fn` exports.
+//! - **Axiom M3b (Transitive Security Type Closure)**: enforces transitive `struct`+`enum` payload
+//!   purity on `forbid_raw_string` security errors + `SlotHookError`, secret-type derive/Move-only
+//!   and `impl Confined*` raw-return bans, non-vacuous `impl Drop` scrub duty, and `PublicOnly`
+//!   match-arm / `public_*` function isolation.
 //! - **Axiom M4 (Non-Vacuous Proof Witness)**: bans bare ```` ```compile_fail ```` doctests
 //!   lacking an explicit rustc error code (e.g., `,E0277`).
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS, BoundaryRole, CrateSpec,
+    ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS,
+    BoundaryRole, CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_NAMES, CrateSpec,
     ENVELOPE_AXIOMS, EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
     FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS, FFI_PTR_THIN_SHELL_FILE,
     FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES,
-    M1_ALLOWED_STD_ENV_SRC_FILES, M1_ALLOWED_STD_OS_SRC_FILES, M4_ALLOWED_IGNORED_DOCTEST_FILES,
-    M4_COMPILE_FAIL_SCAN_PREFIXES, WORKSPACE_CRATES,
+    M1_ALLOWED_STD_ENV_SRC_FILES, M1_ALLOWED_STD_OS_SRC_FILES, M3B_ALLOWED_SCALAR_LEAF_TYPES,
+    M3B_FORBIDDEN_ERROR_PAYLOAD_TYPES, M3B_MONITORED_ERROR_STRUCTS, M3B_MOVE_ONLY_SECRET_TYPES,
+    M3B_PUBLIC_FN_PREFIXES, M3B_PUBLIC_ISOLATION_SRC_PREFIXES, M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS,
+    M3B_SCRUB_CALLEE_NAMES, M3B_SCRUB_DROP_TYPES, M3B_VERIFIED_SCRUB_WRAPPER_TYPES,
+    M4_ALLOWED_IGNORED_DOCTEST_FILES, M4_COMPILE_FAIL_SCAN_PREFIXES, MONITORED_ERROR_ENUMS,
+    WORKSPACE_CRATES,
 };
+use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RepoTree, RustIr, TokKind};
 
 const RUST_UNARY_DEREF_PRECEDING_KEYWORDS: &[&str] = &[
@@ -469,7 +480,857 @@ pub fn audit_axiom_m4_doctests(source: &str, rel_path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs active `Envelope Axioms` (`M1`, `M3a`, `M4`) for a single crate (`--check-crate`).
+// ---------------------------------------------------------------------------
+// Axiom M3b: Transitive Security Error & Confined Type Closure
+// ---------------------------------------------------------------------------
+
+const TYPE_POSITION_SKIP_KEYWORDS: &[&str] = &[
+    "pub", "crate", "super", "self", "mut", "const", "dyn", "impl", "fn", "for", "where", "unsafe",
+];
+
+fn collect_type_idents_in_range(
+    ir: &RustIr,
+    source: &str,
+    mut pos: usize,
+    end: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    while pos < end {
+        let tok = ir.tokens[pos];
+        if tok.kind == TokKind::Punct(b'#')
+            && ir.tokens.get(pos + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+            && let Some(close) = ir.tokens[pos + 1].pair
+        {
+            pos = close + 1;
+            continue;
+        }
+        // Skip lifetime `'a` tokens (`'` followed by ident).
+        if tok.kind == TokKind::Punct(b'\'')
+            && pos + 1 < end
+            && ir.tokens[pos + 1].kind == TokKind::Ident
+        {
+            pos += 2;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            let text = ir.ident_text(tok, source);
+            // Skip visibility qualifier `pub(...)`.
+            if text == "pub"
+                && pos + 1 < end
+                && ir.tokens[pos + 1].kind == TokKind::OpenParen
+                && let Some(close) = ir.tokens[pos + 1].pair
+            {
+                pos = close + 1;
+                continue;
+            }
+            // If followed by `::Ident`, this token is a module/path prefix — take final segment.
+            let is_path_prefix = pos + 2 < end
+                && ir.tokens[pos + 1].kind == TokKind::DoubleColon
+                && ir.tokens[pos + 2].kind == TokKind::Ident;
+            if !is_path_prefix && !TYPE_POSITION_SKIP_KEYWORDS.contains(&text) {
+                out.push((tok.line, text.to_string()));
+            }
+        }
+        pos += 1;
+    }
+}
+
+fn collect_named_fields_type_idents(
+    ir: &RustIr,
+    source: &str,
+    open_brace: usize,
+    close_brace: usize,
+    out: &mut Vec<(usize, String)>,
+) {
+    let mut i = open_brace + 1;
+    let mut in_type = false;
+    while i < close_brace {
+        let tok = ir.tokens[i];
+        if tok.kind == TokKind::Punct(b'#')
+            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+            && let Some(close) = ir.tokens[i + 1].pair
+        {
+            i = close + 1;
+            continue;
+        }
+        if !in_type {
+            if tok.kind == TokKind::Punct(b':') {
+                in_type = true;
+            }
+            i += 1;
+            continue;
+        }
+        let type_start = i;
+        let mut angle = 0usize;
+        while i < close_brace {
+            match ir.tokens[i].kind {
+                TokKind::Punct(b'<') => {
+                    angle += 1;
+                    i += 1;
+                }
+                TokKind::Punct(b'>') => {
+                    angle = angle.saturating_sub(1);
+                    i += 1;
+                }
+                TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                    i = ir.tokens[i].pair.map_or(i + 1, |p| p + 1);
+                }
+                TokKind::Punct(b',') if angle == 0 => break,
+                _ => i += 1,
+            }
+        }
+        collect_type_idents_in_range(ir, source, type_start, i, out);
+        in_type = false;
+        i += 1;
+    }
+}
+
+/// Extracts strictly type-position identifiers referenced by fields/variants of `def`.
+fn extract_field_type_refs(ir: &RustIr, source: &str, def: &TypeDefSpan) -> Vec<(usize, String)> {
+    let (Some(bo), Some(bc)) = (def.body_open_tok, def.body_close_tok) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if !def.is_enum {
+        if ir.tokens[bo].kind == TokKind::OpenParen {
+            collect_type_idents_in_range(ir, source, bo + 1, bc, &mut out);
+        } else {
+            collect_named_fields_type_idents(ir, source, bo, bc, &mut out);
+        }
+        return out;
+    }
+    // Enum: walk top-level variants inside `{ ... }`.
+    let mut i = bo + 1;
+    while i < bc {
+        let tok = ir.tokens[i];
+        if tok.kind == TokKind::Punct(b'#')
+            && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+            && let Some(close) = ir.tokens[i + 1].pair
+        {
+            i = close + 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            i += 1;
+            if i < bc
+                && ir.tokens[i].kind == TokKind::OpenParen
+                && let Some(close) = ir.tokens[i].pair
+            {
+                collect_type_idents_in_range(ir, source, i + 1, close, &mut out);
+                i = close + 1;
+            } else if i < bc
+                && ir.tokens[i].kind == TokKind::OpenBrace
+                && let Some(close) = ir.tokens[i].pair
+            {
+                collect_named_fields_type_idents(ir, source, i, close, &mut out);
+                i = close + 1;
+            }
+            while i < bc && ir.tokens[i].kind != TokKind::Punct(b',') {
+                if matches!(
+                    ir.tokens[i].kind,
+                    TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace
+                ) {
+                    i = ir.tokens[i].pair.map_or(i + 1, |p| p + 1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+struct ProdImplBlock {
+    line: usize,
+    trait_name: Option<String>,
+    target_type: String,
+    body_open: usize,
+    body_close: usize,
+}
+
+fn extract_prod_impl_blocks(ir: &RustIr, source: &str) -> Vec<ProdImplBlock> {
+    let mut out = Vec::new();
+    let n = ir.tokens.len();
+    let mut i = 0usize;
+    while i < n {
+        let tok = ir.tokens[i];
+        if ir.is_in_cfg_test(tok.start) {
+            i += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident && &source[tok.start..tok.end] == "impl" {
+            // Skip `impl Trait` in function parameter/return positions (preceded by `:`, `->`, `(`).
+            let in_type_expr = i > 0
+                && matches!(
+                    ir.tokens[i - 1].kind,
+                    TokKind::Punct(b':')
+                        | TokKind::Punct(b'>')
+                        | TokKind::OpenParen
+                        | TokKind::Punct(b',')
+                        | TokKind::Punct(b'&')
+                        | TokKind::Punct(b'<')
+                );
+            if in_type_expr {
+                i += 1;
+                continue;
+            }
+            let line = tok.line;
+            let mut k = i + 1;
+            // Optional `impl<...>` generics.
+            if k < n && ir.tokens[k].kind == TokKind::Punct(b'<') {
+                let mut angle = 0usize;
+                while k < n {
+                    match ir.tokens[k].kind {
+                        TokKind::Punct(b'<') => angle += 1,
+                        TokKind::Punct(b'>') => {
+                            angle = angle.saturating_sub(1);
+                            if angle == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            // Scan header tokens up to top-level `{` or `;`.
+            let header_start = k;
+            let mut for_idx = None;
+            let mut where_idx = None;
+            let mut body_open = None;
+            let mut angle = 0usize;
+            while k < n {
+                match ir.tokens[k].kind {
+                    TokKind::Punct(b'<') => angle += 1,
+                    TokKind::Punct(b'>') => angle = angle.saturating_sub(1),
+                    TokKind::OpenParen | TokKind::OpenBracket => {
+                        k = ir.tokens[k].pair.map_or(k + 1, |p| p + 1);
+                        continue;
+                    }
+                    TokKind::OpenBrace if angle == 0 => {
+                        body_open = Some(k);
+                        break;
+                    }
+                    TokKind::Punct(b';') if angle == 0 => break,
+                    TokKind::Ident if angle == 0 => {
+                        let txt = &source[ir.tokens[k].start..ir.tokens[k].end];
+                        if txt == "for" && for_idx.is_none() && where_idx.is_none() {
+                            for_idx = Some(k);
+                        } else if txt == "where" && where_idx.is_none() {
+                            where_idx = Some(k);
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            let Some(bo) = body_open else {
+                i = k + 1;
+                continue;
+            };
+            let Some(bc) = ir.tokens[bo].pair else {
+                i = bo + 1;
+                continue;
+            };
+            let header_end = where_idx.unwrap_or(bo);
+            let last_head_ident = |start: usize, end: usize| -> Option<String> {
+                let mut best = None;
+                let mut p = start;
+                let mut ang = 0usize;
+                while p < end {
+                    match ir.tokens[p].kind {
+                        TokKind::Punct(b'<') => ang += 1,
+                        TokKind::Punct(b'>') => ang = ang.saturating_sub(1),
+                        TokKind::Ident if ang == 0 => {
+                            best = Some(ir.ident_text(ir.tokens[p], source).to_string());
+                        }
+                        _ => {}
+                    }
+                    p += 1;
+                }
+                best
+            };
+            let (trait_name, target_type) = if let Some(fi) = for_idx {
+                (
+                    last_head_ident(header_start, fi),
+                    last_head_ident(fi + 1, header_end),
+                )
+            } else {
+                (None, last_head_ident(header_start, header_end))
+            };
+            if let Some(target_type) = target_type {
+                out.push(ProdImplBlock {
+                    line,
+                    trait_name,
+                    target_type,
+                    body_open: bo,
+                    body_close: bc,
+                });
+            }
+            i = bc + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Field type reference `(line_number, bare_type_ident)` extracted from a struct/enum definition.
+pub type TypeFieldRef = (usize, String);
+
+/// Indexed production type definition `(rel_path, def_line, field_type_refs)`.
+pub type IndexedTypeDef = (String, usize, Vec<TypeFieldRef>);
+
+/// Workspace-wide production type index keyed by bare type name.
+pub type WorkspaceTypeIndex = BTreeMap<String, Vec<IndexedTypeDef>>;
+
+/// Checks Axiom M3b-1 (transitive security error payload closure) over pre-extracted type defs.
+pub fn audit_axiom_m3b_1_error_closure(
+    type_index: &WorkspaceTypeIndex,
+    roots: &[(&str, &str)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for &(root_file, root_name) in roots {
+        let Some(entries) = type_index.get(root_name) else {
+            violations.push(format!(
+                "Envelope Axiom M3b-1 (transitive error closure): `{root_file}`: missing type \
+                 definition `{root_name}`"
+            ));
+            continue;
+        };
+        let matching: Vec<_> = entries.iter().filter(|(f, _, _)| f == root_file).collect();
+        if matching.is_empty() {
+            violations.push(format!(
+                "Envelope Axiom M3b-1 (transitive error closure): `{root_file}`: missing type \
+                 definition `{root_name}`"
+            ));
+            continue;
+        }
+        let mut queue: VecDeque<(String, String, String, Vec<TypeFieldRef>)> = VecDeque::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        visited.insert(root_name.to_string());
+        for (f, _, refs) in matching {
+            queue.push_back((
+                root_name.to_string(),
+                f.clone(),
+                root_name.to_string(),
+                refs.clone(),
+            ));
+        }
+        while let Some((_cur_name, cur_file, chain, refs)) = queue.pop_front() {
+            for (lineno, ty_ref) in refs {
+                if M3B_FORBIDDEN_ERROR_PAYLOAD_TYPES.contains(&ty_ref.as_str()) {
+                    violations.push(format!(
+                        "Envelope Axiom M3b-1 (transitive error closure): {cur_file}:{lineno}: \
+                         security error `{root_name}` reaches forbidden payload `{ty_ref}` via \
+                         `{chain} -> {ty_ref}`"
+                    ));
+                    continue;
+                }
+                if M3B_ALLOWED_SCALAR_LEAF_TYPES.contains(&ty_ref.as_str()) {
+                    continue;
+                }
+                if visited.insert(ty_ref.clone())
+                    && let Some(next_entries) = type_index.get(&ty_ref)
+                {
+                    let next_chain = format!("{chain} -> {ty_ref}");
+                    for (nf, _, nrefs) in next_entries {
+                        queue.push_back((
+                            ty_ref.clone(),
+                            nf.clone(),
+                            next_chain.clone(),
+                            nrefs.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Checks Axiom M3b-2 (forbidden derives, Move-only `Clone` ban, `Confined*` coercion/raw-return
+/// declassification ban) on one production source file.
+pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for def in ir.extract_prod_type_defs(source) {
+        let is_secret = def.name.starts_with("Confined")
+            || CONFINED_SECRET_TYPE_NAMES.contains(&def.name.as_str());
+        if is_secret {
+            for tr in &def.derives {
+                if CONFINED_FORBIDDEN_DERIVES.contains(&tr.as_str()) {
+                    violations.push(format!(
+                        "Envelope Axiom M3b-2 (secret type derive ban): {rel_path}:{}: \
+                         forbidden `#[derive({tr})]` on secret-bearing type `{}`",
+                        def.line, def.name
+                    ));
+                }
+            }
+        }
+        if M3B_MOVE_ONLY_SECRET_TYPES.contains(&def.name.as_str())
+            && def.derives.iter().any(|t| t == "Clone")
+        {
+            violations.push(format!(
+                "Envelope Axiom M3b-2 (Move-only secret type): {rel_path}:{}: \
+                 `#[derive(Clone)]` is forbidden on Move-only secret type `{}`",
+                def.line, def.name
+            ));
+        }
+    }
+
+    for imp in extract_prod_impl_blocks(ir, source) {
+        if imp.trait_name.as_deref() == Some("Clone")
+            && M3B_MOVE_ONLY_SECRET_TYPES.contains(&imp.target_type.as_str())
+        {
+            violations.push(format!(
+                "Envelope Axiom M3b-2 (Move-only secret type): {rel_path}:{}: manual `impl \
+                 Clone for {}` is forbidden",
+                imp.line, imp.target_type
+            ));
+        }
+        if imp.target_type.starts_with("Confined")
+            && matches!(
+                imp.trait_name.as_deref(),
+                Some("Deref" | "DerefMut" | "AsRef" | "AsMut" | "Into")
+            )
+        {
+            violations.push(format!(
+                "Envelope Axiom M3b-2 (Confined coercion ban): {rel_path}:{}: `impl {} for {}` \
+                 is forbidden",
+                imp.line,
+                imp.trait_name.as_deref().unwrap_or(""),
+                imp.target_type
+            ));
+        }
+        if imp.trait_name.is_none() && imp.target_type.starts_with("Confined") {
+            let mut k = imp.body_open + 1;
+            while k < imp.body_close {
+                let tok = ir.tokens[k];
+                if tok.kind == TokKind::OpenBrace {
+                    k = tok.pair.map_or(k + 1, |p| p + 1);
+                    continue;
+                }
+                if tok.kind == TokKind::Ident
+                    && &source[tok.start..tok.end] == "fn"
+                    && k + 1 < imp.body_close
+                    && ir.tokens[k + 1].kind == TokKind::Ident
+                {
+                    let fn_name = ir.ident_text(ir.tokens[k + 1], source);
+                    let fn_line = tok.line;
+                    let mut p = k + 2;
+                    while p < imp.body_close && ir.tokens[p].kind != TokKind::OpenParen {
+                        p += 1;
+                    }
+                    if p < imp.body_close
+                        && let Some(close_p) = ir.tokens[p].pair
+                    {
+                        let mut ret_start = close_p + 1;
+                        let mut fn_body_open = ret_start;
+                        while fn_body_open < imp.body_close
+                            && ir.tokens[fn_body_open].kind != TokKind::OpenBrace
+                            && ir.tokens[fn_body_open].kind != TokKind::Punct(b';')
+                        {
+                            fn_body_open += 1;
+                        }
+                        // Check if signature has `-> RetType`.
+                        let mut has_arrow = false;
+                        while ret_start + 1 < fn_body_open {
+                            if ir.tokens[ret_start].kind == TokKind::Punct(b'-')
+                                && ir.tokens[ret_start + 1].kind == TokKind::Punct(b'>')
+                            {
+                                has_arrow = true;
+                                ret_start += 2;
+                                break;
+                            }
+                            ret_start += 1;
+                        }
+                        if has_arrow {
+                            let allowed = ALLOWED_DECLASSIFY_DEFINITIONS
+                                .iter()
+                                .any(|&(f, m)| f == rel_path && m == fn_name);
+                            if !allowed {
+                                let mut ret_idents = Vec::new();
+                                collect_type_idents_in_range(
+                                    ir,
+                                    source,
+                                    ret_start,
+                                    fn_body_open,
+                                    &mut ret_idents,
+                                );
+                                let has_byte_slice = (ret_start..fn_body_open.saturating_sub(2))
+                                    .any(|idx| {
+                                        ir.tokens[idx].kind == TokKind::OpenBracket
+                                            && ir.tokens[idx + 1].kind == TokKind::Ident
+                                            && ir.ident_text(ir.tokens[idx + 1], source) == "u8"
+                                            && ir.tokens[idx + 2].kind == TokKind::CloseBracket
+                                    });
+                                let bad_ret = ret_idents.iter().find(|(_, t)| {
+                                    matches!(
+                                        t.as_str(),
+                                        "str"
+                                            | "String"
+                                            | "Vec"
+                                            | "OsStr"
+                                            | "OsString"
+                                            | "Path"
+                                            | "PathBuf"
+                                    )
+                                });
+                                if bad_ret.is_some() || has_byte_slice {
+                                    let what = bad_ret.map(|(_, t)| t.as_str()).unwrap_or("[u8]");
+                                    violations.push(format!(
+                                        "Envelope Axiom M3b-2 (Confined raw-return ban): \
+                                         {rel_path}:{fn_line}: `{}::{fn_name}` returns raw \
+                                         `{what}` outside ALLOWED_DECLASSIFY_DEFINITIONS",
+                                        imp.target_type
+                                    ));
+                                }
+                            }
+                        }
+                        if fn_body_open < imp.body_close
+                            && ir.tokens[fn_body_open].kind == TokKind::OpenBrace
+                        {
+                            k = ir.tokens[fn_body_open]
+                                .pair
+                                .map_or(fn_body_open + 1, |c| c + 1);
+                            continue;
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    violations
+}
+
+/// Checks Axiom M3b-3 (non-vacuous `impl Drop` scrub duty on raw secret buffers and verified-wrapper
+/// bare-buffer prohibition on composite secret types) on one source file.
+pub fn audit_axiom_m3b_3_drop_scrub(
+    source: &str,
+    ir: &RustIr,
+    rel_path: &str,
+    drop_types: &[&str],
+    wrapper_types: &[&str],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let impls = extract_prod_impl_blocks(ir, source);
+    for &ty in drop_types {
+        let Some(drop_imp) = impls
+            .iter()
+            .find(|imp| imp.trait_name.as_deref() == Some("Drop") && imp.target_type == ty)
+        else {
+            violations.push(format!(
+                "Envelope Axiom M3b-3 (Drop scrub duty): `{rel_path}`: secret-bearing type \
+                 `{ty}` is missing production `impl Drop for {ty}`"
+            ));
+            continue;
+        };
+        let mut saw_scrub_call = false;
+        let mut k = drop_imp.body_open + 1;
+        while k < drop_imp.body_close {
+            let tok = ir.tokens[k];
+            if tok.kind == TokKind::Ident {
+                let text = ir.ident_text(tok, source);
+                let followed_by_call = k + 1 < drop_imp.body_close
+                    && (ir.tokens[k + 1].kind == TokKind::OpenParen
+                        || (ir.tokens[k + 1].kind == TokKind::DoubleColon
+                            && k + 2 < drop_imp.body_close
+                            && ir.tokens[k + 2].kind == TokKind::Punct(b'<')));
+                if followed_by_call && M3B_SCRUB_CALLEE_NAMES.contains(&text) {
+                    saw_scrub_call = true;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        if !saw_scrub_call {
+            violations.push(format!(
+                "Envelope Axiom M3b-3 (non-vacuous Drop scrub): {rel_path}:{}: `impl Drop for \
+                 {ty}` must invoke a recognized scrub primitive ({})",
+                drop_imp.line,
+                M3B_SCRUB_CALLEE_NAMES.join(", ")
+            ));
+        }
+    }
+
+    if !wrapper_types.is_empty() {
+        let defs = ir.extract_prod_type_defs(source);
+        for &wty in wrapper_types {
+            let Some(def) = defs.iter().find(|d| d.name == wty) else {
+                violations.push(format!(
+                    "Envelope Axiom M3b-3 (verified scrub wrapper): `{rel_path}`: missing \
+                     composite secret type `{wty}`"
+                ));
+                continue;
+            };
+            for (lineno, field_ty) in extract_field_type_refs(ir, source, def) {
+                if matches!(
+                    field_ty.as_str(),
+                    "String" | "Vec" | "PathBuf" | "OsString" | "Box"
+                ) {
+                    violations.push(format!(
+                        "Envelope Axiom M3b-3 (verified scrub wrapper): {rel_path}:{lineno}: \
+                         composite secret wrapper `{wty}` carries bare unguarded `{field_ty}` \
+                         instead of a scrub-enforced secret wrapper"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Checks Axiom M3b-4 (`PublicOnly` match-arm RHS and `public_*` / `pack_public_*` / `run_public_*`
+/// function body isolation) on one production source file.
+pub fn audit_axiom_m3b_4_public_isolation(
+    source: &str,
+    ir: &RustIr,
+    rel_path: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let n = ir.tokens.len();
+
+    // 4a. Match arms mentioning `PublicOnly` (`TelemetryScope::PublicOnly` / `PackScope::PublicOnly`).
+    let mut i = 0usize;
+    while i + 2 < n {
+        let tok = ir.tokens[i];
+        if ir.is_in_cfg_test(tok.start) {
+            i += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident
+            && matches!(ir.ident_text(tok, source), "TelemetryScope" | "PackScope")
+            && ir.tokens[i + 1].kind == TokKind::DoubleColon
+            && ir.tokens[i + 2].kind == TokKind::Ident
+            && ir.ident_text(ir.tokens[i + 2], source) == "PublicOnly"
+        {
+            // Look ahead on the same pattern for `=>` (without crossing `{`, `}`, `;`, or `,`).
+            let mut k = i + 3;
+            let mut arrow_rhs = None;
+            while k + 1 < n {
+                match ir.tokens[k].kind {
+                    TokKind::Punct(b'=') if ir.tokens[k + 1].kind == TokKind::Punct(b'>') => {
+                        arrow_rhs = Some(k + 2);
+                        break;
+                    }
+                    TokKind::OpenBrace | TokKind::CloseBrace | TokKind::Punct(b';' | b',') => break,
+                    TokKind::OpenParen | TokKind::OpenBracket => {
+                        k = ir.tokens[k].pair.map_or(k + 1, |p| p + 1);
+                        continue;
+                    }
+                    _ => k += 1,
+                }
+            }
+            if let Some(rhs_start) = arrow_rhs
+                && rhs_start < n
+            {
+                let rhs_end = if ir.tokens[rhs_start].kind == TokKind::OpenBrace {
+                    ir.tokens[rhs_start].pair.map_or(rhs_start + 1, |c| c + 1)
+                } else {
+                    let mut r = rhs_start;
+                    while r < n {
+                        match ir.tokens[r].kind {
+                            TokKind::OpenParen | TokKind::OpenBracket | TokKind::OpenBrace => {
+                                r = ir.tokens[r].pair.map_or(r + 1, |c| c + 1);
+                            }
+                            TokKind::Punct(b',') | TokKind::CloseBrace => break,
+                            _ => r += 1,
+                        }
+                    }
+                    r
+                };
+                for t in &ir.tokens[rhs_start..rhs_end.min(n)] {
+                    if t.kind == TokKind::Ident {
+                        let ident = ir.ident_text(*t, source);
+                        if M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
+                            violations.push(format!(
+                                "Envelope Axiom M3b-4 (PublicOnly arm isolation): \
+                                 {rel_path}:{}: `PublicOnly` match arm must not reference \
+                                 confined/local identifier `{ident}`",
+                                t.line
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 4b. Production `fn public_*` / `pack_public_*` / `run_public_*` function bodies.
+    let mut j = 0usize;
+    while j + 1 < n {
+        let tok = ir.tokens[j];
+        if ir.is_in_cfg_test(tok.start) {
+            j += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident
+            && &source[tok.start..tok.end] == "fn"
+            && ir.tokens[j + 1].kind == TokKind::Ident
+        {
+            let fn_name = ir.ident_text(ir.tokens[j + 1], source);
+            if M3B_PUBLIC_FN_PREFIXES
+                .iter()
+                .any(|p| fn_name.starts_with(p))
+            {
+                let mut k = j + 2;
+                while k < n
+                    && ir.tokens[k].kind != TokKind::OpenBrace
+                    && ir.tokens[k].kind != TokKind::Punct(b';')
+                {
+                    if matches!(ir.tokens[k].kind, TokKind::OpenParen | TokKind::OpenBracket) {
+                        k = ir.tokens[k].pair.map_or(k + 1, |c| c + 1);
+                    } else {
+                        k += 1;
+                    }
+                }
+                if k < n
+                    && ir.tokens[k].kind == TokKind::OpenBrace
+                    && let Some(close) = ir.tokens[k].pair
+                {
+                    for t in &ir.tokens[k + 1..close] {
+                        if t.kind == TokKind::Ident {
+                            let ident = ir.ident_text(*t, source);
+                            if M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
+                                violations.push(format!(
+                                    "Envelope Axiom M3b-4 (public fn isolation): {rel_path}:{}: \
+                                     `fn {fn_name}` must not reference confined/local identifier \
+                                     `{ident}`",
+                                    t.line
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        j += 1;
+    }
+    violations
+}
+
+fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTypeIndex {
+    let mut index: WorkspaceTypeIndex = BTreeMap::new();
+    for spec in WORKSPACE_CRATES {
+        if spec.boundary_role == BoundaryRole::Envelope {
+            continue;
+        }
+        let src_prefix = format!("{}/src/", spec.dir);
+        for file in &tree.files {
+            let rel = file.rel.as_str();
+            if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
+                continue;
+            }
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                for def in parsed.ir.extract_prod_type_defs(&parsed.source) {
+                    let refs = extract_field_type_refs(&parsed.ir, &parsed.source, &def);
+                    index
+                        .entry(def.name)
+                        .or_default()
+                        .push((rel.to_string(), def.line, refs));
+                }
+            }
+        }
+    }
+    index
+}
+
+fn collect_m3b_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    let mut roots = Vec::new();
+    for entry in MONITORED_ERROR_ENUMS {
+        if entry.forbid_raw_string && filter_prefix.is_none_or(|p| entry.file.starts_with(p)) {
+            roots.push((entry.file, entry.enum_name));
+        }
+    }
+    for &(file, name) in M3B_MONITORED_ERROR_STRUCTS {
+        if filter_prefix.is_none_or(|p| file.starts_with(p)) {
+            roots.push((file, name));
+        }
+    }
+    roots
+}
+
+fn run_m3b_for_scope(
+    repo_root: &Path,
+    tree: &RepoTree,
+    filter_src_prefix: Option<&str>,
+    violations: &mut Vec<String>,
+) {
+    // M3b-1: Transitive security error payload closure across System workspace types.
+    let roots = collect_m3b_error_roots(filter_src_prefix);
+    if !roots.is_empty() {
+        let type_index = build_workspace_type_index(repo_root, tree);
+        violations.extend(audit_axiom_m3b_1_error_closure(&type_index, &roots));
+    }
+
+    // M3b-2 & M3b-4 across production `src/` files in scope.
+    for spec in WORKSPACE_CRATES {
+        if spec.boundary_role == BoundaryRole::Envelope {
+            continue;
+        }
+        let src_prefix = format!("{}/src/", spec.dir);
+        if let Some(fp) = filter_src_prefix
+            && fp != src_prefix
+        {
+            continue;
+        }
+        let check_pub_iso = M3B_PUBLIC_ISOLATION_SRC_PREFIXES.contains(&src_prefix.as_str());
+        for file in &tree.files {
+            let rel = file.rel.as_str();
+            if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
+                continue;
+            }
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                violations.extend(audit_axiom_m3b_2_secret_types(
+                    &parsed.source,
+                    &parsed.ir,
+                    rel,
+                ));
+                if check_pub_iso {
+                    violations.extend(audit_axiom_m3b_4_public_isolation(
+                        &parsed.source,
+                        &parsed.ir,
+                        rel,
+                    ));
+                }
+            }
+        }
+    }
+
+    // M3b-3: Non-vacuous `impl Drop` scrub duty & verified scrub wrappers.
+    let mut by_file: BTreeMap<&'static str, (Vec<&'static str>, Vec<&'static str>)> =
+        BTreeMap::new();
+    for &(f, ty) in M3B_SCRUB_DROP_TYPES {
+        if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
+            by_file.entry(f).or_default().0.push(ty);
+        }
+    }
+    for &(f, ty) in M3B_VERIFIED_SCRUB_WRAPPER_TYPES {
+        if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
+            by_file.entry(f).or_default().1.push(ty);
+        }
+    }
+    for (rel, (drops, wrappers)) in by_file {
+        match tree.get_or_parse_rs(repo_root, rel) {
+            Ok(parsed) => {
+                violations.extend(audit_axiom_m3b_3_drop_scrub(
+                    &parsed.source,
+                    &parsed.ir,
+                    rel,
+                    &drops,
+                    &wrappers,
+                ));
+            }
+            Err(e) => violations.push(format!("Envelope Axiom M3b-3: {e}")),
+        }
+    }
+}
+
+/// Runs active `Envelope Axioms` (`M1`, `M3a`, `M3b`, `M4`) for a single crate (`--check-crate`).
 pub fn check_single_crate_envelope_axioms(
     repo_root: &Path,
     tree: &RepoTree,
@@ -504,10 +1365,17 @@ pub fn check_single_crate_envelope_axioms(
             violations.extend(audit_axiom_m3a_ffi_source(&parsed.source, &parsed.ir, rel));
         }
     }
+    if spec.boundary_role != BoundaryRole::Envelope
+        && ENVELOPE_AXIOMS
+            .iter()
+            .any(|ax| ax.id == EnvelopeAxiomId::M3bTransitiveTypeClosure && ax.active)
+    {
+        run_m3b_for_scope(repo_root, tree, Some(&src_prefix), &mut violations);
+    }
     violations
 }
 
-/// Runs all active `Envelope Axioms` gates (`M1`, `M3a`, `M4`) across `repo_root` using the
+/// Runs all active `Envelope Axioms` gates (`M1`, `M3a`, `M3b`, `M4`) across `repo_root` using the
 /// single shared [`RepoTree`] `RustIr` cache.
 pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
@@ -519,7 +1387,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let run_m1 = is_active(EnvelopeAxiomId::M1CapabilityMonotonicity);
     let _run_m2 = is_active(EnvelopeAxiomId::M2RelativeTopology);
     let run_m3a = is_active(EnvelopeAxiomId::M3aFfiPointerFlow);
-    let _run_m3b = is_active(EnvelopeAxiomId::M3bTransitiveTypeClosure);
+    let run_m3b = is_active(EnvelopeAxiomId::M3bTransitiveTypeClosure);
     let run_m4 = is_active(EnvelopeAxiomId::M4NonVacuousProofWitness);
 
     // 1. Parse every active `.rs` file once into the shared `RepoTree` cache and fail closed on
@@ -587,13 +1455,18 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         }
     }
 
+    // 4. Axiom M3b across all System crate production `src/**/*.rs` files (cached hits).
+    if run_m3b {
+        run_m3b_for_scope(repo_root, tree, None, &mut violations);
+    }
+
     violations
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::{ENVELOPE_AXIOMS, EnvelopeAxiomId};
+    use crate::envelope::ENVELOPE_AXIOMS;
     use crate::gates::unsafe_constitution::has_unconditional_forbid_unsafe;
     use crate::scanner::extract_non_test_code;
 
@@ -609,20 +1482,10 @@ mod tests {
         let codes: std::collections::BTreeSet<&str> =
             ENVELOPE_AXIOMS.iter().map(|a| a.code).collect();
         assert_eq!(codes.len(), ENVELOPE_AXIOMS.len());
+        assert_eq!(ENVELOPE_AXIOMS.len(), 5);
         assert!(
-            ENVELOPE_AXIOMS
-                .iter()
-                .any(|a| { a.id == EnvelopeAxiomId::M1CapabilityMonotonicity && a.active })
-        );
-        assert!(
-            ENVELOPE_AXIOMS
-                .iter()
-                .any(|a| { a.id == EnvelopeAxiomId::M3aFfiPointerFlow && a.active })
-        );
-        assert!(
-            ENVELOPE_AXIOMS
-                .iter()
-                .any(|a| { a.id == EnvelopeAxiomId::M4NonVacuousProofWitness && a.active })
+            ENVELOPE_AXIOMS.iter().all(|a| a.active),
+            "all 5 Envelope Axioms (M1, M2, M3a, M3b, M4) must be ACTIVE"
         );
     }
 
@@ -959,5 +1822,172 @@ mod tests {
         assert_eq!(defs[1].name, "ErrKind");
         assert!(defs[1].is_enum);
         assert!(defs[1].body_type_idents.iter().any(|(_, t)| t == "PathBuf"));
+    }
+
+    #[test]
+    fn adversarial_positive_and_negative_controls_for_axiom_m3b() {
+        // M3b-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads,
+        // while pure scalar/enum closure passes cleanly.
+        let good_src = concat!(
+            "pub struct LeafCode { pub code: u16, pub kind: Option<std::io::ErrorKind> }\n",
+            "pub enum GoodErr { Leaf(LeafCode), Empty }\n",
+        );
+        let bad_src = concat!(
+            "pub struct HiddenLeak { pub raw: String }\n",
+            "pub struct MidWrap { pub inner: HiddenLeak }\n",
+            "pub enum BadErr { Wrapped(MidWrap) }\n",
+            "pub enum CharLeakErr { BadChar(char) }\n",
+        );
+        let build_idx = |rel: &str, src: &str| {
+            let ir = RustIr::parse(src);
+            let mut idx: WorkspaceTypeIndex = BTreeMap::new();
+            for def in ir.extract_prod_type_defs(src) {
+                let refs = extract_field_type_refs(&ir, src, &def);
+                idx.entry(def.name)
+                    .or_default()
+                    .push((rel.to_string(), def.line, refs));
+            }
+            idx
+        };
+        let good_idx = build_idx("crates/host/src/good.rs", good_src);
+        assert!(
+            audit_axiom_m3b_1_error_closure(&good_idx, &[("crates/host/src/good.rs", "GoodErr")])
+                .is_empty()
+        );
+        let bad_idx = build_idx("crates/host/src/bad.rs", bad_src);
+        let bad_hits = audit_axiom_m3b_1_error_closure(
+            &bad_idx,
+            &[
+                ("crates/host/src/bad.rs", "BadErr"),
+                ("crates/host/src/bad.rs", "CharLeakErr"),
+            ],
+        );
+        assert!(
+            bad_hits.iter().any(|h| h.contains("HiddenLeak -> String")),
+            "expected 3-hop transitive String leak catch, got {bad_hits:?}"
+        );
+        assert!(
+            bad_hits.iter().any(|h| h.contains("CharLeakErr -> char")),
+            "expected char payload catch, got {bad_hits:?}"
+        );
+
+        // M3b-2: Rejects `#[derive(Clone)]` / manual `impl Clone` on Move-only secret types,
+        // `impl Deref for Confined*`, and unauthorized raw `&str` / `&[u8]` return from
+        // `impl Confined*`; accepts redacted Move-only struct.
+        let clean_secret = concat!(
+            "pub struct ConfinedBox { inner: String }\n",
+            "impl ConfinedBox { pub fn is_empty(&self) -> bool { self.inner.is_empty() } }\n",
+        );
+        let ir_clean = RustIr::parse(clean_secret);
+        assert!(
+            audit_axiom_m3b_2_secret_types(clean_secret, &ir_clean, "adapters/llm/src/x.rs")
+                .is_empty()
+        );
+        let bad_secret = concat!(
+            "#[derive(Clone, Debug)]\n",
+            "pub struct ConfinedText { raw: String }\n",
+            "impl Clone for OverlayPool { fn clone(&self) -> Self { unimplemented!() } }\n",
+            "impl std::ops::Deref for ConfinedText { type Target = str; fn deref(&self) -> &str { &self.raw } }\n",
+            "impl ConfinedText {\n",
+            "    pub fn leak_str(&self) -> &str { &self.raw }\n",
+            "    pub fn leak_bytes(&self) -> &[u8] { self.raw.as_bytes() }\n",
+            "}\n",
+        );
+        let ir_bad_sec = RustIr::parse(bad_secret);
+        let sec_hits =
+            audit_axiom_m3b_2_secret_types(bad_secret, &ir_bad_sec, "adapters/llm/src/bad.rs");
+        assert!(sec_hits.iter().any(|h| h.contains("derive(Debug)")));
+        assert!(sec_hits.iter().any(|h| h.contains("derive(Clone)")));
+        assert!(
+            sec_hits
+                .iter()
+                .any(|h| h.contains("impl Clone for OverlayPool"))
+        );
+        assert!(
+            sec_hits
+                .iter()
+                .any(|h| h.contains("impl Deref for ConfinedText"))
+        );
+        assert!(sec_hits.iter().any(|h| h.contains("leak_str")));
+        assert!(sec_hits.iter().any(|h| h.contains("leak_bytes")));
+
+        // M3b-3: Rejects missing Drop, empty Drop, `.clear()`-only Drop, and bare `String` inside
+        // verified wrapper; accepts Drop calling `scrub_string_capacity` and clean wrapper.
+        let good_drop = concat!(
+            "pub struct ConfinedText { raw: String }\n",
+            "impl Drop for ConfinedText { fn drop(&mut self) { scrub_string_capacity(&mut self.raw); } }\n",
+            "pub struct ConfinedTurnResult { text: ConfinedText, attempts: u8 }\n",
+        );
+        let ir_gd = RustIr::parse(good_drop);
+        assert!(
+            audit_axiom_m3b_3_drop_scrub(
+                good_drop,
+                &ir_gd,
+                "bridges/llama/src/ok.rs",
+                &["ConfinedText"],
+                &["ConfinedTurnResult"],
+            )
+            .is_empty()
+        );
+        let bad_drop = concat!(
+            "pub struct ConfinedText { raw: String }\n",
+            "impl Drop for ConfinedText { fn drop(&mut self) { self.raw.clear(); } }\n",
+            "pub struct MissingDrop { raw: Vec<u8> }\n",
+            "pub struct BadWrapper { leaked: String }\n",
+        );
+        let ir_bd = RustIr::parse(bad_drop);
+        let drop_hits = audit_axiom_m3b_3_drop_scrub(
+            bad_drop,
+            &ir_bd,
+            "bridges/llama/src/bad.rs",
+            &["ConfinedText", "MissingDrop"],
+            &["BadWrapper"],
+        );
+        assert!(
+            drop_hits
+                .iter()
+                .any(|h| h.contains("non-vacuous Drop scrub"))
+        );
+        assert!(
+            drop_hits
+                .iter()
+                .any(|h| h.contains("missing production `impl Drop for MissingDrop`"))
+        );
+        assert!(
+            drop_hits
+                .iter()
+                .any(|h| h.contains("bare unguarded `String`"))
+        );
+
+        // M3b-4: Rejects confined identifiers in `PublicOnly` match arm and `public_*` fn body;
+        // accepts `LocalInclusive` arm and clean `public_*` fn.
+        let good_pub = concat!(
+            "fn read(s: TelemetryScope) -> usize {\n",
+            "    match s {\n",
+            "        TelemetryScope::PublicOnly => self.public_plane.len(),\n",
+            "        TelemetryScope::LocalInclusive => self.local_plane.len(),\n",
+            "    }\n",
+            "}\n",
+            "pub fn public_summary(&self) -> usize { self.public_resident.len() }\n",
+        );
+        let ir_gp = RustIr::parse(good_pub);
+        assert!(
+            audit_axiom_m3b_4_public_isolation(good_pub, &ir_gp, "crates/host/src/ok.rs")
+                .is_empty()
+        );
+        let bad_pub = concat!(
+            "fn read_bad(s: TelemetryScope) -> usize {\n",
+            "    match s {\n",
+            "        TelemetryScope::PublicOnly => self.local_plane.len(),\n",
+            "        TelemetryScope::LocalInclusive => self.local_plane.len(),\n",
+            "    }\n",
+            "}\n",
+            "pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n",
+        );
+        let ir_bp = RustIr::parse(bad_pub);
+        let pub_hits =
+            audit_axiom_m3b_4_public_isolation(bad_pub, &ir_bp, "crates/host/src/bad.rs");
+        assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
+        assert!(pub_hits.iter().any(|h| h.contains("confined_resident")));
     }
 }

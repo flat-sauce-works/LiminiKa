@@ -21,9 +21,10 @@ use liminika_kernel::{
     TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, step_kernel,
 };
 use liminika_liminal::{
-    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_PINNED_GUARD,
-    POLICY_TAG_UNTRUSTED_IN, PolicyTag, PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
-    TemporalKind,
+    BoundaryPulse, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY,
+    POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PolicyTag,
+    PortObservation, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame,
+    TagClause, TemporalKind,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
@@ -224,6 +225,26 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         }
     ));
 
+    // 7b. AtlasError::ConfidentialPortInPortableSpace
+    let mut secret_port_topo = valid_topo(false);
+    secret_port_topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_TEMPORAL,
+    );
+    secret_port_topo.recompute_masks();
+    let bad_conf_bp = AtlasBlueprint {
+        spaces: vec![make_space("portable_secret", None, 0, secret_port_topo)],
+        cross_links: Vec::new(),
+    };
+    assert_eq!(
+        TopologyAtlas::from_blueprint(&bad_conf_bp).unwrap_err(),
+        AtlasError::ConfidentialPortInPortableSpace {
+            space_index: 0,
+            port: 1,
+        }
+    );
+
     // 8. AtlasError::UntrustedMutationClearance (Commit clearance tainted by UNTRUSTED_IN)
     let good_bp = AtlasBlueprint {
         spaces: vec![make_space("root", None, 0, valid_topo(true))],
@@ -361,6 +382,15 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         Err(DomainRuntimeError::InvalidSeedPulse)
     );
 
+    let mut conf_pulse = BoundaryPulse::zeroed();
+    conf_pulse.active_tag_mask = POLICY_TAG_SECRET;
+    assert_eq!(
+        tl_rt.seed_timeless_pulse(SpaceId(0), conf_pulse),
+        Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
+            SpaceId(0)
+        ))
+    );
+
     let bad_broker = BrokerPolicy {
         pressure_enter_headroom_q7: 80,
         pressure_exit_headroom_q7: 40, // exit <= enter is invalid
@@ -373,12 +403,38 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         Err(DomainRuntimeError::InvalidBrokerPolicy)
     ));
 
+    // 10b. DomainRuntimeError::ConfidentialInputInPortableSpace (step_domain)
+    let mut secret_in = KernelInput::empty();
+    secret_in.scope = ScopeFrame::new(0b11, 0b11, 0);
+    secret_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    secret_in.observations[0].confidence_q7 = 100;
+    secret_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+    secret_in.observations[1].confidence_q7 = 100;
+    secret_in.observations[1].policy_tag = POLICY_TAG_SECRET;
+    secret_in.observations[1].restrict_mask = RESTRICT_NO_EGRESS;
+    let mut hop_conf = StepBudget::new(2);
+    assert_eq!(
+        rt.step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &secret_in,
+                query_sig: 0,
+                telemetry: &telemetry,
+                hop_budget: &mut hop_conf,
+                now_unix_sec: origin.saturating_add_sec(10),
+            },
+            None,
+        )
+        .unwrap_err(),
+        DomainRuntimeError::ConfidentialInputInPortableSpace(SpaceId(0))
+    );
+
     // Cover SlotHookErrorKind::ResourceExhausted display and matching.
     let exhausted = liminika_host::SlotHookError::new(
         liminika_host::SlotHookErrorKind::ResourceExhausted,
         SpaceId(0),
         liminika_host::ExecutorSlotId(7),
-        "slot pool exhausted",
+        None,
     );
     assert!(matches!(
         exhausted.kind,

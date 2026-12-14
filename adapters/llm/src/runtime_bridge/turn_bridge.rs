@@ -153,11 +153,11 @@ fn collect_recalled_taint(
     matched_is_secret: bool,
     preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
 ) -> (PolicyTag, u8) {
-    let mut tags = PolicyTag::new(POLICY_TAG_LOCAL_ONLY);
-    let mut restrict = RESTRICT_LOCAL_ONLY | RESTRICT_EPHEMERAL;
+    let mut tags = PolicyTag::NONE;
+    let mut restrict = RESTRICT_EPHEMERAL;
     if matched_is_secret {
-        tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET));
-        restrict = propagate_upward(restrict, RESTRICT_NO_EGRESS);
+        tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+        restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
     }
     if let Some((preview_tb, preview_hm)) = preview_banks {
         for i in 0..HOST_TRACE_CAP {
@@ -180,18 +180,20 @@ fn collect_recalled_taint(
             ));
             restrict = propagate_upward(restrict, recall.restrict_mask);
         }
+        // PendingMap Predicted entries always carry Lv.1 `confine_predicted()` non-egress bits;
+        // only `POLICY_TAG_SECRET` distinguishes a confidential hypothesis from a public one.
         for i in 0..HOST_PENDING_CAP {
             if let Some(entry) = preview_hm.get(i)
                 && entry.face.raw().source_sig == matched_id
+                && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
             {
-                tags = tags.union(PolicyTag::new(
-                    entry.face.raw().policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
-                ));
-                restrict = propagate_upward(restrict, entry.face.raw().restrict_mask);
+                tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+                restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
             }
         }
     }
     if tags.has_any(POLICY_TAG_SECRET) {
+        tags = tags.union(PolicyTag::new(POLICY_TAG_LOCAL_ONLY));
         restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
     }
     (tags, restrict)
@@ -238,11 +240,10 @@ fn collect_bank_taint_for_sig(
         if let Some(entry) = preview_hm.get(i)
             && (entry.face.raw().source_sig == locality_sig
                 || sig_policy.accepts(locality_sig, entry.face.raw().source_sig))
+            && entry.face.raw().policy_tag.has_any(POLICY_TAG_SECRET)
         {
-            tags = tags.union(PolicyTag::new(
-                entry.face.raw().policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
-            ));
-            restrict = propagate_upward(restrict, entry.face.raw().restrict_mask);
+            tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+            restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
         }
     }
     if tags.has_any(POLICY_TAG_SECRET) || (restrict & RESTRICT_NO_EGRESS) != 0 {
@@ -661,26 +662,10 @@ fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
     }
 }
 
-fn sanitized_hook_detail(err: &RuntimeBridgeError, slot: ExecutorSlotId) -> String {
+fn extract_io_kind(err: &RuntimeBridgeError) -> Option<std::io::ErrorKind> {
     match err {
-        RuntimeBridgeError::UnregisteredSlot { .. } => {
-            format!("unregistered executor slot {}", slot.0)
-        }
-        RuntimeBridgeError::PathGuard(_) => format!("cache path rejected for slot {}", slot.0),
-        RuntimeBridgeError::InvalidCacheExtension => {
-            format!("invalid cache extension for slot {}", slot.0)
-        }
-        RuntimeBridgeError::Prebake { error, .. } => {
-            format!("prebake cache fault for slot {}: {error}", slot.0)
-        }
-        RuntimeBridgeError::SharedPrebake { error, .. } => {
-            format!("shared prebake cache fault for slot {}: {error}", slot.0)
-        }
-        RuntimeBridgeError::SlotConstructionFailed(_) => {
-            format!("slot construction failed for slot {}", slot.0)
-        }
-        RuntimeBridgeError::Io { .. } => format!("cache I/O fault for slot {}", slot.0),
-        RuntimeBridgeError::DomainRuntime(_) => format!("domain runtime fault for slot {}", slot.0),
+        RuntimeBridgeError::Io { kind, .. } => Some(*kind),
+        _ => None,
     }
 }
 
@@ -709,7 +694,7 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
                 classify_bridge_error(&err),
                 space_id,
                 slot,
-                sanitized_hook_detail(&err, slot),
+                extract_io_kind(&err),
             );
             if self.first_error.is_none() {
                 self.first_error = Some(err);

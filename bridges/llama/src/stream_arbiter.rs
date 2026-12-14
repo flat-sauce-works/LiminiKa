@@ -20,7 +20,7 @@
 //!    `SanitizedEvent` records to `EventSink` and repacking via `Boundary Budget Packer` with
 //!    `PackPriority::GuardRequired` priority while keeping `PackScope` strictly immutable.
 
-use core::hint::black_box;
+use core::fmt;
 
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
@@ -34,7 +34,7 @@ use liminika_liminal::{
     POLICY_TAG_UNTRUSTED_IN, PORT_OBS_FLAG_FAULT, PolicyTag, PortObservation, Q7_MAX, Q7_UNIT,
     Q15_UNIT, RESTRICT_NO_EGRESS, ScopeFrame, TagClause,
 };
-use liminika_llm::confinement::PackScope;
+use liminika_llm::confinement::{PackScope, REDACTED_LABEL, scrub_string_capacity};
 use liminika_llm::contour::{LlmContourDirective, LlmContourProjector};
 use liminika_llm::diagnostics::{DiagnosticEventCode, EventSink, SanitizedEvent};
 use liminika_llm::packer::{
@@ -200,7 +200,8 @@ pub struct UpwardTokenMetrics {
 
 /// Stage 1: Upward interpreter converting raw wire [`TokenEvent`] chunks into zero-DOM
 /// [`StreamSketcher`] state and `Lv.0`/`Lv.1` [`KernelInput`].
-#[derive(Debug, Clone)]
+///
+/// Move-only (`Clone` omitted) with redacted [`fmt::Debug`] and full-capacity `Drop` scrubbing.
 pub struct UpwardInterpreter {
     config: ArbiterConfig,
     sketcher: StreamSketcher,
@@ -210,6 +211,25 @@ pub struct UpwardInterpreter {
     anchor_locality_sig: u32,
     confined_source_active: bool,
     requests_egress: bool,
+}
+
+impl fmt::Debug for UpwardInterpreter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.confined_source_active {
+            return write!(
+                f,
+                "UpwardInterpreter {{ confined_source_active: true, requests_egress: {}, \
+                 payload: {:?} }}",
+                self.requests_egress, REDACTED_LABEL,
+            );
+        }
+        write!(
+            f,
+            "UpwardInterpreter {{ config: {:?}, repeat_streak: {}, \
+             confined_source_active: false, requests_egress: {} }}",
+            self.config, self.repeat_streak, self.requests_egress,
+        )
+    }
 }
 
 impl UpwardInterpreter {
@@ -397,13 +417,13 @@ impl UpwardInterpreter {
     }
 
     /// Resets per-attempt stream accumulation when starting a bounded rewind attempt, scrubbing
-    /// confined text buffers before release.
+    /// confined text buffers across full capacity before release.
     pub fn reset_attempt(&mut self) {
         self.sketcher = StreamSketcher::new();
         if self.confined_source_active {
-            scrub_string(&mut self.generated_text);
+            scrub_string_capacity(&mut self.generated_text);
             for tok in &mut self.recent_tokens {
-                scrub_string(tok);
+                scrub_string_capacity(tok);
             }
         }
         self.generated_text.clear();
@@ -422,7 +442,10 @@ impl UpwardInterpreter {
             self.repeat_streak = 1;
         }
         if self.recent_tokens.len() >= 16 {
-            self.recent_tokens.remove(0);
+            let mut evicted = self.recent_tokens.remove(0);
+            if self.confined_source_active {
+                scrub_string_capacity(&mut evicted);
+            }
         }
         self.recent_tokens.push(norm.to_string());
     }
@@ -448,19 +471,12 @@ impl UpwardInterpreter {
 impl Drop for UpwardInterpreter {
     fn drop(&mut self) {
         if self.confined_source_active {
-            scrub_string(&mut self.generated_text);
+            scrub_string_capacity(&mut self.generated_text);
             for tok in &mut self.recent_tokens {
-                scrub_string(tok);
+                scrub_string_capacity(tok);
             }
         }
     }
-}
-
-#[inline]
-fn scrub_string(s: &mut String) {
-    let mut bytes = core::mem::take(s).into_bytes();
-    bytes.fill(0);
-    let _ = black_box(bytes.as_slice());
 }
 
 /// Downward action emitted after `Lv.1` arbitration.
@@ -646,8 +662,7 @@ pub struct ArbiterStepOutput {
 }
 
 /// Complete 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
-/// DownwardInterpreter`) decoupled from network sockets (`0 std::net`).
-#[derive(Debug, Clone)]
+/// DownwardInterpreter`) decoupled from network sockets (`0 std::net`, Move-only).
 pub struct StreamArbiter {
     topology: ValidatedTopology,
     policy: KernelPolicy,

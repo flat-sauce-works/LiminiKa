@@ -124,11 +124,7 @@ fn build_twin_blueprint() -> (AtlasBlueprint, SpaceId, SpaceId) {
         PORT_ROLE_ANCHOR,
     );
     hub_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE);
-    hub_topo.ports[2] = PortSpec::new(
-        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
-        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-        PORT_ROLE_SUBSPACE,
-    );
+    hub_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_SUBSPACE);
     hub_topo.lanes[0] = LaneSpec::new(0b011, 0b001, 96, LANE_FLAG_BYPASS_OK);
     hub_topo.lanes[1] = LaneSpec::new(0b101, 0b001, 88, LANE_FLAG_BYPASS_OK);
     hub_topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
@@ -517,8 +513,10 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 ConfinedText::new(format!("vault={SECRET_CANARY}")),
             );
             assert_eq!(
-                client.run_confined_turn(&bad_openai, &mut sink),
-                Err(BridgeError::ConfinedDialectUnsupported)
+                client
+                    .run_confined_turn(&bad_openai, &mut sink)
+                    .unwrap_err(),
+                BridgeError::ConfinedDialectUnsupported
             );
             openai_confined_reject_hits += 1;
 

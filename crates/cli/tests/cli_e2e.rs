@@ -80,7 +80,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         let lmnk_path = root.join(rel);
         let lmnk_str = lmnk_path.to_str().unwrap();
 
-        // 2. `check` passes and reports public_base_crc32 / active_map_crc32.
+        // 2. `check` passes and reports public_base_crc32 / map_crc32.
         let chk = run_bin(&["check", lmnk_str]);
         assert!(
             chk.status.success(),
@@ -89,7 +89,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         );
         let chk_out = String::from_utf8(chk.stdout).unwrap();
         assert!(chk_out.contains("public_base_crc32=0x"));
-        assert!(chk_out.contains("active_map_crc32=0x"));
+        assert!(chk_out.contains("map_crc32=0x"));
 
         // 3. `inspect --mermaid` emits valid write-only flowchart TD.
         let insp = run_bin(&["inspect", lmnk_str, "--mermaid"]);

@@ -16,8 +16,53 @@ use std::fmt;
 /// Hard maximum UTF-8 byte length for archive and confined relative paths (`256`).
 pub const MAX_ARCHIVE_PATH_BYTES: usize = 256;
 
+/// Structured syntax failure reason reported inside [`PathGuardError::DisallowedPathSyntax`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathSyntaxReason {
+    /// Segment is empty, `.`, or `..`.
+    EmptyOrTraversalSegment,
+    /// Relative path starts or ends with `/` or `\`.
+    LeadingOrTrailingSeparator,
+    /// Archive or relative path contains a Windows backslash `\`.
+    BackslashInArchivePath,
+    /// Two spaces in one atlas declared duplicate or ASCII case-colliding `state_rel` paths.
+    DuplicateStateLocator,
+    /// Local path starts with a mixed separator prefix (`\/` or `/\`).
+    MixedLeadingSeparator,
+    /// Local path uses a Win32 device (`\\.\`), UNC, or non-disk verbatim (`\\?\`) prefix.
+    DisallowedNamespacePrefix,
+    /// Local path uses a drive-relative form without a root separator (e.g., `C:rel`).
+    DriveRelativePath,
+    /// Confined root directory contains a parent traversal (`..`) component.
+    ParentTraversalInRoot,
+    /// Filesystem metadata inspection failed while checking symlink/reparse status.
+    MetadataInspectionFailed,
+}
+
+impl fmt::Display for PathSyntaxReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::EmptyOrTraversalSegment => "empty or traversal path segment",
+            Self::LeadingOrTrailingSeparator => "leading or trailing path separator",
+            Self::BackslashInArchivePath => "backslash in archive relative path",
+            Self::DuplicateStateLocator => "duplicate or case-colliding state_rel locator",
+            Self::MixedLeadingSeparator => "mixed leading separator prefix",
+            Self::DisallowedNamespacePrefix => {
+                "Win32 device, UNC, or non-disk verbatim namespace prefix"
+            }
+            Self::DriveRelativePath => "drive-relative path without root separator",
+            Self::ParentTraversalInRoot => "parent traversal in confined root path",
+            Self::MetadataInspectionFailed => "failed to inspect path component metadata",
+        };
+        f.write_str(msg)
+    }
+}
+
 /// Structured rejection reasons emitted by path policy and filesystem path guard validators.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Strictly `Copy` and free of raw path/segment strings to prevent accidental host-path or secret
+/// disclosure across security boundaries (`NoRawStringInSecurityError` / `Envelope Axiom M3b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathGuardError {
     /// Path string or OS path is empty.
     EmptyPath,
@@ -30,36 +75,39 @@ pub enum PathGuardError {
     },
     /// Local path contains non-UTF-8 OS segments.
     InvalidUtf8,
-    /// Segment contains NUL, ASCII control (`0x00..=0x1F`, `0x7F`), or Unicode control characters.
+    /// Segment contains NUL, ASCII control (`0x00..=0x1F`, `0x7F`), or Unicode control/BiDi chars.
     DisallowedControlChar {
-        /// Offending segment text.
-        segment: String,
+        /// Zero-based offending segment index (`0` for whole-path scan).
+        segment_index: usize,
         /// Unicode scalar value of the rejected character.
         codepoint: u32,
     },
     /// Path violates structural syntax (leading/trailing separator, traversal, device prefix, etc.).
-    DisallowedPathSyntax(String),
+    DisallowedPathSyntax(PathSyntaxReason),
     /// Segment contains a cross-platform forbidden character (`:`, `<`, `>`, `"`, `|`, `?`, `*`, `\`).
     DisallowedCharacter {
-        /// Offending segment text.
-        segment: String,
-        /// Rejected character.
-        ch: char,
+        /// Zero-based offending segment index.
+        segment_index: usize,
+        /// Unicode scalar value of the rejected character.
+        codepoint: u32,
     },
     /// Segment ends with a trailing dot `.` or ASCII space `' '` (Windows canonicalization hazard).
     TrailingDotOrSpace {
-        /// Offending segment text.
-        segment: String,
+        /// Zero-based offending segment index.
+        segment_index: usize,
     },
     /// Segment matches a Windows reserved device name (case-insensitive, stem before first `.`).
     ReservedDeviceName {
-        /// Offending segment text.
-        segment: String,
+        /// Zero-based offending segment index.
+        segment_index: usize,
     },
     /// Local output path does not terminate in a normal file name component.
     MissingFileName,
-    /// An existing directory or file prefix along a confined path is a symbolic link.
-    SymlinkComponent(String),
+    /// An existing directory or file prefix along a confined path is a symbolic link or reparse point.
+    SymlinkComponent {
+        /// Zero-based component depth (`0` = root or target).
+        depth: usize,
+    },
 }
 
 impl fmt::Display for PathGuardError {
@@ -70,28 +118,37 @@ impl fmt::Display for PathGuardError {
                 write!(f, "path length {len} exceeds maximum {max} bytes")
             }
             Self::InvalidUtf8 => f.write_str("path contains invalid UTF-8 segment"),
-            Self::DisallowedControlChar { segment, codepoint } => write!(
+            Self::DisallowedControlChar {
+                segment_index,
+                codepoint,
+            } => write!(
                 f,
-                "path segment '{segment}' contains disallowed control character U+{codepoint:04X}"
+                "path segment #{segment_index} contains disallowed control character U+{codepoint:04X}"
             ),
-            Self::DisallowedPathSyntax(msg) => write!(f, "disallowed path syntax: {msg}"),
-            Self::DisallowedCharacter { segment, ch } => write!(
+            Self::DisallowedPathSyntax(reason) => write!(f, "disallowed path syntax: {reason}"),
+            Self::DisallowedCharacter {
+                segment_index,
+                codepoint,
+            } => write!(
                 f,
-                "path segment '{segment}' contains disallowed character '{ch}'"
+                "path segment #{segment_index} contains disallowed character U+{codepoint:04X}"
             ),
-            Self::TrailingDotOrSpace { segment } => write!(
+            Self::TrailingDotOrSpace { segment_index } => write!(
                 f,
-                "path segment '{segment}' ends with a disallowed trailing dot or space"
+                "path segment #{segment_index} ends with a disallowed trailing dot or space"
             ),
-            Self::ReservedDeviceName { segment } => write!(
+            Self::ReservedDeviceName { segment_index } => write!(
                 f,
-                "path segment '{segment}' uses a Windows reserved device name"
+                "path segment #{segment_index} uses a Windows reserved device name"
             ),
             Self::MissingFileName => {
                 f.write_str("output path must terminate in a valid file name component")
             }
-            Self::SymlinkComponent(seg) => {
-                write!(f, "confined path traverses a symbolic link at '{seg}'")
+            Self::SymlinkComponent { depth } => {
+                write!(
+                    f,
+                    "confined path traverses a symbolic link or reparse point at depth {depth}"
+                )
             }
         }
     }
@@ -167,35 +224,36 @@ fn is_disallowed_control_or_invisible(ch: char) -> bool {
 /// # Errors
 /// Returns [`PathGuardError`] when `segment` violates cross-platform safety rules.
 pub fn validate_path_segment(segment: &str) -> Result<(), PathGuardError> {
+    validate_path_segment_at(segment, 0)
+}
+
+/// Validates a single OS-independent path segment at `segment_index`.
+fn validate_path_segment_at(segment: &str, segment_index: usize) -> Result<(), PathGuardError> {
     if segment.is_empty() || segment == "." || segment == ".." {
-        return Err(PathGuardError::DisallowedPathSyntax(format!(
-            "disallowed path segment '{segment}'"
-        )));
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::EmptyOrTraversalSegment,
+        ));
     }
     for ch in segment.chars() {
         let cp = ch as u32;
         if is_disallowed_control_or_invisible(ch) {
             return Err(PathGuardError::DisallowedControlChar {
-                segment: segment.to_string(),
+                segment_index,
                 codepoint: cp,
             });
         }
         if matches!(ch, ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\\' | '/') {
             return Err(PathGuardError::DisallowedCharacter {
-                segment: segment.to_string(),
-                ch,
+                segment_index,
+                codepoint: cp,
             });
         }
     }
     if segment.ends_with('.') || segment.ends_with(' ') {
-        return Err(PathGuardError::TrailingDotOrSpace {
-            segment: segment.to_string(),
-        });
+        return Err(PathGuardError::TrailingDotOrSpace { segment_index });
     }
     if is_windows_reserved_device_name(segment) {
-        return Err(PathGuardError::ReservedDeviceName {
-            segment: segment.to_string(),
-        });
+        return Err(PathGuardError::ReservedDeviceName { segment_index });
     }
     Ok(())
 }
@@ -219,7 +277,7 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
         let cp = ch as u32;
         if is_disallowed_control_or_invisible(ch) {
             return Err(PathGuardError::DisallowedControlChar {
-                segment: path.to_string(),
+                segment_index: 0,
                 codepoint: cp,
             });
         }
@@ -229,17 +287,17 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
         || path.ends_with('/')
         || path.ends_with('\\')
     {
-        return Err(PathGuardError::DisallowedPathSyntax(format!(
-            "archive entry '{path}' uses leading or trailing path separator"
-        )));
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::LeadingOrTrailingSeparator,
+        ));
     }
     if path.contains('\\') {
-        return Err(PathGuardError::DisallowedPathSyntax(format!(
-            "archive entry '{path}' contains backslash"
-        )));
+        return Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::BackslashInArchivePath,
+        ));
     }
-    for segment in path.split('/') {
-        validate_path_segment(segment)?;
+    for (segment_index, segment) in path.split('/').enumerate() {
+        validate_path_segment_at(segment, segment_index)?;
     }
     Ok(())
 }

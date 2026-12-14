@@ -15,8 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
 use liminika_host::{
     AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainStepRequest, DormantSpaceState,
-    HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator,
-    PersistenceMode, SpaceBlueprint, SpaceId, StaticTelemetrySource, WallClockSec,
+    HOST_BOUND_AXES, HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP,
+    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PageLocator, PathSyntaxReason, PersistenceMode,
+    SpaceBlueprint, SpaceId, StateLoadExpectation, StaticTelemetrySource, WallClockSec,
     compute_topology_crc32,
 };
 use liminika_kernel::{
@@ -29,7 +30,9 @@ use liminika_liminal::{
     PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
 use liminika_store::{
-    IntegrityPolicy, LocalStateStore, SigningKeyPair, StateIoError, decode_lmnkl, encode_lmnkl,
+    IntegrityPolicy, LocalFileIoError, LocalStateStore, PathGuardError, SigningKeyPair,
+    StateIoError, decode_lmnkl_for_space, encode_lmnkl, read_confined_regular_file,
+    write_atomic_confined_file, write_atomic_local_file,
 };
 
 fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
@@ -151,10 +154,12 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let live = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL,
             logical_epoch_id: LogicalEpoch::new(100),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
+            space_binding_crc32: 0x1122_3344,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -165,13 +170,18 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
         pending_map: hmap,
     };
 
+    let expect_ok = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x1122_3344,
+        is_local_only: true,
+    };
     let saved_path = store
         .save_state_file("local/space0.lmnkl", &live)
         .expect("save signed .lmnkl");
     assert!(saved_path.exists());
 
     let mut reloaded = store
-        .load_state_file("local/space0.lmnkl", topo_crc)
+        .load_state_file_for_space("local/space0.lmnkl", expect_ok)
         .expect("load verified")
         .expect("some state");
     assert_eq!(reloaded, live);
@@ -187,7 +197,14 @@ fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     assert_eq!(reloaded.trace_bank.get(0).unwrap().trace.level_q7, 90);
     assert!(reloaded.trace_bank.get(1).unwrap().trace.level_q7 < before_unpinned);
 
-    let mismatch = store.load_state_file("local/space0.lmnkl", topo_crc ^ 0xFFFF);
+    let mismatch = store.load_state_file_for_space(
+        "local/space0.lmnkl",
+        StateLoadExpectation {
+            topology_crc32: topo_crc ^ 0xFFFF,
+            space_binding_crc32: 0x1122_3344,
+            is_local_only: true,
+        },
+    );
     assert!(matches!(
         mismatch,
         Err(StateIoError::TopologyCrcMismatch { .. })
@@ -215,10 +232,12 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     let mut state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(9),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            space_binding_crc32: 0x2233_4455,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -239,7 +258,15 @@ fn test_ephemeral_deny_epoch_parity_and_pager_disk_roundtrip() {
     state.kernel_state.epoch_id = LogicalEpoch::new(10);
     let encoded = encode_lmnkl(&state, None).expect("encode mismatched fixture");
     assert!(matches!(
-        decode_lmnkl(&encoded, topo_crc, &IntegrityPolicy::RequireContentHash),
+        decode_lmnkl_for_space(
+            &encoded,
+            StateLoadExpectation {
+                topology_crc32: topo_crc,
+                space_binding_crc32: 0x2233_4455,
+                is_local_only: true,
+            },
+            &IntegrityPolicy::RequireContentHash
+        ),
         Err(StateIoError::InvalidSectionPayload(_))
     ));
 
@@ -356,10 +383,12 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         DormantSpaceState {
             meta: HostMeta {
                 schema_version: LMNKL_SCHEMA_VERSION,
+                origin_flags: HOST_META_FLAG_LOCAL_ONLY,
                 logical_epoch_id: LogicalEpoch::new(epoch),
                 last_active_unix_sec: WallClockSec::new(1_700_000_000),
                 decay_unit_sec: DecayUnitSec::DISABLED,
                 topology_crc32: topo_crc,
+                space_binding_crc32: 0x3344_5566,
                 last_seen_parent_epoch: LogicalEpoch::ZERO,
                 phase_window_bits: 0,
                 last_pulse: pulse,
@@ -369,6 +398,11 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
             bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
             pending_map: PendingMap::empty(),
         }
+    };
+    let expect_local = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x3344_5566,
+        is_local_only: true,
     };
     let state = make_state(1);
 
@@ -383,7 +417,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
     assert_eq!(saved, target);
     assert!(!tmp_path.exists());
     let loaded = store
-        .load_state_file("local/space.lmnkl", topo_crc)
+        .load_state_file_for_space("local/space.lmnkl", expect_local)
         .expect("load")
         .expect("some state");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(1));
@@ -395,7 +429,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
         .expect("overwrite save");
     assert!(!tmp_path.exists());
     let loaded2 = store
-        .load_state_file("local/space.lmnkl", topo_crc)
+        .load_state_file_for_space("local/space.lmnkl", expect_local)
         .expect("load2")
         .expect("some state2");
     assert_eq!(loaded2.meta.logical_epoch_id, LogicalEpoch::new(2));
@@ -411,7 +445,7 @@ fn local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error() {
             .unwrap_err();
         assert!(matches!(
             err,
-            StateIoError::PathGuard(liminika_store::PathGuardError::SymlinkComponent(_))
+            StateIoError::PathGuard(liminika_store::PathGuardError::SymlinkComponent { .. })
         ));
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
         let _ = fs::remove_file(&tmp_path);
@@ -437,10 +471,12 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
     let state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(3),
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            space_binding_crc32: 0x4455_6677,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: pulse,
@@ -449,6 +485,11 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(default_bounds(), [0, 0]).unwrap(),
         pending_map: PendingMap::empty(),
+    };
+    let mismatch_expect = StateLoadExpectation {
+        topology_crc32: topo_crc ^ 0xFFFF,
+        space_binding_crc32: 0x4455_6677,
+        is_local_only: true,
     };
 
     // 1. Pre-existing directory at `.corrupt` is never removed or overwritten on quarantine.
@@ -459,7 +500,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
     fs::create_dir_all(&dir_corrupt).expect("mkdir .corrupt");
     let marker = dir_corrupt.join("keep.txt");
     fs::write(&marker, b"keep").expect("write marker");
-    let err = store.load_state_file("local/dir_case.lmnkl", topo_crc ^ 0xFFFF);
+    let err = store.load_state_file_for_space("local/dir_case.lmnkl", mismatch_expect);
     assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
     assert!(
         dir_target.exists(),
@@ -477,7 +518,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
         fs::write(&victim, b"victim-untouched").expect("write victim");
         let sym_corrupt = root_dir.join("local/sym_case.lmnkl.corrupt");
         std::os::unix::fs::symlink(&victim, &sym_corrupt).expect("symlink .corrupt");
-        let err = store.load_state_file("local/sym_case.lmnkl", topo_crc ^ 0xFFFF);
+        let err = store.load_state_file_for_space("local/sym_case.lmnkl", mismatch_expect);
         assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
         assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
         assert!(
@@ -514,7 +555,7 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
             ])
             .output();
         if mklink.is_ok_and(|o| o.status.success()) {
-            let err = store.load_state_file("local/junc_case.lmnkl", topo_crc ^ 0xFFFF);
+            let err = store.load_state_file_for_space("local/junc_case.lmnkl", mismatch_expect);
             assert!(matches!(err, Err(StateIoError::TopologyCrcMismatch { .. })));
             assert_eq!(fs::read(&victim_file).unwrap(), b"junction-untouched");
             assert!(
@@ -531,12 +572,12 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
 #[test]
 fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     use liminika_liminal::{POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS};
-    use liminika_store::decode_lmnkl_for_space;
 
     let root_dir = unique_temp_dir("downgrade_barrier");
     let topo = make_leaf_topology(true);
     let topo_crc = compute_topology_crc32(&topo);
     let bounds = default_bounds();
+    let bind_crc = 0x5566_7788u32;
 
     let mut last_pulse = BoundaryPulse::zeroed();
     last_pulse.active_tag_mask = POLICY_TAG_SECRET;
@@ -547,10 +588,12 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     let state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY | HOST_META_FLAG_EVER_CONFIDENTIAL,
             logical_epoch_id: LogicalEpoch::new(4),
             last_active_unix_sec: WallClockSec::new(1_770_000_000),
             decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            space_binding_crc32: bind_crc,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse,
@@ -562,13 +605,37 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
     };
     assert!(state.has_confidential_markers());
 
+    let expect_public = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: bind_crc,
+        is_local_only: false,
+    };
+    let expect_local = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: bind_crc,
+        is_local_only: true,
+    };
+    let expect_wrong_bind = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: bind_crc ^ 0xFF,
+        is_local_only: true,
+    };
+
     let raw = encode_lmnkl(&state, None).expect("encode confidential state");
     assert_eq!(
-        decode_lmnkl_for_space(&raw, topo_crc, &IntegrityPolicy::RequireContentHash, false)
+        decode_lmnkl_for_space(&raw, expect_public, &IntegrityPolicy::RequireContentHash)
             .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
     );
-    let ok = decode_lmnkl_for_space(&raw, topo_crc, &IntegrityPolicy::RequireContentHash, true)
+    assert!(matches!(
+        decode_lmnkl_for_space(
+            &raw,
+            expect_wrong_bind,
+            &IntegrityPolicy::RequireContentHash
+        ),
+        Err(StateIoError::SpaceBindingCrcMismatch { .. })
+    ));
+    let ok = decode_lmnkl_for_space(&raw, expect_local, &IntegrityPolicy::RequireContentHash)
         .expect("local_only space accepts confidential state");
     assert!(ok.has_confidential_markers());
 
@@ -577,20 +644,69 @@ fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
         PersistenceMode::Persistent,
         IntegrityPolicy::RequireContentHash,
     );
-    let _ = store
+    let saved = store
         .save_state_file("local/vault.lmnkl", &state)
         .expect("save confidential state");
+    // Downgrade denial and binding mismatch MUST NOT quarantine/delete the valid local state file.
     assert_eq!(
         store
-            .load_state_file_for_space("local/vault.lmnkl", topo_crc, false)
+            .load_state_file_for_space("local/vault.lmnkl", expect_public)
             .unwrap_err(),
         StateIoError::ConfidentialDowngradeDenied
     );
+    assert!(saved.exists());
+    assert!(matches!(
+        store.load_state_file_for_space("local/vault.lmnkl", expect_wrong_bind),
+        Err(StateIoError::SpaceBindingCrcMismatch { .. })
+    ));
+    assert!(saved.exists());
     let loaded = store
-        .load_state_file_for_space("local/vault.lmnkl", topo_crc, true)
+        .load_state_file_for_space("local/vault.lmnkl", expect_local)
         .expect("local_only reload succeeds")
         .expect("saved state exists");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));
+
+    let _ = fs::remove_dir_all(&root_dir);
+}
+
+#[test]
+fn local_file_io_error_matrix_covers_all_four_fail_closed_variants() {
+    let root_dir = unique_temp_dir("local_file_io_err_matrix");
+    fs::create_dir_all(&root_dir).expect("create root dir");
+
+    // 1. PathGuard: parent-traversal relative path rejected before any I/O.
+    let err_pg = write_atomic_confined_file(&root_dir, "../escape_canary.bin", b"hi").unwrap_err();
+    assert!(matches!(
+        err_pg,
+        LocalFileIoError::PathGuard(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::EmptyOrTraversalSegment
+        ))
+    ));
+    assert!(!format!("{err_pg}").contains("escape_canary"));
+    assert!(!format!("{err_pg:?}").contains("escape_canary"));
+
+    // 2. AlreadyExists: overwrite == false fails closed on existing regular file.
+    let target =
+        write_atomic_confined_file(&root_dir, "slot_canary.bin", b"0123456789").expect("write");
+    let err_exists = write_atomic_local_file(&target, b"new", false).unwrap_err();
+    assert_eq!(err_exists, LocalFileIoError::AlreadyExists);
+    assert!(!format!("{err_exists}").contains("slot_canary"));
+
+    // 3. LimitExceeded: reading above max_bytes fails closed without truncating.
+    let err_limit = read_confined_regular_file(&root_dir, "slot_canary.bin", 4).unwrap_err();
+    assert_eq!(err_limit, LocalFileIoError::LimitExceeded);
+    assert!(!format!("{err_limit}").contains("slot_canary"));
+
+    // 4. Io { kind }: reading a missing file returns coarse ErrorKind with zero path leak.
+    let err_io = read_confined_regular_file(&root_dir, "missing_canary.bin", 64).unwrap_err();
+    assert_eq!(
+        err_io,
+        LocalFileIoError::Io {
+            kind: std::io::ErrorKind::NotFound,
+        }
+    );
+    assert!(!format!("{err_io}").contains("missing_canary"));
+    assert!(!format!("{err_io:?}").contains("missing_canary"));
 
     let _ = fs::remove_dir_all(&root_dir);
 }

@@ -214,6 +214,18 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
+    /// Returns whether any `local_only` ephemeral overlay slot currently retains live transient
+    /// state in RAM strictly under [`TelemetryScope::LocalInclusive`] (`None` under
+    /// [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn has_overlay_residue(&self) -> Option<bool> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.overlay_pool.has_transient_residue()),
+        }
+    }
+
     /// Borrows the live (in-progress) typed [`MapTelemetrySnapshot`] for [`Self::scope`].
     #[inline(always)]
     #[must_use]
@@ -256,18 +268,7 @@ impl<'a> DomainWholeView<'a> {
     /// the public partition, invariant under confined multi-observer churn).
     #[must_use]
     pub fn warm_pool_stats(&self) -> WarmPoolViewStats {
-        match self.scope {
-            TelemetryScope::PublicOnly => WarmPoolViewStats {
-                capacity: self.observer_index.public_warm_capacity(),
-                occupied: self.observer_index.public_warm_occupied_count(),
-                evictions: self.observer_index.public_warm_evictions(),
-            },
-            TelemetryScope::LocalInclusive => WarmPoolViewStats {
-                capacity: self.observer_index.warm_capacity(),
-                occupied: self.observer_index.warm_occupied_count(),
-                evictions: self.observer_index.warm_evictions(),
-            },
-        }
+        self.observer_index.warm_pool_stats(self.scope)
     }
 
     /// Returns `true` when `id` exists in the atlas and is authorized for [`Self::scope`].
@@ -418,6 +419,27 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
+    /// Returns the count of strictly public-eligible spaces currently resident in the isolated
+    /// public LRU partition in `O(1)` (`0` touches of confined spaces; invariant under confined
+    /// churn).
+    #[inline]
+    #[must_use]
+    pub fn public_resident_space_count(&self) -> usize {
+        self.pager.public_resident_count()
+    }
+
+    /// Returns the count of confined spaces currently resident in the confined LRU partition
+    /// strictly under [`TelemetryScope::LocalInclusive`] (`None` under
+    /// [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn confined_resident_space_count(&self) -> Option<usize> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.pager.confined_resident_count()),
+        }
+    }
+
     /// Returns the executor slot handles currently resident in the LRU pager strictly under
     /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`]).
     #[must_use]
@@ -457,7 +479,7 @@ impl<'a> DomainWholeView<'a> {
         if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
-        self.observer_index.header(id).copied()
+        self.observer_index.header(id, self.scope).copied()
     }
 
     /// Returns the global last-active macro epoch for `id` strictly under
@@ -469,7 +491,7 @@ impl<'a> DomainWholeView<'a> {
         if self.scope != TelemetryScope::LocalInclusive || !self.is_space_visible(id) {
             return None;
         }
-        Some(self.observer_index.last_active_macro_epoch(id))
+        Some(self.observer_index.last_active_macro_epoch(id, self.scope))
     }
 
     /// Renders a Mode-1 static blueprint Mermaid diagram over `filter` honoring [`Self::scope`].

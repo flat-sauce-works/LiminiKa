@@ -13,9 +13,10 @@
 //!   buffer with zeroes on [`Drop`] using `0-unsafe` safe Rust (`core::hint::black_box`).
 
 use core::fmt;
-use core::hint::black_box;
 
-use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
+use liminika_llm::confinement::{
+    ConfinedText, PublicText, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity,
+};
 use liminika_llm::packer::PublicPackedContext;
 
 use crate::endpoint::LoopbackEndpoint;
@@ -195,9 +196,7 @@ impl ConfinedWireBody {
 
 impl Drop for ConfinedWireBody {
     fn drop(&mut self) {
-        self.bytes.fill(0);
-        let _ = black_box(self.bytes.as_slice());
-        self.bytes.clear();
+        scrub_vec_capacity(&mut self.bytes);
     }
 }
 
@@ -213,7 +212,7 @@ impl fmt::Display for ConfinedWireBody {
     }
 }
 
-/// Strictly loopback-bound request wrapper for [`ConfinedText`] payloads.
+/// Strictly loopback-bound Move-only request wrapper for [`ConfinedText`] payloads.
 ///
 /// Forces `"cache_prompt": false` unconditionally at the type level (no setter can enable prompt
 /// caching for confined turns) and requires a pre-validated [`LoopbackEndpoint`].
@@ -231,7 +230,6 @@ impl fmt::Display for ConfinedWireBody {
 ///     ConfinedText::new("secret-note"),
 /// );
 /// ```
-#[derive(Clone)]
 pub struct LoopbackConfinedRequest {
     /// Verified numeric loopback endpoint (DNS / LAN / public hosts rejected at construction).
     pub endpoint: LoopbackEndpoint,
@@ -375,9 +373,7 @@ struct ScrubEncodeString(String);
 
 impl Drop for ScrubEncodeString {
     fn drop(&mut self) {
-        let mut bytes = core::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        let _ = black_box(bytes.as_slice());
+        scrub_string_capacity(&mut self.0);
     }
 }
 

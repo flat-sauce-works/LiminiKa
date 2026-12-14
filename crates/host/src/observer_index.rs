@@ -42,6 +42,7 @@ use liminika_liminal::{
 
 use crate::atlas::{SpaceId, TopologyAtlas};
 use crate::domain_map::{TelemetryScope, is_space_public_eligible};
+use crate::whole_view::WarmPoolViewStats;
 
 /// Maximum number of independent observer channels tracked per space (`16`, bit width of `u16`).
 pub const MAX_OBSERVER_CHANNELS: usize = 16;
@@ -238,7 +239,7 @@ pub struct ObserverIndex {
     public_warm_evictions: u64,
     confined_warm_evictions: u64,
     public_deviation_epoch: LogicalEpoch,
-    local_deviation_epoch: LogicalEpoch,
+    inclusive_deviation_epoch: LogicalEpoch,
 }
 
 impl ObserverIndex {
@@ -293,7 +294,7 @@ impl ObserverIndex {
             public_warm_evictions: 0,
             confined_warm_evictions: 0,
             public_deviation_epoch: LogicalEpoch::ZERO,
-            local_deviation_epoch: LogicalEpoch::ZERO,
+            inclusive_deviation_epoch: LogicalEpoch::ZERO,
         }
     }
 
@@ -346,31 +347,36 @@ impl ObserverIndex {
         self.headers.len()
     }
 
+    /// Returns visibility-scoped Tier 2 warm pool occupancy and eviction statistics.
+    ///
+    /// Under [`TelemetryScope::PublicOnly`], every counter reflects strictly the isolated public
+    /// warm-pool partition (`[0..public_warm_cap]`), invariant under confined churn.
+    #[must_use]
+    pub fn warm_pool_stats(&self, scope: TelemetryScope) -> WarmPoolViewStats {
+        match scope {
+            TelemetryScope::PublicOnly => WarmPoolViewStats {
+                capacity: self.public_warm_cap,
+                occupied: self.public_warm_occupied_count(),
+                evictions: self.public_warm_evictions,
+            },
+            TelemetryScope::LocalInclusive => WarmPoolViewStats {
+                capacity: self.warm_capacity(),
+                occupied: self.warm_occupied_count(),
+                evictions: self.warm_evictions(),
+            },
+        }
+    }
+
     /// Returns total Tier 2 warm pool slot capacity (`1..=512`).
     #[inline(always)]
     #[must_use]
-    pub fn warm_capacity(&self) -> usize {
+    fn warm_capacity(&self) -> usize {
         self.warm_pool.len()
-    }
-
-    /// Returns Tier 2 warm pool slots reserved strictly for public spaces (`>= 1`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_warm_capacity(&self) -> usize {
-        self.public_warm_cap
-    }
-
-    /// Returns Tier 2 warm pool slots reserved strictly for confined spaces (`0` when unpartitioned
-    /// or `warm_capacity == 1`).
-    #[inline(always)]
-    #[must_use]
-    pub fn confined_warm_capacity(&self) -> usize {
-        self.warm_pool.len().saturating_sub(self.public_warm_cap)
     }
 
     /// Returns the number of currently occupied Tier 2 warm pool slots across both partitions.
     #[must_use]
-    pub fn warm_occupied_count(&self) -> usize {
+    fn warm_occupied_count(&self) -> usize {
         self.owner_space_id
             .iter()
             .filter(|&&owner| owner != OWNER_SPACE_NONE)
@@ -379,17 +385,8 @@ impl ObserverIndex {
 
     /// Returns the number of currently occupied Tier 2 warm pool slots in the public partition.
     #[must_use]
-    pub fn public_warm_occupied_count(&self) -> usize {
+    fn public_warm_occupied_count(&self) -> usize {
         self.owner_space_id[..self.public_warm_cap]
-            .iter()
-            .filter(|&&owner| owner != OWNER_SPACE_NONE)
-            .count()
-    }
-
-    /// Returns the number of currently occupied Tier 2 warm pool slots in the confined partition.
-    #[must_use]
-    pub fn confined_warm_occupied_count(&self) -> usize {
-        self.owner_space_id[self.public_warm_cap..]
             .iter()
             .filter(|&&owner| owner != OWNER_SPACE_NONE)
             .count()
@@ -398,24 +395,9 @@ impl ObserverIndex {
     /// Returns cumulative Tier 2 warm slot reuse evictions across both partitions.
     #[inline(always)]
     #[must_use]
-    pub const fn warm_evictions(&self) -> u64 {
+    const fn warm_evictions(&self) -> u64 {
         self.public_warm_evictions
             .saturating_add(self.confined_warm_evictions)
-    }
-
-    /// Returns cumulative Tier 2 warm slot reuse evictions strictly within the public partition
-    /// (invariant under confined space activity).
-    #[inline(always)]
-    #[must_use]
-    pub const fn public_warm_evictions(&self) -> u64 {
-        self.public_warm_evictions
-    }
-
-    /// Returns cumulative Tier 2 warm slot reuse evictions strictly within the confined partition.
-    #[inline(always)]
-    #[must_use]
-    pub const fn confined_warm_evictions(&self) -> u64 {
-        self.confined_warm_evictions
     }
 
     /// Returns the exact resident byte footprint of Tier 1 epoch headers, parallel global
@@ -442,13 +424,16 @@ impl ObserverIndex {
         self.public_deviation_epoch
     }
 
-    /// Returns the committed local-inclusive deviation epoch (advances strictly on turns
-    /// containing at least one public or confined deviation pulse; invariant under nominal
-    /// heartbeats).
+    /// Returns the visibility-scoped committed deviation epoch (`public_deviation_epoch` under
+    /// [`TelemetryScope::PublicOnly`]; inclusive deviation epoch under
+    /// [`TelemetryScope::LocalInclusive`]).
     #[inline(always)]
     #[must_use]
-    pub const fn local_deviation_epoch(&self) -> LogicalEpoch {
-        self.local_deviation_epoch
+    pub const fn deviation_epoch(&self, scope: TelemetryScope) -> LogicalEpoch {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_deviation_epoch,
+            TelemetryScope::LocalInclusive => self.inclusive_deviation_epoch,
+        }
     }
 
     /// Records one committed turn's deviating spaces with strict visibility partitioning:
@@ -456,9 +441,9 @@ impl ObserverIndex {
     ///   perform zero clock advances and zero bit shifts (`O(1)` no-op).
     /// - Public-eligible deviations advance `public_deviation_epoch` by `+1` and shift/set bit `0`
     ///   only on public spaces.
-    /// - Confined deviations advance `local_deviation_epoch` by `+1` and shift/set bit `0` only on
-    ///   statically confined spaces (`is_confined_space`), guaranteeing 0-bit non-interference on
-    ///   every public space's `deviation_window_bits` and `public_deviation_epoch`.
+    /// - Confined deviations advance the inclusive deviation epoch by `+1` and shift/set bit `0`
+    ///   only on statically confined spaces (`is_confined_space`), guaranteeing 0-bit
+    ///   non-interference on every public space's deviation window and `public_deviation_epoch`.
     pub fn record_deviation_turn(
         &mut self,
         public_deviating: &[SpaceId],
@@ -476,22 +461,13 @@ impl ObserverIndex {
                 }
             }
         }
-        self.local_deviation_epoch = self.local_deviation_epoch.next();
-        let loc_ep = self.local_deviation_epoch;
+        self.inclusive_deviation_epoch = self.inclusive_deviation_epoch.next();
+        let loc_ep = self.inclusive_deviation_epoch;
         for &sid in confined_deviating {
             if self.is_confined_space(sid) {
                 record_deviation_entry(&mut self.deviation_entries, sid, loc_ep);
             }
         }
-    }
-
-    /// Returns the stored raw 32-bit `deviation_window_bits` of `space_id` (`0` if out of range).
-    #[inline(always)]
-    #[must_use]
-    pub fn deviation_window_bits(&self, space_id: SpaceId) -> u32 {
-        self.deviation_entries
-            .get(space_id.index())
-            .map_or(0, |e| e.window_bits)
     }
 
     /// Computes the live heartbeat-resistant 32-deviation-turn window of `space_id` under `scope`
@@ -513,7 +489,7 @@ impl ObserverIndex {
             return 0;
         }
         let ref_epoch = if confined {
-            self.local_deviation_epoch
+            self.inclusive_deviation_epoch
         } else {
             self.public_deviation_epoch
         };
@@ -540,28 +516,38 @@ impl ObserverIndex {
         ((wa & wb).count_ones(), (wa | wb).count_ones())
     }
 
-    /// Borrows the Tier 1 dense epoch header for `space_id`.
+    /// Borrows the Tier 1 dense epoch header for `space_id` when authorized by `scope` (`None`
+    /// for confined spaces under [`TelemetryScope::PublicOnly`]).
     #[inline(always)]
     #[must_use]
-    pub fn header(&self, space_id: SpaceId) -> Option<&SpaceEpochHeader> {
+    pub fn header(&self, space_id: SpaceId, scope: TelemetryScope) -> Option<&SpaceEpochHeader> {
+        if scope == TelemetryScope::PublicOnly && self.is_confined_space(space_id) {
+            return None;
+        }
         self.headers.get(space_id.index())
     }
 
-    /// Returns the space-local discrete cut-turn epoch for `space_id` (`LogicalEpoch::ZERO` if
-    /// cold or out of range).
+    /// Returns the space-local discrete cut-turn epoch for `space_id` under `scope`
+    /// (`LogicalEpoch::ZERO` if cold, hidden by `scope`, or out of range).
     #[inline(always)]
     #[must_use]
-    pub fn local_epoch(&self, space_id: SpaceId) -> LogicalEpoch {
-        self.headers
-            .get(space_id.index())
+    pub fn local_epoch(&self, space_id: SpaceId, scope: TelemetryScope) -> LogicalEpoch {
+        self.header(space_id, scope)
             .map_or(LogicalEpoch::ZERO, |h| h.local_epoch)
     }
 
-    /// Returns the global macro-turn epoch at which `space_id` was last active (`LogicalEpoch::ZERO`
-    /// if never active or out of range).
+    /// Returns the global macro-turn epoch at which `space_id` was last active under `scope`
+    /// (`LogicalEpoch::ZERO` if never active, hidden by `scope`, or out of range).
     #[inline(always)]
     #[must_use]
-    pub fn last_active_macro_epoch(&self, space_id: SpaceId) -> LogicalEpoch {
+    pub fn last_active_macro_epoch(
+        &self,
+        space_id: SpaceId,
+        scope: TelemetryScope,
+    ) -> LogicalEpoch {
+        if scope == TelemetryScope::PublicOnly && self.is_confined_space(space_id) {
+            return LogicalEpoch::ZERO;
+        }
         self.last_active_macro_epochs
             .get(space_id.index())
             .copied()
@@ -642,14 +628,19 @@ impl ObserverIndex {
     }
 
     /// Computes the live 32-parent-turn activity phase window of `space_id` at `parent_epoch`
-    /// without mutating dormant headers (`O(1)` lazy shift).
+    /// under `scope` without mutating dormant headers (`O(1)` lazy shift).
     ///
-    /// Returns `0` for unstepped spaces, out-of-range spaces, or spaces silent for `>= 32`
-    /// parent turns.
+    /// Returns `0` for confined spaces under [`TelemetryScope::PublicOnly`], unstepped spaces,
+    /// out-of-range spaces, or spaces silent for `>= 32` parent turns.
     #[inline(always)]
     #[must_use]
-    pub fn effective_phase_window(&self, space_id: SpaceId, parent_epoch: LogicalEpoch) -> u32 {
-        let Some(h) = self.headers.get(space_id.index()) else {
+    pub fn effective_phase_window(
+        &self,
+        space_id: SpaceId,
+        parent_epoch: LogicalEpoch,
+        scope: TelemetryScope,
+    ) -> u32 {
+        let Some(h) = self.header(space_id, scope) else {
             return 0;
         };
         if h.is_unstepped() || h.phase_window_bits == 0 {
@@ -664,7 +655,8 @@ impl ObserverIndex {
     }
 
     /// Pure-integer two-axis phase co-activity between sibling spaces `a` and `b` at
-    /// `parent_epoch`, returning `(popcnt(A & B), popcnt(A | B))` without mutating either header.
+    /// `parent_epoch` under `scope`, returning `(popcnt(A & B), popcnt(A | B))` without mutating
+    /// either header.
     #[inline(always)]
     #[must_use]
     pub fn phase_coactivity(
@@ -672,9 +664,10 @@ impl ObserverIndex {
         a: SpaceId,
         b: SpaceId,
         parent_epoch: LogicalEpoch,
+        scope: TelemetryScope,
     ) -> (u32, u32) {
-        let wa = self.effective_phase_window(a, parent_epoch);
-        let wb = self.effective_phase_window(b, parent_epoch);
+        let wa = self.effective_phase_window(a, parent_epoch, scope);
+        let wb = self.effective_phase_window(b, parent_epoch, scope);
         ((wa & wb).count_ones(), (wa | wb).count_ones())
     }
 
@@ -779,19 +772,21 @@ impl ObserverIndex {
         true
     }
 
-    /// Queries the last logical epoch at which `channel` observed `space_id`.
+    /// Queries the last logical epoch at which `channel` observed `space_id` under `scope`.
     ///
-    /// Returns `None` if `space_id` is out of range or `channel` has never observed `space_id`.
-    /// Whenever a Tier 2 slot is unbound or reassigned (`owner_space_id[slot] != space_id.0`),
-    /// fails closed in one branch to Tier 1 `local_epoch` (monotonic, zero aliasing).
+    /// Returns `None` if `space_id` is hidden by `scope`, out of range, or `channel` has never
+    /// observed `space_id`. Whenever a Tier 2 slot is unbound or reassigned
+    /// (`owner_space_id[slot] != space_id.0`), fails closed in one branch to Tier 1 `local_epoch`
+    /// (monotonic, zero aliasing).
     #[inline]
     #[must_use]
     pub fn channel_epoch(
         &self,
         space_id: SpaceId,
         channel: ObserverChannel,
+        scope: TelemetryScope,
     ) -> Option<LogicalEpoch> {
-        let header = *self.headers.get(space_id.index())?;
+        let header = *self.header(space_id, scope)?;
         if (header.observer_mask & channel.bit()) == 0 {
             return None;
         }
@@ -804,7 +799,7 @@ impl ObserverIndex {
     }
 
     /// Vertical (intra-observer) elapsed logical epochs `Delta t_{i,o}` since `channel` last
-    /// observed `space_id` (`None` if `channel` has never observed `space_id`).
+    /// observed `space_id` under `scope` (`None` if hidden or never observed).
     #[inline]
     #[must_use]
     pub fn vertical_elapsed(
@@ -812,8 +807,9 @@ impl ObserverIndex {
         space_id: SpaceId,
         channel: ObserverChannel,
         now: LogicalEpoch,
+        scope: TelemetryScope,
     ) -> Option<u32> {
-        self.channel_epoch(space_id, channel)
+        self.channel_epoch(space_id, channel, scope)
             .map(|last| now.elapsed_since(last))
     }
 
@@ -828,8 +824,8 @@ impl ObserverIndex {
             .map_or(now.raw(), |&last| now.elapsed_since(last))
     }
 
-    /// Cross-observer temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct
-    /// observers on `space_id` (`None` if either channel has not observed `space_id`).
+    /// Cross-observer temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct observers on
+    /// `space_id` under `scope` (`None` if hidden or either channel has not observed `space_id`).
     #[inline]
     #[must_use]
     pub fn cross_observer_epoch_gap(
@@ -837,14 +833,15 @@ impl ObserverIndex {
         space_id: SpaceId,
         ch_a: ObserverChannel,
         ch_b: ObserverChannel,
+        scope: TelemetryScope,
     ) -> Option<u32> {
-        let ta = self.channel_epoch(space_id, ch_a)?;
-        let tb = self.channel_epoch(space_id, ch_b)?;
+        let ta = self.channel_epoch(space_id, ch_a, scope)?;
+        let tb = self.channel_epoch(space_id, ch_b, scope)?;
         Some(ta.abs_diff(tb))
     }
 
     /// Returns `true` when both `ch_a` and `ch_b` have observed `space_id` within
-    /// `max_gap_epochs` logical turns of one another.
+    /// `max_gap_epochs` logical turns of one another under `scope`.
     #[inline]
     #[must_use]
     pub fn has_cross_observer_overlap(
@@ -853,8 +850,9 @@ impl ObserverIndex {
         ch_a: ObserverChannel,
         ch_b: ObserverChannel,
         max_gap_epochs: u32,
+        scope: TelemetryScope,
     ) -> bool {
-        self.cross_observer_epoch_gap(space_id, ch_a, ch_b)
+        self.cross_observer_epoch_gap(space_id, ch_a, ch_b, scope)
             .is_some_and(|gap| gap <= max_gap_epochs)
     }
 
@@ -1013,8 +1011,14 @@ mod tests {
         assert!(idx.record_macro_activity(fresh_new, LogicalEpoch::new(200)));
 
         let now = LogicalEpoch::new(200);
-        assert_eq!(idx.local_epoch(old_busy), LogicalEpoch::new(100));
-        assert_eq!(idx.local_epoch(fresh_new), LogicalEpoch::new(1));
+        assert_eq!(
+            idx.local_epoch(old_busy, TelemetryScope::LocalInclusive),
+            LogicalEpoch::new(100)
+        );
+        assert_eq!(
+            idx.local_epoch(fresh_new, TelemetryScope::LocalInclusive),
+            LogicalEpoch::new(1)
+        );
         assert_eq!(idx.main_elapsed(old_busy, now), 100);
         assert_eq!(idx.main_elapsed(fresh_new, now), 0);
     }
@@ -1032,30 +1036,68 @@ mod tests {
         assert!(idx.record_observation(s, ch0, LogicalEpoch::new(25)));
         // Single observer must not consume any Tier 2 slot.
         assert_eq!(idx.warm_occupied_count(), 0);
-        assert_eq!(idx.header(s).unwrap().warm_slot, WARM_SLOT_NONE);
-        assert_eq!(idx.channel_epoch(s, ch0), Some(LogicalEpoch::new(25)));
-        assert_eq!(idx.channel_epoch(s, ch3), None);
+        assert_eq!(
+            idx.header(s, TelemetryScope::LocalInclusive)
+                .unwrap()
+                .warm_slot,
+            WARM_SLOT_NONE
+        );
+        assert_eq!(
+            idx.channel_epoch(s, ch0, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(25))
+        );
+        assert_eq!(
+            idx.channel_epoch(s, ch3, TelemetryScope::LocalInclusive),
+            None
+        );
 
         // Second observer arrives at epoch 40 -> promotes to Tier 2 preserving ch0 = 25.
         assert!(idx.record_observation(s, ch3, LogicalEpoch::new(40)));
         assert_eq!(idx.warm_occupied_count(), 1);
-        assert_eq!(idx.channel_epoch(s, ch0), Some(LogicalEpoch::new(25)));
-        assert_eq!(idx.channel_epoch(s, ch3), Some(LogicalEpoch::new(40)));
-        assert_eq!(idx.header(s).unwrap().local_epoch, LogicalEpoch::new(40));
+        assert_eq!(
+            idx.channel_epoch(s, ch0, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(25))
+        );
+        assert_eq!(
+            idx.channel_epoch(s, ch3, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(40))
+        );
+        assert_eq!(
+            idx.header(s, TelemetryScope::LocalInclusive)
+                .unwrap()
+                .local_epoch,
+            LogicalEpoch::new(40)
+        );
 
         // Vertical elapsed and cross-observer epoch gap queries are exact.
         assert_eq!(
-            idx.vertical_elapsed(s, ch0, LogicalEpoch::new(50)),
+            idx.vertical_elapsed(
+                s,
+                ch0,
+                LogicalEpoch::new(50),
+                TelemetryScope::LocalInclusive
+            ),
             Some(25)
         );
         assert_eq!(
-            idx.vertical_elapsed(s, ch3, LogicalEpoch::new(50)),
+            idx.vertical_elapsed(
+                s,
+                ch3,
+                LogicalEpoch::new(50),
+                TelemetryScope::LocalInclusive
+            ),
             Some(10)
         );
-        assert_eq!(idx.cross_observer_epoch_gap(s, ch0, ch3), Some(15));
-        assert!(idx.has_cross_observer_overlap(s, ch0, ch3, 15));
-        assert!(!idx.has_cross_observer_overlap(s, ch0, ch3, 14));
-        assert_eq!(idx.cross_observer_epoch_gap(s, ch0, ch7), None);
+        assert_eq!(
+            idx.cross_observer_epoch_gap(s, ch0, ch3, TelemetryScope::LocalInclusive),
+            Some(15)
+        );
+        assert!(idx.has_cross_observer_overlap(s, ch0, ch3, 15, TelemetryScope::LocalInclusive));
+        assert!(!idx.has_cross_observer_overlap(s, ch0, ch3, 14, TelemetryScope::LocalInclusive));
+        assert_eq!(
+            idx.cross_observer_epoch_gap(s, ch0, ch7, TelemetryScope::LocalInclusive),
+            None
+        );
     }
 
     #[test]
@@ -1082,14 +1124,29 @@ mod tests {
 
         // s0 still holds stale warm_slot = 0 in Tier 1, yet read-time owner check catches reuse
         // and fails closed to s0's own Tier 1 local_epoch (20), never aliasing s2's 900/950.
-        assert_eq!(idx.channel_epoch(s0, ch0), Some(LogicalEpoch::new(20)));
-        assert_eq!(idx.channel_epoch(s0, ch1), Some(LogicalEpoch::new(20)));
-        assert_eq!(idx.channel_epoch(s2, ch0), Some(LogicalEpoch::new(900)));
-        assert_eq!(idx.channel_epoch(s2, ch1), Some(LogicalEpoch::new(950)));
+        assert_eq!(
+            idx.channel_epoch(s0, ch0, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(20))
+        );
+        assert_eq!(
+            idx.channel_epoch(s0, ch1, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(20))
+        );
+        assert_eq!(
+            idx.channel_epoch(s2, ch0, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(900))
+        );
+        assert_eq!(
+            idx.channel_epoch(s2, ch1, TelemetryScope::LocalInclusive),
+            Some(LogicalEpoch::new(950))
+        );
 
         // Monotonic fallback invariant: vertical_elapsed stays finite and bounded by main_elapsed.
         let now = LogicalEpoch::new(1_000);
-        assert_eq!(idx.vertical_elapsed(s0, ch0, now), Some(980));
+        assert_eq!(
+            idx.vertical_elapsed(s0, ch0, now, TelemetryScope::LocalInclusive),
+            Some(980)
+        );
         assert_eq!(idx.main_elapsed(s0, now), 980);
     }
 
@@ -1101,7 +1158,7 @@ mod tests {
         let s = SpaceId(0);
         idx.record_observation(s, ch0, LogicalEpoch::new(100));
         idx.record_observation(s, ch1, LogicalEpoch::new(100));
-        assert!(idx.has_cross_observer_overlap(s, ch0, ch1, 0));
+        assert!(idx.has_cross_observer_overlap(s, ch0, ch1, 0, TelemetryScope::LocalInclusive));
 
         // Even with exact 0-epoch residual, an UNTRUSTED_IN junction still cannot mint Commit.
         let policy = JunctionPolicy::with_egress_triad();

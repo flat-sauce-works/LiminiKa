@@ -23,9 +23,10 @@ use crate::atlas::{
     AtlasBlueprint, AtlasError, DynamicSpaceTable, ExecutorSlotId, SpaceId, TopologyAtlas,
 };
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
+use crate::domain_map::is_space_public_eligible;
 use crate::state_store::{
-    DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION,
-    PersistenceMode, SpaceStateStore, StateStoreError,
+    DormantSpaceState, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
+    LMNKL_SCHEMA_VERSION, PersistenceMode, SpaceStateStore, StateLoadExpectation, StateStoreError,
 };
 use crate::telemetry::HOST_BOUND_AXES;
 
@@ -69,6 +70,20 @@ pub(crate) struct SpaceRollbackRestore {
     pub(crate) prev_step_count: u32,
     pub(crate) prev_dirty: bool,
     pub(crate) was_resident_before_turn: bool,
+}
+
+/// Visibility partition of a resident LRU slot inside [`PageManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResidencyPartition {
+    Public,
+    Confined,
+}
+
+/// Partition-qualified handle referencing one active slot inside [`PageManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResidentSlotRef {
+    pub(crate) partition: ResidencyPartition,
+    pub(crate) index: usize,
 }
 
 /// Active unfolded space resident inside the bounded LRU working set.
@@ -129,8 +144,8 @@ impl fmt::Display for SlotHookErrorKind {
 }
 
 /// Structured error returned by [`ExecutorSlotHook::on_slot_activated`] when an executor fails
-/// to prepare the slot for a space.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// to prepare the slot for a space (`Copy`, zero raw strings or host paths).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotHookError {
     /// Domain-agnostic failure classification for programmatic branching.
     pub kind: SlotHookErrorKind,
@@ -138,24 +153,25 @@ pub struct SlotHookError {
     pub space_id: SpaceId,
     /// Executor slot handle bound to `space_id`.
     pub slot: ExecutorSlotId,
-    /// Human-readable diagnostic message from the executor hook.
-    pub detail: String,
+    /// Optional coarse OS I/O error category when `kind == SlotHookErrorKind::Io`.
+    pub io_kind: Option<std::io::ErrorKind>,
 }
 
 impl SlotHookError {
     /// Creates a new [`SlotHookError`] describing a failed slot activation.
+    #[inline(always)]
     #[must_use]
-    pub fn new(
+    pub const fn new(
         kind: SlotHookErrorKind,
         space_id: SpaceId,
         slot: ExecutorSlotId,
-        detail: impl Into<String>,
+        io_kind: Option<std::io::ErrorKind>,
     ) -> Self {
         Self {
             kind,
             space_id,
             slot,
-            detail: detail.into(),
+            io_kind,
         }
     }
 
@@ -180,21 +196,28 @@ impl SlotHookError {
         self.slot
     }
 
-    /// Returns the human-readable diagnostic detail.
+    /// Returns the coarse OS I/O error category when present.
     #[inline(always)]
     #[must_use]
-    pub fn detail(&self) -> &str {
-        &self.detail
+    pub const fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        self.io_kind
     }
 }
 
 impl fmt::Display for SlotHookError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "slot hook {} for space {} (slot {}): {}",
-            self.kind, self.space_id.0, self.slot.0, self.detail
-        )
+        match self.io_kind {
+            Some(io_kind) => write!(
+                f,
+                "slot hook {} for space {} (slot {}, io {:?})",
+                self.kind, self.space_id.0, self.slot.0, io_kind
+            ),
+            None => write!(
+                f,
+                "slot hook {} for space {} (slot {})",
+                self.kind, self.space_id.0, self.slot.0
+            ),
+        }
     }
 }
 
@@ -236,7 +259,7 @@ pub trait ExecutorSlotHook {
 }
 
 /// Structured error returned by [`PageManager`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagerError {
     /// Atlas compilation or mutation error.
     Atlas(AtlasError),
@@ -286,6 +309,11 @@ impl From<SlotHookError> for PagerError {
 
 /// Virtual-memory on-demand hierarchical space pager over immutable [`TopologyAtlas`] and
 /// separated mutable [`DynamicSpaceTable`].
+///
+/// Enforces two-partition LRU isolation: strictly public-eligible spaces reside in
+/// `public_resident` (capacity `lru_capacity`) and confined (`local_only` / secret-tainted)
+/// spaces reside in `confined_resident` (independent capacity `lru_capacity`) with separate LRU
+/// clocks so confined churn never evicts or perturbs public residency.
 pub struct PageManager {
     atlas: Arc<TopologyAtlas>,
     dynamic: DynamicSpaceTable,
@@ -293,8 +321,10 @@ pub struct PageManager {
     store: Box<dyn SpaceStateStore>,
     lru_capacity: usize,
     max_unfolds_per_parent: usize,
-    lru_clock: u64,
-    resident: Vec<ResidentSpace>,
+    public_lru_clock: u64,
+    confined_lru_clock: u64,
+    public_resident: Vec<ResidentSpace>,
+    confined_resident: Vec<ResidentSpace>,
 }
 
 impl PageManager {
@@ -332,8 +362,10 @@ impl PageManager {
             store,
             lru_capacity: cap,
             max_unfolds_per_parent: DEFAULT_MAX_UNFOLDS_PER_PARENT,
-            lru_clock: 0,
-            resident: Vec::with_capacity(cap),
+            public_lru_clock: 0,
+            confined_lru_clock: 0,
+            public_resident: Vec::with_capacity(cap),
+            confined_resident: Vec::with_capacity(cap),
         })
     }
 
@@ -347,7 +379,7 @@ impl PageManager {
     /// Borrows the separated mutable [`DynamicSpaceTable`].
     #[inline(always)]
     #[must_use]
-    pub fn dynamic(&self) -> &DynamicSpaceTable {
+    pub(crate) fn dynamic(&self) -> &DynamicSpaceTable {
         &self.dynamic
     }
 
@@ -367,17 +399,33 @@ impl PageManager {
     }
 
     #[inline(always)]
-    pub(crate) fn resident_state_mut(&mut self, res_idx: usize) -> &mut DormantSpaceState {
-        &mut self.resident[res_idx].state
+    fn partition_for(&self, id: SpaceId) -> ResidencyPartition {
+        match self.atlas.node(id) {
+            Some(node)
+                if is_space_public_eligible(
+                    node.is_local_only,
+                    node.transitive_tags,
+                    node.transitive_restrict,
+                ) =>
+            {
+                ResidencyPartition::Public
+            }
+            _ => ResidencyPartition::Confined,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn resident_state_mut(&mut self, slot: ResidentSlotRef) -> &mut DormantSpaceState {
+        match slot.partition {
+            ResidencyPartition::Public => &mut self.public_resident[slot.index].state,
+            ResidencyPartition::Confined => &mut self.confined_resident[slot.index].state,
+        }
     }
 
     /// Rolls back a space's state and dynamic pulse table entry to their pre-execution values.
     ///
-    /// If the space was resident prior to the failed turn (`was_resident_before_turn`) and was
-    /// evicted mid-turn under tight `lru_capacity`, its exact pre-turn [`DormantSpaceState`] is
-    /// restored back into `self.resident` (evicting a space newly loaded during the failed turn if
-    /// needed to stay within `lru_capacity`), guaranteeing zero lost `Ephemeral` state and zero
-    /// disk writes of uncommitted state.
+    /// Restores strictly inside `id`'s assigned visibility partition so rolling back a confined
+    /// space never disturbs `public_resident` or `public_lru_clock`.
     pub(crate) fn rollback_space_execution(
         &mut self,
         restore: SpaceRollbackRestore,
@@ -391,25 +439,32 @@ impl PageManager {
             prev_dirty,
             was_resident_before_turn,
         } = restore;
-        if let Some(slot) = self.resident.iter_mut().find(|r| r.id == id) {
+        let partition = self.partition_for(id);
+        let lru_cap = self.lru_capacity;
+        let (vec, clock) = match partition {
+            ResidencyPartition::Public => (&mut self.public_resident, &mut self.public_lru_clock),
+            ResidencyPartition::Confined => {
+                (&mut self.confined_resident, &mut self.confined_lru_clock)
+            }
+        };
+        if let Some(slot) = vec.iter_mut().find(|r| r.id == id) {
             if was_resident_before_turn {
                 slot.state = prev_state;
-            } else if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
-                self.resident.remove(pos);
+            } else if let Some(pos) = vec.iter().position(|r| r.id == id) {
+                vec.remove(pos);
             }
         } else if was_resident_before_turn {
-            if self.resident.len() >= self.lru_capacity {
-                let drop_pos = self
-                    .resident
+            if vec.len() >= lru_cap {
+                let drop_pos = vec
                     .iter()
                     .position(|r| newly_loaded_spaces.contains(&r.id))
                     .unwrap_or(0);
-                self.resident.remove(drop_pos);
+                vec.remove(drop_pos);
             }
-            self.lru_clock = self.lru_clock.saturating_add(1);
-            self.resident.push(ResidentSpace {
+            *clock = clock.saturating_add(1);
+            vec.push(ResidentSpace {
                 id,
-                lru_tick: self.lru_clock,
+                lru_tick: *clock,
                 state: prev_state,
             });
         }
@@ -427,7 +482,9 @@ impl PageManager {
             return Ok(());
         }
         for (id, state) in deferred {
-            if self.resident.iter().any(|r| r.id == *id) {
+            if self.public_resident.iter().any(|r| r.id == *id)
+                || self.confined_resident.iter().any(|r| r.id == *id)
+            {
                 continue;
             }
             if let Some(loc) = self.atlas.locator(*id)
@@ -443,8 +500,19 @@ impl PageManager {
     /// Borrows the live [`DormantSpaceState`] of `id` if it is currently resident in the LRU
     /// working set (`None` when dormant).
     #[must_use]
-    pub fn resident_state(&self, id: SpaceId) -> Option<&DormantSpaceState> {
-        self.resident.iter().find(|r| r.id == id).map(|r| &r.state)
+    pub(crate) fn resident_state(&self, id: SpaceId) -> Option<&DormantSpaceState> {
+        match self.partition_for(id) {
+            ResidencyPartition::Public => self
+                .public_resident
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| &r.state),
+            ResidencyPartition::Confined => self
+                .confined_resident
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| &r.state),
+        }
     }
 
     pub(crate) fn peek_persisted_state(
@@ -457,7 +525,12 @@ impl PageManager {
         if let Some(loc) = self.atlas.locator(id)
             && let Some(ref state_rel) = loc.state_rel
         {
-            Ok(self.store.load_state(state_rel, node.topology_crc32)?)
+            let expect = StateLoadExpectation {
+                topology_crc32: node.topology_crc32,
+                space_binding_crc32: node.space_binding_crc32,
+                is_local_only: node.is_local_only,
+            };
+            Ok(self.store.load_state(state_rel, expect)?)
         } else {
             Ok(None)
         }
@@ -470,25 +543,40 @@ impl PageManager {
         self.store.as_ref()
     }
 
-    /// Returns the number of spaces currently resident in the bounded LRU working set.
+    /// Returns the number of spaces currently resident across both LRU partitions.
     #[inline(always)]
     #[must_use]
-    pub fn resident_count(&self) -> usize {
-        self.resident.len()
+    pub(crate) fn resident_count(&self) -> usize {
+        self.public_resident.len() + self.confined_resident.len()
     }
 
-    /// Returns the configured maximum LRU working-set capacity.
+    /// Returns the number of strictly public-eligible spaces currently resident (`O(1)`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn public_resident_count(&self) -> usize {
+        self.public_resident.len()
+    }
+
+    /// Returns the number of confined spaces currently resident (`O(1)`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn confined_resident_count(&self) -> usize {
+        self.confined_resident.len()
+    }
+
+    /// Returns the configured per-partition maximum LRU working-set capacity.
     #[inline(always)]
     #[must_use]
     pub const fn lru_capacity(&self) -> usize {
         self.lru_capacity
     }
 
-    /// Returns the opaque [`ExecutorSlotId`] handles currently resident in the LRU working set.
+    /// Returns the opaque [`ExecutorSlotId`] handles currently resident across both partitions.
     #[must_use]
-    pub fn resident_executor_slots(&self) -> Vec<ExecutorSlotId> {
-        self.resident
+    pub(crate) fn resident_executor_slots(&self) -> Vec<ExecutorSlotId> {
+        self.public_resident
             .iter()
+            .chain(self.confined_resident.iter())
             .filter_map(|r| self.atlas.node(r.id).and_then(|n| n.executor_slot))
             .collect()
     }
@@ -546,13 +634,18 @@ impl PageManager {
             self.flush_all()?;
         }
         if let Some(h) = hook {
-            for res in &self.resident {
+            for res in self
+                .public_resident
+                .iter()
+                .chain(self.confined_resident.iter())
+            {
                 if let Some(slot) = self.atlas.node(res.id).and_then(|n| n.executor_slot) {
                     h.on_slot_evicted(res.id, slot);
                 }
             }
         }
-        self.resident.clear();
+        self.public_resident.clear();
+        self.confined_resident.clear();
         self.dynamic = DynamicSpaceTable::for_atlas(&next_atlas);
         self.cold_specs = build_cold_specs(&next_atlas, next_blueprint, decay_unit_sec);
         self.atlas = next_atlas;
@@ -565,7 +658,11 @@ impl PageManager {
     /// Returns [`PagerError`] in [`PersistenceMode::Ephemeral`] or on backing store failure.
     pub fn flush_all(&mut self) -> Result<usize, PagerError> {
         let mut flushed = 0usize;
-        for slot in &self.resident {
+        for slot in self
+            .public_resident
+            .iter()
+            .chain(self.confined_resident.iter())
+        {
             if self.dynamic.is_dirty(slot.id)
                 && let Some(loc) = self.atlas.locator(slot.id)
                 && let Some(ref state_rel) = loc.state_rel
@@ -586,34 +683,59 @@ impl PageManager {
         uncommitted_spaces: &[SpaceId],
         mut hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
         trace: &mut ResidencyTrace,
-    ) -> Result<(usize, bool, bool), PagerError> {
-        if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
+    ) -> Result<(ResidentSlotRef, bool, bool), PagerError> {
+        let partition = self.partition_for(id);
+        let existing_pos = match partition {
+            ResidencyPartition::Public => self.public_resident.iter().position(|r| r.id == id),
+            ResidencyPartition::Confined => self.confined_resident.iter().position(|r| r.id == id),
+        };
+        if let Some(pos) = existing_pos {
             let exec_slot = self.atlas.node(id).and_then(|n| n.executor_slot);
             if let Some(exec_slot) = exec_slot
                 && let Some(h) = hook.as_deref_mut()
             {
                 h.on_slot_activated(id, exec_slot)?;
             }
-            self.lru_clock = self.lru_clock.saturating_add(1);
-            self.resident[pos].lru_tick = self.lru_clock;
+            match partition {
+                ResidencyPartition::Public => {
+                    self.public_lru_clock = self.public_lru_clock.saturating_add(1);
+                    self.public_resident[pos].lru_tick = self.public_lru_clock;
+                }
+                ResidencyPartition::Confined => {
+                    self.confined_lru_clock = self.confined_lru_clock.saturating_add(1);
+                    self.confined_resident[pos].lru_tick = self.confined_lru_clock;
+                }
+            }
             if let Some(exec_slot) = exec_slot {
                 trace.activated_slots.push(exec_slot);
             }
-            return Ok((pos, false, true));
+            return Ok((
+                ResidentSlotRef {
+                    partition,
+                    index: pos,
+                },
+                false,
+                true,
+            ));
         }
 
         let cold = *self
             .cold_specs
             .get(id.index())
             .ok_or(PagerError::UnknownSpace(id))?;
-        let node = self.atlas.node(id).ok_or(PagerError::UnknownSpace(id))?;
+        let node = *self.atlas.node(id).ok_or(PagerError::UnknownSpace(id))?;
         let expected_crc = node.topology_crc32;
         let exec_slot = node.executor_slot;
+        let expect = StateLoadExpectation {
+            topology_crc32: expected_crc,
+            space_binding_crc32: node.space_binding_crc32,
+            is_local_only: node.is_local_only,
+        };
 
         let loaded_opt = if let Some(loc) = self.atlas.locator(id)
             && let Some(ref state_rel) = loc.state_rel
         {
-            self.store.load_state(state_rel, expected_crc)?
+            self.store.load_state(state_rel, expect)?
         } else {
             None
         };
@@ -630,6 +752,11 @@ impl PageManager {
                     AbsenceClockMode::HostPhysicalSec(u) => u,
                     AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
                 };
+                let origin_flags = if node.is_local_only {
+                    HOST_META_FLAG_LOCAL_ONLY
+                } else {
+                    0
+                };
                 (
                     DormantSpaceState {
                         meta: HostMeta {
@@ -640,6 +767,8 @@ impl PageManager {
                             topology_crc32: expected_crc,
                             last_seen_parent_epoch: LogicalEpoch::ZERO,
                             phase_window_bits: 0,
+                            origin_flags,
+                            space_binding_crc32: node.space_binding_crc32,
                             last_pulse: BoundaryPulse::zeroed(),
                         },
                         kernel_state: KernelState::new(0, cold.residual.floor_q7),
@@ -653,22 +782,28 @@ impl PageManager {
             }
         };
 
-        if self.resident.len() >= self.lru_capacity {
-            let victim_pos = self
-                .resident
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !protected_spaces.contains(&r.id))
-                .min_by_key(|(_, r)| r.lru_tick)
-                .or_else(|| {
-                    self.resident
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, r)| r.lru_tick)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let victim_id = self.resident[victim_pos].id;
+        let partition_len = match partition {
+            ResidencyPartition::Public => self.public_resident.len(),
+            ResidencyPartition::Confined => self.confined_resident.len(),
+        };
+        if partition_len >= self.lru_capacity {
+            let victim_pos = {
+                let vec = match partition {
+                    ResidencyPartition::Public => &self.public_resident,
+                    ResidencyPartition::Confined => &self.confined_resident,
+                };
+                vec.iter()
+                    .enumerate()
+                    .filter(|(_, r)| !protected_spaces.contains(&r.id))
+                    .min_by_key(|(_, r)| r.lru_tick)
+                    .or_else(|| vec.iter().enumerate().min_by_key(|(_, r)| r.lru_tick))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            };
+            let victim_id = match partition {
+                ResidencyPartition::Public => self.public_resident[victim_pos].id,
+                ResidencyPartition::Confined => self.confined_resident[victim_pos].id,
+            };
             let victim_is_uncommitted = uncommitted_spaces.contains(&victim_id);
             if !victim_is_uncommitted
                 && self.store.mode() == PersistenceMode::Persistent
@@ -676,11 +811,17 @@ impl PageManager {
                 && let Some(loc) = self.atlas.locator(victim_id)
                 && let Some(ref state_rel) = loc.state_rel
             {
-                self.store
-                    .save_state(state_rel, &self.resident[victim_pos].state)?;
+                let victim_state = match partition {
+                    ResidencyPartition::Public => &self.public_resident[victim_pos].state,
+                    ResidencyPartition::Confined => &self.confined_resident[victim_pos].state,
+                };
+                self.store.save_state(state_rel, victim_state)?;
                 self.dynamic.clear_dirty(victim_id);
             }
-            let victim = self.resident.remove(victim_pos);
+            let victim = match partition {
+                ResidencyPartition::Public => self.public_resident.remove(victim_pos),
+                ResidencyPartition::Confined => self.confined_resident.remove(victim_pos),
+            };
             if victim_is_uncommitted {
                 trace
                     .deferred_uncommitted_flushes
@@ -705,16 +846,37 @@ impl PageManager {
         if let Some(pulse) = dormant_seed_pulse {
             self.dynamic.seed_dormant_pulse(id, pulse);
         }
-        self.lru_clock = self.lru_clock.saturating_add(1);
-        self.resident.push(ResidentSpace {
-            id,
-            lru_tick: self.lru_clock,
-            state,
-        });
+        let new_index = match partition {
+            ResidencyPartition::Public => {
+                self.public_lru_clock = self.public_lru_clock.saturating_add(1);
+                self.public_resident.push(ResidentSpace {
+                    id,
+                    lru_tick: self.public_lru_clock,
+                    state,
+                });
+                self.public_resident.len() - 1
+            }
+            ResidencyPartition::Confined => {
+                self.confined_lru_clock = self.confined_lru_clock.saturating_add(1);
+                self.confined_resident.push(ResidentSpace {
+                    id,
+                    lru_tick: self.confined_lru_clock,
+                    state,
+                });
+                self.confined_resident.len() - 1
+            }
+        };
         if let Some(exec_slot) = exec_slot {
             trace.activated_slots.push(exec_slot);
         }
-        Ok((self.resident.len() - 1, loaded_from_store, false))
+        Ok((
+            ResidentSlotRef {
+                partition,
+                index: new_index,
+            },
+            loaded_from_store,
+            false,
+        ))
     }
 }
 

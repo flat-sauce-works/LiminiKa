@@ -28,34 +28,29 @@
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_core::{PendingMap, TraceBank, TraceDeposit};
+use liminika_core::TraceDeposit;
 use liminika_kernel::{
     ContactLens, CrossKindTension, JunctionMatchInfo, JunctionPolicy, KernelDecision, KernelInput,
-    KernelPolicy, KernelState, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED,
-    ProjectedChannel, StepBudget, project_port_input, step_kernel_validated, unclassified_input,
+    KernelPolicy, KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, ProjectedChannel, StepBudget,
+    project_port_input, step_kernel_validated, unclassified_input,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_EXTERIOR,
-    LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
-    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
+    AgeEpochs, BoundaryPulse, Clearance, Commit, Lacuna, LogicalEpoch, MAX_PORTS,
     PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
-    ScopeFrame, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, pack_pulse_state,
-    propagate_upward, restrict_blocks_egress,
+    Q15_UNIT, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, propagate_upward,
 };
 
 use crate::atlas::{AtlasBlueprint, AtlasError, ExecutorSlotId, SpaceId, TopologyAtlas};
 use crate::broker::{AxisReading, BrokerDecision, BrokerDomain, BrokerPolicy, ResourceBroker};
-use crate::clock::{AbsenceClockMode, DecayUnitSec, HoldTicks, HostPhysicalClock, WallClockSec};
+use crate::clock::{DecayUnitSec, HoldTicks, HostPhysicalClock, WallClockSec};
 use crate::domain_map::{
     MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible,
 };
 use crate::observer_index::{
-    DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceEpochHeader,
-    is_deviation_pulse,
+    DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, is_deviation_pulse,
 };
 use crate::overlay::{
     MAX_EPHEMERAL_OVERLAYS, OverlayError, OverlayHandle, OverlayPool, OverlaySpawnRequest,
@@ -63,12 +58,17 @@ use crate::overlay::{
 };
 use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
-    ResidencyTrace, SpaceRollbackRestore, UnfoldedChildOutcome, count_matching_bands,
+    ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
 };
 use crate::state_store::{
-    DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
+    HOST_META_FLAG_EVER_CONFIDENTIAL, HOST_META_FLAG_LOCAL_ONLY, MAX_ABSENCE_TICKS, SpaceStateStore,
 };
 use crate::telemetry::HostTelemetrySource;
+use crate::turn_tx::{
+    DomainStepCtx, PendingTelemetryUpdate, SingleSpaceExec, SpaceRollbackSnapshot,
+    collect_active_input_taint, input_has_confidential_observation, rollback_domain_turn,
+    seed_all_timeless_anchors,
+};
 use crate::whole_view::{DomainWholeView, WholeViewSources};
 
 /// Compact, topology-aware probe parameters for bounded in-memory verification of a
@@ -178,7 +178,7 @@ pub struct DomainStepOutcome {
 }
 
 /// Structured fail-closed error returned by [`DomainRuntime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DomainRuntimeError {
     /// Underlying [`PageManager`] / atlas / state store / slot hook error.
     Pager(PagerError),
@@ -188,6 +188,9 @@ pub enum DomainRuntimeError {
     InvalidSeedPulse,
     /// Configured [`BrokerPolicy`] failed validation.
     InvalidBrokerPolicy,
+    /// Confidential or egress-blocking input/seed targeted a portable (`!is_local_only`) space,
+    /// rejected fail-closed before mutating clocks, telemetry, or residency.
+    ConfidentialInputInPortableSpace(SpaceId),
 }
 
 impl fmt::Display for DomainRuntimeError {
@@ -201,6 +204,11 @@ impl fmt::Display for DomainRuntimeError {
                 f.write_str("seeded timeless BoundaryPulse failed invariants")
             }
             Self::InvalidBrokerPolicy => f.write_str("broker policy failed invariant validation"),
+            Self::ConfidentialInputInPortableSpace(id) => write!(
+                f,
+                "portable space {} rejected confidential or egress-blocking input",
+                id.0
+            ),
         }
     }
 }
@@ -222,8 +230,8 @@ impl From<AtlasError> for DomainRuntimeError {
 /// Single authoritative host runtime gateway integrating paging, epoch clocks, resource
 /// arbitration, and prior-epoch typed telemetry.
 pub struct DomainRuntime {
-    pager: PageManager,
-    observer_index: ObserverIndex,
+    pub(crate) pager: PageManager,
+    pub(crate) observer_index: ObserverIndex,
     broker: ResourceBroker,
     physical_clock: HostPhysicalClock,
     telemetry_index: MapTelemetryIndex,
@@ -328,6 +336,11 @@ impl DomainRuntime {
         if node.temporal_kind != TemporalKind::Timeless {
             return Err(DomainRuntimeError::NotTimelessSpace(space_id));
         }
+        if !node.is_local_only && !is_pulse_public_eligible(&pulse) {
+            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
+                space_id,
+            ));
+        }
         pulse.epoch_id = LogicalEpoch::ZERO;
         pulse.parent_delta_epochs = 0;
         pulse.domain_tag = node.domain_tag;
@@ -352,8 +365,15 @@ impl DomainRuntime {
         hook: Option<&mut dyn ExecutorSlotHook>,
     ) -> Result<DomainStepOutcome, DomainRuntimeError> {
         // Phase 0 read-only pre-validation before any clock, observer, or residency mutation.
-        if self.pager.atlas().node(req.focus_id).is_none()
-            || self.pager.cold_spec(req.focus_id).is_none()
+        let focus_node =
+            *self
+                .pager
+                .atlas()
+                .node(req.focus_id)
+                .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+                    req.focus_id,
+                )))?;
+        if self.pager.cold_spec(req.focus_id).is_none()
             || self
                 .pager
                 .atlas()
@@ -364,11 +384,16 @@ impl DomainRuntime {
                 req.focus_id,
             )));
         }
+        let turn_input_confidential = input_has_confidential_observation(req.base_input);
+        if turn_input_confidential && !focus_node.is_local_only {
+            return Err(DomainRuntimeError::ConfidentialInputInPortableSpace(
+                req.focus_id,
+            ));
+        }
 
         let prev_clock = self.physical_clock;
         let (physical_sec_epoch, _delta_phys) = self.physical_clock.observe(req.now_unix_sec);
         let turn_macro_epoch = self.macro_epoch.next();
-        let turn_input_confidential = input_has_confidential_observation(req.base_input);
         let mut ctx = DomainStepCtx {
             base_input: req.base_input,
             query_sig: req.query_sig,
@@ -402,43 +427,13 @@ impl DomainRuntime {
         let focus_exec = match step_result {
             Ok(exec) => exec,
             Err(err) => {
-                // Roll back all partially executed child/sibling mutations AND speculative epoch/
-                // pulse hydrations so a failed turn leaves zero persistent or in-memory drift.
-                self.physical_clock = prev_clock;
-                for snap in ctx.rollback_log.into_iter().rev() {
-                    self.observer_index.restore_exact(
-                        snap.space_id,
-                        snap.prev_header,
-                        snap.prev_macro_epoch,
-                    );
-                    self.pager.rollback_space_execution(
-                        SpaceRollbackRestore {
-                            id: snap.space_id,
-                            prev_state: snap.prev_state,
-                            prev_pulse: snap.prev_pulse,
-                            prev_step_count: snap.prev_step_count,
-                            prev_dirty: snap.prev_dirty,
-                            was_resident_before_turn: snap.was_resident_before_turn,
-                        },
-                        &ctx.newly_loaded_spaces,
-                    );
-                }
-                for (space_id, prev_pulse, prev_step_count, prev_dirty) in
-                    ctx.hydrated_pulses.into_iter().rev()
-                {
-                    self.pager.dynamic_mut().restore_entry(
-                        space_id,
-                        prev_pulse,
-                        prev_step_count,
-                        prev_dirty,
-                    );
-                }
-                for (space_id, prev_header, prev_macro_epoch) in
-                    ctx.hydrated_headers.into_iter().rev()
-                {
-                    self.observer_index
-                        .restore_exact(space_id, prev_header, prev_macro_epoch);
-                }
+                rollback_domain_turn(
+                    &mut self.physical_clock,
+                    prev_clock,
+                    &mut self.observer_index,
+                    &mut self.pager,
+                    ctx,
+                );
                 return Err(err);
             }
         };
@@ -656,7 +651,7 @@ impl DomainRuntime {
     /// Returns `true` if any ephemeral overlay slot currently retains live transient state in RAM.
     #[inline]
     #[must_use]
-    pub fn has_ephemeral_overlay_residue(&self) -> bool {
+    pub(crate) fn has_ephemeral_overlay_residue(&self) -> bool {
         self.overlay_pool.has_transient_residue()
     }
 
@@ -690,80 +685,25 @@ impl DomainRuntime {
     }
 
     /// Borrows the live [`crate::state_store::DormantSpaceState`] of `id` when currently resident
-    /// in the LRU working set (`None` when dormant).
+    /// in the LRU working set and authorized by `scope` (`None` when dormant or hidden by `scope`).
     #[must_use]
-    pub fn resident_state(&self, id: SpaceId) -> Option<&crate::state_store::DormantSpaceState> {
-        self.pager.resident_state(id)
-    }
-
-    /// Non-mutating preview of `id`'s surviving `TraceBank` and `PendingMap` after applying the
-    /// exact absence catch-up and active-turn decay ticks that `step_domain` will execute at
-    /// `now_unix_sec`.
-    ///
-    /// Consults resident RAM state first and falls back read-only to persisted cold state
-    /// (`PersistenceMode::Persistent`) without mutating LRU residency (`None` only when `id` is
-    /// unknown, unstepped with no persisted snapshot, or unbacked in `PersistenceMode::Ephemeral`).
-    #[must_use]
-    pub fn preview_surviving_banks(
+    pub fn resident_state(
         &self,
         id: SpaceId,
-        now_unix_sec: WallClockSec,
-    ) -> Option<(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)> {
-        let persisted_fallback;
-        let res = match self.pager.resident_state(id) {
-            Some(r) => r,
-            None => {
-                persisted_fallback = self.pager.peek_persisted_state(id).ok().flatten()?;
-                &persisted_fallback
-            }
-        };
+        scope: TelemetryScope,
+    ) -> Option<&crate::state_store::DormantSpaceState> {
         let node = self.pager.atlas().node(id)?;
-        let cold = self.pager.cold_spec(id)?;
-        let mut trace_bank = res.trace_bank;
-        let mut pending_map = res.pending_map;
-        if node.temporal_kind == TemporalKind::Temporal
-            && res.meta.logical_epoch_id != LogicalEpoch::ZERO
+        let res = self.pager.resident_state(id)?;
+        if scope == TelemetryScope::PublicOnly
+            && (!is_space_public_eligible(
+                node.is_local_only,
+                node.transitive_tags,
+                node.transitive_restrict,
+            ) || res.has_confidential_markers())
         {
-            let parent_epoch = node.parent.map(|p| {
-                let ep = self.observer_index.local_epoch(p);
-                if ep != LogicalEpoch::ZERO {
-                    ep
-                } else if let Some(p_res) = self.pager.resident_state(p)
-                    && p_res.meta.logical_epoch_id != LogicalEpoch::ZERO
-                {
-                    p_res.meta.logical_epoch_id
-                } else if let Ok(Some(persisted)) = self.pager.peek_persisted_state(p) {
-                    persisted.meta.logical_epoch_id
-                } else {
-                    LogicalEpoch::ZERO
-                }
-            });
-            let parent_delta = if self.observer_index.local_epoch(id) != LogicalEpoch::ZERO {
-                self.observer_index.parent_delta_preview(id, parent_epoch)
-            } else {
-                parent_epoch.map_or(0, |pe| pe.elapsed_since(res.meta.last_seen_parent_epoch))
-            };
-            let absence_ticks = if cold.absence_mode.is_disabled() {
-                0
-            } else {
-                match cold.absence_mode {
-                    AbsenceClockMode::HostPhysicalSec(_) => cold.absence_mode.physical_sec_ticks(
-                        now_unix_sec,
-                        res.meta.last_active_unix_sec,
-                        MAX_ABSENCE_TICKS,
-                    ),
-                    AbsenceClockMode::ParentTurns(_) => cold
-                        .absence_mode
-                        .parent_turn_ticks(parent_delta, MAX_ABSENCE_TICKS),
-                }
-            };
-            let total_ticks = absence_ticks.saturating_add(1);
-            for _ in 0..total_ticks {
-                let _ = trace_bank.decay_all(cold.residual.decay_shift);
-                let _ = pending_map.tick_decay(cold.residual.decay_shift);
-            }
+            return None;
         }
-        Some((trace_bank, pending_map))
+        Some(res)
     }
 
     /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
@@ -793,245 +733,19 @@ impl DomainRuntime {
         self.whole_view(TelemetryScope::PublicOnly)
     }
 
-    /// Executes a bounded, topology-aware simulation probe against `probe.focus_id` using the live
-    /// [`Self::step_domain`] pipeline (`0` mock logic).
-    ///
-    /// # Errors
-    /// Returns [`DomainRuntimeError`] if `probe.focus_id` is unknown or stepping fails.
-    pub fn step_probe(
-        &mut self,
-        probe: &SimulationProbe,
-        telemetry: &dyn HostTelemetrySource,
-    ) -> Result<ProbeStepReport, DomainRuntimeError> {
-        let node = *self
-            .pager
-            .atlas()
-            .node(probe.focus_id)
-            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
-                probe.focus_id,
-            )))?;
-        let topo = *self
-            .pager
-            .atlas()
-            .validated_topology_owned(probe.focus_id)
-            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
-                probe.focus_id,
-            )))?
-            .inner();
-        let port_count = usize::from(topo.port_count).min(MAX_PORTS);
-        let eff_sig = if probe.query_sig == 0 {
-            node.locality_sig_hint
-        } else {
-            probe.query_sig
-        };
-
-        let mut egress_port_mask = 0u16;
-        let mut first_egress_slot: Option<usize> = None;
-        for (slot, port) in topo.ports.iter().enumerate().take(port_count) {
-            if port.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
-                egress_port_mask |= 1u16 << slot;
-                if first_egress_slot.is_none() {
-                    first_egress_slot = Some(slot);
-                }
-            }
-        }
-
-        let read_mask: u16 = if port_count > 0 { 1u16 } else { 0u16 };
-        let write_mask: u16 = if probe.request_egress {
-            match first_egress_slot {
-                Some(slot) => 1u16 << slot,
-                None if port_count > 0 => 1u16,
-                None => 0u16,
-            }
-        } else {
-            0u16
-        };
-
-        let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(read_mask, write_mask, 0);
-        let conflict = probe.conflict_q7.min(Q7_MAX);
-        let lacuna_code = if conflict > 0 {
-            LACUNA_CODE_EXTERIOR
-        } else {
-            LACUNA_CODE_INTERIOR
-        };
-        for slot in 0..port_count {
-            input.observations[slot] = PortObservation {
-                locality_sig: eff_sig,
-                pressure_q15: 0,
-                lacuna_code,
-                policy_tag: topo.ports[slot].policy_tag.raw(),
-                restrict_mask: topo.ports[slot].restrict_mask,
-                conflict_q7: conflict,
-                deficit_q7: 0,
-                confidence_q7: Q7_MAX,
-                obs_flags: 0,
-                age_epochs: AgeEpochs::ZERO,
-                reserved: 0,
-            };
-        }
-        if probe.inject_secret && port_count > 0 {
-            input.observations[0].policy_tag |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
-            input.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
-            if port_count >= 2 {
-                input.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
-                input.scope = ScopeFrame::new(read_mask | 0b0010, write_mask, 0);
-            }
-        }
-
-        let mut hop_budget = StepBudget::new(probe.hop_budget.clamp(1, 16));
-        let outcome = self.step_domain(
-            DomainStepRequest {
-                focus_id: probe.focus_id,
-                base_input: &input,
-                query_sig: eff_sig,
-                telemetry,
-                hop_budget: &mut hop_budget,
-                now_unix_sec: probe.now_unix_sec,
-            },
-            None,
-        )?;
-
-        let primary = usize::from(outcome.decision.lane.primary_lane);
-        let selected_lane_is_egress = primary < usize::from(topo.lane_count)
-            && (topo.lanes[primary].lane_flags & LANE_FLAG_EGRESS_PATH) != 0;
-        let egress_authorized = outcome.decision.action_clearance().is_some()
-            && (selected_lane_is_egress || (write_mask & egress_port_mask) != 0);
-        let policy_vetoed = outcome.decision.turn_taint_vetoed
-            || (outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0;
-        let faulted = (outcome.pulse.pulse_flags & PULSE_FLAG_FAULT) != 0
-            || outcome
-                .unfolded_children
-                .iter()
-                .any(|c| (c.child_pulse.pulse_flags & PULSE_FLAG_FAULT) != 0);
-        let pulse_has_confidential_markers =
-            (outcome.pulse.active_tag_mask & (POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)) != 0
-                || (outcome.pulse.taint_restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS))
-                    != 0;
-
-        Ok(ProbeStepReport {
-            focus_id: probe.focus_id,
-            is_local_only: node.is_local_only,
-            policy_vetoed,
-            faulted,
-            egress_authorized,
-            pulse_has_confidential_markers,
-            tension_q7: outcome.pulse.tension_q7,
-            local_epoch: outcome.pulse.epoch_id.raw(),
-            unfolded_count: outcome.unfolded_children.len(),
-        })
-    }
-
-    /// Spawns, steps once, and deterministically scrubs a bounded `local_only` ephemeral overlay
-    /// anchored to `anchor_space`, verifying zero transient residue on return.
-    ///
-    /// # Errors
-    /// Returns [`OverlayError`] if `anchor_space` is unknown, not `local_only`, or overlay stepping
-    /// fails.
-    pub fn probe_local_overlay_lifecycle(
-        &mut self,
-        anchor_space: SpaceId,
-        telemetry: &dyn HostTelemetrySource,
-    ) -> Result<bool, OverlayError> {
-        let handle = self.spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
-            anchor_space,
-            0x00A1_B2C3,
-        ))?;
-        let mut input = KernelInput::empty();
-        input.scope = ScopeFrame::new(1, 0, 0);
-        input.observations[0] = PortObservation {
-            locality_sig: 0x00A1_B2C3,
-            pressure_q15: 0,
-            lacuna_code: LACUNA_CODE_EXTERIOR,
-            policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
-            restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-            conflict_q7: 64,
-            deficit_q7: 0,
-            confidence_q7: Q7_MAX,
-            obs_flags: 0,
-            age_epochs: AgeEpochs::ZERO,
-            reserved: 0,
-        };
-        match self.step_ephemeral_overlay(handle, &input, telemetry) {
-            Ok(outcome) => {
-                if !outcome.expired {
-                    self.delete_ephemeral_overlay_state(handle)?;
-                }
-                Ok(!self.has_ephemeral_overlay_residue())
-            }
-            Err(err) => {
-                let _ = self.delete_ephemeral_overlay_state(handle);
-                Err(err)
-            }
-        }
-    }
-
-    fn resolve_temporal_local_epoch(
-        &mut self,
-        id: SpaceId,
-        ctx: &mut DomainStepCtx<'_, '_>,
-    ) -> Result<LogicalEpoch, DomainRuntimeError> {
-        let cur = self.observer_index.local_epoch(id);
-        if cur != LogicalEpoch::ZERO {
-            return Ok(cur);
-        }
-        if let Some(res) = self.pager.resident_state(id) {
-            let meta = res.meta;
-            if meta.logical_epoch_id != LogicalEpoch::ZERO {
-                let prev_hdr = self.observer_index.header(id).copied().unwrap_or_default();
-                let prev_macro = self.observer_index.last_active_macro_epoch(id);
-                ctx.hydrated_headers.push((id, prev_hdr, prev_macro));
-                let _ = self.observer_index.restore_epoch_header(
-                    id,
-                    meta.logical_epoch_id,
-                    meta.last_seen_parent_epoch,
-                    meta.phase_window_bits,
-                );
-                return Ok(meta.logical_epoch_id);
-            }
-        }
-        if let Some(persisted) = self.pager.peek_persisted_state(id)? {
-            let meta = persisted.meta;
-            let prev_hdr = self.observer_index.header(id).copied().unwrap_or_default();
-            let prev_macro = self.observer_index.last_active_macro_epoch(id);
-            ctx.hydrated_headers.push((id, prev_hdr, prev_macro));
-            let _ = self.observer_index.restore_epoch_header(
-                id,
-                meta.logical_epoch_id,
-                meta.last_seen_parent_epoch,
-                meta.phase_window_bits,
-            );
-            if meta.last_pulse.epoch_id != LogicalEpoch::ZERO {
-                let prev_pulse = self
-                    .pager
-                    .dynamic()
-                    .pulse(id)
-                    .copied()
-                    .unwrap_or_else(BoundaryPulse::zeroed);
-                let prev_step = self.pager.dynamic().step_count(id);
-                let prev_dirty = self.pager.dynamic().is_dirty(id);
-                ctx.hydrated_pulses
-                    .push((id, prev_pulse, prev_step, prev_dirty));
-                self.pager
-                    .dynamic_mut()
-                    .seed_dormant_pulse(id, meta.last_pulse);
-            }
-            return Ok(meta.logical_epoch_id);
-        }
-        Ok(LogicalEpoch::ZERO)
-    }
-
     fn step_space_recursive(
         &mut self,
         space_id: SpaceId,
         depth: u8,
         ctx: &mut DomainStepCtx<'_, '_>,
     ) -> Result<SingleSpaceExec, DomainRuntimeError> {
-        let self_is_temporal = self
+        let (self_is_temporal, self_is_local_only) = self
             .pager
             .atlas()
             .node(space_id)
-            .is_some_and(|n| n.temporal_kind == TemporalKind::Temporal);
+            .map_or((false, false), |n| {
+                (n.temporal_kind == TemporalKind::Temporal, n.is_local_only)
+            });
         let children: Vec<SpaceId> = self.pager.atlas().children(space_id).to_vec();
         let mut resonant_candidates: Vec<(SpaceId, u8, u8)> = Vec::new();
         for child_id in children {
@@ -1040,6 +754,12 @@ impl DomainRuntime {
             };
             // Timeless spaces are passive and never unfold during concrete temporal recursion.
             if child_node.temporal_kind == TemporalKind::Timeless {
+                ctx.dormant_skipped += 1;
+                continue;
+            }
+            // Two-zone confinement barrier: a portable parent never unfolds a `local_only` child
+            // (so confidential child pulses never fold upward into a portable parent space).
+            if !self_is_local_only && child_node.is_local_only {
                 ctx.dormant_skipped += 1;
                 continue;
             }
@@ -1165,8 +885,14 @@ impl DomainRuntime {
             .unwrap_or_else(BoundaryPulse::zeroed);
         let prev_step_pre_load = self.pager.dynamic().step_count(id);
         let prev_dirty_pre_load = self.pager.dynamic().is_dirty(id);
-        let prev_header_pre_load = self.observer_index.header(id).copied().unwrap_or_default();
-        let prev_macro_pre_load = self.observer_index.last_active_macro_epoch(id);
+        let prev_header_pre_load = self
+            .observer_index
+            .header(id, TelemetryScope::LocalInclusive)
+            .copied()
+            .unwrap_or_default();
+        let prev_macro_pre_load = self
+            .observer_index
+            .last_active_macro_epoch(id, TelemetryScope::LocalInclusive);
 
         let (res_idx, loaded_from_store, was_resident_before_turn) =
             self.pager.ensure_resident_raw(
@@ -1248,8 +974,14 @@ impl DomainRuntime {
             .unwrap_or_else(BoundaryPulse::zeroed);
         let prev_step_count = self.pager.dynamic().step_count(id);
         let prev_dirty = self.pager.dynamic().is_dirty(id);
-        let prev_header = self.observer_index.header(id).copied().unwrap_or_default();
-        let prev_macro_epoch = self.observer_index.last_active_macro_epoch(id);
+        let prev_header = self
+            .observer_index
+            .header(id, TelemetryScope::LocalInclusive)
+            .copied()
+            .unwrap_or_default();
+        let prev_macro_epoch = self
+            .observer_index
+            .last_active_macro_epoch(id, TelemetryScope::LocalInclusive);
         ctx.uncommitted_spaces.push(id);
         ctx.rollback_log.push(SpaceRollbackSnapshot {
             space_id: id,
@@ -1561,7 +1293,11 @@ impl DomainRuntime {
                 }
             }
 
-            let hdr = self.observer_index.header(id).copied().unwrap_or_default();
+            let hdr = self
+                .observer_index
+                .header(id, TelemetryScope::LocalInclusive)
+                .copied()
+                .unwrap_or_default();
             let state = self.pager.resident_state_mut(res_idx);
             state.meta.logical_epoch_id = state.kernel_state.epoch_id;
             state.meta.last_active_unix_sec =
@@ -1569,10 +1305,31 @@ impl DomainRuntime {
             state.meta.last_seen_parent_epoch = hdr.last_seen_parent_epoch;
             state.meta.phase_window_bits = hdr.phase_window_bits;
             state.meta.last_pulse = decision.pulse;
+            state.meta.space_binding_crc32 = node.space_binding_crc32;
+            if node.is_local_only {
+                state.meta.origin_flags |= HOST_META_FLAG_LOCAL_ONLY;
+            }
+            if ctx.turn_input_confidential
+                || !is_pulse_public_eligible(&decision.pulse)
+                || state.has_confidential_markers()
+            {
+                state.meta.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+            }
         } else {
             decision.pulse.parent_delta_epochs = 0;
             decision.pulse.domain_tag = node.domain_tag;
-            self.pager.resident_state_mut(res_idx).meta.last_pulse = decision.pulse;
+            let state = self.pager.resident_state_mut(res_idx);
+            state.meta.last_pulse = decision.pulse;
+            state.meta.space_binding_crc32 = node.space_binding_crc32;
+            if node.is_local_only {
+                state.meta.origin_flags |= HOST_META_FLAG_LOCAL_ONLY;
+            }
+            if ctx.turn_input_confidential
+                || !is_pulse_public_eligible(&decision.pulse)
+                || state.has_confidential_markers()
+            {
+                state.meta.origin_flags |= HOST_META_FLAG_EVER_CONFIDENTIAL;
+            }
         }
 
         self.pager.dynamic_mut().record_pulse(id, decision.pulse);
@@ -1609,102 +1366,4 @@ impl DomainRuntime {
             trace_deposited,
         })
     }
-}
-
-fn seed_all_timeless_anchors(pager: &mut PageManager) {
-    let anchors: Vec<(SpaceId, BoundaryPulse)> = (0..pager.atlas().len())
-        .filter_map(|idx| {
-            let id = SpaceId(idx as u32);
-            let node = pager.atlas().node(id)?;
-            if node.temporal_kind != TemporalKind::Timeless {
-                return None;
-            }
-            let mut pulse = BoundaryPulse::zeroed();
-            pulse.epoch_id = LogicalEpoch::ZERO;
-            pulse.locality_sig = node.locality_sig_hint;
-            pulse.domain_tag = node.domain_tag;
-            pulse.state_code = pack_pulse_state(LACUNA_CODE_INTERIOR, CLEARANCE_CODE_OBSERVED);
-            pulse.confidence_q7 = Q7_UNIT;
-            pulse.active_tag_mask = node.transitive_tags.raw();
-            pulse.taint_restrict_mask = node.transitive_restrict & RESTRICT_UPWARD_TAINT_MASK;
-            pulse.pulse_flags = PULSE_FLAG_TIMELESS_DOMAIN | PULSE_FLAG_OBSERVED;
-            Some((id, pulse))
-        })
-        .collect();
-    for (id, pulse) in anchors {
-        pager.dynamic_mut().seed_dormant_pulse(id, pulse);
-    }
-}
-
-fn collect_active_input_taint(input: &KernelInput, port_limit: usize) -> (PolicyTag, u8) {
-    let mut tags = PolicyTag::NONE;
-    let mut restrict = 0u8;
-    let mut scan = input.scope.active_mask();
-    while scan != 0 {
-        let p = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
-        if p < port_limit {
-            tags = tags.union(input.observations[p].tags());
-            restrict = propagate_upward(restrict, input.observations[p].restrict_mask);
-        }
-    }
-    (tags, restrict)
-}
-
-fn input_has_confidential_observation(input: &KernelInput) -> bool {
-    let (tags, restrict) = collect_active_input_taint(input, MAX_PORTS);
-    tags.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY) || restrict_blocks_egress(restrict)
-}
-
-struct PendingTelemetryUpdate {
-    space_id: SpaceId,
-    subtree_root: SpaceId,
-    temporal_kind: TemporalKind,
-    pulse: BoundaryPulse,
-    macro_spread_q7: u8,
-    visibility: PulseVisibility,
-    policy_tag: PolicyTag,
-    restrict_mask: u8,
-}
-
-struct SpaceRollbackSnapshot {
-    space_id: SpaceId,
-    prev_state: DormantSpaceState,
-    prev_pulse: BoundaryPulse,
-    prev_step_count: u32,
-    prev_dirty: bool,
-    prev_header: SpaceEpochHeader,
-    prev_macro_epoch: LogicalEpoch,
-    was_resident_before_turn: bool,
-}
-
-struct DomainStepCtx<'a, 'h> {
-    base_input: &'a KernelInput,
-    query_sig: u32,
-    telemetry: &'a dyn HostTelemetrySource,
-    hop_budget: &'a mut StepBudget,
-    now_unix_sec: WallClockSec,
-    turn_macro_epoch: LogicalEpoch,
-    turn_input_confidential: bool,
-    pending_parent_epochs: Vec<(SpaceId, LogicalEpoch)>,
-    protected_spaces: Vec<SpaceId>,
-    uncommitted_spaces: Vec<SpaceId>,
-    newly_loaded_spaces: Vec<SpaceId>,
-    unfolded: Vec<UnfoldedChildOutcome>,
-    dormant_skipped: usize,
-    trace: ResidencyTrace,
-    pending_telemetry: Vec<PendingTelemetryUpdate>,
-    rollback_log: Vec<SpaceRollbackSnapshot>,
-    hydrated_headers: Vec<(SpaceId, SpaceEpochHeader, LogicalEpoch)>,
-    hydrated_pulses: Vec<(SpaceId, BoundaryPulse, u32, bool)>,
-    hook: Option<&'h mut dyn ExecutorSlotHook>,
-}
-
-struct SingleSpaceExec {
-    decision: KernelDecision,
-    macro_spread_q7: u8,
-    absence_ticks: u32,
-    timeless_links_consulted: usize,
-    pending_matches: usize,
-    trace_deposited: bool,
 }

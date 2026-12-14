@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use liminika_host::{EXT_BLUEPRINT, EXT_PACKAGE, PathGuardError, TopologyAtlas};
+use liminika_host::{EXT_BLUEPRINT, EXT_PACKAGE, PathGuardError, TelemetryScope, TopologyAtlas};
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
@@ -652,14 +652,14 @@ fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<
         out,
         &format!(
             "OK {} spaces={} portable={} local={} resources={} \
-             public_base_crc32=0x{:08X} active_map_crc32=0x{:08X}",
+             public_base_crc32=0x{:08X} map_crc32=0x{:08X}",
             input.display(),
             atlas.len(),
             portable_count,
             local_count,
             doc.resources.len(),
             atlas.public_base_crc32(),
-            atlas.active_map_crc32(),
+            atlas.map_crc32(TelemetryScope::LocalInclusive),
         ),
     )
 }
@@ -830,7 +830,7 @@ fn cmd_inspect<W: Write>(
     let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
 
     if mermaid {
-        let diagram = atlas.render_mermaid(None);
+        let diagram = atlas.render_mermaid(None, TelemetryScope::LocalInclusive);
         out.write_all(diagram.as_bytes())
             .map_err(|e| CliError::Io(e.to_string()))?;
         return Ok(());
@@ -839,11 +839,11 @@ fn cmd_inspect<W: Write>(
     write_line(
         out,
         &format!(
-            "INSPECT {} spaces={} public_base_crc32=0x{:08X} active_map_crc32=0x{:08X}",
+            "INSPECT {} spaces={} public_base_crc32=0x{:08X} map_crc32=0x{:08X}",
             input.display(),
             atlas.len(),
             atlas.public_base_crc32(),
-            atlas.active_map_crc32(),
+            atlas.map_crc32(TelemetryScope::LocalInclusive),
         ),
     )?;
     for idx in 0..atlas.len() {

@@ -12,7 +12,7 @@
 //!   unless the anchor space in [`crate::TopologyAtlas`] is statically `is_local_only == true` and
 //!   local-plane [`crate::BoundaryStrain`] meets the configured threshold.
 //! - **Immutable atlas & `t - 1` `observes` boundary**: overlays never mutate [`crate::TopologyAtlas`]
-//!   (`public_base_crc32` and `active_map_crc32` stay bit-exact) and read cross-space context
+//!   (`public_base_crc32` and `map_crc32` stay bit-exact) and read cross-space context
 //!   strictly from the committed prior-epoch (`t - 1`) `LocalInclusive` telemetry latch.
 //! - **Zero disk persistence & zero-residue `delete_state`**: unpromoted overlays never write to
 //!   [`crate::SpaceStateStore`] or `.lmnkl`. Explicit disposal or
@@ -38,7 +38,7 @@ use liminika_kernel::{
 use liminika_liminal::{
     BoundaryPulse, Clearance, Commit, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY,
     POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_OBSERVED, PolicyTag, PortObservation, Q7_MAX, Q15_UNIT,
-    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, scrub_bytes_in_place,
 };
 
 use crate::atlas::{SpaceId, TopologyAtlas};
@@ -89,19 +89,17 @@ pub const DEFAULT_OVERLAY_DECAY_SHIFT: u8 = 2;
 /// }
 /// ```
 ///
-/// Basic bounded pool inspection:
+/// Basic spawn request construction:
 ///
 /// ```
-/// use liminika_host::{MAX_EPHEMERAL_OVERLAYS, OverlayPool, OverlaySpawnRequest, SpaceId};
+/// use liminika_host::{
+///     BOUNDARY_STRAIN_OVERLAY_THRESHOLD, MAX_EPHEMERAL_OVERLAYS, OverlaySpawnRequest, SpaceId,
+/// };
 ///
-/// let pool = OverlayPool::new(4);
-/// let summary = pool.summary();
-/// assert_eq!(summary.capacity, 4);
-/// assert_eq!(summary.active_count, 0);
-/// assert!(!pool.has_transient_residue());
 /// let req = OverlaySpawnRequest::for_local_space(SpaceId(0), 0x1234_5678);
 /// assert_eq!(req.anchor_space, SpaceId(0));
-/// assert!(summary.capacity <= MAX_EPHEMERAL_OVERLAYS);
+/// assert_eq!(req.min_strain_threshold, BOUNDARY_STRAIN_OVERLAY_THRESHOLD);
+/// assert!(MAX_EPHEMERAL_OVERLAYS >= 1);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OverlayHandle {
@@ -302,7 +300,6 @@ pub struct OverlayPoolSummary {
     pub expired_count: u64,
 }
 
-#[derive(Debug, Clone)]
 struct OverlayTransientState {
     anchor_space: SpaceId,
     energy: EnergyTrace,
@@ -344,7 +341,8 @@ impl OverlayTransientState {
     }
 
     /// Explicitly overwrites every transient state bank, pulse, and scalar with zero/empty values
-    /// through `core::hint::black_box` so discarded or expired overlays leave zero RAM residue.
+    /// through `core::hint::black_box` and `scrub_bytes_in_place` so discarded or expired overlays
+    /// leave zero RAM residue.
     fn zero_scrub(&mut self) {
         self.anchor_space = SpaceId(0);
         self.energy = EnergyTrace::empty();
@@ -362,10 +360,18 @@ impl OverlayTransientState {
         self.observed_prior_epoch = LogicalEpoch::ZERO;
         self.step_count = 0;
         self.locality_sig = 0;
+        let _ = black_box(&self.anchor_space);
+        let _ = black_box(&self.energy);
         let _ = black_box(&self.kernel_state);
+        let _ = black_box(&self.bound_bank);
         let _ = black_box(&self.last_pulse);
         let _ = black_box(&self.trace_bank);
         let _ = black_box(&self.pending_map);
+        let _ = black_box(&self.observed_prior_epoch);
+        let _ = black_box(&self.step_count);
+        let _ = black_box(&self.locality_sig);
+        let mut barrier = [0u8; 8];
+        scrub_bytes_in_place(&mut barrier);
     }
 }
 
@@ -375,7 +381,6 @@ impl Drop for OverlayTransientState {
     }
 }
 
-#[derive(Debug, Clone)]
 struct OverlaySlot {
     generation: u32,
     state: Option<OverlayTransientState>,
@@ -390,8 +395,10 @@ impl OverlaySlot {
     }
 
     fn delete_state(&mut self) -> bool {
-        if let Some(mut st) = self.state.take() {
+        if let Some(st) = self.state.as_mut() {
             st.zero_scrub();
+        }
+        if let Some(st) = self.state.take() {
             drop(st);
             self.generation = next_generation(self.generation);
             true
@@ -419,7 +426,6 @@ pub(crate) struct OverlayStepParams<'a> {
 }
 
 /// Bounded RAM-only pool of `local_only` ephemeral overlays (`0` disk writes, `0` public leakage).
-#[derive(Debug, Clone)]
 pub struct OverlayPool {
     slots: Box<[OverlaySlot]>,
     active_count: usize,
@@ -428,14 +434,53 @@ pub struct OverlayPool {
     expired_count: u64,
 }
 
+impl fmt::Debug for OverlayPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "OverlayPool {{ capacity: {}, active_count: {}, promoted_count: {}, \
+             deleted_count: {}, expired_count: {} }}",
+            self.slots.len(),
+            self.active_count,
+            self.promoted.len(),
+            self.deleted_count,
+            self.expired_count,
+        )
+    }
+}
+
+impl Drop for OverlayPool {
+    fn drop(&mut self) {
+        for slot in self.slots.iter_mut() {
+            let _ = slot.delete_state();
+        }
+        for rec in &mut self.promoted {
+            *rec = PromotedOverlayRecord {
+                anchor_space: SpaceId(0),
+                locality_sig: 0,
+                promoted_at_epoch: LogicalEpoch::ZERO,
+                is_local_only: true,
+                restrict_mask: 0,
+                step_count: 0,
+                last_pulse: BoundaryPulse::zeroed(),
+            };
+        }
+        let _ = black_box(self.promoted.as_slice());
+        self.promoted.clear();
+        let mut barrier = [0u8; 8];
+        scrub_bytes_in_place(&mut barrier);
+    }
+}
+
 impl OverlayPool {
     /// Allocates a clean bounded [`OverlayPool`] with `capacity` clamped to
     /// `1..=MAX_EPHEMERAL_OVERLAYS`.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.clamp(1, MAX_EPHEMERAL_OVERLAYS);
+        let slots: Vec<OverlaySlot> = (0..cap).map(|_| OverlaySlot::empty()).collect();
         Self {
-            slots: vec![OverlaySlot::empty(); cap].into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
             active_count: 0,
             promoted: Vec::new(),
             deleted_count: 0,
@@ -446,7 +491,7 @@ impl OverlayPool {
     /// Returns a compact summary of live, promoted, deleted, and expired overlay counts.
     #[inline]
     #[must_use]
-    pub fn summary(&self) -> OverlayPoolSummary {
+    pub(crate) fn summary(&self) -> OverlayPoolSummary {
         OverlayPoolSummary {
             active_count: self.active_count,
             capacity: self.slots.len(),
@@ -458,7 +503,7 @@ impl OverlayPool {
 
     /// Returns a read-only [`OverlaySnapshot`] when `handle` is live and generation-matched.
     #[must_use]
-    pub fn snapshot(&self, handle: OverlayHandle) -> Option<OverlaySnapshot> {
+    pub(crate) fn snapshot(&self, handle: OverlayHandle) -> Option<OverlaySnapshot> {
         let slot = self.slots.get(usize::from(handle.slot))?;
         if slot.generation != handle.generation {
             return None;
@@ -478,13 +523,13 @@ impl OverlayPool {
     /// Returns the slice of `local_only` records promoted via verified `Clearance<Commit>`.
     #[inline]
     #[must_use]
-    pub fn promoted_records(&self) -> &[PromotedOverlayRecord] {
+    pub(crate) fn promoted_records(&self) -> &[PromotedOverlayRecord] {
         &self.promoted
     }
 
     /// Returns `true` if any slot currently retains live transient overlay state in RAM.
     #[must_use]
-    pub fn has_transient_residue(&self) -> bool {
+    pub(crate) fn has_transient_residue(&self) -> bool {
         self.slots.iter().any(|s| s.state.is_some())
     }
 

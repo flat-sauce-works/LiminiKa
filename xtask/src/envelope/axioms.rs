@@ -17,8 +17,12 @@
 //!     strictly to `crates/ffi/src/ffi_ptr.rs`, enforces token-based `*const -> *mut` prohibition,
 //!     crate-top `#![forbid(unsafe_code)]`, and `ffi_guard`/`catch_unwind` wrapping on every
 //!     `pub [unsafe] extern "C" fn` export.
-//!   - **M3b (Transitive Security Type Closure — Planned)**: Transitive `struct` + `enum` closure
-//!     and `Confined*` impl-wide audit (activated jointly with full confinement closure).
+//!   - **M3b (Transitive Security Type Closure — Active)**: Enforces (1) transitive
+//!     `struct`+`enum` payload closure over `forbid_raw_string` security errors + `SlotHookError`,
+//!     (2) secret-bearing type derive bans, Move-only `Clone` prohibition, and raw-return
+//!     declassification bans on `impl Confined*`, (3) non-vacuous `impl Drop` full-capacity scrub
+//!     duty on raw secret buffers and verified-wrapper discipline on composite secret types, and
+//!     (4) `TelemetryScope::PublicOnly` / `PackScope::PublicOnly` and `public_*` isolation.
 //! - **M4 (`NonVacuousProofWitness`)**: Bans bare ```` ```compile_fail ```` doctests lacking an
 //!   explicit rustc error code (e.g., `,E0277`), extends excision tombstones to `eval/`/`fuzz/`
 //!   and `//` comments, and enforces `src/bin/*.rs` coverage.
@@ -75,7 +79,7 @@ pub const ENVELOPE_AXIOMS: &[EnvelopeAxiomSpec] = &[
         id: EnvelopeAxiomId::M3bTransitiveTypeClosure,
         code: "M3b",
         title: "Transitive Security Error & Confined Type Closure",
-        active: false,
+        active: true,
     },
     EnvelopeAxiomSpec {
         id: EnvelopeAxiomId::M4NonVacuousProofWitness,
@@ -169,3 +173,122 @@ pub const M4_COMPILE_FAIL_SCAN_PREFIXES: &[&str] = &[
 /// Files explicitly permitted to carry ```` ```ignore ```` or ```` ```no_run ```` doctests
 /// (strictly empty by default under Axiom M4).
 pub const M4_ALLOWED_IGNORED_DOCTEST_FILES: &[&str] = &[];
+
+// ---------------------------------------------------------------------------
+// Axiom M3b Declarative Tables (Transitive Security Type Closure)
+// ---------------------------------------------------------------------------
+
+/// Non-enum security boundary error structs audited alongside `forbid_raw_string: true` entries
+/// in [`crate::envelope::MONITORED_ERROR_ENUMS`] under Axiom M3b-1.
+pub const M3B_MONITORED_ERROR_STRUCTS: &[(&str, &str)] =
+    &[("crates/host/src/pager.rs", "SlotHookError")];
+
+/// Raw string, path, character, and heap byte-buffer type names forbidden anywhere in the
+/// transitive field/variant closure of security boundary error types (Axiom M3b-1).
+pub const M3B_FORBIDDEN_ERROR_PAYLOAD_TYPES: &[&str] = &[
+    "String", "PathBuf", "OsString", "Vec", "str", "char", "Path", "OsStr", "Cow", "CString",
+    "CStr", "Box",
+];
+
+/// Whitelisted primitive and standard-library scalar leaf types terminating transitive closure
+/// traversal under Axiom M3b-1.
+pub const M3B_ALLOWED_SCALAR_LEAF_TYPES: &[&str] = &[
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "bool",
+    "f32",
+    "f64",
+    "Option",
+    "NonZeroU8",
+    "NonZeroU16",
+    "NonZeroU32",
+    "NonZeroU64",
+    "NonZeroUsize",
+    "ErrorKind",
+    "PhantomData",
+];
+
+/// Secret-bearing types strictly enforced as Move-only (forbidding both `#[derive(Clone)]` and
+/// manual `impl Clone`) under Axiom M3b-2.
+pub const M3B_MOVE_ONLY_SECRET_TYPES: &[&str] = &[
+    "ConfinedText",
+    "ConfinedWireBody",
+    "ConfinedTurnResult",
+    "BoundaryTextItem",
+    "PackCandidate",
+    "ScopedPackOutcome",
+    "LoopbackConfinedRequest",
+    "SigningKeyPair",
+    "OverlayTransientState",
+    "OverlayPool",
+    "UpwardInterpreter",
+    "StreamArbiter",
+];
+
+/// Raw-buffer secret-bearing types required to define a non-vacuous production `impl Drop` calling
+/// a recognized scrub primitive in [`M3B_SCRUB_CALLEE_NAMES`] (Axiom M3b-3).
+pub const M3B_SCRUB_DROP_TYPES: &[(&str, &str)] = &[
+    ("crates/host/src/overlay.rs", "OverlayTransientState"),
+    ("crates/host/src/overlay.rs", "OverlayPool"),
+    ("adapters/llm/src/confinement.rs", "ConfinedText"),
+    ("adapters/llm/src/bridge.rs", "ShortTextEntry"),
+    ("adapters/llm/src/bridge.rs", "LlmTurnInput"),
+    ("adapters/llm/src/runtime_bridge/mod.rs", "SidecarTurnInput"),
+    ("bridges/llama/src/wire.rs", "ConfinedWireBody"),
+    ("bridges/llama/src/stream_arbiter.rs", "UpwardInterpreter"),
+];
+
+/// Composite secret wrapper types whose drop-scrubbing is delegated structurally to zeroized or
+/// [`M3B_SCRUB_DROP_TYPES`] fields (verified to contain zero bare `String`/`Vec` fields, Axiom M3b-3).
+pub const M3B_VERIFIED_SCRUB_WRAPPER_TYPES: &[(&str, &str)] = &[
+    ("adapters/llm/src/confinement.rs", "BoundaryTextItem"),
+    ("bridges/llama/src/wire.rs", "LoopbackConfinedRequest"),
+    ("bridges/llama/src/client.rs", "ConfinedTurnResult"),
+    ("crates/store/src/integrity.rs", "SigningKeyPair"),
+    ("bridges/llama/src/stream_arbiter.rs", "StreamArbiter"),
+];
+
+/// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
+/// (empty `Drop` or `.clear()`-only fails closed under Axiom M3b-3).
+pub const M3B_SCRUB_CALLEE_NAMES: &[&str] = &[
+    "scrub_bytes_in_place",
+    "scrub_vec_capacity",
+    "scrub_string_capacity",
+    "zero_scrub",
+    "zeroize",
+];
+
+/// Source directory prefixes scanned by Axiom M3b-4 for `PublicOnly` match-arm and `public_*`
+/// function body isolation.
+pub const M3B_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
+    "crates/host/src/",
+    "adapters/llm/src/",
+    "bridges/llama/src/",
+];
+
+/// Function name prefixes audited for strict `PublicOnly` isolation under Axiom M3b-4.
+pub const M3B_PUBLIC_FN_PREFIXES: &[&str] = &["public_", "pack_public_", "run_public_"];
+
+/// Confined/local-plane state identifiers strictly forbidden inside `PublicOnly` match-arm RHS
+/// expressions and [`M3B_PUBLIC_FN_PREFIXES`] function bodies (Axiom M3b-4).
+pub const M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS: &[&str] = &[
+    "local_plane",
+    "confined_resident",
+    "confined_warm",
+    "overlay_pool",
+    "full_map_crc32",
+    "inclusive_deviation_epoch",
+    "expose_confined_str",
+    "expose_for_local_scope",
+    "confined_latency_filter",
+];

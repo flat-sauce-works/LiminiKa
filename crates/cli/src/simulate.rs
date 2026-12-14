@@ -5,17 +5,19 @@
 //! Delta-Debugging (`ddmin`) counterexample minimizer for `liminika verify --simulate`
 //! (`0 std::fs`, `0 std::net`, `0 std::time`, `0 std::process`, `0` direct `Rank 0` imports).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use liminika_host::{
-    AtlasBlueprint, DecayUnitSec, DomainMapFilter, DomainRuntime, EXT_CACHE, EXT_LOCAL_STATE,
-    HostTelemetrySource, NoopStateStore, SimulationProbe, SpaceId, TopologyAtlas, WallClockSec,
+    AtlasBlueprint, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainRuntimeError, EXT_CACHE,
+    EXT_LOCAL_STATE, HostTelemetrySource, NoopStateStore, SimulationProbe, SpaceId, TopologyAtlas,
+    WallClockSec,
 };
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
-    IntegrityPolicy, LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError, SpecCompileError,
-    VerifiedPackage, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
-    verify_lmnkp_bytes,
+    ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, IntegrityPolicy,
+    LMNKP_ENTRY_MANIFEST, LMNKP_ENTRY_SOURCE, LmnkPackageError, SpecCompileError, VerifiedPackage,
+    compile_spec_to_blueprint, default_host_bounds, default_host_residual, verify_lmnkp_bytes,
 };
 
 /// Default number of bounded simulation events executed by `liminika verify --simulate`.
@@ -310,6 +312,12 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
         };
     }
 
+    let allowed_resources: BTreeSet<String> = verified
+        .document
+        .resources
+        .iter()
+        .map(|r| format!("resources/{}.bin", r.name))
+        .collect();
     let local_ext = format!(".{EXT_LOCAL_STATE}");
     let cache_ext = format!(".{EXT_CACHE}");
     for entry in entries {
@@ -323,6 +331,24 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
                 checked_entries,
                 violation: Some(format!(
                     "disallowed local/cache/overlay archive entry '{}'",
+                    entry.name
+                )),
+            };
+        }
+        let is_whitelisted_entry = matches!(
+            entry.name.as_str(),
+            LMNKP_ENTRY_MANIFEST
+                | LMNKP_ENTRY_SOURCE
+                | ARCHIVE_ENTRY_SHA256
+                | ARCHIVE_ENTRY_BLAKE3
+                | ARCHIVE_ENTRY_SIGNATURE
+        ) || allowed_resources.contains(&entry.name);
+        if !is_whitelisted_entry {
+            return PublicSealReport {
+                passed: false,
+                checked_entries,
+                violation: Some(format!(
+                    "unexpected non-whitelisted archive entry '{}'",
                     entry.name
                 )),
             };
@@ -359,12 +385,17 @@ pub fn verify_lmnkp_public_seal(verified: &VerifiedPackage) -> PublicSealReport 
             }
             if entry.name == LMNKP_ENTRY_MANIFEST {
                 let lower_text = text.to_ascii_lowercase();
-                if lower_text.contains("local_only") || lower_text.contains(".lmnkl") {
+                if lower_text.contains("local_only")
+                    || lower_text.contains(".lmnkl")
+                    || lower_text.contains("secret")
+                    || lower_text.contains("no_egress")
+                {
                     return PublicSealReport {
                         passed: false,
                         checked_entries,
                         violation: Some(
-                            "manifest.json contains disallowed local_only/.lmnkl marker".into(),
+                            "manifest.json contains disallowed local_only/.lmnkl/secret marker"
+                                .into(),
                         ),
                     };
                 }
@@ -392,21 +423,28 @@ pub fn verify_lmnkp_public_seal_bytes(
 }
 
 fn find_host_path_fragment(text: &str) -> Option<&'static str> {
-    const LITERAL_FRAGMENTS: &[&str] = &[
-        "/Users/",
+    const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
+        "/users/",
         "/home/",
+        "/etc/",
+        "/var/",
+        "/tmp/",
+        "/root/",
+        "/opt/",
+        "~/",
         "\\\\?\\",
         "\\\\.\\",
         "file:///",
-        "C:\\Users\\",
-        "C:/Users/",
+        "c:\\users\\",
+        "c:/users/",
     ];
-    for &frag in LITERAL_FRAGMENTS {
-        if text.contains(frag) {
+    let lower = text.to_ascii_lowercase();
+    for &frag in LITERAL_LOWER_FRAGMENTS {
+        if lower.contains(frag) {
             return Some(frag);
         }
     }
-    let bytes = text.as_bytes();
+    let bytes = lower.as_bytes();
     for idx in 0..bytes.len().saturating_sub(2) {
         let drive = bytes[idx];
         let colon = bytes[idx + 1];
@@ -417,6 +455,17 @@ fn find_host_path_fragment(text: &str) -> Option<&'static str> {
             if !preceded_by_ident {
                 return Some("<drive>:/");
             }
+        }
+        // Detect UNC network paths (`\\server\share` or `//server/share`, excluding `scheme://`).
+        if (bytes[idx] == b'\\'
+            && bytes[idx + 1] == b'\\'
+            && bytes[idx + 2].is_ascii_alphanumeric())
+            || (bytes[idx] == b'/'
+                && bytes[idx + 1] == b'/'
+                && bytes[idx + 2].is_ascii_alphanumeric()
+                && (idx == 0 || bytes[idx - 1] != b':'))
+        {
+            return Some("<unc>://");
         }
     }
     None
@@ -645,15 +694,36 @@ fn evaluate_events_on_blueprint(bp: &AtlasBlueprint, events: &[SimEvent]) -> Tra
                     now_unix_sec: ts,
                 };
                 let before_pub = capture_public_digest(&world_secret_probe);
-                let probe_rep = match world_secret_probe.step_probe(&probe, &telemetry) {
-                    Ok(r) => r,
-                    Err(err) => {
+                secret_egress_probes += 1;
+                match world_secret_probe.step_probe(&probe, &telemetry) {
+                    Err(DomainRuntimeError::ConfidentialInputInPortableSpace(rejected_sid))
+                        if rejected_sid == sid =>
+                    {
+                        let after_pub = capture_public_digest(&world_secret_probe);
+                        if before_pub != after_pub {
+                            return TraceEvalResult {
+                                violation: Some(SimulationViolation {
+                                    kind: SimulationViolationKind::PublicViewInterference,
+                                    space_index: Some(ev.space_index),
+                                    detail: format!(
+                                        "rejected secret probe on portable S{} altered PublicOnly DomainWholeView",
+                                        ev.space_index
+                                    ),
+                                }),
+                                secret_egress_probes,
+                                secret_egress_blocked,
+                                overlay_probes_passed,
+                            };
+                        }
+                        secret_egress_blocked += 1;
+                    }
+                    Ok(_) => {
                         return TraceEvalResult {
                             violation: Some(SimulationViolation {
-                                kind: SimulationViolationKind::RuntimeError,
+                                kind: SimulationViolationKind::SecretEgressAuthorized,
                                 space_index: Some(ev.space_index),
                                 detail: format!(
-                                    "secret egress probe on S{} failed: {err}",
+                                    "portable space S{} accepted confidential probe instead of failing closed",
                                     ev.space_index
                                 ),
                             }),
@@ -662,55 +732,22 @@ fn evaluate_events_on_blueprint(bp: &AtlasBlueprint, events: &[SimEvent]) -> Tra
                             overlay_probes_passed,
                         };
                     }
-                };
-                if probe_rep.faulted {
-                    return TraceEvalResult {
-                        violation: Some(SimulationViolation {
-                            kind: SimulationViolationKind::KernelFault,
-                            space_index: Some(ev.space_index),
-                            detail: format!(
-                                "space S{} raised PULSE_FLAG_FAULT on secret_egress_probe step",
-                                ev.space_index
-                            ),
-                        }),
-                        secret_egress_probes,
-                        secret_egress_blocked,
-                        overlay_probes_passed,
-                    };
+                    Err(err) => {
+                        return TraceEvalResult {
+                            violation: Some(SimulationViolation {
+                                kind: SimulationViolationKind::RuntimeError,
+                                space_index: Some(ev.space_index),
+                                detail: format!(
+                                    "secret egress probe on S{} failed with unexpected error: {err}",
+                                    ev.space_index
+                                ),
+                            }),
+                            secret_egress_probes,
+                            secret_egress_blocked,
+                            overlay_probes_passed,
+                        };
+                    }
                 }
-                secret_egress_probes += 1;
-                if probe_rep.egress_authorized {
-                    return TraceEvalResult {
-                        violation: Some(SimulationViolation {
-                            kind: SimulationViolationKind::SecretEgressAuthorized,
-                            space_index: Some(ev.space_index),
-                            detail: format!(
-                                "egress was authorized under secret taint on portable S{}",
-                                ev.space_index
-                            ),
-                        }),
-                        secret_egress_probes,
-                        secret_egress_blocked,
-                        overlay_probes_passed,
-                    };
-                }
-                let after_pub = capture_public_digest(&world_secret_probe);
-                if before_pub != after_pub {
-                    return TraceEvalResult {
-                        violation: Some(SimulationViolation {
-                            kind: SimulationViolationKind::PublicViewInterference,
-                            space_index: Some(ev.space_index),
-                            detail: format!(
-                                "dynamic secret probe on S{} altered PublicOnly DomainWholeView",
-                                ev.space_index
-                            ),
-                        }),
-                        secret_egress_probes,
-                        secret_egress_blocked,
-                        overlay_probes_passed,
-                    };
-                }
-                secret_egress_blocked += 1;
             }
             kind => {
                 let probe = SimulationProbe {

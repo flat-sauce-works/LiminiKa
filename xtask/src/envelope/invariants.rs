@@ -585,7 +585,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "crates/store/tests/spec_and_package.rs",
-                fn_name: "real_disk_lmnkl_v2_epoch_reload_matches_ram_lru_hit_bit_exact",
+                fn_name: "real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact",
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {

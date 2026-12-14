@@ -14,15 +14,50 @@
 //!   requiring `liminika-host` under `--no-default-features`.
 
 use core::fmt;
-use core::hint::black_box;
 
 use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    restrict_blocks_egress,
+    restrict_blocks_egress, scrub_bytes_in_place,
 };
 
 /// Constant redaction marker emitted for all confined text formatting (zero length/hash leakage).
 pub const REDACTED_LABEL: &str = "[REDACTED]";
+
+/// Overwrites every allocated byte of `buf` up to `buf.capacity()` (`0 unsafe`), clears its
+/// length, and prevents dead-store elimination via `liminika_liminal::scrub_bytes_in_place`.
+///
+/// ```
+/// use liminika_llm::confinement::scrub_vec_capacity;
+///
+/// let mut v = Vec::with_capacity(32);
+/// v.extend_from_slice(b"secret-payload");
+/// scrub_vec_capacity(&mut v);
+/// assert!(v.is_empty());
+/// ```
+pub fn scrub_vec_capacity(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        scrub_bytes_in_place(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Overwrites every allocated byte of `s` up to `s.capacity()` (`0 unsafe`), clears its length,
+/// and prevents dead-store elimination via `liminika_liminal::scrub_bytes_in_place`.
+///
+/// ```
+/// use liminika_llm::confinement::scrub_string_capacity;
+///
+/// let mut s = String::with_capacity(32);
+/// s.push_str("secret-token");
+/// scrub_string_capacity(&mut s);
+/// assert!(s.is_empty());
+/// ```
+pub fn scrub_string_capacity(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    scrub_vec_capacity(&mut bytes);
+}
 
 /// Classification separating public text from confined (`local_only` / `SECRET` / `NO_EGRESS`) text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -180,6 +215,16 @@ impl fmt::Display for PublicText {
 /// log_slice(&secret);
 /// ```
 ///
+/// [`ConfinedText`] is strictly Move-only (`Clone` is intentionally omitted so confined payloads
+/// cannot be silently duplicated across heap buffers):
+///
+/// ```compile_fail,E0599
+/// use liminika_llm::confinement::ConfinedText;
+///
+/// let secret = ConfinedText::new("vault-token");
+/// let _dup = secret.clone();
+/// ```
+///
 /// Constant-output redaction hides both content and length:
 ///
 /// ```
@@ -192,14 +237,11 @@ impl fmt::Display for PublicText {
 /// assert_eq!(format!("{short}"), REDACTED_LABEL);
 /// assert_eq!(format!("{long}"), REDACTED_LABEL);
 /// ```
-#[derive(Clone)]
 pub struct ConfinedText(String);
 
 impl Drop for ConfinedText {
     fn drop(&mut self) {
-        let mut bytes = core::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        let _ = black_box(bytes.as_slice());
+        scrub_string_capacity(&mut self.0);
     }
 }
 
@@ -235,7 +277,8 @@ impl fmt::Display for ConfinedText {
 }
 
 /// Tagged text item preserving compile-time separation between [`PublicText`] and [`ConfinedText`].
-#[derive(Clone)]
+///
+/// Move-only because the [`Self::Confined`] variant holds a Move-only [`ConfinedText`].
 pub enum BoundaryTextItem {
     /// Publicly shareable text.
     Public(PublicText),

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! SQLite-style real-byte fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation, and
-//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v2 (`LocalStateStore`) and
+//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`LocalStateStore`) and
 //! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp`), plus full error-variant boundary matrices for
 //! `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`, and
 //! `PathGuardError::InvalidUtf8`.
@@ -19,9 +19,9 @@ use liminika_core::{
     SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, encode_container, required_container_len,
 };
 use liminika_host::{
-    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
-    LMNKL_SCHEMA_VERSION, PathGuardError, PersistenceMode, SpaceStateStore, StateStoreError,
-    WallClockSec, compute_topology_crc32,
+    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP,
+    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PathGuardError, PersistenceMode,
+    SpaceStateStore, StateLoadExpectation, StateStoreError, WallClockSec, compute_topology_crc32,
 };
 use liminika_kernel::{
     KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
@@ -35,7 +35,7 @@ use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LmnkPackageBuilder, LmnkPackageError,
     LmnkPackageOwned, LocalStateStore, SigningKeyPair, SpecCompileError, StateIoError,
-    VerifyingPublicKey, compile_spec_to_blueprint, compute_blake3_bytes, decode_lmnkl,
+    VerifyingPublicKey, compile_spec_to_blueprint, compute_blake3_bytes, decode_lmnkl_for_space,
     default_host_bounds, default_host_residual, digest_to_hex, encode_lmnkl, pack_lmnk_to_lmnkp,
     seal_container_sections_with_hash, validate_local_output_path, verify_container_integrity,
     verify_lmnkp,
@@ -85,10 +85,12 @@ fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
     DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
             logical_epoch_id: LogicalEpoch::new(epoch),
             last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
             decay_unit_sec: DecayUnitSec::new(60),
             topology_crc32: topo_crc,
+            space_binding_crc32: 0x1020_3040,
             last_seen_parent_epoch: LogicalEpoch::new(epoch),
             phase_window_bits: 0,
             last_pulse: pulse,
@@ -150,6 +152,11 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let topo_crc = compute_topology_crc32(&topo);
     let state = sample_dormant_state(topo_crc, 42);
 
+    let expect = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x1020_3040,
+        is_local_only: true,
+    };
     let store =
         LocalStateStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
     let rel = "state/space_a.lmnkl";
@@ -157,7 +164,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         .save_state(rel, &state)
         .expect("save healthy epoch 42");
     let loaded = store
-        .load_state(rel, topo_crc)
+        .load_state(rel, expect)
         .expect("reload healthy epoch 42")
         .expect("state present");
     assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(42));
@@ -170,7 +177,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let orphan_tmp = dir.join("state").join("space_a.lmnkl.tmp.99999");
     fs::write(&orphan_tmp, b"PARTIAL_TORN_WRITE_BYTES").expect("write orphan tmp");
     let recovered = store
-        .load_state(rel, topo_crc)
+        .load_state(rel, expect)
         .expect("healthy target must survive sibling orphan tmp")
         .expect("state present");
     assert_eq!(recovered.meta.logical_epoch_id, LogicalEpoch::new(42));
@@ -178,11 +185,11 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
 
     // Read raw sealed `.lmnkl` bytes for exhaustive byte-level fault injection.
     let valid_bytes = fs::read(&target_file).expect("read committed .lmnkl");
-    assert!(decode_lmnkl(&valid_bytes, topo_crc, &policy).is_ok());
+    assert!(decode_lmnkl_for_space(&valid_bytes, expect, &policy).is_ok());
 
     // 2. 0-byte truncation.
     assert!(matches!(
-        decode_lmnkl(&[], topo_crc, &policy),
+        decode_lmnkl_for_space(&[], expect, &policy),
         Err(StateIoError::Integrity(IntegrityError::Container(
             ContainerError::BufferTooSmall
         )))
@@ -198,7 +205,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     let mut cut = 1usize;
     while cut < valid_bytes.len() {
         assert!(
-            decode_lmnkl(&valid_bytes[..cut], topo_crc, &policy).is_err(),
+            decode_lmnkl_for_space(&valid_bytes[..cut], expect, &policy).is_err(),
             "torn-write cut at {cut}/{} must fail closed",
             valid_bytes.len()
         );
@@ -212,8 +219,8 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
         let mut flipped = valid_bytes.clone();
         flipped[off] ^= 1u8 << ((off % 8) as u8);
         assert!(
-            decode_lmnkl(&flipped, topo_crc, &policy).is_err(),
-            "1-bit bitrot at offset {off}/{} must be rejected by sealed .lmnkl v2",
+            decode_lmnkl_for_space(&flipped, expect, &policy).is_err(),
+            "1-bit bitrot at offset {off}/{} must be rejected by sealed .lmnkl v3",
             valid_bytes.len()
         );
         hits.lmnkl_bitrot_all_bytes += 1;
@@ -224,7 +231,7 @@ fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
     disk_corrupt[66] ^= 0x01; // SectionEntry::flags bit
     fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
     let err = store
-        .load_state(rel, topo_crc)
+        .load_state(rel, expect)
         .expect_err("corrupt .lmnkl on disk must fail closed");
     assert!(matches!(err, StateStoreError::VerificationFailed(_)));
 
@@ -361,17 +368,30 @@ fn store_error_boundary_matrix_covers_all_variants() {
     .unwrap();
     missing_flags_buf.truncate(n);
     assert_eq!(
-        decode_lmnkl(&missing_flags_buf, 0, &IntegrityPolicy::AllowUnsigned),
+        decode_lmnkl_for_space(
+            &missing_flags_buf,
+            StateLoadExpectation {
+                topology_crc32: 0,
+                space_binding_crc32: 0,
+                is_local_only: true,
+            },
+            &IntegrityPolicy::AllowUnsigned
+        ),
         Err(StateIoError::MissingLocalSnapshotFlags)
     );
     let topo = sample_topology();
     let topo_crc = compute_topology_crc32(&topo);
     let state = sample_dormant_state(topo_crc, 7);
+    let expect_local = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x1020_3040,
+        is_local_only: true,
+    };
     let unsigned_lmnkl = encode_lmnkl(&state, None).expect("encode unsigned lmnkl");
     assert!(matches!(
-        decode_lmnkl(
+        decode_lmnkl_for_space(
             &unsigned_lmnkl,
-            topo_crc,
+            expect_local,
             &IntegrityPolicy::RequireSignature(vk)
         ),
         Err(StateIoError::Integrity(
@@ -386,7 +406,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         IntegrityPolicy::AllowUnsigned,
     );
     let io_err_check = state_store
-        .load_state_file("dir_as_state.lmnkl", topo_crc)
+        .load_state_file_for_space("dir_as_state.lmnkl", expect_local)
         .expect_err("loading a directory as a .lmnkl state file must return StateIoError::Io");
     assert!(matches!(io_err_check, StateIoError::Io(_)));
 

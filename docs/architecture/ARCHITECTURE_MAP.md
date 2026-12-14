@@ -12,20 +12,20 @@ flowchart TD
     Lv0["Lv.0 liminika-liminal<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2305 prod LOC)"]
     Lv1["Lv.1 liminika-kernel<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 4665 prod LOC)"]
     Lv2["Lv.2 liminika-core<br/>(#![no_std], 0 unsafe, 0 float, 0 ext deps, 2654 prod LOC)"]
-    Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2166 prod LOC)"]
-    Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 9641 prod LOC)"]
-    Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 5710 prod LOC)"]
-    Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 2385 prod LOC)"]
+    Spec["Lv.3 Spec liminika-spec<br/>(std, 0 unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2171 prod LOC)"]
+    Host["Lv.3 Host liminika-host<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 10412 prod LOC)"]
+    Store["Lv.3 Store liminika-store<br/>(std, 0 unsafe, 5 audited ext deps, 5686 prod LOC)"]
+    Cli["Lv.3 CLI liminika-cli<br/>(std, 0 unsafe, 0 ext deps, 2422 prod LOC)"]
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 fs/WASM, 0 ext deps, 2494 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Official Minimal Adapters)"]
     AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1823 prod LOC)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 9119 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 9260 prod LOC)"]
   end
   subgraph Bridges["bridges/ (Environment-Dependent Runtime Bridges)"]
-    BridgeLlama["Bridge Llama liminika-bridge-llama<br/>(std, 0 unsafe, 0 ext deps, 4672 prod LOC)"]
+    BridgeLlama["Bridge Llama liminika-bridge-llama<br/>(std, 0 unsafe, 0 ext deps, 4756 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 22309 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 23368 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -65,16 +65,16 @@ flowchart TD
 | Core Runtime (`crates/`) | `Abstraction` | Lv.0 | `liminika-liminal` | `crates/liminal` | 2305 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | `Abstraction` | Lv.1 | `liminika-kernel` | `crates/kernel` | 4665 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
 | Core Runtime (`crates/`) | `Abstraction` | Lv.2 | `liminika-core` | `crates/core` | 2654 | 0 | `#![no_std]`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Core Runtime (`crates/`) | `Interpretation` | Lv.3 Spec | `liminika-spec` | `crates/spec` | 2166 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
-| Core Runtime (`crates/`) | `Interpretation` | Lv.3 Host | `liminika-host` | `crates/host` | 9641 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Core Runtime (`crates/`) | `Realization` | Lv.3 Store | `liminika-store` | `crates/store` | 5710 | 5 | `std`, `0 unsafe` |
-| Core Runtime (`crates/`) | `Realization` | Lv.3 CLI | `liminika-cli` | `crates/cli` | 2385 | 0 | `std`, `0 unsafe` |
+| Core Runtime (`crates/`) | `Interpretation` | Lv.3 Spec | `liminika-spec` | `crates/spec` | 2171 | 0 | `std`, `0 unsafe`, `0 float`, `0 std::fs`, `WASM` |
+| Core Runtime (`crates/`) | `Interpretation` | Lv.3 Host | `liminika-host` | `crates/host` | 10412 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Core Runtime (`crates/`) | `Realization` | Lv.3 Store | `liminika-store` | `crates/store` | 5686 | 5 | `std`, `0 unsafe` |
+| Core Runtime (`crates/`) | `Realization` | Lv.3 CLI | `liminika-cli` | `crates/cli` | 2422 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | `Interpretation` | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2494 | 0 | `std`, `audited FFI unsafe`, `0 float`, `0 std::fs` |
 | Official Adapter (`adapters/`) | `Abstraction` | Adapter Projection | `liminika-projection` | `adapters/projection` | 1823 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Official Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 9119 | 0 | `std`, `0 unsafe` |
-| Runtime Bridge (`bridges/`) | `Realization` | Bridge Llama | `liminika-bridge-llama` | `bridges/llama` | 4672 | 0 | `std`, `0 unsafe` |
-| Tooling | `Envelope` | Tooling | `xtask` | `xtask` | 22309 | 0 | `std`, `0 unsafe` |
-| **Total** | — | — | **12 crates** | — | **69943** | — | Unidirectional 3-tier DAG verified |
+| Official Adapter (`adapters/`) | `Interpretation` | Adapter LLM | `liminika-llm` | `adapters/llm` | 9260 | 0 | `std`, `0 unsafe` |
+| Runtime Bridge (`bridges/`) | `Realization` | Bridge Llama | `liminika-bridge-llama` | `bridges/llama` | 4756 | 0 | `std`, `0 unsafe` |
+| Tooling | `Envelope` | Tooling | `xtask` | `xtask` | 23368 | 0 | `std`, `0 unsafe` |
+| **Total** | — | — | **12 crates** | — | **72016** | — | Unidirectional 3-tier DAG verified |
 
 ## Relative Topology Ranks & Default-Deny Capability Matrix
 
