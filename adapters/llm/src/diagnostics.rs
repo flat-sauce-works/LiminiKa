@@ -35,12 +35,12 @@ pub enum DiagnosticEventCode {
     EgressBlocked = 5,
     /// External transport, parser, or runtime fault latched fail-closed.
     ExternalFaultLatched = 6,
-    /// Gray-Box downward interpretation triggered early socket abort during streaming.
-    GrayBoxEarlyAbort = 7,
-    /// Gray-Box controller triggered bounded guard-priority context repack.
-    GrayBoxRepackTriggered = 8,
-    /// Gray-Box controller reached its bounded rewind ceiling (`max_rewinds`).
-    GrayBoxRewindBudgetExhausted = 9,
+    /// Stream arbiter downward interpretation triggered early socket abort during streaming.
+    ArbiterEarlyAbort = 7,
+    /// Stream arbiter controller triggered bounded guard-priority context repack.
+    ArbiterRepackTriggered = 8,
+    /// Stream arbiter controller reached its bounded rewind ceiling (`max_rewinds`).
+    ArbiterRewindBudgetExhausted = 9,
     /// Latency pressure filter entered the hysteresis-confirmed pressured state.
     LatencyPressureElevated = 10,
     /// Latency pressure filter recovered below the exit deadband.

@@ -87,7 +87,7 @@ pub struct PublicCompletionRequest {
 }
 
 impl PublicCompletionRequest {
-    /// Constructs a public streaming completion request with conservative Gray-Box defaults.
+    /// Constructs a public streaming completion request with conservative arbiter defaults.
     #[must_use]
     pub fn new(
         endpoint: LoopbackEndpoint,

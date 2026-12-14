@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Zero-external-dependency loopback HTTP/1.1 + SSE + Gray-Box sidecar bridge for LiminiKa"
+description = "Zero-external-dependency loopback HTTP/1.1 + SSE + StreamArbiter sidecar bridge for LiminiKa"
 
 [package.metadata.liminika]
 role = "runtime_bridge"

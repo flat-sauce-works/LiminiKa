@@ -21,11 +21,14 @@ use crate::atlas::{ExecutorSlotId, SpaceId, SpaceNode};
 use crate::broker::{AxisId, AxisTelemetrySnapshot, MAX_BROKER_AXES};
 use crate::clock::HostPhysicalClock;
 use crate::domain_map::{
-    DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
+    BoundaryStrain, DomainMapFilter, MapTelemetryIndex, MapTelemetrySnapshot, TelemetryScope,
     is_pulse_public_eligible, is_space_public_eligible, render_live_domain_map_mermaid_scoped,
     render_static_domain_map_mermaid_scoped,
 };
 use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
+use crate::overlay::{
+    OverlayHandle, OverlayPool, OverlayPoolSummary, OverlaySnapshot, PromotedOverlayRecord,
+};
 use crate::pager::PageManager;
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
@@ -55,8 +58,9 @@ pub struct DomainWholeView<'a> {
     observer_index: &'a ObserverIndex,
     telemetry_index: &'a MapTelemetryIndex,
     axis_telemetry: &'a AxisTelemetrySnapshot,
+    overlay_pool: &'a OverlayPool,
     macro_epoch: LogicalEpoch,
-    physical_clock: HostPhysicalClock,
+    physical_clock: &'a HostPhysicalClock,
 }
 
 impl fmt::Debug for DomainWholeView<'_> {
@@ -78,8 +82,9 @@ pub(crate) struct WholeViewSources<'a> {
     pub(crate) observer_index: &'a ObserverIndex,
     pub(crate) telemetry_index: &'a MapTelemetryIndex,
     pub(crate) axis_telemetry: &'a AxisTelemetrySnapshot,
+    pub(crate) overlay_pool: &'a OverlayPool,
     pub(crate) macro_epoch: LogicalEpoch,
-    pub(crate) physical_clock: HostPhysicalClock,
+    pub(crate) physical_clock: &'a HostPhysicalClock,
 }
 
 impl<'a> DomainWholeView<'a> {
@@ -92,6 +97,7 @@ impl<'a> DomainWholeView<'a> {
             observer_index: src.observer_index,
             telemetry_index: src.telemetry_index,
             axis_telemetry: src.axis_telemetry,
+            overlay_pool: src.overlay_pool,
             macro_epoch: src.macro_epoch,
             physical_clock: src.physical_clock,
         }
@@ -124,7 +130,87 @@ impl<'a> DomainWholeView<'a> {
     pub const fn physical_clock(&self) -> Option<HostPhysicalClock> {
         match self.scope {
             TelemetryScope::PublicOnly => None,
-            TelemetryScope::LocalInclusive => Some(self.physical_clock),
+            TelemetryScope::LocalInclusive => Some(*self.physical_clock),
+        }
+    }
+
+    /// Returns the committed cold-path [`BoundaryStrain`] for [`Self::scope`] (`public_strain`
+    /// under [`TelemetryScope::PublicOnly`]; `local_strain` under
+    /// [`TelemetryScope::LocalInclusive`]).
+    #[inline(always)]
+    #[must_use]
+    pub const fn boundary_strain(&self) -> BoundaryStrain {
+        self.telemetry_index.live_strain(self.scope)
+    }
+
+    /// Returns the prior-epoch (`t - 1`) latched [`BoundaryStrain`] for [`Self::scope`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_boundary_strain(&self) -> BoundaryStrain {
+        self.telemetry_index.prior_strain(self.scope)
+    }
+
+    /// Returns the heartbeat-resistant 32-deviation-turn window of `id` when both `id` and its
+    /// latest pulse satisfy [`Self::scope`] (`None` for confined or dynamically confidential
+    /// spaces under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn space_deviation_window(&self, id: SpaceId) -> Option<u32> {
+        if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
+            return None;
+        }
+        Some(
+            self.observer_index
+                .effective_deviation_window(id, self.scope),
+        )
+    }
+
+    /// Returns pure-integer deviation co-activity `(popcnt(A & B), popcnt(A | B))` between `a` and
+    /// `b` when both spaces satisfy [`Self::scope`] (`None` if either is hidden/redacted).
+    #[inline]
+    #[must_use]
+    pub fn deviation_coactivity(&self, a: SpaceId, b: SpaceId) -> Option<(u32, u32)> {
+        if !self.is_space_visible(a)
+            || !self.is_space_visible(b)
+            || self.is_dynamic_pulse_public_redacted(a)
+            || self.is_dynamic_pulse_public_redacted(b)
+        {
+            return None;
+        }
+        Some(self.observer_index.deviation_coactivity(a, b, self.scope))
+    }
+
+    /// Returns bounded [`OverlayPoolSummary`] strictly under [`TelemetryScope::LocalInclusive`]
+    /// (`None` under [`TelemetryScope::PublicOnly`] for 0-bit overlay non-interference).
+    #[inline]
+    #[must_use]
+    pub fn overlay_summary(&self) -> Option<OverlayPoolSummary> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.overlay_pool.summary()),
+        }
+    }
+
+    /// Returns a read-only [`OverlaySnapshot`] for `handle` strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`] or for
+    /// stale handles).
+    #[inline]
+    #[must_use]
+    pub fn overlay_snapshot(&self, handle: OverlayHandle) -> Option<OverlaySnapshot> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => self.overlay_pool.snapshot(handle),
+        }
+    }
+
+    /// Borrows the `local_only` promoted overlay ledger strictly under
+    /// [`TelemetryScope::LocalInclusive`] (`None` under [`TelemetryScope::PublicOnly`]).
+    #[inline]
+    #[must_use]
+    pub fn promoted_overlays(&self) -> Option<&'a [PromotedOverlayRecord]> {
+        match self.scope {
+            TelemetryScope::PublicOnly => None,
+            TelemetryScope::LocalInclusive => Some(self.overlay_pool.promoted_records()),
         }
     }
 

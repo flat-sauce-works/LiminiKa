@@ -180,7 +180,7 @@ pub enum BridgeError {
     },
     /// Kernel topology or policy validation rejected fail-closed.
     InvalidTopology,
-    /// Gray-Box controller aborted fail-closed due to policy veto or latched external fault.
+    /// Stream arbiter controller aborted fail-closed due to policy veto or latched external fault.
     FailClosedAborted,
 }
 

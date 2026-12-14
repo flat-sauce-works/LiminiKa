@@ -37,7 +37,7 @@ impl ExcisionDisposition {
 /// Single declarative topological excision record (3-in-1 SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcisionRecord {
-    /// Stable short identifier (`EXC-01`..`EXC-29`).
+    /// Stable short identifier (`EXC-01`..`EXC-30`).
     pub id: &'static str,
     /// Topological coordinate (`Layer / Crate / Module or Struct@offset`).
     pub locus: &'static str,
@@ -1016,5 +1016,55 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ),
         guarding_anchor: "xtask:excisions + adapters/llm/src/math/rope.rs",
         reconstruction_trigger: "None; scaled_vector_* and LANE_NOMINAL_PASS match single-vector scaling.",
+    },
+    ExcisionRecord {
+        id: "EXC-30",
+        locus: "Realization / liminika-bridge-llama & adapters/llm / stream_arbiter vocabulary",
+        offset_or_scope: "bridges/llama/src/stream_arbiter.rs, tests/stream_arbiter_pipeline.rs, DiagnosticEventCode",
+        excised_in: "v0.9.0-dev (Closed-Loop Stream Arbiter & Dynamic Overlay)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[
+            "bridges/llama/src/gray_box.rs",
+            "bridges/llama/tests/gray_box_pipeline.rs",
+        ],
+        ident_tombstones: &[
+            "gray_box",
+            "GrayBoxPipeline",
+            "GrayBoxAction",
+            "GrayBoxConfig",
+            "GrayBoxSession",
+            "GrayBoxStepOutput",
+            "MAX_GRAY_BOX_REWINDS",
+            "default_gray_box_topology",
+            "default_gray_box_policy",
+            "run_public_gray_box_turn",
+            "GrayBoxEarlyAbort",
+            "GrayBoxRepackTriggered",
+            "GrayBoxRewindBudgetExhausted",
+        ],
+        doc_tombstones: &[
+            "gray_box",
+            "GrayBoxPipeline",
+            "GrayBoxAction",
+            "GrayBoxConfig",
+            "GrayBoxSession",
+            "MAX_GRAY_BOX_REWINDS",
+            "run_public_gray_box_turn",
+            "Gray-Box",
+            "gray-box",
+        ],
+        replacement: concat!(
+            "stream_arbiter, StreamArbiter, ArbiterAction, ArbiterConfig, ArbiterSession, ",
+            "ArbiterStepOutput, MAX_ARBITER_REWINDS, default_stream_arbiter_topology, ",
+            "default_stream_arbiter_policy, run_public_arbitrated_turn, ArbiterEarlyAbort, ",
+            "ArbiterRepackTriggered, ArbiterRewindBudgetExhausted"
+        ),
+        rationale: concat!(
+            "External inference engines remain weight-unmodified black boxes while LiminiKa runs ",
+            "a 100% deterministic white-box closed-loop stream arbiter; stream_arbiter matches ",
+            "colorless control-engineering vocabulary."
+        ),
+        guarding_anchor: "xtask:excisions + bridges/llama/tests/stream_arbiter_pipeline.rs",
+        reconstruction_trigger: "None; stream_arbiter and Arbiter* are canonical for v0.9/v1.0.",
     },
 ];

@@ -4,7 +4,7 @@
 //! Top-level architectural invariant ledger (`INVARIANT_OBLIGATIONS`) driving `xtask` anchor
 //! verification and `docs/architecture/VERIFICATION_MAP.md` generation.
 //!
-//! Tracks the 22 load-bearing system invariants (not every individual unit test), pairing each
+//! Tracks the 23 load-bearing system invariants (not every individual unit test), pairing each
 //! obligation with a one-line `failure_symptom` for rapid fault triage, typed verification anchors,
 //! execution cadence, and an explicit 6-column coverage matrix distinguishing `COVERED`, `N/A`,
 //! and `GAP` (`Lacuna`).
@@ -107,7 +107,7 @@ pub enum VerificationAnchor {
 /// One top-level architectural invariant obligation in the Static Verification Envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvariantObligation {
-    /// Stable short identifier (`INV-01`..`INV-22`).
+    /// Stable short identifier (`INV-01`..`INV-23`).
     pub id: &'static str,
     /// Stable short kebab-case ASCII slug for human readability alongside [`Self::id`].
     pub slug: &'static str,
@@ -125,7 +125,7 @@ pub struct InvariantObligation {
     pub anchors: &'static [VerificationAnchor],
 }
 
-/// Top-level invariant obligation ledger (`22` obligations).
+/// Top-level invariant obligation ledger (`23` obligations).
 pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-01",
@@ -1104,11 +1104,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-22",
         slug: "sidecar-ood-and-fault-resilience",
-        title: "Sidecar OOD Rejection, HTTP/SSE/JSON Fault Injection & 3-Stage Gray-Box Control",
+        title: "Sidecar OOD Rejection, HTTP/SSE/JSON Fault Injection & 3-Stage Stream Arbiter Control",
         scope: "Adapters + Bridge Llama + Fuzz",
         failure_symptom: concat!(
             "OOD query bleeds across null floor, malformed HTTP/SSE/JSON panics or accepts ",
-            "truncated stream/redirect, or Gray-Box bypasses Lv.1 arbitration / guard repack."
+            "truncated stream/redirect, or StreamArbiter bypasses Lv.1 arbitration / guard repack."
         ),
         cadence: ExecutionCadence::CiAndFuzz,
         coverage: CoverageMatrix {
@@ -1131,13 +1131,13 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/gray_box_pipeline.rs",
-                fn_name: "three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts",
+                file: "bridges/llama/tests/stream_arbiter_pipeline.rs",
+                fn_name: "three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/gray_box_pipeline.rs",
-                fn_name: "core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_action",
+                file: "bridges/llama/tests/stream_arbiter_pipeline.rs",
+                fn_name: "core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_action",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1147,6 +1147,65 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::FuzzTarget {
                 file: "fuzz/fuzz_targets/bridge_llama_parser.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "rust-check-matrix",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-23",
+        slug: "ephemeral-overlay-confinement",
+        title: "Ephemeral Overlay Confinement, Two-Plane BoundaryStrain & Heartbeat-Resistant Deviation Window",
+        scope: "Lv.3 Host + Store",
+        failure_symptom: concat!(
+            "Unpromoted EphemeralOverlay leaks into PublicOnly DomainWholeView / public_macro_epoch / ",
+            "TopologyAtlas hashes / .lmnkp, stale generational OverlayHandle aliases a reused slot, ",
+            "delete_state leaves residue, or promotion bypasses Clearance<Commit>."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::Covered,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/ephemeral_overlay.rs",
+                fn_name: "deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/ephemeral_overlay.rs",
+                fn_name: "boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/ephemeral_overlay.rs",
+                fn_name: "ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/ephemeral_overlay.rs",
+                fn_name: "ephemeral_overlay_paged_vs_unpaged_deterministic_parity",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/whole_view_dst.rs",
+                fn_name: "dst_non_interference_check",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/overlay_package_isolation.rs",
+                fn_name: "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package",
+                allow_ignored: false,
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "boundary_coverage",
+                file: "xtask/src/gates/boundary_coverage.rs",
             },
             VerificationAnchor::CiJob {
                 job_id: "rust-check-matrix",

@@ -21,10 +21,10 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_bridge_llama::{
-    BridgeError, GrayBoxConfig, GrayBoxPipeline, GrayBoxSession, HttpError, InferenceDialect,
-    JsonError, LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint,
-    LoopbackTransportConfig, PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport,
-    default_gray_box_policy, default_gray_box_topology, latency_sample_to_axis_reading,
+    ArbiterConfig, ArbiterSession, BridgeError, HttpError, InferenceDialect, JsonError,
+    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
+    PublicCompletionRequest, SidecarClientConfig, StreamArbiter, TcpLoopbackTransport,
+    default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
     telemetry_scope_to_pack_scope, tighten_budget_with_axis_telemetry,
 };
 use liminika_host::{
@@ -366,7 +366,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
     // Hit-Count Guard counters proving every single defense checkpoint actually fired.
     let mut confined_rejected_from_index = 0usize;
     let mut confined_excluded_from_pack = 0usize;
-    let mut gray_box_rewinds = 0usize;
+    let mut arbiter_rewinds = 0usize;
     let mut triad_veto_hits = 0usize;
     let mut socket_fault_hits = 0usize;
     let mut json_error_hits = 0usize;
@@ -565,12 +565,12 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             let _ = rx.recv().expect("confined erase 3");
             kv_taint_latch_hits += 1;
 
-            // (g) Gray-Box public runner rejects confined_source_active pipeline fail-closed.
-            let mut bad_pipe = GrayBoxPipeline::new(
-                default_gray_box_topology().expect("topo"),
-                default_gray_box_policy(),
-                GrayBoxSession {
-                    config: GrayBoxConfig::conservative(),
+            // (g) Stream-arbiter public runner rejects confined_source_active arbiter fail-closed.
+            let mut bad_arbiter = StreamArbiter::new(
+                default_stream_arbiter_topology().expect("topo"),
+                default_stream_arbiter_policy(),
+                ArbiterSession {
+                    config: ArbiterConfig::conservative(),
                     base_budget: BudgetHint::nominal(240, 240, 64),
                     scope: PackScope::PublicOnly,
                     anchor_locality_sig: 0,
@@ -585,10 +585,10 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
                 PublicText::new("ping"),
             );
             assert_eq!(
-                client.run_public_gray_box_turn(
+                client.run_public_arbitrated_turn(
                     &dummy_pub,
                     &[],
-                    &mut bad_pipe,
+                    &mut bad_arbiter,
                     word_tokens,
                     &mut sink
                 ),
@@ -670,11 +670,11 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
         );
         pub_req.packed_context = Some(packed_ctx.clone());
 
-        let mut pipeline = GrayBoxPipeline::new(
-            default_gray_box_topology().expect("topo"),
-            default_gray_box_policy(),
-            GrayBoxSession {
-                config: GrayBoxConfig::conservative(),
+        let mut arbiter = StreamArbiter::new(
+            default_stream_arbiter_topology().expect("topo"),
+            default_stream_arbiter_policy(),
+            ArbiterSession {
+                config: ArbiterConfig::conservative(),
                 base_budget: base_hint,
                 scope: pack_scope,
                 anchor_locality_sig: pub_step.pulse.locality_sig,
@@ -683,16 +683,16 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
             },
         );
         let gb_res = client
-            .run_public_gray_box_turn(&pub_req, &candidates, &mut pipeline, word_tokens, &mut sink)
-            .expect("public gray-box turn");
+            .run_public_arbitrated_turn(&pub_req, &candidates, &mut arbiter, word_tokens, &mut sink)
+            .expect("public arbitrated turn");
         assert_eq!(gb_res.rewinds_performed, 1);
-        gray_box_rewinds += usize::from(gb_res.rewinds_performed);
+        arbiter_rewinds += usize::from(gb_res.rewinds_performed);
 
-        // Reuse the SAME GrayBoxPipeline on a 2nd public turn -> reset_for_new_turn guarantees
+        // Reuse the SAME StreamArbiter on a 2nd public turn -> reset_for_new_turn guarantees
         // zero StreamSketcher or rewind-counter carry-over.
         let second_res = client
-            .run_public_gray_box_turn(&pub_req, &candidates, &mut pipeline, word_tokens, &mut sink)
-            .expect("second public turn on reused pipeline");
+            .run_public_arbitrated_turn(&pub_req, &candidates, &mut arbiter, word_tokens, &mut sink)
+            .expect("second public turn on reused arbiter");
         assert_eq!(second_res.rewinds_performed, 0);
 
         // Trigger a public malformed JSON error on both worlds to prove public_turn_epoch &
@@ -787,7 +787,7 @@ fn vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference() {
     // 4. Hit-Count Guard: prove all 8 red-team defense checkpoints fired > 0 times.
     assert!(confined_rejected_from_index > 0);
     assert!(confined_excluded_from_pack > 0);
-    assert!(gray_box_rewinds >= 2);
+    assert!(arbiter_rewinds >= 2);
     assert!(triad_veto_hits > 0);
     assert!(socket_fault_hits > 0);
     assert!(json_error_hits > 0);

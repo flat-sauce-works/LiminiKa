@@ -6,8 +6,8 @@
 //!   and fail-closed `cache_prompt: false` fallback on `404` / `405` or transport failure,
 //! - Bounded retries (`<= 2`) on transient `429` / `503` responses (including post-abort `503`),
 //! - Pure `LatencyPressureFilter` telemetry conversion into `BoundBank`-compatible `AxisReading`,
-//! - Bounded Gray-Box streaming control with [`crate::gray_box::GrayBoxPipeline`] and `EventSink`
-//!   integration.
+//! - Bounded closed-loop streaming control with [`crate::stream_arbiter::StreamArbiter`] and
+//!   `EventSink` integration.
 
 use core::hint::black_box;
 
@@ -22,16 +22,16 @@ use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
 
 use crate::endpoint::LoopbackEndpoint;
 use crate::error::{BridgeError, HttpError};
-use crate::gray_box::{GrayBoxAction, GrayBoxPipeline};
 use crate::host_bridge::latency_sample_to_axis_reading;
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use crate::json_stream::TokenEvent;
+use crate::stream_arbiter::{ArbiterAction, StreamArbiter};
 use crate::wire::{InferenceDialect, LoopbackConfinedRequest, PublicCompletionRequest};
 
 /// Hard ceiling on transient HTTP `429` / `503` retries per turn.
 pub const MAX_TRANSIENT_RETRIES: u8 = 2;
 
-/// Strategy used after a bounded Gray-Box early abort when regenerating the response.
+/// Strategy used after a bounded stream-arbiter early abort when regenerating the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionResumeMode {
     /// Restart generation cleanly from scratch with the guard-prioritized repacked context
@@ -80,9 +80,9 @@ pub trait StreamTransport {
 pub struct SidecarTurnResult {
     /// Final accumulated response text from the completing attempt.
     pub text: String,
-    /// Number of HTTP attempts executed (including transient retries and Gray-Box rewinds).
+    /// Number of HTTP attempts executed (including transient retries and stream-arbiter rewinds).
     pub attempts: u8,
-    /// Number of Gray-Box rewinds performed (`<= 2`).
+    /// Number of stream-arbiter rewinds performed (`<= 2`).
     pub rewinds_performed: u8,
     /// Latest normalized latency pressure sample derived from transport timings.
     pub latency_sample: LatencyPressureSample,
@@ -103,7 +103,7 @@ pub struct SidecarClientConfig {
     pub latency_config: LatencyPressureConfig,
     /// Anonymous physical axis index (`0..8`) used when exporting [`AxisReading`].
     pub latency_axis: AxisId,
-    /// Resume strategy on Gray-Box rewind (defaults to [`CompletionResumeMode::RestartFromScratch`]).
+    /// Resume strategy on arbiter rewind (defaults to [`CompletionResumeMode::RestartFromScratch`]).
     pub resume_mode: CompletionResumeMode,
     /// Space identifier stamped into client-level [`SanitizedEvent`] records.
     pub space_id_raw: u32,
@@ -126,7 +126,7 @@ impl SidecarClientConfig {
 }
 
 /// Transport-agnostic sidecar client managing KV taint latching, retries, partitioned latency
-/// telemetry, and bounded Gray-Box streaming.
+/// telemetry, and bounded closed-loop stream arbitration.
 ///
 /// Confined (`LoopbackConfinedRequest`) turns use physically partitioned epoch counters and
 /// latency-pressure filters so confined latency, retries, or faults achieve 0-bit non-interference
@@ -333,16 +333,16 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         })
     }
 
-    /// Executes a public turn under the full 3-stage [`GrayBoxPipeline`]:
-    /// if the downward interpreter emits [`GrayBoxAction::EarlyAbortAndRepack`], the active socket
+    /// Executes a public turn under the full 3-stage [`StreamArbiter`]:
+    /// if the downward interpreter emits [`ArbiterAction::EarlyAbortAndRepack`], the active socket
     /// is cut immediately (`StreamControl::AbortEarly`), candidates are repacked with
     /// `PackPriority::GuardRequired` strictly under `PackScope::PublicOnly`, and generation retries
     /// within the bounded rewind budget (`<= 2`).
-    pub fn run_public_gray_box_turn<F, S>(
+    pub fn run_public_arbitrated_turn<F, S>(
         &mut self,
         base_request: &PublicCompletionRequest,
         candidates: &[PackCandidate],
-        pipeline: &mut GrayBoxPipeline,
+        arbiter: &mut StreamArbiter,
         token_counter: F,
         sink: &mut S,
     ) -> Result<SidecarTurnResult, BridgeError>
@@ -350,12 +350,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         F: Fn(&str) -> usize,
         S: EventSink,
     {
-        if !pipeline.downward().scope().is_public_only()
-            || pipeline.upward().is_confined_source_active()
+        if !arbiter.downward().scope().is_public_only()
+            || arbiter.upward().is_confined_source_active()
         {
             return Err(BridgeError::InvalidRequest);
         }
-        pipeline.reset_for_new_turn();
+        arbiter.reset_for_new_turn();
         let mut active_req = base_request.clone();
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
@@ -381,17 +381,17 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                         if ev.is_done_marker {
                             return Ok(StreamControl::Continue);
                         }
-                        let step = pipeline.step_token(&ev, false, sink);
+                        let step = arbiter.step_token(&ev, false, sink);
                         match step.action {
-                            GrayBoxAction::Continue => {
+                            ArbiterAction::Continue => {
                                 accumulated.push_str(&ev.text);
                                 Ok(StreamControl::Continue)
                             }
-                            GrayBoxAction::EarlyAbortAndRepack(hint) => {
+                            ArbiterAction::EarlyAbortAndRepack(hint) => {
                                 pending_repack = Some(hint);
                                 Ok(StreamControl::AbortEarly)
                             }
-                            GrayBoxAction::FailClosedAbort => {
+                            ArbiterAction::FailClosedAbort => {
                                 fail_closed = true;
                                 Ok(StreamControl::AbortEarly)
                             }
@@ -432,8 +432,8 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             }
             if let Some(repack_hint) = pending_repack {
                 rewinds_performed = rewinds_performed.saturating_add(1);
-                let partial_prefix = pipeline.upward().generated_text().to_string();
-                let repacked = pipeline.repack_for_guard_recovery(
+                let partial_prefix = arbiter.upward().generated_text().to_string();
+                let repacked = arbiter.repack_for_guard_recovery(
                     repack_hint,
                     candidates,
                     &token_counter,

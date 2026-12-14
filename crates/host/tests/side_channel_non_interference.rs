@@ -558,16 +558,18 @@ fn observer_index_partitioned_tier2_blocks_confined_eviction_and_bounds_ram() {
     );
     assert_eq!(tiny.public_warm_evictions(), 0);
 
-    // 3. 4,096-space partitioned RAM footprint stays within the ~97-115 KiB budget (+512 B bitmap).
+    // 3. 4,096-space partitioned RAM footprint includes Tier-1 headers (64 KiB), macro epochs
+    //    (16 KiB), heartbeat-resistant deviation window entries (32 KiB), warm pool, and +512 B
+    //    confined bitmap.
     let big_256 = ObserverIndex::with_confined_spaces(4_096, 256, &[SpaceId(4_095)]);
     assert_eq!(big_256.public_warm_capacity(), 192);
     assert_eq!(big_256.confined_warm_capacity(), 64);
-    assert_eq!(big_256.estimated_ram_bytes(), 99_328 + 512);
+    assert_eq!(big_256.estimated_ram_bytes(), 132_096 + 512);
 
     let big_512 = ObserverIndex::with_confined_spaces(4_096, 512, &[SpaceId(4_095)]);
     assert_eq!(big_512.public_warm_capacity(), 384);
     assert_eq!(big_512.confined_warm_capacity(), 128);
-    assert_eq!(big_512.estimated_ram_bytes(), 116_736 + 512);
+    assert_eq!(big_512.estimated_ram_bytes(), 149_504 + 512);
 }
 
 #[test]

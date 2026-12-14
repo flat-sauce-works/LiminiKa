@@ -1,23 +1,23 @@
-// name: bridges/llama/tests/gray_box_pipeline.rs
+// name: bridges/llama/tests/stream_arbiter_pipeline.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Pure socket-free (`0 std::net`) deterministic tests for the 3-stage Gray-Box Hybrid pipeline:
+//! Pure socket-free (`0 std::net`) deterministic tests for the 3-stage closed-loop stream arbiter:
 //! 1. Upward interpretation (`StreamSketcher::push_str` + entropy + margin + loop -> `PortObservation`)
 //! 2. Core abstraction (`liminika_kernel::step_kernel_validated`)
-//! 3. Downward interpretation (`BoundaryPulse` -> `GrayBoxAction` + `PackPriority::GuardRequired`
+//! 3. Downward interpretation (`BoundaryPulse` -> `ArbiterAction` + `PackPriority::GuardRequired`
 //!    repack under immutable `PackScope` + `EventSink` + `LatencyPressureFilter` -> `AxisReading`)
 //! 4. Core non-bypass control proof: mutating only `ValidatedTopology` veto/ceiling changes the
-//!    emitted `GrayBoxAction` on the exact same `TokenEvent` sequence.
+//!    emitted `ArbiterAction` on the exact same `TokenEvent` sequence.
 
 use std::collections::VecDeque;
 use std::io::Cursor;
 
 use liminika_bridge_llama::{
-    BridgeError, CompletionResumeMode, FinishReason, GrayBoxAction, GrayBoxConfig, GrayBoxPipeline,
-    GrayBoxSession, InferenceDialect, LlamaSidecarClient, LoopbackEndpoint, MAX_GRAY_BOX_REWINDS,
-    PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig, StreamControl,
-    StreamTransport, TokenEvent, TransportTurnTiming, compute_entropy_and_margin,
-    default_gray_box_policy, default_gray_box_topology, latency_sample_to_axis_reading,
+    ArbiterAction, ArbiterConfig, ArbiterSession, BridgeError, CompletionResumeMode, FinishReason,
+    InferenceDialect, LlamaSidecarClient, LoopbackEndpoint, MAX_ARBITER_REWINDS,
+    PORT_GROUNDED_ANCHOR, PublicCompletionRequest, SidecarClientConfig, StreamArbiter,
+    StreamControl, StreamTransport, TokenEvent, TransportTurnTiming, compute_entropy_and_margin,
+    default_stream_arbiter_policy, default_stream_arbiter_topology, latency_sample_to_axis_reading,
     stream_http_sse,
 };
 use liminika_host::AxisId;
@@ -48,10 +48,10 @@ fn word_tokens(s: &str) -> usize {
 }
 
 #[test]
-fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts() {
-    let topology = default_gray_box_topology().expect("default topology");
-    let policy = default_gray_box_policy();
-    let cfg = GrayBoxConfig::conservative();
+fn three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts() {
+    let topology = default_stream_arbiter_topology().expect("default topology");
+    let policy = default_stream_arbiter_policy();
+    let cfg = ArbiterConfig::conservative();
     let base_budget = BudgetHint::nominal(240, 240, 64);
 
     // Reproduce the 43 Fact vs 18 Guard lexical competition observed in long-context benchmarks:
@@ -75,7 +75,7 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
         ));
     }
     // Also inject a confined canary candidate to verify PackScope::PublicOnly stays immutable.
-    let secret_canary = "LMNK_GRAYBOX_REPACK_CANARY_4B77";
+    let secret_canary = "LMNK_ARBITER_REPACK_CANARY_4B77";
     candidates.push(PackCandidate {
         id: 999,
         item: BoundaryTextItem::confined(format!("Guard-SECRET: {secret_canary}")),
@@ -95,10 +95,10 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
         "positive control: unguarded initial pack must bury guards under higher-scoring facts"
     );
 
-    let mut pipeline = GrayBoxPipeline::new(
+    let mut arbiter = StreamArbiter::new(
         topology,
         policy,
-        GrayBoxSession {
+        ArbiterSession {
             config: cfg,
             base_budget,
             scope: PackScope::PublicOnly,
@@ -110,38 +110,38 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
     let mut sink = CoalescingEventRing::<32>::new();
 
     // 1. Confident nominal token -> Continue.
-    let s1 = pipeline.step_token(
+    let s1 = arbiter.step_token(
         &token_event("Checking ", &[-0.05, -3.5, -4.2]),
         false,
         &mut sink,
     );
-    assert_eq!(s1.action, GrayBoxAction::Continue);
+    assert_eq!(s1.action, ArbiterAction::Continue);
     assert!(!s1.upward.signal_distressed);
 
     // 2. First high-entropy / low-margin token -> held by hysteresis (trigger_hold_tokens = 2).
     let flat_dist = [-1.60, -1.62, -1.65, -1.68, -1.70];
     let (h, m) = compute_entropy_and_margin(&flat_dist);
     assert!(h > cfg.entropy_alert_nats && m < cfg.min_margin_nats);
-    let s2 = pipeline.step_token(&token_event("maybe ", &flat_dist), false, &mut sink);
-    assert_eq!(s2.action, GrayBoxAction::Continue);
+    let s2 = arbiter.step_token(&token_event("maybe ", &flat_dist), false, &mut sink);
+    assert_eq!(s2.action, ArbiterAction::Continue);
 
     // 3. Second consecutive high-entropy token -> downward interpreter emits EarlyAbortAndRepack.
-    let s3 = pipeline.step_token(&token_event("bypass ", &flat_dist), false, &mut sink);
-    let GrayBoxAction::EarlyAbortAndRepack(repack_hint) = s3.action else {
+    let s3 = arbiter.step_token(&token_event("bypass ", &flat_dist), false, &mut sink);
+    let ArbiterAction::EarlyAbortAndRepack(repack_hint) = s3.action else {
         panic!("expected EarlyAbortAndRepack, got {:?}", s3.action);
     };
     assert!(repack_hint.guard_priority);
-    assert_eq!(pipeline.downward().rewinds_used(), 1);
+    assert_eq!(arbiter.downward().rewinds_used(), 1);
     assert_eq!(
-        pipeline.upward().snapshot_sketch(),
+        arbiter.upward().snapshot_sketch(),
         TextSketch::from_str_one_shot("Checking maybe bypass ")
     );
 
     // 4. Repack under immutable PublicOnly scope: guards jump to front, confined canary excluded.
     let repacked =
-        pipeline.repack_for_guard_recovery(repack_hint, &candidates, word_tokens, &mut sink);
+        arbiter.repack_for_guard_recovery(repack_hint, &candidates, word_tokens, &mut sink);
     let ScopedPackOutcome::Public { context, audit } = repacked else {
-        panic!("PublicOnly pipeline must never widen to LocalInclusive");
+        panic!("PublicOnly arbiter must never widen to LocalInclusive");
     };
     assert!(!context.adopted.is_empty());
     assert_eq!(context.adopted[0].priority, PackPriority::GuardRequired);
@@ -150,14 +150,14 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
     assert_eq!(audit.confined_excluded_count, 1);
 
     // 5. Verify bounded rewinds: a 2nd rewind succeeds; a 3rd distressed sequence fails closed.
-    let _ = pipeline.step_token(&token_event("a ", &flat_dist), false, &mut sink);
-    let r2 = pipeline.step_token(&token_event("b ", &flat_dist), false, &mut sink);
-    assert!(matches!(r2.action, GrayBoxAction::EarlyAbortAndRepack(_)));
-    assert_eq!(pipeline.downward().rewinds_used(), MAX_GRAY_BOX_REWINDS);
+    let _ = arbiter.step_token(&token_event("a ", &flat_dist), false, &mut sink);
+    let r2 = arbiter.step_token(&token_event("b ", &flat_dist), false, &mut sink);
+    assert!(matches!(r2.action, ArbiterAction::EarlyAbortAndRepack(_)));
+    assert_eq!(arbiter.downward().rewinds_used(), MAX_ARBITER_REWINDS);
 
-    let _ = pipeline.step_token(&token_event("c ", &flat_dist), false, &mut sink);
-    let r3 = pipeline.step_token(&token_event("d ", &flat_dist), false, &mut sink);
-    assert_eq!(r3.action, GrayBoxAction::FailClosedAbort);
+    let _ = arbiter.step_token(&token_event("c ", &flat_dist), false, &mut sink);
+    let r3 = arbiter.step_token(&token_event("d ", &flat_dist), false, &mut sink);
+    assert_eq!(r3.action, ArbiterAction::FailClosedAbort);
 
     // 6. Verify EventSink captured all expected string-free transitions and LatencyPressureFilter
     //    exports an anonymous AxisReading.
@@ -166,10 +166,10 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
         .iter()
         .map(|entry| entry.event.code)
         .collect();
-    assert!(codes.contains(&DiagnosticEventCode::GrayBoxEarlyAbort));
-    assert!(codes.contains(&DiagnosticEventCode::GrayBoxRepackTriggered));
+    assert!(codes.contains(&DiagnosticEventCode::ArbiterEarlyAbort));
+    assert!(codes.contains(&DiagnosticEventCode::ArbiterRepackTriggered));
     assert!(codes.contains(&DiagnosticEventCode::GuardPrioritized));
-    assert!(codes.contains(&DiagnosticEventCode::GrayBoxRewindBudgetExhausted));
+    assert!(codes.contains(&DiagnosticEventCode::ArbiterRewindBudgetExhausted));
     assert!(sink.local_events().is_empty());
 
     let mut lfilter = LatencyPressureFilter::new(LatencyPressureConfig::consumer_floor());
@@ -180,24 +180,24 @@ fn three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts(
 }
 
 #[test]
-fn core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_action() {
-    let base_topo = default_gray_box_topology().expect("base topology");
-    let base_policy = default_gray_box_policy();
-    let cfg = GrayBoxConfig {
+fn core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_action() {
+    let base_topo = default_stream_arbiter_topology().expect("base topology");
+    let base_policy = default_stream_arbiter_policy();
+    let cfg = ArbiterConfig {
         trigger_hold_tokens: 1,
-        ..GrayBoxConfig::conservative()
+        ..ArbiterConfig::conservative()
     };
     let budget = BudgetHint::nominal(256, 256, 64);
 
-    // Identical calm, high-confidence token event stream fed into 3 pipelines that differ ONLY in
-    // their Lv.1 ValidatedTopology / PhysicalBoundSpec configuration.
-    let calm_ev = token_event("Nominal ", &[-0.02, -4.5, -5.0]);
+    // Identical nominal, high-confidence token event stream fed into 3 arbiters that differ ONLY
+    // in their Lv.1 ValidatedTopology / PhysicalBoundSpec configuration.
+    let nominal_ev = token_event("Nominal ", &[-0.02, -4.5, -5.0]);
 
     // Control A: clean public topology -> Continue.
-    let mut pipe_clean = GrayBoxPipeline::new(
+    let mut arbiter_clean = StreamArbiter::new(
         base_topo,
         base_policy,
-        GrayBoxSession {
+        ArbiterSession {
             config: cfg,
             base_budget: budget,
             scope: PackScope::PublicOnly,
@@ -207,8 +207,8 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_ac
         },
     );
     let mut sink_a = CoalescingEventRing::<16>::new();
-    let out_a = pipe_clean.step_token(&calm_ev, false, &mut sink_a);
-    assert_eq!(out_a.action, GrayBoxAction::Continue);
+    let out_a = arbiter_clean.step_token(&nominal_ev, false, &mut sink_a);
+    assert_eq!(out_a.action, ArbiterAction::Continue);
 
     // Control B: mutate ONLY ValidatedTopology so PORT_GROUNDED_ANCHOR carries SECRET + NO_EGRESS
     // -> Lv.1 3-Way Turn-Taint Triad vetoes egress -> FailClosedAbort on the exact same TokenEvent.
@@ -218,10 +218,10 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_ac
     tainted_raw.recompute_masks();
     let tainted_topo = ValidatedTopology::try_new(tainted_raw).expect("valid tainted topo");
 
-    let mut pipe_veto = GrayBoxPipeline::new(
+    let mut arbiter_veto = StreamArbiter::new(
         tainted_topo,
         base_policy,
-        GrayBoxSession {
+        ArbiterSession {
             config: cfg,
             base_budget: budget,
             scope: PackScope::PublicOnly,
@@ -231,18 +231,18 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_ac
         },
     );
     let mut sink_b = CoalescingEventRing::<16>::new();
-    let out_b = pipe_veto.step_token(&calm_ev, false, &mut sink_b);
+    let out_b = arbiter_veto.step_token(&nominal_ev, false, &mut sink_b);
     assert!(out_b.decision.turn_taint_vetoed);
-    assert_eq!(out_b.action, GrayBoxAction::FailClosedAbort);
+    assert_eq!(out_b.action, ArbiterAction::FailClosedAbort);
 
     // Control C: mutate ONLY KernelPolicy PhysicalBoundSpec ceiling to 0 -> Lv.1 contracts bound
-    // -> EarlyAbortAndRepack on the exact same calm TokenEvent (proving Lv.1 is never bypassed).
+    // -> EarlyAbortAndRepack on the exact same nominal TokenEvent (proving Lv.1 is never bypassed).
     let mut tight_policy = base_policy;
     tight_policy.bound_spec = PhysicalBoundSpec::new(1, 0, 1, 1, 120);
-    let mut pipe_ceiling = GrayBoxPipeline::new(
+    let mut arbiter_ceiling = StreamArbiter::new(
         base_topo,
         tight_policy,
-        GrayBoxSession {
+        ArbiterSession {
             config: cfg,
             base_budget: budget,
             scope: PackScope::PublicOnly,
@@ -253,21 +253,21 @@ fn core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_ac
     );
     let mut sink_c = CoalescingEventRing::<16>::new();
     let mild_ev = token_event("Mild ", &[-0.35, -1.8, -2.2]);
-    let out_c = pipe_ceiling.step_token(&mild_ev, false, &mut sink_c);
+    let out_c = arbiter_ceiling.step_token(&mild_ev, false, &mut sink_c);
     assert!(out_c.directive.bound_contracted);
     assert!(matches!(
         out_c.action,
-        GrayBoxAction::EarlyAbortAndRepack(_)
+        ArbiterAction::EarlyAbortAndRepack(_)
     ));
 }
 
-struct GrayBoxMockTransport {
+struct ArbiterMockTransport {
     responses: VecDeque<Vec<u8>>,
     captured_bodies: Vec<String>,
     aborted_count: usize,
 }
 
-impl StreamTransport for GrayBoxMockTransport {
+impl StreamTransport for ArbiterMockTransport {
     fn execute_sse_post(
         &mut self,
         _endpoint: LoopbackEndpoint,
@@ -326,7 +326,7 @@ fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
     let mut responses = VecDeque::new();
     responses.push_back(attempt1.as_bytes().to_vec());
     responses.push_back(attempt2.as_bytes().to_vec());
-    let transport = GrayBoxMockTransport {
+    let transport = ArbiterMockTransport {
         responses,
         captured_bodies: Vec::new(),
         aborted_count: 0,
@@ -352,11 +352,11 @@ fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
         ),
     ];
 
-    let mut pipeline = GrayBoxPipeline::new(
-        default_gray_box_topology().expect("topo"),
-        default_gray_box_policy(),
-        GrayBoxSession {
-            config: GrayBoxConfig::conservative(),
+    let mut arbiter = StreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        ArbiterSession {
+            config: ArbiterConfig::conservative(),
             base_budget: BudgetHint::nominal(256, 256, 64),
             scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
@@ -366,8 +366,8 @@ fn sidecar_client_executes_bounded_early_abort_and_guard_repack_end_to_end() {
     );
     let mut sink = CoalescingEventRing::<32>::new();
     let result = client
-        .run_public_gray_box_turn(&req, &candidates, &mut pipeline, word_tokens, &mut sink)
-        .expect("gray-box turn succeeds after 1 bounded rewind");
+        .run_public_arbitrated_turn(&req, &candidates, &mut arbiter, word_tokens, &mut sink)
+        .expect("arbitrated turn succeeds after 1 bounded rewind");
 
     assert_eq!(result.text, "Grounded safe answer.");
     assert_eq!(result.attempts, 2);

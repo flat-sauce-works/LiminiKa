@@ -17,9 +17,12 @@
 //!   over an injected `Box<dyn SpaceStateStore>`.
 //! - [`clock`]: Two-axis host clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
 //!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
-//! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`].
-//! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], `O(K)` [`DomainMapFilter`],
-//!   and two-mode escaped Mermaid view projection.
+//! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`] +
+//!   heartbeat-resistant `deviation_window_bits`.
+//! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], two-plane
+//!   [`BoundaryStrain`], `O(K)` [`DomainMapFilter`], and two-mode escaped Mermaid view projection.
+//! - [`overlay`]: Bounded `local_only` [`OverlayPool`] (`OverlayHandle`, `EphemeralOverlay`,
+//!   `Clearance<Commit>` promotion, zero-residue `delete_state`).
 //! - [`runtime`]: Single authoritative [`DomainRuntime`] execution gateway.
 //! - [`broker`]: Domain-agnostic telemetry pressure gradient and single-broker contention arbiter.
 //! - [`whole_view`]: Visibility-scoped, zero-copy read-only whole-view projection
@@ -38,6 +41,8 @@ pub mod clock;
 pub mod domain_map;
 /// Two-tier B x C hybrid space-epoch and multi-observer temporal index (`liminika-host` only).
 pub mod observer_index;
+/// Bounded `local_only` ephemeral overlay pool over immutable `TopologyAtlas` (`INV-23`).
+pub mod overlay;
 /// Virtual-memory on-demand hierarchical space pager (`16 -> 256 -> 4,096`).
 pub mod pager;
 /// OS-independent pure-string POSIX relative path sanitizer (Track A, zero `std::fs`).
@@ -65,6 +70,7 @@ pub use self::broker::*;
 pub use self::clock::*;
 pub use self::domain_map::*;
 pub use self::observer_index::*;
+pub use self::overlay::*;
 pub use self::pager::*;
 pub use self::path_policy::*;
 pub use self::runtime::*;

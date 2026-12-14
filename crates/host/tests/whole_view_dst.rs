@@ -18,13 +18,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BrokerAction, BrokerDomain,
-    BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainId,
-    DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState, ExecutorSlotHook,
-    ExecutorSlotId, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES, MapTelemetrySnapshot,
-    NoopStateStore, OffloadTier, PageLocator, PersistenceMode, ReclaimResult, SlotHookError,
-    SlotHookErrorKind, SpaceBlueprint, SpaceId, SpaceStateStore, StateStoreError,
-    StaticTelemetrySource, TelemetryScope, WallClockSec, WarmPoolViewStats,
+    AbsenceClockMode, AtlasBlueprint, AxisId, AxisReading, BoundaryStrain, BrokerAction,
+    BrokerDomain, BrokerPolicy, BrokerRecencyView, CrossBoundaryLinkBlueprint, DecayUnitSec,
+    DomainId, DomainMapFilter, DomainRuntime, DomainStepRequest, DormantSpaceState,
+    ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES, HoldTicks, MAX_BROKER_AXES,
+    MapTelemetrySnapshot, NoopStateStore, OffloadTier, OverlaySpawnRequest, PageLocator,
+    PersistenceMode, ReclaimResult, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
+    SpaceStateStore, StateStoreError, StaticTelemetrySource, TelemetryScope, WallClockSec,
+    WarmPoolViewStats,
 };
 use liminika_kernel::{
     KernelInput, KernelMode, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
@@ -577,6 +578,14 @@ struct PublicViewDigest {
     physical_clock_present: bool,
     live_telemetry: MapTelemetrySnapshot,
     prior_telemetry: MapTelemetrySnapshot,
+    boundary_strain: BoundaryStrain,
+    prior_boundary_strain: BoundaryStrain,
+    deviation_windows: Vec<Option<u32>>,
+    deviation_coactivity_01: Option<(u32, u32)>,
+    overlay_summary_exposed: bool,
+    promoted_overlays_exposed: bool,
+    public_base_crc32: u32,
+    active_map_crc32: u32,
     warm_stats: WarmPoolViewStats,
     visible_count: usize,
     resident_count_exposed: bool,
@@ -594,11 +603,22 @@ fn capture_public_digest(rt: &DomainRuntime) -> PublicViewDigest {
         .map(|i| v.space_pulse(SpaceId(i)).copied())
         .collect();
     let step_counts = (0..5u32).map(|i| v.space_step_count(SpaceId(i))).collect();
+    let deviation_windows = (0..5u32)
+        .map(|i| v.space_deviation_window(SpaceId(i)))
+        .collect();
     PublicViewDigest {
         macro_epoch: v.effective_macro_epoch(),
         physical_clock_present: v.physical_clock().is_some(),
         live_telemetry: *v.live_telemetry(),
         prior_telemetry: *v.prior_telemetry(),
+        boundary_strain: v.boundary_strain(),
+        prior_boundary_strain: v.prior_boundary_strain(),
+        deviation_windows,
+        deviation_coactivity_01: v.deviation_coactivity(SpaceId(0), SpaceId(1)),
+        overlay_summary_exposed: v.overlay_summary().is_some(),
+        promoted_overlays_exposed: v.promoted_overlays().is_some(),
+        public_base_crc32: rt.atlas().public_base_crc32(),
+        active_map_crc32: rt.atlas().active_map_crc32(),
         warm_stats: v.warm_pool_stats(),
         visible_count: v.visible_space_count(),
         resident_count_exposed: v.resident_space_count().is_some(),
@@ -743,6 +763,16 @@ fn run_non_interference_check(
                         .expect("world B confined step");
                     confined_sec = confined_sec.saturating_add(1);
                 }
+                // Exercise local_only EphemeralOverlay spawn -> step -> decay -> delete_state
+                // strictly inside World B to prove 0-bit non-interference on World A/B PublicOnly.
+                let mut req = OverlaySpawnRequest::for_local_space(SpaceId(4), sig);
+                req.min_strain_threshold = 0;
+                req.initial_energy_q7 = 8;
+                if let Ok(ov_handle) = rt_b.spawn_ephemeral_overlay(req) {
+                    let _ = rt_b.step_ephemeral_overlay(ov_handle, &inp, &telemetry);
+                    let _ = rt_b.tick_ephemeral_overlay_decay();
+                    let _ = rt_b.delete_ephemeral_overlay_state(ov_handle);
+                }
             }
         }
         let dig_a = capture_public_digest(&rt_a);
@@ -751,6 +781,16 @@ fn run_non_interference_check(
             return Some(FailureReport {
                 kind: FailureKind::NonInterference,
                 detail: format!("op #{idx}: PublicOnly exposed physical_clock"),
+            });
+        }
+        if dig_a.overlay_summary_exposed
+            || dig_b.overlay_summary_exposed
+            || dig_a.promoted_overlays_exposed
+            || dig_b.promoted_overlays_exposed
+        {
+            return Some(FailureReport {
+                kind: FailureKind::NonInterference,
+                detail: format!("op #{idx}: PublicOnly exposed ephemeral overlay metadata"),
             });
         }
         if dig_a.resident_count_exposed || dig_b.resident_count_exposed {

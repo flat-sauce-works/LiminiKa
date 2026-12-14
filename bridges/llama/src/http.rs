@@ -12,7 +12,8 @@
 //! - Enforces hard size limits on headers (`16 KiB`), SSE lines (`64 KiB`), and total body bytes,
 //! - Decodes UTF-8 incrementally across arbitrary 1-byte or chunked split boundaries,
 //! - Requires a terminal `finish_reason` or `data: [DONE]` sentinel unless early-aborted by the
-//!   Gray-Box downward interpreter (EOF without termination returns [`HttpError::IncompleteStream`]),
+//!   stream-arbiter downward interpreter (EOF without termination returns
+//!   [`HttpError::IncompleteStream`]),
 //! - Overwrites temporary response-reading byte/text buffers with zeroes on [`Drop`] via safe Rust
 //!   (`fill(0)` + `core::hint::black_box`, `0 unsafe`) on both normal completion and early `?` error
 //!   returns. Note on compiler optimization limits: safe Rust without volatile assembly provides

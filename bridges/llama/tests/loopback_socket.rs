@@ -4,7 +4,7 @@
 //! Real loopback TCP socket tests (`127.0.0.1:0`) verifying `TcpLoopbackTransport`:
 //! - `Connection: close` enforcement and chunked multi-byte UTF-8 streaming,
 //! - Immediate `302` redirect fail-closed rejection,
-//! - Physical socket teardown on Gray-Box `EarlyAbortAndRepack`,
+//! - Physical socket teardown on stream-arbiter `EarlyAbortAndRepack`,
 //! - Post-confined `/slots/{id}?action=erase` (`200` clear vs `404` latch hold),
 //! - Cumulative turn deadline (`BridgeError::TurnDeadlineExceeded`) against slow-drip servers.
 
@@ -15,10 +15,10 @@ use std::thread;
 use std::time::Duration;
 
 use liminika_bridge_llama::{
-    BridgeError, GrayBoxConfig, GrayBoxPipeline, GrayBoxSession, HttpError, InferenceDialect,
-    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig,
-    PublicCompletionRequest, SidecarClientConfig, TcpLoopbackTransport, default_gray_box_policy,
-    default_gray_box_topology,
+    ArbiterConfig, ArbiterSession, BridgeError, HttpError, InferenceDialect, LlamaSidecarClient,
+    LoopbackConfinedRequest, LoopbackEndpoint, LoopbackTransportConfig, PublicCompletionRequest,
+    SidecarClientConfig, StreamArbiter, TcpLoopbackTransport, default_stream_arbiter_policy,
+    default_stream_arbiter_topology,
 };
 use liminika_host::AxisId;
 use liminika_llm::confinement::{ConfinedText, PackScope, PublicText};
@@ -122,7 +122,7 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
             let _ = s.flush();
         }
 
-        // 5. Gray-Box early abort attempt 1 + recovery attempt 2.
+        // 5. Stream-arbiter early abort attempt 1 + recovery attempt 2.
         if let Ok((mut s, _)) = listener.accept() {
             let req = read_http_request(&mut s);
             let _ = tx.send(req);
@@ -226,12 +226,12 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
     let req4 = rx.recv().expect("req 4");
     assert!(req4.contains("\"cache_prompt\":false"));
 
-    // 5. Real TCP Gray-Box early abort + guard repack recovery.
-    let mut pipeline = GrayBoxPipeline::new(
-        default_gray_box_topology().expect("topo"),
-        default_gray_box_policy(),
-        GrayBoxSession {
-            config: GrayBoxConfig::conservative(),
+    // 5. Real TCP stream-arbiter early abort + guard repack recovery.
+    let mut arbiter = StreamArbiter::new(
+        default_stream_arbiter_topology().expect("topo"),
+        default_stream_arbiter_policy(),
+        ArbiterSession {
+            config: ArbiterConfig::conservative(),
             base_budget: BudgetHint::nominal(256, 256, 64),
             scope: PackScope::PublicOnly,
             anchor_locality_sig: 0,
@@ -246,14 +246,14 @@ fn real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_
         PackPriority::GuardRequired,
     )];
     let r5 = client
-        .run_public_gray_box_turn(
+        .run_public_arbitrated_turn(
             &pub_req,
             &cands,
-            &mut pipeline,
+            &mut arbiter,
             |s| s.split_whitespace().count(),
             &mut sink,
         )
-        .expect("gray-box over real tcp");
+        .expect("stream arbiter over real tcp");
     assert_eq!(r5.text, "recovered-over-tcp");
     assert_eq!(r5.rewinds_performed, 1);
     let _ = rx.recv().expect("gb attempt 1");

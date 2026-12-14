@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Verification Envelope gates enforcing:
-//! 1. All 22 top-level [`INVARIANT_OBLIGATIONS`] anchors (Rust `#[test]` symbols, non-ignored
+//! 1. All 23 top-level [`INVARIANT_OBLIGATIONS`] anchors (Rust `#[test]` symbols, non-ignored
 //!    status, `xtask` gates, CI jobs, `fuzz_target!` harnesses, `CMakeLists.txt` CTests, and
 //!    local hardware E2E harnesses).
 //! 2. Workspace-wide unauthorized `#[ignore]` / `#[cfg_attr(..., ignore)]` prohibition against

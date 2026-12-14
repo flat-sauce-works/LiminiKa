@@ -53,6 +53,11 @@ use crate::domain_map::{
 };
 use crate::observer_index::{
     DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceEpochHeader,
+    is_deviation_pulse,
+};
+use crate::overlay::{
+    MAX_EPHEMERAL_OVERLAYS, OverlayError, OverlayHandle, OverlayPool, OverlaySpawnRequest,
+    OverlayStepOutcome, OverlayStepParams, PromotedOverlayRecord,
 };
 use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
@@ -176,6 +181,7 @@ pub struct DomainRuntime {
     broker: ResourceBroker,
     physical_clock: HostPhysicalClock,
     telemetry_index: MapTelemetryIndex,
+    overlay_pool: OverlayPool,
     macro_epoch: LogicalEpoch,
 }
 
@@ -227,6 +233,7 @@ impl DomainRuntime {
             .ok_or(DomainRuntimeError::InvalidBrokerPolicy)?;
         let physical_clock = HostPhysicalClock::new(origin_unix_sec);
         let telemetry_index = MapTelemetryIndex::new(space_count);
+        let overlay_pool = OverlayPool::new(MAX_EPHEMERAL_OVERLAYS);
 
         seed_all_timeless_anchors(&mut pager);
 
@@ -236,6 +243,7 @@ impl DomainRuntime {
             broker,
             physical_clock,
             telemetry_index,
+            overlay_pool,
             macro_epoch: LogicalEpoch::ZERO,
         })
     }
@@ -350,9 +358,21 @@ impl DomainRuntime {
             }
         };
 
-        // Commit turn `t` telemetry & macro clock atomically only after the entire recursive step
-        // succeeded, then latch into the prior-epoch (`t - 1`) snapshot for turn `t + 1`.
+        // Commit turn `t` telemetry, heartbeat-resistant deviation window, & macro clock
+        // atomically only after the entire recursive step succeeded, then latch into the
+        // prior-epoch (`t - 1`) snapshot for turn `t + 1`.
+        let mut public_deviating = Vec::new();
+        let mut confined_deviating = Vec::new();
         for upd in ctx.pending_telemetry {
+            if is_deviation_pulse(&upd.pulse) {
+                if upd.visibility == PulseVisibility::Public
+                    && !self.observer_index.is_confined_space(upd.space_id)
+                {
+                    public_deviating.push(upd.space_id);
+                } else {
+                    confined_deviating.push(upd.space_id);
+                }
+            }
             self.telemetry_index.record_pulse(TelemetryPulseUpdate {
                 space_id: upd.space_id,
                 subtree_root: upd.subtree_root,
@@ -364,6 +384,8 @@ impl DomainRuntime {
                 restrict_mask: upd.restrict_mask,
             });
         }
+        self.observer_index
+            .record_deviation_turn(&public_deviating, &confined_deviating);
         self.macro_epoch = turn_macro_epoch;
         self.telemetry_index.commit_epoch(self.macro_epoch);
 
@@ -411,8 +433,146 @@ impl DomainRuntime {
         self.observer_index =
             ObserverIndex::for_atlas(self.pager.atlas(), DEFAULT_WARM_POOL_CAPACITY);
         self.telemetry_index = MapTelemetryIndex::new(space_count);
+        self.overlay_pool.clear_all();
         seed_all_timeless_anchors(&mut self.pager);
         Ok(())
+    }
+
+    /// Spawns a bounded `local_only` ephemeral overlay anchored to an existing `local_only` space
+    /// when local-plane [`crate::BoundaryStrain`] meets `req.min_strain_threshold`.
+    ///
+    /// Never mutates immutable [`TopologyAtlas`], `public_plane`, `public_macro_epoch`, or backing
+    /// [`SpaceStateStore`] persistence.
+    ///
+    /// # Errors
+    /// Returns [`OverlayError`] if the anchor space is unknown, not `local_only`, local strain is
+    /// below threshold, or the bounded overlay pool is full.
+    pub fn spawn_ephemeral_overlay(
+        &mut self,
+        req: OverlaySpawnRequest,
+    ) -> Result<OverlayHandle, OverlayError> {
+        let cold = self
+            .pager
+            .cold_spec(req.anchor_space)
+            .ok_or(OverlayError::UnknownAnchorSpace(req.anchor_space))?;
+        let local_strain = self
+            .telemetry_index
+            .live_strain(TelemetryScope::LocalInclusive);
+        let prior_epoch = self
+            .telemetry_index
+            .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
+            .completed_epoch;
+        self.overlay_pool.spawn(
+            self.pager.atlas(),
+            local_strain,
+            cold.bound_specs,
+            prior_epoch,
+            req,
+        )
+    }
+
+    /// Steps one active `local_only` ephemeral overlay against its anchor's immutable
+    /// [`liminika_kernel::ValidatedTopology`] and committed prior-epoch (`t - 1`) `observes`
+    /// telemetry without touching `TopologyAtlas`, `PageManager`, `public_plane`, or disk storage.
+    ///
+    /// Automatically invokes zero-residue `delete_state` if [`liminika_kernel::EnergyTrace`]
+    /// decays to `0` on this step.
+    ///
+    /// # Errors
+    /// Returns [`OverlayError::StaleHandle`] if `handle` is stale, expired, or generation-mismatched.
+    pub fn step_ephemeral_overlay(
+        &mut self,
+        handle: OverlayHandle,
+        base_input: &KernelInput,
+        telemetry: &dyn HostTelemetrySource,
+    ) -> Result<OverlayStepOutcome, OverlayError> {
+        let anchor_space = self.overlay_pool.anchor_of(handle)?;
+        let node = *self
+            .pager
+            .atlas()
+            .node(anchor_space)
+            .ok_or(OverlayError::UnknownAnchorSpace(anchor_space))?;
+        let validated_topology = self
+            .pager
+            .atlas()
+            .validated_topology_owned(anchor_space)
+            .ok_or(OverlayError::UnknownAnchorSpace(anchor_space))?;
+        let cold = self
+            .pager
+            .cold_spec(anchor_space)
+            .ok_or(OverlayError::UnknownAnchorSpace(anchor_space))?;
+        let prior_view_obs = self
+            .telemetry_index
+            .project_topology_view_observation(anchor_space, TelemetryScope::LocalInclusive);
+        let prior_epoch = self
+            .telemetry_index
+            .prior_epoch_snapshot(TelemetryScope::LocalInclusive)
+            .completed_epoch;
+
+        self.overlay_pool.step_overlay(
+            handle,
+            OverlayStepParams {
+                topology: validated_topology.as_ref(),
+                bound_specs: cold.bound_specs,
+                residual: cold.residual,
+                domain_tag: node.domain_tag,
+                base_input,
+                telemetry,
+                prior_view_obs,
+                prior_epoch,
+            },
+        )
+    }
+
+    /// Applies one non-stalling [`liminika_kernel::EnergyTrace`] decay tick to every active
+    /// unpromoted overlay, invoking zero-residue `delete_state` on any overlay that reaches `0`
+    /// and returning the exact count expired.
+    pub fn tick_ephemeral_overlay_decay(&mut self) -> usize {
+        self.overlay_pool.decay_all()
+    }
+
+    /// Explicitly scrubs and removes all transient state for `handle`, advancing its slot
+    /// generation so subsequent accesses fail closed with [`OverlayError::StaleHandle`].
+    ///
+    /// # Errors
+    /// Returns [`OverlayError::StaleHandle`] if `handle` is already deleted, expired, or mismatched.
+    pub fn delete_ephemeral_overlay_state(
+        &mut self,
+        handle: OverlayHandle,
+    ) -> Result<(), OverlayError> {
+        self.overlay_pool.delete_state(handle)
+    }
+
+    /// Promotes an active `local_only` ephemeral overlay into the local-only promoted ledger
+    /// **only** after consuming an affine, epoch-bound `Lv.1`
+    /// [`Clearance<Commit, JunctionMatchInfo>`] free of `UNTRUSTED_IN` and `RESTRICT_EPHEMERAL`.
+    ///
+    /// Error-atomic: any failed quarantine check leaves the overlay slot untouched. On success,
+    /// the promoted record remains strictly `local_only` and the transient slot is scrubbed via
+    /// `delete_state`.
+    ///
+    /// # Errors
+    /// Returns [`OverlayError`] on stale handle, decayed overlay, or invalid/mismatched clearance.
+    pub fn promote_ephemeral_overlay(
+        &mut self,
+        handle: OverlayHandle,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
+        expected_epoch: LogicalEpoch,
+    ) -> Result<PromotedOverlayRecord, OverlayError> {
+        self.overlay_pool.promote(
+            self.pager.atlas(),
+            handle,
+            clearance,
+            expected_epoch,
+            self.macro_epoch,
+        )
+    }
+
+    /// Returns `true` if any ephemeral overlay slot currently retains live transient state in RAM.
+    #[inline]
+    #[must_use]
+    pub fn has_ephemeral_overlay_residue(&self) -> bool {
+        self.overlay_pool.has_transient_residue()
     }
 
     /// Arbitrates elastic capacity across competing domains through the owned [`ResourceBroker`]
@@ -534,8 +694,9 @@ impl DomainRuntime {
                 observer_index: &self.observer_index,
                 telemetry_index: &self.telemetry_index,
                 axis_telemetry: self.broker.telemetry_snapshot(),
+                overlay_pool: &self.overlay_pool,
                 macro_epoch: self.macro_epoch,
-                physical_clock: self.physical_clock,
+                physical_clock: &self.physical_clock,
             },
         )
     }

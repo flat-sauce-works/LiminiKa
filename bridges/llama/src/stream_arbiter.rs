@@ -1,7 +1,7 @@
-// name: bridges/llama/src/gray_box.rs
+// name: bridges/llama/src/stream_arbiter.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Model-agnostic Gray-Box Hybrid 3-stage control pipeline (`0 std::net`, `0 unsafe`, `0` ext deps).
+//! Model-agnostic 3-stage closed-loop stream arbiter (`0 std::net`, `0 unsafe`, `0` ext deps).
 //!
 //! Strictly enforces the three-role ontology (`Realization -> Interpretation -> Abstraction ->
 //! Interpretation -> Realization`):
@@ -12,7 +12,7 @@
 //!    against a pre-validated `ValidatedTopology`, `KernelPolicy`, and `KernelState`, producing
 //!    `KernelDecision` and `LlmContourDirective`.
 //! 3. **Downward interpretation ([`DownwardInterpreter`])**: translates the core `BoundaryPulse`
-//!    and `LlmContourDirective` into a bounded [`GrayBoxAction`] (`Continue`,
+//!    and `LlmContourDirective` into a bounded [`ArbiterAction`] (`Continue`,
 //!    `EarlyAbortAndRepack(BudgetHint)`, or `FailClosedAbort`), emitting string-free
 //!    `SanitizedEvent` records to `EventSink` and repacking via `Boundary Budget Packer` with
 //!    `PackPriority::GuardRequired` priority while keeping `PackScope` strictly immutable.
@@ -42,8 +42,8 @@ use liminika_llm::sketcher::{StreamSketcher, TextSketch};
 use crate::error::BridgeError;
 use crate::json_stream::TokenEvent;
 
-/// Hard upper bound on bounded Gray-Box rewinds per user turn (`<= 2`).
-pub const MAX_GRAY_BOX_REWINDS: u8 = 2;
+/// Hard upper bound on bounded stream-arbiter rewinds per user turn (`<= 2`).
+pub const MAX_ARBITER_REWINDS: u8 = 2;
 
 /// Port slot carrying live streaming token entropy/margin/loop observations.
 pub const PORT_STREAM_SIGNAL: usize = 0;
@@ -57,9 +57,9 @@ pub const PORT_GUARD_CONSTRAINT: usize = 2;
 /// Port slot representing the external response egress sink.
 pub const PORT_RESPONSE_EGRESS: usize = 3;
 
-/// Configuration governing Gray-Box upward quantization and downward hysteresis.
+/// Configuration governing stream-arbiter upward quantization and downward hysteresis.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GrayBoxConfig {
+pub struct ArbiterConfig {
     /// Shannon entropy ceiling (in nats) above which a token is classified as high-uncertainty.
     pub entropy_alert_nats: f64,
     /// Minimum Top-1 minus Top-2 logprob margin (in nats) below which ambiguity is flagged.
@@ -68,20 +68,20 @@ pub struct GrayBoxConfig {
     pub repeat_token_limit: u8,
     /// Consecutive distressed steps required before triggering `EarlyAbortAndRepack`.
     pub trigger_hold_tokens: u8,
-    /// Maximum bounded rewinds permitted per turn (hard-clamped `<= MAX_GRAY_BOX_REWINDS`).
+    /// Maximum bounded rewinds permitted per turn (hard-clamped `<= MAX_ARBITER_REWINDS`).
     pub max_rewinds: u8,
     /// Space identifier stamped into [`SanitizedEvent`] records.
     pub space_id_raw: u32,
 }
 
-impl Default for GrayBoxConfig {
+impl Default for ArbiterConfig {
     fn default() -> Self {
         Self::conservative()
     }
 }
 
-impl GrayBoxConfig {
-    /// Conservative Gray-Box defaults calibrated for local 1.5B-14B quantized sidecars.
+impl ArbiterConfig {
+    /// Conservative arbiter defaults calibrated for local 1.5B-14B quantized sidecars.
     #[inline]
     #[must_use]
     pub const fn conservative() -> Self {
@@ -90,24 +90,24 @@ impl GrayBoxConfig {
             min_margin_nats: 0.25,
             repeat_token_limit: 4,
             trigger_hold_tokens: 2,
-            max_rewinds: MAX_GRAY_BOX_REWINDS,
+            max_rewinds: MAX_ARBITER_REWINDS,
             space_id_raw: 1,
         }
     }
 
     #[inline]
     const fn effective_max_rewinds(self) -> u8 {
-        if self.max_rewinds > MAX_GRAY_BOX_REWINDS {
-            MAX_GRAY_BOX_REWINDS
+        if self.max_rewinds > MAX_ARBITER_REWINDS {
+            MAX_ARBITER_REWINDS
         } else {
             self.max_rewinds
         }
     }
 }
 
-/// Builds the default validated 4-port, 2-lane `Lv.1` Gray-Box topology enforcing 3-Way Turn-Taint
-/// egress confinement (`TAINTED_EGRESS_TRIAD`) and single-lane (`k <= 1`) routing.
-pub fn default_gray_box_topology() -> Result<ValidatedTopology, BridgeError> {
+/// Builds the default validated 4-port, 2-lane `Lv.1` stream-arbiter topology enforcing 3-Way
+/// Turn-Taint egress confinement (`TAINTED_EGRESS_TRIAD`) and single-lane (`k <= 1`) routing.
+pub fn default_stream_arbiter_topology() -> Result<ValidatedTopology, BridgeError> {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
     topo.lane_count = 2;
@@ -147,9 +147,9 @@ pub fn default_gray_box_topology() -> Result<ValidatedTopology, BridgeError> {
     ValidatedTopology::try_new(topo).map_err(|_| BridgeError::InvalidTopology)
 }
 
-/// Builds the default `Lv.1` [`KernelPolicy`] paired with [`default_gray_box_topology`].
+/// Builds the default `Lv.1` [`KernelPolicy`] paired with [`default_stream_arbiter_topology`].
 #[must_use]
-pub const fn default_gray_box_policy() -> KernelPolicy {
+pub const fn default_stream_arbiter_policy() -> KernelPolicy {
     KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(22_000, 0, 2, 16, 48),
         residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
@@ -182,7 +182,7 @@ pub struct UpwardTokenMetrics {
 /// [`StreamSketcher`] state and `Lv.0`/`Lv.1` [`KernelInput`].
 #[derive(Debug, Clone)]
 pub struct UpwardInterpreter {
-    config: GrayBoxConfig,
+    config: ArbiterConfig,
     sketcher: StreamSketcher,
     generated_text: String,
     recent_tokens: Vec<String>,
@@ -196,7 +196,7 @@ impl UpwardInterpreter {
     /// Initializes a clean upward interpreter for one generation attempt.
     #[must_use]
     pub fn new(
-        config: GrayBoxConfig,
+        config: ArbiterConfig,
         anchor_locality_sig: u32,
         confined_source_active: bool,
         requests_egress: bool,
@@ -422,7 +422,7 @@ fn scrub_string(s: &mut String) {
 
 /// Downward action emitted after `Lv.1` arbitration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrayBoxAction {
+pub enum ArbiterAction {
     /// Continue streaming tokens normally.
     Continue,
     /// Abort the active stream immediately (`Connection: close`) and repack context with
@@ -433,10 +433,10 @@ pub enum GrayBoxAction {
 }
 
 /// Stage 3: Downward interpreter converting `Lv.1` [`KernelDecision`] + [`LlmContourDirective`]
-/// into bounded [`GrayBoxAction`] while emitting string-free [`SanitizedEvent`] records.
+/// into bounded [`ArbiterAction`] while emitting string-free [`SanitizedEvent`] records.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DownwardInterpreter {
-    config: GrayBoxConfig,
+    config: ArbiterConfig,
     base_budget: BudgetHint,
     scope: PackScope,
     distress_streak: u8,
@@ -447,7 +447,7 @@ impl DownwardInterpreter {
     /// Initializes a downward interpreter bound strictly to an immutable `scope`.
     #[inline]
     #[must_use]
-    pub const fn new(config: GrayBoxConfig, base_budget: BudgetHint, scope: PackScope) -> Self {
+    pub const fn new(config: ArbiterConfig, base_budget: BudgetHint, scope: PackScope) -> Self {
         Self {
             config,
             base_budget,
@@ -471,14 +471,14 @@ impl DownwardInterpreter {
         self.rewinds_used
     }
 
-    /// Interprets one `Lv.1` [`KernelDecision`] and [`LlmContourDirective`] into a
-    /// [`GrayBoxAction`], recording sanitized transitions into `sink`.
+    /// Interprets one `Lv.1` [`KernelDecision`] and [`LlmContourDirective`] into an
+    /// [`ArbiterAction`], recording sanitized transitions into `sink`.
     pub fn interpret_decision<S: EventSink>(
         &mut self,
         decision: &KernelDecision,
         directive: &LlmContourDirective,
         sink: &mut S,
-    ) -> GrayBoxAction {
+    ) -> ArbiterAction {
         let pulse = &decision.pulse;
         let epoch = pulse.epoch_id;
 
@@ -506,7 +506,7 @@ impl DownwardInterpreter {
                     0,
                 ),
             );
-            return GrayBoxAction::FailClosedAbort;
+            return ArbiterAction::FailClosedAbort;
         }
 
         if directive.faulted || pulse.is_fault() {
@@ -522,7 +522,7 @@ impl DownwardInterpreter {
                 )
                 .with_metrics(0, u16::from(self.rewinds_used), 0),
             );
-            return GrayBoxAction::FailClosedAbort;
+            return ArbiterAction::FailClosedAbort;
         }
 
         let core_distressed = matches!(directive.lacuna, Lacuna::Exterior)
@@ -554,7 +554,7 @@ impl DownwardInterpreter {
                             directive.lacuna,
                             directive.tension_kind,
                             self.scope,
-                            DiagnosticEventCode::GrayBoxEarlyAbort,
+                            DiagnosticEventCode::ArbiterEarlyAbort,
                         )
                         .with_metrics(
                             directive.headroom_q7,
@@ -562,7 +562,7 @@ impl DownwardInterpreter {
                             0,
                         ),
                     );
-                    return GrayBoxAction::EarlyAbortAndRepack(hint);
+                    return ArbiterAction::EarlyAbortAndRepack(hint);
                 }
                 sink.record(
                     SanitizedEvent::new(
@@ -571,7 +571,7 @@ impl DownwardInterpreter {
                         directive.lacuna,
                         directive.tension_kind,
                         self.scope,
-                        DiagnosticEventCode::GrayBoxRewindBudgetExhausted,
+                        DiagnosticEventCode::ArbiterRewindBudgetExhausted,
                     )
                     .with_metrics(
                         directive.headroom_q7,
@@ -579,33 +579,33 @@ impl DownwardInterpreter {
                         0,
                     ),
                 );
-                return GrayBoxAction::FailClosedAbort;
+                return ArbiterAction::FailClosedAbort;
             }
         } else {
             self.distress_streak = 0;
         }
 
-        GrayBoxAction::Continue
+        ArbiterAction::Continue
     }
 }
 
-/// Combined outcome of one Gray-Box 3-stage pipeline step.
+/// Combined outcome of one 3-stage stream-arbiter step.
 #[derive(Debug)]
-pub struct GrayBoxStepOutput {
+pub struct ArbiterStepOutput {
     /// Upward telemetry quantized from the incoming token chunk.
     pub upward: UpwardTokenMetrics,
     /// Authoritative `Lv.1` [`KernelDecision`] emitted by [`step_kernel_validated`].
     pub decision: KernelDecision,
     /// Pure `.lmnkc`-free [`LlmContourDirective`] projected from `decision`.
     pub directive: LlmContourDirective,
-    /// Downward [`GrayBoxAction`] governing transport abort / guard repack.
-    pub action: GrayBoxAction,
+    /// Downward [`ArbiterAction`] governing transport abort / guard repack.
+    pub action: ArbiterAction,
 }
 
-/// Complete 3-stage Gray-Box pipeline (`UpwardInterpreter -> step_kernel_validated ->
+/// Complete 3-stage stream arbiter (`UpwardInterpreter -> step_kernel_validated ->
 /// DownwardInterpreter`) decoupled from network sockets (`0 std::net`).
 #[derive(Debug, Clone)]
-pub struct GrayBoxPipeline {
+pub struct StreamArbiter {
     topology: ValidatedTopology,
     policy: KernelPolicy,
     state: KernelState,
@@ -613,11 +613,11 @@ pub struct GrayBoxPipeline {
     downward: DownwardInterpreter,
 }
 
-/// Per-turn session parameters binding a [`GrayBoxPipeline`] to an immutable visibility scope.
+/// Per-turn session parameters binding a [`StreamArbiter`] to an immutable visibility scope.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GrayBoxSession {
-    /// Gray-Box quantization and hysteresis configuration.
-    pub config: GrayBoxConfig,
+pub struct ArbiterSession {
+    /// Stream-arbiter quantization and hysteresis configuration.
+    pub config: ArbiterConfig,
     /// Base context budget hints preserved across bounded repacks.
     pub base_budget: BudgetHint,
     /// Immutable visibility scope (`PublicOnly` vs `LocalInclusive`).
@@ -630,10 +630,10 @@ pub struct GrayBoxSession {
     pub requests_egress: bool,
 }
 
-impl GrayBoxPipeline {
-    /// Constructs a 3-stage Gray-Box pipeline over explicit pre-validated `Lv.1` topology & policy.
+impl StreamArbiter {
+    /// Constructs a 3-stage stream arbiter over explicit pre-validated `Lv.1` topology & policy.
     #[must_use]
-    pub fn new(topology: ValidatedTopology, policy: KernelPolicy, session: GrayBoxSession) -> Self {
+    pub fn new(topology: ValidatedTopology, policy: KernelPolicy, session: ArbiterSession) -> Self {
         Self {
             topology,
             policy,
@@ -655,7 +655,7 @@ impl GrayBoxPipeline {
         event: &TokenEvent,
         external_fault: bool,
         sink: &mut S,
-    ) -> GrayBoxStepOutput {
+    ) -> ArbiterStepOutput {
         let (upward, input) = self.upward.interpret_token(event, external_fault);
         let decision = step_kernel_validated(
             self.topology.as_ref(),
@@ -667,7 +667,7 @@ impl GrayBoxPipeline {
         let action = self
             .downward
             .interpret_decision(&decision, &directive, sink);
-        GrayBoxStepOutput {
+        ArbiterStepOutput {
             upward,
             decision,
             directive,
@@ -676,7 +676,7 @@ impl GrayBoxPipeline {
     }
 
     /// Repacks `candidates` with `PackPriority::GuardRequired` elevated strictly under the
-    /// pipeline's immutable [`PackScope`] (never widening `PublicOnly` into `LocalInclusive`).
+    /// arbiter's immutable [`PackScope`] (never widening `PublicOnly` into `LocalInclusive`).
     pub fn repack_for_guard_recovery<F, S>(
         &mut self,
         repack_hint: BudgetHint,
@@ -719,7 +719,7 @@ impl GrayBoxPipeline {
                 Lacuna::Exterior,
                 liminika_liminal::TensionKind::None,
                 self.downward.scope(),
-                DiagnosticEventCode::GrayBoxRepackTriggered,
+                DiagnosticEventCode::ArbiterRepackTriggered,
             )
             .with_metrics(
                 enforced.headroom_q7,
@@ -749,7 +749,7 @@ impl GrayBoxPipeline {
     }
 
     /// Resets per-turn streaming accumulators and downward hysteresis/rewind counters so no state
-    /// carries over across turns on a reused [`GrayBoxPipeline`].
+    /// carries over across turns on a reused [`StreamArbiter`].
     pub fn reset_for_new_turn(&mut self) {
         self.upward.reset_attempt();
         self.downward.distress_streak = 0;

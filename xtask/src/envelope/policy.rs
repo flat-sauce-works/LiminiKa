@@ -863,6 +863,10 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         enum_name: "DomainRuntimeError",
     },
     MonitoredErrorEnum {
+        file: "crates/host/src/overlay.rs",
+        enum_name: "OverlayError",
+    },
+    MonitoredErrorEnum {
         file: "crates/store/src/integrity.rs",
         enum_name: "IntegrityError",
     },

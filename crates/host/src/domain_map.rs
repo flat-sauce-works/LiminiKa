@@ -21,11 +21,13 @@
 use std::collections::BTreeSet;
 
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, LogicalEpoch, POLICY_TAG_DESTRUCTIVE,
+    AgeEpochs, BoundaryPulse, LACUNA_CODE_EXTERIOR, Lacuna, LogicalEpoch, POLICY_TAG_DESTRUCTIVE,
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PORT_OBS_FLAG_CROSS_KIND_TENSION, PORT_OBS_FLAG_CROSS_SPACE, PORT_OBS_FLAG_MACRO_SPLIT,
-    PolicyTag, PortObservation, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
-    TemporalKind, TensionKind, propagate_upward, restrict_blocks_egress,
+    PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_POLICY_VETO, PolicyTag,
+    PortObservation, Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TemporalKind,
+    TensionKind, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::atlas::{DynamicSpaceTable, SpaceId, TopologyAtlas, escape_mermaid_label};
@@ -37,6 +39,138 @@ pub const TELEMETRY_TOP_TENSION_CAP: usize = 16;
 
 /// Fixed L1-friendly capacity for depth-1 subtree telemetry summaries (`32`).
 pub const TELEMETRY_SUBTREE_SUMMARY_CAP: usize = 32;
+
+/// Saturated upper ceiling for cold-path [`BoundaryStrain::level`] (`1024`, pure integer).
+pub const BOUNDARY_STRAIN_MAX: u16 = 1_024;
+
+/// Default local-plane [`BoundaryStrain::level`] threshold gating ephemeral overlay spawn (`256`).
+pub const BOUNDARY_STRAIN_OVERLAY_THRESHOLD: u16 = 256;
+
+/// Base deterministic strain decay subtracted per consecutive nominal recovery turn (`16`).
+pub const BOUNDARY_STRAIN_NOMINAL_DECAY: u16 = 16;
+
+/// Pure-integer, visibility-partitioned cold-path boundary strain accumulator (`Copy`, `0 float`).
+///
+/// Maintained independently inside the `public_plane` (`public_strain`) and `local_plane`
+/// (`local_strain`) of [`MapTelemetryIndex`]:
+/// - **Zero-write nominal fast path**: when `level == 0` and `consecutive_deviation_turns == 0`,
+///   pure nominal turns skip mutation immediately (`0` writes).
+/// - **Bounded saturation**: repeated non-nominal deviations accumulate intensity plus a bounded
+///   continuity term and saturate deterministically at [`BOUNDARY_STRAIN_MAX`].
+/// - **Deterministic recovery**: consecutive nominal turns decay `level` smoothly back to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoundaryStrain {
+    /// Saturated accumulated strain magnitude (`0..=BOUNDARY_STRAIN_MAX`).
+    pub level: u16,
+    /// Consecutive turns containing at least one deviation pulse in this partition.
+    pub consecutive_deviation_turns: u16,
+    /// Consecutive purely nominal recovery turns while `level > 0`.
+    pub consecutive_nominal_turns: u16,
+    /// Cumulative non-nominal deviation pulses observed in this partition.
+    pub total_deviation_events: u32,
+}
+
+impl BoundaryStrain {
+    /// Returns a clean zeroed baseline [`BoundaryStrain`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            level: 0,
+            consecutive_deviation_turns: 0,
+            consecutive_nominal_turns: 0,
+            total_deviation_events: 0,
+        }
+    }
+
+    /// Returns `true` when strain is completely at nominal baseline (`level == 0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.level == 0
+    }
+
+    /// Returns `true` when accumulated strain has reached or exceeded `threshold`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn exceeds_threshold(self, threshold: u16) -> bool {
+        self.level >= threshold
+    }
+
+    /// Advances cold-path strain for one committed turn (`0` writes on nominal baseline).
+    #[inline(always)]
+    pub fn observe_turn(&mut self, turn_deviation_energy: u16, turn_deviation_count: u32) {
+        if turn_deviation_energy == 0 && turn_deviation_count == 0 {
+            if self.level == 0 && self.consecutive_deviation_turns == 0 {
+                return;
+            }
+            self.consecutive_deviation_turns = 0;
+            self.consecutive_nominal_turns = self.consecutive_nominal_turns.saturating_add(1);
+            let decay =
+                BOUNDARY_STRAIN_NOMINAL_DECAY.saturating_mul(self.consecutive_nominal_turns.min(4));
+            self.level = self.level.saturating_sub(decay);
+            if self.level == 0 {
+                self.consecutive_nominal_turns = 0;
+            }
+            return;
+        }
+
+        self.consecutive_nominal_turns = 0;
+        self.consecutive_deviation_turns = self.consecutive_deviation_turns.saturating_add(1);
+        self.total_deviation_events = self
+            .total_deviation_events
+            .saturating_add(turn_deviation_count);
+        let continuity_bonus = self
+            .consecutive_deviation_turns
+            .saturating_sub(1)
+            .min(8)
+            .saturating_mul(8);
+        let delta = turn_deviation_energy.saturating_add(continuity_bonus);
+        self.level = self.level.saturating_add(delta).min(BOUNDARY_STRAIN_MAX);
+    }
+}
+
+/// Computes pure-integer cold-path deviation energy for a single stamped [`BoundaryPulse`]
+/// (`0` for a purely nominal pulse with zero tension, alert, veto, ceiling, drift, or fault).
+#[inline(always)]
+#[must_use]
+pub const fn pulse_deviation_energy(pulse: &BoundaryPulse, macro_spread_q7: u8) -> u16 {
+    let lacuna_dev = !matches!(pulse.lacuna(), Lacuna::Interior);
+    let tension_mag = if pulse.tension_q7 >= macro_spread_q7 {
+        pulse.tension_q7
+    } else {
+        macro_spread_q7
+    };
+    let alert_flags = pulse.pulse_flags
+        & (PULSE_FLAG_EXTERIOR_ALERT
+            | PULSE_FLAG_POLICY_VETO
+            | PULSE_FLAG_BOUND_CEILING
+            | PULSE_FLAG_FAULT
+            | PULSE_FLAG_CROSS_KIND_TENSION
+            | PULSE_FLAG_CLOCK_DRIFT);
+    if !lacuna_dev && tension_mag == 0 && alert_flags == 0 {
+        return 0;
+    }
+    let mut energy = (tension_mag as u16).saturating_add(pulse.conflict_q7 as u16);
+    if (pulse.pulse_flags & PULSE_FLAG_FAULT) != 0 || matches!(pulse.lacuna(), Lacuna::Undefined) {
+        energy = energy.saturating_add(128);
+    }
+    if (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 {
+        energy = energy.saturating_add(96);
+    }
+    if (pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING) != 0 {
+        energy = energy.saturating_add(64);
+    }
+    if (pulse.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0
+        || matches!(pulse.lacuna(), Lacuna::Exterior)
+    {
+        energy = energy.saturating_add(48);
+    }
+    if (pulse.pulse_flags & (PULSE_FLAG_CROSS_KIND_TENSION | PULSE_FLAG_CLOCK_DRIFT)) != 0 {
+        energy = energy.saturating_add(32);
+    }
+    if energy == 0 { 16 } else { energy }
+}
 
 /// Read-only hazard and confinement tag subset propagated through `PORT_ROLE_TOPOLOGY_VIEW`.
 ///
@@ -333,6 +467,10 @@ impl FrozenPeakRecord {
 struct TelemetryPlane {
     live: MapTelemetrySnapshot,
     prior_epoch_latch: MapTelemetrySnapshot,
+    live_strain: BoundaryStrain,
+    prior_strain: BoundaryStrain,
+    pending_turn_strain_energy: u16,
+    pending_turn_deviation_count: u32,
     live_best_frozen: FrozenPeakRecord,
     prior_best_frozen: FrozenPeakRecord,
     live_second_frozen: FrozenPeakRecord,
@@ -346,6 +484,10 @@ impl TelemetryPlane {
         Self {
             live: MapTelemetrySnapshot::empty(),
             prior_epoch_latch: MapTelemetrySnapshot::empty(),
+            live_strain: BoundaryStrain::zeroed(),
+            prior_strain: BoundaryStrain::zeroed(),
+            pending_turn_strain_energy: 0,
+            pending_turn_deviation_count: 0,
             live_best_frozen: FrozenPeakRecord::EMPTY,
             prior_best_frozen: FrozenPeakRecord::EMPTY,
             live_second_frozen: FrozenPeakRecord::EMPTY,
@@ -358,6 +500,13 @@ impl TelemetryPlane {
     fn commit_epoch(&mut self, completed_epoch: LogicalEpoch) {
         self.live.completed_epoch = completed_epoch;
         self.prior_epoch_latch = self.live;
+        self.prior_strain = self.live_strain;
+        self.live_strain.observe_turn(
+            self.pending_turn_strain_energy,
+            self.pending_turn_deviation_count,
+        );
+        self.pending_turn_strain_energy = 0;
+        self.pending_turn_deviation_count = 0;
         self.prior_best_frozen = self.live_best_frozen;
         self.prior_second_frozen = self.live_second_frozen;
     }
@@ -381,6 +530,13 @@ impl TelemetryPlane {
         let eff_tension = pulse.tension_q7;
         let has_signal = eff_tension > 0 || eff_spread > 0;
         let tension_kind = pulse.decoded_tension_kind().unwrap_or(TensionKind::None);
+        let strain_energy = pulse_deviation_energy(pulse, eff_spread);
+        if strain_energy > 0 {
+            self.pending_turn_strain_energy = self
+                .pending_turn_strain_energy
+                .saturating_add(strain_energy);
+            self.pending_turn_deviation_count = self.pending_turn_deviation_count.saturating_add(1);
+        }
 
         let prev = self.records[idx];
         let newly_active = temporal_kind == TemporalKind::Temporal && !prev.ever_active;
@@ -830,6 +986,28 @@ impl MapTelemetryIndex {
         match scope {
             TelemetryScope::PublicOnly => &self.public_plane.prior_epoch_latch,
             TelemetryScope::LocalInclusive => &self.local_plane.prior_epoch_latch,
+        }
+    }
+
+    /// Returns the committed cold-path [`BoundaryStrain`] accumulator for `scope`
+    /// (`public_strain` under [`TelemetryScope::PublicOnly`]; `local_strain` under
+    /// [`TelemetryScope::LocalInclusive`]).
+    #[inline(always)]
+    #[must_use]
+    pub const fn live_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_plane.live_strain,
+            TelemetryScope::LocalInclusive => self.local_plane.live_strain,
+        }
+    }
+
+    /// Returns the prior-epoch (`t - 1`) latched [`BoundaryStrain`] for `scope`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn prior_strain(&self, scope: TelemetryScope) -> BoundaryStrain {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_plane.prior_strain,
+            TelemetryScope::LocalInclusive => self.local_plane.prior_strain,
         }
     }
 

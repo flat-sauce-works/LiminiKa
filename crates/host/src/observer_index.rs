@@ -34,10 +34,14 @@
 
 use std::mem::{align_of, size_of};
 
-use liminika_liminal::LogicalEpoch;
+use liminika_liminal::{
+    BoundaryPulse, Lacuna, LogicalEpoch, PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT,
+    PULSE_FLAG_CROSS_KIND_TENSION, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
+    PULSE_FLAG_POLICY_VETO, TENSION_KIND_NONE,
+};
 
 use crate::atlas::{SpaceId, TopologyAtlas};
-use crate::domain_map::is_space_public_eligible;
+use crate::domain_map::{TelemetryScope, is_space_public_eligible};
 
 /// Maximum number of independent observer channels tracked per space (`16`, bit width of `u16`).
 pub const MAX_OBSERVER_CHANNELS: usize = 16;
@@ -88,6 +92,50 @@ impl ObserverChannel {
 
 /// Width of the discrete parent-turn phase activity window (`32` parent cut turns).
 pub const PHASE_WINDOW_BITS: u32 = 32;
+
+/// Width of the heartbeat-resistant deviation co-activity window (`32` deviation turns).
+pub const DEVIATION_WINDOW_BITS: u32 = 32;
+
+/// Returns `true` when `pulse` carries a non-nominal boundary deviation
+/// (`Lacuna != Interior`, active `TensionKind` / `tension_q7 > 0`, policy veto, bound ceiling,
+/// cross-kind tension, clock drift, exterior alert, or fault).
+///
+/// Pure nominal heartbeats (`Lacuna::Interior`, `TensionKind::None`, zero alert/veto/ceiling
+/// flags) return `false` so [`ObserverIndex::record_deviation_turn`] never shifts out prior
+/// deviation history during routine idle heartbeats.
+#[inline(always)]
+#[must_use]
+pub const fn is_deviation_pulse(pulse: &BoundaryPulse) -> bool {
+    let lacuna_dev = !matches!(pulse.lacuna(), Lacuna::Interior);
+    let tension_dev = pulse.tension_kind != TENSION_KIND_NONE || pulse.tension_q7 > 0;
+    let flag_dev = (pulse.pulse_flags
+        & (PULSE_FLAG_EXTERIOR_ALERT
+            | PULSE_FLAG_POLICY_VETO
+            | PULSE_FLAG_BOUND_CEILING
+            | PULSE_FLAG_FAULT
+            | PULSE_FLAG_CROSS_KIND_TENSION
+            | PULSE_FLAG_CLOCK_DRIFT))
+        != 0;
+    lacuna_dev || tension_dev || flag_dev
+}
+
+/// Compact `8 B` per-space heartbeat-resistant deviation window entry (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DeviationWindowEntry {
+    window_bits: u32,
+    last_seen_deviation_epoch: LogicalEpoch,
+}
+
+impl DeviationWindowEntry {
+    #[inline(always)]
+    const fn empty() -> Self {
+        Self {
+            window_bits: 0,
+            last_seen_deviation_epoch: LogicalEpoch::ZERO,
+        }
+    }
+}
 
 /// Tier 1 L1-friendly dense per-space epoch header (`16 B`, `#[repr(C)]`, zero implicit
 /// padding).
@@ -182,12 +230,15 @@ impl WarmObserverSlot {
 pub struct ObserverIndex {
     headers: Box<[SpaceEpochHeader]>,
     last_active_macro_epochs: Box<[LogicalEpoch]>,
+    deviation_entries: Box<[DeviationWindowEntry]>,
     confined_bitmap: Box<[u64]>,
     warm_pool: Box<[WarmObserverSlot]>,
     owner_space_id: Box<[u32]>,
     public_warm_cap: usize,
     public_warm_evictions: u64,
     confined_warm_evictions: u64,
+    public_deviation_epoch: LogicalEpoch,
+    local_deviation_epoch: LogicalEpoch,
 }
 
 impl ObserverIndex {
@@ -234,12 +285,15 @@ impl ObserverIndex {
         Self {
             headers: vec![SpaceEpochHeader::empty(); space_count].into_boxed_slice(),
             last_active_macro_epochs: vec![LogicalEpoch::ZERO; space_count].into_boxed_slice(),
+            deviation_entries: vec![DeviationWindowEntry::empty(); space_count].into_boxed_slice(),
             confined_bitmap,
             warm_pool: vec![WarmObserverSlot::zeroed(); cap].into_boxed_slice(),
             owner_space_id: vec![OWNER_SPACE_NONE; cap].into_boxed_slice(),
             public_warm_cap,
             public_warm_evictions: 0,
             confined_warm_evictions: 0,
+            public_deviation_epoch: LogicalEpoch::ZERO,
+            local_deviation_epoch: LogicalEpoch::ZERO,
         }
     }
 
@@ -365,16 +419,125 @@ impl ObserverIndex {
     }
 
     /// Returns the exact resident byte footprint of Tier 1 epoch headers, parallel global
-    /// macro-activity epochs, optional confined space bitmap, Tier 2 warm pool, and reverse
-    /// ownership index (`99,328 B` unpartitioned / `99,840 B` partitioned at `4,096` spaces and
-    /// `256` slots; `116,736 B` / `117,248 B` at `512` slots).
+    /// macro-activity epochs, heartbeat-resistant deviation window entries (`8 B` / space),
+    /// optional confined space bitmap, Tier 2 warm pool, and reverse ownership index
+    /// (`119,552 B` partitioned at `4,096` spaces and `64` slots; `132,096 B` unpartitioned at
+    /// `256` slots; `149,504 B` at `512` slots).
     #[must_use]
     pub fn estimated_ram_bytes(&self) -> usize {
         size_of_val(self.headers.as_ref())
             + size_of_val(self.last_active_macro_epochs.as_ref())
+            + size_of_val(self.deviation_entries.as_ref())
             + size_of_val(self.confined_bitmap.as_ref())
             + size_of_val(self.warm_pool.as_ref())
             + size_of_val(self.owner_space_id.as_ref())
+    }
+
+    /// Returns the committed public-only deviation epoch (advances strictly on turns containing at
+    /// least one public-eligible deviation pulse; invariant under nominal heartbeats and confined
+    /// activity).
+    #[inline(always)]
+    #[must_use]
+    pub const fn public_deviation_epoch(&self) -> LogicalEpoch {
+        self.public_deviation_epoch
+    }
+
+    /// Returns the committed local-inclusive deviation epoch (advances strictly on turns
+    /// containing at least one public or confined deviation pulse; invariant under nominal
+    /// heartbeats).
+    #[inline(always)]
+    #[must_use]
+    pub const fn local_deviation_epoch(&self) -> LogicalEpoch {
+        self.local_deviation_epoch
+    }
+
+    /// Records one committed turn's deviating spaces with strict visibility partitioning:
+    /// - Pure nominal heartbeats (`public_deviating.is_empty() && confined_deviating.is_empty()`)
+    ///   perform zero clock advances and zero bit shifts (`O(1)` no-op).
+    /// - Public-eligible deviations advance `public_deviation_epoch` by `+1` and shift/set bit `0`
+    ///   only on public spaces.
+    /// - Confined deviations advance `local_deviation_epoch` by `+1` and shift/set bit `0` only on
+    ///   statically confined spaces (`is_confined_space`), guaranteeing 0-bit non-interference on
+    ///   every public space's `deviation_window_bits` and `public_deviation_epoch`.
+    pub fn record_deviation_turn(
+        &mut self,
+        public_deviating: &[SpaceId],
+        confined_deviating: &[SpaceId],
+    ) {
+        if public_deviating.is_empty() && confined_deviating.is_empty() {
+            return;
+        }
+        if !public_deviating.is_empty() {
+            self.public_deviation_epoch = self.public_deviation_epoch.next();
+            let pub_ep = self.public_deviation_epoch;
+            for &sid in public_deviating {
+                if !self.is_confined_space(sid) {
+                    record_deviation_entry(&mut self.deviation_entries, sid, pub_ep);
+                }
+            }
+        }
+        self.local_deviation_epoch = self.local_deviation_epoch.next();
+        let loc_ep = self.local_deviation_epoch;
+        for &sid in confined_deviating {
+            if self.is_confined_space(sid) {
+                record_deviation_entry(&mut self.deviation_entries, sid, loc_ep);
+            }
+        }
+    }
+
+    /// Returns the stored raw 32-bit `deviation_window_bits` of `space_id` (`0` if out of range).
+    #[inline(always)]
+    #[must_use]
+    pub fn deviation_window_bits(&self, space_id: SpaceId) -> u32 {
+        self.deviation_entries
+            .get(space_id.index())
+            .map_or(0, |e| e.window_bits)
+    }
+
+    /// Computes the live heartbeat-resistant 32-deviation-turn window of `space_id` under `scope`
+    /// without mutating dormant entries (`O(1)` lazy shift).
+    ///
+    /// Under [`TelemetryScope::PublicOnly`], statically confined spaces always return `0` and
+    /// public spaces shift strictly against [`Self::public_deviation_epoch`].
+    #[inline(always)]
+    #[must_use]
+    pub fn effective_deviation_window(&self, space_id: SpaceId, scope: TelemetryScope) -> u32 {
+        let confined = self.is_confined_space(space_id);
+        if scope == TelemetryScope::PublicOnly && confined {
+            return 0;
+        }
+        let Some(&entry) = self.deviation_entries.get(space_id.index()) else {
+            return 0;
+        };
+        if entry.window_bits == 0 || entry.last_seen_deviation_epoch == LogicalEpoch::ZERO {
+            return 0;
+        }
+        let ref_epoch = if confined {
+            self.local_deviation_epoch
+        } else {
+            self.public_deviation_epoch
+        };
+        let delta = ref_epoch.elapsed_since(entry.last_seen_deviation_epoch);
+        if delta >= DEVIATION_WINDOW_BITS {
+            0
+        } else {
+            entry.window_bits << delta
+        }
+    }
+
+    /// Pure-integer two-axis deviation co-activity between `a` and `b` under `scope`, returning
+    /// `(popcnt(A & B), popcnt(A | B))` without mutating any entries.
+    #[inline(always)]
+    #[must_use]
+    pub fn deviation_coactivity(
+        &self,
+        a: SpaceId,
+        b: SpaceId,
+        scope: TelemetryScope,
+    ) -> (u32, u32) {
+        let wa = self.effective_deviation_window(a, scope);
+        let wb = self.effective_deviation_window(b, scope);
+        ((wa & wb).count_ones(), (wa | wb).count_ones())
     }
 
     /// Borrows the Tier 1 dense epoch header for `space_id`.
@@ -775,6 +938,29 @@ const fn compute_public_warm_cap(total_cap: usize, has_confined: bool) -> usize 
 }
 
 #[inline(always)]
+fn record_deviation_entry(
+    entries: &mut [DeviationWindowEntry],
+    space_id: SpaceId,
+    dev_epoch: LogicalEpoch,
+) {
+    let Some(entry) = entries.get_mut(space_id.index()) else {
+        return;
+    };
+    if entry.last_seen_deviation_epoch == LogicalEpoch::ZERO {
+        entry.window_bits = 1;
+        entry.last_seen_deviation_epoch = dev_epoch;
+        return;
+    }
+    let delta = dev_epoch.elapsed_since(entry.last_seen_deviation_epoch);
+    entry.window_bits = if delta >= DEVIATION_WINDOW_BITS {
+        1
+    } else {
+        (entry.window_bits << delta) | 1
+    };
+    entry.last_seen_deviation_epoch = max_epoch(entry.last_seen_deviation_epoch, dev_epoch);
+}
+
+#[inline(always)]
 const fn max_epoch(a: LogicalEpoch, b: LogicalEpoch) -> LogicalEpoch {
     if a.raw() >= b.raw() { a } else { b }
 }
@@ -782,6 +968,8 @@ const fn max_epoch(a: LogicalEpoch, b: LogicalEpoch) -> LogicalEpoch {
 const _: () = {
     assert!(size_of::<SpaceEpochHeader>() == 16);
     assert!(align_of::<SpaceEpochHeader>() == 4);
+    assert!(size_of::<DeviationWindowEntry>() == 8);
+    assert!(align_of::<DeviationWindowEntry>() == 4);
     assert!(size_of::<WarmObserverSlot>() == 64);
     assert!(align_of::<WarmObserverSlot>() == 64);
 };
@@ -799,16 +987,16 @@ mod tests {
         let idx_256 = ObserverIndex::new(4_096, 256);
         assert_eq!(
             idx_256.estimated_ram_bytes(),
-            4_096 * 16 + 4_096 * 4 + 256 * 64 + 256 * 4
+            4_096 * 16 + 4_096 * 4 + 4_096 * 8 + 256 * 64 + 256 * 4
         );
-        assert_eq!(idx_256.estimated_ram_bytes(), 99_328);
+        assert_eq!(idx_256.estimated_ram_bytes(), 132_096);
 
         let idx_512 = ObserverIndex::new(4_096, 512);
         assert_eq!(
             idx_512.estimated_ram_bytes(),
-            4_096 * 16 + 4_096 * 4 + 512 * 64 + 512 * 4
+            4_096 * 16 + 4_096 * 4 + 4_096 * 8 + 512 * 64 + 512 * 4
         );
-        assert_eq!(idx_512.estimated_ram_bytes(), 116_736);
+        assert_eq!(idx_512.estimated_ram_bytes(), 149_504);
     }
 
     #[test]
