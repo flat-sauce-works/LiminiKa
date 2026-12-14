@@ -20,8 +20,8 @@ use candle_core::{DType, Device, Result as CResult, Tensor};
 use liminika_core::ScaledVector64;
 use liminika_llm::{
     BakeConfig, PrebakeArtifact, PrebakeFingerprint, RopeGeometry, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes_with_layer_mask, composed_vector_phase_deltas_rad,
-    default_startup_prior_probes,
+    active_layers_mask, bake_from_probes_with_layer_mask, default_startup_prior_probes,
+    scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
 
@@ -771,7 +771,7 @@ impl LiveBackend {
             } => {
                 let (steer, mask) = match (steering_vector, prebake) {
                     (Some(cv), Some(pb)) => {
-                        let deltas = composed_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
+                        let deltas = scaled_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
                         (
                             Some(phi4::GpuSteer::from_deltas(&deltas, model.device())?),
                             pb.layer_mask,
@@ -805,7 +805,7 @@ impl LiveBackend {
             } => {
                 let (steer, mask) = match (steering_vector, prebake) {
                     (Some(cv), Some(pb)) => {
-                        let deltas = composed_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
+                        let deltas = scaled_vector_phase_deltas_rad(geom, cv, pb.steer_max_rad);
                         (
                             Some(ministral::GpuSteer::from_deltas(&deltas, model.device())?),
                             pb.layer_mask,

@@ -36,7 +36,7 @@ use liminika_liminal::{
     RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind, TensionKind,
 };
 use liminika_llm::{
-    BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_CALM_PASS, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER,
+    BakeConfig, GPU_VRAM_DELTA_BYTES, LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, LANE_NOMINAL_PASS,
     LlmBrokerDomain, LlmSlotCache, LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeError,
     PrebakeFingerprint, RademacherSimHash, RopeGeometry, RopeLayout, RuntimeBridgeError,
     SidecarTurnInput, SigMatchPolicy, SimHashMode, SlotMatchConfig, bake_from_probes,
@@ -870,7 +870,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
         pressure_enter_headroom_q7: 32,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(2),
-        sleep_hold: HoldTicks::new(4),
+        suspend_hold: HoldTicks::new(4),
         restore_hold: HoldTicks::new(2),
     };
     let mut broker = ResourceBroker::new(policy).expect("valid broker policy");
@@ -921,7 +921,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
         if d.actions.iter().any(|a| {
             matches!(
                 a,
-                BrokerAction::PutDomainToSleep {
+                BrokerAction::SuspendDomain {
                     axis,
                     domain_id: DomainId(2),
                     ..
@@ -971,7 +971,7 @@ fn byte_budget_lru_and_resource_broker_preserve_focus_floor_and_bit_exact_reload
     for _ in 0..8 {
         let _ = broker.arbitrate_tick(&calm_reading, &mut domains, &observer, now_epoch);
     }
-    assert!(!domains[1].is_sleeping());
+    assert!(!domains[1].is_suspended());
     let reloaded_b10 = domains[1]
         .cache_mut()
         .ensure_loaded(SpaceId(10), ExecutorSlotId(10))
@@ -1625,7 +1625,7 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert_eq!(
         runtime
             .whole_view(liminika_host::TelemetryScope::LocalInclusive)
-            .space_worldline(SpaceId(2))
+            .space_epoch_header(SpaceId(2))
             .unwrap()
             .local_epoch,
         LogicalEpoch::ZERO,
@@ -1687,7 +1687,10 @@ fn single_ssot_domain_runtime_unifies_sidecar_contour_timeless_consultation_and_
     assert!(deep_out.domain_outcome.trace_deposited);
     let local_view = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        local_view.space_worldline(SpaceId(0)).unwrap().local_epoch,
+        local_view
+            .space_epoch_header(SpaceId(0))
+            .unwrap()
+            .local_epoch,
         LogicalEpoch::new(1)
     );
     assert!(
@@ -1912,7 +1915,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         0
     );
 
-    // 3. Calm neutral prompt takes LANE_CALM_PASS early return.
+    // 3. Calm neutral prompt takes LANE_NOMINAL_PASS early return.
     t = t.saturating_add_sec(1);
     let calm_out = runtime
         .process_llm_turn(
@@ -1931,7 +1934,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         .expect("calm turn");
     assert_eq!(
         calm_out.domain_outcome.decision.lane.primary_lane,
-        LANE_CALM_PASS as u8
+        LANE_NOMINAL_PASS as u8
     );
 
     // 4. Long absence evaporation (+36,000s -> 600 ticks, saturating evaporation to 0) + fault turn
@@ -1970,8 +1973,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
 }
 
 #[test]
-fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quarantines_broken_cache()
-{
+fn process_llm_turn_prunes_decayed_ram_memory_before_recall_and_broker_quarantines_broken_cache() {
     use liminika_host::{
         AxisId, AxisReading, BrokerDomain, BrokerPolicy, DomainId, HoldTicks, OffloadTier,
         ResourceBroker,
@@ -2119,7 +2121,7 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
 
     // 3. Broker restore quarantine: put an unfocused domain to sleep, corrupt its `.lmnkc` file,
     //    and verify restore retries are bounded (quarantined after 3 failures, never returns true
-    //    on error, and calm_hold resets properly).
+    //    on error, and nominal_hold resets properly).
     let mut b_cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 2);
     b_cache
         .register_slot(ExecutorSlotId(0), "caches/root.lmnkc")
@@ -2128,8 +2130,8 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
         .ensure_loaded(SpaceId(0), ExecutorSlotId(0))
         .expect("load");
     let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), 1, false, &mut b_cache);
-    assert!(dom.sleep_domain());
-    assert!(dom.is_sleeping());
+    assert!(dom.suspend_domain());
+    assert!(dom.is_suspended());
     assert_eq!(dom.current_tier(), OffloadTier::Tier2);
     assert_eq!(dom.queued_restore_count(), 1);
 
@@ -2140,7 +2142,7 @@ fn process_llm_turn_prunes_evaporated_ram_memory_before_recall_and_broker_quaran
         pressure_enter_headroom_q7: 40,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(2),
     };
     let mut broker = ResourceBroker::new(policy).expect("broker");
@@ -2610,7 +2612,7 @@ fn paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress() {
 }
 
 #[test]
-fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
+fn broker_domain_quarantined_suspend_must_not_phantom_wake_after_tick_7() {
     let tmp = fresh_temp_dir("broker_phantom_wake_tick7");
     let cache_dir = tmp.join("cache");
     let geom = RopeGeometry {
@@ -2649,8 +2651,8 @@ fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
 
     let axis0 = AxisId::new(0).unwrap();
     let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache);
-    assert!(dom.sleep_domain());
-    assert!(dom.is_sleeping());
+    assert!(dom.suspend_domain());
+    assert!(dom.is_suspended());
     assert_eq!(dom.current_tier(), OffloadTier::Tier2);
     assert_eq!(dom.queued_restore_count(), 1);
 
@@ -2661,7 +2663,7 @@ fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
         pressure_enter_headroom_q7: 40,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(2),
     };
     let mut broker = ResourceBroker::new(policy).expect("broker");
@@ -2683,7 +2685,7 @@ fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
     }
     assert_eq!(domains[0].queued_restore_count(), 0);
     assert_eq!(domains[0].quarantined_restore_count(), 1);
-    assert!(domains[0].is_sleeping());
+    assert!(domains[0].is_suspended());
 
     // Ticks 7..=20: queue is empty and the only slot is quarantined; broker must NOT emit
     // phantom RestoredOneSlot or falsely wake the sleeping domain.
@@ -2700,7 +2702,7 @@ fn broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7() {
             dec.actions
         );
         assert!(
-            domains[0].is_sleeping(),
+            domains[0].is_suspended(),
             "tick {tick}: domain must remain sleeping while all slots are quarantined"
         );
         assert_eq!(
@@ -2770,7 +2772,7 @@ fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     let mut dom = LlmBrokerDomain::new(DomainId(1), SpaceId(0), axis0.bit(), false, &mut cache)
         .with_quarantine_capacity(2);
     assert_eq!(dom.quarantine_capacity(), 2);
-    assert!(dom.sleep_domain());
+    assert!(dom.suspend_domain());
     assert_eq!(dom.queued_restore_count(), 4);
 
     for path in &paths[1..4] {
@@ -2781,7 +2783,7 @@ fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
         pressure_enter_headroom_q7: 40,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(1),
     };
     let mut broker = ResourceBroker::new(policy).expect("broker");
@@ -2822,7 +2824,7 @@ fn broker_domain_quarantine_bounds_capacity_prevents_spin_and_resets_retries_on_
     // Strictly ONE slot (slot 0) restored; zero phantom restores after queue drained.
     assert_eq!(restored_events, 1);
     assert!(domains[0].cache().is_resident(ExecutorSlotId(0)));
-    assert!(!domains[0].is_sleeping());
+    assert!(!domains[0].is_suspended());
     assert_eq!(domains[0].current_tier(), OffloadTier::Tier1);
     assert_eq!(domains[0].queued_restore_count(), 0);
     assert_eq!(domains[0].quarantined_restore_count(), 2);
@@ -2952,7 +2954,7 @@ fn paged_llm_runtime_arbitrates_llm_broker_domain_via_recency_view_without_borro
         pressure_enter_headroom_q7: 32,
         pressure_exit_headroom_q7: 64,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(4),
+        suspend_hold: HoldTicks::new(4),
         restore_hold: HoldTicks::new(1),
     };
     let origin = WallClockSec::new(1_760_000_000);

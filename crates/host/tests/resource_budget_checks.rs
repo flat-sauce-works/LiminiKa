@@ -14,7 +14,7 @@ use liminika_host::{
     AbsenceClockMode, AtlasBlueprint, AxisTelemetryEntry, AxisTelemetrySnapshot,
     BrokerActionReason, BrokerRecencyView, DecayUnitSec, DomainRuntime, DomainStepRequest,
     DomainWholeView, HostTelemetrySource, NoopStateStore, ObserverIndex, PageLocator,
-    SpaceBlueprint, SpaceId, SpaceWorldlineHeader, TelemetryScope, TopologyAtlas, WallClockSec,
+    SpaceBlueprint, SpaceEpochHeader, SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{
     KernelDecision, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
@@ -73,8 +73,8 @@ fn pod_wire_and_telemetry_size_budgets() {
     assert_eq!(align_of::<KernelState>(), 4);
     assert_eq!(size_of::<SpaceTopology>(), 216);
     assert_eq!(align_of::<SpaceTopology>(), 2);
-    assert_eq!(size_of::<SpaceWorldlineHeader>(), 16);
-    assert_eq!(align_of::<SpaceWorldlineHeader>(), 4);
+    assert_eq!(size_of::<SpaceEpochHeader>(), 16);
+    assert_eq!(align_of::<SpaceEpochHeader>(), 4);
     assert_eq!(size_of::<TraceBank<16>>(), 256);
     assert_eq!(size_of::<PendingMap<16>>(), 512);
     assert_eq!(size_of::<BoundBank<2>>(), 32);
@@ -106,14 +106,14 @@ fn pod_wire_and_telemetry_size_budgets() {
     );
     println!(
         "POD budgets: PortObservation={}B, BoundaryPulse={}B, KernelState={}B, SpaceTopology={}B, \
-         SpaceWorldlineHeader={}B, TraceBank<16>={}B, PendingMap<16>={}B, BoundBank<2>={}B, \
+         SpaceEpochHeader={}B, TraceBank<16>={}B, PendingMap<16>={}B, BoundBank<2>={}B, \
          AxisTelemetryEntry={}B, AxisTelemetrySnapshot={}B, DomainWholeView={}B, \
          BrokerRecencyView={}B",
         size_of::<PortObservation>(),
         size_of::<BoundaryPulse>(),
         size_of::<KernelState>(),
         size_of::<SpaceTopology>(),
-        size_of::<SpaceWorldlineHeader>(),
+        size_of::<SpaceEpochHeader>(),
         size_of::<TraceBank<16>>(),
         size_of::<PendingMap<16>>(),
         size_of::<BoundBank<2>>(),

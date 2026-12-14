@@ -24,9 +24,9 @@ use liminika_core::{
     TraceBank, TraceSlot,
 };
 use liminika_host::{
-    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_PENDING_CAP, HOST_TRACE_CAP, HostMeta,
-    LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META, SpaceStateStore, StateStoreError,
-    WallClockSec,
+    DecayUnitSec, DormantSpaceState, EXT_LOCAL_STATE, HOST_BOUND_AXES, HOST_PENDING_CAP,
+    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, PersistenceMode, SECTION_HOST_META,
+    SpaceStateStore, StateStoreError, WallClockSec,
 };
 use liminika_kernel::{
     ChannelFace, ChannelFaceRaw, ChannelMaskSpec, EnergyTrace, KernelState, POD_SIZE_KERNEL_STATE,
@@ -481,7 +481,10 @@ fn next_temp_state_path(parent_dir: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos()) as u64;
-    let file_name = format!(".lmnkl.{}.{nanos:016x}.{seq}.tmp", std::process::id());
+    let file_name = format!(
+        ".{EXT_LOCAL_STATE}.{}.{nanos:016x}.{seq}.tmp",
+        std::process::id()
+    );
     parent_dir.join(file_name)
 }
 
@@ -914,7 +917,7 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL};
 
     #[test]
-    fn decode_horizon_map_rejects_duplicate_slot_index() {
+    fn decode_pending_map_rejects_duplicate_slot_index() {
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
             channel_id: 1,

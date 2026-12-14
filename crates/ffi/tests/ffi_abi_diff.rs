@@ -99,7 +99,7 @@ struct FfiDiffHitCounts {
     kernel_step_ok: usize,
     trace_bank_ok: usize,
     bound_bank_ok: usize,
-    horizon_map_ok: usize,
+    pending_map_ok: usize,
     container_ok: usize,
     uninit_out_ok: usize,
     err_null: usize,
@@ -118,7 +118,7 @@ impl FfiDiffHitCounts {
             ("kernel_step_ok", self.kernel_step_ok),
             ("trace_bank_ok", self.trace_bank_ok),
             ("bound_bank_ok", self.bound_bank_ok),
-            ("horizon_map_ok", self.horizon_map_ok),
+            ("pending_map_ok", self.pending_map_ok),
             ("container_ok", self.container_ok),
             ("uninit_out_ok", self.uninit_out_ok),
             ("err_null", self.err_null),
@@ -380,7 +380,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(ffi_dec.reserved, [0; 3]);
     hits.kernel_step_ok += 1;
 
-    // 3. State bank exports (3 exports: trace_bank_step, bound_bank_observe, horizon_map_step).
+    // 3. State bank exports (3 exports: trace_bank_step, bound_bank_observe, pending_map_step).
     let mut tbank = LmnkTraceBank::default();
     let mut rust_tbank = TraceBank::<16>::empty();
     let sig_trace = rng.next_u32();
@@ -553,7 +553,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
     assert_eq!(hr.created_epoch, rust_match.created_epoch.raw());
     assert_eq!(hr.remaining_energy_q7, rust_match.remaining_energy_q7);
     assert_eq!(hr.reserved, 0);
-    hits.horizon_map_ok += 1;
+    hits.pending_map_ok += 1;
 
     // 5. Container exports (3 exports: write, verify, find_section).
     let payload_a = [(iter & 0xFF) as u8; 20];

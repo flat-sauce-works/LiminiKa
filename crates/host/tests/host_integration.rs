@@ -389,7 +389,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 }
 
 #[test]
-fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
+fn test2_in_memory_store_eviction_reload_and_absence_decay() {
     let store = MemoryStateStore::default();
     let bounds = default_bounds();
     let residual = default_residual();

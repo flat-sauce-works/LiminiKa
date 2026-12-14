@@ -660,19 +660,6 @@ fn pool_layers(per_layer: &[Vec<Vec<f32>>], mask: u64, probe_idx: usize, dim: us
     acc.into_iter().map(|s| (s * inv) as f32).collect()
 }
 
-/// Mean-pools the activations of the layers selected by `mask` for probe `probe_idx`.
-///
-/// Returns a zero vector when no selected layer carries a matching vector.
-#[must_use]
-pub fn pool_selected_layers(
-    per_layer: &[Vec<Vec<f32>>],
-    mask: u64,
-    probe_idx: usize,
-    dim: usize,
-) -> Vec<f32> {
-    pool_layers(per_layer, mask, probe_idx, dim)
-}
-
 /// Deterministically bakes a [`PrebakeArtifact`] from per-layer pooled neutral probe activations
 /// (`per_layer_probes[layer][probe]`): CKA layer selection, 2-fold cross-fitted null calibration,
 /// anisotropy prior, residualized neutral references, and a Procrustes steering basis.

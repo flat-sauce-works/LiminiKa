@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Visibility-scoped, zero-copy read-only whole-view projection ([`DomainWholeView`]) unifying
-//! structural topology, temporal/tension telemetry, worldline headers, and physical resource axis
+//! structural topology, temporal/tension telemetry, space epoch headers, and physical resource axis
 //! headroom under one single source of truth owned by [`crate::DomainRuntime`].
 //!
 //! Security boundary:
@@ -25,7 +25,7 @@ use crate::domain_map::{
     is_pulse_public_eligible, is_space_public_eligible, render_live_domain_map_mermaid_scoped,
     render_static_domain_map_mermaid_scoped,
 };
-use crate::observer_index::{ObserverIndex, SpaceWorldlineHeader};
+use crate::observer_index::{ObserverIndex, SpaceEpochHeader};
 use crate::pager::PageManager;
 
 /// Visibility-scoped Tier-2 warm-pool occupancy and eviction summary (`Copy`).
@@ -44,7 +44,7 @@ pub struct WarmPoolViewStats {
 
 /// Zero-copy, visibility-enforced read-only whole-view projection over [`crate::DomainRuntime`].
 ///
-/// Composes structural topology, prior/live domain telemetry, worldline headers, residency state,
+/// Composes structural topology, prior/live domain telemetry, space epoch headers, residency state,
 /// and anonymous physical axis headroom without allocating or exposing unfiltered references.
 /// Custom [`fmt::Debug`] formatting emits strictly scope-safe summary members so formatting a
 /// [`TelemetryScope::PublicOnly`] view never prints private local-plane internals.
@@ -340,18 +340,18 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
-    /// Returns a copy of the Tier-1 [`SpaceWorldlineHeader`] for `id` when both `id` and its
+    /// Returns a copy of the Tier-1 [`SpaceEpochHeader`] for `id` when both `id` and its
     /// latest pulse satisfy [`Self::scope`] (`None` for confined spaces or dynamically
     /// confidential pulses under [`TelemetryScope::PublicOnly`]).
     ///
     /// Contract note: a portable space executing a dynamic `POLICY_TAG_SECRET` turn has its
-    /// worldline redacted while that pulse is latest, but still increments its own cumulative
-    /// [`SpaceWorldlineHeader::local_epoch`] (observable once superseded by a subsequent public
+    /// epoch header redacted while that pulse is latest, but still increments its own cumulative
+    /// [`SpaceEpochHeader::local_epoch`] (observable once superseded by a subsequent public
     /// turn). Confidential workloads requiring strict 0-bit non-interference must reside in
     /// `local_only` spaces.
     #[inline]
     #[must_use]
-    pub fn space_worldline(&self, id: SpaceId) -> Option<SpaceWorldlineHeader> {
+    pub fn space_epoch_header(&self, id: SpaceId) -> Option<SpaceEpochHeader> {
         if !self.is_space_visible(id) || self.is_dynamic_pulse_public_redacted(id) {
             return None;
         }
@@ -405,16 +405,16 @@ impl<'a> DomainWholeView<'a> {
             }
             let entry = self.axis_telemetry.axes[idx];
             let status = if entry.ceiling_or_fault {
-                "WALL_OR_FAULT"
+                "CEILING_OR_FAULT"
             } else if entry.under_pressure {
                 "PRESSURE"
             } else {
-                "CALM"
+                "NOMINAL"
             };
             let hold = if entry.under_pressure {
                 format!("p_hold={}", entry.pressure_hold.raw())
             } else {
-                format!("c_hold={}", entry.calm_hold.raw())
+                format!("n_hold={}", entry.nominal_hold.raw())
             };
             let tight = if self.axis_telemetry.tightest_axis.map(AxisId::index) == Some(idx) {
                 " TIGHTEST"

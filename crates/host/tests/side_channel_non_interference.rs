@@ -699,8 +699,10 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
         .public_whole_view()
         .render_live_mermaid(DomainMapFilter::All);
     assert!(
-        rt.public_whole_view().space_worldline(SpaceId(0)).is_none(),
-        "PublicOnly space_worldline must redact dynamically confidential turns"
+        rt.public_whole_view()
+            .space_epoch_header(SpaceId(0))
+            .is_none(),
+        "PublicOnly space_epoch_header must redact dynamically confidential turns"
     );
     assert!(!m_pub_live.contains("secret_vault"));
     assert!(
@@ -792,7 +794,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         fn is_focused(&self) -> bool {
             true
         }
-        fn is_sleeping(&self) -> bool {
+        fn is_suspended(&self) -> bool {
             false
         }
         fn reclaim_one(
@@ -802,7 +804,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
         ) -> ReclaimResult {
             ReclaimResult::AlreadyAtFloor
         }
-        fn sleep_domain(&mut self) -> bool {
+        fn suspend_domain(&mut self) -> bool {
             false
         }
         fn restore_one(&mut self, _axis: AxisId) -> bool {
@@ -949,7 +951,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(loc_adv.visible_space_count(), 3);
     assert_eq!(loc_adv.space_name(SpaceId(2)), Some("secret_local_vault"));
     assert_eq!(
-        loc_adv.space_worldline(SpaceId(2)).unwrap().local_epoch,
+        loc_adv.space_epoch_header(SpaceId(2)).unwrap().local_epoch,
         LogicalEpoch::new(1)
     );
     assert!(loc_adv.space_pulse(SpaceId(2)).is_some());
@@ -985,20 +987,20 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
     assert_eq!(pub_adv.space_name(SpaceId(2)), None);
     assert_eq!(pub_adv.space_node(SpaceId(2)), None);
     assert_eq!(pub_adv.space_pulse(SpaceId(2)), None);
-    assert_eq!(pub_adv.space_worldline(SpaceId(2)), None);
+    assert_eq!(pub_adv.space_epoch_header(SpaceId(2)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(0)), None);
     assert_eq!(pub_adv.space_last_active_macro_epoch(SpaceId(2)), None);
     // Dynamic secret turn on portable_peer (SpaceId(1)) must also be redacted from PublicOnly
     // pulse and worldline views.
     assert_eq!(pub_adv.space_pulse(SpaceId(1)), None);
-    assert_eq!(pub_adv.space_worldline(SpaceId(1)), None);
+    assert_eq!(pub_adv.space_epoch_header(SpaceId(1)), None);
     assert_eq!(
         pub_adv.space_pulse(SpaceId(0)),
         pub_ctrl.space_pulse(SpaceId(0))
     );
     assert_eq!(
-        pub_adv.space_worldline(SpaceId(0)),
-        pub_ctrl.space_worldline(SpaceId(0))
+        pub_adv.space_epoch_header(SpaceId(0)),
+        pub_ctrl.space_epoch_header(SpaceId(0))
     );
 
     // Shared anonymous physical axis telemetry is identical and surfaces tightest axis per mask.

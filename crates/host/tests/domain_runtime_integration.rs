@@ -360,7 +360,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
 }
 
 #[test]
-fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
+fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
     // 1. Cold birth at parent_epoch = 500 must NOT emit false ClockDrift.
     let mut idx = ObserverIndex::new(4, 4);
     for _ in 0..500 {
@@ -473,7 +473,7 @@ fn flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity() {
         let state = rt.resident_state(SpaceId(1)).unwrap().clone();
         let hdr = rt
             .whole_view(TelemetryScope::LocalInclusive)
-            .space_worldline(SpaceId(1))
+            .space_epoch_header(SpaceId(1))
             .unwrap();
         (out, state, hdr)
     };
@@ -660,7 +660,7 @@ fn atlas_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_tain
 }
 
 #[test]
-fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view() {
+fn domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view() {
     // Layout:
     //   0: root (Temporal, depth 0)
     //   1: peer_a (Temporal, depth 1, observes timeless_ref on port 2, has topology_view on port 3)
@@ -785,7 +785,7 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
     );
     assert_eq!(
         rt.whole_view(TelemetryScope::LocalInclusive)
-            .space_worldline(SpaceId(3))
+            .space_epoch_header(SpaceId(3))
             .unwrap()
             .local_epoch,
         LogicalEpoch::ZERO,
@@ -914,7 +914,7 @@ fn domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_s
 }
 
 #[test]
-fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual() {
+fn domain_runtime_drives_pending_map_synthesis_retention_decay_and_probe_actual() {
     // Space with 3 ports: slot 0 anchor, slots 1 & 2 hypothesis (Exterior -> Predicted -> SyntheticPair
     // synthesizes `top_synthesized` on turn 1, then turn 2 delivers Actual Interior -> probe_actual!).
     let mut topo = SpaceTopology::empty();
@@ -1012,7 +1012,7 @@ fn domain_runtime_drives_horizon_map_synthesis_retention_decay_and_probe_actual(
         )
         .expect("turn 2 probe");
     assert_eq!(
-        out2.horizon_matches, 1,
+        out2.pending_matches, 1,
         "DomainRuntime must probe and consume retained Predicted hypothesis against Actual Interior"
     );
     assert_eq!(
@@ -1345,7 +1345,7 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         fn is_focused(&self) -> bool {
             false
         }
-        fn is_sleeping(&self) -> bool {
+        fn is_suspended(&self) -> bool {
             false
         }
         fn reclaim_one(
@@ -1360,7 +1360,7 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
                 ReclaimResult::AlreadyAtFloor
             }
         }
-        fn sleep_domain(&mut self) -> bool {
+        fn suspend_domain(&mut self) -> bool {
             false
         }
         fn restore_one(&mut self, _axis: AxisId) -> bool {
@@ -1402,7 +1402,7 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
         pressure_enter_headroom_q7: 40,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(1),
     };
     let origin = WallClockSec::new(1_700_000_000);
@@ -1471,11 +1471,11 @@ fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epo
     let view = rt.whole_view(TelemetryScope::LocalInclusive);
     assert_eq!(view.effective_macro_epoch(), LogicalEpoch::new(200));
     assert_eq!(
-        view.space_worldline(SpaceId(1)).unwrap().local_epoch,
+        view.space_epoch_header(SpaceId(1)).unwrap().local_epoch,
         LogicalEpoch::new(100)
     );
     assert_eq!(
-        view.space_worldline(SpaceId(2)).unwrap().local_epoch,
+        view.space_epoch_header(SpaceId(2)).unwrap().local_epoch,
         LogicalEpoch::new(1)
     );
 
@@ -1600,7 +1600,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         pressure_enter_headroom_q7: 40,
         pressure_exit_headroom_q7: 80,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(1),
     })
     .unwrap();
@@ -1763,7 +1763,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         fn is_focused(&self) -> bool {
             false
         }
-        fn is_sleeping(&self) -> bool {
+        fn is_suspended(&self) -> bool {
             false
         }
         fn reclaim_one(&mut self, _axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
@@ -1774,7 +1774,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
                 ReclaimResult::AlreadyAtFloor
             }
         }
-        fn sleep_domain(&mut self) -> bool {
+        fn suspend_domain(&mut self) -> bool {
             false
         }
         fn restore_one(&mut self, _axis: AxisId) -> bool {
@@ -1932,7 +1932,7 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
 }
 
 #[test]
-fn host_clock_drift_respects_fault_and_policy_veto_and_clears_calm_flag() {
+fn host_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
     use liminika_liminal::{
         POLICY_TAG_EGRESS_SINK, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO,
     };
@@ -2238,7 +2238,7 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
     assert_eq!(out1.unfolded_children.len(), 2);
     let view_before = rt.whole_view(TelemetryScope::LocalInclusive);
     assert_eq!(view_before.effective_macro_epoch(), LogicalEpoch::new(1));
-    let a_hdr_before = view_before.space_worldline(SpaceId(1)).unwrap();
+    let a_hdr_before = view_before.space_epoch_header(SpaceId(1)).unwrap();
     let a_macro_before = view_before
         .space_last_active_macro_epoch(SpaceId(1))
         .unwrap();
@@ -2271,7 +2271,7 @@ fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
     assert_eq!(view_after.effective_macro_epoch(), LogicalEpoch::new(1));
     assert_eq!(view_after.physical_clock().unwrap().high_water(), origin);
     assert_eq!(
-        view_after.space_worldline(SpaceId(1)).unwrap(),
+        view_after.space_epoch_header(SpaceId(1)).unwrap(),
         a_hdr_before
     );
     assert_eq!(
@@ -2446,7 +2446,7 @@ fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store()
     assert!(matches!(err, liminika_host::DomainRuntimeError::Pager(_)));
     assert_eq!(
         rt2.whole_view(TelemetryScope::LocalInclusive)
-            .space_worldline(SpaceId(0))
+            .space_epoch_header(SpaceId(0))
             .unwrap()
             .local_epoch,
         LogicalEpoch::ZERO,

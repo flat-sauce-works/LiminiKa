@@ -28,7 +28,7 @@ impl ActiveClauseMasks {
     /// Scans `topology` once to build enabled-clause bitmasks.
     #[inline(always)]
     #[must_use]
-    pub const fn scan(topology: &SpaceTopology) -> Self {
+    pub(crate) const fn scan(topology: &SpaceTopology) -> Self {
         let mut policy_mask = 0u16;
         let mut i = 0usize;
         while i < MAX_POLICY_CLAUSES {
@@ -55,7 +55,7 @@ impl ActiveClauseMasks {
     /// `turn_taint_tags` unioned with active port tags (3-Way Turn-Taint TCAM).
     #[inline(always)]
     #[must_use]
-    pub const fn eval_with_turn_taint(
+    pub(crate) const fn eval_with_turn_taint(
         self,
         topology: &SpaceTopology,
         wiring: u16,

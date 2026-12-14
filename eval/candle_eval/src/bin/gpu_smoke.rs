@@ -31,8 +31,8 @@ use liminika_core::ContainerView;
 use liminika_llm::{
     BakeConfig, LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, LlmTurnOutcome, PrebakeArtifact,
     PrebakeFingerprint, RademacherSimHash, SigMatchPolicy, SimHashMode, active_layers_mask,
-    bake_from_probes, composed_vector_phase_deltas_rad, cosine_similarity,
-    default_startup_prior_probes,
+    bake_from_probes, cosine_similarity, default_startup_prior_probes,
+    scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
 
@@ -423,7 +423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              composed_rope_max_abs_err={:.3e} | gpu_l2_norm_drift={:.3e}",
             parity.standalone_max_abs_err, parity.composed_max_abs_err, parity.gpu_norm_drift
         );
-        let deltas = composed_vector_phase_deltas_rad(geom, composed, artifact.steer_max_rad);
+        let deltas = scaled_vector_phase_deltas_rad(geom, composed, artifact.steer_max_rad);
         Some(GpuSteer::from_deltas(&deltas, model.device())?)
     } else {
         None

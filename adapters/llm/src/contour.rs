@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_calm_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake() {
+    fn projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake() {
         let topo = sidecar_topology();
         let sig = 0x1122_3344;
 

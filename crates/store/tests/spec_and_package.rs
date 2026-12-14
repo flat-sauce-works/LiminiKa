@@ -665,7 +665,10 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
             assert_eq!(fm_prob.pulse.epoch_id, LogicalEpoch::new(2));
             let local_view = rt.whole_view(liminika_host::TelemetryScope::LocalInclusive);
             assert_eq!(
-                local_view.space_worldline(SpaceId(3)).unwrap().local_epoch,
+                local_view
+                    .space_epoch_header(SpaceId(3))
+                    .unwrap()
+                    .local_epoch,
                 LogicalEpoch::ZERO
             );
 
@@ -681,7 +684,7 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
 }
 
 #[test]
-fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
+fn real_disk_lmnkl_v2_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_host::{
         DecayUnitSec, DomainRuntime, DomainStepRequest, PersistenceMode, SpaceId,
         StaticTelemetrySource, WallClockSec,
@@ -817,7 +820,7 @@ space root {
             .unwrap();
         let hdr = rt
             .whole_view(liminika_host::TelemetryScope::LocalInclusive)
-            .space_worldline(SpaceId(2))
+            .space_epoch_header(SpaceId(2))
             .unwrap();
         let st = rt.resident_state(SpaceId(2)).unwrap().clone();
         (out, hdr, st)

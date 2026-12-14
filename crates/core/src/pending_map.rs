@@ -632,7 +632,7 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag};
 
     #[test]
-    fn horizon_map_bridges_across_turns_and_reaps_decayed_hypotheses() {
+    fn pending_map_bridges_across_turns_and_reclaims_decayed_hypotheses() {
         let policy = JunctionPolicy::with_egress_triad();
         let mut budget = StepBudget::new(4);
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn horizon_map_restore_entry_preserves_decayed_energy_and_rejects_tamper() {
+    fn pending_map_restore_entry_preserves_decayed_energy_and_rejects_tamper() {
         let policy = JunctionPolicy::with_egress_triad();
         let mut budget = StepBudget::new(4);
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
@@ -751,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn retention_vessel_and_horizon_entry_offsets_match_abi() {
+    fn retention_state_and_pending_entry_offsets_match_abi() {
         use core::mem::offset_of;
         assert_eq!(offset_of!(RetentionState, trace), 0);
         assert_eq!(offset_of!(RetentionState, created_epoch), 4);

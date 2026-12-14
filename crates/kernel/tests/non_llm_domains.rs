@@ -142,7 +142,7 @@ fn scenario_a_system_control_secret_isolation_and_egress_guard() {
 /// - `KernelMode::Strict` stays silent on residual echo, while `KernelMode::Residual` fires a finite
 ///   consumptive tail and settles cleanly without self-oscillation.
 #[test]
-fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_echo_modes() {
+fn scenario_b_physical_telemetry_two_clocks_and_strict_vs_residual_modes() {
     let mut topo = SpaceTopology::empty();
     topo.port_count = 4;
     for port in topo.ports.iter_mut().take(4) {

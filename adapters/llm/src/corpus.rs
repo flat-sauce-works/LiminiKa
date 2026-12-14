@@ -800,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn grounded_corpus_enforces_antiphase_disjointness_and_calm_ood_bypass() {
+    fn grounded_corpus_enforces_antiphase_disjointness_and_nominal_ood_bypass() {
         let geom = RopeGeometry {
             layout: RopeLayout::HalfSplit,
             head_dim: 16,
@@ -925,7 +925,7 @@ mod tests {
         .unwrap();
 
         // Pure in-basin query (all micro tokens explained by Fact A) stays Interior with
-        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_CALM_PASS dilution or BranchDivergence).
+        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_NOMINAL_PASS dilution or BranchDivergence).
         let r_int = corpus.evaluate_query_with_tokens(
             &fact_a,
             &[t_a1.clone(), t_a2.clone()],
@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(r_int.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
         assert_eq!(r_int.decision.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
         assert_eq!(
-            r_int.decision.lane.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
+            r_int.decision.lane.active_lane_mask & (1 << crate::bridge::LANE_NOMINAL_PASS),
             0
         );
         assert_ne!(

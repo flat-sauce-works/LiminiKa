@@ -967,29 +967,11 @@ pub fn render_static_domain_map_mermaid_scoped(
     out
 }
 
-/// Renders Mode 2 (Live Runtime Telemetry) Mermaid `flowchart TD` over `filter` in `O(K)` (full
-/// local host view).
-#[must_use]
-pub fn render_live_domain_map_mermaid(
-    atlas: &TopologyAtlas,
-    dynamic: &DynamicSpaceTable,
-    observer_index: &ObserverIndex,
-    filter: DomainMapFilter,
-) -> String {
-    render_live_domain_map_mermaid_scoped(
-        atlas,
-        dynamic,
-        observer_index,
-        filter,
-        TelemetryScope::LocalInclusive,
-    )
-}
-
 /// Renders Mode 2 (Live Runtime Telemetry) Mermaid `flowchart TD` over `filter` and `scope` in
 /// `O(K)`.
 ///
 /// Overlays live `ACTIVE` / `FROZEN dt_p=...` / `COLD` / `TIMELESS` badges, lazy non-mutating
-/// `effective_phase_window`, active `CrossKindTension`, and ensemble spread onto the visibility-
+/// `effective_phase_window`, active `CrossKindTension`, and macro spread onto the visibility-
 /// filtered domain topology. Under [`TelemetryScope::PublicOnly`], confidential/local spaces and
 /// dynamically confidential pulse badges are omitted. Strictly write-only view.
 #[must_use]
@@ -1084,7 +1066,7 @@ fn append_live_node_line(
         TemporalKind::Temporal if dynamic_redacted => String::from("TEMPORAL"),
         TemporalKind::Temporal => {
             let hdr = observer_index.header(id).copied().unwrap_or_default();
-            if hdr.is_cold_birth() {
+            if hdr.is_unstepped() {
                 String::from("COLD")
             } else if let Some(parent_id) = node.parent {
                 let pe = observer_index.local_epoch(parent_id);

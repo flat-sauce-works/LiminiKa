@@ -165,16 +165,19 @@ fn extract_c_comment_lines(raw_c: &str) -> Vec<(usize, String)> {
     out
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn line_matches_doc_tombstone(lower_line: &str, tombstone: &str) -> bool {
     let lower_tok = tombstone.to_ascii_lowercase();
     if lower_tok.ends_with('_') {
-        // Prefix token (e.g., `empty_ensemble_`): require left word boundary only.
+        // Prefix token (e.g., `empty_ensemble_`): require left identifier boundary only.
         let bytes = lower_line.as_bytes();
         let mut start = 0usize;
         while let Some(rel) = lower_line[start..].find(&lower_tok) {
             let idx = start + rel;
-            let left_ok =
-                idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() && bytes[idx - 1] != b'_';
+            let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
             if left_ok {
                 return true;
             }
@@ -183,6 +186,22 @@ fn line_matches_doc_tombstone(lower_line: &str, tombstone: &str) -> bool {
         false
     } else if lower_tok.contains(' ') || lower_tok.contains('`') || lower_tok.contains("::") {
         lower_line.contains(&lower_tok)
+    } else if lower_tok.bytes().all(is_ident_byte) {
+        // Exact identifier token: require non-identifier boundaries on both sides so
+        // `resolve_junctions` does not false-match `resolve_junctions_in_step`.
+        let bytes = lower_line.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = lower_line[start..].find(&lower_tok) {
+            let idx = start + rel;
+            let end = idx + lower_tok.len();
+            let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+            let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
     } else {
         contains_ascii_word_or_token(lower_line, &lower_tok)
     }
@@ -427,6 +446,22 @@ mod tests {
         );
         assert!(
             scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, EXCISION_MAP_REL_PATH).is_empty()
+        );
+
+        // Identifier doc tombstones require identifier boundaries on both sides (so
+        // `resolve_junctions` does not false-match `resolve_junctions_in_step`).
+        let safe_super = "/// Delegates internally via `resolve_junctions_in_step`.\n";
+        let safe_lines = extract_rust_doc_and_test_fn_lines(safe_super);
+        assert!(
+            scan_doc_tombstones_in_lines(EXCISIONS, &safe_lines, "crates/kernel/src/demo.rs")
+                .is_empty()
+        );
+        let exact_obsolete = concat!("/// Calls `resolve_", "junctions` directly.\n");
+        let exact_lines = extract_rust_doc_and_test_fn_lines(exact_obsolete);
+        assert!(
+            scan_doc_tombstones_in_lines(EXCISIONS, &exact_lines, "crates/kernel/src/demo.rs")
+                .iter()
+                .any(|h| h.contains("EXC-28"))
         );
 
         // `--why-locus` reverse lookup works on structs, modules, and unknown queries.

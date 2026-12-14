@@ -508,7 +508,7 @@ mod tests {
     use liminika_kernel::FULL_SIG_MASK;
 
     #[test]
-    fn trace_bank_evaporates_protects_pinned_and_conserves_recall_energy() {
+    fn trace_bank_decays_protects_pinned_and_conserves_recall_energy() {
         assert_eq!(offset_of!(TraceSlot, id), 0);
         assert_eq!(offset_of!(TraceSlot, locality_sig), 4);
         assert_eq!(offset_of!(TraceSlot, trace), 8);

@@ -29,7 +29,10 @@ use liminika_core::{
     CONTAINER_SIGNATURE_BYTES, ContainerError, ContainerHeader, ContainerView, MAX_CONTAINER_BYTES,
     SectionInput, compute_crc32_ieee,
 };
-use liminika_host::{AtlasBlueprint, HOST_BOUND_AXES, TopologyAtlas, WallClockSec};
+use liminika_host::{
+    AtlasBlueprint, EXT_BLUEPRINT, EXT_LOCAL_STATE, EXT_PACKAGE, HOST_BOUND_AXES, TopologyAtlas,
+    WallClockSec,
+};
 use liminika_kernel::{PhysicalBoundSpec, ResidualPolicy};
 use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
@@ -71,7 +74,7 @@ pub const LMNKP_ENTRY_SOURCE: &str = "source.lmnk";
 pub const SECTION_KIND_IMMUTABLE_ASSET: u16 = 0x0110;
 
 /// Relative directory prefix for sealed immutable resource containers inside `.lmnkp`.
-pub const LMNKP_RESOURCE_PREFIX: &str = "resources/";
+pub(crate) const LMNKP_RESOURCE_PREFIX: &str = "resources/";
 
 const PKZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4B50;
 const PKZIP_CENTRAL_HEADER_SIG: u32 = 0x0201_4B50;
@@ -214,9 +217,10 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
 fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".lmnkl") {
+    let forbidden_local_ext = format!(".{EXT_LOCAL_STATE}");
+    if lower.ends_with(&forbidden_local_ext) {
         return Err(LmnkPackageError::LocalContamination(format!(
-            "entry '{name}' uses forbidden local-only .lmnkl extension"
+            "entry '{name}' uses forbidden local-only .{EXT_LOCAL_STATE} extension"
         )));
     }
 
@@ -252,13 +256,14 @@ fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), Lmn
         }
     }
 
-    if lower.ends_with(".lmnk") {
+    let blueprint_ext = format!(".{EXT_BLUEPRINT}");
+    if lower.ends_with(&blueprint_ext) {
         let src = std::str::from_utf8(payload).map_err(|_| {
             LmnkPackageError::MalformedArchive(format!("entry '{name}' is not valid UTF-8"))
         })?;
         let doc = parse_and_validate_lmnk(src).map_err(|e| {
             LmnkPackageError::MalformedArchive(format!(
-                "entry '{name}' failed .lmnk spec validation: {e}"
+                "entry '{name}' failed .{EXT_BLUEPRINT} spec validation: {e}"
             ))
         })?;
         if doc.has_ephemeral_elements() {
@@ -1107,10 +1112,11 @@ pub fn write_lmnkp_file_atomic(output: &Path, pkg_bytes: &[u8]) -> Result<(), Lm
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let default_label = format!("package.{EXT_PACKAGE}");
     let label = output
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("package.lmnkp");
+        .unwrap_or(&default_label);
     if parent != Path::new(".") {
         std::fs::create_dir_all(parent).map_err(|e| {
             LmnkPackageError::Io(format!("cannot create '{}': {e}", parent.display()))

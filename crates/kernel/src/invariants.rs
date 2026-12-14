@@ -215,10 +215,6 @@ pub const JUNCTION_MATCH_FLAG_TIMELESS_LEFT: u8 = 1 << 0;
 /// Junction match flag bit `1`: right descriptor originated from a `Timeless` kind (`0x02`).
 pub const JUNCTION_MATCH_FLAG_TIMELESS_RIGHT: u8 = 1 << 1;
 
-/// Bitmask of all defined `JUNCTION_MATCH_FLAG_*` bits (`0x03`; bits `2..=7` reserved).
-pub const JUNCTION_MATCH_KNOWN_FLAGS: u8 =
-    JUNCTION_MATCH_FLAG_TIMELESS_LEFT | JUNCTION_MATCH_FLAG_TIMELESS_RIGHT;
-
 /// Reserved tail byte count inside 8-byte `LaneSpec` (`2` bytes).
 pub const LANE_RESERVED_LEN: usize = 2;
 

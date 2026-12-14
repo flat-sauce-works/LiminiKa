@@ -84,6 +84,12 @@ pub const fn clip_stage_mask(mask: u64, num_stages: usize) -> u64 {
 }
 
 /// Returns the upper-half stage bitmask `[num_stages / 2 .. num_stages)`.
+///
+/// ```
+/// use liminika_projection::top_half_stage_mask;
+/// assert_eq!(top_half_stage_mask(8), 0b1111_0000);
+/// assert_eq!(top_half_stage_mask(0), 0);
+/// ```
 #[inline]
 #[must_use]
 pub const fn top_half_stage_mask(num_stages: usize) -> u64 {

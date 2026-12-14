@@ -5,23 +5,23 @@
 //! [`ObserverIndex`], [`ResourceBroker`], [`HostPhysicalClock`], and [`MapTelemetryIndex`].
 //!
 //! Enforces fractal macro synchronization with `Lv.0..=Lv.2` micro axioms:
-//! 1. **Two-axis worldline clocks**: discrete cut-turn `local_epoch` and 32-parent-turn
+//! 1. **Two-axis space-epoch clocks**: discrete turn `local_epoch` and 32-parent-turn
 //!    `phase_window_bits` at all depths, paired with depth-0 monotonic [`HostPhysicalClock`] and
-//!    depth `<= 1` physical absence evaporation (`depth >= 2` uses `ParentTurns` only).
+//!    depth `<= 1` physical absence decay (`depth >= 2` uses `ParentTurns` only).
 //! 2. **Flagless freeze & RAM/SSD parity**: identical pre-step absence catch-up path for both
-//!    LRU RAM hits and cold `.lmnkl` reloads, with cold-birth guards suppressing false
-//!    `ClockDrift` on first cut.
+//!    LRU RAM hits and cold `.lmnkl` reloads, with unstepped guards suppressing false
+//!    `ClockDrift` on first step.
 //! 3. **Active state-bank driving**: updates `DormantSpaceState`'s `TraceBank` and `PendingMap`
 //!    (`tick_decay`, `probe_actual`, `top_synthesized` retention, `TraceBank::deposit`) in-step.
 //! 4. **Problem-triggered on-demand `Timeless` consultation**: snapshots `KernelState` (`20 B`)
-//!    before first cut, skips `CrossBoundaryLink` completely on `PULSE_FLAG_NOMINAL_RETURN`, and on
+//!    before first step, skips `CrossBoundaryLink` completely on `PULSE_FLAG_NOMINAL_RETURN`, and on
 //!    problem triggers consults non-unfolding targets without advancing their clocks before
 //!    re-executing cleanly from the saved `KernelState` (`local_epoch += 1` strictly once).
 //! 5. **Prior-epoch (`t - 1`) self-cognition & affine `Clearance<Commit>`**: projects self-excluded
 //!    `t - 1` telemetry into `PORT_ROLE_TOPOLOGY_VIEW` ports and requires moving an affine
 //!    `Clearance<Commit, JunctionMatchInfo>` for structural topology mutations.
 //! 6. **Single read-only observation gateway ([`DomainWholeView`])**: all external inspection of
-//!    pulses, worldlines, telemetry snapshots, pager residency, clocks, physical axis headroom,
+//!    pulses, epoch headers, telemetry snapshots, pager residency, clocks, physical axis headroom,
 //!    and write-only Mermaid diagrams routes strictly through [`DomainRuntime::whole_view`] or
 //!    [`DomainRuntime::public_whole_view`].
 
@@ -52,11 +52,11 @@ use crate::domain_map::{
     is_pulse_public_eligible, is_space_public_eligible,
 };
 use crate::observer_index::{
-    DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceWorldlineHeader,
+    DEFAULT_WARM_POOL_CAPACITY, ObserverIndex, PHASE_WINDOW_BITS, SpaceEpochHeader,
 };
 use crate::pager::{
-    ExecutorSlotHook, PageManager, PagerError, RESONANCE_MIN_BANDS, ResidencyTrace,
-    UnfoldedChildOutcome, count_matching_bands,
+    DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
+    ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
 };
 use crate::state_store::{
     DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
@@ -100,11 +100,11 @@ pub struct DomainStepOutcome {
     pub tension: CrossKindTension,
     /// Macro spread in Q0.7 folded across competing resonant child subspaces (`0..=127`).
     pub macro_spread_q7: u8,
-    /// Number of absence evaporation ticks applied to `focus_id` before stepping (`0..=255`).
+    /// Number of absence decay ticks applied to `focus_id` before stepping (`0..=255`).
     pub absence_ticks: u32,
-    /// Number of non-unfolding `CrossBoundaryLink` targets consulted on demand (`0` on calm).
+    /// Number of non-unfolding `CrossBoundaryLink` targets consulted on demand (`0` on nominal).
     pub timeless_links_consulted: usize,
-    /// Outcomes of resonant `Temporal` child subspaces unfolded during this turn.
+    /// Outcomes of matching `Temporal` child subspaces unfolded during this turn.
     pub unfolded_children: Vec<UnfoldedChildOutcome>,
     /// Number of dormant child spaces skipped without unfolding (`0 CPU`).
     pub dormant_skipped: usize,
@@ -115,7 +115,7 @@ pub struct DomainStepOutcome {
     /// Current depth-0 monotonic relative physical-second epoch.
     pub physical_sec_epoch: u32,
     /// Number of cross-turn [`liminika_core::PendingMap`] matches on `focus_id`.
-    pub horizon_matches: usize,
+    pub pending_matches: usize,
     /// `true` when `focus_id` deposited a new or refreshed entry into its `TraceBank`.
     pub trace_deposited: bool,
     /// Spaces evicted from LRU during this turn (in eviction order).
@@ -168,7 +168,7 @@ impl From<AtlasError> for DomainRuntimeError {
     }
 }
 
-/// Single authoritative host runtime gateway integrating paging, worldline clocks, resource
+/// Single authoritative host runtime gateway integrating paging, epoch clocks, resource
 /// arbitration, and prior-epoch typed telemetry.
 pub struct DomainRuntime {
     pager: PageManager,
@@ -180,6 +180,26 @@ pub struct DomainRuntime {
 }
 
 impl DomainRuntime {
+    /// Constructs a [`DomainRuntime`] using [`DEFAULT_LRU_CAPACITY`] (`8`) from a declarative
+    /// [`AtlasBlueprint`].
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if blueprint validation or static taint auditing fails.
+    pub fn with_default_lru(
+        blueprint: &AtlasBlueprint,
+        store: Box<dyn SpaceStateStore>,
+        default_decay: DecayUnitSec,
+        origin_unix_sec: WallClockSec,
+    ) -> Result<Self, DomainRuntimeError> {
+        Self::new(
+            blueprint,
+            store,
+            DEFAULT_LRU_CAPACITY,
+            default_decay,
+            origin_unix_sec,
+        )
+    }
+
     /// Constructs a [`DomainRuntime`] from a declarative [`AtlasBlueprint`], initializing all
     /// `Timeless` spaces with non-empty anchor pulses so first-turn cross-boundary consultations
     /// never miss.
@@ -190,17 +210,17 @@ impl DomainRuntime {
         blueprint: &AtlasBlueprint,
         store: Box<dyn SpaceStateStore>,
         lru_capacity: usize,
-        default_evap: DecayUnitSec,
+        default_decay: DecayUnitSec,
         origin_unix_sec: WallClockSec,
     ) -> Result<Self, DomainRuntimeError> {
-        let mut pager = PageManager::from_blueprint(blueprint, store, lru_capacity, default_evap)?;
+        let mut pager = PageManager::from_blueprint(blueprint, store, lru_capacity, default_decay)?;
         let space_count = pager.atlas().len();
         let observer_index = ObserverIndex::for_atlas(pager.atlas(), DEFAULT_WARM_POOL_CAPACITY);
         let default_broker_policy = BrokerPolicy {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 64,
             evict_hold: HoldTicks::new(2),
-            sleep_hold: HoldTicks::new(4),
+            suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(2),
         };
         let broker = ResourceBroker::new(default_broker_policy)
@@ -361,7 +381,7 @@ impl DomainRuntime {
             evictions: ctx.trace.evictions,
             budget_remaining: ctx.hop_budget.remaining(),
             physical_sec_epoch,
-            horizon_matches: focus_exec.horizon_matches,
+            pending_matches: focus_exec.pending_matches,
             trace_deposited: focus_exec.trace_deposited,
             evicted_spaces: ctx.trace.evicted_spaces,
             evicted_slots: ctx.trace.evicted_slots,
@@ -538,7 +558,7 @@ impl DomainRuntime {
         if let Some(res) = self.pager.resident_state(id) {
             let meta = res.meta;
             if meta.logical_epoch_id != LogicalEpoch::ZERO {
-                let _ = self.observer_index.restore_worldline_header(
+                let _ = self.observer_index.restore_epoch_header(
                     id,
                     meta.logical_epoch_id,
                     meta.last_seen_parent_epoch,
@@ -549,7 +569,7 @@ impl DomainRuntime {
         }
         if let Some(persisted) = self.pager.peek_persisted_state(id)? {
             let meta = persisted.meta;
-            let _ = self.observer_index.restore_worldline_header(
+            let _ = self.observer_index.restore_epoch_header(
                 id,
                 meta.logical_epoch_id,
                 meta.last_seen_parent_epoch,
@@ -599,7 +619,7 @@ impl DomainRuntime {
                 count_matching_bands(ctx.query_sig, dormant_sig)
             };
             let best_bands = bands_hint.max(bands_pulse);
-            if best_bands >= RESONANCE_MIN_BANDS {
+            if best_bands >= MIN_SIG_BAND_MATCHES {
                 resonant_candidates.push((child_id, child_node.parent_port, best_bands));
             } else {
                 ctx.dormant_skipped += 1;
@@ -707,7 +727,7 @@ impl DomainRuntime {
 
         if loaded_from_store {
             let meta = self.pager.resident_state_mut(res_idx).meta;
-            let _ = self.observer_index.restore_worldline_header(
+            let _ = self.observer_index.restore_epoch_header(
                 id,
                 meta.logical_epoch_id,
                 meta.last_seen_parent_epoch,
@@ -776,10 +796,10 @@ impl DomainRuntime {
             prev_macro_epoch,
         });
 
-        let is_cold_birth =
+        let is_unstepped =
             self.pager.resident_state_mut(res_idx).meta.logical_epoch_id == LogicalEpoch::ZERO;
 
-        // Unified RAM-hit / disk-reload absence catch-up (frozen on Timeless or cold birth).
+        // Unified RAM-hit / disk-reload absence catch-up (frozen on Timeless or unstepped).
         let absence_ticks = if node.temporal_kind == TemporalKind::Timeless {
             0
         } else {
@@ -794,7 +814,7 @@ impl DomainRuntime {
                 )
         };
 
-        let host_clock_drift = !is_cold_birth
+        let host_clock_drift = !is_unstepped
             && node.temporal_kind == TemporalKind::Temporal
             && (absence_ticks >= MAX_ABSENCE_TICKS || parent_delta_preview >= PHASE_WINDOW_BITS);
 
@@ -865,9 +885,9 @@ impl DomainRuntime {
         );
 
         let mut timeless_links_consulted = 0usize;
-        let is_calm = (decision.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
+        let is_nominal = (decision.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
         let problem_triggered = !decision.pulse.is_fault()
-            && ((!is_calm
+            && ((!is_nominal
                 && ((decision.pulse.pulse_flags
                     & (PULSE_FLAG_EXTERIOR_ALERT
                         | PULSE_FLAG_CROSS_KIND_TENSION
@@ -958,7 +978,7 @@ impl DomainRuntime {
         }
 
         // Drive TraceBank & PendingMap on concrete Temporal spaces.
-        let mut horizon_matches = 0usize;
+        let mut pending_matches = 0usize;
         let mut trace_deposited = false;
         if node.temporal_kind == TemporalKind::Temporal {
             let state = self.pager.resident_state_mut(res_idx);
@@ -991,7 +1011,7 @@ impl DomainRuntime {
                                 .probe_actual(&actual_face, &policy.junction_policy)
                                 .is_some()
                         {
-                            horizon_matches += 1;
+                            pending_matches += 1;
                         }
                     }
                 }
@@ -1028,7 +1048,7 @@ impl DomainRuntime {
             }
         }
 
-        // Stamp host worldline metadata onto BoundaryPulse & sync ObserverIndex + HostMeta.
+        // Stamp host epoch metadata onto BoundaryPulse & sync ObserverIndex + HostMeta.
         let _ = self
             .observer_index
             .record_macro_activity(id, ctx.turn_macro_epoch);
@@ -1111,7 +1131,7 @@ impl DomainRuntime {
             macro_spread_q7,
             absence_ticks,
             timeless_links_consulted,
-            horizon_matches,
+            pending_matches,
             trace_deposited,
         })
     }
@@ -1179,7 +1199,7 @@ struct SpaceRollbackSnapshot {
     prev_pulse: BoundaryPulse,
     prev_step_count: u32,
     prev_dirty: bool,
-    prev_header: SpaceWorldlineHeader,
+    prev_header: SpaceEpochHeader,
     prev_macro_epoch: LogicalEpoch,
 }
 
@@ -1206,6 +1226,6 @@ struct SingleSpaceExec {
     macro_spread_q7: u8,
     absence_ticks: u32,
     timeless_links_consulted: usize,
-    horizon_matches: usize,
+    pending_matches: usize,
     trace_deposited: bool,
 }

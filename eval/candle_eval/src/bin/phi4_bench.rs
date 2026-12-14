@@ -35,8 +35,8 @@ use liminika_candle_eval::telemetry::{compute_single_file_hash, query_gpu_info, 
 use liminika_llm::{
     BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
     LlmTurnInput, PrebakeArtifact, PrebakeFingerprint, SigMatchPolicy, SimHashMode,
-    active_layers_mask, bake_from_probes, composed_vector_phase_deltas_rad,
-    default_startup_prior_probes,
+    active_layers_mask, bake_from_probes, default_startup_prior_probes,
+    scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
@@ -339,7 +339,7 @@ fn run_ood_suite(
             };
             let on_chat = format_phi4_chat(None, &on_body);
             let steer = out.steering_vector.as_ref().map(|cv| {
-                let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                 GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
             });
             model.clear_kv_cache();
@@ -440,7 +440,7 @@ fn run_repulsion_suite(
         };
         let hyb_chat = format_phi4_chat(sys_opt, &hyb_body);
         let steer = out.steering_vector.as_ref().map(|cv| {
-            let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+            let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
             GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
         });
 
@@ -742,7 +742,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let gpu_steer = if use_steer {
                 if let Some(ref cv) = out.steering_vector {
-                    let deltas = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let deltas = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                     Some(GpuSteer::from_deltas(&deltas, model.device())?)
                 } else {
                     None
@@ -887,7 +887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format_phi4_chat(Some(MT_SYSTEM_PROMPT), &body)
                 };
                 let steer = out.steering_vector.as_ref().map(|cv| {
-                    let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                     GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
                 });
                 (chat, steer, out.decision.early_nominal_return)

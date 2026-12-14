@@ -126,7 +126,7 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | Constant | Value | Meaning |
 | :--- | :---: | :--- |
 | `LMNK_LACUNA_UNOBSERVED` | `0` | Non-interfering absence of observation (no input signal) |
-| `LMNK_LACUNA_INTERIOR` | `1` | Observed inside the interior deadband (calm shortcut eligible) |
+| `LMNK_LACUNA_INTERIOR` | `1` | Observed inside the interior deadband (nominal shortcut eligible) |
 | `LMNK_LACUNA_EXTERIOR` | `2` | Observed beyond the interior deadband (isolated processing) |
 | `LMNK_LACUNA_UNDEFINED` | `3` | Fault or invariant violation (immediate fail-closed isolation) |
 

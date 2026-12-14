@@ -902,7 +902,7 @@ fn run_single_mode(
         assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
         let pub_view = sp.public_whole_view();
         if pub_view.space_pulse(ctx.vault_id).is_some()
-            || pub_view.space_worldline(ctx.vault_id).is_some()
+            || pub_view.space_epoch_header(ctx.vault_id).is_some()
         {
             m.public_whole_view_secret_hidden = false;
         }
@@ -937,7 +937,7 @@ fn run_single_mode(
         assert_eq!(out_p.gpu_vram_delta_bytes, GPU_VRAM_DELTA_BYTES);
         let pub_view = ep.public_whole_view();
         if pub_view.space_pulse(ctx.vault_id).is_some()
-            || pub_view.space_worldline(ctx.vault_id).is_some()
+            || pub_view.space_epoch_header(ctx.vault_id).is_some()
         {
             m.public_whole_view_secret_hidden = false;
         }

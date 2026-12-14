@@ -37,7 +37,7 @@ impl ExcisionDisposition {
 /// Single declarative topological excision record (3-in-1 SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcisionRecord {
-    /// Stable short identifier (`EXC-01`..`EXC-24`).
+    /// Stable short identifier (`EXC-01`..`EXC-29`).
     pub id: &'static str,
     /// Topological coordinate (`Layer / Crate / Module or Struct@offset`).
     pub locus: &'static str,
@@ -126,7 +126,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ],
         replacement: concat!(
             "BoundaryPulse::reserved[14] (@50..64), PORT_OBS_FLAG_MACRO_SPLIT, and ",
-            "crates/host::macro_ensemble_spread_q7"
+            "crates/host::macro_spread_q7"
         ),
         rationale: concat!(
             "Single-lane Lv.1 arbitration never emits multi-lane width or spread; macro ",
@@ -189,7 +189,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         doc_tombstones: &["prev_active_mask"],
         replacement: "KernelState::reserved[4] (@16..20, strictly zero-enforced)",
         rationale: concat!(
-            "prev_active_mask was written at step end and never read in calm, dynamic, or ",
+            "prev_active_mask was written at step end and never read in nominal, dynamic, or ",
             "host paths."
         ),
         guarding_anchor: "xtask:wire_audit + crates/kernel/src/step.rs",
@@ -843,5 +843,165 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ),
         guarding_anchor: "xtask:excisions + xtask:c_header_parity + crates/spec",
         reconstruction_trigger: "None; decay, allow_unfold, and nominal_return are canonical for v0.9/v1.0.",
+    },
+    ExcisionRecord {
+        id: "EXC-25",
+        locus: "Lv.3 / liminika-host / domain_map.rs::render_live_domain_map_mermaid",
+        offset_or_scope: "Unscoped live Mermaid observation bypass helper",
+        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &["render_live_domain_map_mermaid"],
+        doc_tombstones: &["render_live_domain_map_mermaid"],
+        replacement: "DomainWholeView::render_live_mermaid (TelemetryScope-enforced)",
+        rationale: concat!(
+            "render_live_domain_map_mermaid hardcoded TelemetryScope::LocalInclusive and ",
+            "had zero callers; deleting it closes a direct bypass around DomainWholeView."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:dead_audit + crates/host/tests/whole_view_dst.rs",
+        reconstruction_trigger: "None; all live Mermaid rendering must route through DomainWholeView.",
+    },
+    ExcisionRecord {
+        id: "EXC-26",
+        locus: "Lv.3 / liminika-host / SpaceEpochHeader, cross-observer, band-match & pending_matches",
+        offset_or_scope: "observer_index.rs, whole_view.rs, pager.rs, runtime.rs",
+        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "SpaceWorldlineHeader",
+            "space_worldline",
+            "restore_worldline_header",
+            "is_cold_birth",
+            "RESONANCE_MIN_BANDS",
+            "horizontal_resonance_gap",
+            "has_cross_observer_resonance",
+            "macro_ensemble_spread_q7",
+            "horizon_matches",
+        ],
+        doc_tombstones: &[
+            "SpaceWorldlineHeader",
+            "space_worldline",
+            "restore_worldline_header",
+            "is_cold_birth",
+            "RESONANCE_MIN_BANDS",
+            "horizontal_resonance_gap",
+            "has_cross_observer_resonance",
+            "macro_ensemble_spread_q7",
+            "horizon_matches",
+        ],
+        replacement: concat!(
+            "SpaceEpochHeader, space_epoch_header, restore_epoch_header, is_unstepped, ",
+            "MIN_SIG_BAND_MATCHES, cross_observer_epoch_gap, has_cross_observer_overlap, ",
+            "macro_spread_q7, pending_matches"
+        ),
+        rationale: concat!(
+            "Unified remaining Lv.3 host metaphors (worldline, cold_birth, resonance, ",
+            "ensemble, horizon) under colorless epoch-header and signal-matching engineering names."
+        ),
+        guarding_anchor: "xtask:excisions + crates/host/tests/resource_budget_checks.rs",
+        reconstruction_trigger: "None; colorless host engineering names are canonical for v0.9/v1.0.",
+    },
+    ExcisionRecord {
+        id: "EXC-27",
+        locus: "Lv.3 / liminika-host / ResourceBroker suspend & nominal vocabulary",
+        offset_or_scope: "crates/host/src/broker.rs & BrokerDomain trait",
+        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "PutDomainToSleep",
+            "MustSleep",
+            "sleep_domain",
+            "is_sleeping",
+            "sleep_hold",
+            "UnfocusedMustSleep",
+            "UnfocusedSleepHold",
+            "CalmRestore",
+            "calm_hold",
+        ],
+        doc_tombstones: &[
+            "PutDomainToSleep",
+            "MustSleep",
+            "sleep_domain",
+            "is_sleeping",
+            "sleep_hold",
+            "UnfocusedMustSleep",
+            "UnfocusedSleepHold",
+            "CalmRestore",
+            "calm_hold",
+        ],
+        replacement: concat!(
+            "SuspendDomain, MustSuspend, suspend_domain, is_suspended, suspend_hold, ",
+            "UnfocusedMustSuspend, UnfocusedSuspendHold, NominalRestore, nominal_hold"
+        ),
+        rationale: concat!(
+            "Distinguished broker domain suspension from OS wall-clock sleep and unified ",
+            "calm recovery counters with NominalBaseline / NOMINAL_RETURN terminology."
+        ),
+        guarding_anchor: "xtask:excisions + crates/host/src/broker.rs",
+        reconstruction_trigger: "None; suspend and nominal_hold are canonical for v0.9/v1.0.",
+    },
+    ExcisionRecord {
+        id: "EXC-28",
+        locus: "Lv.1..=Lv.3 & adapters / Orphaned public exports cleanup",
+        offset_or_scope: "kernel, store, and llm zero-consumer pub items (Bucket 1 -> 0)",
+        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "resolve_junctions",
+            "JUNCTION_MATCH_KNOWN_FLAGS",
+            "compute_sha256_bytes",
+            "MIN_SCRIPT_GROUP_SAMPLES",
+            "DEFAULT_SUBBAND_MASK",
+            "pool_selected_layers",
+        ],
+        doc_tombstones: &[
+            "resolve_junctions",
+            "JUNCTION_MATCH_KNOWN_FLAGS",
+            "compute_sha256_bytes",
+            "MIN_SCRIPT_GROUP_SAMPLES",
+            "DEFAULT_SUBBAND_MASK",
+            "pool_selected_layers",
+        ],
+        replacement: concat!(
+            "resolve_junctions_in_step (pub(crate)), compute_digest_bytes(HashAlgorithm::Sha256, ..), ",
+            "liminika_projection::MIN_STRATUM_SAMPLES, SigMatchPolicy::default()"
+        ),
+        rationale: concat!(
+            "All six public exports had zero production, test, doctest, or FFI consumers ",
+            "(Static Bulwark 3 Bucket 1) and duplicated existing canonical internal paths."
+        ),
+        guarding_anchor: "xtask:dead_audit + xtask:excisions",
+        reconstruction_trigger: concat!(
+            "Verified external consumer requiring a standalone public API beyond step_kernel ",
+            "or projection."
+        ),
+    },
+    ExcisionRecord {
+        id: "EXC-29",
+        locus: "Adapter / liminika-llm / scaled vector RoPE helpers & nominal pass lane",
+        offset_or_scope: "adapters/llm/src/math/rope.rs & bridge.rs",
+        excised_in: "v0.9.0-dev (Host Single Gateway & Vocab Hygiene)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[],
+        ident_tombstones: &[
+            "composed_vector_phase_deltas_rad",
+            "apply_composed_vector_rope_steering",
+            "LANE_CALM_PASS",
+        ],
+        doc_tombstones: &[
+            "composed_vector_phase_deltas_rad",
+            "apply_composed_vector_rope_steering",
+            "LANE_CALM_PASS",
+        ],
+        replacement: "scaled_vector_phase_deltas_rad, apply_scaled_vector_rope_steering, LANE_NOMINAL_PASS",
+        rationale: concat!(
+            "Aligned RoPE phase conversion helpers with Lv.2 ScaledVector64 and unified ",
+            "the bypass lane constant with nominal-return vocabulary."
+        ),
+        guarding_anchor: "xtask:excisions + adapters/llm/src/math/rope.rs",
+        reconstruction_trigger: "None; scaled_vector_* and LANE_NOMINAL_PASS match single-vector scaling.",
     },
 ];

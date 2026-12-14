@@ -33,9 +33,11 @@ Zero-dependency `xtask` (`xtask/src/{envelope,gates,render,scanner}`) enforces s
 ```bash
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
+cargo xtask --audit-dead
 cargo test --locked -p xtask
 cargo xtask --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
 cargo xtask --verification-map --output docs/architecture/VERIFICATION_MAP.md
+cargo xtask --excision-map --output docs/architecture/EXCISION_MAP.md
 ```
 
 `--check` enforces hard errors for:
@@ -45,7 +47,7 @@ cargo xtask --verification-map --output docs/architecture/VERIFICATION_MAP.md
 - **Unsafe & FFI boundary**: All 10 non-FFI workspace crates enforce `#![forbid(unsafe_code)]`; `crates/ffi` enforces `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `catch_unwind`, `0 c_void`, and `0 float`.
 - **Single-ledger constants & multi-domain purity**: `invariants.rs` raw numeric literal bans, zero floats in `Lv.0..=Lv.2` / `spec` / `ffi`, pure LUT `fn`-ban in `crc32_lut.rs`, `Clearance::mint_verified` confinement, and 5-category external-domain vocabulary purity across `crates/*`.
 - **Verification Envelope integrity**: All 20 top-level `INVARIANT_OBLIGATIONS` (`INV-01..20 [slug]`) anchors verified (symbol existence, preceding `#[test]`, non-ignored status, fuzz targets, CTests, CI jobs), workspace-wide unauthorized `#[ignore]` / `#[cfg_attr(..., ignore)]` prohibition against `GLOBAL_IGNORE_ALLOWLIST`, complementary CI external-tool contracts (`EXTERNAL_TOOL_CONTRACTS`), case-insensitive copyleft prohibition, and positive-control mutation self-tests in `cargo test --locked -p xtask`.
-- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md) and [`docs/architecture/VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md).
+- **File hygiene & live map parity**: `< 2,000` prod LOC/file, `<= 120` columns, pure LF, two-line file+SPDX headers, zero raw CJK in source files, and up-to-date [`docs/architecture/ARCHITECTURE_MAP.md`](../architecture/ARCHITECTURE_MAP.md), [`docs/architecture/VERIFICATION_MAP.md`](../architecture/VERIFICATION_MAP.md), and [`docs/architecture/EXCISION_MAP.md`](../architecture/EXCISION_MAP.md).
 
 ---
 

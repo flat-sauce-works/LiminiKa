@@ -6,12 +6,9 @@
 //! `0` `unsafe`).
 
 pub use liminika_projection::null_calibration::{
-    CalibrationSample, GeometricDeviation, MAD_SAFETY_FLOOR, MAD_TO_SIGMA, NullCalibrationEnvelope,
-    RobustScalarSummary,
+    CalibrationSample, GeometricDeviation, MAD_SAFETY_FLOOR, MAD_TO_SIGMA, MIN_STRATUM_SAMPLES,
+    NullCalibrationEnvelope, RobustScalarSummary,
 };
-
-/// Minimum samples required within one script group before taking per-script conservative bounds.
-pub const MIN_SCRIPT_GROUP_SAMPLES: usize = liminika_projection::MIN_STRATUM_SAMPLES;
 
 /// Coarse script-family bucket preventing cross-script bimodal calibration skew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

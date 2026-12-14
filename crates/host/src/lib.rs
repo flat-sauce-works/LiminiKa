@@ -17,7 +17,7 @@
 //!   over an injected `Box<dyn SpaceStateStore>`.
 //! - [`clock`]: Two-axis host clocks (`WallClockSec`, `DecayUnitSec`, `AbsenceClockMode`,
 //!   `HostPhysicalClock`) and broker duration (`HoldTicks`) primitives.
-//! - [`observer_index`]: Unified `16 B` worldline header + Tier 2 warm pool [`ObserverIndex`].
+//! - [`observer_index`]: Unified `16 B` epoch header + Tier 2 warm pool [`ObserverIndex`].
 //! - [`domain_map`]: Typed prior-epoch (`t - 1`) [`MapTelemetryIndex`], `O(K)` [`DomainMapFilter`],
 //!   and two-mode escaped Mermaid view projection.
 //! - [`runtime`]: Single authoritative [`DomainRuntime`] execution gateway.
@@ -36,7 +36,7 @@ pub mod broker;
 pub mod clock;
 /// Time-aware typed domain telemetry SSOT, `O(K)` spatial filters, and two-mode Mermaid views.
 pub mod domain_map;
-/// Two-tier B x C hybrid worldline and multi-observer temporal index (`liminika-host` only).
+/// Two-tier B x C hybrid space-epoch and multi-observer temporal index (`liminika-host` only).
 pub mod observer_index;
 /// Virtual-memory on-demand hierarchical space pager (`16 -> 256 -> 4,096`).
 pub mod pager;

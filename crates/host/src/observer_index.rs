@@ -1,12 +1,12 @@
 // name: crates/host/src/observer_index.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Domain-agnostic two-tier hybrid multi-observer and worldline temporal index ([`ObserverIndex`]).
+//! Domain-agnostic two-tier hybrid multi-observer and space-epoch temporal index ([`ObserverIndex`]).
 //!
-//! Tracks per-space discrete cut-turn worldlines, 32-parent-turn phase windows, and observation
+//! Tracks per-space discrete turn epochs, 32-parent-turn phase windows, and observation
 //! epochs across up to `16` independent observer channels without enlarging `Lv.0`–`Lv.2`
 //! fixed-size wire units or introducing tuning parameters:
-//! - **Tier 1 (L1-friendly dense worldline header, `16 B` / space)**: `local_epoch: LogicalEpoch`
+//! - **Tier 1 (L1-friendly dense epoch header, `16 B` / space)**: `local_epoch: LogicalEpoch`
 //!   (`4 B`), `last_seen_parent_epoch: LogicalEpoch` (`4 B`), `phase_window_bits: u32` (`4 B`),
 //!   `observer_mask: u16` (`2 B`), and `warm_slot: u16` (`2 B`). At `4,096` spaces this occupies
 //!   exactly `64 KiB` (`0 B` device-memory delta).
@@ -17,7 +17,7 @@
 //!   activity can never evict public spaces' Tier 2 slots.
 //! - **Flagless freeze**: unstepped spaces incur zero background mutation; `effective_phase_window`
 //!   computes lazy non-mutating phase shifts in `O(1)`, and `local_epoch == LogicalEpoch::ZERO`
-//!   distinguishes cold birth from post-birth silence.
+//!   distinguishes unstepped spaces from post-step silence.
 //! - **Single-observer zero-overhead fast path**: spaces touched by at most one observer channel
 //!   consume zero Tier 2 warm slots. When a second distinct channel arrives, the first channel's
 //!   frozen `local_epoch` is promoted losslessly into the newly claimed Tier 2 slot.
@@ -89,18 +89,18 @@ impl ObserverChannel {
 /// Width of the discrete parent-turn phase activity window (`32` parent cut turns).
 pub const PHASE_WINDOW_BITS: u32 = 32;
 
-/// Tier 1 L1-friendly dense per-space worldline header (`16 B`, `#[repr(C)]`, zero implicit
+/// Tier 1 L1-friendly dense per-space epoch header (`16 B`, `#[repr(C)]`, zero implicit
 /// padding).
 ///
-/// Unifies discrete space-local cut-turn tracking (`local_epoch`, `last_seen_parent_epoch`,
+/// Unifies discrete space-local turn tracking (`local_epoch`, `last_seen_parent_epoch`,
 /// `phase_window_bits`) with multi-observer Tier 2 warm-slot bookkeeping in `16 B` / space
 /// (`64 KiB` at `4,096` spaces, `0 B` device-memory growth).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpaceWorldlineHeader {
-    /// Space-local discrete cut-turn epoch (or monotonic main observer epoch, `4 B`).
+pub struct SpaceEpochHeader {
+    /// Space-local discrete turn epoch (or monotonic main observer epoch, `4 B`).
     pub local_epoch: LogicalEpoch,
-    /// Parent space's `local_epoch` observed at this space's most recent active cut (`4 B`).
+    /// Parent space's `local_epoch` observed at this space's most recent active step (`4 B`).
     pub last_seen_parent_epoch: LogicalEpoch,
     /// Recent 32-parent-turn co-activity bitmask (bit 0 = latest active parent turn, `4 B`).
     pub phase_window_bits: u32,
@@ -110,15 +110,15 @@ pub struct SpaceWorldlineHeader {
     pub warm_slot: u16,
 }
 
-impl Default for SpaceWorldlineHeader {
+impl Default for SpaceEpochHeader {
     #[inline(always)]
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl SpaceWorldlineHeader {
-    /// Returns an untouched dense worldline header with zero epochs, empty phase window, empty
+impl SpaceEpochHeader {
+    /// Returns an untouched dense epoch header with zero epochs, empty phase window, empty
     /// observer mask, and no warm slot.
     #[inline(always)]
     #[must_use]
@@ -132,10 +132,10 @@ impl SpaceWorldlineHeader {
         }
     }
 
-    /// Returns `true` when this space has never executed a cut turn (`local_epoch == ZERO`).
+    /// Returns `true` when this space has never executed a step (`local_epoch == ZERO`).
     #[inline(always)]
     #[must_use]
-    pub const fn is_cold_birth(self) -> bool {
+    pub const fn is_unstepped(self) -> bool {
         self.local_epoch.raw() == 0
     }
 
@@ -180,7 +180,7 @@ impl WarmObserverSlot {
 /// (confined) slices with separate eviction counters so confined churn never evicts public slots.
 #[derive(Debug, Clone)]
 pub struct ObserverIndex {
-    headers: Box<[SpaceWorldlineHeader]>,
+    headers: Box<[SpaceEpochHeader]>,
     last_active_macro_epochs: Box<[LogicalEpoch]>,
     confined_bitmap: Box<[u64]>,
     warm_pool: Box<[WarmObserverSlot]>,
@@ -232,7 +232,7 @@ impl ObserverIndex {
         };
         let public_warm_cap = compute_public_warm_cap(cap, any_confined);
         Self {
-            headers: vec![SpaceWorldlineHeader::empty(); space_count].into_boxed_slice(),
+            headers: vec![SpaceEpochHeader::empty(); space_count].into_boxed_slice(),
             last_active_macro_epochs: vec![LogicalEpoch::ZERO; space_count].into_boxed_slice(),
             confined_bitmap,
             warm_pool: vec![WarmObserverSlot::zeroed(); cap].into_boxed_slice(),
@@ -364,7 +364,7 @@ impl ObserverIndex {
         self.confined_warm_evictions
     }
 
-    /// Returns the exact resident byte footprint of Tier 1 worldline headers, parallel global
+    /// Returns the exact resident byte footprint of Tier 1 epoch headers, parallel global
     /// macro-activity epochs, optional confined space bitmap, Tier 2 warm pool, and reverse
     /// ownership index (`99,328 B` unpartitioned / `99,840 B` partitioned at `4,096` spaces and
     /// `256` slots; `116,736 B` / `117,248 B` at `512` slots).
@@ -377,10 +377,10 @@ impl ObserverIndex {
             + size_of_val(self.owner_space_id.as_ref())
     }
 
-    /// Borrows the Tier 1 dense worldline header for `space_id`.
+    /// Borrows the Tier 1 dense epoch header for `space_id`.
     #[inline(always)]
     #[must_use]
-    pub fn header(&self, space_id: SpaceId) -> Option<&SpaceWorldlineHeader> {
+    pub fn header(&self, space_id: SpaceId) -> Option<&SpaceEpochHeader> {
         self.headers.get(space_id.index())
     }
 
@@ -419,8 +419,8 @@ impl ObserverIndex {
 
     /// Previews the parent-epoch delta for `space_id` without mutating state.
     ///
-    /// Returns `0` for depth-0 roots (`parent_epoch == None`), out-of-range spaces, or cold-birth
-    /// spaces (`local_epoch == LogicalEpoch::ZERO`) to suppress false `ClockDrift` on first cut.
+    /// Returns `0` for depth-0 roots (`parent_epoch == None`), out-of-range spaces, or unstepped
+    /// spaces (`local_epoch == LogicalEpoch::ZERO`) to suppress false `ClockDrift` on first step.
     #[inline(always)]
     #[must_use]
     pub fn parent_delta_preview(
@@ -434,22 +434,22 @@ impl ObserverIndex {
         let Some(h) = self.headers.get(space_id.index()) else {
             return 0;
         };
-        if h.is_cold_birth() {
+        if h.is_unstepped() {
             0
         } else {
             pe.elapsed_since(h.last_seen_parent_epoch)
         }
     }
 
-    /// Records one discrete cut turn on `space_id` under flagless-freeze semantics, updating
+    /// Records one discrete step turn on `space_id` under flagless-freeze semantics, updating
     /// `local_epoch` (`+1`), `last_seen_parent_epoch`, and the 32-parent-turn `phase_window_bits`
-    /// in `O(1)`, and returns the elapsed parent-epoch delta (`0` for roots and cold birth).
+    /// in `O(1)`, and returns the elapsed parent-epoch delta (`0` for roots and unstepped spaces).
     ///
     /// - Depth-0 root (`parent_epoch == None`): increments `local_epoch` by `1`, shifts
     ///   `phase_window_bits` left by `1` with bit `0` set, and returns `0`.
-    /// - Child space (`Some(pe)`), cold birth (`local_epoch == LogicalEpoch::ZERO`): initializes
+    /// - Child space (`Some(pe)`), unstepped (`local_epoch == LogicalEpoch::ZERO`): initializes
     ///   `last_seen_parent_epoch = pe`, `phase_window_bits = 1`, `local_epoch = 1`, and returns `0`.
-    /// - Child space (`Some(pe)`), subsequent cuts: computes `delta = pe.elapsed_since(last_seen)`,
+    /// - Child space (`Some(pe)`), subsequent steps: computes `delta = pe.elapsed_since(last_seen)`,
     ///   updates `phase_window_bits = if delta >= 32 { 1 } else { (bits << delta) | 1 }`, advances
     ///   `last_seen_parent_epoch = max(last_seen, pe)` and `local_epoch += 1`, and returns `delta`.
     pub fn record_step(&mut self, space_id: SpaceId, parent_epoch: Option<LogicalEpoch>) -> u32 {
@@ -461,7 +461,7 @@ impl ObserverIndex {
             h.phase_window_bits = (h.phase_window_bits << 1) | 1;
             return 0;
         };
-        if h.is_cold_birth() {
+        if h.is_unstepped() {
             h.local_epoch = h.local_epoch.next();
             h.last_seen_parent_epoch = pe;
             h.phase_window_bits = 1;
@@ -481,15 +481,15 @@ impl ObserverIndex {
     /// Computes the live 32-parent-turn activity phase window of `space_id` at `parent_epoch`
     /// without mutating dormant headers (`O(1)` lazy shift).
     ///
-    /// Returns `0` for cold-birth spaces, out-of-range spaces, or spaces silent for `>= 32`
-    /// parent cut turns.
+    /// Returns `0` for unstepped spaces, out-of-range spaces, or spaces silent for `>= 32`
+    /// parent turns.
     #[inline(always)]
     #[must_use]
     pub fn effective_phase_window(&self, space_id: SpaceId, parent_epoch: LogicalEpoch) -> u32 {
         let Some(h) = self.headers.get(space_id.index()) else {
             return 0;
         };
-        if h.is_cold_birth() || h.phase_window_bits == 0 {
+        if h.is_unstepped() || h.phase_window_bits == 0 {
             return 0;
         }
         let delta = parent_epoch.elapsed_since(h.last_seen_parent_epoch);
@@ -515,9 +515,9 @@ impl ObserverIndex {
         ((wa & wb).count_ones(), (wa | wb).count_ones())
     }
 
-    /// Restores persisted `.lmnkl` worldline header members into Tier 1 without clobbering
+    /// Restores persisted `.lmnkl` epoch header members into Tier 1 without clobbering
     /// observer-channel bookkeeping. Returns `false` if `space_id` is out of range.
-    pub fn restore_worldline_header(
+    pub fn restore_epoch_header(
         &mut self,
         space_id: SpaceId,
         local_epoch: LogicalEpoch,
@@ -533,12 +533,12 @@ impl ObserverIndex {
         true
     }
 
-    /// Restores both the Tier 1 worldline header and the parallel global macro-activity epoch of
+    /// Restores both the Tier 1 epoch header and the parallel global macro-activity epoch of
     /// `space_id` verbatim when rolling back a partially executed domain turn.
     pub(crate) fn restore_exact(
         &mut self,
         space_id: SpaceId,
-        header: SpaceWorldlineHeader,
+        header: SpaceEpochHeader,
         last_active_macro_epoch: LogicalEpoch,
     ) {
         let idx = space_id.index();
@@ -665,11 +665,11 @@ impl ObserverIndex {
             .map_or(now.raw(), |&last| now.elapsed_since(last))
     }
 
-    /// Horizontal (cross-observer) temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct
+    /// Cross-observer temporal gap `|t_{i,o1} - t_{i,o2}|` between two distinct
     /// observers on `space_id` (`None` if either channel has not observed `space_id`).
     #[inline]
     #[must_use]
-    pub fn horizontal_resonance_gap(
+    pub fn cross_observer_epoch_gap(
         &self,
         space_id: SpaceId,
         ch_a: ObserverChannel,
@@ -684,14 +684,14 @@ impl ObserverIndex {
     /// `max_gap_epochs` logical turns of one another.
     #[inline]
     #[must_use]
-    pub fn has_cross_observer_resonance(
+    pub fn has_cross_observer_overlap(
         &self,
         space_id: SpaceId,
         ch_a: ObserverChannel,
         ch_b: ObserverChannel,
         max_gap_epochs: u32,
     ) -> bool {
-        self.horizontal_resonance_gap(space_id, ch_a, ch_b)
+        self.cross_observer_epoch_gap(space_id, ch_a, ch_b)
             .is_some_and(|gap| gap <= max_gap_epochs)
     }
 
@@ -709,7 +709,7 @@ impl ObserverIndex {
     fn verified_warm_slot_index(
         &self,
         space_id: SpaceId,
-        header: SpaceWorldlineHeader,
+        header: SpaceEpochHeader,
     ) -> Option<usize> {
         if header.warm_slot == WARM_SLOT_NONE {
             return None;
@@ -780,8 +780,8 @@ const fn max_epoch(a: LogicalEpoch, b: LogicalEpoch) -> LogicalEpoch {
 }
 
 const _: () = {
-    assert!(size_of::<SpaceWorldlineHeader>() == 16);
-    assert!(align_of::<SpaceWorldlineHeader>() == 4);
+    assert!(size_of::<SpaceEpochHeader>() == 16);
+    assert!(align_of::<SpaceEpochHeader>() == 4);
     assert!(size_of::<WarmObserverSlot>() == 64);
     assert!(align_of::<WarmObserverSlot>() == 64);
 };
@@ -795,7 +795,7 @@ mod tests {
     use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, PolicyTag, RESTRICT_PINNED};
 
     #[test]
-    fn memory_footprint_matches_tier1_worldline_budget_at_4096_spaces() {
+    fn memory_footprint_matches_tier1_epoch_header_budget_at_4096_spaces() {
         let idx_256 = ObserverIndex::new(4_096, 256);
         assert_eq!(
             idx_256.estimated_ram_bytes(),
@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(idx.channel_epoch(s, ch3), Some(LogicalEpoch::new(40)));
         assert_eq!(idx.header(s).unwrap().local_epoch, LogicalEpoch::new(40));
 
-        // Vertical elapsed and horizontal resonance gap queries are exact.
+        // Vertical elapsed and cross-observer epoch gap queries are exact.
         assert_eq!(
             idx.vertical_elapsed(s, ch0, LogicalEpoch::new(50)),
             Some(25)
@@ -864,10 +864,10 @@ mod tests {
             idx.vertical_elapsed(s, ch3, LogicalEpoch::new(50)),
             Some(10)
         );
-        assert_eq!(idx.horizontal_resonance_gap(s, ch0, ch3), Some(15));
-        assert!(idx.has_cross_observer_resonance(s, ch0, ch3, 15));
-        assert!(!idx.has_cross_observer_resonance(s, ch0, ch3, 14));
-        assert_eq!(idx.horizontal_resonance_gap(s, ch0, ch7), None);
+        assert_eq!(idx.cross_observer_epoch_gap(s, ch0, ch3), Some(15));
+        assert!(idx.has_cross_observer_overlap(s, ch0, ch3, 15));
+        assert!(!idx.has_cross_observer_overlap(s, ch0, ch3, 14));
+        assert_eq!(idx.cross_observer_epoch_gap(s, ch0, ch7), None);
     }
 
     #[test]
@@ -906,16 +906,16 @@ mod tests {
     }
 
     #[test]
-    fn observer_resonance_never_interferes_with_clearance_or_pinned_restrictions() {
+    fn observer_overlap_never_interferes_with_clearance_or_pinned_restrictions() {
         let mut idx = ObserverIndex::new(4, 2);
         let ch0 = ObserverChannel::new(0).unwrap();
         let ch1 = ObserverChannel::new(1).unwrap();
         let s = SpaceId(0);
         idx.record_observation(s, ch0, LogicalEpoch::new(100));
         idx.record_observation(s, ch1, LogicalEpoch::new(100));
-        assert!(idx.has_cross_observer_resonance(s, ch0, ch1, 0));
+        assert!(idx.has_cross_observer_overlap(s, ch0, ch1, 0));
 
-        // Even with exact 0-epoch residual, an UNTRUSTED_IN seam still cannot mint Commit.
+        // Even with exact 0-epoch residual, an UNTRUSTED_IN junction still cannot mint Commit.
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
         let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();

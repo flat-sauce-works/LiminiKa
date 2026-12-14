@@ -154,7 +154,7 @@ pub enum ReclaimResult {
     /// No elastic slots remain; domain is already at its 100% accuracy floor on this axis.
     AlreadyAtFloor,
     /// Domain is unable to sustain operation on this axis and must enter dormant sleep (`Tier2`).
-    MustSleep,
+    MustSuspend,
 }
 
 /// Scoped read-only recency projection supplied by [`ResourceBroker`] during arbitration callbacks
@@ -224,7 +224,7 @@ pub trait BrokerDomain {
     fn is_focused(&self) -> bool;
 
     /// `true` when this domain is already dormant (`Tier2` asleep).
-    fn is_sleeping(&self) -> bool;
+    fn is_suspended(&self) -> bool;
 
     /// Attempts to free one elastic slot on `axis` without degrading below accuracy floor.
     ///
@@ -235,7 +235,7 @@ pub trait BrokerDomain {
 
     /// Transitions an unfocused domain into dormant sleep (`Tier2`), releasing upstream floor
     /// capacity for the focused domain. Returns `true` if the domain entered sleep.
-    fn sleep_domain(&mut self) -> bool;
+    fn suspend_domain(&mut self) -> bool;
 
     /// Restores at most one slot (or wakes from sleep) on `axis` during sustained calm.
     /// Returns `true` if a restoration step occurred.
@@ -254,21 +254,21 @@ pub struct BrokerPolicy {
     /// Consecutive pressure ticks required before fast elastic single-slot eviction fires.
     pub evict_hold: HoldTicks,
     /// Consecutive pressure ticks required before heavy unfocused-domain sleep fires.
-    pub sleep_hold: HoldTicks,
+    pub suspend_hold: HoldTicks,
     /// Consecutive calm ticks required before gradual single-slot restoration fires.
     pub restore_hold: HoldTicks,
 }
 
 impl BrokerPolicy {
     /// Validates hysteresis deadband (`enter <= exit <= Q7_UNIT`) and duration monotonicity
-    /// (`1 <= evict_hold <= sleep_hold`, `restore_hold >= 1`) fail-closed.
+    /// (`1 <= evict_hold <= suspend_hold`, `restore_hold >= 1`) fail-closed.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self) -> bool {
         self.pressure_enter_headroom_q7 <= self.pressure_exit_headroom_q7
             && self.pressure_exit_headroom_q7 <= Q7_UNIT
             && self.evict_hold.raw() >= 1
-            && self.sleep_hold.raw() >= self.evict_hold.raw()
+            && self.suspend_hold.raw() >= self.evict_hold.raw()
             && self.restore_hold.raw() >= 1
     }
 }
@@ -283,16 +283,16 @@ const INLINE_BROKER_DOMAIN_CAP: usize = 64;
 pub enum BrokerActionPhase {
     /// Phase 1: reclaimed one elastic slot from an unfocused domain.
     UnfocusedElastic = 1,
-    /// Phase 2a: put an unfocused `MustSleep` domain cleanly to sleep (`Tier2`).
-    UnfocusedMustSleep = 2,
-    /// Phase 2b: put an unfocused domain to sleep after `sleep_hold` was reached.
-    UnfocusedSleepHold = 3,
+    /// Phase 2a: put an unfocused `MustSuspend` domain cleanly to sleep (`Tier2`).
+    UnfocusedMustSuspend = 2,
+    /// Phase 2b: put an unfocused domain to sleep after `suspend_hold` was reached.
+    UnfocusedSuspendHold = 3,
     /// Phase 3: reclaimed one elastic slot from the focused domain after unfocused sleep.
     FocusedElastic = 4,
     /// Phase 4: protected the focused domain's 100% accuracy floor with no unfocused domains left.
     FocusedFloorProtected = 5,
     /// Calm phase: restored one slot (or woke a dormant domain) after `restore_hold` was reached.
-    CalmRestore = 6,
+    NominalRestore = 6,
 }
 
 /// Compact 12-byte (`#[repr(C)]`, zero implicit padding, `Copy` POD) causal provenance attached to
@@ -311,7 +311,7 @@ pub struct BrokerActionReason {
     /// Consecutive pressure hold ticks on `axis` (`0` on calm restoration).
     pub pressure_hold: HoldTicks,
     /// Consecutive calm hold ticks reached before window reset (`0` on pressure actions).
-    pub calm_hold: HoldTicks,
+    pub nominal_hold: HoldTicks,
 }
 
 impl BrokerActionReason {
@@ -336,7 +336,7 @@ pub enum BrokerAction {
         reason: BrokerActionReason,
     },
     /// Put an unfocused domain cleanly to sleep (`Tier2`) after sustained floor-overflow pressure.
-    PutDomainToSleep {
+    SuspendDomain {
         /// Contended anonymous axis.
         axis: AxisId,
         /// Unfocused domain transitioned to dormant sleep.
@@ -372,7 +372,7 @@ impl BrokerAction {
     pub const fn axis(self) -> AxisId {
         match self {
             Self::EvictedElasticSlot { axis, .. }
-            | Self::PutDomainToSleep { axis, .. }
+            | Self::SuspendDomain { axis, .. }
             | Self::FocusedFloorProtected { axis, .. }
             | Self::RestoredOneSlot { axis, .. } => axis,
         }
@@ -384,7 +384,7 @@ impl BrokerAction {
     pub const fn domain_id(self) -> DomainId {
         match self {
             Self::EvictedElasticSlot { domain_id, .. }
-            | Self::PutDomainToSleep { domain_id, .. }
+            | Self::SuspendDomain { domain_id, .. }
             | Self::FocusedFloorProtected { domain_id, .. }
             | Self::RestoredOneSlot { domain_id, .. } => domain_id,
         }
@@ -396,7 +396,7 @@ impl BrokerAction {
     pub const fn reason(self) -> BrokerActionReason {
         match self {
             Self::EvictedElasticSlot { reason, .. }
-            | Self::PutDomainToSleep { reason, .. }
+            | Self::SuspendDomain { reason, .. }
             | Self::FocusedFloorProtected { reason, .. }
             | Self::RestoredOneSlot { reason, .. } => reason,
         }
@@ -411,7 +411,7 @@ pub struct AxisHysteresisState {
     /// Consecutive ticks spent inside the pressure band.
     pub pressure_hold: HoldTicks,
     /// Consecutive ticks spent cleanly above the calm exit band.
-    pub calm_hold: HoldTicks,
+    pub nominal_hold: HoldTicks,
 }
 
 /// Compact per-axis physical headroom and hysteresis summary (`12 B`, `Copy` POD).
@@ -428,7 +428,7 @@ pub struct AxisTelemetryEntry {
     /// Consecutive ticks spent inside the pressure band.
     pub pressure_hold: HoldTicks,
     /// Consecutive ticks spent cleanly above the calm exit band.
-    pub calm_hold: HoldTicks,
+    pub nominal_hold: HoldTicks,
 }
 
 impl AxisTelemetryEntry {
@@ -442,7 +442,7 @@ impl AxisTelemetryEntry {
             ceiling_or_fault: false,
             under_pressure: false,
             pressure_hold: HoldTicks::ZERO,
-            calm_hold: HoldTicks::ZERO,
+            nominal_hold: HoldTicks::ZERO,
         }
     }
 }
@@ -643,7 +643,7 @@ impl ResourceBroker {
             axis_states: [AxisHysteresisState {
                 under_pressure: false,
                 pressure_hold: HoldTicks::ZERO,
-                calm_hold: HoldTicks::ZERO,
+                nominal_hold: HoldTicks::ZERO,
             }; MAX_BROKER_AXES],
             telemetry_snapshot: AxisTelemetrySnapshot::empty(),
         })
@@ -719,8 +719,8 @@ impl ResourceBroker {
         // Pass 1: Update two-axis hysteresis for every reported axis first so cross-axis pressure
         // state (`pressured_mask`) is consistent regardless of axis numbering order.
         let mut trigger_evict = [false; MAX_BROKER_AXES];
-        let mut trigger_calm = [false; MAX_BROKER_AXES];
-        let mut calm_hold_fired = [HoldTicks::ZERO; MAX_BROKER_AXES];
+        let mut trigger_nominal = [false; MAX_BROKER_AXES];
+        let mut nominal_hold_fired = [HoldTicks::ZERO; MAX_BROKER_AXES];
         for (idx, maybe_reading) in folded.iter().enumerate() {
             let Some(reading) = *maybe_reading else {
                 continue;
@@ -736,32 +736,32 @@ impl ResourceBroker {
             if enters {
                 st.under_pressure = true;
                 st.pressure_hold = st.pressure_hold.increment();
-                st.calm_hold = HoldTicks::ZERO;
+                st.nominal_hold = HoldTicks::ZERO;
             } else if exits {
                 st.under_pressure = false;
                 st.pressure_hold = HoldTicks::ZERO;
-                st.calm_hold = st.calm_hold.increment();
+                st.nominal_hold = st.nominal_hold.increment();
             } else if st.under_pressure {
                 // Inside deadband while already under pressure -> remain latched, keep counting.
                 st.pressure_hold = st.pressure_hold.increment();
-                st.calm_hold = HoldTicks::ZERO;
+                st.nominal_hold = HoldTicks::ZERO;
             } else {
                 // Inside deadband while calm -> remain calm, do not advance restoration hold.
-                st.calm_hold = HoldTicks::ZERO;
+                st.nominal_hold = HoldTicks::ZERO;
             }
 
-            let mut latched_calm_hold = st.calm_hold;
+            let mut latched_nominal_hold = st.nominal_hold;
             if st.under_pressure {
                 if st.pressure_hold.reached(self.policy.evict_hold) {
                     trigger_evict[idx] = true;
                 }
-            } else if st.calm_hold.reached(self.policy.restore_hold) {
-                // Capture pre-reset `calm_hold` for causal telemetry before resetting the internal
+            } else if st.nominal_hold.reached(self.policy.restore_hold) {
+                // Capture pre-reset `nominal_hold` for causal telemetry before resetting the internal
                 // window counter so failed loads never spin into every-tick retries.
-                latched_calm_hold = st.calm_hold;
-                calm_hold_fired[idx] = st.calm_hold;
-                st.calm_hold = HoldTicks::ZERO;
-                trigger_calm[idx] = true;
+                latched_nominal_hold = st.nominal_hold;
+                nominal_hold_fired[idx] = st.nominal_hold;
+                st.nominal_hold = HoldTicks::ZERO;
+                trigger_nominal[idx] = true;
             }
 
             let bit = 1u8 << idx;
@@ -772,7 +772,7 @@ impl ResourceBroker {
                 ceiling_or_fault: reading.ceiling_or_fault,
                 under_pressure: st.under_pressure,
                 pressure_hold: st.pressure_hold,
-                calm_hold: latched_calm_hold,
+                nominal_hold: latched_nominal_hold,
             };
         }
 
@@ -826,9 +826,9 @@ impl ResourceBroker {
                 {
                     decision.actions.push(action);
                 }
-            } else if trigger_calm[idx]
-                && let Some(action) = self.arbitrate_calm_axis(
-                    (reading, calm_hold_fired[idx], pressured_mask),
+            } else if trigger_nominal[idx]
+                && let Some(action) = self.arbitrate_nominal_axis(
+                    (reading, nominal_hold_fired[idx], pressured_mask),
                     &restored_this_tick[..restored_len],
                     domains,
                     observer_index,
@@ -864,7 +864,7 @@ impl ResourceBroker {
             ceiling_or_fault: u8::from(reading.ceiling_or_fault),
             phase,
             pressure_hold,
-            calm_hold: HoldTicks::ZERO,
+            nominal_hold: HoldTicks::ZERO,
         };
 
         let mut unf_inline = [(0usize, 0u32, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
@@ -915,11 +915,11 @@ impl ResourceBroker {
         let recency = BrokerRecencyView::new(observer_index, now);
 
         // Phase 1: Reclaim one elastic slot from the stalest unfocused domain first.
-        let mut any_must_sleep = false;
-        let mut must_sleep_mask = 0u64;
-        let mut must_sleep_inline = [(0usize, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
-        let mut must_sleep_len = 0usize;
-        let mut must_sleep_heap: Vec<(usize, DomainId)> = Vec::new();
+        let mut any_must_suspend = false;
+        let mut must_suspend_mask = 0u64;
+        let mut must_suspend_inline = [(0usize, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
+        let mut must_suspend_len = 0usize;
+        let mut must_suspend_heap: Vec<(usize, DomainId)> = Vec::new();
         for &(idx, _dt, domain_id) in unfocused.iter() {
             match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
@@ -930,63 +930,65 @@ impl ResourceBroker {
                     });
                 }
                 ReclaimResult::AlreadyAtFloor => {}
-                ReclaimResult::MustSleep => {
-                    any_must_sleep = true;
+                ReclaimResult::MustSuspend => {
+                    any_must_suspend = true;
                     if use_heap {
-                        must_sleep_heap.push((idx, domain_id));
+                        must_suspend_heap.push((idx, domain_id));
                     } else {
-                        must_sleep_mask |= 1u64 << idx;
-                        must_sleep_inline[must_sleep_len] = (idx, domain_id);
-                        must_sleep_len += 1;
+                        must_suspend_mask |= 1u64 << idx;
+                        must_suspend_inline[must_suspend_len] = (idx, domain_id);
+                        must_suspend_len += 1;
                     }
                 }
             }
         }
 
-        let unfocused_must_sleep: &[(usize, DomainId)] = if use_heap {
-            &must_sleep_heap[..]
+        let unfocused_must_suspend: &[(usize, DomainId)] = if use_heap {
+            &must_suspend_heap[..]
         } else {
-            &must_sleep_inline[..must_sleep_len]
+            &must_suspend_inline[..must_suspend_len]
         };
-        let is_must_sleep = |idx: usize| -> bool {
+        let is_must_suspend = |idx: usize| -> bool {
             if use_heap {
-                unfocused_must_sleep.iter().any(|&(m_idx, _)| m_idx == idx)
+                unfocused_must_suspend
+                    .iter()
+                    .any(|&(m_idx, _)| m_idx == idx)
             } else {
-                ((must_sleep_mask >> idx) & 1) != 0
+                ((must_suspend_mask >> idx) & 1) != 0
             }
         };
 
         // Phase 2: Put eligible unfocused domains to dormant sleep (`Tier2`) BEFORE touching any
-        // focused domain's elastic capacity. Explicit `MustSleep` domains sleep immediately; once
-        // `sleep_hold` is reached, all remaining awake unfocused domains sleep in `max Delta t`
+        // focused domain's elastic capacity. Explicit `MustSuspend` domains sleep immediately; once
+        // `suspend_hold` is reached, all remaining awake unfocused domains sleep in `max Delta t`
         // order.
-        let sleep_hold_reached = pressure_hold.reached(self.policy.sleep_hold);
-        for &(idx, domain_id) in unfocused_must_sleep {
-            if !is_domain_dormant(&domains[idx]) && domains[idx].sleep_domain() {
-                return Some(BrokerAction::PutDomainToSleep {
+        let suspend_hold_reached = pressure_hold.reached(self.policy.suspend_hold);
+        for &(idx, domain_id) in unfocused_must_suspend {
+            if !is_domain_dormant(&domains[idx]) && domains[idx].suspend_domain() {
+                return Some(BrokerAction::SuspendDomain {
                     axis,
                     domain_id,
-                    reason: make_reason(BrokerActionPhase::UnfocusedMustSleep),
+                    reason: make_reason(BrokerActionPhase::UnfocusedMustSuspend),
                 });
             }
         }
-        if sleep_hold_reached {
+        if suspend_hold_reached {
             for &(idx, _dt, domain_id) in unfocused.iter() {
-                if !is_must_sleep(idx)
+                if !is_must_suspend(idx)
                     && !is_domain_dormant(&domains[idx])
-                    && domains[idx].sleep_domain()
+                    && domains[idx].suspend_domain()
                 {
-                    return Some(BrokerAction::PutDomainToSleep {
+                    return Some(BrokerAction::SuspendDomain {
                         axis,
                         domain_id,
-                        reason: make_reason(BrokerActionPhase::UnfocusedSleepHold),
+                        reason: make_reason(BrokerActionPhase::UnfocusedSuspendHold),
                     });
                 }
             }
         }
 
-        let any_unfocused_pending_sleep =
-            !sleep_hold_reached && unfocused.iter().any(|&(idx, _, _)| !is_must_sleep(idx));
+        let any_unfocused_pending_suspend =
+            !suspend_hold_reached && unfocused.iter().any(|&(idx, _, _)| !is_must_suspend(idx));
 
         // Phase 3: Reclaim one elastic slot from the focused domain only after all eligible
         // unfocused elastic evictions and sleeps have been exhausted.
@@ -1000,16 +1002,16 @@ impl ResourceBroker {
                     });
                 }
                 ReclaimResult::AlreadyAtFloor => {}
-                ReclaimResult::MustSleep => {
-                    any_must_sleep = true;
+                ReclaimResult::MustSuspend => {
+                    any_must_suspend = true;
                 }
             }
         }
 
         // Phase 4: Protect the focused domain's 100% accuracy floor when no unfocused awake
         // domain can still be put to sleep.
-        if !any_unfocused_pending_sleep
-            && (sleep_hold_reached || any_must_sleep)
+        if !any_unfocused_pending_suspend
+            && (suspend_hold_reached || any_must_suspend)
             && let Some(&(_, _, focused_id)) = focused.first()
         {
             return Some(BrokerAction::FocusedFloorProtected {
@@ -1022,7 +1024,7 @@ impl ResourceBroker {
         None
     }
 
-    fn arbitrate_calm_axis<D: BrokerDomain>(
+    fn arbitrate_nominal_axis<D: BrokerDomain>(
         &self,
         axis_ctx: (AxisReading, HoldTicks, u8),
         restored_this_tick: &[DomainId],
@@ -1030,16 +1032,16 @@ impl ResourceBroker {
         observer_index: &ObserverIndex,
         now: LogicalEpoch,
     ) -> Option<BrokerAction> {
-        let (reading, calm_hold, pressured_mask) = axis_ctx;
+        let (reading, nominal_hold, pressured_mask) = axis_ctx;
         let axis = reading.axis;
         let axis_bit = axis.bit();
         let reason = BrokerActionReason {
             axis,
             headroom_q7: reading.headroom_q7,
             ceiling_or_fault: u8::from(reading.ceiling_or_fault),
-            phase: BrokerActionPhase::CalmRestore,
+            phase: BrokerActionPhase::NominalRestore,
             pressure_hold: HoldTicks::ZERO,
-            calm_hold,
+            nominal_hold,
         };
 
         // Restore in reverse priority: focused first, then smallest `Delta t` (most recent), then
@@ -1096,7 +1098,7 @@ impl ResourceBroker {
 
 #[inline(always)]
 fn is_domain_dormant<D: BrokerDomain>(domain: &D) -> bool {
-    domain.is_sleeping() || domain.current_tier() == OffloadTier::Tier2
+    domain.is_suspended() || domain.current_tier() == OffloadTier::Tier2
 }
 
 #[cfg(test)]
@@ -1107,7 +1109,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ActionKind {
         Evict,
-        Sleep,
+        Suspend,
         Floor,
         Restore,
     }
@@ -1118,7 +1120,7 @@ mod tests {
             .map(|a| {
                 let kind = match a {
                     BrokerAction::EvictedElasticSlot { .. } => ActionKind::Evict,
-                    BrokerAction::PutDomainToSleep { .. } => ActionKind::Sleep,
+                    BrokerAction::SuspendDomain { .. } => ActionKind::Suspend,
                     BrokerAction::FocusedFloorProtected { .. } => ActionKind::Floor,
                     BrokerAction::RestoredOneSlot { .. } => ActionKind::Restore,
                 };
@@ -1175,12 +1177,12 @@ mod tests {
             self.focused
         }
 
-        fn is_sleeping(&self) -> bool {
+        fn is_suspended(&self) -> bool {
             self.tier == OffloadTier::Tier2
         }
 
         fn reclaim_one(&mut self, axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
-            if (self.mask & axis.bit()) == 0 || self.is_sleeping() {
+            if (self.mask & axis.bit()) == 0 || self.is_suspended() {
                 return ReclaimResult::AlreadyAtFloor;
             }
             if self.elastic_slots > 0 {
@@ -1194,8 +1196,8 @@ mod tests {
             }
         }
 
-        fn sleep_domain(&mut self) -> bool {
-            if self.is_sleeping() {
+        fn suspend_domain(&mut self) -> bool {
+            if self.is_suspended() {
                 return false;
             }
             self.elastic_slots = 0;
@@ -1207,7 +1209,7 @@ mod tests {
             if (self.mask & axis.bit()) == 0 {
                 return false;
             }
-            if self.is_sleeping() {
+            if self.is_suspended() {
                 self.tier = OffloadTier::Tier1;
                 return true;
             }
@@ -1236,7 +1238,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(2),
-            sleep_hold: HoldTicks::new(4),
+            suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(2),
         };
         let mut broker = ResourceBroker::new(policy).expect("valid policy");
@@ -1351,15 +1353,15 @@ mod tests {
         );
         assert_eq!(
             summarize_actions(&d_h4.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+            vec![(ActionKind::Suspend, axis0, DomainId(2))]
         );
         assert_eq!(
             d_h4.actions[0].reason().phase,
-            BrokerActionPhase::UnfocusedSleepHold
+            BrokerActionPhase::UnfocusedSuspendHold
         );
-        assert!(domains[1].is_sleeping());
+        assert!(domains[1].is_suspended());
         assert_eq!(domains[1].current_tier(), OffloadTier::Tier2);
-        assert!(!domains[0].is_sleeping());
+        assert!(!domains[0].is_suspended());
         assert!(domains[0].floor_intact);
 
         // Continued extreme load with only focused DomainA awake reports FocusedFloorProtected
@@ -1392,12 +1394,15 @@ mod tests {
             summarize_actions(&d_rest1.actions),
             vec![(ActionKind::Restore, axis0, DomainId(1))]
         );
-        assert_eq!(d_rest1.actions[0].reason().calm_hold, policy.restore_hold);
         assert_eq!(
-            broker.telemetry_snapshot().entry(axis0).calm_hold,
+            d_rest1.actions[0].reason().nominal_hold,
             policy.restore_hold
         );
-        assert_eq!(broker.axis_state(axis0).calm_hold, HoldTicks::ZERO);
+        assert_eq!(
+            broker.telemetry_snapshot().entry(axis0).nominal_hold,
+            policy.restore_hold
+        );
+        assert_eq!(broker.axis_state(axis0).nominal_hold, HoldTicks::ZERO);
         assert_eq!(domains[0].elastic_slots, 1);
         assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
 
@@ -1418,7 +1423,7 @@ mod tests {
             summarize_actions(&d_rest2.actions),
             vec![(ActionKind::Restore, axis0, DomainId(2))]
         );
-        assert!(!domains[1].is_sleeping());
+        assert!(!domains[1].is_suspended());
         assert_eq!(domains[1].current_tier(), OffloadTier::Tier1);
     }
 
@@ -1428,7 +1433,7 @@ mod tests {
             pressure_enter_headroom_q7: 90,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(2),
+            suspend_hold: HoldTicks::new(2),
             restore_hold: HoldTicks::new(1),
         };
         assert!(ResourceBroker::new(bad_deadband).is_none());
@@ -1437,7 +1442,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(3),
-            sleep_hold: HoldTicks::new(2),
+            suspend_hold: HoldTicks::new(2),
             restore_hold: HoldTicks::new(1),
         };
         assert!(ResourceBroker::new(bad_holds).is_none());
@@ -1459,12 +1464,12 @@ mod tests {
     }
 
     #[test]
-    fn broker_waits_for_sleep_hold_before_reporting_focused_floor_protected() {
+    fn broker_waits_for_suspend_hold_before_reporting_focused_floor_protected() {
         let policy = BrokerPolicy {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(3),
+            suspend_hold: HoldTicks::new(3),
             restore_hold: HoldTicks::new(2),
         };
         let mut broker = ResourceBroker::new(policy).expect("valid policy");
@@ -1481,7 +1486,7 @@ mod tests {
             MockDomain::new(2, 1, axis0.bit(), false, 0),
         ];
 
-        // Ticks 1 and 2 (< sleep_hold=3): unfocused domain is still awake awaiting sleep_hold,
+        // Ticks 1 and 2 (< suspend_hold=3): unfocused domain is still awake awaiting suspend_hold,
         // so broker must NOT prematurely report FocusedFloorProtected.
         for _ in 0..2 {
             let dec = broker.arbitrate_tick(
@@ -1492,12 +1497,12 @@ mod tests {
             );
             assert!(
                 dec.actions.is_empty(),
-                "expected no premature action before sleep_hold, got {:?}",
+                "expected no premature action before suspend_hold, got {:?}",
                 dec.actions
             );
         }
 
-        // Tick 3 (== sleep_hold): puts unfocused domain to sleep cleanly.
+        // Tick 3 (== suspend_hold): puts unfocused domain to sleep cleanly.
         let dec3 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 20, false)],
             &mut domains,
@@ -1506,9 +1511,9 @@ mod tests {
         );
         assert_eq!(
             summarize_actions(&dec3.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+            vec![(ActionKind::Suspend, axis0, DomainId(2))]
         );
-        assert!(domains[1].is_sleeping());
+        assert!(domains[1].is_suspended());
 
         // Tick 4: no unfocused awake domain remains -> now emits FocusedFloorProtected.
         let dec4 = broker.arbitrate_tick(
@@ -1529,7 +1534,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(2),
-            sleep_hold: HoldTicks::new(3),
+            suspend_hold: HoldTicks::new(3),
             restore_hold: HoldTicks::new(2),
         };
         let axis0 = AxisId::new(0).unwrap();
@@ -1594,14 +1599,15 @@ mod tests {
     }
 
     #[test]
-    fn broker_resets_calm_hold_on_restore_failure_and_handles_must_sleep_and_declined_sleep() {
+    fn broker_resets_nominal_hold_on_restore_failure_and_handles_must_suspend_and_declined_suspend()
+    {
         struct CustomDomain {
             id: DomainId,
             space: SpaceId,
             mask: u8,
             focused: bool,
             sleeping: bool,
-            force_must_sleep: bool,
+            force_must_suspend: bool,
             allow_sleep: bool,
             restore_attempts: usize,
         }
@@ -1626,7 +1632,7 @@ mod tests {
             fn is_focused(&self) -> bool {
                 self.focused
             }
-            fn is_sleeping(&self) -> bool {
+            fn is_suspended(&self) -> bool {
                 self.sleeping
             }
             fn reclaim_one(
@@ -1634,13 +1640,13 @@ mod tests {
                 _axis: AxisId,
                 _recency: BrokerRecencyView<'_>,
             ) -> ReclaimResult {
-                if self.force_must_sleep {
-                    ReclaimResult::MustSleep
+                if self.force_must_suspend {
+                    ReclaimResult::MustSuspend
                 } else {
                     ReclaimResult::AlreadyAtFloor
                 }
             }
-            fn sleep_domain(&mut self) -> bool {
+            fn suspend_domain(&mut self) -> bool {
                 if self.allow_sleep && !self.focused && !self.sleeping {
                     self.sleeping = true;
                     true
@@ -1658,7 +1664,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(4),
+            suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(3),
         };
         let axis0 = AxisId::new(0).unwrap();
@@ -1667,7 +1673,7 @@ mod tests {
         obs.record_macro_activity(SpaceId(1), LogicalEpoch::new(2));
         let now = LogicalEpoch::new(10);
 
-        // 1. Failing restore_one must reset calm_hold (pacing retries to once per restore_hold=3).
+        // 1. Failing restore_one must reset nominal_hold (pacing retries to once per restore_hold=3).
         let mut b_calm = ResourceBroker::new(policy).unwrap();
         let mut d_fail = [CustomDomain {
             id: DomainId(1),
@@ -1675,7 +1681,7 @@ mod tests {
             mask: axis0.bit(),
             focused: true,
             sleeping: false,
-            force_must_sleep: false,
+            force_must_suspend: false,
             allow_sleep: false,
             restore_attempts: 0,
         }];
@@ -1689,7 +1695,7 @@ mod tests {
         }
         assert_eq!(d_fail[0].restore_attempts, 2);
 
-        // 2. Unfocused MustSleep sleeps immediately before sleep_hold=4.
+        // 2. Unfocused MustSuspend sleeps immediately before suspend_hold=4.
         let mut b_ms = ResourceBroker::new(policy).unwrap();
         let mut d_ms = [
             CustomDomain {
@@ -1698,7 +1704,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: true,
                 sleeping: false,
-                force_must_sleep: false,
+                force_must_suspend: false,
                 allow_sleep: false,
                 restore_attempts: 0,
             },
@@ -1708,7 +1714,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: false,
                 sleeping: false,
-                force_must_sleep: true,
+                force_must_suspend: true,
                 allow_sleep: true,
                 restore_attempts: 0,
             },
@@ -1717,14 +1723,14 @@ mod tests {
             b_ms.arbitrate_tick(&[AxisReading::new(axis0, 10, true)], &mut d_ms, &obs, now);
         assert_eq!(
             summarize_actions(&dec_ms.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+            vec![(ActionKind::Suspend, axis0, DomainId(2))]
         );
         assert_eq!(
             dec_ms.actions[0].reason().phase,
-            BrokerActionPhase::UnfocusedMustSleep
+            BrokerActionPhase::UnfocusedMustSuspend
         );
 
-        // 3. When unfocused declines sleep_domain(), broker still protects focused floor.
+        // 3. When unfocused declines suspend_domain(), broker still protects focused floor.
         let mut b_decl = ResourceBroker::new(policy).unwrap();
         let mut d_decl = [
             CustomDomain {
@@ -1733,7 +1739,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: true,
                 sleeping: false,
-                force_must_sleep: false,
+                force_must_suspend: false,
                 allow_sleep: false,
                 restore_attempts: 0,
             },
@@ -1743,7 +1749,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: false,
                 sleeping: false,
-                force_must_sleep: false,
+                force_must_suspend: false,
                 allow_sleep: false,
                 restore_attempts: 0,
             },
@@ -1758,7 +1764,7 @@ mod tests {
             vec![(ActionKind::Floor, axis0, DomainId(1))]
         );
 
-        // 4. Before `sleep_hold`, only the specific unfocused domain that returned `MustSleep`
+        // 4. Before `suspend_hold`, only the specific unfocused domain that returned `MustSuspend`
         //    may be put to sleep; a staler unfocused `AlreadyAtFloor` peer must remain awake.
         let mut obs_multi = ObserverIndex::new(3, 8);
         let _ = obs_multi.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
@@ -1773,7 +1779,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: true,
                 sleeping: false,
-                force_must_sleep: false,
+                force_must_suspend: false,
                 allow_sleep: false,
                 restore_attempts: 0,
             },
@@ -1783,7 +1789,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: false,
                 sleeping: false,
-                force_must_sleep: false, // AlreadyAtFloor, staler (dt = 99)
+                force_must_suspend: false, // AlreadyAtFloor, staler (dt = 99)
                 allow_sleep: true,
                 restore_attempts: 0,
             },
@@ -1793,7 +1799,7 @@ mod tests {
                 mask: axis0.bit(),
                 focused: false,
                 sleeping: false,
-                force_must_sleep: true, // MustSleep, fresher (dt = 10)
+                force_must_suspend: true, // MustSuspend, fresher (dt = 10)
                 allow_sleep: true,
                 restore_attempts: 0,
             },
@@ -1806,17 +1812,17 @@ mod tests {
         );
         assert_eq!(
             summarize_actions(&dec_target.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(3))]
+            vec![(ActionKind::Suspend, axis0, DomainId(3))]
         );
         assert!(
             !d_target[1].sleeping,
             "staler AlreadyAtFloor peer must stay awake"
         );
-        assert!(d_target[2].sleeping, "MustSleep domain must sleep");
+        assert!(d_target[2].sleeping, "MustSuspend domain must sleep");
     }
 
     #[test]
-    fn unfocused_must_sleep_takes_priority_over_focused_elastic_eviction() {
+    fn unfocused_must_suspend_takes_priority_over_focused_elastic_eviction() {
         struct MixedDomain {
             id: DomainId,
             space: SpaceId,
@@ -1824,7 +1830,7 @@ mod tests {
             focused: bool,
             tier: OffloadTier,
             elastic_slots: usize,
-            must_sleep: bool,
+            must_suspend: bool,
         }
 
         impl BrokerDomain for MixedDomain {
@@ -1843,7 +1849,7 @@ mod tests {
             fn is_focused(&self) -> bool {
                 self.focused
             }
-            fn is_sleeping(&self) -> bool {
+            fn is_suspended(&self) -> bool {
                 self.tier == OffloadTier::Tier2
             }
             fn reclaim_one(
@@ -1851,11 +1857,11 @@ mod tests {
                 axis: AxisId,
                 _recency: BrokerRecencyView<'_>,
             ) -> ReclaimResult {
-                if (self.mask & axis.bit()) == 0 || self.is_sleeping() {
+                if (self.mask & axis.bit()) == 0 || self.is_suspended() {
                     return ReclaimResult::AlreadyAtFloor;
                 }
-                if self.must_sleep {
-                    return ReclaimResult::MustSleep;
+                if self.must_suspend {
+                    return ReclaimResult::MustSuspend;
                 }
                 if self.elastic_slots > 0 {
                     self.elastic_slots -= 1;
@@ -1867,8 +1873,8 @@ mod tests {
                     ReclaimResult::AlreadyAtFloor
                 }
             }
-            fn sleep_domain(&mut self) -> bool {
-                if self.focused || self.is_sleeping() {
+            fn suspend_domain(&mut self) -> bool {
+                if self.focused || self.is_suspended() {
                     return false;
                 }
                 self.elastic_slots = 0;
@@ -1884,7 +1890,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(4),
+            suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(2),
         };
         let axis0 = AxisId::new(0).unwrap();
@@ -1902,7 +1908,7 @@ mod tests {
                 focused: true,
                 tier: OffloadTier::Tier0,
                 elastic_slots: 2,
-                must_sleep: false,
+                must_suspend: false,
             },
             MixedDomain {
                 id: DomainId(2),
@@ -1911,11 +1917,11 @@ mod tests {
                 focused: false,
                 tier: OffloadTier::Tier1,
                 elastic_slots: 0,
-                must_sleep: true,
+                must_suspend: true,
             },
         ];
 
-        // Tick 1: unfocused DomainId(2) signals MustSleep while focused DomainId(1) still holds
+        // Tick 1: unfocused DomainId(2) signals MustSuspend while focused DomainId(1) still holds
         // elastic slots. Broker must sleep DomainId(2) BEFORE evicting focused elastic slots.
         let dec1 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 10, true)],
@@ -1925,10 +1931,10 @@ mod tests {
         );
         assert_eq!(
             summarize_actions(&dec1.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(2))],
-            "unfocused MustSleep must preempt focused elastic eviction"
+            vec![(ActionKind::Suspend, axis0, DomainId(2))],
+            "unfocused MustSuspend must preempt focused elastic eviction"
         );
-        assert!(domains[1].is_sleeping());
+        assert!(domains[1].is_suspended());
         assert_eq!(domains[0].elastic_slots, 2);
 
         // Tick 2: now that all unfocused domains are sleeping, focused elastic reclamation proceeds.
@@ -1946,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn focused_only_and_multi_unfocused_sleep_order_and_asymmetric_axis_arbitration() {
+    fn focused_only_and_multi_unfocused_suspend_order_and_asymmetric_axis_arbitration() {
         let axis0 = AxisId::new(0).unwrap();
         let axis1 = AxisId::new(1).unwrap();
         let axis2 = AxisId::new(2).unwrap();
@@ -1963,7 +1969,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(2),
+            suspend_hold: HoldTicks::new(2),
             restore_hold: HoldTicks::new(2),
         };
         let mut b_solo = ResourceBroker::new(policy_solo).unwrap();
@@ -1989,15 +1995,15 @@ mod tests {
             summarize_actions(&s2.actions),
             vec![(ActionKind::Floor, axis0, DomainId(1))]
         );
-        assert!(!d_solo[0].is_sleeping());
+        assert!(!d_solo[0].is_suspended());
 
-        // (b) Once sleep_hold is reached, ALL unfocused domains complete sleep in max Delta t
+        // (b) Once suspend_hold is reached, ALL unfocused domains complete sleep in max Delta t
         // order BEFORE focused elastic reclamation starts (zero skips, zero loops).
         let policy_order = BrokerPolicy {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(1),
+            suspend_hold: HoldTicks::new(1),
             restore_hold: HoldTicks::new(2),
         };
         let mut b_ord = ResourceBroker::new(policy_order).unwrap();
@@ -2009,16 +2015,16 @@ mod tests {
         let o1 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
             summarize_actions(&o1.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(2))]
+            vec![(ActionKind::Suspend, axis0, DomainId(2))]
         );
         assert_eq!(d_ord[0].elastic_slots, 2);
 
         let o2 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
         assert_eq!(
             summarize_actions(&o2.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(3))]
+            vec![(ActionKind::Suspend, axis0, DomainId(3))]
         );
-        assert!(d_ord[1].is_sleeping() && d_ord[2].is_sleeping());
+        assert!(d_ord[1].is_suspended() && d_ord[2].is_suspended());
         assert_eq!(d_ord[0].elastic_slots, 2);
 
         let o3 = b_ord.arbitrate_tick(&[AxisReading::new(axis0, 8, true)], &mut d_ord, &obs, now);
@@ -2036,7 +2042,7 @@ mod tests {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(2),
+            suspend_hold: HoldTicks::new(2),
             restore_hold: HoldTicks::new(2),
         };
         let mut b_asym = ResourceBroker::new(policy_asym).unwrap();
@@ -2061,10 +2067,10 @@ mod tests {
         let a2 = b_asym.arbitrate_tick(&asym_pressure, &mut d_asym, &obs, now);
         assert_eq!(
             summarize_actions(&a2.actions),
-            vec![(ActionKind::Sleep, axis0, DomainId(10))]
+            vec![(ActionKind::Suspend, axis0, DomainId(10))]
         );
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier2);
-        assert!(d_asym[0].is_sleeping());
+        assert!(d_asym[0].is_suspended());
         assert_eq!(d_asym[1].current_tier(), OffloadTier::Tier0);
         assert_eq!(d_asym[1].elastic_slots, 2);
 
@@ -2080,7 +2086,7 @@ mod tests {
             summarize_actions(&r1.actions),
             vec![(ActionKind::Restore, axis0, DomainId(10))]
         );
-        assert!(!d_asym[0].is_sleeping());
+        assert!(!d_asym[0].is_suspended());
         assert_eq!(d_asym[0].current_tier(), OffloadTier::Tier1);
 
         let _ = b_asym.arbitrate_tick(&asym_calm, &mut d_asym, &obs, now);
@@ -2105,7 +2111,7 @@ mod tests {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(2),
-            sleep_hold: HoldTicks::new(4),
+            suspend_hold: HoldTicks::new(4),
             restore_hold: HoldTicks::new(2),
         };
         let mut broker = ResourceBroker::new(policy).expect("valid policy");
@@ -2215,7 +2221,7 @@ mod tests {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
             evict_hold: HoldTicks::new(1),
-            sleep_hold: HoldTicks::new(1),
+            suspend_hold: HoldTicks::new(1),
             restore_hold: HoldTicks::new(1),
         };
         let mut broker = ResourceBroker::new(policy).unwrap();

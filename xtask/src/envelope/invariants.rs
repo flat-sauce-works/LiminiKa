@@ -484,11 +484,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-10",
         slug: "paged-unpaged-parity",
-        title: "Bit-Exact Paged vs Unpaged State & Worldline Parity (0.000000 Drift)",
+        title: "Bit-Exact Paged vs Unpaged State & Epoch Parity (0.000000 Drift)",
         scope: "Host + Store + LLM",
         failure_symptom: concat!(
             "Cold eviction/reload diverges from RAM LRU hit in pulses, absence ticks, ",
-            "worldlines, or GPU logits."
+            "epoch headers, or GPU logits."
         ),
         cadence: ExecutionCadence::CiPlusLocalGpu,
         coverage: CoverageMatrix {
@@ -502,7 +502,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::RustTest {
                 file: "crates/host/tests/domain_runtime_integration.rs",
-                fn_name: "flagless_freeze_cold_birth_guard_and_ram_vs_store_reload_bit_exact_parity",
+                fn_name: "flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -517,7 +517,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "crates/store/tests/spec_and_package.rs",
-                fn_name: "real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact",
+                fn_name: "real_disk_lmnkl_v2_epoch_reload_matches_ram_lru_hit_bit_exact",
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {
@@ -564,11 +564,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     },
     InvariantObligation {
         id: "INV-12",
-        slug: "worldline-clock-timeless",
-        title: "Two-Axis Worldline Clocks, NTP Rollback Safety & Timeless Immutability",
+        slug: "epoch-clock-timeless",
+        title: "Two-Axis Epoch Clocks, NTP Rollback Safety & Timeless Immutability",
         scope: "Lv.3 Host",
         failure_symptom: concat!(
-            "Timeless epoch advances, backward wall-clock panics/underflows, or calm turn ",
+            "Timeless epoch advances, backward wall-clock panics/underflows, or nominal turn ",
             "double-steps local_epoch."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -588,7 +588,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "crates/host/tests/domain_runtime_integration.rs",
-                fn_name: "domain_runtime_calm_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view",
+                fn_name: "domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -604,7 +604,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         title: "Single-Broker Asymmetric Contention, Focus Floor & Bounded Quarantine",
         scope: "Host + LLM Adapter",
         failure_symptom: concat!(
-            "Focused accuracy floor degrades before unfocused sleep, cross-axis thrashing ",
+            "Focused accuracy floor degrades before unfocused suspend, cross-axis thrashing ",
             "occurs, or broken slot phantom-wakes."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -619,7 +619,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         anchors: &[
             VerificationAnchor::RustTest {
                 file: "crates/host/src/broker.rs",
-                fn_name: "unfocused_must_sleep_takes_priority_over_focused_elastic_eviction",
+                fn_name: "unfocused_must_suspend_takes_priority_over_focused_elastic_eviction",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -629,7 +629,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/tests/runtime_bridge_e2e.rs",
-                fn_name: "broker_domain_quarantined_sleep_must_not_phantom_wake_after_tick_7",
+                fn_name: "broker_domain_quarantined_suspend_must_not_phantom_wake_after_tick_7",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -854,7 +854,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "adapters/llm/src/contour.rs",
-                fn_name: "projects_calm_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake",
+                fn_name: "projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {

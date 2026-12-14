@@ -911,7 +911,7 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
         if out_p.pulse != out_u.pulse
             || out_p.tension != out_u.tension
             || out_p.absence_ticks != out_u.absence_ticks
-            || out_p.horizon_matches != out_u.horizon_matches
+            || out_p.pending_matches != out_u.pending_matches
             || out_p.trace_deposited != out_u.trace_deposited
         {
             return (
@@ -941,7 +941,7 @@ fn run_parity_verifier(ops: &[ParityOp]) -> (Option<FailureReport>, usize) {
             );
         }
         for sid in 0..5u32 {
-            if vp.space_worldline(SpaceId(sid)) != vu.space_worldline(SpaceId(sid))
+            if vp.space_epoch_header(SpaceId(sid)) != vu.space_epoch_header(SpaceId(sid))
                 || vp.space_pulse(SpaceId(sid)) != vu.space_pulse(SpaceId(sid))
             {
                 return (
@@ -1013,7 +1013,7 @@ struct FullRuntimeDigest {
     pulses: Vec<Option<BoundaryPulse>>,
     step_counts: Vec<Option<u32>>,
     dirty_flags: Vec<Option<bool>>,
-    worldlines: Vec<Option<liminika_host::SpaceWorldlineHeader>>,
+    worldlines: Vec<Option<liminika_host::SpaceEpochHeader>>,
     store_entries: BTreeMap<String, DormantSpaceState>,
 }
 
@@ -1037,7 +1037,9 @@ fn capture_full_digest(rt: &DomainRuntime, store: &FaultyMemStore) -> FullRuntim
             .map(|i| loc.space_step_count(SpaceId(i)))
             .collect(),
         dirty_flags: (0..5u32).map(|i| loc.space_is_dirty(SpaceId(i))).collect(),
-        worldlines: (0..5u32).map(|i| loc.space_worldline(SpaceId(i))).collect(),
+        worldlines: (0..5u32)
+            .map(|i| loc.space_epoch_header(SpaceId(i)))
+            .collect(),
         store_entries: store.snapshot_entries(),
     }
 }
@@ -1308,7 +1310,7 @@ fn run_taint_confinement_check(ops: &[TaintOp]) -> Option<FailureReport> {
         if pub_v.is_space_visible(SpaceId(4))
             || pub_v.space_name(SpaceId(4)).is_some()
             || pub_v.space_pulse(SpaceId(4)).is_some()
-            || pub_v.space_worldline(SpaceId(4)).is_some()
+            || pub_v.space_epoch_header(SpaceId(4)).is_some()
             || pub_v.space_step_count(SpaceId(4)).is_some()
         {
             return Some(FailureReport {
@@ -1420,7 +1422,7 @@ impl BrokerDomain for SimBrokerDomain {
         self.focused
     }
 
-    fn is_sleeping(&self) -> bool {
+    fn is_suspended(&self) -> bool {
         self.sleeping
     }
 
@@ -1439,7 +1441,7 @@ impl BrokerDomain for SimBrokerDomain {
         }
     }
 
-    fn sleep_domain(&mut self) -> bool {
+    fn suspend_domain(&mut self) -> bool {
         if self.focused || self.sleeping {
             return false;
         }
@@ -1541,7 +1543,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
         pressure_enter_headroom_q7: 32,
         pressure_exit_headroom_q7: 64,
         evict_hold: HoldTicks::new(2),
-        sleep_hold: HoldTicks::new(4),
+        suspend_hold: HoldTicks::new(4),
         restore_hold: HoldTicks::new(2),
     };
     let mut rt = DomainRuntime::new(
@@ -1635,7 +1637,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                     domain_id,
                     reason,
                 }
-                | BrokerAction::PutDomainToSleep {
+                | BrokerAction::SuspendDomain {
                     axis,
                     domain_id,
                     reason,
@@ -1666,7 +1668,7 @@ fn run_broker_protection_check(ops: &[BrokerTickOp]) -> Option<FailureReport> {
                     domain_id,
                     reason,
                 } => {
-                    if reason.axis != axis || reason.calm_hold.raw() == 0 {
+                    if reason.axis != axis || reason.nominal_hold.raw() == 0 {
                         return Some(FailureReport {
                             kind: FailureKind::BrokerViolation,
                             detail: format!(
@@ -1987,7 +1989,7 @@ fn dst_cross_boundary_timeless_parent_turn_and_fault_telemetry_check() {
             // Timeless target must never advance its own local_epoch via CrossBoundaryLink.
             let lv = rt_paged.whole_view(TelemetryScope::LocalInclusive);
             assert_eq!(
-                lv.space_worldline(SpaceId(3)).unwrap().local_epoch,
+                lv.space_epoch_header(SpaceId(3)).unwrap().local_epoch,
                 LogicalEpoch::ZERO,
                 "timeless target must remain at epoch 0"
             );
@@ -2245,7 +2247,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         pressure_enter_headroom_q7: 32,
         pressure_exit_headroom_q7: 64,
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(2),
     };
     let mut broker_rt = DomainRuntime::new(
@@ -2301,7 +2303,7 @@ fn dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard() {
         assert!(!domains[0].sleeping && domains[0].total_slots() >= domains[0].floor_slots);
         for act in dec.actions {
             match act {
-                BrokerAction::PutDomainToSleep { .. } => hits.tier2_sleep += 1,
+                BrokerAction::SuspendDomain { .. } => hits.tier2_sleep += 1,
                 BrokerAction::RestoredOneSlot { .. } => hits.tier2_restore += 1,
                 _ => {}
             }

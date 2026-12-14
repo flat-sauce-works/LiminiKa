@@ -48,19 +48,15 @@ pub const PORT_EGRESS: usize = 3;
 /// Port index 4: cross-turn externalized residual memory port (`PORT_ROLE_RESIDUAL`).
 pub const PORT_RESIDUAL: usize = 4;
 
-/// Lane index 0: bypass-eligible calm pass-through lane (zero steering perturbation).
-pub const LANE_CALM_PASS: usize = 0;
-/// Lane index 1: cross-turn memory steering lane (activates on verified bridge).
+/// Lane index 0: bypass-eligible nominal pass-through lane (zero steering perturbation).
+pub const LANE_NOMINAL_PASS: usize = 0;
+/// Lane index 1: cross-turn memory steering lane (activates on verified link).
 pub const LANE_MEMORY_STEER: usize = 1;
-/// Lane index 2: local-only containment lane (never bridges to egress sink).
+/// Lane index 2: local-only containment lane (never links to egress sink).
 pub const LANE_GUARD_CONTAIN: usize = 2;
 
 /// Default capacity for `TraceBank`, `PendingMap`, and `ShortTextMemory`.
 pub const DEFAULT_MEMORY_CAPACITY: usize = 16;
-
-/// Default 4x4-bit sub-band mask (`0x0F0F_0F0F`) giving balanced LSH locality across four bands
-/// while remaining 100% inside the `Lv.0` 32-bit `locality_sig` wire contract.
-pub const DEFAULT_SUBBAND_MASK: u32 = 0x0F0F_0F0F;
 
 /// Lightweight text record retained beside `TraceBank` and `PendingMap` for cross-turn recall.
 ///
@@ -381,7 +377,7 @@ pub fn build_default_llm_topology() -> SpaceTopology {
 
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.lane_count = 3;
-    topo.lanes[LANE_CALM_PASS] =
+    topo.lanes[LANE_NOMINAL_PASS] =
         LaneSpec::new(1 << PORT_ANCHOR, 1 << PORT_ANCHOR, 8, LANE_FLAG_BYPASS_OK);
     topo.lanes[LANE_MEMORY_STEER] = LaneSpec::new(
         (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
@@ -1266,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn default_llm_topology_routes_calm_memory_and_guard_to_primary_lanes() {
+    fn default_llm_topology_routes_nominal_memory_and_guard_to_primary_lanes() {
         let topo = build_default_llm_topology();
         assert!(topo.validate().is_ok());
 
@@ -1310,8 +1306,8 @@ mod tests {
         };
         let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
         assert!(d_calm.early_nominal_return);
-        assert_eq!(d_calm.lane.primary_lane, LANE_CALM_PASS as u8);
-        assert_eq!(d_calm.lane.active_lane_mask, 1 << LANE_CALM_PASS);
+        assert_eq!(d_calm.lane.primary_lane, LANE_NOMINAL_PASS as u8);
+        assert_eq!(d_calm.lane.active_lane_mask, 1 << LANE_NOMINAL_PASS);
 
         // 2. MemorySteer turn (reads_secret = false) -> LANE_MEMORY_STEER primary,
         //    LANE_GUARD_CONTAIN strictly excluded.
@@ -1335,7 +1331,7 @@ mod tests {
         assert!(d_mem.lane.is_selected());
         assert_eq!(d_mem.lane.primary_lane, LANE_MEMORY_STEER as u8);
         assert_eq!(d_mem.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
-        assert_eq!(d_mem.lane.active_lane_mask & (1 << LANE_CALM_PASS), 0);
+        assert_eq!(d_mem.lane.active_lane_mask & (1 << LANE_NOMINAL_PASS), 0);
         assert_eq!(d_mem.lane.active_lane_mask & (1 << LANE_GUARD_CONTAIN), 0);
         assert_ne!(
             d_mem.tension().kind,
@@ -1369,7 +1365,7 @@ mod tests {
         assert!(d_guard.lane.is_selected());
         assert_eq!(d_guard.lane.primary_lane, LANE_GUARD_CONTAIN as u8);
         assert_eq!(d_guard.lane.active_lane_mask, 1 << LANE_GUARD_CONTAIN);
-        assert_eq!(d_guard.lane.active_lane_mask & (1 << LANE_CALM_PASS), 0);
+        assert_eq!(d_guard.lane.active_lane_mask & (1 << LANE_NOMINAL_PASS), 0);
         assert_eq!(d_guard.lane.active_lane_mask & (1 << LANE_MEMORY_STEER), 0);
         assert_ne!(
             d_guard.tension().kind,
@@ -1465,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn recalled_secret_horizon_still_triggers_triad_when_trace_bank_is_empty() {
+    fn recalled_secret_pending_still_triggers_triad_when_trace_bank_is_empty() {
         let artifact = build_artifact();
         let mut bridge =
             LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();

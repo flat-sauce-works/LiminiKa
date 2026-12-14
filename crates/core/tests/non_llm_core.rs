@@ -29,7 +29,7 @@ use liminika_liminal::{
 };
 
 #[test]
-fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() {
+fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling() {
     let mut topo = SpaceTopology::empty();
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.port_count = 4;
@@ -273,7 +273,7 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
 }
 
 #[test]
-fn test3_horizon_map_cross_turn_discovery_and_expiration() {
+fn test3_pending_map_cross_turn_discovery_and_expiration() {
     let policy = JunctionPolicy::with_egress_triad();
     let shared_sig = 0x55_66_77_88u32;
     let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);

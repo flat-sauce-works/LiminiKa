@@ -30,7 +30,7 @@ pub struct LlmBrokerDomain<'a> {
     axis_mask: u8,
     tier: OffloadTier,
     focused: bool,
-    sleeping: bool,
+    suspended: bool,
     cache: &'a mut LlmSlotCache,
     dormant_restore_queue: Vec<(SpaceId, ExecutorSlotId)>,
     restore_failures: Vec<(ExecutorSlotId, u8)>,
@@ -55,7 +55,7 @@ impl<'a> LlmBrokerDomain<'a> {
             axis_mask,
             tier: OffloadTier::Tier0,
             focused,
-            sleeping: false,
+            suspended: false,
             cache,
             dormant_restore_queue: Vec::new(),
             restore_failures: Vec::new(),
@@ -257,12 +257,12 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         self.focused
     }
 
-    fn is_sleeping(&self) -> bool {
-        self.sleeping
+    fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     fn reclaim_one(&mut self, axis: AxisId, recency: BrokerRecencyView<'_>) -> ReclaimResult {
-        if (self.axis_mask & axis.bit()) == 0 || self.sleeping {
+        if (self.axis_mask & axis.bit()) == 0 || self.suspended {
             return ReclaimResult::AlreadyAtFloor;
         }
         if let Some((sid, slot_id)) = self.cache.evict_oldest_unfocused(Some(recency)) {
@@ -276,8 +276,8 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
         }
     }
 
-    fn sleep_domain(&mut self) -> bool {
-        if self.focused || self.sleeping {
+    fn suspend_domain(&mut self) -> bool {
+        if self.focused || self.suspended {
             return false;
         }
         let evicted = self.cache.evict_all_resident();
@@ -285,7 +285,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             self.enqueue_dormant_restore(sid, slot_id);
         }
         self.tier = OffloadTier::Tier2;
-        self.sleeping = true;
+        self.suspended = true;
         true
     }
 
@@ -294,7 +294,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             return false;
         }
         let mut saw_already_resident = false;
-        if self.sleeping {
+        if self.suspended {
             while let Some((sid, slot_id)) = self.dormant_restore_queue.pop() {
                 if self.cache.is_resident(slot_id) {
                     self.clear_restore_failure(slot_id);
@@ -303,7 +303,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
                 }
                 if self.cache.ensure_loaded(sid, slot_id).is_ok() {
                     self.clear_restore_failure(slot_id);
-                    self.sleeping = false;
+                    self.suspended = false;
                     self.tier = if self.dormant_restore_queue.is_empty()
                         && !self.has_quarantine_degradation()
                     {
@@ -316,7 +316,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
                 self.record_restore_failure(sid, slot_id);
                 return false;
             }
-            // Do not phantom-wake a sleeping domain whose queued slots all failed into quarantine
+            // Do not phantom-wake a suspended domain whose queued slots all failed into quarantine
             // with zero resident capacity recovered.
             if self.has_quarantine_degradation()
                 && !saw_already_resident
@@ -324,7 +324,7 @@ impl BrokerDomain for LlmBrokerDomain<'_> {
             {
                 return false;
             }
-            self.sleeping = false;
+            self.suspended = false;
             self.tier = if self.has_quarantine_degradation() {
                 OffloadTier::Tier1
             } else {

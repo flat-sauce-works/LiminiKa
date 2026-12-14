@@ -36,7 +36,7 @@ pub const DEFAULT_LRU_CAPACITY: usize = 8;
 pub const DEFAULT_MAX_UNFOLDS_PER_PARENT: usize = 2;
 
 /// Minimum matching 8-bit `locality_sig` bands required to trigger an on-demand subspace unfold.
-pub const RESONANCE_MIN_BANDS: u8 = 2;
+pub const MIN_SIG_BAND_MATCHES: u8 = 2;
 
 /// Cold static policy retained for on-demand instantiation when a dormant space pages in.
 ///
@@ -285,6 +285,18 @@ pub struct PageManager {
 }
 
 impl PageManager {
+    /// Builds a [`PageManager`] from an [`AtlasBlueprint`] using [`DEFAULT_LRU_CAPACITY`] (`8`).
+    ///
+    /// # Errors
+    /// Returns [`PagerError`] if blueprint validation or static taint auditing fails.
+    pub fn from_blueprint_with_default_lru(
+        blueprint: &AtlasBlueprint,
+        store: Box<dyn SpaceStateStore>,
+        decay_unit_sec: DecayUnitSec,
+    ) -> Result<Self, PagerError> {
+        Self::from_blueprint(blueprint, store, DEFAULT_LRU_CAPACITY, decay_unit_sec)
+    }
+
     /// Builds a [`PageManager`] from an [`AtlasBlueprint`] with all spaces initially dormant
     /// (`0` resident state banks until unfolded).
     ///

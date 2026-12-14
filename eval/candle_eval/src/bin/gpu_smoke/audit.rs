@@ -13,9 +13,9 @@ use candle_core::{DType, Tensor};
 use liminika_core::ScaledVector64;
 use liminika_llm::{
     LlmBridgeConfig, LlmKernelBridge, LlmTurnInput, PrebakeArtifact, RademacherSimHash,
-    SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_composed_vector_rope_steering,
-    build_orthogonal_simhash_axes, composed_vector_phase_deltas_rad, cosine_similarity,
-    pack_axes_to_rademacher_signs,
+    SigMatchPolicy, SimHashEncoder, SimHashProjection, apply_scaled_vector_rope_steering,
+    build_orthogonal_simhash_axes, cosine_similarity, pack_axes_to_rademacher_signs,
+    scaled_vector_phase_deltas_rad,
 };
 use tokenizers::Tokenizer;
 
@@ -101,7 +101,7 @@ pub struct RopeParityReport {
     pub gpu_norm_drift: f32,
 }
 
-/// Verifies exact numerical parity between CPU `apply_composed_vector_rope_steering` and GPU
+/// Verifies exact numerical parity between CPU `apply_scaled_vector_rope_steering` and GPU
 /// `GpuSteer` across a deterministic `[1, 24, 5, 128]` tensor (both standalone and composed with
 /// `RotaryTable::apply` at non-zero position offset).
 pub fn verify_cpu_gpu_rope_parity(
@@ -130,10 +130,10 @@ pub fn verify_cpu_gpu_rope_parity(
         (1, NUM_HEADS, seq_len, HEAD_DIM),
         model.device(),
     )?;
-    let deltas = composed_vector_phase_deltas_rad(geom, composed, max_rad);
+    let deltas = scaled_vector_phase_deltas_rad(geom, composed, max_rad);
     let gpu_steer = GpuSteer::from_deltas(&deltas, model.device())?;
 
-    // 1. Standalone steering parity: CPU `apply_composed_vector_rope_steering` vs `GpuSteer::apply_to_q`.
+    // 1. Standalone steering parity: CPU `apply_scaled_vector_rope_steering` vs `GpuSteer::apply_to_q`.
     let gpu_only = gpu_steer
         .apply_to_q(&q_gpu)?
         .flatten_all()?
@@ -187,7 +187,7 @@ fn apply_cpu_steer_full_q(
             token_rot[h * ROTARY_DIM..(h + 1) * ROTARY_DIM]
                 .copy_from_slice(&q_hsd[src..src + ROTARY_DIM]);
         }
-        apply_composed_vector_rope_steering(geom, &mut token_rot, composed, max_rad);
+        apply_scaled_vector_rope_steering(geom, &mut token_rot, composed, max_rad);
         for h in 0..NUM_HEADS {
             let dst = (h * seq_len + t) * HEAD_DIM;
             q_hsd[dst..dst + ROTARY_DIM]
@@ -733,9 +733,9 @@ pub fn run_deterministic_abc_study(
     println!("========================================================================");
 
     let geom = phi4_geometry();
-    let deltas_full = composed_vector_phase_deltas_rad(geom, composed, artifact.steer_max_rad);
+    let deltas_full = scaled_vector_phase_deltas_rad(geom, composed, artifact.steer_max_rad);
     let steer_full = GpuSteer::from_deltas(&deltas_full, model.device())?;
-    let deltas_mild = composed_vector_phase_deltas_rad(geom, composed, 0.04);
+    let deltas_mild = scaled_vector_phase_deltas_rad(geom, composed, 0.04);
     let steer_mild = GpuSteer::from_deltas(&deltas_mild, model.device())?;
 
     let sys_raw = "Be concise (3 bullet points).";

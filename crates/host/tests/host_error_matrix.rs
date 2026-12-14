@@ -365,7 +365,7 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         pressure_enter_headroom_q7: 80,
         pressure_exit_headroom_q7: 40, // exit <= enter is invalid
         evict_hold: HoldTicks::new(1),
-        sleep_hold: HoldTicks::new(2),
+        suspend_hold: HoldTicks::new(2),
         restore_hold: HoldTicks::new(1),
     };
     assert!(matches!(

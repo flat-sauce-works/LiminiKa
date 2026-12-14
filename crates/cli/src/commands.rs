@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use liminika_host::{PathGuardError, TopologyAtlas};
+use liminika_host::{EXT_BLUEPRINT, EXT_PACKAGE, PathGuardError, TopologyAtlas};
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
@@ -466,11 +466,11 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
             "LiminiKa CLI v{}\n\
              \n\
              Usage:\n\
-               liminika check <file.lmnk> [--detach-local]\n\
-               liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256] \
+               liminika check <file.{EXT_BLUEPRINT}> [--detach-local]\n\
+               liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] [--hash blake3|sha256] \
              [--sign-key <key>] [--asset-root <dir>]\n\
-               liminika verify <file.lmnkp> [--pubkey <pub>]\n\
-               liminika inspect <file.lmnk> [--mermaid] [--detach-local]\n\
+               liminika verify <file.{EXT_PACKAGE}> [--pubkey <pub>]\n\
+               liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local]\n\
                liminika keygen --secret <secret.key> --public <public.pub>\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")

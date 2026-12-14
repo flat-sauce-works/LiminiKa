@@ -1,7 +1,7 @@
 // name: crates/kernel/src/junction.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Three-mode dynamic seam resolution ([`ChannelFace`], [`JunctionLink`], [`resolve_junctions`])
+//! Three-mode dynamic junction resolution ([`ChannelFace`], [`JunctionLink`])
 //! unifying confirmed physical observations ([`liminika_liminal::Actual`]) and virtual projections
 //! ([`liminika_liminal::Predicted`]) under one overlap rule (`>= MIN_OVERLAP_BITS`):
 //!
@@ -279,7 +279,7 @@ impl ChannelMaskSpec {
 pub struct ChannelFaceRaw {
     /// Source port or synthetic residual channel identifier.
     pub channel_id: u16,
-    /// `SEAM_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
+    /// `JUNCTION_POLARITY_*` discriminant (`1 = Actual`, `2 = Predicted`).
     pub polarity: u8,
     /// Upward abstraction / retreat depth (`0` for direct physical observations).
     pub depth: u8,
@@ -699,7 +699,7 @@ pub struct JunctionMatchInfo {
     pub link_energy_q7: u8,
     /// Maximum abstraction depth across the coupled pair.
     pub max_depth: u8,
-    /// Bitwise OR of `SEAM_MATCH_FLAG_*` temporal-kind indicators (offset `11`).
+    /// Bitwise OR of `JUNCTION_MATCH_FLAG_*` temporal-kind indicators (offset `11`).
     pub match_flags: u8,
     /// Bitwise intersection of both descriptors' locality signatures.
     pub shared_sig: u32,
@@ -1202,25 +1202,14 @@ impl JunctionResolution {
 }
 
 /// Single-pass pairwise resolution across all [`ChannelFaceRaw`] descriptors in `pool` (`0 alloc`,
-/// `0 float`).
+/// `0 float`) executed inside `step_kernel`.
 ///
 /// Enforces policy clauses on every pair in a single overlap/veto pass, counts `VerifiedLink` /
-/// `ProvisionalLink` / `SyntheticPair`, retains live `Action` / `Commit` [`Clearance`] witnesses and
-/// per-port verified seam support energies, preserves the strongest synthesized `Predicted` echo,
-/// and detects non-veto `TemporalTimeless` / `InterTimeless` mismatches strictly when actual
-/// non-alignment occurs.
-#[inline]
-#[must_use]
-pub fn resolve_junctions(
-    pool: &ChannelPool,
-    policy: &JunctionPolicy,
-    budget: &mut StepBudget,
-    decay_shift: u8,
-) -> JunctionResolution {
-    resolve_junctions_inner(pool, policy, None, budget, decay_shift)
-}
-
-#[inline]
+/// `ProvisionalLink` / `SyntheticPair`, retains live `Action` / `Commit` [`Clearance`] witnesses
+/// and per-port verified junction support energies, preserves the strongest synthesized `Predicted`
+/// descriptor, and detects non-veto `TemporalTimeless` / `InterTimeless` mismatches strictly when
+/// actual non-alignment occurs.
+#[inline(never)]
 #[must_use]
 pub(crate) fn resolve_junctions_in_step(
     pool: &ChannelPool,
@@ -1229,36 +1218,20 @@ pub(crate) fn resolve_junctions_in_step(
     budget: &mut StepBudget,
     decay_shift: u8,
 ) -> JunctionResolution {
-    resolve_junctions_inner(pool, policy, Some(step_ctx), budget, decay_shift)
-}
-
-#[inline(never)]
-fn resolve_junctions_inner(
-    pool: &ChannelPool,
-    policy: &JunctionPolicy,
-    step_ctx: Option<&JunctionStepContext<'_>>,
-    budget: &mut StepBudget,
-    decay_shift: u8,
-) -> JunctionResolution {
     let mut res = JunctionResolution::empty();
     let count = (pool.len as usize).min(MAX_JUNCTIONS);
 
-    // Pre-pass: record valid entries, `Temporal` entries, and `Timeless` entries co-projecting
-    // onto at least one `Temporal` cut in this step. Internal `step_kernel` pools are already
-    // validated on insertion by `ChannelPool::push`; public `resolve_junctions` re-validates fail-closed.
-    let mut valid_entry_mask = 0u32;
+    // Pre-pass: record `Temporal` entries and `Timeless` entries co-projecting onto at least one
+    // `Temporal` face in this step. Internal `step_kernel` pools are validated on insertion by
+    // `ChannelPool::push`.
     let mut has_temporal_cut = false;
     let mut temporal_entry_mask = 0u32;
-    let prevalidated = step_ctx.is_some();
     let mut idx = 0usize;
     while idx < count {
         let e = pool.entries[idx];
-        if prevalidated || e.is_valid() {
-            valid_entry_mask |= 1u32 << idx;
-            if e.temporal_kind == TEMPORAL_KIND_TEMPORAL {
-                has_temporal_cut = true;
-                temporal_entry_mask |= 1u32 << idx;
-            }
+        if e.temporal_kind == TEMPORAL_KIND_TEMPORAL {
+            has_temporal_cut = true;
+            temporal_entry_mask |= 1u32 << idx;
         }
         idx += 1;
     }
@@ -1267,18 +1240,16 @@ fn resolve_junctions_inner(
     if has_temporal_cut {
         let mut ti = 0usize;
         while ti < count {
-            if ((valid_entry_mask >> ti) & 1) != 0 {
-                let e = pool.entries[ti];
-                if e.temporal_kind == TEMPORAL_KIND_TIMELESS {
-                    let mut tm = temporal_entry_mask;
-                    while tm != 0 {
-                        let tj = tm.trailing_zeros() as usize;
-                        tm &= tm - 1;
-                        let te = pool.entries[tj];
-                        if e.channel_id != te.channel_id && e.shape.overlap(te.shape).is_some() {
-                            timeless_on_temporal_mask |= 1u32 << ti;
-                            break;
-                        }
+            let e = pool.entries[ti];
+            if e.temporal_kind == TEMPORAL_KIND_TIMELESS {
+                let mut tm = temporal_entry_mask;
+                while tm != 0 {
+                    let tj = tm.trailing_zeros() as usize;
+                    tm &= tm - 1;
+                    let te = pool.entries[tj];
+                    if e.channel_id != te.channel_id && e.shape.overlap(te.shape).is_some() {
+                        timeless_on_temporal_mask |= 1u32 << ti;
+                        break;
                     }
                 }
             }
@@ -1293,17 +1264,9 @@ fn resolve_junctions_inner(
 
     let mut i = 0usize;
     while i < count {
-        if ((valid_entry_mask >> i) & 1) == 0 {
-            i += 1;
-            continue;
-        }
         let a = pool.entries[i];
         let mut j = i + 1;
         while j < count {
-            if ((valid_entry_mask >> j) & 1) == 0 {
-                j += 1;
-                continue;
-            }
             let b = pool.entries[j];
             if a.channel_id != b.channel_id {
                 let a_tl = a.temporal_kind == TEMPORAL_KIND_TIMELESS;
@@ -1324,41 +1287,38 @@ fn resolve_junctions_inner(
                 if let Some(overlap_mask) = a.shape.overlap(b.shape) {
                     let combined_tags = a.policy_tag.union(b.policy_tag);
                     let report = policy.eval(combined_tags);
-                    let step_vetoed = if let Some(ctx) = step_ctx {
-                        let topo_vetoed = if ctx.clauses.policy_mask != 0 {
-                            ctx.clauses
-                                .eval_with_turn_taint(
-                                    ctx.topology,
-                                    pair_ports,
-                                    ctx.eff_tags,
-                                    ctx.turn_taint_tags,
-                                )
-                                .is_vetoed()
-                        } else if ctx.clauses.tag_mask != 0 {
-                            eval_tag_clauses(
-                                ctx.turn_taint_tags.union(combined_tags),
-                                &ctx.topology.tag_clauses,
+                    let topo_vetoed = if step_ctx.clauses.policy_mask != 0 {
+                        step_ctx
+                            .clauses
+                            .eval_with_turn_taint(
+                                step_ctx.topology,
+                                pair_ports,
+                                step_ctx.eff_tags,
+                                step_ctx.turn_taint_tags,
                             )
                             .is_vetoed()
-                        } else {
-                            false
-                        };
-                        let pair_blocks = ctx.turn_blocks_egress
-                            || restrict_blocks_egress(a.restrict_mask)
-                            || restrict_blocks_egress(b.restrict_mask)
-                            || combined_tags.has_any(POLICY_TAG_LOCAL_ONLY);
-                        let egress_bad = ctx.scope_blocks_egress
-                            || (pair_blocks && combined_tags.has_any(POLICY_TAG_EGRESS_SINK));
-                        topo_vetoed || egress_bad
+                    } else if step_ctx.clauses.tag_mask != 0 {
+                        eval_tag_clauses(
+                            step_ctx.turn_taint_tags.union(combined_tags),
+                            &step_ctx.topology.tag_clauses,
+                        )
+                        .is_vetoed()
                     } else {
                         false
                     };
+                    let pair_blocks = step_ctx.turn_blocks_egress
+                        || restrict_blocks_egress(a.restrict_mask)
+                        || restrict_blocks_egress(b.restrict_mask)
+                        || combined_tags.has_any(POLICY_TAG_LOCAL_ONLY);
+                    let egress_bad = step_ctx.scope_blocks_egress
+                        || (pair_blocks && combined_tags.has_any(POLICY_TAG_EGRESS_SINK));
+                    let step_vetoed = topo_vetoed || egress_bad;
                     if report.is_vetoed() || step_vetoed {
                         res.vetoed_pairs = res.vetoed_pairs.saturating_add(1);
                     } else {
                         let info = build_match_info(&a, &b, overlap_mask, combined_tags);
-                        let step_epoch = step_ctx.map(|ctx| ctx.step_epoch);
-                        let allow_commit = step_ctx.is_none_or(|ctx| !ctx.turn_blocks_commit);
+                        let step_epoch = Some(step_ctx.step_epoch);
+                        let allow_commit = !step_ctx.turn_blocks_commit;
                         if a_act && b_act {
                             res.verified_count = res.verified_count.saturating_add(1);
                             let link = JunctionLink::<VerifiedLink>::from_info(info);
@@ -1522,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn tcam_vetoes_triad_seam_pair() {
+    fn tcam_vetoes_triad_junction_pair() {
         let policy = JunctionPolicy::with_egress_triad();
         let shape = ChannelMaskSpec::new(0b1111, 0, MIN_OVERLAP_BITS).unwrap();
         let secret_untrusted = ChannelFace::actual(
@@ -1583,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_face_raw_and_seam_match_info_layout_offsets_match_abi() {
+    fn channel_face_raw_and_junction_match_info_layout_offsets_match_abi() {
         use core::mem::offset_of;
         assert_eq!(offset_of!(ChannelFaceRaw, channel_id), 0);
         assert_eq!(offset_of!(ChannelFaceRaw, shape), 4);

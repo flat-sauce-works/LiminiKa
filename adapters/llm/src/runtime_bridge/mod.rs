@@ -8,7 +8,7 @@
 //!
 //! # Single State SSOT & Hybrid Two-Layer Boundary
 //! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
-//!   `BoundBank`, `TraceBank`, `PendingMap`, worldline clocks, and `MapTelemetryIndex`).
+//!   `BoundBank`, `TraceBank`, `PendingMap`, epoch clocks, and `MapTelemetryIndex`).
 //! - [`LlmSlot`] holds strictly model-side calibration artifacts (`Arc<PrebakeArtifact>`,
 //!   `Arc<SimHashEncoder>`) and lightweight text lookup memory (`ShortTextMemory`) — zero
 //!   duplicated kernel state banks.
@@ -651,7 +651,7 @@ impl PagedLlmRuntime {
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior)
-            && step_out.domain_outcome.horizon_matches == 0;
+            && step_out.domain_outcome.pending_matches == 0;
 
         if let Some(slot) = self.llm_cache.resident_mut(slot_id) {
             if action_clearance_granted && !egress_blocked {
@@ -781,7 +781,7 @@ impl PagedLlmRuntime {
             && !faulted
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior)
-            && domain_outcome.horizon_matches == 0;
+            && domain_outcome.pending_matches == 0;
 
         if action_clearance_granted
             && !egress_blocked

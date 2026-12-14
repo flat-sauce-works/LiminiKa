@@ -28,7 +28,7 @@ The root workspace contains **11 crates** organized into three tiers (see [`ARCH
 - **Official Adapters (`adapters/`)**:
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM domain-agnostic continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core; includes `.lmnkc`-free `process_sidecar_turn`).
-- **Tooling**: `xtask/` (zero-dep Static Verification Envelope, hygiene fixer, copyleft & C/C++ checks, `ARCHITECTURE_MAP.md` & `VERIFICATION_MAP.md` renderers).
+- **Tooling**: `xtask/` (zero-dep Static Verification Envelope, hygiene fixer, copyleft & C/C++ checks, `--audit-dead`, `--why-locus`, and `ARCHITECTURE_MAP.md` / `VERIFICATION_MAP.md` / `EXCISION_MAP.md` renderers).
 
 ```bash
 # Run all workspace unit, integration, and doc tests

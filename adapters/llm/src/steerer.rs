@@ -31,7 +31,7 @@ use liminika_core::{ScaledVector64, VECTOR_LEN, scale_authorized};
 use liminika_kernel::{JunctionMatchInfo, KernelDecision, MAX_LANES};
 use liminika_liminal::{Action, Clearance};
 
-use crate::math::{RopeGeometry, RopeLayout, composed_vector_phase_deltas_rad};
+use crate::math::{RopeGeometry, RopeLayout, scaled_vector_phase_deltas_rad};
 use crate::prebake::PrebakeArtifact;
 
 /// Verified deep-steering output produced strictly under an active [`Clearance<Action, _>`]
@@ -111,7 +111,7 @@ impl DeepRopeSteerer {
         layer_mask: u64,
     ) -> Option<SteeredPhaseOutcome> {
         let composed = Self::scale_authorized_vector(clearance, decision, lane_vectors)?;
-        let phase_deltas_rad = composed_vector_phase_deltas_rad(geom, &composed, steer_max_rad);
+        let phase_deltas_rad = scaled_vector_phase_deltas_rad(geom, &composed, steer_max_rad);
         Some(SteeredPhaseOutcome {
             composed,
             phase_deltas_rad,
@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn steers_strictly_with_action_clearance_and_returns_none_on_veto_or_calm() {
+    fn steers_strictly_with_action_clearance_and_returns_none_on_veto_or_nominal() {
         let topo = build_default_llm_topology();
         let artifact = test_artifact();
         let sig = 0x2468_ACE0;

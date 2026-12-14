@@ -132,18 +132,18 @@ pub fn apply_rope_phase_deltas_f32(
 /// degenerate. This is the single source of truth shared by the CPU reference kernel and any GPU
 /// implementation (the GPU path uploads exactly these angles once per turn).
 #[must_use]
-pub fn composed_vector_phase_deltas_rad(
+pub fn scaled_vector_phase_deltas_rad(
     geom: RopeGeometry,
-    composed: &ScaledVector64,
+    scaled: &ScaledVector64,
     max_rad: f32,
 ) -> Vec<f32> {
     let heads = geom.num_q_heads.min(64);
     let mut deltas = vec![0.0_f32; heads];
-    if !max_rad.is_finite() || max_rad <= 1e-7 || composed.is_zero() {
+    if !max_rad.is_finite() || max_rad <= 1e-7 || scaled.is_zero() {
         return deltas;
     }
     let scale = max_rad / 32_512.0_f32;
-    for (dst, &q15) in deltas.iter_mut().zip(composed.q15.iter()) {
+    for (dst, &q15) in deltas.iter_mut().zip(scaled.q15.iter()) {
         *dst = f32::from(q15) * scale;
     }
     deltas
@@ -151,13 +151,13 @@ pub fn composed_vector_phase_deltas_rad(
 
 /// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad` and applies them in-place onto `q_rot_inout`.
-pub fn apply_composed_vector_rope_steering(
+pub fn apply_scaled_vector_rope_steering(
     geom: RopeGeometry,
     q_rot_inout: &mut [f32],
-    composed: &ScaledVector64,
+    scaled: &ScaledVector64,
     max_rad: f32,
 ) {
-    let deltas = composed_vector_phase_deltas_rad(geom, composed, max_rad);
+    let deltas = scaled_vector_phase_deltas_rad(geom, scaled, max_rad);
     if deltas.iter().all(|&d| d == 0.0) {
         return;
     }
@@ -186,7 +186,7 @@ mod tests {
             let mut composed = ScaledVector64::zeroed();
             composed.q15[0] = 16_256;
             composed.q15[1] = -24_000;
-            apply_composed_vector_rope_steering(geom, &mut q, &composed, 0.25);
+            apply_scaled_vector_rope_steering(geom, &mut q, &composed, 0.25);
             let after = l2_norm(&q);
             assert!(
                 (before - after).abs() < 1e-5,

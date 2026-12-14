@@ -82,7 +82,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn test_100_epoch_evaporation_restart_roundtrip_and_corrupt_quarantine() {
+fn test_100_epoch_decay_restart_roundtrip_and_corrupt_quarantine() {
     let root_dir = unique_temp_dir("evap100");
     let kp = SigningKeyPair::generate().expect("keygen");
     let verifying_key = kp.verifying_key();

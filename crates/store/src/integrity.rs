@@ -819,12 +819,6 @@ pub fn compute_digest_bytes(algo: HashAlgorithm, data: &[u8]) -> [u8; CONTENT_HA
     }
 }
 
-/// Computes a raw SHA-256 digest over `data` (convenience wrapper over [`compute_digest_bytes`]).
-#[must_use]
-pub fn compute_sha256_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {
-    compute_digest_bytes(HashAlgorithm::Sha256, data)
-}
-
 /// Computes a raw BLAKE3 digest over `data` (convenience wrapper over [`compute_digest_bytes`]).
 #[must_use]
 pub fn compute_blake3_bytes(data: &[u8]) -> [u8; CONTENT_HASH_BYTES] {

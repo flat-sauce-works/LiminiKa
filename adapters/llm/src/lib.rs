@@ -88,7 +88,7 @@ pub mod prelude {
         GroundedCorpus,
     };
     pub use crate::math::{
-        RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, composed_vector_phase_deltas_rad,
+        RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, scaled_vector_phase_deltas_rad,
     };
     pub use crate::pooling::{
         BasePriorProfile, CalibrationSample, GeometricDeviation, NullCalibrationEnvelope,

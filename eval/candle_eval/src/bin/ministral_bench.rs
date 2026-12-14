@@ -34,7 +34,7 @@ use liminika_llm::{
     BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
     LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint, RopeGeometry, RopeLayout,
     SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
-    composed_vector_phase_deltas_rad, default_startup_prior_probes,
+    default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
@@ -201,7 +201,7 @@ fn run_ood_suite(
             };
             let on_chat = format_ministral_chat(None, &on_body);
             let steer = out.steering_vector.as_ref().map(|cv| {
-                let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                 GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
             });
             model.clear_kv_cache();
@@ -294,7 +294,7 @@ fn run_repulsion_suite(
         };
         let hyb_chat = format_ministral_chat(None, &hyb_body);
         let steer = out.steering_vector.as_ref().map(|cv| {
-            let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+            let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
             GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
         });
 
@@ -887,7 +887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let steer = if use_steer {
                 out.steering_vector.as_ref().map(|cv| {
-                    let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                     GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
                 })
             } else {
