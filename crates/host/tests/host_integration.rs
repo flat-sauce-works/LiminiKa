@@ -4,7 +4,7 @@
 //! Pure in-memory, zero-filesystem integration proofs for `liminika-host`:
 //! 1. 4,096-space virtual-memory on-demand paging (`< 1 MiB` index RAM, `StepBudget` cap,
 //!    child internal `Interior` vs `Exterior` inspection + strict parent `Exterior` demotion).
-//! 2. In-memory `SpaceStateStore` eviction/reload roundtrip + wall-clock absence evaporation +
+//! 2. In-memory `SpaceStateStore` eviction/reload roundtrip + wall-clock absence decay +
 //!    clock-rollback safety.
 //! 3. Public/local `CRC32` separation + pre-unfold indirect egress side-channel rejection +
 //!    `NoopStateStore` ephemeral persistence hard-denial + Mermaid projection.

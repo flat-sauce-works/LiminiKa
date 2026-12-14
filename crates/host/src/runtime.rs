@@ -436,7 +436,7 @@ impl DomainRuntime {
 
     /// Borrows the immutable structural [`TopologyAtlas`] for trusted host/adapter wiring.
     ///
-    /// All telemetry, worldline, pulse, pager occupancy, clock, and Mermaid inspection must route
+    /// All telemetry, epoch-header, pulse, pager occupancy, clock, and Mermaid inspection must route
     /// strictly through [`Self::whole_view`] or [`Self::public_whole_view`].
     #[inline(always)]
     #[must_use]
@@ -452,12 +452,12 @@ impl DomainRuntime {
     }
 
     /// Non-mutating preview of `id`'s surviving `TraceBank` and `PendingMap` after applying the
-    /// exact absence catch-up and active-turn evaporation ticks that `step_domain` will execute at
+    /// exact absence catch-up and active-turn decay ticks that `step_domain` will execute at
     /// `now_unix_sec`.
     ///
     /// Consults resident RAM state first and falls back read-only to persisted cold state
     /// (`PersistenceMode::Persistent`) without mutating LRU residency (`None` only when `id` is
-    /// unknown, cold-born with no persisted snapshot, or unbacked in `PersistenceMode::Ephemeral`).
+    /// unknown, unstepped with no persisted snapshot, or unbacked in `PersistenceMode::Ephemeral`).
     #[must_use]
     pub fn preview_surviving_banks(
         &self,
@@ -874,7 +874,7 @@ impl DomainRuntime {
             step_budget_limit: 8,
         };
 
-        // Save 20 B KernelState snapshot before first-pass cut so an on-demand Timeless re-cut
+        // Save 20 B KernelState snapshot before first-pass step so an on-demand Timeless re-step
         // advances `local_epoch` by strictly +1 with zero duplicate residual/bound mutation.
         let saved_kernel_state: KernelState = self.pager.resident_state_mut(res_idx).kernel_state;
         let mut decision = step_kernel_validated(
@@ -950,7 +950,7 @@ impl DomainRuntime {
                     }
                 }
                 if timeless_links_consulted > 0 {
-                    // Roll back 20 B KernelState and execute a single clean re-cut.
+                    // Roll back 20 B KernelState and execute a single clean re-step.
                     self.pager.resident_state_mut(res_idx).kernel_state = saved_kernel_state;
                     decision = step_kernel_validated(
                         validated_topology.as_ref(),
@@ -963,7 +963,7 @@ impl DomainRuntime {
         }
 
         // Reconcile multi-axis BoundBank summary conservatively onto BoundaryPulse so no secondary
-        // axis headroom drop, deficit, or BOUND_WALL breach can be masked by another axis.
+        // axis headroom drop, deficit, or BOUND_FLAG_CEILING breach can be masked by another axis.
         if node.temporal_kind == TemporalKind::Temporal && !decision.pulse.is_fault() {
             decision.pulse.headroom_q7 = decision.pulse.headroom_q7.min(summary.min_headroom_q7);
             decision.pulse.deficit_q7 = decision.pulse.deficit_q7.max(summary.max_deficit_q7);
@@ -986,7 +986,7 @@ impl DomainRuntime {
             let _ = state.pending_map.tick_decay(cold.residual.decay_shift);
 
             // Probe retained Predicted hypotheses against observed concrete Interior ports via
-            // canonical Lv.1 contact imprinting (zero hand-crafted channel masks).
+            // canonical Lv.1 contact projection (zero hand-crafted channel masks).
             if !state.pending_map.is_empty() {
                 let active_mask = live_input.scope.active_mask();
                 let mut probe_budget = StepBudget::new(MAX_PORTS as u8);

@@ -19,10 +19,10 @@ flowchart TD
     Ffi["Lv.3 FFI liminika-ffi<br/>(std, audited FFI unsafe, 0 float, 0 ext deps, 2434 prod LOC)"]
   end
   subgraph Adapters["adapters/ (Official Minimal Adapters)"]
-    AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1459 prod LOC)"]
-    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 6285 prod LOC)"]
+    AdapterProjection["Adapter Projection liminika-projection<br/>(std, 0 unsafe, 0 fs/WASM, 0 ext deps, 1606 prod LOC)"]
+    AdapterLlm["Adapter LLM liminika-llm<br/>(std, 0 unsafe, 0 ext deps, 8306 prod LOC)"]
   end
-  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 17567 prod LOC)"]
+  Xtask["Tooling xtask<br/>(std, 0 unsafe, 0 ext deps, 17580 prod LOC)"]
   Lv1 --> Lv0
   Lv2 --> Lv1
   Lv2 --> Lv0
@@ -61,7 +61,7 @@ flowchart TD
 | Core Runtime (`crates/`) | Lv.3 Store | `liminika-store` | `crates/store` | 4672 | 5 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 CLI | `liminika-cli` | `crates/cli` | 909 | 0 | `std`, `0 unsafe` |
 | Core Runtime (`crates/`) | Lv.3 FFI | `liminika-ffi` | `crates/ffi` | 2434 | 0 | `std`, `audited FFI unsafe`, `0 float` |
-| Official Adapter (`adapters/`) | Adapter Projection | `liminika-projection` | `adapters/projection` | 1459 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
-| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 6285 | 0 | `std`, `0 unsafe` |
-| Tooling | Tooling | `xtask` | `xtask` | 17567 | 0 | `std`, `0 unsafe` |
-| **Total** | — | **11 crates** | — | **52648** | — | Unidirectional 2-tier DAG verified |
+| Official Adapter (`adapters/`) | Adapter Projection | `liminika-projection` | `adapters/projection` | 1606 | 0 | `std`, `0 unsafe`, `0 std::fs`, `WASM` |
+| Official Adapter (`adapters/`) | Adapter LLM | `liminika-llm` | `adapters/llm` | 8306 | 0 | `std`, `0 unsafe` |
+| Tooling | Tooling | `xtask` | `xtask` | 17580 | 0 | `std`, `0 unsafe` |
+| **Total** | — | **11 crates** | — | **54829** | — | Unidirectional 2-tier DAG verified |

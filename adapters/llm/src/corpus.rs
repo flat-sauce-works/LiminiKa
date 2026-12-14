@@ -31,7 +31,7 @@ use crate::math::{
 };
 use crate::pooling::{MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary};
 use crate::prebake::PrebakeArtifact;
-use crate::simhash::{RademacherSimHash, SigMatchPolicy, SimHashEncoder};
+use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 use crate::steerer::DeepRopeSteerer;
 
 /// Semantic role of one grounded corpus anchor.
@@ -745,7 +745,7 @@ impl GroundedCorpus {
         }
 
         // `Unobserved` takes the exact O(1) `early_nominal_return = true` path with zero lane score
-        // overrides; active regimes enter Stage 4 so verified seam support drives Stage 5 lanes.
+        // overrides; active regimes enter Stage 4 so verified junction support drives Stage 5 lanes.
         self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
         let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &k_in);
@@ -760,7 +760,6 @@ impl GroundedCorpus {
         };
         let kernel_ns = t0.elapsed().as_nanos() as u64;
 
-        let _ = RademacherSimHash::bands(locality_sig);
         CorpusQueryOutcome {
             regime,
             decision,

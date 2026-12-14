@@ -202,6 +202,20 @@ impl LlmSlot {
         core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
     }
 
+    /// Estimates space-private CPU RAM bytes excluding secret text payload lengths so public
+    /// diagnostics cannot measure confidential prompt sizes.
+    pub(crate) fn private_ram_bytes_public(&self) -> usize {
+        let text_bytes: usize = self
+            .text_memory
+            .iter()
+            .map(|e| {
+                let txt = if e.is_secret { 0 } else { e.text.len() };
+                txt + e.residual.len() * core::mem::size_of::<f32>()
+            })
+            .sum();
+        core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
+    }
+
     /// Estimates the standalone CPU RAM bytes of this slot including its referenced shared model
     /// profile. For deduplicated aggregate cache RAM, use [`LlmSlotCache::resident_ram_bytes`].
     #[must_use]
@@ -400,6 +414,34 @@ impl LlmSlotCache {
     #[must_use]
     pub fn resident_ram_bytes(&self) -> usize {
         self.shared_model_ram_bytes() + self.private_slots_ram_bytes()
+    }
+
+    /// Returns `(public_resident_slot_count, public_resident_ram_bytes)` excluding any slot
+    /// mapped to a confined (`local_only` / `SECRET`) space and excluding secret text lengths.
+    pub(crate) fn public_resident_metrics(
+        &self,
+        is_confined: impl Fn(SpaceId) -> bool,
+    ) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut priv_bytes = 0usize;
+        let mut seen_model_keys = std::collections::BTreeSet::new();
+        let mut shared_bytes = 0usize;
+        for slot in self.resident.values() {
+            if is_confined(slot.space_id) {
+                continue;
+            }
+            count += 1;
+            priv_bytes += slot.private_ram_bytes_public();
+            for (&key, entry) in &self.shared_models {
+                if Arc::ptr_eq(&entry.artifact, &slot.artifact) {
+                    if seen_model_keys.insert(key) {
+                        shared_bytes += entry.ram_bytes;
+                    }
+                    break;
+                }
+            }
+        }
+        (count, shared_bytes + priv_bytes)
     }
 
     /// Returns the guaranteed GPU VRAM residency delta across all registered spaces (`0 B`).
@@ -738,7 +780,7 @@ impl LlmSlotCache {
     }
 
     /// Evicts all currently resident slots from CPU RAM (used when putting an unfocused domain
-    /// cleanly to dormant sleep), returning evicted `(SpaceId, ExecutorSlotId)` pairs in
+    /// cleanly to dormant suspension), returning evicted `(SpaceId, ExecutorSlotId)` pairs in
     /// oldest-first order.
     pub fn evict_all_resident(&mut self) -> Vec<(SpaceId, ExecutorSlotId)> {
         let mut pairs: Vec<(u64, SpaceId, ExecutorSlotId)> = self

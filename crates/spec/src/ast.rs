@@ -250,7 +250,7 @@ pub struct LaneDecl {
     pub ports: Vec<String>,
     /// Subset of `ports` strictly required for feasibility (`required_mask`).
     pub required: Vec<String>,
-    /// Whether calm stationary early-return bypass is permitted (`LANE_FLAG_BYPASS_OK`).
+    /// Whether nominal stationary early-return bypass is permitted (`LANE_FLAG_BYPASS_OK`).
     pub bypass_ok: bool,
     /// Whether this lane targets an external egress path (`LANE_FLAG_EGRESS_PATH`).
     pub egress_path: bool,
@@ -286,20 +286,20 @@ pub struct SpaceDecl {
     pub restricts: Vec<SpecRestrict>,
     /// `true` when confined strictly to local execution (hard-rejected in `.lmnkp` unless detached).
     pub local_only: bool,
-    /// Enables calm stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
+    /// Enables nominal stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
     pub allow_bypass: bool,
     /// Enables lazy fractal subspace unfolding (synthesizes a 16-port canonical hub when ports are
     /// omitted).
     pub allow_unfold: bool,
     /// Optional local-only `.lmnkl` dormant state relative path.
     pub state_path: Option<String>,
-    /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant resonance matching.
+    /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant locality matching.
     pub sig_hint: u32,
-    /// Optional discrete space-local time granularity in seconds (`0` disables absence evaporation;
+    /// Optional discrete space-local time granularity in seconds (`0` disables absence decay;
     /// permitted strictly at `depth <= 1`).
     pub decay_unit_sec: Option<u32>,
-    /// Optional discrete parent cut-turn interval for absence evaporation (`0` disables; required
-    /// for absence evaporation at `depth >= 2`).
+    /// Optional discrete parent step-turn interval for absence decay (`0` disables; required
+    /// for absence decay at `depth >= 2`).
     pub parent_decay_epochs: Option<u32>,
     /// Declared space-level non-unfolding cross-boundary observation targets.
     pub observes: Vec<String>,

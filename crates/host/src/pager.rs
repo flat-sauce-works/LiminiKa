@@ -565,7 +565,7 @@ impl PageManager {
             None => {
                 let bound_bank = BoundBank::new(cold.bound_specs, [0; HOST_BOUND_AXES])
                     .ok_or(PagerError::InvalidBoundSpec(id))?;
-                let evap_unit = match cold.absence_mode {
+                let decay_unit = match cold.absence_mode {
                     AbsenceClockMode::HostPhysicalSec(u) => u,
                     AbsenceClockMode::ParentTurns(_) => DecayUnitSec::DISABLED,
                 };
@@ -575,7 +575,7 @@ impl PageManager {
                             schema_version: LMNKL_SCHEMA_VERSION,
                             logical_epoch_id: LogicalEpoch::ZERO,
                             last_active_unix_sec: now_unix_sec,
-                            decay_unit_sec: evap_unit,
+                            decay_unit_sec: decay_unit,
                             topology_crc32: expected_crc,
                             last_seen_parent_epoch: LogicalEpoch::ZERO,
                             phase_window_bits: 0,

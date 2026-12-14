@@ -35,7 +35,7 @@ pub const FULL_SIMHASH_BAND_MASK: u32 = 0xFFFF_FFFF;
 pub struct SigMatchPolicy {
     /// Bits compared inside each 8-bit band (`0` disables a band).
     pub band_mask: u32,
-    /// Minimum number of agreeing bands (`1..=4`).
+    /// Minimum number of agreeing bands (`0..=4`; `0` disables band prefiltering).
     pub min_bands: u8,
     /// Maximum full 32-bit Hamming distance (`0..=32`; `32` disables the gate).
     pub max_hamming: u8,

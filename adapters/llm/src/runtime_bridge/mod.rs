@@ -28,15 +28,19 @@ use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
-    DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, PagerError, PathGuardError,
-    SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
+    AtlasBlueprint, AxisTelemetrySnapshot, DecayUnitSec, DomainRuntime, DomainRuntimeError,
+    DomainStepOutcome, DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, PagerError,
+    PathGuardError, SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{JunctionMatchInfo, StepBudget};
-use liminika_liminal::{Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q15_UNIT};
+use liminika_liminal::{
+    Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS,
+};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
+use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::packer::BudgetHint;
 use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
 
@@ -55,9 +59,34 @@ use self::turn_bridge::{
 /// Guaranteed GPU VRAM residency growth per additional paged LLM space (`0 B`).
 pub const GPU_VRAM_DELTA_BYTES: usize = 0;
 
+impl From<TelemetryScope> for PackScope {
+    #[inline]
+    fn from(scope: TelemetryScope) -> Self {
+        match scope {
+            TelemetryScope::PublicOnly => Self::PublicOnly,
+            TelemetryScope::LocalInclusive => Self::LocalInclusive,
+        }
+    }
+}
+
+impl BudgetHint {
+    /// Tightens headroom and minimal-context hints from a host [`AxisTelemetrySnapshot`].
+    #[inline]
+    #[must_use]
+    pub const fn with_axis_telemetry(mut self, snapshot: &AxisTelemetrySnapshot) -> Self {
+        if snapshot.tightest_headroom_q7 < self.headroom_q7 {
+            self.headroom_q7 = snapshot.tightest_headroom_q7;
+        }
+        if snapshot.pressured_mask != 0 || snapshot.tightest_headroom_q7 < Q7_UNIT {
+            self.minimal_context = true;
+        }
+        self
+    }
+}
+
 impl LlmContourProjector {
     /// Projects a [`LlmContourDirective`] directly from a full `Lv.3` [`DomainStepOutcome`],
-    /// incorporating macro spread, absence evaporation ticks, and on-demand `Timeless`
+    /// incorporating macro spread, absence decay ticks, and on-demand `Timeless`
     /// cross-boundary consultations.
     #[must_use]
     pub fn project_from_outcome(outcome: &DomainStepOutcome) -> LlmContourDirective {
@@ -277,26 +306,41 @@ pub struct SidecarTurnInput {
 
 impl fmt::Debug for SidecarTurnInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let displayed_prompt: &str = if self.reads_secret {
-            "[REDACTED]"
-        } else {
-            &self.prompt_text
-        };
+        if self.reads_secret {
+            return write!(
+                f,
+                "SidecarTurnInput {{ prompt_text: {:?}, explicit_locality_sig: {}, \
+                 anchor_sig: {}, input_lacuna: {:?}, coherence_excess_q7: {}, \
+                 novelty_excess_q7: {}, guard_excess_q7: {}, reads_secret: true, \
+                 requests_egress: {}, vram_load_q15: {}, latency_load_q15: {}, \
+                 external_fault: {} }}",
+                REDACTED_LABEL,
+                REDACTED_LABEL,
+                REDACTED_LABEL,
+                self.input_lacuna,
+                self.coherence_excess_q7,
+                self.novelty_excess_q7,
+                self.guard_excess_q7,
+                self.requests_egress,
+                self.vram_load_q15,
+                self.latency_load_q15,
+                self.external_fault
+            );
+        }
         write!(
             f,
             "SidecarTurnInput {{ prompt_text: {:?}, explicit_locality_sig: {:?}, \
              anchor_sig: {:?}, input_lacuna: {:?}, coherence_excess_q7: {}, \
-             novelty_excess_q7: {}, guard_excess_q7: {}, reads_secret: {}, \
+             novelty_excess_q7: {}, guard_excess_q7: {}, reads_secret: false, \
              requests_egress: {}, vram_load_q15: {}, latency_load_q15: {}, \
              external_fault: {} }}",
-            displayed_prompt,
+            self.prompt_text,
             self.explicit_locality_sig,
             self.anchor_sig,
             self.input_lacuna,
             self.coherence_excess_q7,
             self.novelty_excess_q7,
             self.guard_excess_q7,
-            self.reads_secret,
             self.requests_egress,
             self.vram_load_q15,
             self.latency_load_q15,
@@ -443,7 +487,7 @@ impl PagedLlmRuntime {
         &mut self,
         clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
-        default_evap: DecayUnitSec,
+        default_decay: DecayUnitSec,
     ) -> Result<(), RuntimeBridgeError> {
         let mut sync = SlotSyncHook {
             cache: &mut self.llm_cache,
@@ -453,7 +497,7 @@ impl PagedLlmRuntime {
         let res = self.runtime.commit_topology_mutation(
             clearance,
             next_blueprint,
-            default_evap,
+            default_decay,
             Some(&mut sync),
         );
         if let Some(err) = sync.first_error {
@@ -498,11 +542,41 @@ impl PagedLlmRuntime {
         self.step_domain_inner(req, None)
     }
 
+    fn space_is_confined(atlas: &TopologyAtlas, space_id: SpaceId) -> bool {
+        atlas.node(space_id).is_some_and(|node| {
+            TextSensitivity::from_policy(
+                node.transitive_tags,
+                node.transitive_restrict,
+                node.is_local_only,
+            )
+            .is_confined()
+        })
+    }
+
+    fn public_resident_space_count(&self) -> usize {
+        let atlas = self.runtime.atlas();
+        let mut count = 0usize;
+        for idx in 0..atlas.len() {
+            let sid = SpaceId(idx as u32);
+            if !Self::space_is_confined(atlas, sid) && self.runtime.resident_state(sid).is_some() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn public_slot_metrics(&self) -> (usize, usize) {
+        let atlas = self.runtime.atlas();
+        self.llm_cache
+            .public_resident_metrics(|sid| Self::space_is_confined(atlas, sid))
+    }
+
     fn step_domain_inner(
         &mut self,
         req: DomainStepRequest<'_>,
         preloaded_slot: Option<ExecutorSlotId>,
     ) -> Result<PagedLlmStepOutcome, RuntimeBridgeError> {
+        let prev_focus_floor = self.llm_cache.focus_floor();
         let primary_slot = self
             .runtime
             .atlas()
@@ -524,28 +598,34 @@ impl PagedLlmRuntime {
         };
         let step_result = self.runtime.step_domain(req, Some(&mut sync));
         if let Some(err) = sync.first_error {
+            self.llm_cache
+                .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
             return Err(err);
         }
-        let domain_outcome = step_result?;
+        let domain_outcome = match step_result {
+            Ok(out) => out,
+            Err(err) => {
+                self.llm_cache
+                    .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
+                return Err(err.into());
+            }
+        };
         let contour = LlmContourProjector::project_from_outcome(&domain_outcome);
         let steered = primary_slot
             .and_then(|slot_id| self.llm_cache.resident(slot_id))
             .and_then(|slot| {
                 DeepRopeSteerer::steer_decision(&domain_outcome.decision, slot.artifact())
             });
+        let (resident_llm_slots, resident_llm_ram_bytes) = self.public_slot_metrics();
 
         Ok(PagedLlmStepOutcome {
             domain_outcome,
             contour,
             steered,
-            resident_spaces: self
-                .runtime
-                .whole_view(TelemetryScope::LocalInclusive)
-                .resident_space_count()
-                .unwrap_or(0),
-            resident_llm_slots: self.llm_cache.resident_count(),
+            resident_spaces: self.public_resident_space_count(),
+            resident_llm_slots,
             shared_model_count: self.llm_cache.shared_model_count(),
-            resident_llm_ram_bytes: self.llm_cache.resident_ram_bytes(),
+            resident_llm_ram_bytes,
             gpu_vram_delta_bytes: self.llm_cache.gpu_vram_delta_bytes(),
         })
     }
@@ -583,6 +663,7 @@ impl PagedLlmRuntime {
                 slot: None,
             })?;
 
+        let prev_focus_floor = self.llm_cache.focus_floor();
         let parent_slot = node
             .parent
             .and_then(|pid| self.runtime.atlas().node(pid))
@@ -592,7 +673,14 @@ impl PagedLlmRuntime {
         let was_resident_before = self.llm_cache.is_resident(slot_id);
         let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
         let prep = {
-            let slot = self.llm_cache.ensure_loaded(space_id, slot_id)?;
+            let slot = match self.llm_cache.ensure_loaded(space_id, slot_id) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.llm_cache
+                        .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
+                    return Err(err);
+                }
+            };
             prepare_turn_features(slot, input, preview_banks.as_ref())
         };
 
@@ -619,6 +707,8 @@ impl PagedLlmRuntime {
         ) {
             Ok(out) => out,
             Err(err) => {
+                self.llm_cache
+                    .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
                 if !was_resident_before && self.runtime.resident_state(space_id).is_none() {
                     let _ = self.llm_cache.evict_slot(slot_id);
                 }
@@ -633,6 +723,14 @@ impl PagedLlmRuntime {
                 &step_out.domain_outcome,
                 input.requests_egress,
             );
+        let mut contour = step_out.contour;
+        reconcile_contour_clearances(
+            &mut contour,
+            egress_blocked,
+            faulted,
+            action_clearance_granted,
+            commit_clearance_granted,
+        );
         let steered = if action_clearance_granted {
             step_out.steered
         } else {
@@ -652,18 +750,30 @@ impl PagedLlmRuntime {
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior)
             && step_out.domain_outcome.pending_matches == 0;
+        let space_is_confined = TextSensitivity::from_policy(
+            node.transitive_tags,
+            node.transitive_restrict,
+            node.is_local_only,
+        )
+        .is_confined();
 
         if let Some(slot) = self.llm_cache.resident_mut(slot_id) {
             if action_clearance_granted && !egress_blocked {
                 recalled_memory = prep
                     .matched_memory_id
                     .and_then(|id| slot.text_memory().by_id(id).cloned())
-                    .filter(|entry| !(entry.is_secret && input.requests_egress));
+                    .filter(|entry| {
+                        !entry.is_secret || (input.reads_secret && !input.requests_egress)
+                    });
             }
             if should_sediment {
-                let turn_touched_secret = input.reads_secret
+                let turn_touched_secret = space_is_confined
+                    || input.reads_secret
                     || (step_out.domain_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
-                    || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET);
+                    || (step_out.domain_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS)
+                        != 0
+                    || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET)
+                    || (prep.recalled_restrict_mask & RESTRICT_NO_EGRESS) != 0;
                 slot.text_memory_mut().insert(ShortTextEntry {
                     id: record_id,
                     locality_sig: prep.locality_sig,
@@ -684,7 +794,7 @@ impl PagedLlmRuntime {
 
         Ok(PagedLlmTurnOutcome {
             domain_outcome: step_out.domain_outcome,
-            contour: step_out.contour,
+            contour,
             steered,
             input_lacuna: prep.input_lacuna,
             locality_sig: prep.locality_sig,
@@ -760,7 +870,7 @@ impl PagedLlmRuntime {
             },
             None,
         )?;
-        let contour = LlmContourProjector::project_from_outcome(&domain_outcome);
+        let mut contour = LlmContourProjector::project_from_outcome(&domain_outcome);
         let (egress_blocked, faulted, action_clearance_granted, commit_clearance_granted) =
             evaluate_turn_clearances(
                 &topology,
@@ -768,6 +878,13 @@ impl PagedLlmRuntime {
                 &domain_outcome,
                 input.requests_egress,
             );
+        reconcile_contour_clearances(
+            &mut contour,
+            egress_blocked,
+            faulted,
+            action_clearance_granted,
+            commit_clearance_granted,
+        );
 
         let mut recalled_memory = None;
         let mut sedimented_hypothesis = false;
@@ -782,6 +899,12 @@ impl PagedLlmRuntime {
             && !egress_blocked
             && matches!(prep.input_lacuna, Lacuna::Exterior)
             && domain_outcome.pending_matches == 0;
+        let space_is_confined = TextSensitivity::from_policy(
+            node.transitive_tags,
+            node.transitive_restrict,
+            node.is_local_only,
+        )
+        .is_confined();
 
         if action_clearance_granted
             && !egress_blocked
@@ -790,12 +913,15 @@ impl PagedLlmRuntime {
             recalled_memory = prep
                 .matched_memory_id
                 .and_then(|id| mem.by_id(id).cloned())
-                .filter(|entry| !(entry.is_secret && input.requests_egress));
+                .filter(|entry| !entry.is_secret || (input.reads_secret && !input.requests_egress));
         }
         if should_sediment {
-            let turn_touched_secret = input.reads_secret
+            let turn_touched_secret = space_is_confined
+                || input.reads_secret
                 || (domain_outcome.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
-                || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET);
+                || (domain_outcome.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0
+                || prep.recalled_policy_tag.has_any(POLICY_TAG_SECRET)
+                || (prep.recalled_restrict_mask & RESTRICT_NO_EGRESS) != 0;
             self.sidecar_memories
                 .entry(space_id)
                 .or_default()
@@ -822,11 +948,8 @@ impl PagedLlmRuntime {
             self.sidecar_memories.remove(&space_id);
         }
 
-        let resident_spaces = self
-            .runtime
-            .whole_view(TelemetryScope::LocalInclusive)
-            .resident_space_count()
-            .unwrap_or(0);
+        let resident_spaces = self.public_resident_space_count();
+        let (resident_llm_slots, _) = self.public_slot_metrics();
 
         Ok(PagedLlmSidecarOutcome {
             domain_outcome,
@@ -839,9 +962,33 @@ impl PagedLlmRuntime {
             sedimented_hypothesis,
             recalled_memory,
             resident_spaces,
-            resident_llm_slots: self.llm_cache.resident_count(),
+            resident_llm_slots,
             gpu_vram_delta_bytes: self.llm_cache.gpu_vram_delta_bytes(),
         })
+    }
+}
+
+fn reconcile_contour_clearances(
+    contour: &mut LlmContourDirective,
+    egress_blocked: bool,
+    faulted: bool,
+    action_clearance_granted: bool,
+    commit_clearance_granted: bool,
+) {
+    if egress_blocked || faulted {
+        contour.containment_required = true;
+        contour.faulted |= faulted;
+        contour.action_authorized = false;
+        contour.commit_authorized = false;
+        contour.permit_deep_steering = false;
+        contour.prefer_minimal_context = true;
+        contour.surface_tension = false;
+        contour.acknowledge_time_gap = false;
+        contour.requires_confirmation = !contour.calm_bypass;
+    } else {
+        contour.action_authorized &= action_clearance_granted;
+        contour.commit_authorized &= commit_clearance_granted;
+        contour.permit_deep_steering &= action_clearance_granted;
     }
 }
 

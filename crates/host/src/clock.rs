@@ -81,7 +81,7 @@ impl WallClockSec {
         if self.0 >= other.0 { self } else { other }
     }
 
-    /// Computes bounded absence evaporation ticks elapsed since `earlier` under `unit`, capped at
+    /// Computes bounded absence decay ticks elapsed since `earlier` under `unit`, capped at
     /// `max_ticks`.
     ///
     /// - `unit.is_disabled()` (`0`) returns `0` (deterministic test mode).
@@ -125,33 +125,33 @@ impl fmt::Display for WallClockSec {
     }
 }
 
-/// Host wall-clock evaporation step unit in seconds (`#[repr(transparent)]`, `4` bytes).
+/// Host wall-clock decay step unit in seconds (`#[repr(transparent)]`, `4` bytes).
 ///
-/// `DecayUnitSec::DISABLED` (`0`) disables wall-clock absence evaporation for deterministic
+/// `DecayUnitSec::DISABLED` (`0`) disables wall-clock absence decay for deterministic
 /// execution.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct DecayUnitSec(u32);
 
 impl DecayUnitSec {
-    /// Disables wall-clock absence evaporation (`0` seconds).
+    /// Disables wall-clock absence decay (`0` seconds).
     pub const DISABLED: Self = Self(0);
 
-    /// Wraps a raw wall-clock evaporation unit in seconds (`0` disables evaporation).
+    /// Wraps a raw wall-clock decay unit in seconds (`0` disables decay).
     #[inline(always)]
     #[must_use]
     pub const fn new(sec: u32) -> Self {
         Self(sec)
     }
 
-    /// Returns the raw 32-bit evaporation unit in seconds.
+    /// Returns the raw 32-bit decay unit in seconds.
     #[inline(always)]
     #[must_use]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
-    /// Returns `true` when wall-clock absence evaporation is disabled (`0`).
+    /// Returns `true` when wall-clock absence decay is disabled (`0`).
     #[inline(always)]
     #[must_use]
     pub const fn is_disabled(self) -> bool {
@@ -226,18 +226,18 @@ impl fmt::Display for HoldTicks {
     }
 }
 
-/// Absence evaporation clock axis governing dormant decay for one space.
+/// Absence decay clock axis governing dormant decay for one space.
 ///
-/// - [`AbsenceClockMode::ParentTurns`]: discrete parent cut-turn interval (`0` disables
-///   evaporation). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
+/// - [`AbsenceClockMode::ParentTurns`]: discrete parent step-turn interval (`0` disables
+///   decay). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
 /// - [`AbsenceClockMode::HostPhysicalSec`]: depth-0 host physical wall-clock interval
-///   (`DecayUnitSec::DISABLED` disables evaporation). Strictly restricted to `depth <= 1`
-///   so deeper subspaces never drift out of sync with their parent's discrete worldline clock.
+///   (`DecayUnitSec::DISABLED` disables decay). Strictly restricted to `depth <= 1`
+///   so deeper subspaces never drift out of sync with their parent's discrete epoch clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbsenceClockMode {
-    /// Absence evaporation measured in discrete parent cut turns (`0` disables evaporation).
+    /// Absence decay measured in discrete parent step turns (`0` disables decay).
     ParentTurns(u32),
-    /// Absence evaporation measured in depth-0 host physical seconds (strictly `depth <= 1`).
+    /// Absence decay measured in depth-0 host physical seconds (strictly `depth <= 1`).
     HostPhysicalSec(DecayUnitSec),
 }
 
@@ -249,10 +249,10 @@ impl Default for AbsenceClockMode {
 }
 
 impl AbsenceClockMode {
-    /// Disabled absence evaporation (`ParentTurns(0)`).
+    /// Disabled absence decay (`ParentTurns(0)`).
     pub const DISABLED: Self = Self::ParentTurns(0);
 
-    /// Returns `true` when this clock mode performs zero absence evaporation.
+    /// Returns `true` when this clock mode performs zero absence decay.
     #[inline(always)]
     #[must_use]
     pub const fn is_disabled(self) -> bool {

@@ -58,7 +58,7 @@ pub struct LlmContourDirective {
     pub macro_spread_q7: u8,
     /// Saturating parent-epoch delta since this space's prior active turn.
     pub parent_delta_epochs: u32,
-    /// Number of absence evaporation ticks applied before this step (`0` for standalone kernel).
+    /// Number of absence decay ticks applied before this step (`0` for standalone kernel).
     pub absence_ticks: u32,
     /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on calm).
     pub timeless_links_consulted: u16,

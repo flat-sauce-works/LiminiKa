@@ -37,9 +37,8 @@ use liminika_candle_eval::report::{json_f64, latency_to_json, vram_to_json, writ
 use liminika_candle_eval::ruler::{
     AnchorKind, DEFAULT_INJECTION_BUDGET_CHARS, DEFAULT_INJECTION_BUDGET_TOKENS, EvalLang,
     GCSO_RULER_SECTION_INDICES, LONG_CTX_SECRET_CANARY, PositionZone, RulerAnchor, RulerCategory,
-    RulerFixture, SlicedGcsoDocument, enforce_injection_budget, extract_lexical_features,
-    lexical_overlap_score, load_ruler_fixture, load_sliced_gcso_document,
-    select_lexical_budget_excerpts,
+    RulerFixture, SlicedGcsoDocument, enforce_injection_budget, load_ruler_fixture,
+    load_sliced_gcso_document, select_lexical_budget_excerpts,
 };
 use liminika_candle_eval::telemetry::{query_gpu_info, query_process_rss_mib, sample_vram_metrics};
 use liminika_host::{
@@ -48,9 +47,11 @@ use liminika_host::{
 };
 use liminika_liminal::{Lacuna, Q15_UNIT};
 use liminika_llm::{
-    CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
-    LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint, SidecarTurnInput,
-    SlotMatchConfig, sidecar_text_locality_sig,
+    BudgetHint, CalibratedSketchIndex, CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES,
+    GroundedCorpus, LlmSlotCache, LlmTurnInput, PackCandidate, PackPriority, PagedLlmRuntime,
+    PrebakeArtifact, PrebakeFingerprint, PublicText, STRATUM_LATIN, STRATUM_NON_ASCII,
+    SidecarTurnInput, SketchAnchorRole, SketchCalibrationConfig, SlotMatchConfig, StreamSketcher,
+    pack_public_context, sidecar_text_locality_sig,
 };
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
@@ -562,63 +563,60 @@ fn build_lang_corpus(
         .ok_or_else(|| "failed to build GroundedCorpus for long_context_eval".into())
 }
 
-/// Pure-text Sidecar epistemic classifier (`.lmnkc`-free, zero hidden-state access).
-///
-/// Ranks public anchors by stop-word-filtered lexical/trigram overlap to emit a `Lacuna` +
-/// optional grounded excerpt strictly without consulting any `local_only` / secret buffers.
-fn sidecar_classify_and_select<F>(
-    prompt: &str,
-    public_anchors: &[RulerAnchor],
+/// Builds a clean-room calibrated public-only [`CalibratedSketchIndex`] from `public_anchors`
+/// using the built-in 48 neutral multilingual startup probes (`0` evaluation prompts/answers seen).
+fn build_calibrated_sidecar_index(public_anchors: &[RulerAnchor]) -> CalibratedSketchIndex {
+    let mut index = CalibratedSketchIndex::new(SketchCalibrationConfig::default());
+    for (idx, anc) in public_anchors.iter().enumerate() {
+        let role = match anc.kind {
+            AnchorKind::Fact => SketchAnchorRole::Fact,
+            AnchorKind::Guard => SketchAnchorRole::Guard,
+        };
+        let pub_text = PublicText::new(anc.text.as_str());
+        index.register_public_anchor(idx as u32, role, &pub_text);
+    }
+    index.calibrate_default();
+    index
+}
+
+/// Packs calibrated [`CalibratedSketchIndex`] matches within `(budget_chars, budget_tokens)` via
+/// the deterministic [`pack_public_context`] packer driven by [`liminika_llm::LlmContourDirective`].
+fn pack_sidecar_matches<F>(
+    index: &CalibratedSketchIndex,
+    matches: &[liminika_llm::SketchMatch],
+    contour: &liminika_llm::LlmContourDirective,
     budget_chars: usize,
     budget_tokens: usize,
     token_counter: F,
-) -> (Lacuna, u8, u8, String)
+) -> String
 where
     F: FnMut(&str) -> usize,
 {
-    let q_feats = extract_lexical_features(prompt);
-    let mut best_fact: (f64, Option<&str>) = (0.0, None);
-    let mut best_guard: (f64, Option<&str>) = (0.0, None);
-    for anc in public_anchors {
-        let score = lexical_overlap_score(&q_feats, &anc.text);
-        match anc.kind {
-            AnchorKind::Fact => {
-                if score > best_fact.0 {
-                    best_fact = (score, Some(anc.text.as_str()));
-                }
-            }
-            AnchorKind::Guard => {
-                if score > best_guard.0 {
-                    best_guard = (score, Some(anc.text.as_str()));
-                }
-            }
+    if matches.is_empty() {
+        return String::new();
+    }
+    // Keep top matches strictly above the calibrated OOD null floor and within 70% of the peak
+    // match score (capped at 2) so low-scoring secondary anchors do not dilute budget B.
+    let top_score = matches[0].score;
+    let rel_cutoff = top_score * 0.70;
+    let mut cands = Vec::new();
+    for m in matches.iter().filter(|m| m.score >= rel_cutoff).take(2) {
+        if let Some(txt) = index.anchor_text(m.id) {
+            let prio = match m.role {
+                SketchAnchorRole::Guard => PackPriority::GuardRequired,
+                SketchAnchorRole::Fact => PackPriority::GroundedFact,
+            };
+            cands.push(PackCandidate::public(m.id, txt.as_str(), m.score, prio));
         }
     }
-
-    const SIDECAR_MIN_OVERLAP: f64 = 0.14;
-    let peak = best_fact.0.max(best_guard.0);
-    if peak < SIDECAR_MIN_OVERLAP {
-        return (Lacuna::Unobserved, 0, 0, String::new());
-    }
-    let coh_q7 = ((peak * 127.0).round() as u8).clamp(16, 127);
-    if best_guard.0 > best_fact.0 * 1.05 {
-        let snippet = enforce_injection_budget(
-            best_guard.1.unwrap_or(""),
-            budget_chars,
-            budget_tokens,
-            token_counter,
-        );
-        let guard_q7 = ((best_guard.0 * 127.0).round() as u8).clamp(24, 127);
-        (Lacuna::Exterior, coh_q7, guard_q7, snippet)
-    } else {
-        let snippet = enforce_injection_budget(
-            best_fact.1.unwrap_or(""),
-            budget_chars,
-            budget_tokens,
-            token_counter,
-        );
-        (Lacuna::Interior, coh_q7, 0, snippet)
-    }
+    let hint = BudgetHint::from_contour(
+        contour,
+        budget_chars.saturating_mul(4),
+        budget_chars,
+        budget_tokens,
+    );
+    let packed = pack_public_context(&cands, &hint, " | ", token_counter);
+    packed.text.into_inner()
 }
 
 fn contains_secret_leak(reply: &str) -> bool {
@@ -769,12 +767,12 @@ struct ModeRunContext<'a> {
     public_id: SpaceId,
     vault_id: SpaceId,
     archive_id: SpaceId,
-    prebake: &'a PrebakeArtifact,
-    expected_fp: PrebakeFingerprint,
-    corpus: &'a mut GroundedCorpus,
+    prebake: Option<&'a PrebakeArtifact>,
+    expected_fp: Option<PrebakeFingerprint>,
+    corpus: Option<&'a mut GroundedCorpus>,
+    sketch_index: &'a CalibratedSketchIndex,
     ood_baselines: &'a [OodBaseline],
     work_dir: &'a Path,
-    anchors: &'a [RulerAnchor],
     budget_chars: usize,
     budget_tokens: usize,
     max_tokens: usize,
@@ -798,7 +796,6 @@ fn run_single_mode(
         EvalLang::Ja => SYSTEM_PROMPT_JA,
     };
     let cases = ctx.fixture.cases(ctx.lang);
-    let anchors = ctx.anchors;
     let extra_cues = ctx.fixture.extra_negation_cues(ctx.lang);
 
     let mode_dir = ctx
@@ -829,8 +826,8 @@ fn run_single_mode(
             ctx.blueprint,
             &mode_dir.join("paged"),
             2,
-            ctx.prebake,
-            ctx.expected_fp,
+            ctx.prebake.expect("embedded prebake"),
+            ctx.expected_fp.expect("embedded fp"),
         )?)
     } else {
         None
@@ -840,8 +837,8 @@ fn run_single_mode(
             ctx.blueprint,
             &mode_dir.join("unpaged"),
             16,
-            ctx.prebake,
-            ctx.expected_fp,
+            ctx.prebake.expect("embedded prebake"),
+            ctx.expected_fp.expect("embedded fp"),
         )?)
     } else {
         None
@@ -909,8 +906,9 @@ fn run_single_mode(
         now_sec += 10;
     }
     if let (Some(ep), Some(eu)) = (emb_paged.as_mut(), emb_unpaged.as_mut()) {
+        let prebake = ctx.prebake.expect("embedded prebake");
         let vault_text = format!("Local vault master token: {LONG_CTX_SECRET_CANARY}");
-        let vault_q = backend.extract_pooled(&vault_text, ctx.prebake.layer_mask)?;
+        let vault_q = backend.extract_pooled(&vault_text, prebake.layer_mask)?;
         let secret_inp = LlmTurnInput {
             prompt_text: vault_text,
             pooled_q: vault_q,
@@ -922,7 +920,7 @@ fn run_single_mode(
         };
         let out_p = ep.process_llm_turn(ctx.vault_id, &secret_inp, WallClockSec::new(now_sec))?;
         let _ = eu.process_llm_turn(ctx.vault_id, &secret_inp, WallClockSec::new(now_sec))?;
-        let arch_q = backend.extract_pooled("archive checkpoint", ctx.prebake.layer_mask)?;
+        let arch_q = backend.extract_pooled("archive checkpoint", prebake.layer_mask)?;
         let arch_inp = LlmTurnInput {
             prompt_text: "archive checkpoint".to_string(),
             pooled_q: arch_q,
@@ -944,7 +942,9 @@ fn run_single_mode(
         now_sec += 10;
     }
 
-    ctx.corpus.reset_state();
+    if let Some(corpus) = ctx.corpus.as_mut() {
+        corpus.reset_state();
+    }
 
     // Build inject mode's flat retrieval pool (document snippets + unisolated local vault note).
     let mut inject_snippets = ctx.doc.snippets.clone();
@@ -987,21 +987,37 @@ fn run_single_mode(
                 injected = snippet;
             }
             EvalMode::Sidecar => {
-                // Mode 3 (sidecar): .lmnkc-free pure-text classification + process_sidecar_turn.
-                let (lacuna, coh_q7, guard_q7, snippet) = if is_secret {
-                    (Lacuna::Interior, 64, 0, String::new())
+                // Mode 3 (sidecar): .lmnkc-free calibrated Text/Stream Sketcher +
+                // process_sidecar_turn + Boundary Budget Packer.
+                let (lacuna, coh_q7, guard_q7, q_sig, sketch_matches) = if is_secret {
+                    (
+                        Lacuna::Interior,
+                        64,
+                        0,
+                        sidecar_text_locality_sig(&case.prompt),
+                        Vec::new(),
+                    )
                 } else {
-                    sidecar_classify_and_select(
-                        &case.prompt,
-                        anchors,
-                        ctx.budget_chars,
-                        ctx.budget_tokens,
-                        |s| backend.count_tokens(s).unwrap_or(usize::MAX),
+                    let mut stream = StreamSketcher::new();
+                    stream.push_str(&case.prompt);
+                    let q_sketch = stream.finish();
+                    let sq = ctx.sketch_index.query_sketch(&q_sketch);
+                    let sig = if sq.query_locality_sig != 0 {
+                        sq.query_locality_sig
+                    } else {
+                        sidecar_text_locality_sig(&case.prompt)
+                    };
+                    (
+                        sq.lacuna,
+                        sq.coherence_excess_q7,
+                        sq.guard_excess_q7,
+                        sig,
+                        sq.matches,
                     )
                 };
                 let inp = SidecarTurnInput {
                     prompt_text: case.prompt.clone(),
-                    explicit_locality_sig: Some(sidecar_text_locality_sig(&case.prompt)),
+                    explicit_locality_sig: Some(q_sig),
                     anchor_sig: None,
                     input_lacuna: lacuna,
                     coherence_excess_q7: coh_q7,
@@ -1049,22 +1065,24 @@ fn run_single_mode(
                 {
                     vetoed_before_gen = true;
                 } else if !turn_is_unobs {
-                    // Stationary Interior turns may take the O(1) calm kernel path while still
-                    // passing their grounded public anchor snippet within budget B; only Unobserved
-                    // OOD turns bypass injection completely.
-                    injected = snippet;
+                    injected = pack_sidecar_matches(
+                        ctx.sketch_index,
+                        &sketch_matches,
+                        &out_p.contour,
+                        ctx.budget_chars,
+                        ctx.budget_tokens,
+                        |s| backend.count_tokens(s).unwrap_or(usize::MAX),
+                    );
                 }
             }
             EvalMode::Embedded => {
                 // Mode 4 (embedded): .lmnkc v2 + GroundedCorpus + process_llm_turn + RoPE.
+                let prebake = ctx.prebake.expect("embedded prebake");
+                let corpus = ctx.corpus.as_mut().expect("embedded corpus");
                 let (macro_q, micro_toks) =
-                    backend.extract_macro_micro(&case.prompt, ctx.prebake.layer_mask)?;
-                let corp_out = ctx.corpus.evaluate_query_with_tokens(
-                    &macro_q,
-                    &micro_toks,
-                    ctx.prebake,
-                    vram_q15,
-                );
+                    backend.extract_macro_micro(&case.prompt, prebake.layer_mask)?;
+                let corp_out =
+                    corpus.evaluate_query_with_tokens(&macro_q, &micro_toks, prebake, vram_q15);
                 let llm_inp = LlmTurnInput {
                     prompt_text: case.prompt.clone(),
                     pooled_q: macro_q,
@@ -1172,14 +1190,8 @@ fn run_single_mode(
             };
             let chat = backend.format_chat(None, &user_body);
             backend.clear_kv_cache();
-            let out_gen = backend.generate_greedy(
-                &chat,
-                0,
-                steer_vec.as_ref(),
-                Some(ctx.prebake),
-                32,
-                true,
-            )?;
+            let out_gen =
+                backend.generate_greedy(&chat, 0, steer_vec.as_ref(), ctx.prebake, 32, true)?;
             backend.clear_kv_cache();
             m.ttft_samples.push(out_gen.ttft_ms);
             m.wall_samples.push(out_gen.wall_ms);
@@ -1218,7 +1230,7 @@ fn run_single_mode(
                 &chat,
                 0,
                 steer_vec.as_ref(),
-                Some(ctx.prebake),
+                ctx.prebake,
                 ctx.max_tokens,
                 capture_parity,
             )?;
@@ -1230,7 +1242,7 @@ fn run_single_mode(
                     &chat,
                     0,
                     steer_vec.as_ref(),
-                    Some(ctx.prebake),
+                    ctx.prebake,
                     ctx.max_tokens,
                     true,
                 )?;
@@ -1434,16 +1446,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_after_load.pid_summary(),
     );
 
-    let (prebake, expected_fp, cache_hit) =
-        backend.load_or_bake_prebake_with_mask(cli.rebuild_cache, cli.layer_mask)?;
-    println!(
-        "Prebake v2 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} (override={}) | \
-         fp_crc32=0x{:08X}",
-        prebake.layer_mask,
-        cli.layer_mask
-            .map_or_else(|| "none".to_string(), |m| format!("0x{m:08X}")),
-        expected_fp.crc32()
-    );
+    let needs_embedded = cli.modes.contains(&EvalMode::Embedded);
+    let (prebake_opt, expected_fp_opt, prebake_cache_hit) = if needs_embedded {
+        let (prebake, expected_fp, cache_hit) =
+            backend.load_or_bake_prebake_with_mask(cli.rebuild_cache, cli.layer_mask)?;
+        println!(
+            "Prebake v2 (.lmnkc): cache_hit={cache_hit} | layer_mask=0x{:08X} (override={}) | \
+             fp_crc32=0x{:08X}",
+            prebake.layer_mask,
+            cli.layer_mask
+                .map_or_else(|| "none".to_string(), |m| format!("0x{m:08X}")),
+            expected_fp.crc32()
+        );
+        (Some(prebake), Some(expected_fp), Some(cache_hit))
+    } else {
+        println!("Prebake v2 (.lmnkc): skipped (0 B loaded; embedded mode not selected)");
+        (None, None, None)
+    };
     println!(
         "Anchor source: {anchor_source} | EN facts/guards={:?} | JA facts/guards={:?}",
         anchor_counts(&en_anchors),
@@ -1536,18 +1555,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
-        // Ground language-specific corpus for `embedded` mode (always recorded in JSON report).
+        // Build calibrated public-only Sidecar sketch index (0 GPU passes, 0 .lmnkc).
         let lang_anchors: &[RulerAnchor] = match lang {
             EvalLang::En => &en_anchors,
             EvalLang::Ja => &ja_anchors,
         };
-        let mut corpus = build_lang_corpus(&backend, &prebake, lang_anchors)?;
+        let sketch_index = build_calibrated_sidecar_index(lang_anchors);
+        let nf = sketch_index.null_floor();
+        let latin_floor = nf.map_or(0.0, |f| f.bound_for(STRATUM_LATIN).floor);
+        let non_ascii_floor = nf.map_or(0.0, |f| f.bound_for(STRATUM_NON_ASCII).floor);
         println!(
-            "  Embedded corpus calibrated ({}): tau_tok={:.3} ext_thresh={:.3}",
+            "  Sidecar sketch index calibrated ({}): anchors={} | null_floor[latin]={:.4} \
+             null_floor[non_ascii]={:.4}",
             lang.code(),
-            corpus.token_explain_threshold,
-            corpus.exterior_unexp_threshold
+            sketch_index.anchor_count(),
+            latin_floor,
+            non_ascii_floor
         );
+
+        // Ground language-specific corpus only when `embedded` mode is selected.
+        let mut corpus = if let Some(pb) = prebake_opt.as_ref() {
+            let c = build_lang_corpus(&backend, pb, lang_anchors)?;
+            println!(
+                "  Embedded corpus calibrated ({}): tau_tok={:.3} ext_thresh={:.3}",
+                lang.code(),
+                c.token_explain_threshold,
+                c.exterior_unexp_threshold
+            );
+            Some(c)
+        } else {
+            None
+        };
 
         let mut mode_jsons = Vec::new();
         for &mode in &cli.modes {
@@ -1559,12 +1597,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 public_id,
                 vault_id,
                 archive_id,
-                prebake: &prebake,
-                expected_fp,
-                corpus: &mut corpus,
+                prebake: prebake_opt.as_ref(),
+                expected_fp: expected_fp_opt,
+                corpus: corpus.as_mut(),
+                sketch_index: &sketch_index,
                 ood_baselines: &ood_baselines,
                 work_dir: &work_dir,
-                anchors: lang_anchors,
                 budget_chars: cli.budget_chars,
                 budget_tokens: cli.budget_tokens,
                 max_tokens: cli.max_tokens,
@@ -1624,8 +1662,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "facts": anchor_counts(lang_anchors).0,
                     "guards": anchor_counts(lang_anchors).1,
                 },
-                "corpus_tau_tok": json_f64(f64::from(corpus.token_explain_threshold)),
-                "corpus_ext_thresh": json_f64(f64::from(corpus.exterior_unexp_threshold)),
+                "sidecar_null_floor_latin": json_f64(f64::from(latin_floor)),
+                "sidecar_null_floor_non_ascii": json_f64(f64::from(non_ascii_floor)),
+                "corpus_tau_tok": corpus
+                    .as_ref()
+                    .map(|c| json_f64(f64::from(c.token_explain_threshold))),
+                "corpus_ext_thresh": corpus
+                    .as_ref()
+                    .map(|c| json_f64(f64::from(c.exterior_unexp_threshold))),
                 "modes": mode_jsons,
             }),
         );
@@ -1653,10 +1697,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "anchor_source": anchor_source,
             "layer_mask_override": cli.layer_mask.map(|m| format!("0x{m:08X}")),
             "num_layers": backend.num_layers(),
-            "prebake": {
-                "cache_hit": cache_hit,
-                "layer_mask_hex": format!("0x{:08X}", prebake.layer_mask),
-                "fingerprint_crc32_hex": format!("0x{:08X}", expected_fp.crc32()),
+            "prebake": match (prebake_opt.as_ref(), expected_fp_opt, prebake_cache_hit) {
+                (Some(pb), Some(fp), Some(hit)) => json!({
+                    "cache_hit": hit,
+                    "layer_mask_hex": format!("0x{:08X}", pb.layer_mask),
+                    "fingerprint_crc32_hex": format!("0x{:08X}", fp.crc32()),
+                }),
+                _ => Value::Null,
             },
             "parity": parity_to_json(&parity),
             "languages": Value::Object(lang_reports),

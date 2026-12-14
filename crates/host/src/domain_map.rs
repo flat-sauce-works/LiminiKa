@@ -1036,7 +1036,7 @@ fn append_static_node_line(out: &mut String, atlas: &TopologyAtlas, id: SpaceId)
             format!("sec={}", u.raw())
         }
         (_, AbsenceClockMode::ParentTurns(n)) if n > 0 => format!("turns={n}"),
-        _ => String::from("no_evap"),
+        _ => String::from("no_decay"),
     };
     out.push_str(&format!(
         "    S{}[\"{} [{}, {}, d{}, {}]\"]\n",

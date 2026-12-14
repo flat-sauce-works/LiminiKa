@@ -48,7 +48,7 @@ const HOST_META_BYTES: usize = 96;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
 const TRACE_SLOT_BYTES: usize = POD_SIZE_TRACE_SLOT;
 const BOUND_AXIS_BYTES: usize = 16;
-const HORIZON_RECORD_BYTES: usize = 30;
+const PENDING_RECORD_BYTES: usize = 30;
 
 /// Structured fail-closed error returned by `.lmnkl` codec and [`LocalStateStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +146,7 @@ pub fn encode_lmnkl(
     let kstate_bytes = encode_kernel_state(&state.kernel_state);
     let trace_bytes = encode_trace_bank(&state.trace_bank);
     let bound_bytes = encode_bound_bank(&state.bound_bank);
-    let horizon_bytes = encode_pending_map(&state.pending_map);
+    let pending_bytes = encode_pending_map(&state.pending_map);
 
     let sections = [
         SectionInput {
@@ -172,7 +172,7 @@ pub fn encode_lmnkl(
         SectionInput {
             kind: SECTION_KIND_PENDING_MAP,
             flags: 0,
-            payload: &horizon_bytes,
+            payload: &pending_bytes,
         },
     ];
     let flags = CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL;
@@ -246,10 +246,10 @@ pub fn decode_lmnkl(
         .ok_or_else(|| StateIoError::InvalidSectionPayload("missing bound bank".to_string()))?;
     let bound_bank = decode_bound_bank(bound_raw)?;
 
-    let (_, horizon_raw) = view
+    let (_, pending_raw) = view
         .find_section(SECTION_KIND_PENDING_MAP)
-        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing horizon map".to_string()))?;
-    let pending_map = decode_pending_map(horizon_raw)?;
+        .ok_or_else(|| StateIoError::InvalidSectionPayload("missing pending map".to_string()))?;
+    let pending_map = decode_pending_map(pending_raw)?;
 
     Ok(DormantSpaceState {
         meta,
@@ -824,7 +824,7 @@ fn encode_pending_map(map: &PendingMap<HOST_PENDING_CAP>) -> Vec<u8> {
             count += 1;
         }
     }
-    let mut out = Vec::with_capacity(2 + (count as usize) * HORIZON_RECORD_BYTES);
+    let mut out = Vec::with_capacity(2 + (count as usize) * PENDING_RECORD_BYTES);
     out.extend_from_slice(&count.to_le_bytes());
     for idx in 0..HOST_PENDING_CAP {
         if let Some(entry) = map.get(idx) {
@@ -852,19 +852,19 @@ fn encode_pending_map(map: &PendingMap<HOST_PENDING_CAP>) -> Vec<u8> {
 fn decode_pending_map(b: &[u8]) -> Result<PendingMap<HOST_PENDING_CAP>, StateIoError> {
     if b.len() < 2 {
         return Err(StateIoError::InvalidSectionPayload(
-            "horizon map header truncated".to_string(),
+            "pending map header truncated".to_string(),
         ));
     }
     let count = u16::from_le_bytes([b[0], b[1]]) as usize;
-    if count > HOST_PENDING_CAP || b.len() != 2 + count * HORIZON_RECORD_BYTES {
+    if count > HOST_PENDING_CAP || b.len() != 2 + count * PENDING_RECORD_BYTES {
         return Err(StateIoError::InvalidSectionPayload(
-            "horizon map record length mismatch".to_string(),
+            "pending map record length mismatch".to_string(),
         ));
     }
     let mut map = PendingMap::empty();
     for rec_i in 0..count {
-        let off = 2 + rec_i * HORIZON_RECORD_BYTES;
-        let sl = &b[off..off + HORIZON_RECORD_BYTES];
+        let off = 2 + rec_i * PENDING_RECORD_BYTES;
+        let sl = &b[off..off + PENDING_RECORD_BYTES];
         let slot_idx = u16::from_le_bytes([sl[0], sl[1]]) as usize;
         let raw = ChannelFaceRaw {
             channel_id: u16::from_le_bytes([sl[2], sl[3]]),
@@ -898,7 +898,7 @@ fn decode_pending_map(b: &[u8]) -> Result<PendingMap<HOST_PENDING_CAP>, StateIoE
             })?;
         if map.get(slot_idx).is_some() {
             return Err(StateIoError::InvalidSectionPayload(format!(
-                "duplicate horizon slot index {slot_idx}"
+                "duplicate pending slot index {slot_idx}"
             )));
         }
         if !map.restore_entry(slot_idx, entry) {
@@ -936,14 +936,14 @@ mod tests {
 
         // Encode a valid 1-entry payload, then duplicate its 30-byte record with count = 2.
         let one = encode_pending_map(&map);
-        let mut dup = Vec::with_capacity(2 + 2 * HORIZON_RECORD_BYTES);
+        let mut dup = Vec::with_capacity(2 + 2 * PENDING_RECORD_BYTES);
         dup.extend_from_slice(&2u16.to_le_bytes());
         dup.extend_from_slice(&one[2..]);
         dup.extend_from_slice(&one[2..]);
 
         let err = decode_pending_map(&dup).unwrap_err();
         assert!(
-            matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate horizon slot index")),
+            matches!(err, StateIoError::InvalidSectionPayload(ref msg) if msg.contains("duplicate pending slot index")),
             "unexpected error: {err:?}"
         );
     }

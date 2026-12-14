@@ -8,7 +8,7 @@
 //!
 //! Structural mutations require consuming a
 //! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::JunctionMatchInfo`]`>`
-//! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
+//! issued solely by `Lv.1` `liminika_kernel::junction` (never forged or loosened inside host code).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -102,7 +102,7 @@ pub struct SpaceBlueprint {
     pub temporal_kind: TemporalKind,
     /// `true` when this space is strictly local-only (never exported into `.lmnkp`).
     pub is_local_only: bool,
-    /// Static 4x8-bit locality signature hint for zero-unfold dormant resonance matching.
+    /// Static 4x8-bit locality signature hint for zero-unfold dormant locality matching.
     pub locality_sig_hint: u32,
     /// Optional domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
     pub domain_tag: u16,
@@ -110,13 +110,13 @@ pub struct SpaceBlueprint {
     pub topology: SpaceTopology,
     /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
     pub bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    /// Residual trace operating mode (`Strict` vs `Echo`) and evaporation parameters.
+    /// Residual trace operating mode (`Strict` vs `Residual`) and decay parameters.
     pub residual: ResidualPolicy,
     /// Backing storage locator for `.lmnk` / `.lmnkl`.
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-    /// Optional per-space absence evaporation clock mode (`HostPhysicalSec` strictly at
+    /// Optional per-space absence decay clock mode (`HostPhysicalSec` strictly at
     /// `depth <= 1`; `ParentTurns` at any `Temporal` depth; disabled for `Timeless`).
     pub absence_mode: Option<AbsenceClockMode>,
 }
@@ -153,11 +153,11 @@ pub struct SpaceNode {
     pub transitive_tags: PolicyTag,
     /// Transitive upward-propagated restriction bits from this space and all descendants.
     pub transitive_restrict: u8,
-    /// Resolved absence evaporation clock mode enforced by depth and temporal kind.
+    /// Resolved absence decay clock mode enforced by depth and temporal kind.
     pub absence_mode: AbsenceClockMode,
     /// Domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
     pub domain_tag: u16,
-    /// 4x8-bit locality signature hint for dormant resonance routing.
+    /// 4x8-bit locality signature hint for dormant locality routing.
     pub locality_sig_hint: u32,
     /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
     pub topology_crc32: u32,
@@ -177,7 +177,7 @@ pub enum AtlasError {
         /// Underlying `Lv.1` validation error.
         error: TopologyError,
     },
-    /// Physical bound specification or resonance policy failed `Lv.1` validation.
+    /// Physical bound specification or residual policy failed `Lv.1` validation.
     InvalidPolicy {
         /// Offending space index.
         space_index: usize,
@@ -227,7 +227,7 @@ pub enum AtlasError {
     /// Distinct [`SpaceTopology`] templates exceeded the `u16` intern table limit (`65,535`).
     TopologyTemplateOverflow,
     /// Space declared an absence clock incompatible with its tree depth (`HostPhysicalSec` at
-    /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence evaporation).
+    /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence decay).
     InvalidAbsenceClock {
         /// Offending space index.
         space_index: usize,
@@ -259,7 +259,7 @@ impl fmt::Display for AtlasError {
             Self::InvalidPolicy { space_index } => {
                 write!(
                     f,
-                    "space {space_index} has invalid bound spec or resonance policy"
+                    "space {space_index} has invalid bound spec or residual policy"
                 )
             }
             Self::InvalidLocator { space_index, error } => {
@@ -1053,7 +1053,7 @@ impl TopologyAtlas {
                 None => "Dormant",
                 Some(p) if p.is_fault() => "Fault",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 => "Veto",
-                Some(p) if (p.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 => "Calm",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 => "Nominal",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0 => "Exterior",
                 Some(p) if matches!(p.lacuna(), Lacuna::Interior) => "Interior",
                 Some(_) => "Dormant",

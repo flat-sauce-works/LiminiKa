@@ -94,7 +94,7 @@ pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-/// Canonical domain-agnostic default resonance policy (`Strict` mode, zero empirical floats).
+/// Canonical domain-agnostic default residual policy (`Strict` mode, zero empirical floats).
 #[must_use]
 pub const fn default_host_residual() -> ResidualPolicy {
     ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)

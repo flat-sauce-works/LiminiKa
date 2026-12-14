@@ -420,20 +420,20 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
             depth = steps;
         }
 
-        let has_phys_evap = sp.decay_unit_sec.is_some_and(|v| v > 0);
-        let has_parent_evap = sp.parent_decay_epochs.is_some_and(|v| v > 0);
+        let has_phys_decay = sp.decay_unit_sec.is_some_and(|v| v > 0);
+        let has_parent_decay = sp.parent_decay_epochs.is_some_and(|v| v > 0);
 
-        if sp.kind == SpecTemporalKind::Timeless && (has_phys_evap || has_parent_evap) {
+        if sp.kind == SpecTemporalKind::Timeless && (has_phys_decay || has_parent_decay) {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
                 format!(
-                    "timeless space `{}` cannot declare non-zero absence evaporation",
+                    "timeless space `{}` cannot declare non-zero absence decay",
                     sp.name
                 ),
             ));
         }
-        if has_phys_evap && has_parent_evap {
+        if has_phys_decay && has_parent_decay {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,
@@ -443,7 +443,7 @@ pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
                 ),
             ));
         }
-        if depth >= 2 && has_phys_evap {
+        if depth >= 2 && has_phys_decay {
             return Err(SpecError::new(
                 SpecErrorKind::InvalidStructure,
                 sp.span,

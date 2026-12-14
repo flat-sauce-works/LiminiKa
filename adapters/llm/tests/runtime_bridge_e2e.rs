@@ -1937,7 +1937,7 @@ fn paged_llm_turn_retains_multi_turn_memories_counts_cache_hits_once_and_prunes_
         LANE_NOMINAL_PASS as u8
     );
 
-    // 4. Long absence evaporation (+36,000s -> 600 ticks, saturating evaporation to 0) + fault turn
+    // 4. Long absence decay (+36,000s -> 600 ticks, saturating decay to 0) + fault turn
     //    (so no new trace is deposited -> active_count == 0) must prune ShortTextMemory to 0.
     let far_future = t.saturating_add_sec(36_000);
     let _ = runtime

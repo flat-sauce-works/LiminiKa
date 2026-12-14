@@ -551,6 +551,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "seam_policy",
             "seam_link_count",
             "seam_vetoed_pairs",
+            "liminika_kernel::seam",
         ],
         replacement: concat!(
             "crates/kernel/src/junction.rs (JunctionLink, JunctionPolicy, JunctionMatchInfo, ",
@@ -646,6 +647,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "any_wall_or_fault",
             "has_wall_or_fault",
             "wall_or_fault",
+            "BOUND_WALL",
         ],
         doc_tombstones: &[
             "BOUND_FLAG_WALL",
@@ -656,6 +658,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "any_wall_or_fault",
             "has_wall_or_fault",
             "wall_or_fault",
+            "BOUND_WALL",
         ],
         replacement: "BOUND_FLAG_CEILING, PULSE_FLAG_BOUND_CEILING, is_ceiling_or_fault, any_ceiling_or_fault",
         rationale: "Aligned ceiling-breach status flags and broker predicates with PhysicalBoundSpec::ceiling_q15.",
@@ -725,6 +728,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "BridgedLink",
             "bridged_link_count",
             "match_bridged",
+            "resonance policy",
         ],
         replacement: concat!(
             "ResidualPolicy, KernelMode::Residual, PULSE_TRIGGER_RESIDUAL_EMITTED, ",
@@ -770,6 +774,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "RetentionVessel",
             "reaped_count",
             "born_epoch",
+            "HORIZON_RECORD_BYTES",
         ],
         doc_tombstones: &[
             "horizon_map.rs",
@@ -786,6 +791,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "RetentionVessel",
             "reaped_count",
             "born_epoch",
+            "HORIZON_RECORD_BYTES",
+            "horizon map",
         ],
         replacement: concat!(
             "crates/core/src/pending_map.rs (PendingMap, PendingEntry, PendingMatch, PendingSlot, ",
@@ -832,6 +839,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "LMNK_PULSE_FLAG_CALM_RETURN",
             "LMNK_DECISION_FLAG_EARLY_CALM_RETURN",
             "early_calm_return",
+            "absence evaporation",
+            "no_evap",
         ],
         replacement: concat!(
             "decay / decay_all / LMNK_TRACE_OP_DECAY / DecayUnitSec / decay_unit_sec / ",
@@ -889,6 +898,9 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "has_cross_observer_resonance",
             "macro_ensemble_spread_q7",
             "horizon_matches",
+            "dormant resonance",
+            "worldline clock",
+            "cold-birth",
         ],
         replacement: concat!(
             "SpaceEpochHeader, space_epoch_header, restore_epoch_header, is_unstepped, ",
@@ -930,6 +942,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "UnfocusedSleepHold",
             "CalmRestore",
             "calm_hold",
+            "dormant sleep",
         ],
         replacement: concat!(
             "SuspendDomain, MustSuspend, suspend_domain, is_suspended, suspend_hold, ",

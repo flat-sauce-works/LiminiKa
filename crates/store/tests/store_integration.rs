@@ -3,7 +3,7 @@
 
 //! Disk-backed persistence and cryptographic integrity integration proofs for `liminika-store`:
 //! 1. 100-generation evaporation + Ed25519-signed `.lmnkl` restart roundtrip via `LocalStateStore`
-//!    + wall-clock absence evaporation + clock-rollback safety + `.corrupt` quarantine.
+//!    + wall-clock absence decay + clock-rollback safety + `.corrupt` quarantine.
 //! 2. `LocalStateStore` ephemeral persistence hard-denial.
 //! 3. 4-section epoch mismatch (`HostMeta` vs `KernelState`) fail-closed rejection on `.lmnkl` decode.
 //! 4. End-to-end `DomainRuntime` wired to `Box::new(LocalStateStore)` restart roundtrip.

@@ -3,7 +3,7 @@
 
 //! Pure in-memory persistence boundary (`0` external deps, `0` `std::fs`, WASM-compatible).
 //!
-//! Defines [`HostMeta`], [`DormantSpaceState`] (with safe wall-clock absence evaporation),
+//! Defines [`HostMeta`], [`DormantSpaceState`] (with safe wall-clock absence decay),
 //! [`PersistenceMode`], [`StateStoreError`], the [`SpaceStateStore`] storage boundary trait, and
 //! [`NoopStateStore`] for volatile / WASM / in-memory execution.
 //!
@@ -32,7 +32,7 @@ pub const HOST_TRACE_CAP: usize = TRACE_BANK_CAPACITY;
 /// Default stack capacity of [`PendingMap`] persisted inside `.lmnkl` (`PENDING_MAP_CAPACITY = 16`).
 pub const HOST_PENDING_CAP: usize = PENDING_MAP_CAPACITY;
 
-/// Upper cap on absence evaporation ticks applied on reload (`255`).
+/// Upper cap on absence decay ticks applied on reload (`255`).
 pub const MAX_ABSENCE_TICKS: u32 = 255;
 
 /// Host-only metadata stored in section `0x0100` of a `.lmnkl` local state container.
@@ -44,7 +44,7 @@ pub struct HostMeta {
     pub logical_epoch_id: LogicalEpoch,
     /// Host wall-clock timestamp in Unix seconds when this state was last active.
     pub last_active_unix_sec: WallClockSec,
-    /// Seconds per absence evaporation tick (`DecayUnitSec::DISABLED` disables evaporation).
+    /// Seconds per absence decay tick (`DecayUnitSec::DISABLED` disables decay).
     pub decay_unit_sec: DecayUnitSec,
     /// Bound `SpaceTopology` IEEE CRC32 verified fail-closed on reload.
     pub topology_crc32: u32,
@@ -72,11 +72,11 @@ pub struct DormantSpaceState {
 }
 
 impl DormantSpaceState {
-    /// Applies `ticks` (capped at [`MAX_ABSENCE_TICKS`]) of absence evaporation across
+    /// Applies `ticks` (capped at [`MAX_ABSENCE_TICKS`]) of absence decay across
     /// [`TraceBank`], [`PendingMap`], and [`KernelState::residual_trace`], returning the exact
     /// tick count applied (`0..=255`).
     ///
-    /// `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
+    /// `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_ticks(
         &mut self,
         ticks: u32,
@@ -95,12 +95,12 @@ impl DormantSpaceState {
     }
 
     /// Unified RAM/disk absence catch-up governed by [`AbsenceClockMode`], returning the number
-    /// of evaporation ticks applied (`0..=255`).
+    /// of decay ticks applied (`0..=255`).
     ///
-    /// - Cold-birth spaces (`meta.logical_epoch_id == LogicalEpoch::ZERO`) always apply `0` ticks.
+    /// - Unstepped spaces (`meta.logical_epoch_id == LogicalEpoch::ZERO`) always apply `0` ticks.
     /// - [`AbsenceClockMode::HostPhysicalSec`] uses depth-0 host physical seconds (NTP-safe).
-    /// - [`AbsenceClockMode::ParentTurns`] uses discrete elapsed parent cut turns.
-    /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
+    /// - [`AbsenceClockMode::ParentTurns`] uses discrete elapsed parent step turns.
+    /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_for_mode(
         &mut self,
         mode: AbsenceClockMode,
@@ -130,12 +130,12 @@ impl DormantSpaceState {
         applied
     }
 
-    /// Applies wall-clock absence evaporation safely (`now.saturating_sub(last_active_unix_sec)`),
-    /// returning the number of logical evaporation ticks applied (`0..=255`).
+    /// Applies wall-clock absence decay safely (`now.saturating_sub(last_active_unix_sec)`),
+    /// returning the number of logical decay ticks applied (`0..=255`).
     ///
     /// - Clock rollback (`now < last_active_unix_sec`) yields `0` ticks (safe fail-closed).
     /// - `decay_unit_sec == 0` yields `0` ticks (deterministic test mode).
-    /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to evaporation.
+    /// - `RESTRICT_PINNED` slots inside [`TraceBank`] remain immune to decay.
     pub fn apply_absence_decay(
         &mut self,
         now_unix_sec: WallClockSec,

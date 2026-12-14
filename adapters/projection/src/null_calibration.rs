@@ -5,7 +5,7 @@
 //! median/MAD statistics, conservative per-stratum upper envelopes, and dimensionless geometric
 //! deviation summaries ([`GeometricDeviation`]) (`0` internal deps, `0` external deps, `0` `unsafe`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum samples required within one stratum before taking per-stratum conservative bounds.
 pub const MIN_STRATUM_SAMPLES: usize = 4;
@@ -332,6 +332,153 @@ impl NullCalibrationEnvelope {
     }
 }
 
+/// Calibrated per-stratum scalar upper null bound produced by [`ScalarNullFloor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarStratumBound {
+    /// Number of finite null observations in this stratum.
+    pub sample_count: usize,
+    /// Median null score in this stratum.
+    pub median: f32,
+    /// Robust MAD dispersion in this stratum (floored at [`MAD_SAFETY_FLOOR`]).
+    pub mad: f32,
+    /// Maximum finite null score observed in this stratum.
+    pub observed_max: f32,
+    /// Calibrated conservative rejection floor (`score <= floor` is treated as null/OOD).
+    pub floor: f32,
+}
+
+impl ScalarStratumBound {
+    fn from_summary(
+        summary: RobustScalarSummary,
+        sample_count: usize,
+        sigma_margin: f32,
+        min_floor: f32,
+    ) -> Self {
+        let mad = summary.mad.max(MAD_SAFETY_FLOOR);
+        let robust_sigma = (MAD_TO_SIGMA * mad).max(MAD_SAFETY_FLOOR);
+        let tail = summary.high_bound() + sigma_margin.max(0.0) * robust_sigma;
+        let floor = tail.max(min_floor);
+        Self {
+            sample_count,
+            median: summary.median,
+            mad,
+            observed_max: summary.max,
+            floor,
+        }
+    }
+
+    /// Computes positive robust z-score excess strictly above [`Self::floor`].
+    #[inline]
+    #[must_use]
+    pub fn excess_z(&self, score: f32) -> f32 {
+        if !score.is_finite() || score <= self.floor {
+            return 0.0;
+        }
+        let sigma = (MAD_TO_SIGMA * self.mad).max(MAD_SAFETY_FLOOR);
+        ((score - self.floor) / sigma).max(0.0)
+    }
+}
+
+/// Domain-agnostic stratified scalar OOD null floor (`0` external deps, bit-deterministic).
+///
+/// Calibrates per-stratum rejection floors directly from held-out null peak scores measured
+/// against the live reference set, naturally absorbing multiple-comparison drift as the reference
+/// set grows while preventing cross-stratum bias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScalarNullFloor {
+    /// Global fallback bound aggregated across all finite null samples.
+    pub global: ScalarStratumBound,
+    /// Per-stratum bounds for strata meeting [`MIN_STRATUM_SAMPLES`].
+    strata: BTreeMap<u8, ScalarStratumBound>,
+}
+
+impl ScalarNullFloor {
+    /// Fits a stratified [`ScalarNullFloor`] from `(stratum, null_score)` pairs.
+    ///
+    /// `sigma_margin` adds conservative tail headroom above the empirical null maximum;
+    /// `min_floor` bounds the degenerate all-zero null case.
+    #[must_use]
+    pub fn fit_stratified(
+        samples: &[(u8, f32)],
+        sigma_margin: f32,
+        min_floor: f32,
+    ) -> Option<Self> {
+        let margin = if sigma_margin.is_finite() {
+            sigma_margin.max(0.0)
+        } else {
+            0.0
+        };
+        let floor_min = if min_floor.is_finite() {
+            min_floor.max(0.0)
+        } else {
+            0.0
+        };
+        let all_vals: Vec<f32> = samples
+            .iter()
+            .map(|&(_, v)| v)
+            .filter(|v| v.is_finite())
+            .collect();
+        let global_summary = RobustScalarSummary::from_values(&all_vals)?;
+        let global =
+            ScalarStratumBound::from_summary(global_summary, all_vals.len(), margin, floor_min);
+
+        let mut grouped: BTreeMap<u8, Vec<f32>> = BTreeMap::new();
+        for &(st, val) in samples {
+            if val.is_finite() {
+                grouped.entry(st).or_default().push(val);
+            }
+        }
+        let mut strata = BTreeMap::new();
+        for (st, vals) in grouped {
+            if vals.len() >= MIN_STRATUM_SAMPLES
+                && let Some(sum) = RobustScalarSummary::from_values(&vals)
+            {
+                strata.insert(
+                    st,
+                    ScalarStratumBound::from_summary(sum, vals.len(), margin, floor_min),
+                );
+            }
+        }
+        Some(Self { global, strata })
+    }
+
+    /// Returns the calibrated [`ScalarStratumBound`] for `stratum`, falling back to
+    /// [`Self::global`] when `stratum` had fewer than [`MIN_STRATUM_SAMPLES`] null observations.
+    #[inline]
+    #[must_use]
+    pub fn bound_for(&self, stratum: u8) -> ScalarStratumBound {
+        self.strata.get(&stratum).copied().unwrap_or(self.global)
+    }
+
+    /// Returns the conservative floor across `strata_set` (taking the maximum floor among the
+    /// listed strata, or [`Self::global`] when empty). Useful for mixed-stratum inputs.
+    #[must_use]
+    pub fn conservative_floor_for_any(&self, strata_set: &[u8]) -> ScalarStratumBound {
+        let mut best: Option<ScalarStratumBound> = None;
+        for &st in strata_set {
+            let b = self.bound_for(st);
+            if best.is_none_or(|cur| b.floor > cur.floor) {
+                best = Some(b);
+            }
+        }
+        best.unwrap_or(self.global)
+    }
+
+    /// Computes positive robust z-score excess above the calibrated floor for `stratum`.
+    #[inline]
+    #[must_use]
+    pub fn excess_z(&self, stratum: u8, score: f32) -> f32 {
+        self.bound_for(stratum).excess_z(score)
+    }
+
+    /// Quantizes positive robust z-score excess for `stratum` into Q0.7 (`0..=127`).
+    #[inline]
+    #[must_use]
+    pub fn excess_q7(&self, stratum: u8, score: f32) -> u8 {
+        NullCalibrationEnvelope::quantize_excess_z_q7(self.excess_z(stratum, score))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +515,38 @@ mod tests {
         assert!(outside.coherence_excess_q7() > 0);
         assert!(outside.novelty_excess_q7() > 0);
         assert!(outside.guard_excess_q7() > 0);
+    }
+
+    #[test]
+    fn scalar_null_floor_isolates_per_stratum_distributions_and_rejects_null_tail() {
+        let mut samples = Vec::new();
+        for i in 0..8 {
+            // Stratum 0 has low null scores (~0.05..0.12).
+            samples.push((0u8, 0.05 + (i as f32) * 0.01));
+            // Stratum 1 has higher null scores (~0.20..0.27).
+            samples.push((1u8, 0.20 + (i as f32) * 0.01));
+        }
+        let floor = ScalarNullFloor::fit_stratified(&samples, 1.0, 0.05).expect("fit floor");
+        let b0 = floor.bound_for(0);
+        let b1 = floor.bound_for(1);
+        assert!(b1.floor > b0.floor);
+        assert_eq!(floor.excess_q7(0, 0.12), 0);
+        assert_eq!(floor.excess_q7(1, 0.27), 0);
+        assert!(floor.excess_q7(0, 0.22) > 0);
+        assert_eq!(floor.excess_q7(1, 0.22), 0);
+        assert!(floor.excess_q7(1, 0.45) > 0);
+        let mixed = floor.conservative_floor_for_any(&[0, 1]);
+        assert!((mixed.floor - b1.floor).abs() < 1e-6);
+
+        // Outlier resilience: 1 isolated extreme probe must not blow up the calibrated floor.
+        let mut with_outlier: Vec<(u8, f32)> =
+            (0..19).map(|i| (0u8, 0.02 + (i as f32) * 0.003)).collect();
+        with_outlier.push((0u8, 0.40));
+        let robust = ScalarNullFloor::fit_stratified(&with_outlier, 0.75, 0.08).expect("fit");
+        assert!(
+            robust.bound_for(0).floor < 0.20,
+            "isolated outlier must not pull calibrated floor to 0.40: {}",
+            robust.bound_for(0).floor
+        );
     }
 }

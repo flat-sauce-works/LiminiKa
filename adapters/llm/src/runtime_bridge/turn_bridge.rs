@@ -214,13 +214,12 @@ pub(super) fn prepare_turn_features(
         .fold(0.0_f32, f32::max);
 
     let mut best: Option<(u32, u32, bool, f32)> = None;
-    if usable && !input.external_fault {
+    if usable
+        && !input.external_fault
+        && let Some((preview_tb, preview_pm)) = preview_banks
+    {
         for entry in slot.text_memory().iter() {
-            if let Some((preview_tb, preview_hm)) = preview_banks
-                && !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(
-                    entry.id, preview_tb, preview_hm,
-                )
-            {
+            if !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(entry.id, preview_tb, preview_pm) {
                 continue;
             }
             if !slot.sig_policy().accepts(locality_sig, entry.locality_sig) {
@@ -297,13 +296,10 @@ pub(super) fn prepare_sidecar_features(
     if locality_sig != 0
         && !input.external_fault
         && let Some(memory) = sidecar_memory
+        && let Some((preview_tb, preview_pm)) = preview_banks
     {
         for entry in memory.iter() {
-            if let Some((preview_tb, preview_hm)) = preview_banks
-                && !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(
-                    entry.id, preview_tb, preview_hm,
-                )
-            {
+            if !ShortTextMemory::<HOST_TRACE_CAP>::is_entry_live(entry.id, preview_tb, preview_pm) {
                 continue;
             }
             if !SigMatchPolicy::HAMMING_32.accepts(locality_sig, entry.locality_sig) {
@@ -383,7 +379,9 @@ pub(super) fn build_topology_turn_input(
         prep.coherence_excess_q7.max(prep.novelty_excess_q7)
     };
 
-    if topology.port_count >= 5 {
+    let canonical_ports_clear =
+        topology.port_count >= 5 && !(0..5).any(|p| topology.ports[p].is_topology_view());
+    if canonical_ports_clear {
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         let mut write_mask = 0u16;
         if flags.reads_secret {
@@ -470,9 +468,14 @@ pub(super) fn build_topology_turn_input(
         return k_in;
     }
 
-    // Compact 1..4-port topology compiled from declarative `.lmnk` leaves.
-    let input_port = if topology.port_count >= 2 { 1 } else { 0 };
-    let mut read_mask = (1u16 << 0) | (1u16 << input_port);
+    // Compact 1..4-port (or non-canonical topology_view) layout compiled from `.lmnk` leaves.
+    let anchor_port = (0..topology.port_count as usize)
+        .find(|&p| !topology.ports[p].is_topology_view())
+        .unwrap_or(0);
+    let input_port = (0..topology.port_count as usize)
+        .find(|&p| p != anchor_port && !topology.ports[p].is_topology_view())
+        .unwrap_or(anchor_port);
+    let mut read_mask = (1u16 << anchor_port) | (1u16 << input_port);
     let write_mask = if flags.requests_egress {
         1u16 << input_port
     } else {
@@ -482,8 +485,8 @@ pub(super) fn build_topology_turn_input(
     let focal_mask = (1u16 << input_port) & topology.valid_port_mask;
     k_in.scope = ScopeFrame::new(focal_mask, read_mask, write_mask & topology.valid_port_mask);
 
-    if topology.port_count >= 2 {
-        k_in.observations[0] = PortObservation {
+    if input_port != anchor_port {
+        k_in.observations[anchor_port] = PortObservation {
             locality_sig: prep.anchor_sig,
             pressure_q15: 0,
             lacuna_code: LACUNA_CODE_INTERIOR,

@@ -81,21 +81,18 @@ pub struct ShortTextEntry {
 
 impl fmt::Debug for ShortTextEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let displayed_text: &str = if self.is_secret {
-            "[REDACTED]"
-        } else {
-            &self.text
-        };
+        if self.is_secret {
+            return f.write_str("ShortTextEntry([REDACTED])");
+        }
         write!(
             f,
             "ShortTextEntry {{ id: {}, locality_sig: 0x{:08X}, residual_len: {}, \
-             text: {:?}, created_epoch: {:?}, is_secret: {} }}",
+             text: {:?}, created_epoch: {:?}, is_secret: false }}",
             self.id,
             self.locality_sig,
             self.residual.len(),
-            displayed_text,
-            self.created_epoch,
-            self.is_secret
+            self.text,
+            self.created_epoch
         )
     }
 }
@@ -180,12 +177,12 @@ impl<const N: usize> ShortTextMemory<N> {
                 .get(i)
                 .is_some_and(|slot| slot.is_occupied() && slot.id == entry_id)
         });
-        let in_horizon = (0..N).any(|i| {
+        let in_pending = (0..N).any(|i| {
             pending_map
                 .get(i)
                 .is_some_and(|h| h.face.raw().source_sig == entry_id)
         });
-        in_trace || in_horizon
+        in_trace || in_pending
     }
 
     /// Removes entries no longer referenced by either `trace_bank` or `pending_map`.
@@ -205,7 +202,7 @@ pub struct LlmBridgeConfig {
     pub verify_exact: bool,
     /// Minimum overlapping bits required by the `PendingMap` cut shape (`4` = identical mask).
     pub horizon_min_overlap: u8,
-    /// Integer evaporation right-shift (`1..=7`; guaranteed `-1 LSB` minimum per turn).
+    /// Integer decay right-shift (`1..=7`; guaranteed `-1 LSB` minimum per turn).
     pub decay_shift: u8,
     /// Minimum Q0.7 energy consumed on each `TraceBank` recall (`1..=127`).
     pub emit_cost_q7: u8,
@@ -308,9 +305,9 @@ pub struct LlmTurnOutcome {
     pub trace_recall: Option<TraceRecall>,
     /// Cross-turn `PendingMap` match (`JunctionLink<ProvisionalLink>`), if bridged this turn.
     pub horizon_match: Option<PendingMatch>,
-    /// `true` when a verified seam minted `Clearance<Action, _>` under `JunctionPolicy`.
+    /// `true` when a verified junction minted `Clearance<Action, _>` under `JunctionPolicy`.
     pub action_clearance_granted: bool,
-    /// `true` when a verified seam minted `Clearance<Commit, _>` (remains `false` for untrusted
+    /// `true` when a verified junction minted `Clearance<Commit, _>` (remains `false` for untrusted
     /// `Predicted` bridges or tainted turns).
     pub commit_clearance_granted: bool,
     /// `true` when this turn sedimented a new `Predicted` hypothesis into `TraceBank` + `PendingMap`.
@@ -419,7 +416,7 @@ impl LlmKernelBridge {
     /// [`LlmBridgeConfig`].
     ///
     /// Returns `None` fail-closed if the activation dimension is zero, the topology fails
-    /// validation, or any physical bound / resonance policy is invalid.
+    /// validation, or any physical bound / residual policy is invalid.
     #[must_use]
     pub fn from_prebake(artifact: &PrebakeArtifact, config: LlmBridgeConfig) -> Option<Self> {
         Self::from_shared_artifact(Arc::new(artifact.clone()), config)
@@ -924,7 +921,8 @@ impl LlmKernelBridge {
             let mut dep_restrict = RESTRICT_EPHEMERAL;
             let turn_touched_secret = input.reads_secret
                 || recalled_secret
-                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0;
+                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
+                || (decision.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0;
             if turn_touched_secret {
                 dep_tags =
                     dep_tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
@@ -963,7 +961,7 @@ impl LlmKernelBridge {
             let recall_id = bridged_source_id.or_else(|| trace_recall.map(|r| r.id));
             recall_id
                 .and_then(|id| self.text_memory.by_id(id).cloned())
-                .filter(|entry| !(entry.is_secret && input.requests_egress))
+                .filter(|entry| !entry.is_secret || (input.reads_secret && !input.requests_egress))
         } else {
             None
         };
@@ -971,7 +969,8 @@ impl LlmKernelBridge {
         if let Some(id) = sedimented_id {
             let turn_touched_secret = input.reads_secret
                 || recalled_secret
-                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0;
+                || (decision.pulse.active_tag_mask & POLICY_TAG_SECRET) != 0
+                || (decision.pulse.taint_restrict_mask & RESTRICT_NO_EGRESS) != 0;
             self.text_memory.insert(ShortTextEntry {
                 id,
                 locality_sig,
@@ -1289,7 +1288,7 @@ mod tests {
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
         };
 
-        // 1. Calm turn -> early return on LANE_CALM_PASS.
+        // 1. Nominal turn -> early return on LANE_NOMINAL_PASS.
         let mut calm_in = KernelInput::empty();
         calm_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
@@ -1341,7 +1340,7 @@ mod tests {
         assert!(d_mem.commit_clearance().is_none());
 
         // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary,
-        //    single lane (LANE_CALM_PASS excluded), Action OK, Commit strictly None.
+        //    single lane (LANE_NOMINAL_PASS excluded), Action OK, Commit strictly None.
         let mut guard_in = calm_in;
         guard_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
@@ -1467,7 +1466,7 @@ mod tests {
             LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
         let (secret_q, _) = artifact.base_prior.residualize(&synth_vec(DIM, 8888));
 
-        let t1 = bridge.process_turn(&turn("horizon secret", secret_q.clone(), true, false));
+        let t1 = bridge.process_turn(&turn("pending secret", secret_q.clone(), true, false));
         assert!(t1.sedimented_hypothesis);
         assert!(!bridge.pending_map().is_empty());
 

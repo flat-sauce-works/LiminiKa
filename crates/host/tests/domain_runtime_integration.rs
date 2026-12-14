@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure in-memory `DomainRuntime` integration proofs for `liminika-host`:
-//! 1. Two-axis worldline clock counterexamples (same-frequency opposite-phase co-activity == 0,
+//! 1. Two-axis epoch clock counterexamples (same-frequency opposite-phase co-activity == 0,
 //!    past-burst vs active regular separation, >= 35 s wall-clock invariance, NTP rollback safety,
 //!    3-week sleep saturated evaporation + `ClockDrift` with `RESTRICT_PINNED` intact).
 //! 2. Flagless freeze 4-guard invariants and bit-exact RAM LRU hit vs store reload parity.
@@ -256,7 +256,7 @@ fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
     assert_eq!(d_rb, 0);
     assert_eq!(phys.high_water(), origin.saturating_add_sec(45));
 
-    // 5. 3-week sleep saturates absence evaporation (255 ticks) + fires ClockDrift while
+    // 5. 3-week sleep saturates absence decay (255 ticks) + fires ClockDrift while
     //    keeping RESTRICT_PINNED TraceBank slots completely untouched.
     let mut root = make_space(
         "root",
@@ -1082,7 +1082,7 @@ fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mas
     let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
     let mut hook = CountingSlotHook::default();
 
-    // Turn 1: cold-birth calm step establishes logical_epoch == 1.
+    // Turn 1: unstepped nominal step establishes logical_epoch == 1.
     let mut calm = KernelInput::empty();
     calm.scope = ScopeFrame::new(0b01, 0b01, 0);
     calm.observations[0].locality_sig = 0x1122_3344;
@@ -1532,7 +1532,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
         }
     }
 
-    // 1. Axis 0 (ceiling 24_000) vs Axis 1 (ceiling 20_000) standalone BOUND_WALL propagation:
+    // 1. Axis 0 (ceiling 24_000) vs Axis 1 (ceiling 20_000) standalone BOUND_FLAG_CEILING propagation:
     //    Neither axis may be masked by the other across DomainRuntime -> step_kernel -> DomainWholeView.
     let origin = WallClockSec::new(1_700_050_000);
     let mut sp_axis = make_space(
@@ -1628,7 +1628,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
     assert_ne!(
         out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
         0,
-        "Axis 1 standalone BOUND_WALL must reach BoundaryPulse"
+        "Axis 1 standalone BOUND_FLAG_CEILING must reach BoundaryPulse"
     );
     assert!(out_a1.pulse.headroom_q7 < 128);
     assert_ne!(
@@ -1658,7 +1658,7 @@ fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags(
     assert_ne!(
         out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
         0,
-        "Axis 0 standalone BOUND_WALL must reach BoundaryPulse"
+        "Axis 0 standalone BOUND_FLAG_CEILING must reach BoundaryPulse"
     );
 
     // Timeless space freezes epoch even under load spike and emits PULSE_FLAG_TIMELESS_DOMAIN.
@@ -1901,7 +1901,7 @@ fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_pa
 
     // Cold restart with lru_capacity = 1: step leaf directly while mid is UNLOADED.
     // DomainRuntime must peek mid's persisted epoch from store without evicting leaf,
-    // applying ParentTurns absence evaporation and ClockDrift accurately.
+    // applying ParentTurns absence decay and ClockDrift accurately.
     let mut rt_restart =
         DomainRuntime::new(&bp, Box::new(store), 1, DecayUnitSec::DISABLED, origin)
             .expect("restart");

@@ -128,7 +128,7 @@ pub fn apply_rope_phase_deltas_f32(
 /// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad`.
 ///
-/// Returns an all-zero vector (length `num_q_heads`) when `composed` is zero or `max_rad` is
+/// Returns an all-zero vector (length `num_q_heads`) when `scaled` is zero or `max_rad` is
 /// degenerate. This is the single source of truth shared by the CPU reference kernel and any GPU
 /// implementation (the GPU path uploads exactly these angles once per turn).
 #[must_use]
@@ -183,10 +183,10 @@ mod tests {
             assert!(geom.validate().is_ok());
             let mut q: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 1.5).collect();
             let before = l2_norm(&q);
-            let mut composed = ScaledVector64::zeroed();
-            composed.q15[0] = 16_256;
-            composed.q15[1] = -24_000;
-            apply_scaled_vector_rope_steering(geom, &mut q, &composed, 0.25);
+            let mut scaled = ScaledVector64::zeroed();
+            scaled.q15[0] = 16_256;
+            scaled.q15[1] = -24_000;
+            apply_scaled_vector_rope_steering(geom, &mut q, &scaled, 0.25);
             let after = l2_norm(&q);
             assert!(
                 (before - after).abs() < 1e-5,

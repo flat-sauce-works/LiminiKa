@@ -153,7 +153,7 @@ pub enum ReclaimResult {
     Freed,
     /// No elastic slots remain; domain is already at its 100% accuracy floor on this axis.
     AlreadyAtFloor,
-    /// Domain is unable to sustain operation on this axis and must enter dormant sleep (`Tier2`).
+    /// Domain is unable to sustain operation on this axis and must enter dormant suspension (`Tier2`).
     MustSuspend,
 }
 
@@ -233,7 +233,7 @@ pub trait BrokerDomain {
     /// `DomainRuntime::arbitrate_resources`.
     fn reclaim_one(&mut self, axis: AxisId, recency: BrokerRecencyView<'_>) -> ReclaimResult;
 
-    /// Transitions an unfocused domain into dormant sleep (`Tier2`), releasing upstream floor
+    /// Transitions an unfocused domain into dormant suspension (`Tier2`), releasing upstream floor
     /// capacity for the focused domain. Returns `true` if the domain entered sleep.
     fn suspend_domain(&mut self) -> bool;
 
@@ -339,7 +339,7 @@ pub enum BrokerAction {
     SuspendDomain {
         /// Contended anonymous axis.
         axis: AxisId,
-        /// Unfocused domain transitioned to dormant sleep.
+        /// Unfocused domain transitioned to dormant suspension.
         domain_id: DomainId,
         /// Causal provenance for this sleep transition.
         reason: BrokerActionReason,
@@ -958,7 +958,7 @@ impl ResourceBroker {
             }
         };
 
-        // Phase 2: Put eligible unfocused domains to dormant sleep (`Tier2`) BEFORE touching any
+        // Phase 2: Transition eligible unfocused domains to dormant suspension (`Tier2`) BEFORE touching any
         // focused domain's elastic capacity. Explicit `MustSuspend` domains sleep immediately; once
         // `suspend_hold` is reached, all remaining awake unfocused domains sleep in `max Delta t`
         // order.
@@ -2214,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_severity_ordering_attributes_higher_index_wall_before_mild_lower_axis() {
+    fn pass2_severity_ordering_attributes_higher_index_ceiling_before_mild_lower_axis() {
         let axis0 = AxisId::new(0).unwrap();
         let axis1 = AxisId::new(1).unwrap();
         let policy = BrokerPolicy {
@@ -2230,7 +2230,7 @@ mod tests {
         // Domain 7 spans both Axis0 and Axis1 and has only 1 elastic slot.
         let mut domains = [MockDomain::new(7, 0, axis0.bit() | axis1.bit(), false, 1)];
 
-        // Axis0 has mild non-wall pressure (headroom 36); Axis1 hits BOUND_WALL (headroom 20, wall=true).
+        // Axis0 has mild non-ceiling pressure (headroom 36); Axis1 hits BOUND_FLAG_CEILING (headroom 20, ceiling=true).
         // Severity-ordered Pass 2 MUST arbitrate Axis1 first and attribute the elastic eviction to Axis1.
         let dec = broker.arbitrate_tick(
             &[
