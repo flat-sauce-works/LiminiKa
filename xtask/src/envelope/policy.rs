@@ -298,6 +298,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "dag",
     "passport",
     "boundary_roles",
+    "default_deny_capabilities",
+    "relative_topology",
     "sub_manifests",
     "copyleft",
     "purity",

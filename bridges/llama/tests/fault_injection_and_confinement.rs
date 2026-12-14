@@ -550,16 +550,17 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     );
 
     // Real confinement & KV taint latch proof:
-    // 1. Confined turn executes over loopback with `"cache_prompt":false`.
+    // 1. Native /completion confined turn executes over loopback with `"cache_prompt":false` and
+    //    matching `"id_slot":3`.
     // 2. Slot erase returns 404 (unsupported server) -> inference succeeds, latch stays TRUE.
     // 3. Subsequent Public turn has `"cache_prompt":false` forced automatically & zero canary leak.
-    // 4. Second confined turn gets 200 on erase -> latch clears -> next Public turn can cache.
+    // 4. Second confined turn gets matching `"id_slot":3` AND 200 on erase -> latch clears -> next
+    //    Public turn can cache again.
     let mut transport = MockScriptTransport::new();
     transport.responses.push_back(ScriptedResponse::RawHttp(
         concat!(
             "HTTP/1.1 200 OK\r\n\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"private-reply\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n",
+            "data: {\"content\":\"private-reply\",\"stop\":true,\"id_slot\":3}\n\n",
         )
         .as_bytes()
         .to_vec(),
@@ -576,7 +577,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     transport.responses.push_back(ScriptedResponse::RawHttp(
         concat!(
             "HTTP/1.1 200 OK\r\n\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"private-reply-2\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"content\":\"private-reply-2\",\"stop\":true,\"id_slot\":3}\n\n",
         )
         .as_bytes()
         .to_vec(),
@@ -596,7 +597,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
 
     let mut confined_req = LoopbackConfinedRequest::new(
         ep,
-        InferenceDialect::OpenAiChatCompletions,
+        InferenceDialect::LlamaCompletion,
         PublicText::new("local-model"),
         ConfinedText::new(format!("vault={SECRET_CANARY}")),
     );
@@ -662,6 +663,7 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
     let all_errors = [
         BridgeError::DisallowedEndpoint,
         BridgeError::InvalidRequest,
+        BridgeError::ConfinedDialectUnsupported,
         BridgeError::Http(HttpError::MalformedHeader { offset: 0 }),
         BridgeError::Http(HttpError::HeaderInjection),
         BridgeError::Http(HttpError::SmugglingRejected),
@@ -697,4 +699,308 @@ fn secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch() {
         assert!(!dbg.contains(SECRET_CANARY));
     }
     assert!(!format!("{sink:?}").contains(SECRET_CANARY));
+}
+
+#[test]
+fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation() {
+    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("ep");
+    let axis = AxisId::new(2).expect("axis");
+    let mut hit_guard = 0usize;
+
+    // -------------------------------------------------------------------------
+    // Vector 3: KV slot ID bypass defenses (None / missing id_slot / -1 / mismatch).
+    // Even if `/slots/{id}?action=erase` returns 200 OK, the latch MUST NOT clear unless
+    // dedicated_slot_id == Some(k), stream succeeded with consistent observed id_slot == Some(k),
+    // and erase returned 2xx.
+    // -------------------------------------------------------------------------
+    let slot_cases: &[(&str, Option<u32>, &str)] = &[
+        (
+            "unspecified dedicated_slot_id",
+            None,
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":0}\n\n",
+        ),
+        (
+            "response omits id_slot",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true}\n\n",
+        ),
+        (
+            "response reports id_slot = -1",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":-1}\n\n",
+        ),
+        (
+            "response reports mismatched id_slot = 7 instead of pinned 4",
+            Some(4),
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":7}\n\n",
+        ),
+        (
+            "response switches id_slot mid-stream (4 -> 5)",
+            Some(4),
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"content\":\"a\",\"stop\":false,\"id_slot\":4}\n\n",
+                "data: {\"content\":\"b\",\"stop\":true,\"id_slot\":5}\n\n",
+            ),
+        ),
+    ];
+    for &(label, req_slot, resp) in slot_cases {
+        let mut t = MockScriptTransport::new();
+        t.responses
+            .push_back(ScriptedResponse::RawHttp(resp.as_bytes().to_vec()));
+        t.erase_statuses.push_back(Ok(200));
+        t.erase_statuses.push_back(Ok(200));
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new(format!("secret={SECRET_CANARY}")),
+        );
+        req.dedicated_slot_id = req_slot;
+        let r = c.run_confined_turn(&req, &mut s).expect(label);
+        assert!(
+            r.kv_tainted_by_confined && c.is_kv_tainted(),
+            "Vector 3 failed ({label}): latch cleared without matching server id_slot"
+        );
+        hit_guard += 1;
+    }
+
+    // Positive control for Vector 3: exact matching id_slot + 200 erase DOES clear latch.
+    {
+        let mut t = MockScriptTransport::new();
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":4}\n\n"
+                .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("confined"),
+        );
+        req.dedicated_slot_id = Some(4);
+        let r = c.run_confined_turn(&req, &mut s).expect("exact slot match");
+        assert!(!r.kv_tainted_by_confined && !c.is_kv_tainted());
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 4: OpenAI /v1/chat/completions confined dialect rejected fail-closed by default;
+    // explicit opt-in permanently locks KV taint (even after subsequent native 200 erase).
+    // -------------------------------------------------------------------------
+    {
+        let mut t = MockScriptTransport::new();
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            concat!(
+                "HTTP/1.1 200 OK\r\n\r\n",
+                "data: {\"id_slot\":2,\"choices\":[{\"delta\":{\"content\":\"ok\"},",
+                "\"finish_reason\":\"stop\"}]}\n\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+        t.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"ok\",\"stop\":true,\"id_slot\":2}\n\n"
+                .to_vec(),
+        ));
+        t.erase_statuses.push_back(Ok(200));
+
+        let mut c = LlamaSidecarClient::new(t, SidecarClientConfig::new(axis));
+        let mut s = CoalescingEventRing::<16>::new();
+
+        let default_openai = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
+        );
+        assert_eq!(
+            c.run_confined_turn(&default_openai, &mut s),
+            Err(BridgeError::ConfinedDialectUnsupported)
+        );
+        assert!(c.transport().captured_bodies.is_empty());
+
+        let mut opt_in = LoopbackConfinedRequest::new_openai_permanent_taint(
+            ep,
+            PublicText::new("local"),
+            ConfinedText::new(format!("openai-secret={SECRET_CANARY}")),
+        );
+        opt_in.dedicated_slot_id = Some(2);
+        let r_opt = c
+            .run_confined_turn(&opt_in, &mut s)
+            .expect("explicit opt-in succeeds");
+        assert!(r_opt.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
+
+        // Even a subsequent native /completion turn with matching id_slot + 200 erase cannot
+        // unlock a permanently tainted client.
+        let mut native = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new("follow-up"),
+        );
+        native.dedicated_slot_id = Some(2);
+        let r_nat = c
+            .run_confined_turn(&native, &mut s)
+            .expect("native follow-up");
+        assert!(r_nat.kv_tainted_by_confined && c.is_kv_tainted() && c.is_kv_taint_permanent());
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 5: Zero 1-byte secret echo across malformed JSON / HTTP error formatting.
+    // -------------------------------------------------------------------------
+    let secret_token = "QZ9X_SECRET_CANARY_BYTE_TEST";
+    let malformed_payloads: Vec<Vec<u8>> = vec![
+        format!("{{{secret_token}}}").into_bytes(),
+        format!("{{\"content\":\"\\{secret_token}\"}}").into_bytes(),
+        format!("{{\"id_slot\":{secret_token}}}").into_bytes(),
+        [
+            b"{\"content\":\"".as_slice(),
+            secret_token.as_bytes(),
+            &[0xFF, b'"', b'}'],
+        ]
+        .concat(),
+    ];
+    for payload in &malformed_payloads {
+        let err = parse_sse_json_event(InferenceDialect::LlamaCompletion, payload)
+            .expect_err("malformed payload must fail");
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(!disp.contains("QZ9X") && !dbg.contains("QZ9X"));
+        assert!(!disp.contains("CANARY") && !dbg.contains("CANARY"));
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 6: Zero heap reallocations on large escape-heavy ConfinedWireBody.
+    // -------------------------------------------------------------------------
+    {
+        let mut big_secret = String::new();
+        for i in 0..128 {
+            big_secret.push_str(&format!(
+                "{SECRET_CANARY}_{i}\x00\x07\x1F\n\r\t\"\\\u{65E5}\u{1F600}"
+            ));
+        }
+        let mut req = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local-model"),
+            ConfinedText::new(big_secret.clone()),
+        );
+        req.system_prompt = Some(PublicText::new("System \"quoted\" \\ line\n"));
+        req.confined_context = Some(ConfinedText::new(big_secret));
+        req.dedicated_slot_id = Some(1);
+        let body = req.encode_confined_body().expect("zero-realloc encode");
+        assert!(
+            body.zero_realloc_verified(),
+            "ConfinedWireBody must pre-size exact capacity with 0 heap reallocations"
+        );
+        assert_eq!(format!("{body:?}"), REDACTED_LABEL);
+        assert_eq!(format!("{body}"), REDACTED_LABEL);
+        hit_guard += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Vector 7: Cross-turn twin-world 0-bit non-interference on PublicOnly EventSink,
+    // public_turn_epoch, latest_latency_sample, and latest_axis_reading.
+    // -------------------------------------------------------------------------
+    {
+        let mut ta = MockScriptTransport::new();
+        let mut tb = MockScriptTransport::new();
+
+        let pub_ok =
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"pub\",\"stop\":true}\n\n".to_vec();
+        ta.responses
+            .push_back(ScriptedResponse::RawHttp(pub_ok.clone()));
+        ta.responses
+            .push_back(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+
+        // World B executes faulted, retried, and successful confined turns BEFORE the public turns.
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ));
+        tb.erase_statuses.push_back(Ok(200));
+        tb.responses.push_back(ScriptedResponse::RawHttp(
+            b"HTTP/1.1 200 OK\r\n\r\ndata: {\"content\":\"priv\",\"stop\":true,\"id_slot\":5}\n\n"
+                .to_vec(),
+        ));
+        tb.erase_statuses.push_back(Ok(200));
+        // Followed by the exact same public responses as World A.
+        tb.responses.push_back(ScriptedResponse::RawHttp(pub_ok));
+        tb.responses
+            .push_back(ScriptedResponse::DirectError(BridgeError::ReadTimeout));
+
+        let mut ca = LlamaSidecarClient::new(ta, SidecarClientConfig::new(axis));
+        let mut cb = LlamaSidecarClient::new(tb, SidecarClientConfig::new(axis));
+        let mut sa = CoalescingEventRing::<32>::new();
+        let mut sb = CoalescingEventRing::<32>::new();
+
+        let mut conf = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            ConfinedText::new(format!("secret={SECRET_CANARY}")),
+        );
+        conf.dedicated_slot_id = Some(5);
+        // World B confined fault (exhausted 503 retries -> latches confined latency fault)
+        assert_eq!(
+            cb.run_confined_turn(&conf, &mut sb),
+            Err(BridgeError::RetryBudgetExhausted { last_status: 503 })
+        );
+        assert!(cb.confined_latency_sample().ceiling_or_fault);
+        // World B confined success with exact slot erase
+        let _ = cb.run_confined_turn(&conf, &mut sb).expect("confined ok");
+
+        // Now run identical public turns on both worlds.
+        let pub_req = PublicCompletionRequest::new(
+            ep,
+            InferenceDialect::LlamaCompletion,
+            PublicText::new("local"),
+            PublicText::new("hello"),
+        );
+        let ra = ca.run_public_turn(&pub_req, &mut sa).expect("pub a");
+        let rb = cb.run_public_turn(&pub_req, &mut sb).expect("pub b");
+        assert_eq!(ra.text, rb.text);
+        assert_eq!(ra.attempts, rb.attempts);
+        assert_eq!(ra.latency_sample, rb.latency_sample);
+        assert_eq!(ca.latest_latency_sample(), cb.latest_latency_sample());
+        assert_eq!(ca.latest_axis_reading(), cb.latest_axis_reading());
+        assert_eq!(sa.public_events(), sb.public_events());
+        assert_eq!(sa.public_dropped(), sb.public_dropped());
+
+        // Trigger a public fault on both worlds -> PublicOnly event epoch MUST match bit-exact!
+        assert_eq!(
+            ca.run_public_turn(&pub_req, &mut sa),
+            Err(BridgeError::ReadTimeout)
+        );
+        assert_eq!(
+            cb.run_public_turn(&pub_req, &mut sb),
+            Err(BridgeError::ReadTimeout)
+        );
+        assert_eq!(
+            sa.public_events(),
+            sb.public_events(),
+            "Vector 7 failed: confined turns perturbed PublicOnly EventSink epoch or metrics"
+        );
+        assert_eq!(sa.public_dropped(), sb.public_dropped());
+        hit_guard += 1;
+    }
+
+    assert!(
+        hit_guard >= 12,
+        "Hit-Count Guard failed: expected >= 12 assertions, ran {hit_guard}"
+    );
 }

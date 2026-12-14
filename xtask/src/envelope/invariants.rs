@@ -159,12 +159,21 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 file: "xtask/src/gates/dag.rs",
             },
             VerificationAnchor::XtaskGate {
+                gate_id: "relative_topology",
+                file: "xtask/src/gates/dag.rs",
+            },
+            VerificationAnchor::XtaskGate {
                 gate_id: "sub_manifests",
                 file: "xtask/src/gates/tree_audit.rs",
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/mod.rs",
                 fn_name: "workspace_crate_specs_have_unique_ids_and_valid_dag_references",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/mod.rs",
+                fn_name: "positive_and_negative_controls_for_default_deny_capabilities_and_relative_topology",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -268,6 +277,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "purity",
                 file: "xtask/src/gates/purity.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "default_deny_capabilities",
+                file: "xtask/src/gates/dag.rs",
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/mod.rs",
@@ -448,6 +461,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "paged_llm_recalled_secret_memory_triggers_triad_veto_on_egress",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/secret_confinement.rs",
+                fn_name: "vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction",
+                allow_ignored: false,
+            },
             VerificationAnchor::FuzzTarget {
                 file: "fuzz/fuzz_targets/kernel_taint_diff.rs",
             },
@@ -490,6 +508,16 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "crates/host/tests/whole_view_dst.rs",
                 fn_name: "dst_non_interference_positive_control_canary",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/secret_confinement.rs",
+                fn_name: "vector1_egress_blocked_outcome_metadata_twin_world_zero_leak",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/secret_confinement.rs",
+                fn_name: "vector2_slot_cache_partition_isolation_and_path_sanitized_errors",
                 allow_ignored: false,
             },
         ],
@@ -1048,6 +1076,16 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "bridges/llama/tests/fault_injection_and_confinement.rs",
                 fn_name: "secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                fn_name: "vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/e2e_secret_confinement_redteam.rs",
+                fn_name: "vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {

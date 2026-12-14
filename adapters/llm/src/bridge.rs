@@ -585,9 +585,13 @@ impl LlmKernelBridge {
             .fold(0.0_f32, f32::max);
 
         // Candidate memories: signature prefilter, then exact cosine verification.
+        // When a turn already requests both secret read and external egress, skip memory recall
+        // before `step_kernel` so `TAINTED_EGRESS_TRIAD` fires identically regardless of whether
+        // confidential memories match (zero-bit non-interference on blocked turns).
+        let direct_tainted_egress = input.reads_secret && input.requests_egress;
         let mut best: Option<(u32, u32, bool, f32)> = None;
         let mut candidate_count = 0usize;
-        if usable && !input.external_fault {
+        if usable && !input.external_fault && !direct_tainted_egress {
             for entry in self.text_memory.iter() {
                 if !self.sig_policy.accepts(locality_sig, entry.locality_sig) {
                     continue;
@@ -995,18 +999,50 @@ impl LlmKernelBridge {
         }
         let horizon_len = self.pending_map.len();
 
+        let (
+            out_coherence_q7,
+            out_trace_recall,
+            out_horizon_match,
+            out_matched_memory_id,
+            out_candidate_count,
+            out_memory_cosine,
+            out_trace_active_count,
+            out_trace_peak_q7,
+            out_horizon_len,
+            out_kernel_ns,
+            out_retrieval_ns,
+        ) = if egress_blocked {
+            // Sanitize all recall, bank occupancy, and timing metadata on egress-blocked turns so
+            // blocked responses never expose confidential memory presence, similarity, or IDs.
+            (0, None, None, None, 0, 0.0, 0, 0, 0, 0, 0)
+        } else {
+            (
+                coherence_excess_q7,
+                trace_recall,
+                horizon_match,
+                best.map(|(id, _, _, _)| id),
+                candidate_count,
+                memory_cosine,
+                trace_active_count,
+                trace_peak_q7,
+                horizon_len,
+                kernel_ns,
+                retrieval_ns,
+            )
+        };
+
         LlmTurnOutcome {
             epoch_id,
             decision,
             input_lacuna,
-            coherence_excess_q7,
+            coherence_excess_q7: out_coherence_q7,
             novelty_excess_q7,
             guard_excess_q7,
             locality_sig,
             sig_bands,
             bound_summary,
-            trace_recall,
-            horizon_match,
+            trace_recall: out_trace_recall,
+            horizon_match: out_horizon_match,
             action_clearance_granted,
             commit_clearance_granted,
             sedimented_hypothesis,
@@ -1014,14 +1050,14 @@ impl LlmKernelBridge {
             steering_vector,
             contour,
             recalled_memory,
-            trace_active_count,
-            trace_peak_q7,
-            horizon_len,
-            kernel_ns,
-            retrieval_ns,
-            matched_memory_id: best.map(|(id, _, _, _)| id),
-            candidate_count,
-            memory_cosine,
+            trace_active_count: out_trace_active_count,
+            trace_peak_q7: out_trace_peak_q7,
+            horizon_len: out_horizon_len,
+            kernel_ns: out_kernel_ns,
+            retrieval_ns: out_retrieval_ns,
+            matched_memory_id: out_matched_memory_id,
+            candidate_count: out_candidate_count,
+            memory_cosine: out_memory_cosine,
             residual_ratio,
             neutral_coherence,
         }
@@ -1447,8 +1483,13 @@ mod tests {
             true,
         ));
         assert!(
-            t2.trace_recall.is_some(),
-            "secret trace must recall on turn 2"
+            t2.trace_recall.is_none(),
+            "egress-blocked outcome must sanitize recalled secret TraceRecall metadata"
+        );
+        assert_ne!(
+            t2.decision.pulse.active_tag_mask & POLICY_TAG_SECRET,
+            0,
+            "recalled POLICY_TAG_SECRET must propagate onto Lv.1 pulse on turn 2"
         );
         assert!(
             t2.decision.turn_taint_vetoed,

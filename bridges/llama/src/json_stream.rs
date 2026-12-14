@@ -47,6 +47,8 @@ pub struct TokenEvent {
     pub finish_reason: Option<FinishReason>,
     /// `true` when synthesized from an SSE `data: [DONE]` sentinel.
     pub is_done_marker: bool,
+    /// Optional server-reported KV slot identifier (`"id_slot"`), including `-1` when unspecified.
+    pub id_slot: Option<i64>,
 }
 
 /// Parses one SSE JSON data payload directly into a normalized [`TokenEvent`] for `dialect`.
@@ -143,6 +145,8 @@ impl<'a> JsonCursor<'a> {
             self.skip_ws();
             if key == "choices" {
                 self.parse_openai_choices(depth + 1, &mut ev)?;
+            } else if key == "id_slot" {
+                ev.id_slot = self.parse_optional_i64()?;
             } else {
                 self.skip_value(depth + 1)?;
             }
@@ -526,6 +530,9 @@ impl<'a> JsonCursor<'a> {
                 "stopped_limit" => {
                     stopped_limit = self.parse_bool()?;
                 }
+                "id_slot" => {
+                    ev.id_slot = self.parse_optional_i64()?;
+                }
                 "completion_probabilities" if self.peek() == Some(b'[') => {
                     self.parse_llama_probs_array(depth + 1, &mut ev)?;
                 }
@@ -857,6 +864,40 @@ impl<'a> JsonCursor<'a> {
             return Err(JsonError::InvalidNumber { offset: start });
         }
         Ok(parsed)
+    }
+
+    fn parse_optional_i64(&mut self) -> Result<Option<i64>, JsonError> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal(b"null")?;
+            return Ok(None);
+        }
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(JsonError::InvalidNumber { offset: start });
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(JsonError::InvalidNumber { offset: start }),
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            return Err(JsonError::InvalidNumber { offset: start });
+        }
+        let slice = &self.src[start..self.pos];
+        let parsed = slice
+            .parse::<i64>()
+            .map_err(|_| JsonError::InvalidNumber { offset: start })?;
+        Ok(Some(parsed))
     }
 }
 

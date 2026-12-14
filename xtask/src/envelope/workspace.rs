@@ -30,6 +30,38 @@ impl BoundaryRole {
             Self::Envelope => "Envelope",
         }
     }
+
+    /// Auto-computed relative topology rank (`0` = Abstraction, `1` = Interpretation,
+    /// `2` = Realization, `None` = external Envelope).
+    pub const fn rank(self) -> Option<u8> {
+        match self {
+            Self::Abstraction => Some(0),
+            Self::Interpretation => Some(1),
+            Self::Realization => Some(2),
+            Self::Envelope => None,
+        }
+    }
+}
+
+/// Orthogonal pure-abstraction domain governing Relative Topology Law R1 (`Rank 0 -> Rank 0`
+/// dependencies are allowed strictly within the same domain; cross-domain resonance must pass
+/// through a `Rank 1` Interpretation gateway).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbstractionDomain {
+    /// Domain-agnostic core boundary lattice & kernel substrate (`liminal`, `kernel`, `core`).
+    CoreBoundary,
+    /// Domain-agnostic continuous projection & spectral math (`adapters/projection`).
+    ProjectionMath,
+}
+
+impl AbstractionDomain {
+    /// Human-readable domain label rendered in `ARCHITECTURE_MAP.md`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CoreBoundary => "CoreBoundary",
+            Self::ProjectionMath => "ProjectionMath",
+        }
+    }
 }
 
 /// Classification of non-root Cargo manifests discovered under the repository tree.
@@ -348,6 +380,8 @@ pub struct CrateSpec {
     /// Ontological three-role boundary classification (`Abstraction` / `Interpretation` /
     /// `Realization` / `Envelope`).
     pub boundary_role: BoundaryRole,
+    /// Orthogonal pure-abstraction domain (`Some(...)` strictly for `Rank 0` `Abstraction` crates).
+    pub abstraction_domain: Option<AbstractionDomain>,
     /// `true` when this crate is a member of root `Cargo.toml` `[workspace].members`;
     /// `false` for standalone isolated bridge workspaces under `bridges/*`.
     pub is_root_member: bool,
@@ -369,10 +403,17 @@ pub struct CrateSpec {
     pub zero_float: bool,
     /// When `true`, `std::fs` is forbidden across `src/` and `tests/` (including `#[cfg(test)]`).
     pub zero_fs: bool,
-    /// Explicitly locked `src/` files allowed to reference `std::fs` inside `Interpretation` crates.
+    /// Declared `Rank 2` thin-shell physical-cutting `src/` files inside `Realization` crates.
+    pub thin_shell_src_files: &'static [&'static str],
+    /// Explicitly locked `src/` files allowed to reference `std::fs` (Default-Deny otherwise).
     pub allowed_std_fs_src_files: &'static [&'static str],
-    /// Explicitly locked `src/` files allowed to reference `std::net` inside `Realization` crates.
+    /// Explicitly locked `src/` files allowed to reference `std::net` (Default-Deny otherwise).
     pub allowed_std_net_src_files: &'static [&'static str],
+    /// Explicitly locked `src/` files allowed to reference non-deterministic OS clocks
+    /// (`std::time::{Instant, SystemTime, UNIX_EPOCH}`; pure `std::time::Duration` is always allowed).
+    pub allowed_std_time_src_files: &'static [&'static str],
+    /// Explicitly locked `src/` files allowed to reference `std::process` (Default-Deny otherwise).
+    pub allowed_std_process_src_files: &'static [&'static str],
     /// When `true`, crate targets `wasm32-unknown-unknown` cleanly.
     pub wasm_compatible: bool,
     /// When `true`, requires single `src/invariants.rs` ledger and forbids raw literals `>= 2`.
@@ -385,6 +426,31 @@ pub struct CrateSpec {
     pub has_bin: bool,
     /// Optional `--no-default-features` runtime-bridge isolation rules.
     pub runtime_feature_isolation: Option<RuntimeFeatureIsolation>,
+}
+
+impl CrateSpec {
+    /// Returns the crate-level auto-computed topology rank (`0`, `1`, `2`, or `None` for Envelope).
+    pub const fn crate_rank(&self) -> Option<u8> {
+        self.boundary_role.rank()
+    }
+
+    /// Returns the module-level auto-computed topology rank for `rel_path`:
+    /// `Realization` crates promote only declared `thin_shell_src_files` to `Rank 2`, while all
+    /// pure internal modules of a `Realization` crate remain `Rank 1` Interpretation gateways.
+    pub fn module_rank(&self, rel_path: &str) -> Option<u8> {
+        match self.boundary_role {
+            BoundaryRole::Abstraction => Some(0),
+            BoundaryRole::Interpretation => Some(1),
+            BoundaryRole::Realization => {
+                if self.thin_shell_src_files.contains(&rel_path) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            BoundaryRole::Envelope => None,
+        }
+    }
 }
 
 /// Audited permissive external cryptographic crates permitted exclusively in `liminika-store`.
@@ -414,8 +480,65 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
 pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] =
     &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
 
-/// Explicitly locked physical transport file allowed to use `std::net` inside `bridges/llama`.
+/// Explicitly locked legacy `std::time` (OS clock) ratchet inside `adapters/llm` (growth denied).
+pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &[
+    "adapters/llm/src/bridge.rs",
+    "adapters/llm/src/corpus.rs",
+    "adapters/llm/src/runtime_bridge/slot_cache.rs",
+];
+
+/// Explicitly locked legacy `std::process` ratchet inside `adapters/llm` (`slot_cache.rs` PID salt).
+pub const ALLOWED_LLM_STD_PROCESS_FILES: &[&str] =
+    &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
+
+/// Explicitly locked legacy `std::fs` thin-shell ratchet inside `crates/store` (growth denied).
+pub const ALLOWED_STORE_STD_FS_FILES: &[&str] = &[
+    "crates/store/src/integrity.rs",
+    "crates/store/src/package.rs",
+    "crates/store/src/path_guard.rs",
+    "crates/store/src/state_io.rs",
+];
+
+/// Explicitly locked legacy `std::time` (OS clock) ratchet inside `crates/store` (growth denied).
+pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &[
+    "crates/store/src/package.rs",
+    "crates/store/src/state_io.rs",
+];
+
+/// Explicitly locked legacy `std::process` ratchet inside `crates/store` (growth denied).
+pub const ALLOWED_STORE_STD_PROCESS_FILES: &[&str] = &[
+    "crates/store/src/integrity.rs",
+    "crates/store/src/package.rs",
+    "crates/store/src/state_io.rs",
+];
+
+/// Explicitly locked thin-shell files inside `crates/cli`.
+pub const ALLOWED_CLI_THIN_SHELL_FILES: &[&str] =
+    &["crates/cli/src/commands.rs", "crates/cli/src/main.rs"];
+
+/// Explicitly locked legacy `std::fs` ratchet inside `crates/cli`.
+pub const ALLOWED_CLI_STD_FS_FILES: &[&str] = &["crates/cli/src/commands.rs"];
+
+/// Explicitly locked `std::process` entry point inside `crates/cli` (`ExitCode`).
+pub const ALLOWED_CLI_STD_PROCESS_FILES: &[&str] = &["crates/cli/src/main.rs"];
+
+/// Explicitly locked physical transport thin-shell file inside `bridges/llama` (sole `std::net`
+/// and OS-clock locus; `0 std::fs`, `0 std::process`, `0 unsafe`, `0` Law R2 exceptions).
 pub const ALLOWED_BRIDGE_LLAMA_STD_NET_FILES: &[&str] = &["bridges/llama/src/transport.rs"];
+
+/// Legacy Law R2 ratchet: existing mixed I/O + codec files in `crates/store` awaiting thin-shell
+/// extraction. All `bridges/*`, `crates/cli`, and future `Realization` crates carry strictly `0`
+/// Law R2 exceptions.
+pub const LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS: &[&str] = &[
+    "crates/store/src/integrity.rs",
+    "crates/store/src/package.rs",
+    "crates/store/src/state_io.rs",
+];
+
+/// Legacy Law R3 ratchet: sole permitted `Rank 1 -> Rank 2` dependency (`liminika-llm [runtime] ->
+/// liminika-store`). Any new upward rank inversion fails closed immediately.
+pub const LEGACY_R3_RANK_INVERSION_EXCEPTIONS: &[(&str, &str)] =
+    &[("liminika-llm", "liminika-store")];
 
 /// Single-source-of-truth table of all active workspace and runtime-bridge crates.
 ///
@@ -431,6 +554,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
+        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
         is_root_member: true,
         node_id: "Lv0",
         level: "Lv.0",
@@ -441,8 +565,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -458,6 +585,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
+        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
         is_root_member: true,
         node_id: "Lv1",
         level: "Lv.1",
@@ -468,8 +596,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -485,6 +616,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
         boundary_role: BoundaryRole::Abstraction,
+        abstraction_domain: Some(AbstractionDomain::CoreBoundary),
         is_root_member: true,
         node_id: "Lv2",
         level: "Lv.2",
@@ -495,8 +627,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -512,6 +647,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
         boundary_role: BoundaryRole::Interpretation,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Spec",
         level: "Lv.3 Spec",
@@ -522,8 +658,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -539,6 +678,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
         boundary_role: BoundaryRole::Interpretation,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Host",
         level: "Lv.3 Host",
@@ -549,8 +689,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -566,6 +709,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdIo,
         boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Store",
         level: "Lv.3 Store",
@@ -582,8 +726,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
-        allowed_std_fs_src_files: &[],
+        thin_shell_src_files: ALLOWED_STORE_STD_FS_FILES,
+        allowed_std_fs_src_files: ALLOWED_STORE_STD_FS_FILES,
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: ALLOWED_STORE_STD_TIME_FILES,
+        allowed_std_process_src_files: ALLOWED_STORE_STD_PROCESS_FILES,
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -599,6 +746,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreCli,
         boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Cli",
         level: "Lv.3 CLI",
@@ -609,8 +757,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
-        allowed_std_fs_src_files: &[],
+        thin_shell_src_files: ALLOWED_CLI_THIN_SHELL_FILES,
+        allowed_std_fs_src_files: ALLOWED_CLI_STD_FS_FILES,
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: ALLOWED_CLI_STD_PROCESS_FILES,
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -626,6 +777,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreFfiAudited,
         boundary_role: BoundaryRole::Interpretation,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Ffi",
         level: "Lv.3 FFI",
@@ -636,8 +788,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::AuditedFfi,
         zero_float: true,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -653,6 +808,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::PortableAdapter,
         envelope_profile: EnvelopeProfile::PortableAdapter,
         boundary_role: BoundaryRole::Abstraction,
+        abstraction_domain: Some(AbstractionDomain::ProjectionMath),
         is_root_member: true,
         node_id: "AdapterProjection",
         level: "Adapter Projection",
@@ -663,8 +819,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: true,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -680,6 +839,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::DomainAdapter,
         envelope_profile: EnvelopeProfile::DomainAdapter,
         boundary_role: BoundaryRole::Interpretation,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "AdapterLlm",
         level: "Adapter LLM",
@@ -698,8 +858,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: ALLOWED_INTERPRETATION_STD_FS_FILES,
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: ALLOWED_LLM_STD_TIME_FILES,
+        allowed_std_process_src_files: ALLOWED_LLM_STD_PROCESS_FILES,
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
@@ -715,6 +878,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::RuntimeBridge,
         envelope_profile: EnvelopeProfile::RuntimeBridge,
         boundary_role: BoundaryRole::Realization,
+        abstraction_domain: None,
         is_root_member: false,
         node_id: "BridgeLlama",
         level: "Bridge Llama",
@@ -732,8 +896,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        thin_shell_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        allowed_std_time_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        allowed_std_process_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
@@ -749,6 +916,7 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         role: CrateRole::Tooling,
         envelope_profile: EnvelopeProfile::VerificationEnvelope,
         boundary_role: BoundaryRole::Envelope,
+        abstraction_domain: None,
         is_root_member: true,
         node_id: "Xtask",
         level: "Tooling",
@@ -759,8 +927,11 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        thin_shell_src_files: &[],
         allowed_std_fs_src_files: &[],
         allowed_std_net_src_files: &[],
+        allowed_std_time_src_files: &[],
+        allowed_std_process_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::ToolingExempt,

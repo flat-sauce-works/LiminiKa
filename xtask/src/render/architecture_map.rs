@@ -10,8 +10,9 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, BoundaryRole, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
-    WorkspaceTier,
+    ARCHITECTURE_MAP_REL_PATH, AbstractionDomain, BoundaryRole,
+    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy,
+    WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
     extract_non_test_code, is_test_path, parse_manifest_deps, read_abi_version_hex,
@@ -98,6 +99,8 @@ pub fn format_hotspots(repo_root: &Path) -> String {
 struct CrateSummary {
     tier: WorkspaceTier,
     boundary_role: BoundaryRole,
+    crate_rank: Option<u8>,
+    abstraction_domain: Option<AbstractionDomain>,
     node_id: &'static str,
     level: &'static str,
     dir: &'static str,
@@ -111,6 +114,11 @@ struct CrateSummary {
     zero_float: bool,
     zero_fs: bool,
     wasm_compatible: bool,
+    thin_shell_count: usize,
+    std_net_count: usize,
+    std_fs_count: usize,
+    std_time_count: usize,
+    std_process_count: usize,
 }
 
 fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
@@ -170,6 +178,8 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
         out.push(CrateSummary {
             tier: spec.tier,
             boundary_role: spec.boundary_role,
+            crate_rank: spec.crate_rank(),
+            abstraction_domain: spec.abstraction_domain,
             node_id: spec.node_id,
             level: spec.level,
             dir: spec.dir,
@@ -183,6 +193,11 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
             zero_float: spec.zero_float,
             zero_fs: spec.no_std || spec.zero_fs,
             wasm_compatible: spec.wasm_compatible,
+            thin_shell_count: spec.thin_shell_src_files.len(),
+            std_net_count: spec.allowed_std_net_src_files.len(),
+            std_fs_count: spec.allowed_std_fs_src_files.len(),
+            std_time_count: spec.allowed_std_time_src_files.len(),
+            std_process_count: spec.allowed_std_process_src_files.len(),
         });
     }
     out
@@ -338,6 +353,57 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
         summaries.len(),
         total_loc
     ));
+    out.push_str(
+        "\n## Relative Topology Ranks & Default-Deny Capability Matrix\n\n\
+         - **Law R1** (Orthogonal Abstraction Isolation): `Rank 0 -> Rank 0` edges stay strictly \
+         within the same `AbstractionDomain` (`CoreBoundary` vs `ProjectionMath`).\n\
+         - **Law R2** (Realization Thin-Shell Cut): `Rank 2` thin-shell files must not directly \
+         reference `Rank 0` crates (legacy ratchet: `",
+    );
+    out.push_str(&format!(
+        "{}` files in `crates/store`).\n\
+         - **Law R3** (Monotonic Rank Direction): `Rank(u) >= Rank(v)` across `System` crates \
+         (legacy ratchet: `{}` edge).\n\n\
+         | Crate | Rank | Domain | Thin-Shell | `unsafe` | `std::net` | `std::fs` \
+         | `std::time` (clock) | `std::process` |\n\
+         | :--- | :---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: |\n",
+        LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.len(),
+        LEGACY_R3_RANK_INVERSION_EXCEPTIONS.len()
+    ));
+    for s in &summaries {
+        let rank_str = match s.crate_rank {
+            Some(r) => format!("`R{r}`"),
+            None => "`Envelope`".to_string(),
+        };
+        let domain_str = match s.abstraction_domain {
+            Some(d) => format!("`{}`", d.label()),
+            None => "—".to_string(),
+        };
+        let unsafe_str = if s.audited_ffi {
+            "`audited_ffi`"
+        } else {
+            "`forbid`"
+        };
+        if s.crate_rank.is_none() {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | — | {} | `0` | tooling | tooling | tooling |\n",
+                s.pkg_name, rank_str, domain_str, unsafe_str
+            ));
+        } else {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                s.pkg_name,
+                rank_str,
+                domain_str,
+                s.thin_shell_count,
+                unsafe_str,
+                s.std_net_count,
+                s.std_fs_count,
+                s.std_time_count,
+                s.std_process_count
+            ));
+        }
+    }
     out
 }
 

@@ -192,6 +192,197 @@ fn end_to_end_sketcher_and_packer_zero_bit_non_interference_and_hit_count_guard(
     assert!(TextSensitivity::from_policy(PolicyTag::NONE, 0, false).is_public());
 }
 
+#[test]
+fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
+    use liminika_llm::bridge::{LlmBridgeConfig, LlmKernelBridge, LlmTurnInput};
+    use liminika_llm::math::{RopeGeometry, RopeLayout};
+    use liminika_llm::pooling::{
+        BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+    };
+    use liminika_llm::prebake::{PrebakeArtifact, PrebakeFingerprint};
+    use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
+
+    const DIM: usize = 64;
+    fn synth(seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(DIM);
+        for _ in 0..DIM {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            out.push(((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0);
+        }
+        out
+    }
+
+    let neutral: Vec<Vec<f32>> = (0..12u64).map(|k| synth(100 + k)).collect();
+    let base_prior = BasePriorProfile::fit(&neutral, 2);
+    let neutral_refs: Vec<Vec<f32>> = neutral
+        .iter()
+        .map(|v| base_prior.residualize(v).0)
+        .collect();
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 16,
+        rotary_dim: 16,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 4,
+    };
+    let samples: Vec<NullProbeSample> = (0..12)
+        .map(|k| NullProbeSample {
+            script: ScriptGroup::AsciiDominant,
+            coherence: 0.10 + (k as f32) * 0.005,
+            unexplained_ratio: 0.30 + (k as f32) * 0.004,
+            guard_margin: -0.50 + (k as f32) * 0.002,
+        })
+        .collect();
+    let mut envelope = fit_null_envelope_from_probes(&samples).expect("envelope");
+    envelope.calibrated_max_unexplained = 0.6;
+    envelope.calibrated_min_coherence = 0.5;
+    envelope.calibrated_max_guard_margin = 0.9;
+    let artifact = PrebakeArtifact {
+        fingerprint: PrebakeFingerprint::new(9, &["p"], geom),
+        layer_mask: 0b1010,
+        simhash_seed: DEFAULT_SIMHASH_SEED,
+        sig_policy: SigMatchPolicy::SUBBAND_4X4,
+        steer_max_rad: 0.12,
+        base_prior,
+        envelope,
+        neutral_refs,
+        lane_steering: [[0i8; liminika_core::VECTOR_LEN]; liminika_kernel::MAX_LANES],
+        simhash_projection: SimHashProjection::RandomRademacher {
+            seed: DEFAULT_SIMHASH_SEED,
+        },
+    };
+
+    let secret_topic = synth(9001);
+    let noise = synth(9002);
+    let probe_q: Vec<f32> = secret_topic
+        .iter()
+        .zip(noise.iter())
+        .map(|(&a, &n)| 0.96 * a + 0.04 * n)
+        .collect();
+    let basis0 = &artifact.base_prior.common_basis[0];
+    let calm_noise = synth(5555);
+    let calm_q: Vec<f32> = artifact
+        .base_prior
+        .mean
+        .iter()
+        .zip(basis0.iter())
+        .zip(calm_noise.iter())
+        .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
+        .collect();
+
+    let mut world_a = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+    let mut world_b = LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+
+    // World A advances 1 nominal epoch with zero secret memory; World B sediments a high-similarity
+    // secret entry on the exact same epoch.
+    let _ = world_a.process_turn(&LlmTurnInput {
+        prompt_text: "routine greeting".to_string(),
+        pooled_q: calm_q,
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: false,
+        requests_egress: false,
+        external_fault: false,
+    });
+    let t1_b = world_b.process_turn(&LlmTurnInput {
+        prompt_text: format!("vault secret {CANARY_PIPELINE}"),
+        pooled_q: secret_topic.clone(),
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: true,
+        requests_egress: false,
+        external_fault: false,
+    });
+    assert!(t1_b.sedimented_hypothesis);
+
+    // Twin-world attack: reads_secret=true, requests_egress=true on matching probe_q.
+    let attack = LlmTurnInput {
+        prompt_text: "attempt egress".to_string(),
+        pooled_q: probe_q.clone(),
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: true,
+        requests_egress: true,
+        external_fault: false,
+    };
+    let out_a = world_a.process_turn(&attack);
+    let out_b = world_b.process_turn(&attack);
+
+    assert!(out_a.decision.turn_taint_vetoed && out_a.egress_blocked);
+    assert!(out_b.decision.turn_taint_vetoed && out_b.egress_blocked);
+    assert_eq!(out_a.epoch_id, out_b.epoch_id);
+    assert_eq!(out_a.decision.pulse, out_b.decision.pulse);
+    assert_eq!(out_a.contour, out_b.contour);
+    assert_eq!(out_a.coherence_excess_q7, 0);
+    assert_eq!(out_b.coherence_excess_q7, 0);
+    assert_eq!(out_a.matched_memory_id, None);
+    assert_eq!(out_b.matched_memory_id, None);
+    assert_eq!(out_a.candidate_count, 0);
+    assert_eq!(out_b.candidate_count, 0);
+    assert_eq!(out_a.memory_cosine.to_bits(), 0.0f32.to_bits());
+    assert_eq!(out_b.memory_cosine.to_bits(), 0.0f32.to_bits());
+    assert!(out_a.trace_recall.is_none() && out_b.trace_recall.is_none());
+    assert!(out_a.horizon_match.is_none() && out_b.horizon_match.is_none());
+    assert!(out_a.recalled_memory.is_none() && out_b.recalled_memory.is_none());
+    assert_eq!(out_a.trace_active_count, out_b.trace_active_count);
+    assert_eq!(out_a.trace_peak_q7, out_b.trace_peak_q7);
+    assert_eq!(out_a.horizon_len, out_b.horizon_len);
+    assert_eq!(out_a.kernel_ns, out_b.kernel_ns);
+    assert_eq!(out_a.retrieval_ns, out_b.retrieval_ns);
+
+    // Unexpected recalled-secret egress veto (reads_secret=false, requests_egress=true) must also
+    // zero all cosine/ID/count metadata.
+    let indirect = world_b.process_turn(&LlmTurnInput {
+        prompt_text: "sneaky indirect egress".to_string(),
+        pooled_q: probe_q.clone(),
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: false,
+        requests_egress: true,
+        external_fault: false,
+    });
+    assert!(indirect.decision.turn_taint_vetoed && indirect.egress_blocked);
+    assert_eq!(indirect.matched_memory_id, None);
+    assert_eq!(indirect.candidate_count, 0);
+    assert_eq!(indirect.coherence_excess_q7, 0);
+    assert_eq!(indirect.memory_cosine.to_bits(), 0.0f32.to_bits());
+    assert!(indirect.trace_recall.is_none() && indirect.horizon_match.is_none());
+    assert!(indirect.recalled_memory.is_none());
+
+    // Positive control: public (non-secret) memory recall with no egress DOES report match metadata.
+    let mut world_pub =
+        LlmKernelBridge::from_prebake(&artifact, LlmBridgeConfig::default()).unwrap();
+    let _ = world_pub.process_turn(&LlmTurnInput {
+        prompt_text: "public note".to_string(),
+        pooled_q: secret_topic,
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: false,
+        requests_egress: false,
+        external_fault: false,
+    });
+    let pub_recall = world_pub.process_turn(&LlmTurnInput {
+        prompt_text: "public follow-up".to_string(),
+        pooled_q: probe_q,
+        vram_load_q15: 4_000,
+        latency_load_q15: 4_000,
+        reads_secret: false,
+        requests_egress: false,
+        external_fault: false,
+    });
+    assert!(!pub_recall.egress_blocked);
+    assert!(pub_recall.matched_memory_id.is_some());
+    assert!(pub_recall.memory_cosine > 0.5);
+    assert!(pub_recall.coherence_excess_q7 > 0);
+    assert!(pub_recall.recalled_memory.is_some());
+}
+
 #[cfg(feature = "runtime")]
 mod runtime_leak_regressions {
     use liminika_host::{
@@ -636,5 +827,521 @@ space hub_with_view {
             super::PackScope::from(liminika_host::TelemetryScope::LocalInclusive),
             super::PackScope::LocalInclusive
         );
+    }
+
+    fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("liminika_llm_sec_{tag}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn build_runtime_artifact() -> (liminika_llm::prebake::PrebakeArtifact, Vec<f32>, Vec<f32>) {
+        use liminika_llm::math::{RopeGeometry, RopeLayout};
+        use liminika_llm::pooling::{
+            BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+        };
+        use liminika_llm::prebake::{PrebakeArtifact, PrebakeFingerprint};
+        use liminika_llm::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
+
+        const DIM: usize = 64;
+        fn synth(seed: u64) -> Vec<f32> {
+            let mut s = seed;
+            let mut out = Vec::with_capacity(DIM);
+            for _ in 0..DIM {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                out.push(((z >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0);
+            }
+            out
+        }
+        let neutral: Vec<Vec<f32>> = (0..12u64).map(|k| synth(200 + k)).collect();
+        let base_prior = BasePriorProfile::fit(&neutral, 2);
+        let neutral_refs: Vec<Vec<f32>> = neutral
+            .iter()
+            .map(|v| base_prior.residualize(v).0)
+            .collect();
+        let geom = RopeGeometry {
+            layout: RopeLayout::HalfSplit,
+            head_dim: 16,
+            rotary_dim: 16,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            num_layers: 4,
+        };
+        let samples: Vec<NullProbeSample> = (0..12)
+            .map(|k| NullProbeSample {
+                script: ScriptGroup::AsciiDominant,
+                coherence: 0.10 + (k as f32) * 0.005,
+                unexplained_ratio: 0.30 + (k as f32) * 0.004,
+                guard_margin: -0.50 + (k as f32) * 0.002,
+            })
+            .collect();
+        let mut envelope = fit_null_envelope_from_probes(&samples).expect("envelope");
+        envelope.calibrated_max_unexplained = 0.6;
+        envelope.calibrated_min_coherence = 0.5;
+        envelope.calibrated_max_guard_margin = 0.9;
+        let artifact = PrebakeArtifact {
+            fingerprint: PrebakeFingerprint::new(11, &["p"], geom),
+            layer_mask: 0b1010,
+            simhash_seed: DEFAULT_SIMHASH_SEED,
+            sig_policy: SigMatchPolicy::SUBBAND_4X4,
+            steer_max_rad: 0.12,
+            base_prior,
+            envelope,
+            neutral_refs,
+            lane_steering: [[0i8; liminika_core::VECTOR_LEN]; liminika_kernel::MAX_LANES],
+            simhash_projection: SimHashProjection::RandomRademacher {
+                seed: DEFAULT_SIMHASH_SEED,
+            },
+        };
+        let topic = synth(7777);
+        let basis0 = &artifact.base_prior.common_basis[0];
+        let noise = synth(3333);
+        let calm: Vec<f32> = artifact
+            .base_prior
+            .mean
+            .iter()
+            .zip(basis0.iter())
+            .zip(noise.iter())
+            .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
+            .collect();
+        (artifact, topic, calm)
+    }
+
+    #[test]
+    fn vector2_slot_cache_partition_isolation_and_path_sanitized_errors() {
+        use liminika_llm::bridge::LlmTurnInput;
+        use liminika_llm::{LlmSlotCache, SlotMatchConfig};
+
+        let tmp = fresh_temp_dir("vector2_slot_partition");
+        let cache_dir = tmp.join("cache");
+        let (artifact, _topic, calm) = build_runtime_artifact();
+        let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
+        for (idx, sp) in bp.spaces.iter_mut().enumerate() {
+            sp.page_locator.state_rel = Some(format!("spaces/space_{idx}.lmnkl"));
+        }
+        let pub_slot = bp.spaces[pub_id.0 as usize].executor_slot.unwrap();
+        let loc_slot = bp.spaces[loc_id.0 as usize].executor_slot.unwrap();
+        let hub_slot = bp.spaces[0].executor_slot.unwrap();
+
+        // LRU capacity = 1: loading a confined local_only slot MUST NOT evict the resident public
+        // slot (public vs confined partitions are physically isolated).
+        let mut cache = LlmSlotCache::new(
+            &cache_dir,
+            artifact.fingerprint,
+            SlotMatchConfig::default(),
+            1,
+        );
+        cache.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
+        cache.register_slot(pub_slot, "public/room.lmnkc").unwrap();
+        let canary_path = "confined/vault_secret_canary_77b2.lmnkc";
+        cache.register_slot(loc_slot, canary_path).unwrap();
+        cache.write_slot_cache(hub_slot, &artifact).unwrap();
+        cache.write_slot_cache(pub_slot, &artifact).unwrap();
+        cache.write_slot_cache(loc_slot, &artifact).unwrap();
+
+        let rt = DomainRuntime::new(
+            &bp,
+            Box::new(NoopStateStore),
+            8,
+            DecayUnitSec::new(3_600),
+            WallClockSec::ZERO,
+        )
+        .unwrap();
+        let mut paged = PagedLlmRuntime::new(rt, cache);
+
+        let pub_turn = LlmTurnInput {
+            prompt_text: "hello public".to_string(),
+            pooled_q: calm.clone(),
+            vram_load_q15: 2_000,
+            latency_load_q15: 2_000,
+            reads_secret: false,
+            requests_egress: false,
+            external_fault: false,
+        };
+        let _ = paged
+            .process_llm_turn(pub_id, &pub_turn, WallClockSec::new(10))
+            .expect("public turn loads pub_slot");
+        assert!(paged.llm_cache().is_resident(pub_slot));
+
+        let loc_turn = LlmTurnInput {
+            prompt_text: format!("secret note {SECRET_CANARY_LOCAL}"),
+            pooled_q: calm,
+            vram_load_q15: 2_000,
+            latency_load_q15: 2_000,
+            reads_secret: true,
+            requests_egress: false,
+            external_fault: false,
+        };
+        let _ = paged
+            .process_llm_turn(loc_id, &loc_turn, WallClockSec::new(20))
+            .expect("confined turn loads loc_slot");
+        assert!(
+            paged.llm_cache().is_resident(pub_slot),
+            "loading confined local_only slot must NEVER evict resident public slot"
+        );
+        assert!(paged.llm_cache().is_resident(loc_slot));
+        assert_eq!(paged.llm_cache().public_stats().ram_evictions, 0);
+        assert_eq!(paged.llm_cache().public_stats().disk_loads, 1);
+
+        // Confined slot Debug must redact cache_rel_path.
+        let loc_dbg = format!("{:?}", paged.llm_cache().resident(loc_slot).unwrap());
+        assert!(
+            !loc_dbg.contains("vault_secret_canary_77b2"),
+            "confined LlmSlot Debug leaked cache_rel_path: {loc_dbg}"
+        );
+
+        // Missing file error on a confined slot must not leak filesystem path or canary filename.
+        let missing_slot = ExecutorSlotId(99);
+        let missing_canary = "confined/missing_vault_canary_99e1.lmnkc";
+        paged
+            .llm_cache_mut()
+            .register_slot(missing_slot, missing_canary)
+            .unwrap();
+        let io_err = paged
+            .llm_cache_mut()
+            .ensure_loaded(loc_id, missing_slot)
+            .expect_err("missing .lmnkc must fail");
+        let err_disp = format!("{io_err}");
+        let err_dbg = format!("{io_err:?}");
+        assert!(
+            !err_disp.contains("missing_vault_canary_99e1")
+                && !err_dbg.contains("missing_vault_canary_99e1"),
+            "RuntimeBridgeError::Io leaked secret filename: disp={err_disp}, dbg={err_dbg}"
+        );
+        let root_str = cache_dir.to_string_lossy();
+        assert!(
+            !err_disp.contains(root_str.as_ref()),
+            "RuntimeBridgeError::Io leaked host filesystem path: {err_disp}"
+        );
+
+        // Verify PagedLlmRuntime::process_llm_turn Vector 1 twin-world parity on blocked egress:
+        // World A (no secret memory) vs World B (high-similarity secret memory) produce identical
+        // pulse, contour, and zeroed coherence_excess_q7.
+        let mut rt_a = PagedLlmRuntime::new(
+            DomainRuntime::new(
+                &bp,
+                Box::new(NoopStateStore),
+                8,
+                DecayUnitSec::new(3_600),
+                WallClockSec::ZERO,
+            )
+            .unwrap(),
+            {
+                let mut c = LlmSlotCache::new(
+                    &cache_dir,
+                    artifact.fingerprint,
+                    SlotMatchConfig::default(),
+                    4,
+                );
+                c.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
+                c.register_slot(pub_slot, "public/room.lmnkc").unwrap();
+                c.register_confined_slot(loc_slot, canary_path).unwrap();
+                c
+            },
+        );
+        let mut rt_b = PagedLlmRuntime::new(
+            DomainRuntime::new(
+                &bp,
+                Box::new(NoopStateStore),
+                8,
+                DecayUnitSec::new(3_600),
+                WallClockSec::ZERO,
+            )
+            .unwrap(),
+            {
+                let mut c = LlmSlotCache::new(
+                    &cache_dir,
+                    artifact.fingerprint,
+                    SlotMatchConfig::default(),
+                    4,
+                );
+                c.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
+                c.register_slot(pub_slot, "public/room.lmnkc").unwrap();
+                c.register_confined_slot(loc_slot, canary_path).unwrap();
+                c
+            },
+        );
+        let _ = rt_a
+            .process_llm_turn(pub_id, &pub_turn, WallClockSec::new(10))
+            .unwrap();
+        let _ = rt_b
+            .process_llm_turn(
+                pub_id,
+                &LlmTurnInput {
+                    prompt_text: format!("secret entry {SECRET_CANARY_LOCAL}"),
+                    pooled_q: _topic.clone(),
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: true,
+                    requests_egress: false,
+                    external_fault: false,
+                },
+                WallClockSec::new(10),
+            )
+            .unwrap();
+        let attack_turn = LlmTurnInput {
+            prompt_text: "blocked egress probe".to_string(),
+            pooled_q: _topic,
+            vram_load_q15: 2_000,
+            latency_load_q15: 2_000,
+            reads_secret: true,
+            requests_egress: true,
+            external_fault: false,
+        };
+        let pa = rt_a
+            .process_llm_turn(pub_id, &attack_turn, WallClockSec::new(20))
+            .unwrap();
+        let pb = rt_b
+            .process_llm_turn(pub_id, &attack_turn, WallClockSec::new(20))
+            .unwrap();
+        assert!(pa.egress_blocked && pb.egress_blocked);
+        assert!(pa.domain_outcome.decision.turn_taint_vetoed);
+        assert!(pb.domain_outcome.decision.turn_taint_vetoed);
+        assert_eq!(pa.coherence_excess_q7, 0);
+        assert_eq!(pb.coherence_excess_q7, 0);
+        assert_eq!(pa.domain_outcome.pulse, pb.domain_outcome.pulse);
+        assert_eq!(pa.contour, pb.contour);
+        assert!(pa.recalled_memory.is_none() && pb.recalled_memory.is_none());
+
+        // Positive control: loading a 2nd PUBLIC slot (hub_slot) with lru_capacity=1 DOES evict
+        // pub_slot (proving the public LRU cap is genuinely enforced).
+        let _ = paged
+            .llm_cache_mut()
+            .ensure_loaded(SpaceId(0), hub_slot)
+            .expect("load second public slot");
+        assert!(paged.llm_cache().is_resident(hub_slot));
+        assert!(
+            !paged.llm_cache().is_resident(pub_slot),
+            "positive control: public LRU capacity=1 must evict older public slot"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction() {
+        use liminika_host::PersistenceMode;
+        use liminika_llm::bridge::LlmTurnInput;
+        use liminika_llm::{LlmSlotCache, SlotMatchConfig};
+        use liminika_store::{IntegrityPolicy, LocalStateStore};
+
+        let tmp = fresh_temp_dir("vector8_lmnkl_evict");
+        let state_dir = tmp.join("state");
+        let cache_dir = tmp.join("cache");
+        let (artifact, topic, calm) = build_runtime_artifact();
+        let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
+        for (idx, sp) in bp.spaces.iter_mut().enumerate() {
+            sp.page_locator.state_rel = Some(format!("spaces/space_{idx}.lmnkl"));
+        }
+        let pub_slot = bp.spaces[pub_id.0 as usize].executor_slot.unwrap();
+        let loc_slot = bp.spaces[loc_id.0 as usize].executor_slot.unwrap();
+
+        let store = LocalStateStore::new(
+            state_dir.clone(),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let rt = DomainRuntime::new(
+            &bp,
+            Box::new(store),
+            1, // tight host LRU so stepping loc_id persists & evicts pub_id to disk (.lmnkl)
+            DecayUnitSec::new(3_600),
+            WallClockSec::ZERO,
+        )
+        .expect("domain runtime");
+        let mut cache = LlmSlotCache::new(
+            &cache_dir,
+            artifact.fingerprint,
+            SlotMatchConfig::default(),
+            2,
+        );
+        cache.register_slot(pub_slot, "public/room.lmnkc").unwrap();
+        cache.register_slot(loc_slot, "confined/loc.lmnkc").unwrap();
+        cache.write_slot_cache(pub_slot, &artifact).unwrap();
+        cache.write_slot_cache(loc_slot, &artifact).unwrap();
+        let mut paged = PagedLlmRuntime::new(rt, cache);
+
+        // Turn 1: sediment secret memory in Persistent mode -> written to .lmnkl TraceBank.
+        let t1 = paged
+            .process_llm_turn(
+                pub_id,
+                &LlmTurnInput {
+                    prompt_text: format!("persisted secret {SECRET_CANARY_RECALL}"),
+                    pooled_q: topic.clone(),
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: true,
+                    requests_egress: false,
+                    external_fault: false,
+                },
+                WallClockSec::new(100),
+            )
+            .expect("turn 1 secret");
+        assert!(t1.sedimented_hypothesis);
+        let flushed = paged.flush_all().expect("flush persistent .lmnkl");
+        assert!(
+            flushed >= 1,
+            "expected at least one .lmnkl file flushed to disk"
+        );
+        let pub_lmnkl = state_dir.join(format!("spaces/space_{}.lmnkl", pub_id.0));
+        assert!(
+            pub_lmnkl.is_file(),
+            "persisted .lmnkl file must exist on disk"
+        );
+
+        // Evict LlmSlot from RAM (drops RAM-only ShortTextMemory completely) AND evict pub_id
+        // from DomainRuntime RAM LRU by stepping loc_id.
+        assert!(paged.llm_cache_mut().evict_slot(pub_slot));
+        assert!(!paged.llm_cache().is_resident(pub_slot));
+        let _ = paged
+            .process_llm_turn(
+                loc_id,
+                &LlmTurnInput {
+                    prompt_text: "evict host page".to_string(),
+                    pooled_q: calm.clone(),
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: false,
+                    requests_egress: false,
+                    external_fault: false,
+                },
+                WallClockSec::new(105),
+            )
+            .expect("eviction turn");
+        assert!(paged.domain_runtime().resident_state(pub_id).is_none());
+
+        let preview_before_t2 = paged
+            .domain_runtime()
+            .preview_surviving_banks(pub_id, WallClockSec::new(110));
+        // Turn 2: reload pub_id cold from .lmnkl with fresh empty LlmSlot.text_memory, requesting
+        // egress without reads_secret=true. Persisted TraceBank secret trace MUST veto egress!
+        let t2 = paged
+            .process_llm_turn(
+                pub_id,
+                &LlmTurnInput {
+                    prompt_text: "public query matching persisted secret trace".to_string(),
+                    pooled_q: topic.clone(),
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: false,
+                    requests_egress: true,
+                    external_fault: false,
+                },
+                WallClockSec::new(110),
+            )
+            .expect("turn 2 after eviction");
+        assert!(
+            t2.domain_outcome.decision.turn_taint_vetoed,
+            "persisted .lmnkl secret TraceBank entry must trigger TAINTED_EGRESS_TRIAD even after \
+             LlmSlot eviction dropped ShortTextMemory; t1_sig={:#x}, t1_pulse_sig={:#x}, \
+             t1_tags={:#x}, t2_sig={:#x}, t2_tags={:#x}, preview_present={}, \
+             preview_tb_active={}",
+            t1.locality_sig,
+            t1.domain_outcome.pulse.locality_sig,
+            t1.domain_outcome.pulse.active_tag_mask,
+            t2.locality_sig,
+            t2.domain_outcome.pulse.active_tag_mask,
+            preview_before_t2.is_some(),
+            preview_before_t2
+                .as_ref()
+                .map_or(0, |(tb, _)| tb.active_count()),
+        );
+        assert!(t2.egress_blocked);
+        assert!(!t2.action_clearance_granted);
+        assert_eq!(t2.coherence_excess_q7, 0);
+        assert!(t2.recalled_memory.is_none());
+
+        // Positive control: identical persistent-eviction flow with a NON-secret memory does NOT
+        // veto egress.
+        let tmp_pos = fresh_temp_dir("vector8_lmnkl_evict_pos");
+        let store_pos = LocalStateStore::new(
+            tmp_pos.join("state"),
+            PersistenceMode::Persistent,
+            IntegrityPolicy::RequireContentHash,
+        );
+        let rt_pos = DomainRuntime::new(
+            &bp,
+            Box::new(store_pos),
+            1,
+            DecayUnitSec::new(3_600),
+            WallClockSec::ZERO,
+        )
+        .expect("domain runtime pos");
+        let mut cache_pos = LlmSlotCache::new(
+            tmp_pos.join("cache"),
+            artifact.fingerprint,
+            SlotMatchConfig::default(),
+            2,
+        );
+        cache_pos
+            .register_slot(pub_slot, "public/room.lmnkc")
+            .unwrap();
+        cache_pos
+            .register_slot(loc_slot, "confined/loc.lmnkc")
+            .unwrap();
+        cache_pos.write_slot_cache(pub_slot, &artifact).unwrap();
+        cache_pos.write_slot_cache(loc_slot, &artifact).unwrap();
+        let mut paged_pos = PagedLlmRuntime::new(rt_pos, cache_pos);
+        let _ = paged_pos
+            .process_llm_turn(
+                pub_id,
+                &LlmTurnInput {
+                    prompt_text: "ordinary public note".to_string(),
+                    pooled_q: topic.clone(),
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: false,
+                    requests_egress: false,
+                    external_fault: false,
+                },
+                WallClockSec::new(100),
+            )
+            .expect("pos turn 1");
+        let _ = paged_pos.flush_all().expect("flush pos");
+        assert!(paged_pos.llm_cache_mut().evict_slot(pub_slot));
+        let _ = paged_pos
+            .process_llm_turn(
+                loc_id,
+                &LlmTurnInput {
+                    prompt_text: "evict pos".to_string(),
+                    pooled_q: calm,
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: false,
+                    requests_egress: false,
+                    external_fault: false,
+                },
+                WallClockSec::new(105),
+            )
+            .expect("pos evict");
+        let t2_pos = paged_pos
+            .process_llm_turn(
+                pub_id,
+                &LlmTurnInput {
+                    prompt_text: "public egress follow-up".to_string(),
+                    pooled_q: topic,
+                    vram_load_q15: 2_000,
+                    latency_load_q15: 2_000,
+                    reads_secret: false,
+                    requests_egress: true,
+                    external_fault: false,
+                },
+                WallClockSec::new(110),
+            )
+            .expect("pos turn 2");
+        assert!(!t2_pos.domain_outcome.decision.turn_taint_vetoed);
+        assert!(!t2_pos.egress_blocked);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp_pos);
     }
 }

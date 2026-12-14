@@ -10,12 +10,15 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_BRIDGE_LLAMA_STD_NET_FILES, ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES,
-    ALLOWED_INTERPRETATION_STD_FS_FILES, ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS,
-    ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_TEST_UNSAFE_FILES,
-    CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
-    FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES,
-    ISOLATED_MANIFEST_PATHS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
+    ALLOWED_BRIDGE_LLAMA_STD_NET_FILES, ALLOWED_CLI_STD_FS_FILES, ALLOWED_CLI_STD_PROCESS_FILES,
+    ALLOWED_CLI_THIN_SHELL_FILES, ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES,
+    ALLOWED_INTERPRETATION_STD_FS_FILES, ALLOWED_LLM_STD_PROCESS_FILES, ALLOWED_LLM_STD_TIME_FILES,
+    ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS, ALLOWED_REPO_LOCKFILES,
+    ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_STORE_STD_FS_FILES, ALLOWED_STORE_STD_PROCESS_FILES,
+    ALLOWED_STORE_STD_TIME_FILES, ALLOWED_TEST_UNSAFE_FILES, CI_WORKFLOW_REL_PATH,
+    COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS, FORBIDDEN_REPO_EXTENSIONS,
+    HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS,
+    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
     PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE,
     REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, SUB_MANIFESTS, SubManifestKind,
     SubManifestSpec, WORKSPACE_CRATES,
@@ -47,6 +50,48 @@ fn is_allowed_repo_file_name(file_name: &str) -> bool {
         return ALLOWED_REPO_EXTENSIONS.contains(&lower.as_str());
     }
     false
+}
+
+/// Returns a copy-pasteable Default-Deny `[package.metadata.liminika]` passport template inferred
+/// from a crate directory path (`crates/*`, `adapters/*`, `bridges/*`, or fallback).
+pub fn passport_template_for_dir(crate_dir: &str) -> String {
+    let (role, profile, registration_hint) = if crate_dir.starts_with("crates/") {
+        (
+            "core_runtime",
+            "core_std_pure",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
+             `Cargo.toml` `[workspace].members`.",
+        )
+    } else if crate_dir.starts_with("adapters/") {
+        (
+            "domain_adapter",
+            "domain_adapter",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
+             `Cargo.toml` `[workspace].members`.",
+        )
+    } else if crate_dir.starts_with("bridges/") {
+        (
+            "runtime_bridge",
+            "runtime_bridge",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES` + `SUB_MANIFESTS`), \
+             add isolated `Cargo.lock` + subset-strict `deny.toml`, and exclude in root `Cargo.toml`.",
+        )
+    } else {
+        (
+            "domain_adapter",
+            "domain_adapter",
+            "Place under `crates/`, `adapters/`, or `bridges/` and register in \
+             `xtask/src/envelope/workspace.rs`.",
+        )
+    };
+    format!(
+        "Add to `{crate_dir}/Cargo.toml`:\n\
+         [package.metadata.liminika]\n\
+         role = \"{role}\"\n\
+         envelope_profile = \"{profile}\"\n\
+         unsafe_policy = \"forbid\"\n\
+         {registration_hint}"
+    )
 }
 
 /// Checks non-ignored repository tree size safety valves (total & single-file ceilings),
@@ -309,9 +354,11 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
         .map(String::as_str)
         .collect();
     for &extra in actual_manifests.difference(&expected_manifests) {
+        let dir = extra.strip_suffix("/Cargo.toml").unwrap_or(extra);
+        let tpl = passport_template_for_dir(dir);
         violations.push(format!(
             "Tree parity gate (unclassified manifest): `{extra}` is not declared in \
-             WORKSPACE_CRATES or SUB_MANIFESTS"
+             WORKSPACE_CRATES or SUB_MANIFESTS. {tpl}"
         ));
     }
     for &ghost in expected_manifests.difference(&actual_manifests) {
@@ -556,9 +603,30 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             "ALLOWED_INTERPRETATION_STD_FS_FILES",
             ALLOWED_INTERPRETATION_STD_FS_FILES,
         ),
+        ("ALLOWED_LLM_STD_TIME_FILES", ALLOWED_LLM_STD_TIME_FILES),
+        (
+            "ALLOWED_LLM_STD_PROCESS_FILES",
+            ALLOWED_LLM_STD_PROCESS_FILES,
+        ),
+        ("ALLOWED_STORE_STD_FS_FILES", ALLOWED_STORE_STD_FS_FILES),
+        ("ALLOWED_STORE_STD_TIME_FILES", ALLOWED_STORE_STD_TIME_FILES),
+        (
+            "ALLOWED_STORE_STD_PROCESS_FILES",
+            ALLOWED_STORE_STD_PROCESS_FILES,
+        ),
+        ("ALLOWED_CLI_THIN_SHELL_FILES", ALLOWED_CLI_THIN_SHELL_FILES),
+        ("ALLOWED_CLI_STD_FS_FILES", ALLOWED_CLI_STD_FS_FILES),
+        (
+            "ALLOWED_CLI_STD_PROCESS_FILES",
+            ALLOWED_CLI_STD_PROCESS_FILES,
+        ),
         (
             "ALLOWED_BRIDGE_LLAMA_STD_NET_FILES",
             ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        ),
+        (
+            "LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS",
+            LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,
         ),
         ("COPYLEFT_SCAN_EXCLUDED_PATHS", COPYLEFT_SCAN_EXCLUDED_PATHS),
         ("HASH_HEADER_EXTRA_REL_PATHS", HASH_HEADER_EXTRA_REL_PATHS),
@@ -931,16 +999,20 @@ mod tests {
             size_bytes: 64,
         });
         let parity_hits = check_bidirectional_tree_envelope_parity(root, &tree);
-        assert!(
-            parity_hits
-                .iter()
-                .any(|v| v.contains("unclassified manifest") && v.contains("crates/rogue"))
-        );
-        assert!(
-            parity_hits
-                .iter()
-                .any(|v| v.contains("unclassified manifest") && v.contains("bridges/rogue"))
-        );
+        assert!(parity_hits.iter().any(|v| {
+            v.contains("unclassified manifest")
+                && v.contains("crates/rogue")
+                && v.contains("[package.metadata.liminika]")
+                && v.contains("role = \"core_runtime\"")
+                && v.contains("unsafe_policy = \"forbid\"")
+        }));
+        assert!(parity_hits.iter().any(|v| {
+            v.contains("unclassified manifest")
+                && v.contains("bridges/rogue")
+                && v.contains("[package.metadata.liminika]")
+                && v.contains("role = \"runtime_bridge\"")
+                && v.contains("unsafe_policy = \"forbid\"")
+        }));
         assert!(
             parity_hits
                 .iter()

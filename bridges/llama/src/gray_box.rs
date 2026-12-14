@@ -17,6 +17,8 @@
 //!    `SanitizedEvent` records to `EventSink` and repacking via `Boundary Budget Packer` with
 //!    `PackPriority::GuardRequired` priority while keeping `PackScope` strictly immutable.
 
+use core::hint::black_box;
+
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
     KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, PORT_ROLE_ANCHOR,
@@ -343,9 +345,24 @@ impl UpwardInterpreter {
         &self.generated_text
     }
 
-    /// Resets per-attempt stream accumulation when starting a bounded rewind attempt.
+    /// Returns `true` when this interpreter was initialized for a confined (`SECRET` /
+    /// `local_only`) source turn.
+    #[inline]
+    #[must_use]
+    pub const fn is_confined_source_active(&self) -> bool {
+        self.confined_source_active
+    }
+
+    /// Resets per-attempt stream accumulation when starting a bounded rewind attempt, scrubbing
+    /// confined text buffers before release.
     pub fn reset_attempt(&mut self) {
         self.sketcher = StreamSketcher::new();
+        if self.confined_source_active {
+            scrub_string(&mut self.generated_text);
+            for tok in &mut self.recent_tokens {
+                scrub_string(tok);
+            }
+        }
         self.generated_text.clear();
         self.recent_tokens.clear();
         self.repeat_streak = 0;
@@ -383,6 +400,24 @@ impl UpwardInterpreter {
         }
         false
     }
+}
+
+impl Drop for UpwardInterpreter {
+    fn drop(&mut self) {
+        if self.confined_source_active {
+            scrub_string(&mut self.generated_text);
+            for tok in &mut self.recent_tokens {
+                scrub_string(tok);
+            }
+        }
+    }
+}
+
+#[inline]
+fn scrub_string(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    bytes.fill(0);
+    let _ = black_box(bytes.as_slice());
 }
 
 /// Downward action emitted after `Lv.1` arbitration.
@@ -711,6 +746,14 @@ impl GrayBoxPipeline {
         }
         self.upward.reset_attempt();
         outcome
+    }
+
+    /// Resets per-turn streaming accumulators and downward hysteresis/rewind counters so no state
+    /// carries over across turns on a reused [`GrayBoxPipeline`].
+    pub fn reset_for_new_turn(&mut self) {
+        self.upward.reset_attempt();
+        self.downward.distress_streak = 0;
+        self.downward.rewinds_used = 0;
     }
 
     /// Borrows the current incremental [`StreamSketcher`] state.

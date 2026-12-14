@@ -9,6 +9,8 @@
 //! - Bounded Gray-Box streaming control with [`crate::gray_box::GrayBoxPipeline`] and `EventSink`
 //!   integration.
 
+use core::hint::black_box;
+
 use liminika_host::{AxisId, AxisReading};
 use liminika_liminal::{Lacuna, LogicalEpoch, TensionKind};
 use liminika_llm::confinement::{PackScope, PublicText};
@@ -123,14 +125,21 @@ impl SidecarClientConfig {
     }
 }
 
-/// Transport-agnostic sidecar client managing KV taint latching, retries, latency telemetry, and
-/// bounded Gray-Box streaming.
+/// Transport-agnostic sidecar client managing KV taint latching, retries, partitioned latency
+/// telemetry, and bounded Gray-Box streaming.
+///
+/// Confined (`LoopbackConfinedRequest`) turns use physically partitioned epoch counters and
+/// latency-pressure filters so confined latency, retries, or faults achieve 0-bit non-interference
+/// with public `EventSink` records, `latest_latency_sample()`, and `latest_axis_reading()`.
 pub struct LlamaSidecarClient<T: StreamTransport> {
     transport: T,
     config: SidecarClientConfig,
-    latency_filter: LatencyPressureFilter,
+    public_latency_filter: LatencyPressureFilter,
+    confined_latency_filter: LatencyPressureFilter,
     kv_tainted_by_confined: bool,
-    turn_epoch: u32,
+    kv_taint_permanent: bool,
+    public_turn_epoch: u32,
+    confined_turn_epoch: u32,
 }
 
 impl<T: StreamTransport> LlamaSidecarClient<T> {
@@ -140,9 +149,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         Self {
             transport,
             config,
-            latency_filter: LatencyPressureFilter::new(config.latency_config),
+            public_latency_filter: LatencyPressureFilter::new(config.latency_config),
+            confined_latency_filter: LatencyPressureFilter::new(config.latency_config),
             kv_tainted_by_confined: false,
-            turn_epoch: 0,
+            kv_taint_permanent: false,
+            public_turn_epoch: 0,
+            confined_turn_epoch: 0,
         }
     }
 
@@ -153,21 +165,38 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         self.kv_tainted_by_confined
     }
 
-    /// Returns the latest normalized latency pressure sample.
+    /// Returns `true` when an explicit OpenAI-dialect confined turn permanently locked the KV
+    /// taint latch so `/slots/{id}?action=erase` can no longer clear it.
+    #[inline]
+    #[must_use]
+    pub const fn is_kv_taint_permanent(&self) -> bool {
+        self.kv_taint_permanent
+    }
+
+    /// Returns the latest strictly public-partition normalized latency pressure sample (0-bit
+    /// non-interference with confined turns).
     #[inline]
     #[must_use]
     pub const fn latest_latency_sample(&self) -> LatencyPressureSample {
-        self.latency_filter.current_sample()
+        self.public_latency_filter.current_sample()
     }
 
-    /// Exports the latest latency pressure sample as an anonymous `BoundBank`-compatible
-    /// [`AxisReading`].
+    /// Returns the latest confined-partition normalized latency pressure sample for local-only
+    /// diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn confined_latency_sample(&self) -> LatencyPressureSample {
+        self.confined_latency_filter.current_sample()
+    }
+
+    /// Exports the latest strictly public-partition latency pressure sample as an anonymous
+    /// `BoundBank`-compatible [`AxisReading`].
     #[inline]
     #[must_use]
     pub const fn latest_axis_reading(&self) -> AxisReading {
         latency_sample_to_axis_reading(
             self.config.latency_axis,
-            self.latency_filter.current_sample(),
+            self.public_latency_filter.current_sample(),
         )
     }
 
@@ -213,28 +242,42 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
     }
 
     /// Executes a strictly loopback-only confined turn (`LoopbackConfinedRequest`):
-    /// - Latches `kv_tainted_by_confined = true` before transmission,
-    /// - Encodes into a redacted, drop-scrubbed [`crate::wire::ConfinedWireBody`] with
-    ///   `"cache_prompt": false` forced at the type level,
-    /// - Attempts `/slots/{id}?action=erase` after the turn; on `404`/`405` or transport error,
-    ///   preserves inference availability while keeping `kv_tainted_by_confined = true` fail-closed.
+    /// - Rejects OpenAI `/v1/chat/completions` dialect fail-closed unless explicit permanent-taint
+    ///   opt-in is enabled (`allow_unverified_openai_dialect == true`),
+    /// - Latches `kv_tainted_by_confined = true` before transmission (and `kv_taint_permanent =
+    ///   true` on OpenAI opt-in),
+    /// - Encodes into a redacted, zero-realloc, drop-scrubbed [`crate::wire::ConfinedWireBody`]
+    ///   with `"cache_prompt": false` forced at the type level,
+    /// - Clears `kv_tainted_by_confined` strictly when all four fail-closed conditions hold:
+    ///   (1) native `/completion` dialect and `!kv_taint_permanent`, (2) explicit `dedicated_slot_id`
+    ///   was pinned, (3) the stream succeeded with a consistent server-reported `id_slot` matching
+    ///   `dedicated_slot_id`, and (4) `POST /slots/{id}?action=erase` returned HTTP `2xx`.
     pub fn run_confined_turn<S: EventSink>(
         &mut self,
         request: &LoopbackConfinedRequest,
         sink: &mut S,
     ) -> Result<SidecarTurnResult, BridgeError> {
+        if request.dialect == InferenceDialect::OpenAiChatCompletions
+            && !request.allow_unverified_openai_dialect
+        {
+            return Err(BridgeError::ConfinedDialectUnsupported);
+        }
+        let body = request.encode_confined_body()?;
+
         self.kv_tainted_by_confined = true;
-        self.turn_epoch = self.turn_epoch.saturating_add(1);
+        if request.dialect == InferenceDialect::OpenAiChatCompletions {
+            self.kv_taint_permanent = true;
+        }
+        let latch_epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
         sink.record(SanitizedEvent::new(
             self.config.space_id_raw,
-            LogicalEpoch::new(self.turn_epoch),
+            latch_epoch,
             Lacuna::Interior,
             TensionKind::None,
             PackScope::LocalInclusive,
             DiagnosticEventCode::KvTaintLatched,
         ));
 
-        let body = request.encode_confined_body()?;
         let outcome = self.execute_with_bounded_retry(
             request.endpoint,
             request.dialect.endpoint_path(),
@@ -245,8 +288,31 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         );
         drop(body);
 
+        let observed_slot = match &outcome {
+            Ok((_, _, timing)) if timing.stream.id_slot_consistent => {
+                timing.stream.observed_id_slot
+            }
+            _ => None,
+        };
+        let slot_verified = request.dedicated_slot_id.is_some()
+            && observed_slot == request.dedicated_slot_id
+            && matches!(
+                &outcome,
+                Ok((_, _, timing)) if timing.stream.id_slot_consistent
+            );
+        let allow_clear = !self.kv_taint_permanent
+            && request.dialect == InferenceDialect::LlamaCompletion
+            && slot_verified;
+
         if let Some(slot_id) = request.dedicated_slot_id {
-            self.try_erase_kv_slot(request.endpoint, slot_id, sink);
+            self.try_erase_kv_slot(request.endpoint, slot_id, allow_clear, sink);
+            if let Some(actual_slot) = observed_slot
+                && actual_slot != slot_id
+            {
+                // Best-effort cleanup of the unexpected slot the server actually used, while
+                // preserving the fail-closed KV taint latch (`allow_clear = false`).
+                self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
+            }
         }
 
         let (text, attempts, timing) = outcome?;
@@ -284,9 +350,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         F: Fn(&str) -> usize,
         S: EventSink,
     {
-        if !pipeline.downward().scope().is_public_only() {
+        if !pipeline.downward().scope().is_public_only()
+            || pipeline.upward().is_confined_source_active()
+        {
             return Err(BridgeError::InvalidRequest);
         }
+        pipeline.reset_for_new_turn();
         let mut active_req = base_request.clone();
         let mut total_attempts = 0u8;
         let mut rewinds_performed = 0u8;
@@ -406,10 +475,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         sink: &mut S,
     ) -> Result<(String, u8, TransportTurnTiming), BridgeError> {
         let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
+        let scrub_on_err = scope == PackScope::LocalInclusive;
         let mut attempt = 0u8;
         loop {
             attempt = attempt.saturating_add(1);
-            let mut text = String::new();
+            let mut text = PartialTextGuard::new(scrub_on_err);
             let res = self.transport.execute_sse_post(
                 endpoint,
                 path,
@@ -418,13 +488,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 self.config.max_response_bytes,
                 &mut |ev| {
                     if !ev.is_done_marker {
-                        text.push_str(&ev.text);
+                        text.0.push_str(&ev.text);
                     }
                     Ok(StreamControl::Continue)
                 },
             );
             match res {
-                Ok(timing) => return Ok((text, attempt, timing)),
+                Ok(timing) => return Ok((text.into_string(), attempt, timing)),
                 Err(BridgeError::Http(HttpError::HttpStatus { status }))
                     if matches!(status, 429 | 503) =>
                 {
@@ -443,26 +513,51 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
     }
 
+    #[inline]
+    fn next_epoch_for_scope(&mut self, scope: PackScope) -> LogicalEpoch {
+        let counter = match scope {
+            PackScope::PublicOnly => &mut self.public_turn_epoch,
+            PackScope::LocalInclusive => &mut self.confined_turn_epoch,
+        };
+        *counter = counter.saturating_add(1);
+        LogicalEpoch::new(*counter)
+    }
+
     fn try_erase_kv_slot<S: EventSink>(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
+        allow_clear: bool,
         sink: &mut S,
     ) {
-        self.turn_epoch = self.turn_epoch.saturating_add(1);
+        let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
         match self.transport.post_slot_erase(endpoint, slot_id) {
             Ok(status) if (200..=299).contains(&status) => {
-                self.kv_tainted_by_confined = false;
+                if allow_clear {
+                    self.kv_tainted_by_confined = false;
+                }
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
-                        LogicalEpoch::new(self.turn_epoch),
-                        Lacuna::Interior,
+                        epoch,
+                        if allow_clear {
+                            Lacuna::Interior
+                        } else {
+                            Lacuna::Exterior
+                        },
                         TensionKind::None,
                         PackScope::LocalInclusive,
-                        DiagnosticEventCode::KvSlotErased,
+                        if allow_clear {
+                            DiagnosticEventCode::KvSlotErased
+                        } else {
+                            DiagnosticEventCode::KvSlotEraseUnavailable
+                        },
                     )
-                    .with_metrics(128, status, slot_id),
+                    .with_metrics(
+                        if allow_clear { 128 } else { 0 },
+                        status,
+                        slot_id,
+                    ),
                 );
             }
             Ok(status) => {
@@ -471,7 +566,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
-                        LogicalEpoch::new(self.turn_epoch),
+                        epoch,
                         Lacuna::Exterior,
                         TensionKind::None,
                         PackScope::LocalInclusive,
@@ -485,7 +580,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 sink.record(
                     SanitizedEvent::new(
                         self.config.space_id_raw,
-                        LogicalEpoch::new(self.turn_epoch),
+                        epoch,
                         Lacuna::Undefined,
                         TensionKind::None,
                         PackScope::LocalInclusive,
@@ -505,14 +600,18 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         scope: PackScope,
         sink: &mut S,
     ) -> LatencyPressureSample {
-        let was_pressured = self.latency_filter.current_sample().pressured;
-        let sample = self.latency_filter.observe_ms(ttft_ms, itl_ms, faulted);
-        self.turn_epoch = self.turn_epoch.saturating_add(1);
+        let filter = match scope {
+            PackScope::PublicOnly => &mut self.public_latency_filter,
+            PackScope::LocalInclusive => &mut self.confined_latency_filter,
+        };
+        let was_pressured = filter.current_sample().pressured;
+        let sample = filter.observe_ms(ttft_ms, itl_ms, faulted);
+        let epoch = self.next_epoch_for_scope(scope);
         if faulted {
             sink.record(
                 SanitizedEvent::new(
                     self.config.space_id_raw,
-                    LogicalEpoch::new(self.turn_epoch),
+                    epoch,
                     Lacuna::Undefined,
                     TensionKind::None,
                     scope,
@@ -524,7 +623,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             sink.record(
                 SanitizedEvent::new(
                     self.config.space_id_raw,
-                    LogicalEpoch::new(self.turn_epoch),
+                    epoch,
                     Lacuna::Exterior,
                     TensionKind::None,
                     scope,
@@ -536,7 +635,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             sink.record(
                 SanitizedEvent::new(
                     self.config.space_id_raw,
-                    LogicalEpoch::new(self.turn_epoch),
+                    epoch,
                     Lacuna::Interior,
                     TensionKind::None,
                     scope,
@@ -546,5 +645,30 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             );
         }
         sample
+    }
+}
+
+struct PartialTextGuard(String, bool);
+
+impl PartialTextGuard {
+    #[inline]
+    fn new(scrub_on_drop: bool) -> Self {
+        Self(String::new(), scrub_on_drop)
+    }
+
+    #[inline]
+    fn into_string(mut self) -> String {
+        self.1 = false;
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PartialTextGuard {
+    fn drop(&mut self) {
+        if self.1 {
+            let mut bytes = core::mem::take(&mut self.0).into_bytes();
+            bytes.fill(0);
+            let _ = black_box(bytes.as_slice());
+        }
     }
 }

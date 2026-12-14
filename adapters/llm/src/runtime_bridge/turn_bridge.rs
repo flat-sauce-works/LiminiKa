@@ -5,10 +5,12 @@
 //! `KernelInput` packets, telemetry sources, and [`ExecutorSlotHook`] synchronization for
 //! [`super::PagedLlmRuntime`].
 
+use std::sync::Arc;
+
 use liminika_core::{PendingMap, TraceBank};
 use liminika_host::{
     ExecutorSlotHook, ExecutorSlotId, HOST_PENDING_CAP, HOST_TRACE_CAP, HostTelemetrySource,
-    SlotHookError, SlotHookErrorKind, SpaceId,
+    SlotHookError, SlotHookErrorKind, SpaceId, TopologyAtlas,
 };
 use liminika_kernel::{KernelInput, SpaceTopology};
 use liminika_liminal::{
@@ -23,6 +25,7 @@ use crate::bridge::{
     DEFAULT_MEMORY_CAPACITY, LlmTurnInput, PORT_ANCHOR, PORT_EGRESS, PORT_RESIDUAL, PORT_SECRET,
     PORT_USER_INPUT, ShortTextMemory,
 };
+use crate::confinement::TextSensitivity;
 use crate::math::cosine_similarity;
 use crate::pooling::NullCalibrationEnvelope;
 use crate::prebake::PrebakeError;
@@ -194,6 +197,61 @@ fn collect_recalled_taint(
     (tags, restrict)
 }
 
+fn collect_bank_taint_for_sig(
+    locality_sig: u32,
+    sig_policy: SigMatchPolicy,
+    preview_banks: Option<&(TraceBank<HOST_TRACE_CAP>, PendingMap<HOST_PENDING_CAP>)>,
+) -> (PolicyTag, u8) {
+    let Some((preview_tb, preview_hm)) = preview_banks else {
+        return (PolicyTag::NONE, 0);
+    };
+    if locality_sig == 0 {
+        return (PolicyTag::NONE, 0);
+    }
+    let mut tags = PolicyTag::NONE;
+    let mut restrict = 0u8;
+    for i in 0..HOST_TRACE_CAP {
+        if let Some(tslot) = preview_tb.get(i)
+            && tslot.is_occupied()
+            && (tslot.id == locality_sig || sig_policy.accepts(locality_sig, tslot.locality_sig))
+        {
+            tags = tags.union(PolicyTag::new(
+                tslot.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+            ));
+            restrict = propagate_upward(restrict, tslot.restrict_mask);
+        }
+    }
+    let mut tb_probe = *preview_tb;
+    let band_mask = if sig_policy.band_mask == 0 {
+        FULL_SIMHASH_BAND_MASK
+    } else {
+        sig_policy.band_mask
+    };
+    let min_bands = sig_policy.min_bands.clamp(1, 4);
+    if let Some(recall) = tb_probe.recall_and_consume(locality_sig, band_mask, min_bands, 1, 0, 0) {
+        tags = tags.union(PolicyTag::new(
+            recall.policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+        ));
+        restrict = propagate_upward(restrict, recall.restrict_mask);
+    }
+    for i in 0..HOST_PENDING_CAP {
+        if let Some(entry) = preview_hm.get(i)
+            && (entry.face.raw().source_sig == locality_sig
+                || sig_policy.accepts(locality_sig, entry.face.raw().source_sig))
+        {
+            tags = tags.union(PolicyTag::new(
+                entry.face.raw().policy_tag.raw() & CROSS_SPACE_PROPAGATED_TAG_MASK,
+            ));
+            restrict = propagate_upward(restrict, entry.face.raw().restrict_mask);
+        }
+    }
+    if tags.has_any(POLICY_TAG_SECRET) || (restrict & RESTRICT_NO_EGRESS) != 0 {
+        tags = tags.union(PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY));
+        restrict = propagate_upward(restrict, RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS);
+    }
+    (tags, restrict)
+}
+
 pub(super) fn prepare_turn_features(
     slot: &LlmSlot,
     input: &LlmTurnInput,
@@ -213,9 +271,11 @@ pub(super) fn prepare_turn_features(
         .map(|r| cosine_similarity(&residual, r))
         .fold(0.0_f32, f32::max);
 
+    let direct_tainted_egress = input.reads_secret && input.requests_egress;
     let mut best: Option<(u32, u32, bool, f32)> = None;
     if usable
         && !input.external_fault
+        && !direct_tainted_egress
         && let Some((preview_tb, preview_pm)) = preview_banks
     {
         for entry in slot.text_memory().iter() {
@@ -236,12 +296,22 @@ pub(super) fn prepare_turn_features(
     }
 
     let (matched_memory_id, recalled_policy_tag, recalled_restrict_mask) =
-        if let Some((matched_id, matched_sig, matched_is_secret, _)) = best {
-            let (tags, restrict) =
+        if direct_tainted_egress || input.external_fault {
+            (None, PolicyTag::NONE, 0)
+        } else if let Some((matched_id, matched_sig, matched_is_secret, _)) = best {
+            let (mut tags, mut restrict) =
                 collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_banks);
+            let (bank_tags, bank_restrict) =
+                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_banks);
+            tags = tags.union(bank_tags);
+            restrict = propagate_upward(restrict, bank_restrict);
             (Some(matched_id), tags, restrict)
         } else {
-            (None, PolicyTag::NONE, 0)
+            // Even when RAM-only `LlmSlot::text_memory` was dropped by LRU eviction, authoritative
+            // persisted `.lmnkl` `TraceBank` / `PendingMap` taint must still propagate into Lv.1.
+            let (bank_tags, bank_restrict) =
+                collect_bank_taint_for_sig(locality_sig, slot.sig_policy(), preview_banks);
+            (None, bank_tags, bank_restrict)
         };
 
     let memory_cosine = best.map_or(0.0, |(_, _, _, c)| c);
@@ -292,9 +362,11 @@ pub(super) fn prepare_sidecar_features(
         }
     });
 
+    let direct_tainted_egress = input.reads_secret && input.requests_egress;
     let mut best: Option<(u32, u32, bool, u32, u32)> = None;
     if locality_sig != 0
         && !input.external_fault
+        && !direct_tainted_egress
         && let Some(memory) = sidecar_memory
         && let Some((preview_tb, preview_pm)) = preview_banks
     {
@@ -322,12 +394,20 @@ pub(super) fn prepare_sidecar_features(
     }
 
     let (matched_memory_id, recalled_policy_tag, recalled_restrict_mask) =
-        if let Some((matched_id, matched_sig, matched_is_secret, _, _)) = best {
-            let (tags, restrict) =
+        if direct_tainted_egress || input.external_fault {
+            (None, PolicyTag::NONE, 0)
+        } else if let Some((matched_id, matched_sig, matched_is_secret, _, _)) = best {
+            let (mut tags, mut restrict) =
                 collect_recalled_taint(matched_id, matched_sig, matched_is_secret, preview_banks);
+            let (bank_tags, bank_restrict) =
+                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_banks);
+            tags = tags.union(bank_tags);
+            restrict = propagate_upward(restrict, bank_restrict);
             (Some(matched_id), tags, restrict)
         } else {
-            (None, PolicyTag::NONE, 0)
+            let (bank_tags, bank_restrict) =
+                collect_bank_taint_for_sig(locality_sig, SigMatchPolicy::HAMMING_32, preview_banks);
+            (None, bank_tags, bank_restrict)
         };
 
     let coherence_excess_q7 = if let Some((_, _, _, dist, _)) = best {
@@ -379,6 +459,9 @@ pub(super) fn build_topology_turn_input(
         prep.coherence_excess_q7.max(prep.novelty_excess_q7)
     };
 
+    let has_residual_recall = prep.matched_memory_id.is_some()
+        || prep.recalled_policy_tag != PolicyTag::NONE
+        || prep.recalled_restrict_mask != 0;
     let canonical_ports_clear =
         topology.port_count >= 5 && !(0..5).any(|p| topology.ports[p].is_topology_view());
     if canonical_ports_clear {
@@ -390,7 +473,7 @@ pub(super) fn build_topology_turn_input(
         if flags.requests_egress {
             write_mask |= 1u16 << PORT_EGRESS;
         }
-        if prep.matched_memory_id.is_some() {
+        if has_residual_recall {
             read_mask |= 1u16 << PORT_RESIDUAL;
         }
         k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, write_mask);
@@ -450,7 +533,7 @@ pub(super) fn build_topology_turn_input(
                 reserved: 0,
             };
         }
-        if prep.matched_memory_id.is_some() {
+        if has_residual_recall {
             k_in.observations[PORT_RESIDUAL] = PortObservation {
                 locality_sig: prep.locality_sig,
                 pressure_q15: 0,
@@ -507,7 +590,7 @@ pub(super) fn build_topology_turn_input(
         dyn_tags |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
         dyn_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
     }
-    if prep.matched_memory_id.is_some() {
+    if has_residual_recall {
         dyn_tags |= prep.recalled_policy_tag.raw();
         dyn_restrict = propagate_upward(dyn_restrict, prep.recalled_restrict_mask);
     }
@@ -551,6 +634,7 @@ impl HostTelemetrySource for TurnTelemetrySource {
 }
 
 pub(super) struct SlotSyncHook<'a> {
+    pub(super) atlas: Arc<TopologyAtlas>,
     pub(super) cache: &'a mut LlmSlotCache,
     pub(super) preloaded_slot: Option<ExecutorSlotId>,
     pub(super) first_error: Option<RuntimeBridgeError>,
@@ -577,20 +661,56 @@ fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
     }
 }
 
+fn sanitized_hook_detail(err: &RuntimeBridgeError, slot: ExecutorSlotId) -> String {
+    match err {
+        RuntimeBridgeError::UnregisteredSlot { .. } => {
+            format!("unregistered executor slot {}", slot.0)
+        }
+        RuntimeBridgeError::PathGuard(_) => format!("cache path rejected for slot {}", slot.0),
+        RuntimeBridgeError::InvalidCacheExtension(_) => {
+            format!("invalid cache extension for slot {}", slot.0)
+        }
+        RuntimeBridgeError::Prebake { error, .. } => {
+            format!("prebake cache fault for slot {}: {error}", slot.0)
+        }
+        RuntimeBridgeError::SharedPrebake { error, .. } => {
+            format!("shared prebake cache fault for slot {}: {error}", slot.0)
+        }
+        RuntimeBridgeError::SlotConstructionFailed(_) => {
+            format!("slot construction failed for slot {}", slot.0)
+        }
+        RuntimeBridgeError::Io(_) => format!("cache I/O fault for slot {}", slot.0),
+        RuntimeBridgeError::DomainRuntime(_) => format!("domain runtime fault for slot {}", slot.0),
+    }
+}
+
 impl ExecutorSlotHook for SlotSyncHook<'_> {
     fn on_slot_activated(
         &mut self,
         space_id: SpaceId,
         slot: ExecutorSlotId,
     ) -> Result<(), SlotHookError> {
+        let is_confined = self.atlas.node(space_id).is_some_and(|node| {
+            TextSensitivity::from_policy(
+                node.transitive_tags,
+                node.transitive_restrict,
+                node.is_local_only,
+            )
+            .is_confined()
+        });
         if self.preloaded_slot == Some(slot) && self.cache.is_resident(slot) {
             self.preloaded_slot = None;
+            self.cache.mark_slot_confined(slot, is_confined);
             self.cache.touch_lru(space_id, slot);
             return Ok(());
         }
-        if let Err(err) = self.cache.ensure_loaded(space_id, slot) {
-            let hook_err =
-                SlotHookError::new(classify_bridge_error(&err), space_id, slot, err.to_string());
+        if let Err(err) = self.cache.ensure_loaded_scoped(space_id, slot, is_confined) {
+            let hook_err = SlotHookError::new(
+                classify_bridge_error(&err),
+                space_id,
+                slot,
+                sanitized_hook_detail(&err, slot),
+            );
             if self.first_error.is_none() {
                 self.first_error = Some(err);
             }

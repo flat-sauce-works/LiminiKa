@@ -9,7 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    BoundaryRole, CrateSpec, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
+    AbstractionDomain, BoundaryRole, CrateSpec, LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,
+    LEGACY_R3_RANK_INVERSION_EXCEPTIONS, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{
     blank_cfg_test_modules, extract_non_test_code, is_test_path, iter_idents, line_number_at,
@@ -681,6 +682,422 @@ pub fn check_single_crate_boundary_role(repo_root: &Path, spec: &CrateSpec) -> V
         }
     }
 
+    violations
+}
+
+/// Scans production non-test code for non-deterministic OS clock usage under `std::time`
+/// (`Instant`, `SystemTime`, `UNIX_EPOCH`, `std::time::*`, bare `std::time`, and braced mixed
+/// imports such as `use std::time::{Duration, Instant};` or `use std::{io, time::Instant};`),
+/// while legitimately permitting pure value-type `std::time::Duration`.
+pub fn scan_disallowed_std_clock_in_source(
+    raw_source: &str,
+    rel_path: &str,
+    crate_dir: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let code = extract_non_test_code(raw_source);
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+
+    for (offset, ident) in iter_idents(&code) {
+        if ident != "std" {
+            continue;
+        }
+        let mut pos = skip_ws(bytes, offset + ident.len());
+        if pos + 1 >= n || bytes[pos] != b':' || bytes[pos + 1] != b':' {
+            continue;
+        }
+        pos = skip_ws(bytes, pos + 2);
+        if pos >= n {
+            continue;
+        }
+        if let Some((next_ident, after_next)) = read_ident(&code, pos) {
+            if next_ident == "time" {
+                inspect_std_time_tail(
+                    &code,
+                    after_next,
+                    offset,
+                    rel_path,
+                    crate_dir,
+                    &mut violations,
+                );
+            }
+        } else if bytes[pos] == b'{' {
+            let group_end = find_matching_brace(bytes, pos);
+            let group_slice = &code[pos..group_end];
+            let mut depth = 0usize;
+            let gb = group_slice.as_bytes();
+            let mut i = 0usize;
+            while i < gb.len() {
+                match gb[i] {
+                    b'{' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b if depth == 1 && (b.is_ascii_alphabetic() || b == b'_') => {
+                        if let Some((tok, next_rel)) = read_ident(group_slice, i) {
+                            let preceded_by_colon = i >= 2 && &gb[i - 2..i] == b"::";
+                            if tok == "time" && !preceded_by_colon {
+                                inspect_std_time_tail(
+                                    &code,
+                                    pos + next_rel,
+                                    pos + i,
+                                    rel_path,
+                                    crate_dir,
+                                    &mut violations,
+                                );
+                            }
+                            i = next_rel;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+fn find_matching_brace(bytes: &[u8], open_pos: usize) -> usize {
+    let n = bytes.len();
+    let mut depth = 0usize;
+    let mut end = open_pos;
+    while end < n {
+        if bytes[end] == b'{' {
+            depth += 1;
+        } else if bytes[end] == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                end += 1;
+                break;
+            }
+        }
+        end += 1;
+    }
+    end
+}
+
+fn inspect_std_time_tail(
+    code: &str,
+    pos_after_time: usize,
+    base_offset: usize,
+    rel_path: &str,
+    crate_dir: &str,
+    violations: &mut Vec<String>,
+) {
+    let bytes = code.as_bytes();
+    let n = bytes.len();
+    let p = skip_ws(bytes, pos_after_time);
+    if p + 1 < n && bytes[p] == b':' && bytes[p + 1] == b':' {
+        let after = skip_ws(bytes, p + 2);
+        if after >= n {
+            return;
+        }
+        if bytes[after] == b'*' {
+            let lineno = line_number_at(code, base_offset);
+            violations.push(format!(
+                "Default-Deny std::time gate: {rel_path}:{lineno}: wildcard `std::time::*` is \
+                 forbidden in `{crate_dir}` (only `std::time::Duration` is permitted)"
+            ));
+        } else if bytes[after] == b'{' {
+            let group_end = find_matching_brace(bytes, after);
+            let group_slice = &code[after..group_end];
+            if group_slice.contains('*') {
+                let lineno = line_number_at(code, after);
+                violations.push(format!(
+                    "Default-Deny std::time gate: {rel_path}:{lineno}: wildcard inside \
+                     `std::time::{{...}}` is forbidden in `{crate_dir}`"
+                ));
+            }
+            let idents = iter_idents(group_slice);
+            let mut skip_alias = false;
+            for (rel_off, sym) in idents {
+                if skip_alias {
+                    skip_alias = false;
+                    continue;
+                }
+                if sym == "as" {
+                    skip_alias = true;
+                    continue;
+                }
+                if sym != "Duration" {
+                    let lineno = line_number_at(code, after + rel_off);
+                    violations.push(format!(
+                        "Default-Deny std::time gate: {rel_path}:{lineno}: non-deterministic \
+                         `std::time::{sym}` is forbidden in `{crate_dir}` (only \
+                         `std::time::Duration` is permitted)"
+                    ));
+                }
+            }
+        } else if let Some((sym, _)) = read_ident(code, after)
+            && sym != "Duration"
+        {
+            let lineno = line_number_at(code, base_offset);
+            violations.push(format!(
+                "Default-Deny std::time gate: {rel_path}:{lineno}: non-deterministic \
+                 `std::time::{sym}` is forbidden in `{crate_dir}` (only `std::time::Duration` is \
+                 permitted)"
+            ));
+        }
+    } else {
+        let lineno = line_number_at(code, base_offset);
+        violations.push(format!(
+            "Default-Deny std::time gate: {rel_path}:{lineno}: bare `std::time` import is \
+             forbidden in `{crate_dir}` (import `std::time::Duration` explicitly)"
+        ));
+    }
+}
+
+/// Scans production non-test code for any `std::process` path or braced import.
+pub fn scan_disallowed_std_process_in_source(
+    raw_source: &str,
+    rel_path: &str,
+    crate_dir: &str,
+) -> Vec<String> {
+    let prod = extract_non_test_code(raw_source);
+    scan_disallowed_std_module_in_source(
+        &prod,
+        rel_path,
+        crate_dir,
+        "process",
+        "Default-Deny std::process gate",
+    )
+}
+
+/// Enforces the Default-Deny 5-capability physical side-effect matrix (`unsafe`, `std::net`,
+/// `std::fs`, `std::time::{Instant, SystemTime, UNIX_EPOCH}`, `std::process`) across all
+/// production `src/**/*.rs` files of a single `System` crate (`Envelope` tooling exempt).
+pub fn check_single_crate_default_deny_capabilities(
+    repo_root: &Path,
+    spec: &CrateSpec,
+) -> Vec<String> {
+    if spec.boundary_role == BoundaryRole::Envelope {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+
+    // Enforce thin-shell discipline: non-legacy Realization bridges cap thin_shell at <= 2 files.
+    if spec.tier == WorkspaceTier::RuntimeBridge && spec.thin_shell_src_files.len() > 2 {
+        violations.push(format!(
+            "Default-Deny thin-shell gate ({}): RuntimeBridge thin_shell_src_files ({}) exceeds \
+             the 2-file fractal cutting ceiling",
+            spec.dir,
+            spec.thin_shell_src_files.len()
+        ));
+    }
+
+    let src_dir = repo_root.join(spec.dir).join("src");
+    if !src_dir.is_dir() {
+        return violations;
+    }
+
+    for rs_file in walk_rs_files(&src_dir) {
+        if is_test_path(repo_root, &rs_file) {
+            continue;
+        }
+        let rel = rel_posix(repo_root, &rs_file);
+        let Ok(raw) = fs::read_to_string(&rs_file) else {
+            continue;
+        };
+        let prod = extract_non_test_code(&raw);
+
+        if !spec.allowed_std_fs_src_files.contains(&rel.as_str()) {
+            violations.extend(scan_disallowed_std_module_in_source(
+                &prod,
+                &rel,
+                spec.dir,
+                "fs",
+                "Default-Deny std::fs gate",
+            ));
+        }
+        if !spec.allowed_std_net_src_files.contains(&rel.as_str()) {
+            violations.extend(scan_disallowed_std_net_in_source(&prod, &rel, spec.dir));
+        }
+        if !spec.allowed_std_time_src_files.contains(&rel.as_str()) {
+            violations.extend(scan_disallowed_std_clock_in_source(&raw, &rel, spec.dir));
+        }
+        if !spec.allowed_std_process_src_files.contains(&rel.as_str()) {
+            violations.extend(scan_disallowed_std_process_in_source(&raw, &rel, spec.dir));
+        }
+    }
+    violations
+}
+
+/// Enforces the Default-Deny 5-capability matrix across every `System` crate in [`WORKSPACE_CRATES`].
+pub fn check_default_deny_capability_matrix(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    for spec in WORKSPACE_CRATES {
+        violations.extend(check_single_crate_default_deny_capabilities(
+            repo_root, spec,
+        ));
+    }
+    violations
+}
+
+/// Pure node descriptor used to verify Relative Topology Laws R1 and R3 in `O(V + E)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativeTopologyNode<'a> {
+    /// Cargo package name.
+    pub pkg_name: &'a str,
+    /// Auto-computed crate rank (`0` = Abstraction, `1` = Interpretation, `2` = Realization).
+    pub rank: u8,
+    /// Orthogonal abstraction domain (`Some(...)` strictly when `rank == 0`).
+    pub abstraction_domain: Option<AbstractionDomain>,
+}
+
+/// Pure verifier checking Relative Topology Laws R1 and R3 across an arbitrary crate graph:
+/// - **Law R1**: `Rank 0 -> Rank 0` edges are allowed strictly within the same `AbstractionDomain`
+///   (cross-domain abstraction resonance must pass through a `Rank 1` Interpretation gateway).
+/// - **Law R3**: `Rank(u) < Rank(v)` upward rank inversions are forbidden unless explicitly
+///   ratcheted in `legacy_r3_exceptions`.
+pub fn validate_relative_topology_edges(
+    nodes: &[RelativeTopologyNode<'_>],
+    edges: &[(&str, &str)],
+    legacy_r3_exceptions: &[(&str, &str)],
+) -> Vec<String> {
+    let by_pkg: BTreeMap<&str, RelativeTopologyNode<'_>> =
+        nodes.iter().copied().map(|n| (n.pkg_name, n)).collect();
+    let mut violations = Vec::new();
+
+    for node in nodes {
+        if node.rank == 0 && node.abstraction_domain.is_none() {
+            violations.push(format!(
+                "Relative topology Law R1: Rank 0 crate `{}` must declare an AbstractionDomain",
+                node.pkg_name
+            ));
+        }
+        if node.rank != 0 && node.abstraction_domain.is_some() {
+            violations.push(format!(
+                "Relative topology Law R1: non-Rank-0 crate `{}` (Rank {}) must not declare an \
+                 AbstractionDomain",
+                node.pkg_name, node.rank
+            ));
+        }
+    }
+
+    for &(src, dst) in edges {
+        let (Some(u), Some(v)) = (by_pkg.get(src), by_pkg.get(dst)) else {
+            continue;
+        };
+        if u.rank == 0 && v.rank == 0 && u.abstraction_domain != v.abstraction_domain {
+            violations.push(format!(
+                "Relative topology Law R1: Rank 0 crate `{src}` ({:?}) must not directly depend \
+                 on orthogonal Rank 0 crate `{dst}` ({:?}) without a Rank 1 Interpretation gateway",
+                u.abstraction_domain, v.abstraction_domain
+            ));
+        }
+        if u.rank < v.rank && !legacy_r3_exceptions.contains(&(src, dst)) {
+            violations.push(format!(
+                "Relative topology Law R3: upward rank inversion `{src}` (Rank {}) -> `{dst}` \
+                 (Rank {}) is forbidden",
+                u.rank, v.rank
+            ));
+        }
+    }
+    violations
+}
+
+/// Scans a `Rank 2` thin-shell file for Law R2 violations: direct `use` or path references to any
+/// `Rank 0` abstraction crate identifier (`liminika_{liminal,kernel,core,projection}`).
+pub fn scan_rank2_thin_shell_rank0_cut(
+    raw_source: &str,
+    rel_path: &str,
+    rank0_idents: &[&str],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let code = extract_non_test_code(raw_source);
+    for (offset, ident) in iter_idents(&code) {
+        if rank0_idents.contains(&ident) {
+            let lineno = line_number_at(&code, offset);
+            violations.push(format!(
+                "Relative topology Law R2: Rank 2 thin-shell `{rel_path}:{lineno}` must not \
+                 directly reference Rank 0 abstraction crate `{ident}` (route through a Rank 1 \
+                 Interpretation module)"
+            ));
+        }
+    }
+    violations
+}
+
+/// Enforces auto-computed Relative Topology Laws R1, R2, and R3 for a single `System` crate.
+pub fn check_single_crate_relative_topology(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+    let Some(u_rank) = spec.crate_rank() else {
+        return Vec::new();
+    };
+    let nodes: Vec<RelativeTopologyNode<'_>> = WORKSPACE_CRATES
+        .iter()
+        .filter_map(|c| {
+            c.crate_rank().map(|rank| RelativeTopologyNode {
+                pkg_name: c.pkg_name,
+                rank,
+                abstraction_domain: c.abstraction_domain,
+            })
+        })
+        .collect();
+    let rank0_idents: Vec<&str> = WORKSPACE_CRATES
+        .iter()
+        .filter(|c| c.crate_rank() == Some(0))
+        .map(|c| c.ident_name)
+        .collect();
+
+    let mut edges: Vec<(&str, &str)> = spec
+        .allowed_internal_deps
+        .iter()
+        .map(|&dst| (spec.pkg_name, dst))
+        .collect();
+
+    // Also inspect live Cargo.toml edges so undeclared violations are caught immediately.
+    let rel_manifest = format!("{}/Cargo.toml", spec.dir);
+    let live_deps: Vec<String> = fs::read_to_string(repo_root.join(&rel_manifest))
+        .map(|text| {
+            parse_manifest_deps(&text)
+                .into_iter()
+                .map(|(_, dep, _)| dep)
+                .collect()
+        })
+        .unwrap_or_default();
+    for dep in &live_deps {
+        if !edges.iter().any(|&(_, d)| d == dep.as_str()) {
+            edges.push((spec.pkg_name, dep.as_str()));
+        }
+    }
+
+    let mut violations =
+        validate_relative_topology_edges(&nodes, &edges, LEGACY_R3_RANK_INVERSION_EXCEPTIONS);
+
+    // Law R2: Rank 2 thin-shell files must not cut directly into Rank 0 abstraction crates.
+    if u_rank == 2 {
+        for &shell_rel in spec.thin_shell_src_files {
+            if spec.module_rank(shell_rel) != Some(2)
+                || LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.contains(&shell_rel)
+            {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(repo_root.join(shell_rel)) {
+                violations.extend(scan_rank2_thin_shell_rank0_cut(
+                    &raw,
+                    shell_rel,
+                    &rank0_idents,
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Enforces auto-computed Relative Topology Laws R1, R2, and R3 across all `System` crates.
+pub fn check_relative_topology_laws(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    for spec in WORKSPACE_CRATES {
+        violations.extend(check_single_crate_relative_topology(repo_root, spec));
+    }
     violations
 }
 

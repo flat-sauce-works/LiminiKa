@@ -167,17 +167,29 @@ impl PublicCompletionRequest {
 /// ```
 pub struct ConfinedWireBody {
     bytes: Vec<u8>,
+    zero_realloc_verified: bool,
 }
 
 impl ConfinedWireBody {
     #[inline]
-    pub(crate) fn from_vec(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+    pub(crate) fn from_vec(bytes: Vec<u8>, zero_realloc_verified: bool) -> Self {
+        Self {
+            bytes,
+            zero_realloc_verified,
+        }
     }
 
     #[inline]
     pub(crate) fn as_wire_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Returns `true` when encoding completed without a single heap buffer reallocation
+    /// (`capacity` stayed invariant from exact pre-sizing through final byte emission).
+    #[inline]
+    #[must_use]
+    pub const fn zero_realloc_verified(&self) -> bool {
+        self.zero_realloc_verified
     }
 }
 
@@ -241,10 +253,16 @@ pub struct LoopbackConfinedRequest {
     pub top_logprobs: u8,
     /// Optional dedicated server KV slot identifier for explicit post-turn erasure.
     pub dedicated_slot_id: Option<u32>,
+    /// Explicit opt-in permitting OpenAI `/v1/chat/completions` dialect for confined turns at the
+    /// cost of latching permanent KV taint on the client (defaults to `false`, rejecting OpenAI
+    /// dialect fail-closed with [`BridgeError::ConfinedDialectUnsupported`]).
+    pub allow_unverified_openai_dialect: bool,
 }
 
 impl LoopbackConfinedRequest {
-    /// Constructs a strictly loopback-only confined request with `cache_prompt` locked to `false`.
+    /// Constructs a strictly loopback-only confined request with `cache_prompt` locked to `false`
+    /// and `allow_unverified_openai_dialect` locked to `false` (native `/completion` required by
+    /// default).
     #[must_use]
     pub fn new(
         endpoint: LoopbackEndpoint,
@@ -263,20 +281,47 @@ impl LoopbackConfinedRequest {
             temperature: 0.0,
             top_logprobs: 5,
             dedicated_slot_id: None,
+            allow_unverified_openai_dialect: false,
         }
     }
 
-    /// Encodes the confined JSON wire body with `"cache_prompt": false` unconditionally enforced.
+    /// Explicitly opts into OpenAI `/v1/chat/completions` for a confined turn; executing this
+    /// request permanently latches `kv_tainted_by_confined = true` on [`crate::LlamaSidecarClient`]
+    /// because OpenAI-compatible backends may ignore `"cache_prompt": false` and `"id_slot"`.
+    #[must_use]
+    pub fn new_openai_permanent_taint(
+        endpoint: LoopbackEndpoint,
+        model: PublicText,
+        confined_prompt: ConfinedText,
+    ) -> Self {
+        let mut req = Self::new(
+            endpoint,
+            InferenceDialect::OpenAiChatCompletions,
+            model,
+            confined_prompt,
+        );
+        req.allow_unverified_openai_dialect = true;
+        req
+    }
+
+    /// Encodes the confined JSON wire body with `"cache_prompt": false` unconditionally enforced
+    /// and exact pre-sized capacity (strictly zero heap reallocations or unzeroed intermediate
+    /// prompt copies).
     pub fn encode_confined_body(&self) -> Result<ConfinedWireBody, BridgeError> {
         if self.max_tokens == 0 {
             return Err(BridgeError::InvalidRequest);
+        }
+        if self.dialect == InferenceDialect::OpenAiChatCompletions
+            && !self.allow_unverified_openai_dialect
+        {
+            return Err(BridgeError::ConfinedDialectUnsupported);
         }
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
         let context_text = self
             .confined_context
             .as_ref()
             .map(ConfinedText::expose_confined_str);
-        let bytes = encode_request_json(EncodeRequestParams {
+        let (bytes, zero_realloc) = encode_request_json_exact(EncodeRequestParams {
             dialect: self.dialect,
             model: self.model.as_str(),
             system_text,
@@ -288,7 +333,7 @@ impl LoopbackConfinedRequest {
             cache_prompt: false,
             slot_id: self.dedicated_slot_id,
         })?;
-        Ok(ConfinedWireBody::from_vec(bytes))
+        Ok(ConfinedWireBody::from_vec(bytes, zero_realloc))
     }
 }
 
@@ -321,43 +366,92 @@ struct EncodeRequestParams<'a> {
     slot_id: Option<u32>,
 }
 
+struct ScrubEncodeString(String);
+
+impl Drop for ScrubEncodeString {
+    fn drop(&mut self) {
+        let mut bytes = core::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        let _ = black_box(bytes.as_slice());
+    }
+}
+
 fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, BridgeError> {
+    let (bytes, _) = encode_request_json_exact(p)?;
+    Ok(bytes)
+}
+
+fn encode_request_json_exact(p: EncodeRequestParams<'_>) -> Result<(Vec<u8>, bool), BridgeError> {
     if !p.temperature.is_finite() || p.temperature < 0.0 {
         return Err(BridgeError::Json(JsonError::NonFiniteFloat));
     }
-    let mut out = String::with_capacity(256 + p.user_text.len());
+    let normalized_temp = if p.temperature == 0.0 {
+        0.0
+    } else {
+        p.temperature
+    };
+    let temp_str = format!("{normalized_temp}");
+    let max_tok_str = p.max_tokens.to_string();
+    let top_lp_str = p.top_logprobs.min(20).to_string();
+    let slot_str = p.slot_id.map(|s| s.to_string());
+    let cache_str = if p.cache_prompt { "true" } else { "false" };
+
+    let exact_len = compute_exact_json_len(
+        &p,
+        &temp_str,
+        &max_tok_str,
+        &top_lp_str,
+        slot_str.as_deref(),
+        cache_str,
+    );
+
+    let mut guard = ScrubEncodeString(String::with_capacity(exact_len));
+    let initial_cap = guard.0.capacity();
+    let out = &mut guard.0;
     out.push('{');
     match p.dialect {
         InferenceDialect::LlamaCompletion => {
-            out.push_str("\"prompt\":");
-            let combined = compose_completion_prompt(p.system_text, p.context_text, p.user_text);
-            push_json_escaped_str(&mut out, &combined);
+            out.push_str("\"prompt\":\"");
+            if let Some(sys) = p.system_text
+                && !sys.is_empty()
+            {
+                push_json_escaped_inner(out, sys);
+                out.push_str("\\n\\n");
+            }
+            if let Some(ctx) = p.context_text
+                && !ctx.is_empty()
+            {
+                push_json_escaped_inner(out, ctx);
+                out.push_str("\\n\\n");
+            }
+            push_json_escaped_inner(out, p.user_text);
+            out.push('"');
             out.push_str(",\"n_predict\":");
-            out.push_str(&p.max_tokens.to_string());
+            out.push_str(&max_tok_str);
             out.push_str(",\"temperature\":");
-            push_json_finite_f64(&mut out, p.temperature)?;
+            out.push_str(&temp_str);
             out.push_str(",\"stream\":true");
             if p.top_logprobs > 0 {
                 out.push_str(",\"n_probs\":");
-                out.push_str(&p.top_logprobs.min(20).to_string());
+                out.push_str(&top_lp_str);
             }
             out.push_str(",\"cache_prompt\":");
-            out.push_str(if p.cache_prompt { "true" } else { "false" });
-            if let Some(slot) = p.slot_id {
+            out.push_str(cache_str);
+            if let Some(ref slot) = slot_str {
                 out.push_str(",\"id_slot\":");
-                out.push_str(&slot.to_string());
+                out.push_str(slot);
             }
         }
         InferenceDialect::OpenAiChatCompletions => {
             out.push_str("\"model\":");
-            push_json_escaped_str(&mut out, p.model);
+            push_json_escaped_str(out, p.model);
             out.push_str(",\"messages\":[");
             let mut need_comma = false;
             if let Some(sys) = p.system_text
                 && !sys.is_empty()
             {
                 out.push_str("{\"role\":\"system\",\"content\":");
-                push_json_escaped_str(&mut out, sys);
+                push_json_escaped_str(out, sys);
                 out.push('}');
                 need_comma = true;
             }
@@ -368,7 +462,7 @@ fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, BridgeErro
                     out.push(',');
                 }
                 out.push_str("{\"role\":\"system\",\"content\":");
-                push_json_escaped_str(&mut out, ctx);
+                push_json_escaped_str(out, ctx);
                 out.push('}');
                 need_comma = true;
             }
@@ -376,55 +470,121 @@ fn encode_request_json(p: EncodeRequestParams<'_>) -> Result<Vec<u8>, BridgeErro
                 out.push(',');
             }
             out.push_str("{\"role\":\"user\",\"content\":");
-            push_json_escaped_str(&mut out, p.user_text);
+            push_json_escaped_str(out, p.user_text);
             out.push_str("}]");
             out.push_str(",\"max_tokens\":");
-            out.push_str(&p.max_tokens.to_string());
+            out.push_str(&max_tok_str);
             out.push_str(",\"temperature\":");
-            push_json_finite_f64(&mut out, p.temperature)?;
+            out.push_str(&temp_str);
             out.push_str(",\"stream\":true");
             if p.top_logprobs > 0 {
                 out.push_str(",\"logprobs\":true,\"top_logprobs\":");
-                out.push_str(&p.top_logprobs.min(20).to_string());
+                out.push_str(&top_lp_str);
             }
             out.push_str(",\"cache_prompt\":");
-            out.push_str(if p.cache_prompt { "true" } else { "false" });
-            if let Some(slot) = p.slot_id {
+            out.push_str(cache_str);
+            if let Some(ref slot) = slot_str {
                 out.push_str(",\"id_slot\":");
-                out.push_str(&slot.to_string());
+                out.push_str(slot);
             }
         }
     }
     out.push('}');
-    Ok(out.into_bytes())
+    let zero_realloc = out.capacity() == initial_cap && out.len() == exact_len;
+    let bytes = core::mem::take(&mut guard.0).into_bytes();
+    Ok((bytes, zero_realloc))
 }
 
-fn compose_completion_prompt(
-    system_text: Option<&str>,
-    context_text: Option<&str>,
-    user_text: &str,
-) -> String {
-    let mut combined = String::new();
-    if let Some(sys) = system_text
-        && !sys.is_empty()
-    {
-        combined.push_str(sys);
-        combined.push_str("\n\n");
+fn json_escaped_inner_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for ch in s.chars() {
+        len += match ch {
+            '"' | '\\' | '\x08' | '\x0C' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
     }
-    if let Some(ctx) = context_text
-        && !ctx.is_empty()
-    {
-        combined.push_str(ctx);
-        combined.push_str("\n\n");
-    }
-    combined.push_str(user_text);
-    combined
+    len
 }
 
-/// Appends `s` as an RFC 8259 JSON string literal, escaping `\"`, `\\`, and all ASCII control
-/// characters `0x00..=0x1F`.
-pub(crate) fn push_json_escaped_str(out: &mut String, s: &str) {
-    out.push('"');
+fn compute_exact_json_len(
+    p: &EncodeRequestParams<'_>,
+    temp_str: &str,
+    max_tok_str: &str,
+    top_lp_str: &str,
+    slot_str: Option<&str>,
+    cache_str: &str,
+) -> usize {
+    let mut len = 2usize; // `{` and `}`
+    match p.dialect {
+        InferenceDialect::LlamaCompletion => {
+            len += "\"prompt\":\"".len() + 1;
+            if let Some(sys) = p.system_text
+                && !sys.is_empty()
+            {
+                len += json_escaped_inner_len(sys) + "\\n\\n".len();
+            }
+            if let Some(ctx) = p.context_text
+                && !ctx.is_empty()
+            {
+                len += json_escaped_inner_len(ctx) + "\\n\\n".len();
+            }
+            len += json_escaped_inner_len(p.user_text);
+            len += ",\"n_predict\":".len() + max_tok_str.len();
+            len += ",\"temperature\":".len() + temp_str.len();
+            len += ",\"stream\":true".len();
+            if p.top_logprobs > 0 {
+                len += ",\"n_probs\":".len() + top_lp_str.len();
+            }
+            len += ",\"cache_prompt\":".len() + cache_str.len();
+            if let Some(slot) = slot_str {
+                len += ",\"id_slot\":".len() + slot.len();
+            }
+        }
+        InferenceDialect::OpenAiChatCompletions => {
+            len += "\"model\":".len() + 2 + json_escaped_inner_len(p.model);
+            len += ",\"messages\":[".len();
+            let mut need_comma = false;
+            if let Some(sys) = p.system_text
+                && !sys.is_empty()
+            {
+                len +=
+                    "{\"role\":\"system\",\"content\":".len() + 2 + json_escaped_inner_len(sys) + 1;
+                need_comma = true;
+            }
+            if let Some(ctx) = p.context_text
+                && !ctx.is_empty()
+            {
+                if need_comma {
+                    len += 1;
+                }
+                len +=
+                    "{\"role\":\"system\",\"content\":".len() + 2 + json_escaped_inner_len(ctx) + 1;
+                need_comma = true;
+            }
+            if need_comma {
+                len += 1;
+            }
+            len += "{\"role\":\"user\",\"content\":".len()
+                + 2
+                + json_escaped_inner_len(p.user_text)
+                + "}]".len();
+            len += ",\"max_tokens\":".len() + max_tok_str.len();
+            len += ",\"temperature\":".len() + temp_str.len();
+            len += ",\"stream\":true".len();
+            if p.top_logprobs > 0 {
+                len += ",\"logprobs\":true,\"top_logprobs\":".len() + top_lp_str.len();
+            }
+            len += ",\"cache_prompt\":".len() + cache_str.len();
+            if let Some(slot) = slot_str {
+                len += ",\"id_slot\":".len() + slot.len();
+            }
+        }
+    }
+    len
+}
+
+fn push_json_escaped_inner(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -444,16 +604,14 @@ pub(crate) fn push_json_escaped_str(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
-    out.push('"');
 }
 
-fn push_json_finite_f64(out: &mut String, val: f64) -> Result<(), BridgeError> {
-    if !val.is_finite() {
-        return Err(BridgeError::Json(JsonError::NonFiniteFloat));
-    }
-    let normalized = if val == 0.0 { 0.0 } else { val };
-    out.push_str(&format!("{normalized}"));
-    Ok(())
+/// Appends `s` as an RFC 8259 JSON string literal, escaping `\"`, `\\`, and all ASCII control
+/// characters `0x00..=0x1F`.
+pub(crate) fn push_json_escaped_str(out: &mut String, s: &str) {
+    out.push('"');
+    push_json_escaped_inner(out, s);
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -466,7 +624,7 @@ mod tests {
         let canary = "LMNK_BRIDGE_CANARY_9C1E77";
         let req = LoopbackConfinedRequest::new(
             ep,
-            InferenceDialect::OpenAiChatCompletions,
+            InferenceDialect::LlamaCompletion,
             PublicText::new("local"),
             ConfinedText::new(format!("secret={canary}\x00\x07\n\"\\")),
         );
@@ -474,6 +632,7 @@ mod tests {
         assert_eq!(format!("{req}"), REDACTED_LABEL);
 
         let body = req.encode_confined_body().expect("encode");
+        assert!(body.zero_realloc_verified());
         assert_eq!(format!("{body:?}"), REDACTED_LABEL);
         assert_eq!(format!("{body}"), REDACTED_LABEL);
         let text = std::str::from_utf8(body.as_wire_bytes()).expect("utf8");
@@ -481,6 +640,31 @@ mod tests {
         assert!(text.contains("\\u0000"));
         assert!(text.contains("\\u0007"));
         assert!(text.contains("\\n\\\"\\\\"));
+
+        // Default OpenAI dialect is rejected fail-closed for confined requests.
+        let openai_default = LoopbackConfinedRequest::new(
+            ep,
+            InferenceDialect::OpenAiChatCompletions,
+            PublicText::new("local"),
+            ConfinedText::new(format!("secret={canary}")),
+        );
+        assert_eq!(
+            openai_default.encode_confined_body().err(),
+            Some(BridgeError::ConfinedDialectUnsupported)
+        );
+
+        // Explicit permanent-taint opt-in encodes cleanly with zero reallocations.
+        let mut openai_opt = LoopbackConfinedRequest::new_openai_permanent_taint(
+            ep,
+            PublicText::new("local"),
+            ConfinedText::new(format!("{}\x00\x01\"\\", canary.repeat(128))),
+        );
+        openai_opt.confined_context =
+            Some(ConfinedText::new(format!("ctx={}\n", canary.repeat(64))));
+        let opt_body = openai_opt.encode_confined_body().expect("opt-in encode");
+        assert!(opt_body.zero_realloc_verified());
+        let opt_text = std::str::from_utf8(opt_body.as_wire_bytes()).expect("utf8");
+        assert!(opt_text.contains("\"cache_prompt\":false"));
     }
 
     #[test]

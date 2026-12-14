@@ -157,6 +157,9 @@ pub enum BridgeError {
     DisallowedEndpoint,
     /// Invalid request parameter (e.g., empty target path, control chars, invalid budget).
     InvalidRequest,
+    /// Confined request attempted an OpenAI-compatible dialect without explicit permanent-taint
+    /// opt-in (native `/completion` is required by default to enforce `cache_prompt` and `id_slot`).
+    ConfinedDialectUnsupported,
     /// Underlying HTTP/1.1 or SSE framing error.
     Http(HttpError),
     /// Underlying RFC 8259 streaming JSON error.
@@ -212,6 +215,9 @@ impl fmt::Display for BridgeError {
                 f.write_str("disallowed endpoint (strict numeric loopback + non-zero port only)")
             }
             Self::InvalidRequest => f.write_str("invalid bridge request parameters"),
+            Self::ConfinedDialectUnsupported => f.write_str(
+                "confined request requires native /completion dialect unless permanent-taint opt-in is enabled",
+            ),
             Self::Http(err) => write!(f, "bridge http error: {err}"),
             Self::Json(err) => write!(f, "bridge json error: {err}"),
             Self::ReadTimeout => f.write_str("bridge transport read timeout"),

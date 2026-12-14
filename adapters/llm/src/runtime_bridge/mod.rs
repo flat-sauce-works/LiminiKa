@@ -511,6 +511,7 @@ impl PagedLlmRuntime {
         default_decay: DecayUnitSec,
     ) -> Result<(), RuntimeBridgeError> {
         let mut sync = SlotSyncHook {
+            atlas: Arc::clone(self.runtime.atlas()),
             cache: &mut self.llm_cache,
             preloaded_slot: None,
             first_error: None,
@@ -586,7 +587,7 @@ impl PagedLlmRuntime {
         count
     }
 
-    fn public_slot_metrics(&self) -> (usize, usize) {
+    fn public_slot_metrics(&self) -> (usize, usize, usize) {
         let atlas = self.runtime.atlas();
         self.llm_cache
             .public_resident_metrics(|sid| Self::space_is_confined(atlas, sid))
@@ -613,6 +614,7 @@ impl PagedLlmRuntime {
         self.llm_cache.set_focus_floor(primary_slot, parent_slot);
 
         let mut sync = SlotSyncHook {
+            atlas: Arc::clone(self.runtime.atlas()),
             cache: &mut self.llm_cache,
             preloaded_slot,
             first_error: None,
@@ -637,7 +639,8 @@ impl PagedLlmRuntime {
             .and_then(|slot| {
                 DeepRopeSteerer::steer_decision(&domain_outcome.decision, slot.artifact())
             });
-        let (resident_llm_slots, resident_llm_ram_bytes) = self.public_slot_metrics();
+        let (resident_llm_slots, resident_llm_ram_bytes, shared_model_count) =
+            self.public_slot_metrics();
 
         Ok(PagedLlmStepOutcome {
             domain_outcome,
@@ -645,7 +648,7 @@ impl PagedLlmRuntime {
             steered,
             resident_spaces: self.public_resident_space_count(),
             resident_llm_slots,
-            shared_model_count: self.llm_cache.shared_model_count(),
+            shared_model_count,
             resident_llm_ram_bytes,
             gpu_vram_delta_bytes: self.llm_cache.gpu_vram_delta_bytes(),
         })
@@ -691,17 +694,27 @@ impl PagedLlmRuntime {
             .and_then(|n| n.executor_slot);
         self.llm_cache.set_focus_floor(Some(slot_id), parent_slot);
 
+        let space_is_confined = TextSensitivity::from_policy(
+            node.transitive_tags,
+            node.transitive_restrict,
+            node.is_local_only,
+        )
+        .is_confined();
         let was_resident_before = self.llm_cache.is_resident(slot_id);
         let preview_banks = self.runtime.preview_surviving_banks(space_id, now_unix_sec);
         let prep = {
-            let slot = match self.llm_cache.ensure_loaded(space_id, slot_id) {
-                Ok(s) => s,
-                Err(err) => {
-                    self.llm_cache
-                        .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
-                    return Err(err);
-                }
-            };
+            let slot =
+                match self
+                    .llm_cache
+                    .ensure_loaded_scoped(space_id, slot_id, space_is_confined)
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.llm_cache
+                            .set_focus_floor(prev_focus_floor[0], prev_focus_floor[1]);
+                        return Err(err);
+                    }
+                };
             prepare_turn_features(slot, input, preview_banks.as_ref())
         };
 
@@ -813,13 +826,19 @@ impl PagedLlmRuntime {
             }
         }
 
+        let out_coherence_excess_q7 = if egress_blocked {
+            0
+        } else {
+            prep.coherence_excess_q7
+        };
+
         Ok(PagedLlmTurnOutcome {
             domain_outcome: step_out.domain_outcome,
             contour,
             steered,
             input_lacuna: prep.input_lacuna,
             locality_sig: prep.locality_sig,
-            coherence_excess_q7: prep.coherence_excess_q7,
+            coherence_excess_q7: out_coherence_excess_q7,
             novelty_excess_q7: prep.novelty_excess_q7,
             guard_excess_q7: prep.guard_excess_q7,
             residual_ratio: prep.residual_ratio,
@@ -970,7 +989,7 @@ impl PagedLlmRuntime {
         }
 
         let resident_spaces = self.public_resident_space_count();
-        let (resident_llm_slots, _) = self.public_slot_metrics();
+        let (resident_llm_slots, _, _) = self.public_slot_metrics();
 
         Ok(PagedLlmSidecarOutcome {
             domain_outcome,

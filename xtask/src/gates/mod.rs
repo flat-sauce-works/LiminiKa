@@ -31,8 +31,8 @@ use self::code_corrosion::{
     check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
 };
 use self::dag::{
-    check_boundary_role_topology, check_dependency_dag, check_lockfile_per_crate_dep_policy,
-    check_zero_fs_crates,
+    check_boundary_role_topology, check_default_deny_capability_matrix, check_dependency_dag,
+    check_lockfile_per_crate_dep_policy, check_relative_topology_laws, check_zero_fs_crates,
 };
 pub use self::dead_audit::run_dead_audit;
 use self::doc_tone::check_public_docs_terminology_and_tone;
@@ -67,6 +67,8 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_dependency_dag(repo_root));
     violations.extend(check_zero_fs_crates(repo_root));
     violations.extend(check_boundary_role_topology(repo_root));
+    violations.extend(check_default_deny_capability_matrix(repo_root));
+    violations.extend(check_relative_topology_laws(repo_root));
     violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
     violations.extend(check_active_sources(repo_root));
     violations.extend(run_verification_envelope_checks(repo_root, &tree));
@@ -87,13 +89,18 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
 mod tests {
     use std::path::Path;
 
-    use crate::envelope::{LLM_RUNTIME_ISOLATION, WORKSPACE_CRATES, WorkspaceTier};
+    use crate::envelope::{
+        AbstractionDomain, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, LLM_RUNTIME_ISOLATION,
+        WORKSPACE_CRATES, WorkspaceTier,
+    };
     use crate::render::{check_architecture_map_freshness, check_verification_map_freshness};
     use crate::scanner::{is_test_path, parse_workspace_version};
 
     use super::dag::{
-        scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source,
-        scan_disallowed_std_module_in_source, scan_disallowed_std_net_in_source,
+        RelativeTopologyNode, scan_adapter_lib_feature_gates, scan_disallowed_std_clock_in_source,
+        scan_disallowed_std_fs_in_source, scan_disallowed_std_module_in_source,
+        scan_disallowed_std_net_in_source, scan_disallowed_std_process_in_source,
+        scan_rank2_thin_shell_rank0_cut, validate_relative_topology_edges,
     };
     use super::purity::{
         has_non_test_code_compact, scan_adapter_vocabulary_in_source,
@@ -787,5 +794,202 @@ liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
             .map(|(_, name, _)| name)
             .collect();
         assert_eq!(disallowed, vec!["liminika-bridge-llama".to_string()]);
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_default_deny_capabilities_and_relative_topology() {
+        // 1. Default-Deny std::time gate catches Instant/SystemTime/UNIX_EPOCH/wildcard/bare
+        //    imports while allowing pure value-type std::time::Duration and #[cfg(test)] clocks.
+        for bad_clock in [
+            "use std::time::{Duration, Instant};\npub fn f() {}\n",
+            "use std::{io, time::Instant};\npub fn f() {}\n",
+            "use std::time::SystemTime;\npub fn f() {}\n",
+            "use std::time::UNIX_EPOCH;\npub fn f() {}\n",
+            "use std::time::*;\npub fn f() {}\n",
+            "use std::time;\npub fn f() {}\n",
+            "pub fn now() { let _ = std::time::Instant::now(); }\n",
+        ] {
+            let hits = scan_disallowed_std_clock_in_source(
+                bad_clock,
+                "bridges/llama/src/client.rs",
+                "bridges/llama",
+            );
+            assert!(
+                hits.iter()
+                    .any(|v| v.contains("Default-Deny std::time gate")),
+                "expected std::time clock violation for `{bad_clock}`, got: {hits:?}"
+            );
+        }
+
+        let clean_clock = concat!(
+            "use std::time::Duration;\n",
+            "use std::{io, time::Duration as Dur};\n",
+            "use std::time::{Duration as Timeout};\n",
+            "pub fn wait() -> Duration { Duration::from_millis(1) }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use std::time::Instant;\n",
+            "    fn t() { let _ = Instant::now(); }\n",
+            "}\n",
+        );
+        let clean_clock_hits = scan_disallowed_std_clock_in_source(
+            clean_clock,
+            "bridges/llama/src/client.rs",
+            "bridges/llama",
+        );
+        assert!(
+            clean_clock_hits.is_empty(),
+            "unexpected std::time false positive: {clean_clock_hits:?}"
+        );
+
+        // 2. Default-Deny std::process gate catches Command/exit/braced imports in prod code
+        //    while ignoring #[cfg(test)] blocks.
+        for bad_proc in [
+            "use std::process::Command;\npub fn f() { let _ = Command::new(\"sh\"); }\n",
+            "use std::{io, process::exit};\npub fn f() { exit(1); }\n",
+            "pub fn pid() -> u32 { std::process::id() }\n",
+        ] {
+            let hits = scan_disallowed_std_process_in_source(
+                bad_proc,
+                "bridges/llama/src/transport.rs",
+                "bridges/llama",
+            );
+            assert!(
+                hits.iter()
+                    .any(|v| v.contains("Default-Deny std::process gate")),
+                "expected std::process violation for `{bad_proc}`, got: {hits:?}"
+            );
+        }
+        let clean_proc = concat!(
+            "pub fn pure() -> u32 { 0 }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use std::process::Command;\n",
+            "    fn t() { let _ = Command::new(\"true\"); }\n",
+            "}\n",
+        );
+        assert!(
+            scan_disallowed_std_process_in_source(
+                clean_proc,
+                "bridges/llama/src/transport.rs",
+                "bridges/llama",
+            )
+            .is_empty()
+        );
+
+        // 3. Relative Topology Law R1: orthogonal Rank 0 domains cannot depend directly on each
+        //    other without a Rank 1 Interpretation gateway; same-domain Rank 0 edges PASS.
+        let nodes = [
+            RelativeTopologyNode {
+                pkg_name: "liminika-liminal",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-kernel",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-projection",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::ProjectionMath),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-host",
+                rank: 1,
+                abstraction_domain: None,
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-llm",
+                rank: 1,
+                abstraction_domain: None,
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-store",
+                rank: 2,
+                abstraction_domain: None,
+            },
+        ];
+        assert!(
+            validate_relative_topology_edges(
+                &nodes,
+                &[
+                    ("liminika-kernel", "liminika-liminal"),
+                    ("liminika-llm", "liminika-kernel"),
+                    ("liminika-llm", "liminika-projection"),
+                    ("liminika-llm", "liminika-store"),
+                ],
+                LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+            )
+            .is_empty()
+        );
+
+        let r1_hits = validate_relative_topology_edges(
+            &nodes,
+            &[("liminika-projection", "liminika-kernel")],
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+        );
+        assert!(
+            r1_hits.iter().any(|v| v.contains("Law R1")),
+            "expected Law R1 orthogonal Rank 0 violation, got: {r1_hits:?}"
+        );
+
+        // 4. Relative Topology Law R2: Rank 2 thin-shell cannot cut directly into Rank 0 crates.
+        let rank0_idents = [
+            "liminika_liminal",
+            "liminika_kernel",
+            "liminika_core",
+            "liminika_projection",
+        ];
+        let bad_r2 = "use liminika_kernel::step_kernel;\npub fn send() {}\n";
+        let r2_hits = scan_rank2_thin_shell_rank0_cut(
+            bad_r2,
+            "bridges/llama/src/transport.rs",
+            &rank0_idents,
+        );
+        assert!(
+            r2_hits
+                .iter()
+                .any(|v| v.contains("Law R2") && v.contains("liminika_kernel")),
+            "expected Law R2 thin-shell violation, got: {r2_hits:?}"
+        );
+        let clean_r2 = "use crate::client::LoopbackTransport;\npub fn send() {}\n";
+        assert!(
+            scan_rank2_thin_shell_rank0_cut(
+                clean_r2,
+                "bridges/llama/src/transport.rs",
+                &rank0_idents,
+            )
+            .is_empty()
+        );
+
+        // 5. Relative Topology Law R3: unratcheted Rank 1 -> Rank 2 upward inversion MUST FAIL.
+        let r3_hits = validate_relative_topology_edges(
+            &nodes,
+            &[("liminika-host", "liminika-store")],
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+        );
+        assert!(
+            r3_hits
+                .iter()
+                .any(|v| v.contains("Law R3") && v.contains("liminika-host")),
+            "expected Law R3 upward rank inversion violation, got: {r3_hits:?}"
+        );
+
+        // 6. Module-level fractal rank split inside Realization crates (thin-shell R2 vs logic R1).
+        let llama_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.pkg_name == "liminika-bridge-llama")
+            .expect("bridges/llama spec");
+        assert_eq!(llama_spec.crate_rank(), Some(2));
+        assert_eq!(
+            llama_spec.module_rank("bridges/llama/src/transport.rs"),
+            Some(2)
+        );
+        assert_eq!(
+            llama_spec.module_rank("bridges/llama/src/client.rs"),
+            Some(1)
+        );
     }
 }

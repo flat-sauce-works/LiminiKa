@@ -39,6 +39,7 @@ fn token_event(text: &str, top_logprobs: &[f64]) -> TokenEvent {
         top_logprobs: top_logprobs.to_vec(),
         finish_reason: None,
         is_done_marker: false,
+        id_slot: None,
     }
 }
 

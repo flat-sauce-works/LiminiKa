@@ -14,12 +14,14 @@ use crate::envelope::{
 };
 use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
-    check_single_crate_boundary_role, check_single_crate_dag, check_single_crate_lockfile_policy,
-    check_single_crate_zero_fs,
+    check_single_crate_boundary_role, check_single_crate_dag,
+    check_single_crate_default_deny_capabilities, check_single_crate_lockfile_policy,
+    check_single_crate_relative_topology, check_single_crate_zero_fs,
 };
 use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
 };
+use crate::gates::tree_audit::passport_template_for_dir;
 use crate::gates::unsafe_constitution::check_single_crate_unsafe_constitution;
 use crate::scanner::{TomlValue, parse_manifest_deps, parse_toml_table_kv};
 
@@ -218,11 +220,12 @@ pub fn validate_crate_passport_manifest(
     let table = match parse_toml_table_kv(manifest_text, PASSPORT_TABLE_SECTION) {
         Ok(Some(tbl)) => tbl,
         Ok(None) => {
+            let tpl = passport_template_for_dir(crate_dir);
             return (
                 None,
                 vec![format!(
                     "Passport gate ({rel_manifest}): missing required `[{PASSPORT_TABLE_SECTION}]` \
-                     section (unclassified crate fails closed)"
+                     section (unclassified crate fails closed). {tpl}"
                 )],
             );
         }
@@ -446,6 +449,10 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
     violations.extend(check_single_crate_dag(repo_root, spec));
     violations.extend(check_single_crate_zero_fs(repo_root, spec));
     violations.extend(check_single_crate_boundary_role(repo_root, spec));
+    violations.extend(check_single_crate_default_deny_capabilities(
+        repo_root, spec,
+    ));
+    violations.extend(check_single_crate_relative_topology(repo_root, spec));
     violations.extend(check_single_crate_attributes_and_ledgers(repo_root, spec));
     violations.extend(check_single_crate_active_sources(repo_root, spec));
     violations.extend(check_single_crate_unsafe_constitution(repo_root, spec));
@@ -520,12 +527,13 @@ unsafe_policy = "audited_ffi"
         // 3. Positive controls: missing section, unknown key, unknown role, dir mismatch,
         //    and unsafe_policy mismatch under default runtime_bridge MUST FAIL.
         let missing = "[package]\nname = \"rogue\"\n";
-        assert!(
-            validate_crate_passport_manifest(missing, "crates/rogue", None)
-                .1
-                .iter()
-                .any(|m| m.contains("missing required"))
-        );
+        let missing_hits = validate_crate_passport_manifest(missing, "crates/rogue", None).1;
+        assert!(missing_hits.iter().any(|m| {
+            m.contains("missing required")
+                && m.contains("[package.metadata.liminika]")
+                && m.contains("role = \"core_runtime\"")
+                && m.contains("unsafe_policy = \"forbid\"")
+        }));
 
         let unknown_key = r#"
 [package.metadata.liminika]
