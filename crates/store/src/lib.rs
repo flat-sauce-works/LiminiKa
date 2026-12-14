@@ -21,6 +21,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod fs_io;
+mod zip_codec;
+
 /// Audited BLAKE3 (`0xFF03`) / SHA-256 (`0xFF01`) and strict Ed25519 (`0xFF02`) integrity layer.
 pub mod integrity;
 /// 64B-aligned Store-only `.lmnkp` packer/verifier with three-stage validation & immutable assets.

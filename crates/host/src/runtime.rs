@@ -31,17 +31,19 @@ use std::sync::Arc;
 use liminika_core::{PendingMap, TraceBank, TraceDeposit};
 use liminika_kernel::{
     ContactLens, CrossKindTension, JunctionMatchInfo, JunctionPolicy, KernelDecision, KernelInput,
-    KernelPolicy, KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, ProjectedChannel, StepBudget,
-    project_port_input, step_kernel_validated, unclassified_input,
+    KernelPolicy, KernelState, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED,
+    ProjectedChannel, StepBudget, project_port_input, step_kernel_validated, unclassified_input,
 };
 use liminika_liminal::{
-    AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_INTERIOR,
-    Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    AgeEpochs, BoundaryPulse, CLEARANCE_CODE_OBSERVED, Clearance, Commit, LACUNA_CODE_EXTERIOR,
+    LACUNA_CODE_INTERIOR, Lacuna, LogicalEpoch, MAX_PORTS, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PORT_OBS_FLAG_TIMELESS_SOURCE, PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_CROSS_KIND_TENSION,
-    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
+    PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_OBSERVED,
     PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, PolicyTag, PortObservation, Q7_MAX,
-    Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_CLOCK_DRIFT, TemporalKind,
-    TensionKind, pack_pulse_state, propagate_upward, restrict_blocks_egress,
+    Q7_UNIT, Q15_UNIT, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    ScopeFrame, TENSION_KIND_CLOCK_DRIFT, TemporalKind, TensionKind, pack_pulse_state,
+    propagate_upward, restrict_blocks_egress,
 };
 
 use crate::atlas::{AtlasBlueprint, AtlasError, ExecutorSlotId, SpaceId, TopologyAtlas};
@@ -68,6 +70,50 @@ use crate::state_store::{
 };
 use crate::telemetry::HostTelemetrySource;
 use crate::whole_view::{DomainWholeView, WholeViewSources};
+
+/// Compact, topology-aware probe parameters for bounded in-memory verification of a
+/// [`DomainRuntime`] without exposing `Lv.0`/`Lv.1` wire structs to thin outer shells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SimulationProbe {
+    /// Target space to step.
+    pub focus_id: SpaceId,
+    /// Query locality signature hint (`0` uses the target space's blueprint `locality_sig_hint`).
+    pub query_sig: u32,
+    /// Optional conflict intensity in Q0.7 (`0..=127`) injected on active ports.
+    pub conflict_q7: u8,
+    /// Inject `POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY` and `RESTRICT_LOCAL_ONLY |
+    /// RESTRICT_NO_EGRESS` on the active read port.
+    pub inject_secret: bool,
+    /// Request an egress write against the first `egress_sink` port (or port `0` if none exists).
+    pub request_egress: bool,
+    /// Recursive hop budget (`1..=16`).
+    pub hop_budget: u8,
+    /// Synthetic wall-clock timestamp in UNIX seconds.
+    pub now_unix_sec: WallClockSec,
+}
+
+/// Deterministic observable summary of a single [`DomainRuntime::step_probe`] turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeStepReport {
+    /// Target space stepped.
+    pub focus_id: SpaceId,
+    /// Whether the target space is statically marked `local_only`.
+    pub is_local_only: bool,
+    /// Whether `Lv.1` raised `PULSE_FLAG_POLICY_VETO` or `turn_taint_vetoed`.
+    pub policy_vetoed: bool,
+    /// Whether `Lv.1` raised `PULSE_FLAG_FAULT` on the focus or any unfolded child space.
+    pub faulted: bool,
+    /// Whether an egress write was authorized (`Action` clearance on an egress path/port).
+    pub egress_authorized: bool,
+    /// Whether the emitted pulse carries any secret or local-only policy tag / restriction.
+    pub pulse_has_confidential_markers: bool,
+    /// Resulting `pulse.tension_q7`.
+    pub tension_q7: u8,
+    /// Resulting `pulse.epoch_id` value.
+    pub local_epoch: u32,
+    /// Number of child spaces unfolded during this turn.
+    pub unfolded_count: usize,
+}
 
 /// Borrowed request packet for one [`DomainRuntime::step_domain`] execution turn.
 pub struct DomainStepRequest<'a> {
@@ -706,6 +752,172 @@ impl DomainRuntime {
     #[must_use]
     pub fn public_whole_view(&self) -> DomainWholeView<'_> {
         self.whole_view(TelemetryScope::PublicOnly)
+    }
+
+    /// Executes a bounded, topology-aware simulation probe against `probe.focus_id` using the live
+    /// [`Self::step_domain`] pipeline (`0` mock logic).
+    ///
+    /// # Errors
+    /// Returns [`DomainRuntimeError`] if `probe.focus_id` is unknown or stepping fails.
+    pub fn step_probe(
+        &mut self,
+        probe: &SimulationProbe,
+        telemetry: &dyn HostTelemetrySource,
+    ) -> Result<ProbeStepReport, DomainRuntimeError> {
+        let node = *self
+            .pager
+            .atlas()
+            .node(probe.focus_id)
+            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+                probe.focus_id,
+            )))?;
+        let topo = *self
+            .pager
+            .atlas()
+            .validated_topology_owned(probe.focus_id)
+            .ok_or(DomainRuntimeError::Pager(PagerError::UnknownSpace(
+                probe.focus_id,
+            )))?
+            .inner();
+        let port_count = usize::from(topo.port_count).min(MAX_PORTS);
+        let eff_sig = if probe.query_sig == 0 {
+            node.locality_sig_hint
+        } else {
+            probe.query_sig
+        };
+
+        let mut egress_port_mask = 0u16;
+        let mut first_egress_slot: Option<usize> = None;
+        for (slot, port) in topo.ports.iter().enumerate().take(port_count) {
+            if port.policy_tag.has_any(POLICY_TAG_EGRESS_SINK) {
+                egress_port_mask |= 1u16 << slot;
+                if first_egress_slot.is_none() {
+                    first_egress_slot = Some(slot);
+                }
+            }
+        }
+
+        let read_mask: u16 = if port_count > 0 { 1u16 } else { 0u16 };
+        let write_mask: u16 = if probe.request_egress {
+            match first_egress_slot {
+                Some(slot) => 1u16 << slot,
+                None if port_count > 0 => 1u16,
+                None => 0u16,
+            }
+        } else {
+            0u16
+        };
+
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(read_mask, write_mask, 0);
+        let conflict = probe.conflict_q7.min(Q7_MAX);
+        let lacuna_code = if conflict > 0 {
+            LACUNA_CODE_EXTERIOR
+        } else {
+            LACUNA_CODE_INTERIOR
+        };
+        for slot in 0..port_count {
+            input.observations[slot] = PortObservation {
+                locality_sig: eff_sig,
+                pressure_q15: 0,
+                lacuna_code,
+                policy_tag: topo.ports[slot].policy_tag.raw(),
+                restrict_mask: topo.ports[slot].restrict_mask,
+                conflict_q7: conflict,
+                deficit_q7: 0,
+                confidence_q7: Q7_MAX,
+                obs_flags: 0,
+                age_epochs: AgeEpochs::ZERO,
+                reserved: 0,
+            };
+        }
+        if probe.inject_secret && port_count > 0 {
+            input.observations[0].policy_tag |= POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+            input.observations[0].restrict_mask |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+            if port_count >= 2 {
+                input.observations[1].policy_tag |= POLICY_TAG_UNTRUSTED_IN;
+                input.scope = ScopeFrame::new(read_mask | 0b0010, write_mask, 0);
+            }
+        }
+
+        let mut hop_budget = StepBudget::new(probe.hop_budget.clamp(1, 16));
+        let outcome = self.step_domain(
+            DomainStepRequest {
+                focus_id: probe.focus_id,
+                base_input: &input,
+                query_sig: eff_sig,
+                telemetry,
+                hop_budget: &mut hop_budget,
+                now_unix_sec: probe.now_unix_sec,
+            },
+            None,
+        )?;
+
+        let primary = usize::from(outcome.decision.lane.primary_lane);
+        let selected_lane_is_egress = primary < usize::from(topo.lane_count)
+            && (topo.lanes[primary].lane_flags & LANE_FLAG_EGRESS_PATH) != 0;
+        let egress_authorized = outcome.decision.action_clearance().is_some()
+            && (selected_lane_is_egress || (write_mask & egress_port_mask) != 0);
+        let policy_vetoed = outcome.decision.turn_taint_vetoed
+            || (outcome.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0;
+        let faulted = (outcome.pulse.pulse_flags & PULSE_FLAG_FAULT) != 0
+            || outcome
+                .unfolded_children
+                .iter()
+                .any(|c| (c.child_pulse.pulse_flags & PULSE_FLAG_FAULT) != 0);
+        let pulse_has_confidential_markers =
+            (outcome.pulse.active_tag_mask & (POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)) != 0
+                || (outcome.pulse.taint_restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS))
+                    != 0;
+
+        Ok(ProbeStepReport {
+            focus_id: probe.focus_id,
+            is_local_only: node.is_local_only,
+            policy_vetoed,
+            faulted,
+            egress_authorized,
+            pulse_has_confidential_markers,
+            tension_q7: outcome.pulse.tension_q7,
+            local_epoch: outcome.pulse.epoch_id.raw(),
+            unfolded_count: outcome.unfolded_children.len(),
+        })
+    }
+
+    /// Spawns, steps once, and deterministically scrubs a bounded `local_only` ephemeral overlay
+    /// anchored to `anchor_space`, verifying zero transient residue on return.
+    ///
+    /// # Errors
+    /// Returns [`OverlayError`] if `anchor_space` is unknown, not `local_only`, or overlay stepping
+    /// fails.
+    pub fn probe_local_overlay_lifecycle(
+        &mut self,
+        anchor_space: SpaceId,
+        telemetry: &dyn HostTelemetrySource,
+    ) -> Result<bool, OverlayError> {
+        let handle = self.spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
+            anchor_space,
+            0x00A1_B2C3,
+        ))?;
+        let mut input = KernelInput::empty();
+        input.scope = ScopeFrame::new(1, 0, 0);
+        input.observations[0] = PortObservation {
+            locality_sig: 0x00A1_B2C3,
+            pressure_q15: 0,
+            lacuna_code: LACUNA_CODE_EXTERIOR,
+            policy_tag: POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY,
+            restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+            conflict_q7: 64,
+            deficit_q7: 0,
+            confidence_q7: Q7_MAX,
+            obs_flags: 0,
+            age_epochs: AgeEpochs::ZERO,
+            reserved: 0,
+        };
+        let step_res = self.step_ephemeral_overlay(handle, &input, telemetry);
+        let del_res = self.delete_ephemeral_overlay_state(handle);
+        step_res?;
+        del_res?;
+        Ok(!self.has_ephemeral_overlay_residue())
     }
 
     fn resolve_temporal_local_epoch(

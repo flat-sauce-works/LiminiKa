@@ -7,8 +7,6 @@
 //! prebaked [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
 //! `step_kernel`, [`LlmContourProjector`], and clearance-gated [`DeepRopeSteerer`].
 
-use std::time::Instant;
-
 use liminika_core::{ScaledVector64, VECTOR_LEN};
 use liminika_kernel::{
     ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
@@ -124,7 +122,8 @@ pub struct CorpusQueryOutcome {
     pub micro_max_fact_cos: f32,
     /// Guard conflict excess in Q0.7 (`0..=127`).
     pub guard_excess_q7: u8,
-    /// Elapsed wall-clock time of the `Lv.1 + Lv.2` pure-integer kernel path in nanoseconds.
+    /// Reserved diagnostic duration member (`0` in deterministic adapter mode; callers measure
+    /// wall-clock latency externally if needed).
     pub kernel_ns: u64,
 }
 
@@ -667,8 +666,8 @@ impl GroundedCorpus {
             }
         }
 
-        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 scale_authorized` (`lane_scores = 0`).
-        let t0 = Instant::now();
+        // Deterministic pure-integer `Lv.1 step_kernel` -> `Lv.2 scale_authorized`
+        // (`lane_scores = 0`).
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
             read_mask |= 1u16 << PORT_RESIDUAL;
@@ -758,7 +757,7 @@ impl GroundedCorpus {
                 DeepRopeSteerer::scale_authorized_vector(clearance, &decision, &dynamic_steering)
             })
         };
-        let kernel_ns = t0.elapsed().as_nanos() as u64;
+        let kernel_ns = 0u64;
 
         CorpusQueryOutcome {
             regime,

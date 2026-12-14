@@ -10,10 +10,7 @@
 //! binds the [`HashAlgorithm`] discriminator to prevent cross-algorithm downgrade or swapping.
 
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use liminika_core::{
@@ -26,7 +23,11 @@ use liminika_host::WallClockSec;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::path_guard::{PathGuardError, reject_symlink_or_reparse_at, validate_local_output_path};
+use crate::fs_io::{
+    FsIoError, read_bounded_file, read_bounded_file_zeroizing, write_atomic_key_public,
+    write_atomic_secret_seed,
+};
+use crate::path_guard::PathGuardError;
 
 /// Exact byte length of a SHA-256 (`0xFF01`) or BLAKE3 (`0xFF03`) content digest (`32`).
 pub const CONTENT_HASH_BYTES: usize = 32;
@@ -217,6 +218,19 @@ impl From<PathGuardError> for IntegrityError {
     }
 }
 
+impl From<FsIoError> for IntegrityError {
+    fn from(e: FsIoError) -> Self {
+        match e {
+            FsIoError::PathGuard(pg) => Self::PathGuard(pg),
+            FsIoError::Rng(msg) => Self::Rng(msg),
+            FsIoError::LimitExceeded => {
+                Self::InvalidKey("key file exceeds size ceiling".to_string())
+            }
+            FsIoError::Io(msg) => Self::Io(msg),
+        }
+    }
+}
+
 /// Validated 32-byte Ed25519 verifying public key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VerifyingPublicKey([u8; PUBLIC_KEY_BYTES]);
@@ -251,17 +265,12 @@ impl VerifyingPublicKey {
     /// # Errors
     /// Returns [`IntegrityError`] on path guard rejection, I/O error, or invalid key bytes.
     pub fn load_raw_file(path: &Path) -> Result<Self, IntegrityError> {
-        validate_local_output_path(path)?;
-        let file = File::open(path).map_err(|e| IntegrityError::Io(e.to_string()))?;
-        let mut buf = Vec::new();
-        file.take(MAX_KEY_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        if (buf.len() as u64) > MAX_KEY_FILE_BYTES {
-            return Err(IntegrityError::InvalidKey(
-                "public key file exceeds size ceiling".to_string(),
-            ));
-        }
+        let buf = read_bounded_file(path, MAX_KEY_FILE_BYTES).map_err(|e| match e {
+            FsIoError::LimitExceeded => {
+                IntegrityError::InvalidKey("public key file exceeds size ceiling".to_string())
+            }
+            other => IntegrityError::from(other),
+        })?;
         Self::from_slice(&buf)
     }
 
@@ -273,18 +282,8 @@ impl VerifyingPublicKey {
     /// Returns [`IntegrityError`] on path guard or symlink/reparse rejection, entropy error, or
     /// filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
-        validate_local_output_path(path)?;
-        let label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("verifying_key");
-        reject_symlink_or_reparse_at(path, label)?;
-        let parent_dir = parent_dir_for_save(path);
-        if parent_dir != Path::new(".") {
-            std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
-            reject_symlink_or_reparse_at(parent_dir, "<parent>")?;
-        }
-        write_public_key_atomic(parent_dir, path, label, &self.0)
+        write_atomic_key_public(path, "verifying_key", &self.0)?;
+        Ok(())
     }
 
     /// Returns the raw 32-byte public key.
@@ -346,13 +345,8 @@ impl SigningKeyPair {
     /// # Errors
     /// Returns [`IntegrityError`] on path guard rejection, I/O error, or invalid seed length.
     pub fn load_raw_file(path: &Path) -> Result<Self, IntegrityError> {
-        validate_local_output_path(path)?;
-        let file = File::open(path).map_err(|e| IntegrityError::Io(e.to_string()))?;
-        let mut buf = Zeroizing::new(Vec::new());
-        file.take(MAX_KEY_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        if (buf.len() as u64) > MAX_KEY_FILE_BYTES || buf.len() != SECRET_KEY_SEED_BYTES {
+        let buf = read_bounded_file_zeroizing(path, MAX_KEY_FILE_BYTES)?;
+        if buf.len() != SECRET_KEY_SEED_BYTES {
             return Err(IntegrityError::InvalidKey(format!(
                 "expected {SECRET_KEY_SEED_BYTES} signing seed bytes, got {}",
                 buf.len()
@@ -383,18 +377,8 @@ impl SigningKeyPair {
     /// Returns [`IntegrityError`] on path guard or symlink/reparse rejection, entropy error,
     /// platform ACL hardening failure, or filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
-        validate_local_output_path(path)?;
-        let label = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("signing_key");
-        reject_symlink_or_reparse_at(path, label)?;
-        let parent_dir = parent_dir_for_save(path);
-        if parent_dir != Path::new(".") {
-            std::fs::create_dir_all(parent_dir).map_err(|e| IntegrityError::Io(e.to_string()))?;
-            reject_symlink_or_reparse_at(parent_dir, "<parent>")?;
-        }
-        write_secret_seed_atomic(parent_dir, path, label, self.seed.as_slice())
+        write_atomic_secret_seed(path, self.seed.as_slice())?;
+        Ok(())
     }
 
     /// Returns the paired [`VerifyingPublicKey`].
@@ -456,322 +440,6 @@ fn build_bound_sig_message(
     let digest_start = algo_start + 2;
     buf[digest_start..total].copy_from_slice(digest);
     BoundSigMessage { buf, len: total }
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl TempFileGuard {
-    fn disarmed(path: PathBuf) -> Self {
-        Self {
-            path,
-            active: false,
-        }
-    }
-
-    fn arm(&mut self) {
-        self.active = true;
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn parent_dir_for_save(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-fn next_temp_key_path(parent_dir: &Path, target: &Path) -> Result<PathBuf, IntegrityError> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce)
-        .map_err(|e| IntegrityError::Rng(format!("getrandom failed: {e}")))?;
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let stem = target.file_name().and_then(|n| n.to_str()).unwrap_or("key");
-    let file_name = format!(
-        ".{stem}.tmp.{}.{}.{:016x}",
-        std::process::id(),
-        seq,
-        u64::from_le_bytes(nonce),
-    );
-    Ok(parent_dir.join(file_name))
-}
-
-fn write_public_key_atomic(
-    parent_dir: &Path,
-    path: &Path,
-    label: &str,
-    public_bytes: &[u8],
-) -> Result<(), IntegrityError> {
-    let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        guard.arm();
-        file.write_all(public_bytes)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    }
-    reject_symlink_or_reparse_at(path, label)?;
-    crate::state_io::rename_with_retry(&tmp_path, path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    guard.disarm();
-    Ok(())
-}
-
-#[cfg(unix)]
-fn write_secret_seed_atomic(
-    parent_dir: &Path,
-    path: &Path,
-    label: &str,
-    seed: &[u8],
-) -> Result<(), IntegrityError> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-    let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(0o600);
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        guard.arm();
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.write_all(seed)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    }
-    reject_symlink_or_reparse_at(path, label)?;
-    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
-    guard.disarm();
-    Ok(())
-}
-
-#[cfg(windows)]
-fn resolve_system32_tool(tool_name: &str) -> Result<PathBuf, IntegrityError> {
-    let sys_root = std::env::var_os("SystemRoot").ok_or_else(|| {
-        IntegrityError::Io(
-            "SystemRoot environment variable is unset; cannot apply owner-only ACL".to_string(),
-        )
-    })?;
-    if sys_root.is_empty() {
-        return Err(IntegrityError::Io(
-            "SystemRoot environment variable is empty; cannot apply owner-only ACL".to_string(),
-        ));
-    }
-    let exe = PathBuf::from(sys_root).join("System32").join(tool_name);
-    if !exe.is_file() {
-        return Err(IntegrityError::Io(format!(
-            "required system utility '{}' not found",
-            exe.display()
-        )));
-    }
-    Ok(exe)
-}
-
-#[cfg(any(windows, test))]
-fn parse_whoami_csv_sid(raw: &[u8]) -> Result<String, IntegrityError> {
-    const MAX_SID_BYTES: usize = 184;
-
-    let mut end = raw.len();
-    while end > 0 && matches!(raw[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
-        end -= 1;
-    }
-    let trimmed = &raw[..end];
-    if trimmed.is_empty() || trimmed[trimmed.len() - 1] != b'"' {
-        return Err(IntegrityError::Io(
-            "unexpected whoami CSV output format".to_string(),
-        ));
-    }
-    if trimmed.contains(&b'\n') {
-        return Err(IntegrityError::Io(
-            "expected single-line whoami CSV output".to_string(),
-        ));
-    }
-    let without_trailing_quote = &trimmed[..trimmed.len() - 1];
-    let Some(open_quote) = without_trailing_quote.iter().rposition(|&b| b == b'"') else {
-        return Err(IntegrityError::Io(
-            "missing opening quote around SID in whoami CSV output".to_string(),
-        ));
-    };
-    if open_quote < 3
-        || without_trailing_quote[open_quote - 1] != b','
-        || without_trailing_quote[open_quote - 2] != b'"'
-        || without_trailing_quote[0] != b'"'
-    {
-        return Err(IntegrityError::Io(
-            "malformed account/SID delimiter in whoami CSV output".to_string(),
-        ));
-    }
-
-    let sid_bytes = &without_trailing_quote[open_quote + 1..];
-    if sid_bytes.len() > MAX_SID_BYTES || !sid_bytes.starts_with(b"S-1-") {
-        return Err(IntegrityError::Io(
-            "invalid Windows owner SID prefix from whoami".to_string(),
-        ));
-    }
-    let mut sub_count = 0usize;
-    for part in sid_bytes[4..].split(|&b| b == b'-') {
-        if part.is_empty() || !part.iter().all(u8::is_ascii_digit) {
-            return Err(IntegrityError::Io(
-                "invalid Windows owner SID sub-authority from whoami".to_string(),
-            ));
-        }
-        sub_count += 1;
-    }
-    if sub_count < 2 {
-        return Err(IntegrityError::Io(
-            "truncated Windows owner SID from whoami".to_string(),
-        ));
-    }
-
-    let sid = std::str::from_utf8(sid_bytes)
-        .map_err(|_| IntegrityError::Io("non-ASCII Windows owner SID".to_string()))?;
-    Ok(sid.to_string())
-}
-
-#[cfg(windows)]
-fn current_windows_owner_sid(whoami_exe: &Path) -> Result<String, IntegrityError> {
-    let output = std::process::Command::new(whoami_exe)
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .map_err(|e| IntegrityError::Io(format!("failed to execute whoami.exe: {e}")))?;
-    if !output.status.success() {
-        return Err(IntegrityError::Io(format!(
-            "whoami.exe exited with status {}",
-            output.status
-        )));
-    }
-    parse_whoami_csv_sid(&output.stdout)
-}
-
-#[cfg(windows)]
-fn write_secret_seed_atomic(
-    parent_dir: &Path,
-    path: &Path,
-    label: &str,
-    seed: &[u8],
-) -> Result<(), IntegrityError> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-    let whoami_exe = resolve_system32_tool("whoami.exe")?;
-    let icacls_exe = resolve_system32_tool("icacls.exe")?;
-    let owner_sid = current_windows_owner_sid(&whoami_exe)?;
-
-    let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
-    {
-        let mut create_opts = std::fs::OpenOptions::new();
-        create_opts.write(true).create_new(true);
-        let _empty = create_opts
-            .open(&tmp_path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        guard.arm();
-    }
-
-    reject_symlink_or_reparse_at(&tmp_path, label)?;
-    let abs_tmp = if tmp_path.is_absolute() {
-        tmp_path.clone()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?
-            .join(&tmp_path)
-    };
-    let grant_arg = format!("*{owner_sid}:(F)");
-    let acl_status = std::process::Command::new(&icacls_exe)
-        .arg(&abs_tmp)
-        .args(["/inheritance:r", "/grant:r", &grant_arg, "/L", "/Q"])
-        .output()
-        .map_err(|e| IntegrityError::Io(format!("failed to execute icacls.exe: {e}")))?
-        .status;
-    if !acl_status.success() {
-        return Err(IntegrityError::Io(format!(
-            "icacls.exe failed to apply owner-only ACL (status {acl_status})"
-        )));
-    }
-
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&tmp_path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
-            return Err(IntegrityError::PathGuard(PathGuardError::SymlinkComponent(
-                label.to_string(),
-            )));
-        }
-        file.set_len(0)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.write_all(seed)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    }
-
-    reject_symlink_or_reparse_at(path, label)?;
-    crate::state_io::rename_with_retry(&tmp_path, path)
-        .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    guard.disarm();
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn write_secret_seed_atomic(
-    parent_dir: &Path,
-    path: &Path,
-    label: &str,
-    seed: &[u8],
-) -> Result<(), IntegrityError> {
-    let tmp_path = next_temp_key_path(parent_dir, path)?;
-    let mut guard = TempFileGuard::disarmed(tmp_path.clone());
-    {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        guard.arm();
-        file.write_all(seed)
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| IntegrityError::Io(e.to_string()))?;
-    }
-    reject_symlink_or_reparse_at(path, label)?;
-    std::fs::rename(&tmp_path, path).map_err(|e| IntegrityError::Io(e.to_string()))?;
-    guard.disarm();
-    Ok(())
 }
 
 enum StreamHasher {
@@ -1574,7 +1242,9 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let icacls_exe = resolve_system32_tool("icacls.exe").expect("icacls.exe");
+            let icacls_exe = crate::fs_io::resolve_system32_tool("icacls.exe")
+                .map_err(IntegrityError::from)
+                .expect("icacls.exe");
             let out = std::process::Command::new(&icacls_exe)
                 .arg(&secret_path)
                 .output()
@@ -1609,9 +1279,12 @@ mod tests {
         std::fs::remove_file(&secret_path).expect("remove hardened key file");
 
         // Bare filename normalizes parent directory to `.` without empty-path failure.
-        assert_eq!(parent_dir_for_save(Path::new("bare.key")), Path::new("."));
         assert_eq!(
-            parent_dir_for_save(Path::new("sub/nested.key")),
+            crate::fs_io::parent_dir_for_save(Path::new("bare.key")),
+            Path::new(".")
+        );
+        assert_eq!(
+            crate::fs_io::parent_dir_for_save(Path::new("sub/nested.key")),
             Path::new("sub")
         );
 
@@ -1720,17 +1393,27 @@ mod tests {
     #[test]
     fn whoami_csv_sid_parser_handles_cp932_commas_and_rejects_malformed_sids() {
         assert_eq!(
-            parse_whoami_csv_sid(b"\"HOST\\alice\",\"S-1-5-21-100-200-300-1001\"\r\n").unwrap(),
+            crate::fs_io::parse_whoami_csv_sid(
+                b"\"HOST\\alice\",\"S-1-5-21-100-200-300-1001\"\r\n"
+            )
+            .map_err(IntegrityError::from)
+            .unwrap(),
             "S-1-5-21-100-200-300-1001"
         );
         // Non-UTF-8 CP932 bytes in username column must still yield valid ASCII SID.
         assert_eq!(
-            parse_whoami_csv_sid(b"\"HOST\\\x8e\x52\x93\x63\",\"S-1-5-21-1-2-3-500\"\r\n").unwrap(),
+            crate::fs_io::parse_whoami_csv_sid(
+                b"\"HOST\\\x8e\x52\x93\x63\",\"S-1-5-21-1-2-3-500\"\r\n"
+            )
+            .map_err(IntegrityError::from)
+            .unwrap(),
             "S-1-5-21-1-2-3-500"
         );
         // Comma and spaces inside quoted account name column.
         assert_eq!(
-            parse_whoami_csv_sid(b"\"CORP\\Doe, Jane\",\"S-1-5-18\"\n").unwrap(),
+            crate::fs_io::parse_whoami_csv_sid(b"\"CORP\\Doe, Jane\",\"S-1-5-18\"\n")
+                .map_err(IntegrityError::from)
+                .unwrap(),
             "S-1-5-18"
         );
 
@@ -1745,7 +1428,7 @@ mod tests {
             b"\"HOST\\alice\",\"S-1-5--18\"\r\n",
         ] {
             assert!(
-                parse_whoami_csv_sid(malformed).is_err(),
+                crate::fs_io::parse_whoami_csv_sid(malformed).is_err(),
                 "expected malformed whoami output to be rejected: {malformed:?}"
             );
         }

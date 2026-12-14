@@ -368,6 +368,7 @@ pub struct TopologyAtlas {
     cross_links: Box<[CrossBoundaryLink]>,
     subtree_ranges: Box<[(u32, u32)]>,
     dfs_order: Box<[SpaceId]>,
+    public_dfs_order: Box<[SpaceId]>,
     names: Box<[String]>,
     locators: Box<[PageLocator]>,
     topology_templates: Box<[ValidatedTopology]>,
@@ -761,6 +762,19 @@ impl TopologyAtlas {
 
         let public_base_crc32 = compute_crc32_ieee(&pub_hash_buf);
         let active_map_crc32 = compute_crc32_ieee(&act_hash_buf);
+        let public_dfs_order: Vec<SpaceId> = dfs_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                nodes.get(id.index()).is_some_and(|node| {
+                    is_space_public_eligible(
+                        node.is_local_only,
+                        node.transitive_tags,
+                        node.transitive_restrict,
+                    )
+                })
+            })
+            .collect();
 
         Ok(Arc::new(Self {
             public_base_crc32,
@@ -772,6 +786,7 @@ impl TopologyAtlas {
             cross_links: cross_links.into_boxed_slice(),
             subtree_ranges: subtree_ranges.into_boxed_slice(),
             dfs_order: dfs_order.into_boxed_slice(),
+            public_dfs_order: public_dfs_order.into_boxed_slice(),
             names: names.into_boxed_slice(),
             locators: locators.into_boxed_slice(),
             topology_templates: topology_templates.into_boxed_slice(),
@@ -891,6 +906,14 @@ impl TopologyAtlas {
         &self.dfs_order[start..end]
     }
 
+    /// Returns the precomputed DFS pre-order slice of strictly public-eligible [`SpaceId`]
+    /// entries (`O(1)` access; zero touches of `local_only` or secret-tainted spaces).
+    #[inline(always)]
+    #[must_use]
+    pub fn public_spaces(&self) -> &[SpaceId] {
+        &self.public_dfs_order
+    }
+
     /// Extracts space IDs matching `filter` strictly in `O(K)` time where `K` is the number of
     /// returned spaces.
     #[must_use]
@@ -900,21 +923,38 @@ impl TopologyAtlas {
 
     /// Extracts space IDs matching `filter` and visibility `scope` in `O(K)` time.
     ///
-    /// Under [`TelemetryScope::PublicOnly`], spaces that are statically `local_only`, carry
-    /// `POLICY_TAG_SECRET`/`POLICY_TAG_LOCAL_ONLY`, or carry egress-blocking restrictions are
-    /// excluded.
+    /// Under [`TelemetryScope::PublicOnly`], `DomainMapFilter::All` reads directly from the
+    /// precomputed public DFS index (`0` touches of `local_only` / secret spaces), and subtree
+    /// filters exclude statically non-public spaces.
     #[must_use]
     pub fn filter_spaces_scoped(
         &self,
         filter: DomainMapFilter,
         scope: TelemetryScope,
     ) -> Vec<SpaceId> {
+        self.filter_spaces_scoped_counted(filter, scope).0
+    }
+
+    /// Extracts space IDs matching `filter` and visibility `scope` together with the exact
+    /// deterministic number of nodes visited during selection (for Zero-Touch non-interference
+    /// verification).
+    #[must_use]
+    pub fn filter_spaces_scoped_counted(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> (Vec<SpaceId>, usize) {
+        if matches!(filter, DomainMapFilter::All) && scope == TelemetryScope::PublicOnly {
+            let out = self.public_dfs_order.to_vec();
+            let visited = out.len();
+            return (out, visited);
+        }
         let raw = match filter {
             DomainMapFilter::All => self.dfs_order.to_vec(),
             DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
             DomainMapFilter::BoundedSubtree { root, max_depth } => {
                 let Some(root_node) = self.node(root) else {
-                    return Vec::new();
+                    return (Vec::new(), 0);
                 };
                 let max_abs_depth = root_node.depth.saturating_add(max_depth);
                 let mut out = Vec::new();
@@ -934,7 +974,8 @@ impl TopologyAtlas {
                 out
             }
         };
-        match scope {
+        let visited = raw.len();
+        let filtered = match scope {
             TelemetryScope::LocalInclusive => raw,
             TelemetryScope::PublicOnly => raw
                 .into_iter()
@@ -948,7 +989,8 @@ impl TopologyAtlas {
                     })
                 })
                 .collect(),
-        }
+        };
+        (filtered, visited)
     }
 
     /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter`,
@@ -1024,6 +1066,7 @@ impl TopologyAtlas {
             + std::mem::size_of_val(self.cross_links.as_ref())
             + std::mem::size_of_val(self.subtree_ranges.as_ref())
             + std::mem::size_of_val(self.dfs_order.as_ref())
+            + std::mem::size_of_val(self.public_dfs_order.as_ref())
             + std::mem::size_of_val(self.names.as_ref())
             + std::mem::size_of_val(self.locators.as_ref())
             + self.topology_storage_bytes();

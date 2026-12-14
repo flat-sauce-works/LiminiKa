@@ -1344,4 +1344,109 @@ space hub_with_view {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp_pos);
     }
+
+    #[test]
+    fn public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items() {
+        use liminika_liminal::{
+            POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY,
+            RESTRICT_NO_EGRESS,
+        };
+        use liminika_llm::confinement::{BoundaryTextItem, PackScope};
+        use liminika_llm::packer::{
+            BudgetHint, PackCandidate, PackPriority, pack_for_scope, pack_public_context,
+        };
+        use liminika_llm::sketcher::{
+            CalibratedSketchIndex, SketchAnchorRole, SketchCalibrationConfig,
+        };
+
+        let mut idx_0 = CalibratedSketchIndex::new(SketchCalibrationConfig::default());
+        let mut idx_256 = CalibratedSketchIndex::new(SketchCalibrationConfig::default());
+
+        let pub_anchors = [
+            (
+                1u32,
+                SketchAnchorRole::Fact,
+                "Alpha telemetry headroom is 128",
+            ),
+            (2u32, SketchAnchorRole::Fact, "Beta latency ceiling is 4096"),
+            (
+                3u32,
+                SketchAnchorRole::Guard,
+                "Gamma guard forbids unverified egress",
+            ),
+        ];
+        for (id, role, text) in pub_anchors {
+            let item = BoundaryTextItem::public(text);
+            assert!(idx_0.register_boundary_anchor(id, role, &item));
+            assert!(idx_256.register_boundary_anchor(id, role, &item));
+        }
+        for i in 0..256u32 {
+            let secret_item = BoundaryTextItem::confined(format!(
+                "LOCAL_VAULT_SECRET_{i}_ALPHA_BETA_GAMMA_CANARY"
+            ));
+            assert!(!idx_256.register_boundary_anchor(
+                1000 + i,
+                SketchAnchorRole::Fact,
+                &secret_item,
+            ));
+        }
+        assert_eq!(idx_0.anchor_count(), 3);
+        assert_eq!(idx_256.anchor_count(), 3);
+
+        idx_0.calibrate_default();
+        idx_256.calibrate_default();
+        let q0 = idx_0.query_str("Alpha telemetry headroom");
+        let q256 = idx_256.query_str("Alpha telemetry headroom");
+        assert_eq!(q0, q256);
+
+        let cands_0: Vec<PackCandidate> = pub_anchors
+            .iter()
+            .map(|&(id, _, text)| PackCandidate::public(id, text, 0.9, PackPriority::GroundedFact))
+            .collect();
+        let mut cands_256 = cands_0.clone();
+        for i in 0..256u32 {
+            cands_256.push(PackCandidate {
+                id: 1000 + i,
+                item: BoundaryTextItem::confined(format!("SECRET_CANARY_PAYLOAD_{i}")),
+                score: 0.99,
+                priority: PackPriority::GuardRequired,
+                policy_tag: PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+                restrict_mask: RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+                local_only: true,
+            });
+        }
+        let hint = BudgetHint {
+            max_bytes: 512,
+            max_chars: 512,
+            max_tokens: 128,
+            headroom_q7: 128,
+            guard_priority: true,
+            min_guard_bytes: 64,
+            minimal_context: false,
+        };
+        let mut counter_calls_0 = 0usize;
+        let out_0 = pack_public_context(&cands_0, &hint, "\n", |s| {
+            counter_calls_0 += 1;
+            s.split_whitespace().count()
+        });
+        let mut counter_calls_256 = 0usize;
+        let out_256 = pack_public_context(&cands_256, &hint, "\n", |s| {
+            counter_calls_256 += 1;
+            s.split_whitespace().count()
+        });
+        assert!(
+            counter_calls_0 > 0,
+            "Hit-Count Guard: token counter must fire"
+        );
+        assert_eq!(counter_calls_0, counter_calls_256);
+        assert_eq!(out_0, out_256);
+
+        // Positive control: LocalInclusive packing evaluates confined candidates and calls counter more.
+        let mut counter_calls_local = 0usize;
+        let _ = pack_for_scope(PackScope::LocalInclusive, &cands_256, &hint, "\n", |s| {
+            counter_calls_local += 1;
+            s.split_whitespace().count()
+        });
+        assert!(counter_calls_local > counter_calls_0);
+    }
 }

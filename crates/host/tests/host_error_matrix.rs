@@ -372,4 +372,17 @@ fn atlas_pager_and_runtime_fire_all_boundary_error_variants() {
         tl_rt.with_broker_policy(bad_broker),
         Err(DomainRuntimeError::InvalidBrokerPolicy)
     ));
+
+    // Cover SlotHookErrorKind::ResourceExhausted display and matching.
+    let exhausted = liminika_host::SlotHookError::new(
+        liminika_host::SlotHookErrorKind::ResourceExhausted,
+        SpaceId(0),
+        liminika_host::ExecutorSlotId(7),
+        "slot pool exhausted",
+    );
+    assert!(matches!(
+        exhausted.kind,
+        liminika_host::SlotHookErrorKind::ResourceExhausted
+    ));
+    assert!(exhausted.to_string().contains("exhausted"));
 }

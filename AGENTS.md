@@ -15,7 +15,7 @@ Maps: [`ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) | [`VERIF
 - `spec` (`Lv.3`): `std`, `0 unsafe`/`float`/`fs`/`net`/deps, WASM — `.lmnk` parser, validator, `detach_local`, renderer.
 - `host` (`Lv.3`): `std`, `0 unsafe`/`fs`/`net`/`ext`, WASM — `DomainRuntime`, `DomainWholeView`, `TopologyAtlas`, `PageManager`, `ObserverIndex` (`deviation_window_bits`), `MapTelemetryIndex` (`BoundaryStrain`), `OverlayPool` (`EphemeralOverlay`), `ResourceBroker`, `whole_view_dst`.
 - `store` (`Lv.3`): `std`, `0 unsafe`/`net`, sole 5 crypto crates (`blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`), path guard, `.lmnkl` v2, `.lmnkp`.
-- `cli` (`Lv.3`): `std`, `0 unsafe`/direct ext/`0 LLM` (`check`/`pack`/`verify`/`inspect`/`keygen`).
+- `cli` (`Lv.3`): `std`, `0 unsafe`/direct ext/`0 LLM` (`check`/`pack`/`verify [--simulate]`/`inspect`/`keygen`/`init`).
 - `ffi` (`Lv.3`): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — 13-fn `0x0000_0900` C-ABI over `Lv.0..=Lv.2`.
 
 ### Adapters, Bridges, Tooling & Isolated Workspaces

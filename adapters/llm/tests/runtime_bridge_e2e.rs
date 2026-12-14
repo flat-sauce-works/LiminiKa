@@ -1287,9 +1287,8 @@ fn cache_errors_avoid_dummy_ids_and_lmnkc_writes_are_atomic_and_reject_symlinks(
         matches!(
             shared_err,
             RuntimeBridgeError::SharedPrebake {
-                ref cache_rel_path,
                 error: PrebakeError::NonFinite,
-            } if cache_rel_path == "models/bad.lmnkc"
+            }
         ),
         "unexpected shared encode error: {shared_err:?}"
     );
@@ -3694,4 +3693,109 @@ fn sidecar_turn_runs_without_lmnkc_with_parity_taint_and_non_interference() {
 
     let _ = fs::remove_dir_all(&tmp_paged);
     let _ = fs::remove_dir_all(&tmp_unpaged);
+}
+
+#[test]
+fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
+    let seq = BRIDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "liminika_rb_err_matrix_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create temp dir");
+    let cache_dir = tmp.join("cache");
+    let geom = RopeGeometry {
+        layout: RopeLayout::HalfSplit,
+        head_dim: 8,
+        rotary_dim: 8,
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        num_layers: 2,
+    };
+    let fp = PrebakeFingerprint::new(0x1111, &["alpha"], geom);
+    let mut cache = LlmSlotCache::new(&cache_dir, fp, SlotMatchConfig::default(), 4);
+
+    // 1. RuntimeBridgeError::InvalidCacheExtension
+    let bad_ext = cache
+        .register_slot(ExecutorSlotId(1), "slot_one.txt")
+        .expect_err("non-.lmnkc extension must fail closed");
+    assert!(matches!(bad_ext, RuntimeBridgeError::InvalidCacheExtension));
+
+    // 2. RuntimeBridgeError::Io (loading non-existent .lmnkc file)
+    cache
+        .register_slot(ExecutorSlotId(2), "missing_slot.lmnkc")
+        .expect("register valid .lmnkc path");
+    let io_err = cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(2))
+        .expect_err("missing .lmnkc file must return sanitized Io error");
+    assert!(matches!(io_err, RuntimeBridgeError::Io { .. }));
+    assert!(!io_err.to_string().contains("missing_slot.lmnkc"));
+
+    // 3. RuntimeBridgeError::DomainRuntime (stepping unknown space id)
+    let origin = WallClockSec::new(1_770_000_000);
+    let bp = AtlasBlueprint {
+        spaces: vec![SpaceBlueprint {
+            name: "root".to_string(),
+            parent: None,
+            parent_port: 0,
+            role_flags: PORT_ROLE_ANCHOR,
+            temporal_kind: TemporalKind::Temporal,
+            is_local_only: false,
+            locality_sig_hint: space_sig(0),
+            domain_tag: 0,
+            topology: build_leaf_topology(),
+            bound_specs: default_host_bounds(),
+            residual: default_host_residual(),
+            page_locator: PageLocator {
+                blueprint_rel: "root.lmnk".to_string(),
+                state_rel: None,
+            },
+            executor_slot: None,
+            absence_mode: None,
+        }],
+        cross_links: Vec::new(),
+    };
+    let mut rt = PagedLlmRuntime::new_sidecar(
+        DomainRuntime::new(
+            &bp,
+            Box::new(NoopStateStore),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .unwrap(),
+    );
+    let dr_err = rt
+        .process_sidecar_turn(
+            SpaceId(99),
+            &SidecarTurnInput {
+                prompt_text: "hello".to_string(),
+                explicit_locality_sig: None,
+                anchor_sig: None,
+                input_lacuna: liminika_liminal::Lacuna::Interior,
+                coherence_excess_q7: 0,
+                novelty_excess_q7: 0,
+                guard_excess_q7: 0,
+                reads_secret: false,
+                requests_egress: false,
+                vram_load_q15: 0,
+                latency_load_q15: 0,
+                external_fault: false,
+            },
+            origin,
+        )
+        .expect_err("unknown space must map to DomainRuntime");
+    assert!(matches!(dr_err, RuntimeBridgeError::DomainRuntime(_)));
+
+    // 4. RuntimeBridgeError::SlotConstructionFailed (sanitized formatting)
+    let scf = RuntimeBridgeError::SlotConstructionFailed(ExecutorSlotId(9));
+    assert!(matches!(
+        scf,
+        RuntimeBridgeError::SlotConstructionFailed(ExecutorSlotId(9))
+    ));
+    assert!(scf.to_string().contains("9"));
+
+    let _ = fs::remove_dir_all(&tmp);
 }

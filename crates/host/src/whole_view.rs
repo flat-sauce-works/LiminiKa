@@ -287,15 +287,14 @@ impl<'a> DomainWholeView<'a> {
         }
     }
 
-    /// Returns the count of spaces visible under [`Self::scope`] (never leaks confined space
-    /// counts under [`TelemetryScope::PublicOnly`]).
+    /// Returns the count of spaces visible under [`Self::scope`] in `O(1)` (reads strictly from
+    /// the precomputed public space index under [`TelemetryScope::PublicOnly`], performing zero
+    /// touches of `local_only` or secret-tainted spaces).
     #[must_use]
     pub fn visible_space_count(&self) -> usize {
         match self.scope {
             TelemetryScope::LocalInclusive => self.pager.atlas().len(),
-            TelemetryScope::PublicOnly => (0..self.pager.atlas().len())
-                .filter(|&i| self.is_space_visible(SpaceId(i as u32)))
-                .count(),
+            TelemetryScope::PublicOnly => self.pager.atlas().public_spaces().len(),
         }
     }
 
@@ -303,6 +302,23 @@ impl<'a> DomainWholeView<'a> {
     #[must_use]
     pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
         self.pager.atlas().filter_spaces_scoped(filter, self.scope)
+    }
+
+    /// Selects space identifiers matching `filter` strictly within [`Self::scope`] together with
+    /// the exact deterministic count of atlas nodes scanned during selection.
+    #[must_use]
+    pub fn filter_spaces_with_scan_count(&self, filter: DomainMapFilter) -> (Vec<SpaceId>, usize) {
+        self.pager
+            .atlas()
+            .filter_spaces_scoped_counted(filter, self.scope)
+    }
+
+    /// Returns the cumulative deterministic internal scan iteration counter of [`Self::scope`]'s
+    /// isolated telemetry plane (`PublicOnly` never scans `local_only` slots).
+    #[inline(always)]
+    #[must_use]
+    pub const fn telemetry_scan_iterations(&self) -> u64 {
+        self.telemetry_index.plane_scan_iterations(self.scope)
     }
 
     /// Borrows the registered name of `id` when visible in [`Self::scope`] (`None` for confined

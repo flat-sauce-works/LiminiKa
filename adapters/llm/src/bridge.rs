@@ -9,7 +9,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
 
 use liminika_core::{
     BoundBank, BoundSummary, PendingMap, PendingMatch, ScaledVector64, TraceBank, TraceDeposit,
@@ -328,9 +327,11 @@ pub struct LlmTurnOutcome {
     pub trace_peak_q7: u8,
     /// Active unresolved `Predicted` hypothesis count inside `PendingMap` after this turn.
     pub horizon_len: usize,
-    /// Elapsed wall-clock time for the `Lv.1 + Lv.2` kernel arbitration path in nanoseconds.
+    /// Reserved diagnostic duration member (`0` in deterministic adapter mode; callers measure
+    /// wall-clock latency externally if needed).
     pub kernel_ns: u64,
-    /// Elapsed wall-clock time for `Lv.3` residualization, SimHash, and candidate retrieval.
+    /// Reserved diagnostic duration member (`0` in deterministic adapter mode; callers measure
+    /// wall-clock latency externally if needed).
     pub retrieval_ns: u64,
     /// Identifier of the memory selected as the best verified candidate, if any.
     pub matched_memory_id: Option<u32>,
@@ -568,7 +569,6 @@ impl LlmKernelBridge {
     #[must_use]
     pub fn process_turn(&mut self, input: &LlmTurnInput) -> LlmTurnOutcome {
         // 1. Lv.3 retrieval: residualize, encode `locality_sig`, derive baseline statistics.
-        let t_retrieval = Instant::now();
         let (residual, residual_ratio) = self.artifact.base_prior.residualize(&input.pooled_q);
         let usable = residual_ratio > 1e-6 && residual.len() == input.pooled_q.len();
         let locality_sig = if usable {
@@ -607,7 +607,7 @@ impl LlmKernelBridge {
             }
         }
         let memory_cosine = best.map_or(0.0, |(_, _, _, c)| c);
-        let retrieval_ns = t_retrieval.elapsed().as_nanos() as u64;
+        let retrieval_ns = 0u64;
 
         // 2. Parameter-free baseline subtraction via calibrated OOD null envelope.
         let coh_z = self.artifact.envelope.coherence_excess_z(memory_cosine);
@@ -624,9 +624,7 @@ impl LlmKernelBridge {
             Lacuna::Interior
         };
 
-        // 3. Timed `Lv.1 + Lv.2` pure-integer boundary arbitration path.
-        let t0 = Instant::now();
-
+        // 3. Deterministic `Lv.1 + Lv.2` pure-integer boundary arbitration path.
         let bound_summary = self.bound_bank.observe_all(
             &[input.vram_load_q15, input.latency_load_q15],
             &[input.external_fault, input.external_fault],
@@ -958,7 +956,7 @@ impl LlmKernelBridge {
             }
         }
 
-        let kernel_ns = t0.elapsed().as_nanos() as u64;
+        let kernel_ns = 0u64;
 
         // 4. Maintain lightweight `ShortTextMemory` outside the timed `Lv.1+Lv.2` hot path.
         let recalled_memory = if action_clearance_granted && !egress_blocked {

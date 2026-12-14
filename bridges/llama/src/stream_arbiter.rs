@@ -3,6 +3,9 @@
 
 //! Model-agnostic 3-stage closed-loop stream arbiter (`0 std::net`, `0 unsafe`, `0` ext deps).
 //!
+//! Single-stream closed-loop arbiter deciding continuation, early abort, and guard-priority
+//! repacking for one active generation stream (not a multi-request hardware bus arbiter).
+//!
 //! Strictly enforces the three-role ontology (`Realization -> Interpretation -> Abstraction ->
 //! Interpretation -> Realization`):
 //! 1. **Upward interpretation ([`UpwardInterpreter`])**: streams each [`crate::json_stream::TokenEvent`]

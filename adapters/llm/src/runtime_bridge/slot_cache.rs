@@ -626,7 +626,7 @@ impl LlmSlotCache {
         validate_archive_relative_path(&rel)?;
         let expected_ext = format!(".{EXT_CACHE}");
         if !rel.to_ascii_lowercase().ends_with(&expected_ext) {
-            return Err(RuntimeBridgeError::InvalidCacheExtension(rel));
+            return Err(RuntimeBridgeError::InvalidCacheExtension);
         }
         self.slot_paths.insert(slot, rel);
         Ok(())
@@ -661,28 +661,25 @@ impl LlmSlotCache {
         validate_archive_relative_path(cache_rel_path)?;
         let expected_ext = format!(".{EXT_CACHE}");
         if !cache_rel_path.to_ascii_lowercase().ends_with(&expected_ext) {
-            return Err(RuntimeBridgeError::InvalidCacheExtension(
-                cache_rel_path.to_string(),
-            ));
+            return Err(RuntimeBridgeError::InvalidCacheExtension);
         }
-        fs::create_dir_all(&self.cache_root).map_err(|e| {
-            RuntimeBridgeError::Io(format!("create cache root failed ({:?})", e.kind()))
+        fs::create_dir_all(&self.cache_root).map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot: None,
         })?;
         let target = validate_confined_relative_path(&self.cache_root, cache_rel_path)?;
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|e| {
-                RuntimeBridgeError::Io(format!("create cache dir failed ({:?})", e.kind()))
+            fs::create_dir_all(parent).map_err(|e| RuntimeBridgeError::Io {
+                kind: e.kind(),
+                slot: None,
             })?;
         }
         let encoded = artifact
             .encode()
-            .map_err(|error| RuntimeBridgeError::SharedPrebake {
-                cache_rel_path: cache_rel_path.to_string(),
-                error,
-            })?;
-        write_cache_file_atomic(&target, &encoded)?;
+            .map_err(|error| RuntimeBridgeError::SharedPrebake { error })?;
+        write_cache_file_atomic(&target, &encoded, None)?;
         Ok(target)
     }
 
@@ -702,21 +699,23 @@ impl LlmSlotCache {
                 space: None,
                 slot: Some(slot),
             })?;
-        fs::create_dir_all(&self.cache_root).map_err(|e| {
-            RuntimeBridgeError::Io(format!("create cache root failed ({:?})", e.kind()))
+        fs::create_dir_all(&self.cache_root).map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot: Some(slot),
         })?;
         let target = validate_confined_relative_path(&self.cache_root, rel)?;
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|e| {
-                RuntimeBridgeError::Io(format!("create cache dir failed ({:?})", e.kind()))
+            fs::create_dir_all(parent).map_err(|e| RuntimeBridgeError::Io {
+                kind: e.kind(),
+                slot: Some(slot),
             })?;
         }
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::Prebake { slot, error })?;
-        write_cache_file_atomic(&target, &encoded)?;
+        write_cache_file_atomic(&target, &encoded, Some(slot))?;
         Ok(target)
     }
 
@@ -823,20 +822,22 @@ impl LlmSlotCache {
                 })?;
 
         let disk_path = validate_confined_relative_path(&self.cache_root, &rel)?;
-        let file = File::open(&disk_path).map_err(|e| {
-            RuntimeBridgeError::Io(format!("open slot {} failed ({:?})", slot.0, e.kind()))
+        let file = File::open(&disk_path).map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot: Some(slot),
         })?;
         let mut raw = Vec::new();
         file.take((MAX_LMNKC_BYTES as u64) + 1)
             .read_to_end(&mut raw)
-            .map_err(|e| {
-                RuntimeBridgeError::Io(format!("read slot {} failed ({:?})", slot.0, e.kind()))
+            .map_err(|e| RuntimeBridgeError::Io {
+                kind: e.kind(),
+                slot: Some(slot),
             })?;
         if raw.len() > MAX_LMNKC_BYTES {
-            return Err(RuntimeBridgeError::Io(format!(
-                "cache for slot {} exceeds {MAX_LMNKC_BYTES} B limit",
-                slot.0
-            )));
+            return Err(RuntimeBridgeError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+                slot: Some(slot),
+            });
         }
 
         let payload_crc32 = compute_crc32_ieee(&raw);
@@ -1066,7 +1067,11 @@ fn next_temp_cache_path(parent_dir: &Path, target: &Path) -> PathBuf {
     parent_dir.join(file_name)
 }
 
-fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBridgeError> {
+fn write_cache_file_atomic(
+    target: &Path,
+    bytes: &[u8],
+    slot: Option<ExecutorSlotId>,
+) -> Result<(), RuntimeBridgeError> {
     const MAX_CREATE_ATTEMPTS: usize = 16;
 
     let label = target
@@ -1080,8 +1085,9 @@ fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBri
         _ => Path::new("."),
     };
     if parent_dir != Path::new(".") {
-        fs::create_dir_all(parent_dir).map_err(|e| {
-            RuntimeBridgeError::Io(format!("create cache dir failed ({:?})", e.kind()))
+        fs::create_dir_all(parent_dir).map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot,
         })?;
     }
 
@@ -1099,30 +1105,35 @@ fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBri
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(RuntimeBridgeError::Io(format!(
-                    "create temp cache failed ({:?})",
-                    e.kind()
-                )));
+                return Err(RuntimeBridgeError::Io {
+                    kind: e.kind(),
+                    slot,
+                });
             }
         }
     }
-    let (tmp_path, file) = created.ok_or_else(|| {
-        RuntimeBridgeError::Io("failed to allocate unique temp cache file".to_string())
+    let (tmp_path, file) = created.ok_or(RuntimeBridgeError::Io {
+        kind: std::io::ErrorKind::AlreadyExists,
+        slot,
     })?;
     let mut guard = TempCacheFileGuard::new(tmp_path.clone());
     {
         let mut file = file;
-        file.write_all(bytes).map_err(|e| {
-            RuntimeBridgeError::Io(format!("write temp cache failed ({:?})", e.kind()))
+        file.write_all(bytes).map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot,
         })?;
-        file.sync_all().map_err(|e| {
-            RuntimeBridgeError::Io(format!("sync temp cache failed ({:?})", e.kind()))
+        file.sync_all().map_err(|e| RuntimeBridgeError::Io {
+            kind: e.kind(),
+            slot,
         })?;
     }
 
     reject_symlink_or_reparse_at(target, label)?;
-    rename_cache_with_retry(&tmp_path, target)
-        .map_err(|e| RuntimeBridgeError::Io(format!("rename cache failed ({:?})", e.kind())))?;
+    rename_cache_with_retry(&tmp_path, target).map_err(|e| RuntimeBridgeError::Io {
+        kind: e.kind(),
+        slot,
+    })?;
     guard.disarm();
     Ok(())
 }

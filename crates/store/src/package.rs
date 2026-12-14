@@ -17,17 +17,13 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::{
     CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
     CONTAINER_SIGNATURE_BYTES, ContainerError, ContainerHeader, ContainerView, MAX_CONTAINER_BYTES,
-    SectionInput, compute_crc32_ieee,
+    SectionInput,
 };
 use liminika_host::{
     AtlasBlueprint, EXT_BLUEPRINT, EXT_LOCAL_STATE, EXT_PACKAGE, HOST_BOUND_AXES, TopologyAtlas,
@@ -36,6 +32,9 @@ use liminika_host::{
 use liminika_kernel::{PhysicalBoundSpec, ResidualPolicy};
 use liminika_spec::{SpecDocument, SpecHash, parse_and_validate_lmnk};
 
+use crate::fs_io::{
+    FsIoError, read_bounded_file, read_confined_bounded_file, write_atomic_package_file,
+};
 use crate::integrity::{
     ARCHIVE_ENTRY_BLAKE3, ARCHIVE_ENTRY_SHA256, ARCHIVE_ENTRY_SIGNATURE, HashAlgorithm,
     IntegrityError, IntegrityPolicy, IntegrityReport, SigningKeyPair,
@@ -43,12 +42,13 @@ use crate::integrity::{
     seal_container_sections_with_hash, verify_archive_entries_integrity,
     verify_container_integrity,
 };
-use crate::path_guard::{
-    PathGuardError, reject_symlink_or_reparse_at, validate_archive_relative_path,
-    validate_confined_relative_path, validate_local_output_path,
-};
+use crate::path_guard::{PathGuardError, validate_archive_relative_path};
 use crate::spec_bridge::{
     SpecCompileError, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+};
+use crate::zip_codec::{
+    PKZIP_CD_FIXED_BYTES, PKZIP_EOCD_FIXED_BYTES, PKZIP_LFH_FIXED_BYTES, PendingEntry,
+    build_zip_from_slices, parse_and_validate_zip_bytes,
 };
 
 /// Hard upper byte limit (`MAX_CONTAINER_BYTES = 64 MiB`) enforced for any `.lmnkp` package.
@@ -75,18 +75,6 @@ pub const SECTION_KIND_IMMUTABLE_ASSET: u16 = 0x0110;
 
 /// Relative directory prefix for sealed immutable resource containers inside `.lmnkp`.
 pub(crate) const LMNKP_RESOURCE_PREFIX: &str = "resources/";
-
-const PKZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4B50;
-const PKZIP_CENTRAL_HEADER_SIG: u32 = 0x0201_4B50;
-const PKZIP_EOCD_SIG: u32 = 0x0605_4B50;
-const PKZIP_VERSION_NEEDED: u16 = 20;
-const PKZIP_VERSION_MADE_BY: u16 = 20;
-const PKZIP_METHOD_STORE: u16 = 0;
-const PKZIP_FLAG_UTF8: u16 = 0x0800;
-const PKZIP_LFH_FIXED_BYTES: usize = 30;
-const PKZIP_CD_FIXED_BYTES: usize = 46;
-const PKZIP_EOCD_FIXED_BYTES: usize = 22;
-const PKZIP_ZIP64_EXTRA_ID: u16 = 0x0001;
 
 /// Structured fail-closed errors returned when building, loading, or verifying `.lmnkp` packages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +181,7 @@ impl From<PathGuardError> for LmnkPackageError {
 }
 
 /// Validates a `.lmnkp` entry name using the shared OS-independent `path_guard`.
-fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
+pub(crate) fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
     if name.len() > LMNKP_MAX_NAME_BYTES {
         return Err(LmnkPackageError::LimitExceeded(format!(
             "entry name length {} exceeds {}",
@@ -215,7 +203,10 @@ fn validate_package_entry_name(name: &str) -> Result<(), LmnkPackageError> {
 ///    filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
 /// 3. Source-spec check: validates every `.lmnk` entry fail-closed against non-UTF-8, syntax errors,
 ///    `local_only` / `.lmnkl` state bindings, and `RESTRICT_EPHEMERAL`.
-fn validate_portable_package_entry(name: &str, payload: &[u8]) -> Result<(), LmnkPackageError> {
+pub(crate) fn validate_portable_package_entry(
+    name: &str,
+    payload: &[u8],
+) -> Result<(), LmnkPackageError> {
     let lower = name.to_ascii_lowercase();
     let forbidden_local_ext = format!(".{EXT_LOCAL_STATE}");
     if lower.ends_with(&forbidden_local_ext) {
@@ -329,13 +320,6 @@ fn escape_json_str(input: &str) -> String {
         }
     }
     out
-}
-
-#[derive(Debug, Clone)]
-struct PendingEntry {
-    name: String,
-    payload: Vec<u8>,
-    align_64: bool,
 }
 
 /// Deterministic PKZIP-2.0 Store-only (Method 0) `.lmnkp` package builder with 64B alignment and
@@ -466,7 +450,7 @@ impl LmnkPackageBuilder {
     /// # Errors
     /// Returns [`LmnkPackageError`] on size/alignment overflow.
     pub fn build(&self) -> Result<Vec<u8>, LmnkPackageError> {
-        self.build_from_slices(&self.entries, &[])
+        build_zip_from_slices(&self.entries, &[])
     }
 
     /// Builds a cryptographically sealed `.lmnkp` byte buffer with either `integrity.sha256` or
@@ -518,172 +502,7 @@ impl LmnkPackageBuilder {
                 align_64: false,
             });
         }
-        self.build_from_slices(&self.entries, &extra)
-    }
-
-    fn build_from_slices(
-        &self,
-        primary: &[PendingEntry],
-        extra: &[PendingEntry],
-    ) -> Result<Vec<u8>, LmnkPackageError> {
-        struct BuiltRecord<'a> {
-            name: &'a str,
-            flags: u16,
-            crc32: u32,
-            size_u32: u32,
-            lfh_offset: u32,
-        }
-
-        let mut out = Vec::new();
-        let mut records = Vec::with_capacity(primary.len() + extra.len());
-
-        for entry in primary.iter().chain(extra.iter()) {
-            let lfh_offset = out.len();
-            let lfh_offset_u32 = u32::try_from(lfh_offset).map_err(|_| {
-                LmnkPackageError::LimitExceeded("LFH offset exceeds u32".to_string())
-            })?;
-            let name_bytes = entry.name.as_bytes();
-            let name_len_u16 = u16::try_from(name_bytes.len()).map_err(|_| {
-                LmnkPackageError::LimitExceeded("entry name exceeds u16".to_string())
-            })?;
-            let size_u32 = u32::try_from(entry.payload.len()).map_err(|_| {
-                LmnkPackageError::LimitExceeded("entry payload exceeds u32".to_string())
-            })?;
-            let crc32 = compute_crc32_ieee(&entry.payload);
-            let flags = PKZIP_FLAG_UTF8;
-
-            let lfh_base_end = lfh_offset
-                .checked_add(PKZIP_LFH_FIXED_BYTES)
-                .and_then(|v| v.checked_add(name_bytes.len()))
-                .ok_or_else(|| LmnkPackageError::LimitExceeded("LFH size overflow".to_string()))?;
-
-            let extra_total = if entry.align_64 {
-                let rem = lfh_base_end & 63;
-                if rem == 0 {
-                    0usize
-                } else {
-                    let needed = 64 - rem;
-                    if needed < 4 { needed + 64 } else { needed }
-                }
-            } else {
-                0usize
-            };
-
-            let extra_len_u16 = u16::try_from(extra_total).map_err(|_| {
-                LmnkPackageError::AlignmentViolation("extra header length exceeds u16".to_string())
-            })?;
-
-            let projected_end = lfh_base_end
-                .checked_add(extra_total)
-                .and_then(|v| v.checked_add(entry.payload.len()))
-                .ok_or_else(|| {
-                    LmnkPackageError::LimitExceeded("archive size overflow".to_string())
-                })?;
-            if projected_end > LMNKP_MAX_PACKAGE_BYTES {
-                return Err(LmnkPackageError::LimitExceeded(format!(
-                    "package payload length {projected_end} exceeds {LMNKP_MAX_PACKAGE_BYTES}"
-                )));
-            }
-
-            // Local File Header (30 bytes)
-            out.extend_from_slice(&PKZIP_LOCAL_HEADER_SIG.to_le_bytes());
-            out.extend_from_slice(&PKZIP_VERSION_NEEDED.to_le_bytes());
-            out.extend_from_slice(&flags.to_le_bytes());
-            out.extend_from_slice(&PKZIP_METHOD_STORE.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&crc32.to_le_bytes());
-            out.extend_from_slice(&size_u32.to_le_bytes());
-            out.extend_from_slice(&size_u32.to_le_bytes());
-            out.extend_from_slice(&name_len_u16.to_le_bytes());
-            out.extend_from_slice(&extra_len_u16.to_le_bytes());
-            out.extend_from_slice(name_bytes);
-
-            if extra_total > 0 {
-                let data_size = extra_total.checked_sub(4).ok_or_else(|| {
-                    LmnkPackageError::AlignmentViolation(
-                        "extra_total unexpectedly < 4 for 64B alignment".to_string(),
-                    )
-                })?;
-                let data_size_u16 = u16::try_from(data_size).map_err(|_| {
-                    LmnkPackageError::AlignmentViolation("extra data_size exceeds u16".to_string())
-                })?;
-                out.extend_from_slice(&LMNKP_ALIGN_EXTRA_HEADER_ID.to_le_bytes());
-                out.extend_from_slice(&data_size_u16.to_le_bytes());
-                out.resize(out.len() + data_size, 0);
-            }
-
-            let data_offset = out.len();
-            if entry.align_64 && (data_offset & 63) != 0 {
-                return Err(LmnkPackageError::AlignmentViolation(format!(
-                    "internal 64B alignment error for '{}' at offset {data_offset}",
-                    entry.name
-                )));
-            }
-            out.extend_from_slice(&entry.payload);
-
-            records.push(BuiltRecord {
-                name: entry.name.as_str(),
-                flags,
-                crc32,
-                size_u32,
-                lfh_offset: lfh_offset_u32,
-            });
-        }
-
-        let cd_offset = out.len();
-        let cd_offset_u32 = u32::try_from(cd_offset)
-            .map_err(|_| LmnkPackageError::LimitExceeded("CD offset exceeds u32".to_string()))?;
-
-        for rec in &records {
-            let name_bytes = rec.name.as_bytes();
-            let name_len_u16 = u16::try_from(name_bytes.len()).map_err(|_| {
-                LmnkPackageError::LimitExceeded("CD entry name exceeds u16".to_string())
-            })?;
-            out.extend_from_slice(&PKZIP_CENTRAL_HEADER_SIG.to_le_bytes());
-            out.extend_from_slice(&PKZIP_VERSION_MADE_BY.to_le_bytes());
-            out.extend_from_slice(&PKZIP_VERSION_NEEDED.to_le_bytes());
-            out.extend_from_slice(&rec.flags.to_le_bytes());
-            out.extend_from_slice(&PKZIP_METHOD_STORE.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&rec.crc32.to_le_bytes());
-            out.extend_from_slice(&rec.size_u32.to_le_bytes());
-            out.extend_from_slice(&rec.size_u32.to_le_bytes());
-            out.extend_from_slice(&name_len_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u16.to_le_bytes());
-            out.extend_from_slice(&0_u32.to_le_bytes());
-            out.extend_from_slice(&rec.lfh_offset.to_le_bytes());
-            out.extend_from_slice(name_bytes);
-        }
-
-        let cd_size = out.len() - cd_offset;
-        let cd_size_u32 = u32::try_from(cd_size)
-            .map_err(|_| LmnkPackageError::LimitExceeded("CD size exceeds u32".to_string()))?;
-        let count_u16 = u16::try_from(records.len())
-            .map_err(|_| LmnkPackageError::LimitExceeded("entry count exceeds u16".to_string()))?;
-
-        // End of Central Directory (22 bytes, comment length = 0)
-        out.extend_from_slice(&PKZIP_EOCD_SIG.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-        out.extend_from_slice(&count_u16.to_le_bytes());
-        out.extend_from_slice(&count_u16.to_le_bytes());
-        out.extend_from_slice(&cd_size_u32.to_le_bytes());
-        out.extend_from_slice(&cd_offset_u32.to_le_bytes());
-        out.extend_from_slice(&0_u16.to_le_bytes());
-
-        if out.len() > LMNKP_MAX_PACKAGE_BYTES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "built package length {} exceeds {LMNKP_MAX_PACKAGE_BYTES}",
-                out.len()
-            )));
-        }
-
-        Ok(out)
+        build_zip_from_slices(&self.entries, &extra)
     }
 }
 
@@ -715,18 +534,15 @@ impl LmnkPackageOwned {
     /// Returns [`LmnkPackageError`] on path guard rejection, I/O error, size overflow, framing
     /// corruption, or local/ephemeral contamination.
     pub fn load_from_path(path: &Path) -> Result<Self, LmnkPackageError> {
-        validate_local_output_path(path)?;
-        let file = File::open(path).map_err(|e| LmnkPackageError::Io(e.to_string()))?;
-        let mut buf = Vec::new();
-        file.take((LMNKP_MAX_PACKAGE_BYTES as u64) + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| LmnkPackageError::Io(e.to_string()))?;
-        if buf.len() > LMNKP_MAX_PACKAGE_BYTES {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "file '{}' exceeds maximum package ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
-                path.display()
-            )));
-        }
+        let buf =
+            read_bounded_file(path, LMNKP_MAX_PACKAGE_BYTES as u64).map_err(|err| match err {
+                FsIoError::PathGuard(pg) => LmnkPackageError::from(pg),
+                FsIoError::LimitExceeded => LmnkPackageError::LimitExceeded(format!(
+                    "file '{}' exceeds maximum package ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)",
+                    path.display()
+                )),
+                FsIoError::Rng(msg) | FsIoError::Io(msg) => LmnkPackageError::Io(msg),
+            })?;
         Self::from_bytes(buf)
     }
 
@@ -889,6 +705,81 @@ pub fn pack_lmnk_to_lmnkp(
     hash_algo: HashAlgorithm,
     signing_key: Option<&SigningKeyPair>,
 ) -> Result<Vec<u8>, LmnkPackageError> {
+    pack_lmnk_with_loader(
+        spec_src,
+        detach_local,
+        hash_algo,
+        signing_key,
+        |res_name, res_path, remaining_budget| {
+            let root = asset_root.ok_or_else(|| {
+                LmnkPackageError::Io(format!(
+                    "resource '{res_name}' requires asset_root directory to read '{res_path}'"
+                ))
+            })?;
+            match read_confined_bounded_file(root, res_path, remaining_budget as u64) {
+                Ok(Some((_, raw_bytes))) => Ok(raw_bytes),
+                Ok(None) => Err(LmnkPackageError::Io(format!(
+                    "cannot open resource '{res_name}' at '{res_path}': not found"
+                ))),
+                Err(FsIoError::PathGuard(pg)) => Err(LmnkPackageError::from(pg)),
+                Err(FsIoError::LimitExceeded) => Err(LmnkPackageError::LimitExceeded(format!(
+                    "resource '{res_name}' exceeds remaining package byte cap ({remaining_budget} B)"
+                ))),
+                Err(FsIoError::Rng(msg) | FsIoError::Io(msg)) => Err(LmnkPackageError::Io(
+                    format!("cannot read resource '{res_name}' at '{res_path}': {msg}"),
+                )),
+            }
+        },
+    )
+}
+
+/// Pure in-memory `.lmnkp` packer turning a `.lmnk` blueprint + in-memory resource slices
+/// `(resource_path, bytes)` into a sealed, 64B-aligned `.lmnkp` package with zero filesystem I/O.
+///
+/// # Errors
+/// Returns [`LmnkPackageError`] on `.lmnk` spec or Atlas error, local/ephemeral contamination,
+/// missing or mismatched resource digest, or size/alignment error.
+pub fn pack_lmnk_bytes_to_lmnkp(
+    spec_src: &str,
+    resources: &[(&str, &[u8])],
+    detach_local: bool,
+    hash_algo: HashAlgorithm,
+    signing_key: Option<&SigningKeyPair>,
+) -> Result<Vec<u8>, LmnkPackageError> {
+    pack_lmnk_with_loader(
+        spec_src,
+        detach_local,
+        hash_algo,
+        signing_key,
+        |res_name, res_path, remaining_budget| {
+            let Some(&(_, raw)) = resources
+                .iter()
+                .find(|&&(p, _)| p == res_path || p == res_name)
+            else {
+                return Err(LmnkPackageError::Io(format!(
+                    "in-memory resource '{res_name}' ('{res_path}') not supplied"
+                )));
+            };
+            if raw.len() > remaining_budget {
+                return Err(LmnkPackageError::LimitExceeded(format!(
+                    "resource '{res_name}' exceeds remaining package byte cap ({remaining_budget} B)"
+                )));
+            }
+            Ok(raw.to_vec())
+        },
+    )
+}
+
+fn pack_lmnk_with_loader<F>(
+    spec_src: &str,
+    detach_local: bool,
+    hash_algo: HashAlgorithm,
+    signing_key: Option<&SigningKeyPair>,
+    mut load_resource: F,
+) -> Result<Vec<u8>, LmnkPackageError>
+where
+    F: FnMut(&str, &str, usize) -> Result<Vec<u8>, LmnkPackageError>,
+{
     let raw_doc = parse_and_validate_lmnk(spec_src).map_err(SpecCompileError::from)?;
     if raw_doc.has_ephemeral_elements() {
         return Err(LmnkPackageError::EphemeralPersistenceDenied(
@@ -938,31 +829,8 @@ pub fn pack_lmnk_to_lmnkp(
 
     // Absorb and verify every content-addressed immutable resource declared by portable spaces.
     for res in &portable_doc.resources {
-        let root = asset_root.ok_or_else(|| {
-            LmnkPackageError::Io(format!(
-                "resource '{}' requires asset_root directory to read '{}'",
-                res.name, res.path
-            ))
-        })?;
-        let safe_path = validate_confined_relative_path(root, &res.path)?;
-        let file = File::open(&safe_path).map_err(|e| {
-            LmnkPackageError::Io(format!(
-                "cannot open resource '{}' at '{}': {e}",
-                res.name, res.path
-            ))
-        })?;
         let remaining_budget = builder.remaining_payload_budget();
-        let read_cap = (remaining_budget as u64).saturating_add(1);
-        let mut raw_bytes = Vec::new();
-        file.take(read_cap)
-            .read_to_end(&mut raw_bytes)
-            .map_err(|e| LmnkPackageError::Io(e.to_string()))?;
-        if raw_bytes.len() > remaining_budget {
-            return Err(LmnkPackageError::LimitExceeded(format!(
-                "resource '{}' exceeds remaining package byte cap ({remaining_budget} B)",
-                res.name
-            )));
-        }
+        let raw_bytes = load_resource(&res.name, &res.path, remaining_budget)?;
 
         let (res_algo, expected_hex) = match &res.digest {
             SpecHash::Sha256(h) => (HashAlgorithm::Sha256, h.as_str()),
@@ -1076,29 +944,16 @@ pub fn verify_lmnkp(
     Ok(verified)
 }
 
-static LMNKP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempPackageGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempPackageGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempPackageGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
+/// Pure in-memory slice variant of [`verify_lmnkp`] performing zero filesystem I/O.
+///
+/// # Errors
+/// Returns [`LmnkPackageError`] on any framing, validation-gate, integrity, resource, or `.lmnk`
+/// spec failure.
+pub fn verify_lmnkp_bytes(
+    bytes: &[u8],
+    policy: &IntegrityPolicy,
+) -> Result<VerifiedPackage, LmnkPackageError> {
+    verify_lmnkp(bytes.to_vec(), policy)
 }
 
 /// Atomically writes a serialized `.lmnkp` package to `output` with syntax validation,
@@ -1107,406 +962,14 @@ impl Drop for TempPackageGuard {
 /// # Errors
 /// Returns [`LmnkPackageError`] on invalid path syntax, symlink/reparse targets, or I/O failure.
 pub fn write_lmnkp_file_atomic(output: &Path, pkg_bytes: &[u8]) -> Result<(), LmnkPackageError> {
-    validate_local_output_path(output)?;
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let default_label = format!("package.{EXT_PACKAGE}");
-    let label = output
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&default_label);
-    if parent != Path::new(".") {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            LmnkPackageError::Io(format!("cannot create '{}': {e}", parent.display()))
-        })?;
-    }
-    reject_symlink_or_reparse_at(parent, "<parent>")?;
-    reject_symlink_or_reparse_at(output, label)?;
-
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos()) as u64;
-    let mut created = None;
-    for _ in 0..16 {
-        let seq = LMNKP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{label}.{pid}.{nanos:016x}.{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                created = Some((tmp_path, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(LmnkPackageError::Io(format!(
-                    "cannot create temp file for '{}': {e}",
-                    output.display()
-                )));
-            }
-        }
-    }
-    let (tmp_path, mut file) = created.ok_or_else(|| {
-        LmnkPackageError::Io(format!(
-            "failed to allocate unique temp package next to '{}'",
-            output.display()
-        ))
-    })?;
-    let mut guard = TempPackageGuard::new(tmp_path.clone());
-    file.write_all(pkg_bytes)
-        .map_err(|e| LmnkPackageError::Io(format!("cannot write '{}': {e}", tmp_path.display())))?;
-    file.sync_all()
-        .map_err(|e| LmnkPackageError::Io(format!("cannot sync '{}': {e}", tmp_path.display())))?;
-    drop(file);
-
-    reject_symlink_or_reparse_at(output, label)?;
-    crate::state_io::rename_with_retry(&tmp_path, output)
-        .map_err(|e| LmnkPackageError::Io(format!("cannot rename '{}': {e}", output.display())))?;
-    guard.disarm();
-    Ok(())
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, LmnkPackageError> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| LmnkPackageError::MalformedArchive("u16 offset overflow".into()))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| LmnkPackageError::MalformedArchive("unexpected EOF reading u16".into()))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| LmnkPackageError::MalformedArchive("u32 offset overflow".into()))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| LmnkPackageError::MalformedArchive("unexpected EOF reading u32".into()))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-/// Validates a Local File Header extra buffer strictly against the LiminiKa canonical alignment
-/// format: either empty (`0 B`) or a single `LMNKP_ALIGN_EXTRA_HEADER_ID` (`0x4C4D`) record with
-/// `data_size <= 63` and all zero padding bytes (eliminating unauthenticated metadata smuggling).
-fn validate_lfh_extra_tlv(extra: &[u8]) -> Result<(), LmnkPackageError> {
-    if extra.is_empty() {
-        return Ok(());
-    }
-    let header_id = read_u16_le(extra, 0)?;
-    let data_size = usize::from(read_u16_le(extra, 2)?);
-    if header_id == PKZIP_ZIP64_EXTRA_ID {
-        return Err(LmnkPackageError::UnsupportedFeature(
-            "ZIP64 extra header is not supported".to_string(),
-        ));
-    }
-    if header_id != LMNKP_ALIGN_EXTRA_HEADER_ID {
-        return Err(LmnkPackageError::UnsupportedFeature(format!(
-            "unsupported LFH extra header ID 0x{header_id:04X} (only 0x{LMNKP_ALIGN_EXTRA_HEADER_ID:04X} allowed)"
-        )));
-    }
-    if data_size > 63 {
-        return Err(LmnkPackageError::MalformedArchive(format!(
-            "alignment extra record length {data_size} exceeds 63-byte 64B-pad ceiling"
-        )));
-    }
-    let expected_len = 4 + data_size;
-    if extra.len() != expected_len {
-        return Err(LmnkPackageError::MalformedArchive(
-            "unexpected trailing or multiple extra TLV records in LFH".to_string(),
-        ));
-    }
-    if extra[4..expected_len].iter().any(|&b| b != 0) {
-        return Err(LmnkPackageError::MalformedArchive(
-            "non-zero padding byte inside LFH alignment extra record".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn parse_and_validate_zip_bytes(bytes: &[u8]) -> Result<Vec<LmnkPackageEntry>, LmnkPackageError> {
-    if bytes.len() > LMNKP_MAX_PACKAGE_BYTES {
-        return Err(LmnkPackageError::LimitExceeded(format!(
-            "package length {} exceeds {LMNKP_MAX_PACKAGE_BYTES}",
-            bytes.len()
-        )));
-    }
-    if bytes.len() < PKZIP_EOCD_FIXED_BYTES {
-        return Err(LmnkPackageError::MalformedArchive(
-            "archive shorter than 22-byte EOCD".to_string(),
-        ));
-    }
-
-    // Strict zero-comment EOCD pinned at exact end of archive (blocks trailing polyglot bytes).
-    let eocd_off = bytes.len() - PKZIP_EOCD_FIXED_BYTES;
-    if read_u32_le(bytes, eocd_off)? != PKZIP_EOCD_SIG {
-        return Err(LmnkPackageError::MalformedArchive(
-            "missing EOCD signature at archive end (trailing polyglot bytes or ZIP comment denied)"
-                .to_string(),
-        ));
-    }
-    let disk_num = read_u16_le(bytes, eocd_off + 4)?;
-    let cd_disk = read_u16_le(bytes, eocd_off + 6)?;
-    let disk_entries = read_u16_le(bytes, eocd_off + 8)?;
-    let total_entries = read_u16_le(bytes, eocd_off + 10)?;
-    let cd_size = read_u32_le(bytes, eocd_off + 12)?;
-    let cd_offset = read_u32_le(bytes, eocd_off + 16)?;
-    let comment_len = read_u16_le(bytes, eocd_off + 20)?;
-
-    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
-        return Err(LmnkPackageError::UnsupportedFeature(
-            "multi-disk ZIP archives are not supported".to_string(),
-        ));
-    }
-    if comment_len != 0 {
-        return Err(LmnkPackageError::UnsupportedFeature(
-            "non-zero EOCD comment is rejected".to_string(),
-        ));
-    }
-    if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
-        return Err(LmnkPackageError::UnsupportedFeature(
-            "ZIP64 sentinel values are not supported".to_string(),
-        ));
-    }
-    let entry_count = usize::from(total_entries);
-    if entry_count > LMNKP_MAX_ENTRIES {
-        return Err(LmnkPackageError::LimitExceeded(format!(
-            "archive entry count {entry_count} exceeds {LMNKP_MAX_ENTRIES}"
-        )));
-    }
-
-    let cd_start = cd_offset as usize;
-    let cd_len = cd_size as usize;
-    let cd_end = cd_start
-        .checked_add(cd_len)
-        .ok_or_else(|| LmnkPackageError::SpanViolation("CD span overflow".into()))?;
-    if cd_end != eocd_off {
-        return Err(LmnkPackageError::SpanViolation(format!(
-            "CD end ({cd_end}) does not meet EOCD start ({eocd_off})"
-        )));
-    }
-
-    let mut pos = cd_start;
-    let mut seen = HashSet::with_capacity(entry_count);
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
-    let mut entries = Vec::with_capacity(entry_count);
-
-    for _ in 0..entry_count {
-        if pos + PKZIP_CD_FIXED_BYTES > cd_end {
-            return Err(LmnkPackageError::MalformedArchive(
-                "truncated Central Directory Header".to_string(),
-            ));
-        }
-        if read_u32_le(bytes, pos)? != PKZIP_CENTRAL_HEADER_SIG {
-            return Err(LmnkPackageError::MalformedArchive(
-                "invalid Central Directory Header signature".to_string(),
-            ));
-        }
-        let cd_version_made_by = read_u16_le(bytes, pos + 4)?;
-        let cd_version_needed = read_u16_le(bytes, pos + 6)?;
-        let cd_flags = read_u16_le(bytes, pos + 8)?;
-        let cd_method = read_u16_le(bytes, pos + 10)?;
-        let cd_mod_time = read_u16_le(bytes, pos + 12)?;
-        let cd_mod_date = read_u16_le(bytes, pos + 14)?;
-        let cd_crc32 = read_u32_le(bytes, pos + 16)?;
-        let cd_comp_size = read_u32_le(bytes, pos + 20)?;
-        let cd_uncomp_size = read_u32_le(bytes, pos + 24)?;
-        let cd_name_len = usize::from(read_u16_le(bytes, pos + 28)?);
-        let cd_extra_len = usize::from(read_u16_le(bytes, pos + 30)?);
-        let cd_comment_len = usize::from(read_u16_le(bytes, pos + 32)?);
-        let cd_disk_start = read_u16_le(bytes, pos + 34)?;
-        let cd_internal_attr = read_u16_le(bytes, pos + 36)?;
-        let cd_external_attr = read_u32_le(bytes, pos + 38)?;
-        let lfh_offset = read_u32_le(bytes, pos + 42)? as usize;
-
-        if cd_disk_start != 0 || cd_comment_len != 0 || cd_extra_len != 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "multi-disk, per-entry comments, or Central Directory extra records are rejected"
-                    .to_string(),
-            ));
-        }
-        if cd_version_made_by != PKZIP_VERSION_MADE_BY
-            || cd_version_needed != PKZIP_VERSION_NEEDED
-            || cd_internal_attr != 0
-            || cd_external_attr != 0
-        {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "non-canonical PKZIP version_made_by, version_needed, or file attributes are \
-                 rejected"
-                    .to_string(),
-            ));
-        }
-        if cd_method != PKZIP_METHOD_STORE {
-            return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "compression method {cd_method} rejected (Store-only 0 required)"
-            )));
-        }
-        if (cd_flags & !PKZIP_FLAG_UTF8) != 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "unsupported ZIP flags 0x{cd_flags:04x} (only UTF-8 0x{PKZIP_FLAG_UTF8:04x} allowed)"
-            )));
-        }
-        if cd_comp_size != cd_uncomp_size {
-            return Err(LmnkPackageError::HeaderMismatch(
-                "Store entry compressed size != uncompressed size".to_string(),
-            ));
-        }
-        if cd_comp_size == u32::MAX || lfh_offset == (u32::MAX as usize) {
-            return Err(LmnkPackageError::UnsupportedFeature(
-                "ZIP64 size/offset sentinel rejected".to_string(),
-            ));
-        }
-
-        let name_start = pos + PKZIP_CD_FIXED_BYTES;
-        let name_end = name_start + cd_name_len;
-        let extra_end = name_end + cd_extra_len;
-        let rec_end = extra_end + cd_comment_len;
-        if rec_end > cd_end {
-            return Err(LmnkPackageError::MalformedArchive(
-                "CD variable section overruns Central Directory".to_string(),
-            ));
-        }
-        let cd_name_bytes = bytes
-            .get(name_start..name_end)
-            .ok_or_else(|| LmnkPackageError::MalformedArchive("CD name out of bounds".into()))?;
-        let name = std::str::from_utf8(cd_name_bytes)
-            .map_err(|_| LmnkPackageError::InvalidEntryName("non-UTF-8 entry name".to_string()))?
-            .to_string();
-        if !name.is_ascii() && (cd_flags & PKZIP_FLAG_UTF8) == 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "non-ASCII entry '{name}' requires UTF-8 flag 0x{PKZIP_FLAG_UTF8:04x}"
-            )));
-        }
-        validate_package_entry_name(&name)?;
-        if !seen.insert(name.to_ascii_lowercase()) {
-            return Err(LmnkPackageError::InvalidEntryName(format!(
-                "duplicate entry '{name}' in Central Directory"
-            )));
-        }
-
-        // Cross-check Local File Header against Central Directory Header.
-        let lfh_hdr_end = lfh_offset
-            .checked_add(PKZIP_LFH_FIXED_BYTES)
-            .ok_or_else(|| LmnkPackageError::SpanViolation("LFH offset overflow".into()))?;
-        if lfh_hdr_end > cd_start {
-            return Err(LmnkPackageError::SpanViolation(format!(
-                "LFH for '{name}' extends into Central Directory"
-            )));
-        }
-        if read_u32_le(bytes, lfh_offset)? != PKZIP_LOCAL_HEADER_SIG {
-            return Err(LmnkPackageError::MalformedArchive(format!(
-                "invalid Local File Header signature for '{name}'"
-            )));
-        }
-        let lfh_version_needed = read_u16_le(bytes, lfh_offset + 4)?;
-        let lfh_flags = read_u16_le(bytes, lfh_offset + 6)?;
-        let lfh_method = read_u16_le(bytes, lfh_offset + 8)?;
-        let lfh_mod_time = read_u16_le(bytes, lfh_offset + 10)?;
-        let lfh_mod_date = read_u16_le(bytes, lfh_offset + 12)?;
-        let lfh_crc32 = read_u32_le(bytes, lfh_offset + 14)?;
-        let lfh_comp_size = read_u32_le(bytes, lfh_offset + 18)?;
-        let lfh_uncomp_size = read_u32_le(bytes, lfh_offset + 22)?;
-        let lfh_name_len = usize::from(read_u16_le(bytes, lfh_offset + 26)?);
-        let lfh_extra_len = usize::from(read_u16_le(bytes, lfh_offset + 28)?);
-
-        if (lfh_flags & !PKZIP_FLAG_UTF8) != 0 {
-            return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "unsupported LFH general purpose flags 0x{lfh_flags:04x} for '{name}'"
-            )));
-        }
-        if lfh_version_needed != cd_version_needed
-            || lfh_flags != cd_flags
-            || lfh_method != cd_method
-            || lfh_mod_time != cd_mod_time
-            || lfh_mod_date != cd_mod_date
-            || lfh_crc32 != cd_crc32
-            || lfh_comp_size != cd_comp_size
-            || lfh_uncomp_size != cd_uncomp_size
-            || lfh_name_len != cd_name_len
-        {
-            return Err(LmnkPackageError::HeaderMismatch(format!(
-                "LFH and CD headers disagree for '{name}'"
-            )));
-        }
-
-        let lfh_name_end = lfh_hdr_end + lfh_name_len;
-        let data_offset = lfh_name_end + lfh_extra_len;
-        let data_len = cd_uncomp_size as usize;
-        let data_end = data_offset
-            .checked_add(data_len)
-            .ok_or_else(|| LmnkPackageError::SpanViolation("payload span overflow".into()))?;
-        if data_end > cd_start {
-            return Err(LmnkPackageError::SpanViolation(format!(
-                "payload for '{name}' extends past Central Directory start"
-            )));
-        }
-        let lfh_name_bytes = bytes
-            .get(lfh_hdr_end..lfh_name_end)
-            .ok_or_else(|| LmnkPackageError::MalformedArchive("LFH name out of bounds".into()))?;
-        if lfh_name_bytes != cd_name_bytes {
-            return Err(LmnkPackageError::HeaderMismatch(format!(
-                "LFH and CD entry names disagree for '{name}'"
-            )));
-        }
-        let lfh_extra = bytes
-            .get(lfh_name_end..data_offset)
-            .ok_or_else(|| LmnkPackageError::MalformedArchive("LFH extra out of bounds".into()))?;
-        validate_lfh_extra_tlv(lfh_extra)?;
-
-        let payload = bytes
-            .get(data_offset..data_end)
-            .ok_or_else(|| LmnkPackageError::SpanViolation(format!("'{name}' payload OOB")))?;
-        let actual_crc = compute_crc32_ieee(payload);
-        if actual_crc != cd_crc32 {
-            return Err(LmnkPackageError::ChecksumMismatch {
-                name,
-                expected: cd_crc32,
-                actual: actual_crc,
-            });
-        }
-
-        // Three-stage validation check on every entry during load.
-        validate_portable_package_entry(&name, payload)?;
-
-        spans.push((lfh_offset, data_end));
-        entries.push(LmnkPackageEntry {
-            name,
-            data_offset,
-            data_len,
-            crc32: cd_crc32,
-        });
-        pos = rec_end;
-    }
-
-    if pos != cd_end {
-        return Err(LmnkPackageError::SpanViolation(
-            "Central Directory contained unparsed trailing bytes".to_string(),
-        ));
-    }
-
-    // Prove exact contiguous non-overlapping coverage of `[0..cd_start)`.
-    spans.sort_unstable_by_key(|&(start, _)| start);
-    let mut cursor = 0usize;
-    for (start, end) in spans {
-        if start != cursor {
-            return Err(LmnkPackageError::SpanViolation(format!(
-                "overlapping or gapped entry span: expected offset {cursor}, found {start}"
-            )));
-        }
-        cursor = end;
-    }
-    if cursor != cd_start {
-        return Err(LmnkPackageError::SpanViolation(format!(
-            "interstitial gap before Central Directory: data ended at {cursor}, CD starts at {cd_start}"
-        )));
-    }
-
-    Ok(entries)
+    write_atomic_package_file(output, &default_label, pkg_bytes).map_err(|err| match err {
+        FsIoError::PathGuard(pg) => LmnkPackageError::from(pg),
+        FsIoError::LimitExceeded => LmnkPackageError::LimitExceeded(format!(
+            "package write exceeds ceiling ({LMNKP_MAX_PACKAGE_BYTES} B)"
+        )),
+        FsIoError::Rng(msg) | FsIoError::Io(msg) => LmnkPackageError::Io(msg),
+    })
 }
 
 #[cfg(test)]
@@ -1557,5 +1020,29 @@ space root {{
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_and_verify_lmnkp_bytes_in_memory_roundtrip() {
+        let payload = b"pure-in-memory-immutable-asset-bytes";
+        let blake_hex = digest_to_hex(&compute_digest_bytes(HashAlgorithm::Blake3, payload));
+        let src = format!(
+            "resource r_mem {{\n    path = \"assets/mem.bin\"\n    blake3 = \"{blake_hex}\"\n}}\n\
+             space root {{\n    role = anchor\n    uses = r_mem\n}}\n"
+        );
+        let bytes = pack_lmnk_bytes_to_lmnkp(
+            &src,
+            &[("assets/mem.bin", payload.as_slice())],
+            true,
+            HashAlgorithm::Blake3,
+            None,
+        )
+        .expect("pure in-memory pack");
+        let verified = verify_lmnkp_bytes(&bytes, &IntegrityPolicy::RequireContentHash)
+            .expect("pure in-memory verify");
+        let extracted = verified
+            .extract_immutable_resource("r_mem", &IntegrityPolicy::RequireContentHash)
+            .expect("extract resource");
+        assert_eq!(extracted, payload);
     }
 }

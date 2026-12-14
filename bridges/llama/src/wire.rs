@@ -317,16 +317,21 @@ impl LoopbackConfinedRequest {
             return Err(BridgeError::ConfinedDialectUnsupported);
         }
         let system_text = self.system_prompt.as_ref().map(PublicText::as_str);
+        // CONFINEMENT: Encoded directly into pre-sized zero-realloc `ConfinedWireBody` for
+        // validated loopback transport with `"cache_prompt": false`.
         let context_text = self
             .confined_context
             .as_ref()
             .map(ConfinedText::expose_confined_str);
+        // CONFINEMENT: Encoded directly into pre-sized zero-realloc `ConfinedWireBody` for
+        // validated loopback transport with `"cache_prompt": false`.
+        let user_text = self.confined_prompt.expose_confined_str();
         let (bytes, zero_realloc) = encode_request_json_exact(EncodeRequestParams {
             dialect: self.dialect,
             model: self.model.as_str(),
             system_text,
             context_text,
-            user_text: self.confined_prompt.expose_confined_str(),
+            user_text,
             max_tokens: self.max_tokens,
             temperature: self.temperature,
             top_logprobs: self.top_logprobs,

@@ -14,6 +14,7 @@
 //!   requiring `liminika-host` under `--no-default-features`.
 
 use core::fmt;
+use core::hint::black_box;
 
 use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
@@ -191,8 +192,16 @@ impl fmt::Display for PublicText {
 /// assert_eq!(format!("{short}"), REDACTED_LABEL);
 /// assert_eq!(format!("{long}"), REDACTED_LABEL);
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ConfinedText(String);
+
+impl Drop for ConfinedText {
+    fn drop(&mut self) {
+        let mut bytes = core::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        let _ = black_box(bytes.as_slice());
+    }
+}
 
 impl ConfinedText {
     /// Wraps confidential or `local_only` text inside the confined boundary type.
@@ -226,7 +235,7 @@ impl fmt::Display for ConfinedText {
 }
 
 /// Tagged text item preserving compile-time separation between [`PublicText`] and [`ConfinedText`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum BoundaryTextItem {
     /// Publicly shareable text.
     Public(PublicText),
@@ -310,6 +319,7 @@ impl BoundaryTextItem {
     pub fn expose_for_local_scope(&self) -> &str {
         match self {
             Self::Public(p) => p.as_str(),
+            // CONFINEMENT: Local-scope forwarding strictly gated for `PackScope::LocalInclusive`.
             Self::Confined(c) => c.expose_confined_str(),
         }
     }

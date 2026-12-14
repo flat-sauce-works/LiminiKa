@@ -11,11 +11,7 @@
 //!   pure in-memory, `0`-dependency, and WASM-compatible.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
 
 use liminika_core::{
     BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, ContainerView,
@@ -36,13 +32,15 @@ use liminika_liminal::{
     AgeEpochs, BoundaryPulse, LogicalEpoch, PULSE_RESERVED_LEN, PolicyTag, Predicted,
 };
 
+use crate::fs_io::{
+    FsIoError, quarantine_corrupt_confined, quarantine_corrupt_file, read_confined_bounded_file,
+    write_atomic_confined_state,
+};
 use crate::integrity::{
     IntegrityError, IntegrityPolicy, SigningKeyPair, seal_container_sections,
     verify_container_integrity,
 };
-use crate::path_guard::{
-    PathGuardError, reject_symlink_or_reparse_at, validate_confined_relative_path,
-};
+use crate::path_guard::PathGuardError;
 
 const HOST_META_BYTES: usize = 96;
 const KERNEL_STATE_BYTES: usize = POD_SIZE_KERNEL_STATE;
@@ -76,6 +74,10 @@ pub enum StateIoError {
     InvalidSectionPayload(String),
     /// Attempted to persist state while store is configured in [`PersistenceMode::Ephemeral`].
     EphemeralPersistDenied,
+    /// Attempted to downgrade-load a `.lmnkl` snapshot carrying persisted confidential or
+    /// `local_only` markers (`POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`,
+    /// or `RESTRICT_NO_EGRESS`) into a strictly non-`local_only` public target space.
+    ConfidentialDowngradeDenied,
 }
 
 impl fmt::Display for StateIoError {
@@ -97,6 +99,10 @@ impl fmt::Display for StateIoError {
             Self::EphemeralPersistDenied => {
                 f.write_str("disk persistence denied in ephemeral mode")
             }
+            Self::ConfidentialDowngradeDenied => f.write_str(
+                "persisted .lmnkl carries confidential/local_only markers and cannot downgrade-load \
+                 into a public space",
+            ),
         }
     }
 }
@@ -118,6 +124,16 @@ impl From<IntegrityError> for StateIoError {
 impl From<PathGuardError> for StateIoError {
     fn from(e: PathGuardError) -> Self {
         Self::PathGuard(e)
+    }
+}
+
+impl From<FsIoError> for StateIoError {
+    fn from(e: FsIoError) -> Self {
+        match e {
+            FsIoError::PathGuard(pg) => Self::PathGuard(pg),
+            FsIoError::LimitExceeded => Self::Container(ContainerError::Corrupted),
+            FsIoError::Rng(msg) | FsIoError::Io(msg) => Self::Io(msg),
+        }
     }
 }
 
@@ -260,6 +276,30 @@ pub fn decode_lmnkl(
     })
 }
 
+/// Parses and fail-closed verifies a `.lmnkl` byte buffer for a target space with static
+/// `target_is_local_only` confinement, rejecting confidential-to-public downgrade loads without
+/// altering the `.lmnkl` v2 wire format.
+///
+/// When `target_is_local_only == false`, any persisted `POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`,
+/// `RESTRICT_LOCAL_ONLY`, or `RESTRICT_NO_EGRESS` marker inside `last_pulse`, `trace_bank`, or
+/// `pending_map` fails closed with [`StateIoError::ConfidentialDowngradeDenied`].
+///
+/// # Errors
+/// Returns [`StateIoError`] on integrity, framing, schema, `topology_crc32`, state-bank, or
+/// confidential downgrade-load violations.
+pub fn decode_lmnkl_for_space(
+    bytes: &[u8],
+    expected_topology_crc32: u32,
+    policy: &IntegrityPolicy,
+    target_is_local_only: bool,
+) -> Result<DormantSpaceState, StateIoError> {
+    let state = decode_lmnkl(bytes, expected_topology_crc32, policy)?;
+    if !target_is_local_only && state.has_confidential_markers() {
+        return Err(StateIoError::ConfidentialDowngradeDenied);
+    }
+    Ok(state)
+}
+
 /// Disk-backed `.lmnkl` state store enforcing `path_guard`, atomic writes, `.corrupt`
 /// quarantine on tampered/mismatched loads, optional Ed25519 signing, and hard refusal in
 /// [`PersistenceMode::Ephemeral`].
@@ -321,72 +361,9 @@ impl LocalStateStore {
         if self.mode == PersistenceMode::Ephemeral {
             return Err(StateIoError::EphemeralPersistDenied);
         }
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
         let encoded = encode_lmnkl(state, self.signing_key.as_ref())?;
-        const MAX_CREATE_ATTEMPTS: usize = 16;
-
-        let label = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state.lmnkl");
-        reject_symlink_or_reparse_at(&target, label)?;
-
-        let legacy_tmp = append_suffix(&target, ".tmp");
-        reject_symlink_or_reparse_at(&legacy_tmp, ".tmp")?;
-        if let Ok(meta) = fs::symlink_metadata(&legacy_tmp) {
-            if meta.is_dir() {
-                return Err(StateIoError::Io(format!(
-                    "legacy temp path '{}' is a directory",
-                    legacy_tmp.display()
-                )));
-            }
-            fs::remove_file(&legacy_tmp).map_err(|e| StateIoError::Io(e.to_string()))?;
-        }
-
-        let parent_dir = match target.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        if parent_dir != Path::new(".") {
-            fs::create_dir_all(parent_dir).map_err(|e| StateIoError::Io(e.to_string()))?;
-        }
-
-        let mut created: Option<(PathBuf, File)> = None;
-        for _ in 0..MAX_CREATE_ATTEMPTS {
-            let candidate = next_temp_state_path(parent_dir);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    created = Some((candidate, file));
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StateIoError::Io(e.to_string())),
-            }
-        }
-        let (tmp_path, file) = created.ok_or_else(|| {
-            StateIoError::Io(format!(
-                "failed to allocate unique temp state file next to '{}'",
-                target.display()
-            ))
-        })?;
-        // Declare guard BEFORE binding `file` inside the inner scope so `file` is always closed
-        // before `TempStateFileGuard::drop` removes `tmp_path` on error (required on Windows).
-        let mut guard = TempStateFileGuard::new(tmp_path.clone());
-        {
-            let mut file = file;
-            file.write_all(&encoded)
-                .map_err(|e| StateIoError::Io(e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| StateIoError::Io(e.to_string()))?;
-        }
-
-        reject_symlink_or_reparse_at(&target, label)?;
-        rename_with_retry(&tmp_path, &target).map_err(|e| StateIoError::Io(e.to_string()))?;
-        guard.disarm();
+        let target =
+            write_atomic_confined_state(&self.root_dir, rel_path, EXT_LOCAL_STATE, &encoded)?;
         Ok(target)
     }
 
@@ -403,27 +380,71 @@ impl LocalStateStore {
         rel_path: &str,
         expected_topology_crc32: u32,
     ) -> Result<Option<DormantSpaceState>, StateIoError> {
-        let target = validate_confined_relative_path(&self.root_dir, rel_path)?;
-        let file = match File::open(&target) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(StateIoError::Io(e.to_string())),
+        self.load_state_file_inner(rel_path, expected_topology_crc32, None)
+    }
+
+    /// Loads and verifies `.lmnkl` state from `rel_path` while enforcing an irreversible
+    /// confidentiality barrier against loading secret/`local_only` snapshots into a public
+    /// (`target_is_local_only == false`) space.
+    ///
+    /// Returns `Err(StateIoError::ConfidentialDowngradeDenied)` without quarantining the valid
+    /// on-disk `.lmnkl` file so the original confidential state remains intact for its rightful
+    /// `local_only` owner.
+    ///
+    /// # Errors
+    /// Returns [`StateIoError`] on path guard rejection, I/O error, verification failure, or
+    /// confidential downgrade attempt.
+    pub fn load_state_file_for_space(
+        &self,
+        rel_path: &str,
+        expected_topology_crc32: u32,
+        target_is_local_only: bool,
+    ) -> Result<Option<DormantSpaceState>, StateIoError> {
+        self.load_state_file_inner(
+            rel_path,
+            expected_topology_crc32,
+            Some(target_is_local_only),
+        )
+    }
+
+    fn load_state_file_inner(
+        &self,
+        rel_path: &str,
+        expected_topology_crc32: u32,
+        target_is_local_only: Option<bool>,
+    ) -> Result<Option<DormantSpaceState>, StateIoError> {
+        let Some((target, bytes)) =
+            (match read_confined_bounded_file(&self.root_dir, rel_path, MAX_CONTAINER_BYTES as u64)
+            {
+                Ok(opt) => opt,
+                Err(FsIoError::LimitExceeded) => {
+                    if self.mode == PersistenceMode::Persistent {
+                        quarantine_corrupt_confined(&self.root_dir, rel_path);
+                    }
+                    return Err(StateIoError::Container(ContainerError::Corrupted));
+                }
+                Err(err) => return Err(StateIoError::from(err)),
+            })
+        else {
+            return Ok(None);
         };
-        let mut bytes = Vec::new();
-        file.take((MAX_CONTAINER_BYTES as u64) + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| StateIoError::Io(e.to_string()))?;
-        if bytes.len() > MAX_CONTAINER_BYTES {
-            if self.mode == PersistenceMode::Persistent {
-                quarantine_corrupt_state(&target);
-            }
-            return Err(StateIoError::Container(ContainerError::Corrupted));
-        }
-        match decode_lmnkl(&bytes, expected_topology_crc32, &self.integrity_policy) {
+        let decoded = match target_is_local_only {
+            Some(is_local) => decode_lmnkl_for_space(
+                &bytes,
+                expected_topology_crc32,
+                &self.integrity_policy,
+                is_local,
+            ),
+            None => decode_lmnkl(&bytes, expected_topology_crc32, &self.integrity_policy),
+        };
+        match decoded {
             Ok(state) => Ok(Some(state)),
+            Err(StateIoError::ConfidentialDowngradeDenied) => {
+                Err(StateIoError::ConfidentialDowngradeDenied)
+            }
             Err(err) => {
                 if self.mode == PersistenceMode::Persistent {
-                    quarantine_corrupt_state(&target);
+                    quarantine_corrupt_file(&target);
                 }
                 Err(err)
             }
@@ -450,99 +471,6 @@ impl SpaceStateStore for LocalStateStore {
         let _ = self.save_state_file(rel_path, state)?;
         Ok(())
     }
-}
-
-struct TempStateFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl TempStateFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TempStateFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn next_temp_state_path(parent_dir: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos()) as u64;
-    let file_name = format!(
-        ".{EXT_LOCAL_STATE}.{}.{nanos:016x}.{seq}.tmp",
-        std::process::id()
-    );
-    parent_dir.join(file_name)
-}
-
-pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        const MAX_ATTEMPTS: usize = 5;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        let mut last_err = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ))
-                        && attempt + 1 < MAX_ATTEMPTS =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "rename retry exhausted",
-            )
-        }))
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to)
-    }
-}
-
-fn quarantine_corrupt_state(target: &Path) {
-    let corrupt_path = append_suffix(target, ".corrupt");
-    if reject_symlink_or_reparse_at(&corrupt_path, ".corrupt").is_err() {
-        return;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&corrupt_path) {
-        if meta.is_dir() {
-            return;
-        }
-        let _ = fs::remove_file(&corrupt_path);
-    }
-    let _ = rename_with_retry(target, &corrupt_path);
-}
-
-fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
 }
 
 fn encode_pulse_le(p: &BoundaryPulse) -> [u8; 64] {
@@ -914,7 +842,11 @@ fn decode_pending_map(b: &[u8]) -> Result<PendingMap<HOST_PENDING_CAP>, StateIoE
 mod tests {
     use super::*;
     use liminika_kernel::{ChannelMaskSpec, JUNCTION_POLARITY_PREDICTED, MIN_OVERLAP_BITS};
-    use liminika_liminal::{POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL};
+    use liminika_liminal::{
+        POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL,
+        RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    };
+    use std::fs;
 
     #[test]
     fn decode_pending_map_rejects_duplicate_slot_index() {
@@ -1052,6 +984,133 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["root.lmnkl".to_string()]);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn confidential_lmnkl_downgrade_load_fails_closed_for_public_space_and_passes_local_only() {
+        let crc = 0xCAFE_1234;
+        let policy = IntegrityPolicy::RequireContentHash;
+        let bound_bank = BoundBank::new(
+            [PhysicalBoundSpec::new(16_384, 4_096, 2, 4, 8); HOST_BOUND_AXES],
+            [0; HOST_BOUND_AXES],
+        )
+        .expect("bound bank");
+        let mut ks = KernelState::new(4_096, 0);
+        ks.epoch_id = LogicalEpoch::new(3);
+        let base_state = DormantSpaceState {
+            meta: HostMeta {
+                schema_version: LMNKL_SCHEMA_VERSION,
+                logical_epoch_id: LogicalEpoch::new(3),
+                last_active_unix_sec: WallClockSec::new(1_700_000_000),
+                decay_unit_sec: DecayUnitSec::new(60),
+                topology_crc32: crc,
+                last_seen_parent_epoch: LogicalEpoch::new(2),
+                phase_window_bits: 0b101,
+                last_pulse: BoundaryPulse::zeroed(),
+            },
+            kernel_state: ks,
+            trace_bank: TraceBank::empty(),
+            bound_bank,
+            pending_map: PendingMap::empty(),
+        };
+
+        // Positive control: clean public state loads cleanly for both public and local_only targets.
+        let clean_bytes = encode_lmnkl(&base_state, None).expect("encode clean");
+        assert!(!base_state.has_confidential_markers());
+        assert!(decode_lmnkl_for_space(&clean_bytes, crc, &policy, false).is_ok());
+        assert!(decode_lmnkl_for_space(&clean_bytes, crc, &policy, true).is_ok());
+
+        // Case 1: secret/no-egress marker in `last_pulse`.
+        let mut pulse_secret = base_state.clone();
+        pulse_secret.meta.last_pulse.active_tag_mask = POLICY_TAG_SECRET;
+        pulse_secret.meta.last_pulse.taint_restrict_mask = RESTRICT_NO_EGRESS;
+        assert!(pulse_secret.has_confidential_markers());
+        let pulse_bytes = encode_lmnkl(&pulse_secret, None).expect("encode pulse secret");
+        assert_eq!(
+            decode_lmnkl_for_space(&pulse_bytes, crc, &policy, false).unwrap_err(),
+            StateIoError::ConfidentialDowngradeDenied
+        );
+        assert!(decode_lmnkl_for_space(&pulse_bytes, crc, &policy, true).is_ok());
+
+        // Case 2: secret/local_only marker persisted in `trace_bank`.
+        let mut trace_secret = base_state.clone();
+        assert!(trace_secret.trace_bank.restore_slot(
+            0,
+            TraceSlot {
+                id: 7,
+                locality_sig: 0x1122_3344,
+                trace: EnergyTrace {
+                    level_q7: 64,
+                    floor_q7: 0,
+                    deposit_count: 1,
+                    emit_count: 0,
+                },
+                policy_tag: PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+                restrict_mask: RESTRICT_LOCAL_ONLY,
+                age_epochs: AgeEpochs::ZERO,
+                flags: liminika_core::TRACE_SLOT_FLAG_OCCUPIED,
+            },
+        ));
+        assert!(trace_secret.has_confidential_markers());
+        let trace_bytes = encode_lmnkl(&trace_secret, None).expect("encode trace secret");
+        assert_eq!(
+            decode_lmnkl_for_space(&trace_bytes, crc, &policy, false).unwrap_err(),
+            StateIoError::ConfidentialDowngradeDenied
+        );
+        assert!(decode_lmnkl_for_space(&trace_bytes, crc, &policy, true).is_ok());
+
+        // Case 3: secret marker persisted in `pending_map` + disk LocalStateStore leaves file intact.
+        let mut pend_secret = base_state;
+        let shape = ChannelMaskSpec::new(0x000F, 0x0003, MIN_OVERLAP_BITS).expect("shape");
+        let face = ChannelFace::<Predicted>::from_raw_verified(ChannelFaceRaw {
+            channel_id: 9,
+            polarity: JUNCTION_POLARITY_PREDICTED,
+            depth: 1,
+            shape,
+            policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
+            restrict_mask: RESTRICT_NO_EGRESS,
+            energy_q7: 48,
+            temporal_kind: liminika_liminal::TEMPORAL_KIND_TEMPORAL,
+            source_sig: 0x5566_7788,
+        })
+        .expect("verified face");
+        let entry = PendingEntry::from_verified_parts(
+            face,
+            EnergyTrace {
+                level_q7: 48,
+                floor_q7: 0,
+                deposit_count: 1,
+                emit_count: 0,
+            },
+            LogicalEpoch::new(3),
+        )
+        .expect("entry");
+        assert!(pend_secret.pending_map.restore_entry(0, entry));
+        assert!(pend_secret.has_confidential_markers());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("liminika_downgrade_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = LocalStateStore::new(tmp_dir.clone(), PersistenceMode::Persistent, policy);
+        let saved = store
+            .save_state_file("spaces/secret.lmnkl", &pend_secret)
+            .expect("save secret lmnkl");
+        assert_eq!(
+            store
+                .load_state_file_for_space("spaces/secret.lmnkl", crc, false)
+                .unwrap_err(),
+            StateIoError::ConfidentialDowngradeDenied
+        );
+        // Valid on-disk secret file must NOT be destroyed/quarantined on downgrade denial, so its
+        // rightful `local_only` owner can still load it cleanly.
+        assert!(saved.is_file());
+        assert!(
+            store
+                .load_state_file_for_space("spaces/secret.lmnkl", crc, true)
+                .expect("local_only reload")
+                .is_some()
+        );
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -480,37 +480,28 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
 pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] =
     &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
 
-/// Explicitly locked legacy `std::time` (OS clock) ratchet inside `adapters/llm` (growth denied).
-pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &[
-    "adapters/llm/src/bridge.rs",
-    "adapters/llm/src/corpus.rs",
-    "adapters/llm/src/runtime_bridge/slot_cache.rs",
-];
+/// Explicitly locked `std::time` (OS clock) thin-shell file inside `adapters/llm` (`slot_cache.rs`
+/// temp-file nonce only; all core adapter modules are 100% OS-clock-free and deterministic).
+pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
 
 /// Explicitly locked legacy `std::process` ratchet inside `adapters/llm` (`slot_cache.rs` PID salt).
 pub const ALLOWED_LLM_STD_PROCESS_FILES: &[&str] =
     &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
 
-/// Explicitly locked legacy `std::fs` thin-shell ratchet inside `crates/store` (growth denied).
+/// Explicitly locked `std::fs` thin-shell files inside `crates/store` (`Rank 2`, `0` `Rank 0`
+/// imports; all codec/integrity/package modules stay pure `Rank 1`).
 pub const ALLOWED_STORE_STD_FS_FILES: &[&str] = &[
-    "crates/store/src/integrity.rs",
-    "crates/store/src/package.rs",
+    "crates/store/src/fs_io.rs",
     "crates/store/src/path_guard.rs",
-    "crates/store/src/state_io.rs",
 ];
 
-/// Explicitly locked legacy `std::time` (OS clock) ratchet inside `crates/store` (growth denied).
-pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &[
-    "crates/store/src/package.rs",
-    "crates/store/src/state_io.rs",
-];
+/// Explicitly locked `std::time` (OS clock) thin-shell file inside `crates/store` (`fs_io.rs`
+/// temp-file nonce only).
+pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &["crates/store/src/fs_io.rs"];
 
-/// Explicitly locked legacy `std::process` ratchet inside `crates/store` (growth denied).
-pub const ALLOWED_STORE_STD_PROCESS_FILES: &[&str] = &[
-    "crates/store/src/integrity.rs",
-    "crates/store/src/package.rs",
-    "crates/store/src/state_io.rs",
-];
+/// Explicitly locked `std::process` thin-shell file inside `crates/store` (`fs_io.rs` PID salt &
+/// Windows ACL helpers only).
+pub const ALLOWED_STORE_STD_PROCESS_FILES: &[&str] = &["crates/store/src/fs_io.rs"];
 
 /// Explicitly locked thin-shell files inside `crates/cli`.
 pub const ALLOWED_CLI_THIN_SHELL_FILES: &[&str] =
@@ -526,14 +517,12 @@ pub const ALLOWED_CLI_STD_PROCESS_FILES: &[&str] = &["crates/cli/src/main.rs"];
 /// and OS-clock locus; `0 std::fs`, `0 std::process`, `0 unsafe`, `0` Law R2 exceptions).
 pub const ALLOWED_BRIDGE_LLAMA_STD_NET_FILES: &[&str] = &["bridges/llama/src/transport.rs"];
 
-/// Legacy Law R2 ratchet: existing mixed I/O + codec files in `crates/store` awaiting thin-shell
-/// extraction. All `bridges/*`, `crates/cli`, and future `Realization` crates carry strictly `0`
-/// Law R2 exceptions.
-pub const LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS: &[&str] = &[
-    "crates/store/src/integrity.rs",
-    "crates/store/src/package.rs",
-    "crates/store/src/state_io.rs",
-];
+/// Legacy Law R2 ratchet (RETIRED: `0` exceptions across the entire repository).
+///
+/// Every `Realization` thin-shell file (`crates/store/src/{fs_io,path_guard}.rs`,
+/// `crates/cli/src/{commands,main}.rs`, `bridges/llama/src/transport.rs`) carries strictly `0`
+/// direct `Rank 0` crate imports.
+pub const LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS: &[&str] = &[];
 
 /// Legacy Law R3 ratchet: sole permitted `Rank 1 -> Rank 2` dependency (`liminika-llm [runtime] ->
 /// liminika-store`). Any new upward rank inversion fails closed immediately.

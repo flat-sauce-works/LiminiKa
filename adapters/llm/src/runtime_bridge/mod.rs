@@ -144,10 +144,9 @@ pub enum RuntimeBridgeError {
         /// Underlying codec error (e.g., [`PrebakeError::FingerprintMismatch`]).
         error: PrebakeError,
     },
-    /// Shared `.lmnkc` prebake codec failure not tied to a single executor slot.
+    /// Shared `.lmnkc` prebake codec failure not tied to a single executor slot (zero raw path
+    /// payload).
     SharedPrebake {
-        /// Relative shared cache path that failed encoding or validation.
-        cache_rel_path: String,
         /// Underlying codec error.
         error: PrebakeError,
     },
@@ -158,12 +157,17 @@ pub enum RuntimeBridgeError {
         /// Missing slot identifier, if bound or explicitly requested.
         slot: Option<ExecutorSlotId>,
     },
-    /// `.lmnkc` path did not use the universal `.lmnkc` extension.
-    InvalidCacheExtension(String),
+    /// `.lmnkc` path did not use the universal `.lmnkc` extension (zero raw path payload).
+    InvalidCacheExtension,
     /// Decoded [`crate::prebake::PrebakeArtifact`] failed model-slot SimHash or dimension check.
     SlotConstructionFailed(ExecutorSlotId),
-    /// Bounded filesystem I/O error.
-    Io(String),
+    /// Sanitized bounded filesystem I/O error (structured `ErrorKind` only; zero raw path text).
+    Io {
+        /// Sanitized OS I/O error kind.
+        kind: std::io::ErrorKind,
+        /// Optional executor slot identifier associated with the I/O failure.
+        slot: Option<ExecutorSlotId>,
+    },
 }
 
 impl fmt::Display for RuntimeBridgeError {
@@ -174,14 +178,8 @@ impl fmt::Display for RuntimeBridgeError {
             Self::Prebake { slot, error } => {
                 write!(f, "prebake cache fault for slot {}: {error}", slot.0)
             }
-            Self::SharedPrebake {
-                cache_rel_path,
-                error,
-            } => {
-                write!(
-                    f,
-                    "shared prebake cache fault for '{cache_rel_path}': {error}"
-                )
+            Self::SharedPrebake { error } => {
+                write!(f, "shared prebake cache fault: {error}")
             }
             Self::UnregisteredSlot { space, slot } => match (space, slot) {
                 (Some(sp), Some(s)) => write!(
@@ -193,8 +191,8 @@ impl fmt::Display for RuntimeBridgeError {
                 (None, Some(s)) => write!(f, "unregistered executor slot {}", s.0),
                 (None, None) => write!(f, "unregistered executor slot"),
             },
-            Self::InvalidCacheExtension(p) => {
-                write!(f, "cache path '{p}' must use the .{EXT_CACHE} extension")
+            Self::InvalidCacheExtension => {
+                write!(f, "cache path must use the .{EXT_CACHE} extension")
             }
             Self::SlotConstructionFailed(slot) => {
                 write!(
@@ -203,7 +201,10 @@ impl fmt::Display for RuntimeBridgeError {
                     slot.0
                 )
             }
-            Self::Io(msg) => write!(f, "cache I/O error: {msg}"),
+            Self::Io { kind, slot } => match slot {
+                Some(s) => write!(f, "cache I/O error for slot {} ({kind:?})", s.0),
+                None => write!(f, "cache I/O error ({kind:?})"),
+            },
         }
     }
 }

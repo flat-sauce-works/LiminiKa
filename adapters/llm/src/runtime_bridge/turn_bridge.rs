@@ -652,11 +652,11 @@ fn classify_bridge_error(err: &RuntimeBridgeError) -> SlotHookErrorKind {
             ..
         }
         | RuntimeBridgeError::PathGuard(_)
-        | RuntimeBridgeError::InvalidCacheExtension(_) => SlotHookErrorKind::Incompatible,
+        | RuntimeBridgeError::InvalidCacheExtension => SlotHookErrorKind::Incompatible,
         RuntimeBridgeError::Prebake { .. }
         | RuntimeBridgeError::SharedPrebake { .. }
         | RuntimeBridgeError::SlotConstructionFailed(_) => SlotHookErrorKind::Corrupted,
-        RuntimeBridgeError::Io(_) => SlotHookErrorKind::Io,
+        RuntimeBridgeError::Io { .. } => SlotHookErrorKind::Io,
         RuntimeBridgeError::DomainRuntime(_) => SlotHookErrorKind::Other,
     }
 }
@@ -667,7 +667,7 @@ fn sanitized_hook_detail(err: &RuntimeBridgeError, slot: ExecutorSlotId) -> Stri
             format!("unregistered executor slot {}", slot.0)
         }
         RuntimeBridgeError::PathGuard(_) => format!("cache path rejected for slot {}", slot.0),
-        RuntimeBridgeError::InvalidCacheExtension(_) => {
+        RuntimeBridgeError::InvalidCacheExtension => {
             format!("invalid cache extension for slot {}", slot.0)
         }
         RuntimeBridgeError::Prebake { error, .. } => {
@@ -679,7 +679,7 @@ fn sanitized_hook_detail(err: &RuntimeBridgeError, slot: ExecutorSlotId) -> Stri
         RuntimeBridgeError::SlotConstructionFailed(_) => {
             format!("slot construction failed for slot {}", slot.0)
         }
-        RuntimeBridgeError::Io(_) => format!("cache I/O fault for slot {}", slot.0),
+        RuntimeBridgeError::Io { .. } => format!("cache I/O fault for slot {}", slot.0),
         RuntimeBridgeError::DomainRuntime(_) => format!("domain runtime fault for slot {}", slot.0),
     }
 }

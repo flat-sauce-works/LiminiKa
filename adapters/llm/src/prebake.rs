@@ -1143,5 +1143,26 @@ mod tests {
                 "expected container flags 0x{bad_flags:x} to be rejected"
             );
         }
+
+        // Cover PrebakeError::Container (truncated/malformed wire container) and
+        // PrebakeError::MissingSection (missing SECTION_PREBAKE_SIMHASH).
+        assert!(matches!(
+            PrebakeArtifact::decode(&[0u8; 8], &fp),
+            Err(PrebakeError::Container(_))
+        ));
+        let partial_inputs = &inputs[..5];
+        let mut partial_out = vec![0u8; required_container_len(partial_inputs).unwrap()];
+        let pn = encode_container(
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            0,
+            partial_inputs,
+            &mut partial_out,
+        )
+        .unwrap();
+        assert_eq!(
+            PrebakeArtifact::decode(&partial_out[..pn], &fp),
+            Err(PrebakeError::MissingSection)
+        );
     }
 }

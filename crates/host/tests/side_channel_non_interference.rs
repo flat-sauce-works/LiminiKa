@@ -715,6 +715,10 @@ fn public_mermaid_and_rollback_preserve_visibility_and_epoch_invariants() {
         !m_pub_live.contains("e=") && !m_pub_live.contains("w=0x"),
         "PublicOnly live Mermaid must not expose worldline epoch/window for dynamic secret turns: {m_pub_live}"
     );
+    assert!(
+        !m_pub_live.contains("[TEMPORAL]") && m_pub_live.contains("[COLD]"),
+        "PublicOnly live Mermaid must keep redacted dynamic secret spaces indistinguishable from COLD: {m_pub_live}"
+    );
 }
 
 #[test]
@@ -1041,5 +1045,223 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             && !peer_line.contains("e=")
             && !peer_line.contains("w=0x"),
         "PublicOnly live Mermaid must redact tension/spread/worldline badges from dynamic secret pulse: {peer_line}"
+    );
+}
+
+#[test]
+fn public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only() {
+    const PUBLIC_COUNT: usize = 4;
+    const LOCAL_EXTRA: usize = 256;
+
+    let origin = WallClockSec::new(1_770_000_000);
+    let telemetry = StaticTelemetrySource([1_024, 1_024]);
+
+    let build_world = |local_count: usize| -> DomainRuntime {
+        let mut spaces = Vec::with_capacity(PUBLIC_COUNT + local_count);
+        for i in 0..PUBLIC_COUNT {
+            let mut sp = make_space(
+                &format!("pub_room_{i}"),
+                false,
+                make_portable_egress_view_topo(),
+                0x1000_0000u32.wrapping_add(i as u32),
+            );
+            if i > 0 {
+                sp.parent = Some(0);
+                sp.parent_port = (i - 1) as u8;
+            }
+            spaces.push(sp);
+        }
+        for i in 0..local_count {
+            spaces.push(make_space(
+                &format!("local_vault_{i}"),
+                true,
+                make_secret_vault_topo(),
+                0xDEAD_0000u32.wrapping_add(i as u32),
+            ));
+        }
+        let bp = AtlasBlueprint {
+            spaces,
+            cross_links: Vec::new(),
+        };
+        DomainRuntime::new(
+            &bp,
+            Box::new(NoopStateStore::new()),
+            16,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("build runtime")
+    };
+
+    let mut world_0 = build_world(0);
+    let mut world_256 = build_world(LOCAL_EXTRA);
+
+    // Step all 256 local_only spaces in World B with high tension so local_plane populates all 256
+    // records and advances local_plane state, then lower local_vault_0 so local_plane triggers
+    // top-tension recomputation over its recorded set (positive control).
+    let sec_high = secret_tension_input(0xDEAD_BEEF);
+    let mut sec_low = secret_tension_input(0xDEAD_BEEF);
+    sec_low.observations[0].conflict_q7 = 40;
+    sec_low.observations[1].conflict_q7 = 40;
+    for idx in 0..LOCAL_EXTRA {
+        let sid = SpaceId((PUBLIC_COUNT + idx) as u32);
+        let mut b = StepBudget::new(8);
+        let _ = world_256
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
+                    base_input: &sec_high,
+                    query_sig: 0xDEAD_0000u32.wrapping_add(idx as u32),
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("confined turn");
+    }
+    {
+        let sid = SpaceId(PUBLIC_COUNT as u32);
+        let mut b = StepBudget::new(8);
+        let _ = world_256
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
+                    base_input: &sec_low,
+                    query_sig: 0xDEAD_0000,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("confined tension drop turn");
+    }
+
+    // Run identical public turn sequence across World A (0 local) and World B (256 local):
+    // First raise tension on public spaces under shared subtree root pub_room_0, then drop
+    // tension on pub_room_0 so `update_subtree_summary` triggers a deterministic recompute scan
+    // on `public_plane` while `pub_room_1` still holds tension.
+    let mut high_pub = calm_portable_input(0x1000_0000);
+    high_pub.observations[0].conflict_q7 = 110;
+    high_pub.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
+    high_pub.observations[0].age_epochs = AgeEpochs::new(2);
+    high_pub.observations[1].conflict_q7 = 110;
+    high_pub.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    high_pub.observations[1].age_epochs = AgeEpochs::new(2);
+    let mut low_pub = calm_portable_input(0x1000_0000);
+    low_pub.observations[0].conflict_q7 = 48;
+    low_pub.observations[0].lacuna_code = LACUNA_CODE_EXTERIOR;
+    low_pub.observations[1].conflict_q7 = 48;
+    low_pub.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+
+    let mut outcomes_0 = Vec::new();
+    let mut outcomes_256 = Vec::new();
+    for (step_idx, (space_idx, input)) in [
+        (0usize, &high_pub),
+        (1usize, &low_pub),
+        (2usize, &low_pub),
+        (0usize, &low_pub),
+        (3usize, &calm_portable_input(0x1000_0003)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sid = SpaceId(space_idx as u32);
+        let sig = 0x1000_0000u32.wrapping_add(space_idx as u32);
+        let mut b0 = StepBudget::new(8);
+        let mut b1 = StepBudget::new(8);
+        let out_0 = world_0
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
+                    base_input: input,
+                    query_sig: sig,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b0,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("world_0 public turn");
+        let out_256 = world_256
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: sid,
+                    base_input: input,
+                    query_sig: sig,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b1,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("world_256 public turn");
+        assert_eq!(
+            out_0.pulse, out_256.pulse,
+            "public pulse diverged at step {step_idx}"
+        );
+        assert_eq!(out_0.dormant_skipped, out_256.dormant_skipped);
+        assert_eq!(
+            out_0.unfolded_children.len(),
+            out_256.unfolded_children.len()
+        );
+        outcomes_0.push(out_0.pulse);
+        outcomes_256.push(out_256.pulse);
+    }
+    assert_eq!(outcomes_0, outcomes_256);
+
+    let pub_v0 = world_0.public_whole_view();
+    let pub_v256 = world_256.public_whole_view();
+    let loc_v0 = world_0.whole_view(TelemetryScope::LocalInclusive);
+    let loc_v256 = world_256.whole_view(TelemetryScope::LocalInclusive);
+
+    // 1. PublicOnly atlas selection & visible_space_count: strictly identical 0-touch scan count.
+    assert_eq!(pub_v0.visible_space_count(), PUBLIC_COUNT);
+    assert_eq!(pub_v256.visible_space_count(), PUBLIC_COUNT);
+    let (pub_ids_0, pub_nodes_scanned_0) =
+        pub_v0.filter_spaces_with_scan_count(DomainMapFilter::All);
+    let (pub_ids_256, pub_nodes_scanned_256) =
+        pub_v256.filter_spaces_with_scan_count(DomainMapFilter::All);
+    assert_eq!(pub_ids_0, pub_ids_256);
+    assert_eq!(pub_nodes_scanned_0, PUBLIC_COUNT);
+    assert_eq!(
+        pub_nodes_scanned_0, pub_nodes_scanned_256,
+        "PublicOnly atlas scan must not touch any of the 256 local_only spaces"
+    );
+
+    // Positive control: LocalInclusive atlas scan visits all 256 extra local_only spaces.
+    let (_, loc_nodes_scanned_0) = loc_v0.filter_spaces_with_scan_count(DomainMapFilter::All);
+    let (_, loc_nodes_scanned_256) = loc_v256.filter_spaces_with_scan_count(DomainMapFilter::All);
+    assert_eq!(loc_nodes_scanned_0, PUBLIC_COUNT);
+    assert_eq!(loc_nodes_scanned_256, PUBLIC_COUNT + LOCAL_EXTRA);
+
+    // 2. PublicOnly telemetry recompute scan iterations: Hit-Count Guard > 0 AND 0-touch invariance.
+    let pub_tel_scans_0 = pub_v0.telemetry_scan_iterations();
+    let pub_tel_scans_256 = pub_v256.telemetry_scan_iterations();
+    assert!(
+        pub_tel_scans_0 > 0,
+        "Hit-Count Guard: public telemetry recompute loop must actually fire"
+    );
+    assert_eq!(
+        pub_tel_scans_0, pub_tel_scans_256,
+        "PublicOnly telemetry recompute iterations must be invariant under 256 local_only spaces"
+    );
+    assert_eq!(pub_v0.live_telemetry(), pub_v256.live_telemetry());
+    assert_eq!(pub_v0.prior_telemetry(), pub_v256.prior_telemetry());
+    assert_eq!(pub_v0.boundary_strain(), pub_v256.boundary_strain());
+    assert_eq!(
+        pub_v0.render_live_mermaid(DomainMapFilter::All),
+        pub_v256.render_live_mermaid(DomainMapFilter::All)
+    );
+
+    // Positive control: LocalInclusive telemetry scan count grows strictly when 256 local spaces
+    // trigger recomputation.
+    let loc_tel_scans_0 = loc_v0.telemetry_scan_iterations();
+    let loc_tel_scans_256 = loc_v256.telemetry_scan_iterations();
+    assert!(
+        loc_tel_scans_256 > loc_tel_scans_0,
+        "Positive control: LocalInclusive telemetry scan count ({loc_tel_scans_256}) must exceed \
+         0-local baseline ({loc_tel_scans_0})"
     );
 }

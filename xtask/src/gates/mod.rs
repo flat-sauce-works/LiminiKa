@@ -12,6 +12,7 @@
 mod boundary_coverage;
 mod c_header_parity;
 mod code_corrosion;
+mod confinement_constitution;
 mod dag;
 mod dead_audit;
 mod doc_tone;
@@ -30,6 +31,7 @@ pub use self::c_header_parity::check_c_header_constant_parity;
 use self::code_corrosion::{
     check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
 };
+use self::confinement_constitution::check_confinement_constitution;
 use self::dag::{
     check_boundary_role_topology, check_default_deny_capability_matrix, check_dependency_dag,
     check_lockfile_per_crate_dep_policy, check_relative_topology_laws, check_zero_fs_crates,
@@ -74,6 +76,7 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(run_verification_envelope_checks(repo_root, &tree));
     violations.extend(check_frozen_archive_integrity(repo_root));
     violations.extend(check_unsafe_constitution(repo_root));
+    violations.extend(check_confinement_constitution(repo_root));
     violations.extend(check_isolated_crate_hygiene(repo_root));
     violations.extend(check_long_term_corrosion(repo_root));
     violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));

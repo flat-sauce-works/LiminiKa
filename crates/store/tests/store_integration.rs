@@ -527,3 +527,70 @@ fn corrupt_quarantine_refuses_symlink_reparse_or_directory_destination() {
 
     let _ = fs::remove_dir_all(&root_dir);
 }
+
+#[test]
+fn confidential_lmnkl_downgrade_barrier_integration_roundtrip() {
+    use liminika_liminal::{POLICY_TAG_SECRET, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS};
+    use liminika_store::decode_lmnkl_for_space;
+
+    let root_dir = unique_temp_dir("downgrade_barrier");
+    let topo = make_leaf_topology(true);
+    let topo_crc = compute_topology_crc32(&topo);
+    let bounds = default_bounds();
+
+    let mut last_pulse = BoundaryPulse::zeroed();
+    last_pulse.active_tag_mask = POLICY_TAG_SECRET;
+    last_pulse.taint_restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+    let mut ks = KernelState::new(4, 0);
+    ks.epoch_id = LogicalEpoch::new(4);
+
+    let state = DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            logical_epoch_id: LogicalEpoch::new(4),
+            last_active_unix_sec: WallClockSec::new(1_770_000_000),
+            decay_unit_sec: DecayUnitSec::DISABLED,
+            topology_crc32: topo_crc,
+            last_seen_parent_epoch: LogicalEpoch::ZERO,
+            phase_window_bits: 0,
+            last_pulse,
+        },
+        kernel_state: ks,
+        trace_bank: TraceBank::empty(),
+        bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
+        pending_map: PendingMap::empty(),
+    };
+    assert!(state.has_confidential_markers());
+
+    let raw = encode_lmnkl(&state, None).expect("encode confidential state");
+    assert_eq!(
+        decode_lmnkl_for_space(&raw, topo_crc, &IntegrityPolicy::RequireContentHash, false)
+            .unwrap_err(),
+        StateIoError::ConfidentialDowngradeDenied
+    );
+    let ok = decode_lmnkl_for_space(&raw, topo_crc, &IntegrityPolicy::RequireContentHash, true)
+        .expect("local_only space accepts confidential state");
+    assert!(ok.has_confidential_markers());
+
+    let store = LocalStateStore::new(
+        root_dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::RequireContentHash,
+    );
+    let _ = store
+        .save_state_file("local/vault.lmnkl", &state)
+        .expect("save confidential state");
+    assert_eq!(
+        store
+            .load_state_file_for_space("local/vault.lmnkl", topo_crc, false)
+            .unwrap_err(),
+        StateIoError::ConfidentialDowngradeDenied
+    );
+    let loaded = store
+        .load_state_file_for_space("local/vault.lmnkl", topo_crc, true)
+        .expect("local_only reload succeeds")
+        .expect("saved state exists");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(4));
+
+    let _ = fs::remove_dir_all(&root_dir);
+}

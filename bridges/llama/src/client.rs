@@ -278,10 +278,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             DiagnosticEventCode::KvTaintLatched,
         ));
 
+        // CONFINEMENT: Transmitted exclusively over validated numeric loopback endpoint with
+        // KV taint latch active and immediate `drop(body)` zero-scrub after write.
+        let wire_bytes = body.as_wire_bytes();
         let outcome = self.execute_with_bounded_retry(
             request.endpoint,
             request.dialect.endpoint_path(),
-            body.as_wire_bytes(),
+            wire_bytes,
             request.dialect,
             PackScope::LocalInclusive,
             sink,

@@ -687,6 +687,7 @@ mod tests {
         let spec = MonitoredErrorEnum {
             file: "crates/demo/src/err.rs",
             enum_name: "SampleError",
+            forbid_raw_string: false,
         };
         let test_only = extract_test_only_code(enum_src);
         let c_header = concat!(

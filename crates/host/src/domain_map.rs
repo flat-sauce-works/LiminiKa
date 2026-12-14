@@ -406,6 +406,7 @@ struct SpaceTelemetryRecord {
     policy_tag: PolicyTag,
     restrict_mask: u8,
     ever_active: bool,
+    ever_recorded: bool,
 }
 
 impl SpaceTelemetryRecord {
@@ -421,6 +422,7 @@ impl SpaceTelemetryRecord {
             policy_tag: PolicyTag::NONE,
             restrict_mask: 0,
             ever_active: false,
+            ever_recorded: false,
         }
     }
 
@@ -476,7 +478,9 @@ struct TelemetryPlane {
     live_second_frozen: FrozenPeakRecord,
     prior_second_frozen: FrozenPeakRecord,
     records: Box<[SpaceTelemetryRecord]>,
+    recorded_ids: Vec<SpaceId>,
     total_active_tensions: usize,
+    scan_iterations: u64,
 }
 
 impl TelemetryPlane {
@@ -493,7 +497,9 @@ impl TelemetryPlane {
             live_second_frozen: FrozenPeakRecord::EMPTY,
             prior_second_frozen: FrozenPeakRecord::EMPTY,
             records: vec![SpaceTelemetryRecord::empty(); space_count].into_boxed_slice(),
+            recorded_ids: Vec::new(),
             total_active_tensions: 0,
+            scan_iterations: 0,
         }
     }
 
@@ -553,6 +559,10 @@ impl TelemetryPlane {
         rec.tension_kind = tension_kind;
         rec.policy_tag = policy_tag;
         rec.restrict_mask = restrict_mask;
+        if !rec.ever_recorded {
+            rec.ever_recorded = true;
+            self.recorded_ids.push(space_id);
+        }
         if newly_active {
             rec.ever_active = true;
             self.live.total_active_temporal = self.live.total_active_temporal.saturating_add(1);
@@ -743,11 +753,13 @@ impl TelemetryPlane {
     fn rebuild_top_tensions(&mut self) {
         self.live.top_tensions = [TensionEntry::empty(); TELEMETRY_TOP_TENSION_CAP];
         let mut count = 0usize;
-        for (raw_id, &rec) in self.records.iter().enumerate() {
+        for &space_id in &self.recorded_ids {
+            self.scan_iterations = self.scan_iterations.saturating_add(1);
+            let rec = self.records[space_id.index()];
             if !rec.has_signal() {
                 continue;
             }
-            let cand = rec.as_tension_entry(SpaceId(raw_id as u32));
+            let cand = rec.as_tension_entry(space_id);
             let cand_key = tension_sort_key(cand);
             if count < TELEMETRY_TOP_TENSION_CAP {
                 self.live.top_tensions[count] = cand;
@@ -831,7 +843,9 @@ impl TelemetryPlane {
         {
             let mut max_t = 0u8;
             let mut max_s = 0u8;
-            for rec in self.records.iter() {
+            for &space_id in &self.recorded_ids {
+                self.scan_iterations = self.scan_iterations.saturating_add(1);
+                let rec = self.records[space_id.index()];
                 if rec.subtree_root == upd.subtree_root && rec.has_signal() {
                     if rec.tension_q7 > max_t {
                         max_t = rec.tension_q7;
@@ -907,12 +921,13 @@ impl TelemetryPlane {
     fn rebuild_frozen_peaks(&mut self) {
         let mut best = FrozenPeakRecord::EMPTY;
         let mut second = FrozenPeakRecord::EMPTY;
-        for (raw_id, rec) in self.records.iter().enumerate() {
+        for &id in &self.recorded_ids {
+            self.scan_iterations = self.scan_iterations.saturating_add(1);
+            let rec = self.records[id.index()];
             let d = rec.frozen_delta;
             if d == 0 {
                 continue;
             }
-            let id = SpaceId(raw_id as u32);
             let cand = FrozenPeakRecord {
                 space_id: Some(id),
                 delta: d,
@@ -1008,6 +1023,17 @@ impl MapTelemetryIndex {
         match scope {
             TelemetryScope::PublicOnly => self.public_plane.prior_strain,
             TelemetryScope::LocalInclusive => self.local_plane.prior_strain,
+        }
+    }
+
+    /// Returns the cumulative deterministic internal scan iteration counter for `scope`'s
+    /// isolated telemetry plane (`public_plane` never scans unrecorded `local_only` slots).
+    #[inline(always)]
+    #[must_use]
+    pub const fn plane_scan_iterations(&self, scope: TelemetryScope) -> u64 {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_plane.scan_iterations,
+            TelemetryScope::LocalInclusive => self.local_plane.scan_iterations,
         }
     }
 
@@ -1241,7 +1267,7 @@ fn append_live_node_line(
 
     let status = match node.temporal_kind {
         TemporalKind::Timeless => String::from("TIMELESS"),
-        TemporalKind::Temporal if dynamic_redacted => String::from("TEMPORAL"),
+        TemporalKind::Temporal if dynamic_redacted => String::from("COLD"),
         TemporalKind::Temporal => {
             let hdr = observer_index.header(id).copied().unwrap_or_default();
             if hdr.is_unstepped() {

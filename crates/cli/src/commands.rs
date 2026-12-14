@@ -8,12 +8,13 @@
 //! - `check <file.lmnk> [--detach-local]`
 //! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256]`
 //!   `[--sign-key <key>] [--asset-root <dir>]`
-//! - `verify <file.lmnkp> [--pubkey <pub>]`
+//! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--steps N] [--json]`
 //! - `inspect <file.lmnk> [--mermaid] [--detach-local]`
 //! - `keygen --secret <secret.key> --public <public.pub>`
+//! - `init <out.lmnk> [--force]`
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -24,6 +25,12 @@ use liminika_store::{
     SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
     default_host_bounds, default_host_residual, digest_to_hex, pack_lmnk_to_lmnkp,
     validate_local_output_path, verify_lmnkp, write_lmnkp_file_atomic,
+};
+
+use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
+use crate::simulate::{
+    DEFAULT_SIMULATION_STEPS, MAX_SIMULATION_STEPS, format_simulation_report_json,
+    format_simulation_report_text, simulate_lmnk_source, simulate_lmnkp_bytes,
 };
 
 /// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
@@ -59,13 +66,21 @@ pub enum CliCommand {
         /// Optional directory root for resolving relative `resource` paths (defaults to input dir).
         asset_root: Option<PathBuf>,
     },
-    /// Verify a `.lmnkp` package fail-closed (64B Store-ZIP framing, three-stage validation,
-    /// SHA-256/BLAKE3 digest, optional strict Ed25519 signature, immutable resources, and Atlas).
+    /// Verify a `.lmnkp` package (or `.lmnk` blueprint with `--simulate`) fail-closed:
+    /// 64B Store-ZIP framing, three-stage validation, SHA-256/BLAKE3 digest, optional strict
+    /// Ed25519 signature, immutable resources, Atlas audit, and optional bounded in-memory
+    /// simulation with `ddmin` counterexample shrinking and public-seal verification.
     Verify {
-        /// Path to the `.lmnkp` package file.
+        /// Path to the `.lmnkp` package file (or `.lmnk` blueprint when `simulate` is `true`).
         input: PathBuf,
-        /// Optional path to a raw 32-byte Ed25519 verifying public key file.
+        /// Optional path to a raw 32-byte Ed25519 verifying public key file (`.lmnkp` only).
         pubkey: Option<PathBuf>,
+        /// Run bounded in-memory twin-world simulation, public-seal audit, and `ddmin` shrinking.
+        simulate: bool,
+        /// Bounded simulation event budget (`1..=256`, default `16`).
+        steps: usize,
+        /// Emit canonical machine-readable JSON output for simulation verification.
+        json: bool,
     },
     /// Inspect a `.lmnk` blueprint and emit either a write-only Mermaid graph (`--mermaid`) or a
     /// space summary.
@@ -84,6 +99,13 @@ pub enum CliCommand {
         /// Output path for the raw 32-byte verifying public key.
         public_out: PathBuf,
     },
+    /// Initialize a self-contained starter `.lmnk` blueprint on disk.
+    Init {
+        /// Output path for the generated `.lmnk` blueprint.
+        output: PathBuf,
+        /// Overwrite an existing `.lmnk` file if present.
+        force: bool,
+    },
 }
 
 /// Structured fail-closed error returned by `liminika-cli`.
@@ -99,6 +121,8 @@ pub enum CliError {
     Package(LmnkPackageError),
     /// Cryptographic key or integrity error.
     Integrity(IntegrityError),
+    /// Bounded in-memory simulation or `.lmnkp` public-seal audit detected a violation.
+    SimulationFailed(String),
     /// Bounded filesystem or output-stream I/O error.
     Io(String),
 }
@@ -111,6 +135,7 @@ impl fmt::Display for CliError {
             Self::Compile(e) => write!(f, "{e}"),
             Self::Package(e) => write!(f, "{e}"),
             Self::Integrity(e) => write!(f, "{e}"),
+            Self::SimulationFailed(msg) => write!(f, "simulation verification failed: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }
@@ -164,6 +189,7 @@ where
         "verify" => parse_verify_args(&mut it),
         "inspect" => parse_inspect_args(&mut it),
         "keygen" => parse_keygen_args(&mut it),
+        "init" => parse_init_args(&mut it),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}' (run `liminika --help`)"
         ))),
@@ -272,6 +298,10 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
 fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut pubkey: Option<PathBuf> = None;
+    let mut simulate = false;
+    let mut steps = DEFAULT_SIMULATION_STEPS;
+    let mut steps_explicit = false;
+    let mut json = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -281,6 +311,25 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 })?;
                 pubkey = Some(PathBuf::from(val));
             }
+            "--simulate" => simulate = true,
+            "--steps" => {
+                let val = it.next().ok_or_else(|| {
+                    CliError::Usage("missing value for `--steps <N>`".to_string())
+                })?;
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    CliError::Usage(format!(
+                        "invalid `--steps` value '{val}' (expected integer 1..={MAX_SIMULATION_STEPS})"
+                    ))
+                })?;
+                if parsed == 0 || parsed > MAX_SIMULATION_STEPS {
+                    return Err(CliError::Usage(format!(
+                        "`--steps` value {parsed} out of range (expected 1..={MAX_SIMULATION_STEPS})"
+                    )));
+                }
+                steps = parsed;
+                steps_explicit = true;
+            }
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `verify`")));
@@ -288,7 +337,7 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
             path => {
                 if input.is_some() {
                     return Err(CliError::Usage(
-                        "`verify` accepts exactly one <file.lmnkp> argument".to_string(),
+                        "`verify` accepts exactly one <file.lmnkp|file.lmnk> argument".to_string(),
                     ));
                 }
                 input = Some(PathBuf::from(path));
@@ -298,10 +347,53 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
 
     let Some(input) = input else {
         return Err(CliError::Usage(
-            "liminika verify <file.lmnkp> [--pubkey <pub>]".to_string(),
+            "liminika verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] \
+             [--steps N] [--json]"
+                .to_string(),
         ));
     };
-    Ok(CliCommand::Verify { input, pubkey })
+    if (steps_explicit || json) && !simulate {
+        return Err(CliError::Usage(
+            "`--steps` and `--json` require `--simulate` on `verify`".to_string(),
+        ));
+    }
+    Ok(CliCommand::Verify {
+        input,
+        pubkey,
+        simulate,
+        steps,
+        json,
+    })
+}
+
+fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
+    let mut output: Option<PathBuf> = None;
+    let mut force = false;
+
+    for arg in it.by_ref() {
+        match arg.as_str() {
+            "--force" => force = true,
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            s if s.starts_with('-') => {
+                return Err(CliError::Usage(format!("unknown flag '{s}' for `init`")));
+            }
+            path => {
+                if output.is_some() {
+                    return Err(CliError::Usage(
+                        "`init` accepts exactly one <out.lmnk> argument".to_string(),
+                    ));
+                }
+                output = Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    let Some(output) = output else {
+        return Err(CliError::Usage(
+            "liminika init <out.lmnk> [--force]".to_string(),
+        ));
+    };
+    Ok(CliCommand::Init { output, force })
 }
 
 fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
@@ -446,7 +538,13 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             asset_root.as_deref(),
             out,
         ),
-        CliCommand::Verify { input, pubkey } => cmd_verify(input, pubkey.as_deref(), out),
+        CliCommand::Verify {
+            input,
+            pubkey,
+            simulate,
+            steps,
+            json,
+        } => cmd_verify(input, pubkey.as_deref(), *simulate, *steps, *json, out),
         CliCommand::Inspect {
             input,
             mermaid,
@@ -456,6 +554,7 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             secret_out,
             public_out,
         } => cmd_keygen(secret_out, public_out, out),
+        CliCommand::Init { output, force } => cmd_init(output, *force, out),
     }
 }
 
@@ -469,9 +568,11 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
                liminika check <file.{EXT_BLUEPRINT}> [--detach-local]\n\
                liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] [--hash blake3|sha256] \
              [--sign-key <key>] [--asset-root <dir>]\n\
-               liminika verify <file.{EXT_PACKAGE}> [--pubkey <pub>]\n\
+               liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
+             [--simulate] [--steps N] [--json]\n\
                liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local]\n\
                liminika keygen --secret <secret.key> --public <public.pub>\n\
+               liminika init <out.{EXT_BLUEPRINT}> [--force]\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")
         ),
@@ -613,8 +714,42 @@ fn cmd_pack<W: Write>(
 fn cmd_verify<W: Write>(
     input: &Path,
     pubkey_path: Option<&Path>,
+    simulate: bool,
+    steps: usize,
+    json: bool,
     out: &mut W,
 ) -> Result<(), CliError> {
+    let is_lmnk_ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXT_BLUEPRINT));
+
+    if is_lmnk_ext && simulate {
+        if pubkey_path.is_some() {
+            return Err(CliError::Usage(
+                "`--pubkey` is valid only for `.lmnkp` package verification".to_string(),
+            ));
+        }
+        let raw = read_lmnk_bounded(input)?;
+        let rel = blueprint_rel_label(input);
+        let report = simulate_lmnk_source(&raw, &rel, steps)?;
+        let target_label = input.display().to_string();
+        let rendered = if json {
+            format_simulation_report_json(&target_label, &report)
+        } else {
+            format_simulation_report_text(&target_label, &report)
+        };
+        write_line(out, &rendered)?;
+        if !report.passed {
+            let reason = report.violation.as_ref().map_or_else(
+                || "bounded simulation failed".to_string(),
+                |v| v.detail.clone(),
+            );
+            return Err(CliError::SimulationFailed(reason));
+        }
+        return Ok(());
+    }
+
     let bytes = read_lmnkp_bounded(input)?;
     let policy = match pubkey_path {
         Some(pk_path) => {
@@ -622,6 +757,39 @@ fn cmd_verify<W: Write>(
         }
         None => IntegrityPolicy::RequireContentHash,
     };
+
+    if simulate {
+        let (verified, report) = simulate_lmnkp_bytes(&bytes, &policy, steps)?;
+        let target_label = input.display().to_string();
+        if json {
+            write_line(out, &format_simulation_report_json(&target_label, &report))?;
+        } else {
+            let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
+            write_line(
+                out,
+                &format!(
+                    "VERIFIED {} trust={} hash={} digest={} spaces={} resources={} \
+                     public_base_crc32=0x{:08X}",
+                    input.display(),
+                    verified.integrity.trust_level,
+                    verified.integrity.algorithm,
+                    digest_hex,
+                    report.spaces_total,
+                    verified.document.resources.len(),
+                    report.public_base_crc32,
+                ),
+            )?;
+            write_line(out, &format_simulation_report_text(&target_label, &report))?;
+        }
+        if !report.passed {
+            let reason = report.violation.as_ref().map_or_else(
+                || "bounded simulation failed".to_string(),
+                |v| v.detail.clone(),
+            );
+            return Err(CliError::SimulationFailed(reason));
+        }
+        return Ok(());
+    }
 
     let verified = verify_lmnkp(bytes, &policy)?;
     let (_bp, atlas) = verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
@@ -862,6 +1030,67 @@ fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Re
     )
 }
 
+fn cmd_init<W: Write>(output: &Path, force: bool, out: &mut W) -> Result<(), CliError> {
+    validate_local_output_path(output)?;
+    let has_lmnk_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(EXT_BLUEPRINT));
+    if !has_lmnk_ext {
+        return Err(CliError::Usage(format!(
+            "`init` output path must use `.{EXT_BLUEPRINT}` extension"
+        )));
+    }
+    if output.exists() && !force {
+        return Err(CliError::Io(format!(
+            "refusing to overwrite existing '{}' (pass `--force` to replace)",
+            output.display()
+        )));
+    }
+    let label = blueprint_rel_label(output);
+    let stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(DEFAULT_STARTER_ROOT_NAME);
+    let content = render_starter_blueprint(&label, stem);
+    let parsed = parse_and_validate_lmnk(&content).map_err(SpecCompileError::from)?;
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CliError::Io(format!(
+                "cannot create directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut file = if force {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(output)
+    } else {
+        OpenOptions::new().write(true).create_new(true).open(output)
+    }
+    .map_err(|e| CliError::Io(format!("cannot create '{}': {e}", output.display())))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| CliError::Io(format!("cannot write '{}': {e}", output.display())))?;
+    file.sync_all()
+        .map_err(|e| CliError::Io(format!("cannot flush '{}': {e}", output.display())))?;
+
+    write_line(
+        out,
+        &format!(
+            "INITIALIZED {} bytes={} spaces={}",
+            output.display(),
+            content.len(),
+            parsed.spaces.len(),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,8 +1144,30 @@ mod tests {
             CliCommand::Verify {
                 input: PathBuf::from("a.lmnkp"),
                 pubkey: Some(PathBuf::from("k.pub")),
+                simulate: false,
+                steps: DEFAULT_SIMULATION_STEPS,
+                json: false,
             }
         );
+        assert_eq!(
+            parse_cli_args(["verify", "a.lmnk", "--simulate", "--steps", "24", "--json",]).unwrap(),
+            CliCommand::Verify {
+                input: PathBuf::from("a.lmnk"),
+                pubkey: None,
+                simulate: true,
+                steps: 24,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["init", "starter.lmnk", "--force"]).unwrap(),
+            CliCommand::Init {
+                output: PathBuf::from("starter.lmnk"),
+                force: true,
+            }
+        );
+        assert!(parse_cli_args(["verify", "a.lmnkp", "--json"]).is_err());
+        assert!(parse_cli_args(["verify", "a.lmnk", "--simulate", "--steps", "0"]).is_err());
         assert_eq!(
             parse_cli_args(["inspect", "a.lmnk", "--mermaid"]).unwrap(),
             CliCommand::Inspect {
@@ -996,6 +1247,9 @@ mod tests {
                 &CliCommand::Verify {
                     input: bad_pkg,
                     pubkey: None,
+                    simulate: false,
+                    steps: DEFAULT_SIMULATION_STEPS,
+                    json: false,
                 },
                 &mut out,
             ),
@@ -1024,11 +1278,18 @@ mod tests {
                 &CliCommand::Verify {
                     input: valid_pkg,
                     pubkey: Some(bad_pub),
+                    simulate: false,
+                    steps: DEFAULT_SIMULATION_STEPS,
+                    json: false,
                 },
                 &mut out,
             ),
             Err(CliError::Integrity(_))
         ));
+
+        let sim_err = CliError::SimulationFailed("counterexample found".to_string());
+        assert!(matches!(sim_err, CliError::SimulationFailed(_)));
+        assert!(sim_err.to_string().contains("counterexample"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

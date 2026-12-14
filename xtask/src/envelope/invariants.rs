@@ -520,6 +520,25 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "vector2_slot_cache_partition_isolation_and_path_sanitized_errors",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "crates/host/tests/side_channel_non_interference.rs",
+                fn_name: "public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/tests/secret_confinement.rs",
+                fn_name: "public_sketch_index_and_packer_zero_touch_0_vs_256_confined_items",
+                allow_ignored: false,
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "declassify_constitution",
+                file: "xtask/src/gates/confinement_constitution.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/confinement_constitution.rs",
+                fn_name: "positive_and_negative_controls_for_declassify_constitution_and_security_errors",
+                allow_ignored: false,
+            },
         ],
     },
     InvariantObligation {
@@ -756,6 +775,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "crates/store/tests/store_integration.rs",
+                fn_name: "confidential_lmnkl_downgrade_barrier_integration_roundtrip",
+                allow_ignored: false,
+            },
             VerificationAnchor::FuzzTarget {
                 file: "fuzz/fuzz_targets/lmnkl_state.rs",
             },
@@ -796,6 +820,21 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::RustTest {
                 file: "crates/cli/tests/cli_e2e.rs",
                 fn_name: "cli_check_inspect_pack_verify_across_all_example_blueprints",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/cli/tests/simulate_and_init.rs",
+                fn_name: "cli_init_pack_and_verify_simulate_e2e_text_and_json",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/cli/tests/simulate_and_init.rs",
+                fn_name: "cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "crates/cli/tests/simulate_and_init.rs",
+                fn_name: "lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package",
                 allow_ignored: false,
             },
             VerificationAnchor::FuzzTarget {

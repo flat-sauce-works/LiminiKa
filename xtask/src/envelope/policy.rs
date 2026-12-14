@@ -314,6 +314,8 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "boundary_coverage",
     "wire_audit",
     "excisions",
+    "declassify_constitution",
+    "no_raw_string_security_error",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
@@ -814,13 +816,61 @@ pub const ALLOWED_REPO_LOCKFILES: &[&str] = &[
     "bridges/llama/Cargo.lock",
 ];
 
-/// Public boundary error enum monitored for test-only variant firing coverage.
+/// Audited `(file_rel, method_name)` definitions permitted to declassify confined text or wire
+/// buffers in production code (adding any new declassification method outside this table fails
+/// closed).
+pub const ALLOWED_DECLASSIFY_DEFINITIONS: &[(&str, &str)] = &[
+    ("adapters/llm/src/confinement.rs", "expose_confined_str"),
+    ("adapters/llm/src/confinement.rs", "expose_for_local_scope"),
+    ("bridges/llama/src/wire.rs", "as_wire_bytes"),
+];
+
+/// Audited production `src/` files permitted to invoke declassification methods listed in
+/// [`ALLOWED_DECLASSIFY_DEFINITIONS`].
+pub const ALLOWED_DECLASSIFY_CALL_FILES: &[&str] = &[
+    "adapters/llm/src/confinement.rs",
+    "adapters/llm/src/packer.rs",
+    "bridges/llama/src/wire.rs",
+    "bridges/llama/src/client.rs",
+];
+
+/// Strict upper ceiling on production declassification call sites across the entire repository.
+pub const MAX_DECLASSIFY_CALLS: usize = 5;
+
+/// Minimum non-whitespace character count required after `CONFINEMENT:` in `// CONFINEMENT:`
+/// rationale comments guarding every production declassification call site.
+pub const MIN_CONFINEMENT_COMMENT_BODY_CHARS: usize = 12;
+
+/// Trait names prohibited inside `#[derive(...)]` on any `Confined*` type or entry in
+/// [`CONFINED_SECRET_TYPE_NAMES`] (prevents raw debug dumping, short-circuit equality timing
+/// side-channels, and accidental hash-key leakage).
+pub const CONFINED_FORBIDDEN_DERIVES: &[&str] = &["Debug", "PartialEq", "Eq", "Hash"];
+
+/// Explicitly registered secret-bearing type identifiers subject to [`CONFINED_FORBIDDEN_DERIVES`]
+/// alongside every `Confined*`-prefixed struct or enum.
+pub const CONFINED_SECRET_TYPE_NAMES: &[&str] = &[
+    "ConfinedText",
+    "ConfinedWireBody",
+    "BoundaryTextItem",
+    "LoopbackConfinedRequest",
+    "SigningKeyPair",
+];
+
+/// Raw heap string/path/byte-buffer type names forbidden inside `forbid_raw_string` security
+/// boundary error enums (`NoRawStringInSecurityError`).
+pub const SECURITY_ERROR_FORBIDDEN_FIELD_TYPES: &[&str] = &["String", "PathBuf", "OsString", "Vec"];
+
+/// Public boundary error enum monitored for test-only variant firing coverage and optional
+/// raw-string payload prohibition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitoredErrorEnum {
     /// Repository-relative POSIX source file declaring `pub enum <enum_name>`.
     pub file: &'static str,
     /// Exact Rust enum identifier.
     pub enum_name: &'static str,
+    /// When `true`, `NoRawStringInSecurityError` forbids `String` / `PathBuf` / `OsString` / `Vec`
+    /// fields anywhere in this enum's variant definitions.
+    pub forbid_raw_string: bool,
 }
 
 /// Monitored public boundary error enums whose variants are dynamically extracted and verified
@@ -829,74 +879,107 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "crates/kernel/src/topology.rs",
         enum_name: "TopologyError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/core/src/container.rs",
         enum_name: "ContainerError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/spec/src/parser.rs",
         enum_name: "SpecErrorKind",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/spec/src/validate.rs",
         enum_name: "SpecDiagnosticKind",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/path_policy.rs",
         enum_name: "PathGuardError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/state_store.rs",
         enum_name: "StateStoreError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/atlas.rs",
         enum_name: "AtlasError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/pager.rs",
         enum_name: "PagerError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "crates/host/src/pager.rs",
+        enum_name: "SlotHookErrorKind",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/runtime.rs",
         enum_name: "DomainRuntimeError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/host/src/overlay.rs",
         enum_name: "OverlayError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "crates/store/src/integrity.rs",
         enum_name: "IntegrityError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/store/src/package.rs",
         enum_name: "LmnkPackageError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/store/src/spec_bridge.rs",
         enum_name: "SpecCompileError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/store/src/state_io.rs",
         enum_name: "StateIoError",
+        forbid_raw_string: false,
     },
     MonitoredErrorEnum {
         file: "crates/cli/src/commands.rs",
         enum_name: "CliError",
+        forbid_raw_string: false,
+    },
+    MonitoredErrorEnum {
+        file: "adapters/llm/src/prebake.rs",
+        enum_name: "PrebakeError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "adapters/llm/src/runtime_bridge/mod.rs",
+        enum_name: "RuntimeBridgeError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "bridges/llama/src/error.rs",
         enum_name: "BridgeError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "bridges/llama/src/error.rs",
         enum_name: "HttpError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
         file: "bridges/llama/src/error.rs",
         enum_name: "JsonError",
+        forbid_raw_string: true,
     },
 ];
 

@@ -110,7 +110,7 @@ impl BudgetHint {
 }
 
 /// One scored candidate submitted to the [`Boundary Budget Packer`](crate::packer).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PackCandidate {
     /// Deterministic stable candidate identifier used for tie-breaking.
     pub id: u32,
@@ -206,7 +206,7 @@ pub struct LocalPackAudit {
 }
 
 /// Scope-typed packing output guaranteeing confined text can never inhabit [`PublicText`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ScopedPackOutcome {
     /// Result of [`PackScope::PublicOnly`] packing: `context` has 0-bit non-interference and
     /// `audit` is strictly separated for local diagnostics.
@@ -337,6 +337,8 @@ where
                     }
                 }
             } else {
+                // CONFINEMENT: Reached exclusively under `PackScope::LocalInclusive`; output stays
+                // sealed inside `ScopedPackOutcome::Local { text: ConfinedText, .. }`.
                 cand.item.expose_for_local_scope().trim()
             };
             if raw_text.is_empty() {

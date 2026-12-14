@@ -14,7 +14,11 @@ use std::fmt;
 
 use liminika_core::{BoundBank, PendingMap, TraceBank};
 use liminika_kernel::KernelState;
-use liminika_liminal::{BoundaryPulse, LogicalEpoch, PENDING_MAP_CAPACITY, TRACE_BANK_CAPACITY};
+use liminika_liminal::{
+    BoundaryPulse, LogicalEpoch, PENDING_MAP_CAPACITY, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, TRACE_BANK_CAPACITY,
+    restrict_blocks_egress,
+};
 
 use crate::clock::{AbsenceClockMode, DecayUnitSec, WallClockSec};
 use crate::path_policy::{PathGuardError, validate_archive_relative_path};
@@ -153,6 +157,46 @@ impl DormantSpaceState {
                 self.meta.last_active_unix_sec.high_water(now_unix_sec);
         }
         applied
+    }
+
+    /// Returns `true` when this dormant snapshot carries any persisted confidential or
+    /// `local_only` marker (`POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`,
+    /// or `RESTRICT_NO_EGRESS`) inside `meta.last_pulse`, occupied `trace_bank` slots, or active
+    /// `pending_map` entries.
+    #[must_use]
+    pub fn has_confidential_markers(&self) -> bool {
+        const CONF_TAGS: u8 = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+        const CONF_RESTRICT: u8 = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+        let pulse = &self.meta.last_pulse;
+        if PolicyTag::new(pulse.active_tag_mask).has_any(CONF_TAGS)
+            || restrict_blocks_egress(pulse.taint_restrict_mask)
+            || (pulse.taint_restrict_mask & CONF_RESTRICT) != 0
+        {
+            return true;
+        }
+        for idx in 0..HOST_TRACE_CAP {
+            if let Some(slot) = self.trace_bank.get(idx)
+                && slot.is_occupied()
+                && (slot.policy_tag.has_any(CONF_TAGS)
+                    || restrict_blocks_egress(slot.restrict_mask)
+                    || (slot.restrict_mask & CONF_RESTRICT) != 0)
+            {
+                return true;
+            }
+        }
+        for idx in 0..HOST_PENDING_CAP {
+            if let Some(entry) = self.pending_map.get(idx) {
+                let raw = entry.face.raw();
+                if raw.policy_tag.has_any(CONF_TAGS)
+                    || restrict_blocks_egress(raw.restrict_mask)
+                    || (raw.restrict_mask & CONF_RESTRICT) != 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
