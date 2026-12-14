@@ -43,8 +43,8 @@ use crate::invariants::{
     CHANNEL_BIT_PRESSURE, CHANNEL_BIT_ROLE_ANCHOR, CHANNEL_BIT_ROLE_RESIDUAL,
     CHANNEL_BIT_ROLE_TEMPORAL, CHANNEL_BIT_TAG_MATCH, FULL_CHANNEL_MASK, FULL_SIG_MASK,
     LENS_FLAG_EXTERIOR_AS_PREDICTED, LENS_KNOWN_FLAGS, MIN_OVERLAP_BITS, POD_SIZE_CONTACT_LENS,
-    POD_SIZE_PORT_WINDOW, PORT_ROLE_RESIDUAL, RESIDUAL_DOMAIN_ID, SIG_BAND_BITS, SIG_BAND_COUNT,
-    SIG_BAND_MASK,
+    POD_SIZE_PORT_WINDOW, PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, RESIDUAL_DOMAIN_ID,
+    SIG_BAND_BITS, SIG_BAND_COUNT, SIG_BAND_MASK,
 };
 use crate::junction::{ChannelFace, ChannelMaskSpec, ChannelPool};
 use crate::topology::{PortSpec, SpaceTopology};
@@ -130,11 +130,14 @@ impl ContactLens {
         }
     }
 
-    /// Validates structural flag, known policy-tag mask, and reserved invariants.
+    /// Validates structural flag, known port-role mask, known policy-tag mask, and reserved
+    /// invariants.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self) -> bool {
         (self.lens_flags & !LENS_KNOWN_FLAGS) == 0
+            && (self.accept_roles & !PORT_ROLE_KNOWN_MASK) == 0
+            && (self.forbid_roles & !PORT_ROLE_KNOWN_MASK) == 0
             && (self.accept_tags & !POLICY_TAG_KNOWN_MASK) == 0
             && (self.forbid_tags & !POLICY_TAG_KNOWN_MASK) == 0
             && self.reserved == 0
@@ -409,6 +412,24 @@ mod tests {
             ProjectedChannel::Predicted(_) => {
                 panic!("egress sink must never downgrade to Predicted")
             }
+        }
+    }
+
+    #[test]
+    fn contact_lens_rejects_reserved_role_bits_fail_closed() {
+        let mut valid = ContactLens::open(0, 0);
+        valid.accept_roles = PORT_ROLE_KNOWN_MASK;
+        valid.forbid_roles = PORT_ROLE_KNOWN_MASK;
+        assert!(valid.is_valid());
+
+        for bad_bit in [1u8 << 6, 1u8 << 7, !PORT_ROLE_KNOWN_MASK] {
+            let mut bad_accept = ContactLens::open(0, 0);
+            bad_accept.accept_roles = bad_bit;
+            assert!(!bad_accept.is_valid());
+
+            let mut bad_forbid = ContactLens::open(0, 0);
+            bad_forbid.forbid_roles = bad_bit;
+            assert!(!bad_forbid.is_valid());
         }
     }
 }

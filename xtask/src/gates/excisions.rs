@@ -99,13 +99,17 @@ pub fn scan_ident_tombstones_in_code(
     violations
 }
 
-/// Extracts Rust `///`/`//!` doc comments and `fn <name>` test function identifiers from raw Rust
-/// source, returning `(1-based lineno, line_text)` pairs for Layer C scanning.
+/// Extracts Rust `///`/`//!` doc comments, `//` line comments (excluding standard 2-line path and
+/// SPDX headers), and `fn <name>` test function identifiers from raw Rust source, returning
+/// `(1-based lineno, line_text)` pairs for Layer C scanning.
 fn extract_rust_doc_and_test_fn_lines(raw_rs: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (idx, raw_line) in raw_rs.lines().enumerate() {
         let trimmed = raw_line.trim_start();
-        if trimmed.starts_with("///") || trimmed.starts_with("//!") {
+        if trimmed.starts_with("//") {
+            if idx < 2 && (trimmed.starts_with("// name:") || trimmed.starts_with("// SPDX-")) {
+                continue;
+            }
             out.push((idx + 1, trimmed.to_string()));
         }
     }
@@ -267,7 +271,9 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         let is_active_rs = (rel.starts_with("crates/")
             || rel.starts_with("adapters/")
             || rel.starts_with("bridges/")
-            || rel.starts_with("xtask/"))
+            || rel.starts_with("xtask/")
+            || rel.starts_with("eval/")
+            || rel.starts_with("fuzz/"))
             && rel.ends_with(".rs");
         let is_c_surface = (rel.starts_with("ffi/include/")
             || rel.starts_with("ffi/tests/")

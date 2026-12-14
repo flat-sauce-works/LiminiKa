@@ -140,7 +140,7 @@ int main(void) {
         return 7;
     }
 
-    printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", calm=%u, container=%zu B).\n",
+    printf("LiminiKa C-ABI v%s example passed (epoch=%" PRIu32 ", nominal=%u, container=%zu B).\n",
            lmnk_abi_version_string(), pulse.epoch_id,
            (unsigned)((decision.decision_flags & LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN) != 0U),
            written);

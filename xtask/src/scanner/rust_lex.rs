@@ -318,175 +318,9 @@ pub fn strip_attributes_preserve_lines(code_only: &str) -> String {
     out
 }
 
-fn is_cfg_test_attr(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix('#') else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('[') else {
-        return false;
-    };
-    let Some(inner) = rest.trim_end().strip_suffix(']') else {
-        return false;
-    };
-    let inner = inner.trim();
-    let Some(rest) = inner.strip_prefix("cfg") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('(') else {
-        return false;
-    };
-    let Some(arg) = rest.trim_end().strip_suffix(')') else {
-        return false;
-    };
-    arg.trim() == "test"
-}
-
-fn is_mod_decl(trimmed_start: &str) -> bool {
-    let mut rest = trimmed_start;
-    if let Some(after_pub) = rest.strip_prefix("pub") {
-        let bytes = after_pub.as_bytes();
-        if bytes.first().is_none_or(|&b| !is_ident_cont(b)) {
-            let after_ws = after_pub.trim_start();
-            if let Some(after_lp) = after_ws.strip_prefix('(') {
-                if let Some(rp) = after_lp.find(')') {
-                    rest = after_lp[rp + 1..].trim_start();
-                } else {
-                    return false;
-                }
-            } else if after_pub.len() != after_ws.len() {
-                rest = after_ws;
-            } else {
-                return false;
-            }
-        }
-    }
-    let Some(after_mod) = rest.strip_prefix("mod") else {
-        return false;
-    };
-    if after_mod
-        .as_bytes()
-        .first()
-        .is_none_or(|b| !b.is_ascii_whitespace())
-    {
-        return false;
-    }
-    let name_part = after_mod.trim_start();
-    name_part
-        .as_bytes()
-        .first()
-        .is_some_and(|&b| is_ident_start(b))
-}
-
-/// Returns 0-based line indices belonging exclusively to `#[cfg(test)] mod ...` items from
-/// already comment-and-literal-stripped lines (single-pass hot path).
-fn find_cfg_test_module_lines_from_clean(clean_lines: &[&str]) -> BTreeSet<usize> {
-    let mut excluded = BTreeSet::new();
-    let n = clean_lines.len();
-    let mut i = 0;
-
-    while i < n {
-        if !is_cfg_test_attr(clean_lines[i].trim()) {
-            i += 1;
-            continue;
-        }
-
-        let mut j = i + 1;
-        while j < n {
-            let stripped = clean_lines[j].trim();
-            if stripped.is_empty() {
-                j += 1;
-                continue;
-            }
-            if stripped.starts_with("#[") {
-                let mut bracket_depth = stripped.bytes().filter(|&b| b == b'[').count() as isize
-                    - stripped.bytes().filter(|&b| b == b']').count() as isize;
-                j += 1;
-                while j < n && bracket_depth > 0 {
-                    bracket_depth += clean_lines[j].bytes().filter(|&b| b == b'[').count() as isize
-                        - clean_lines[j].bytes().filter(|&b| b == b']').count() as isize;
-                    j += 1;
-                }
-                continue;
-            }
-            break;
-        }
-
-        if j >= n || !is_mod_decl(clean_lines[j].trim_start()) {
-            i += 1;
-            continue;
-        }
-
-        let mut brace_depth = 0isize;
-        let mut saw_open_brace = false;
-        let mut k = j;
-        let mut closed = false;
-        while k < n {
-            let line_clean = clean_lines[k];
-            if !saw_open_brace {
-                let brace_pos = line_clean.find('{');
-                let semi_pos = line_clean.find(';');
-                if let Some(sp) = semi_pos
-                    && brace_pos.is_none_or(|bp| sp < bp)
-                {
-                    for idx in i..=k {
-                        excluded.insert(idx);
-                    }
-                    k += 1;
-                    closed = true;
-                    break;
-                }
-                if let Some(bp) = brace_pos {
-                    saw_open_brace = true;
-                    for b in line_clean[bp..].bytes() {
-                        if b == b'{' {
-                            brace_depth += 1;
-                        } else if b == b'}' {
-                            brace_depth -= 1;
-                        }
-                    }
-                    if brace_depth <= 0 {
-                        for idx in i..=k {
-                            excluded.insert(idx);
-                        }
-                        k += 1;
-                        closed = true;
-                        break;
-                    }
-                }
-            } else {
-                for b in line_clean.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                    } else if b == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                if brace_depth <= 0 {
-                    for idx in i..=k {
-                        excluded.insert(idx);
-                    }
-                    k += 1;
-                    closed = true;
-                    break;
-                }
-            }
-            k += 1;
-        }
-        if !closed {
-            for idx in i..n {
-                excluded.insert(idx);
-            }
-            k = n;
-        }
-        i = k;
-    }
-
-    excluded
-}
-
-/// Returns 0-based line indices belonging exclusively to `#[cfg(test)] mod ...` items.
+/// Returns 0-based line indices belonging exclusively to `#[cfg(test)]` items (only lines whose
+/// entire non-whitespace content falls inside an exact [`super::rust_ir::RustIr`] `#[cfg(test)]`
+/// byte span are excluded; trailing production code on the closing line is preserved).
 pub fn find_cfg_test_module_lines(lines: &[&str]) -> BTreeSet<usize> {
     if lines.is_empty()
         || !lines
@@ -496,15 +330,34 @@ pub fn find_cfg_test_module_lines(lines: &[&str]) -> BTreeSet<usize> {
         return BTreeSet::new();
     }
     let joined = lines.join("\n");
-    let clean_text = strip_literals_preserve_lines(&strip_comments_preserve_lines(&joined));
-    let mut clean_lines: Vec<&str> = clean_text.split('\n').collect();
-    while clean_lines.len() < lines.len() {
-        clean_lines.push("");
+    let ir = super::rust_ir::RustIr::parse(&joined);
+    if ir.cfg_test_spans.is_empty() {
+        return BTreeSet::new();
     }
-    find_cfg_test_module_lines_from_clean(&clean_lines)
+    let blanked = ir.blank_cfg_test_exact(&joined);
+    let mut excluded = BTreeSet::new();
+    for (idx, (orig, masked)) in lines.iter().zip(blanked.split('\n')).enumerate() {
+        if masked.trim().is_empty()
+            && (!orig.trim().is_empty() || is_line_inside_spans(&joined, idx, &ir.cfg_test_spans))
+        {
+            excluded.insert(idx);
+        }
+    }
+    excluded
 }
 
-/// Returns `(1-based lineno, line)` pairs excluding `#[cfg(test)] mod ...` blocks.
+fn is_line_inside_spans(joined: &str, target_line_idx: usize, spans: &[(usize, usize)]) -> bool {
+    let mut offset = 0usize;
+    for (idx, line) in joined.split('\n').enumerate() {
+        if idx == target_line_idx {
+            return spans.iter().any(|&(s, e)| offset >= s && offset < e);
+        }
+        offset += line.len() + 1;
+    }
+    false
+}
+
+/// Returns `(1-based lineno, line)` pairs excluding `#[cfg(test)]` blocks.
 pub fn strip_cfg_test_tail<'a>(lines: &[&'a str]) -> Vec<(usize, &'a str)> {
     let excluded = find_cfg_test_module_lines(lines);
     lines
@@ -515,36 +368,21 @@ pub fn strip_cfg_test_tail<'a>(lines: &[&'a str]) -> Vec<(usize, &'a str)> {
         .collect()
 }
 
-/// Replaces `#[cfg(test)] mod ...` lines with empty lines to preserve 1-based line numbers.
+/// Replaces exact `#[cfg(test)]` byte spans with ASCII spaces while preserving 1-based line
+/// numbers and keeping any trailing production code on the closing `}` / `;` line intact.
 pub fn blank_cfg_test_modules(source: &str) -> String {
-    let lines: Vec<&str> = source.lines().collect();
-    let excluded = find_cfg_test_module_lines(&lines);
-    lines
-        .iter()
-        .enumerate()
-        .map(|(idx, &line)| if excluded.contains(&idx) { "" } else { line })
-        .collect::<Vec<_>>()
-        .join("\n")
+    if !source.contains("cfg") || !source.contains("test") {
+        return source.to_string();
+    }
+    let ir = super::rust_ir::RustIr::parse(source);
+    ir.blank_cfg_test_exact(source)
 }
 
-/// Strips `#[cfg(test)]` modules, comments, and string literals in a single lexical pass while
-/// preserving 1-based line numbers.
+/// Strips `#[cfg(test)]` items (exact byte ranges), comments, and string literals while preserving
+/// 1-based line numbers.
 pub fn extract_non_test_code(source: &str) -> String {
-    let clean = strip_literals_preserve_lines(&strip_comments_preserve_lines(source));
-    if !clean.contains("cfg") || !clean.contains("test") {
-        return clean;
-    }
-    let clean_lines: Vec<&str> = clean.split('\n').collect();
-    let excluded = find_cfg_test_module_lines_from_clean(&clean_lines);
-    if excluded.is_empty() {
-        return clean;
-    }
-    clean_lines
-        .iter()
-        .enumerate()
-        .map(|(idx, &line)| if excluded.contains(&idx) { "" } else { line })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let prod = blank_cfg_test_modules(source);
+    strip_literals_preserve_lines(&strip_comments_preserve_lines(&prod))
 }
 
 /// Strips comments and string/char literals while preserving `#[cfg(test)]` modules and 1-based
@@ -554,24 +392,28 @@ pub fn strip_comments_and_literals_preserve_tests(source: &str) -> String {
     strip_literals_preserve_lines(&clean)
 }
 
-/// Extracts ONLY test-module code (`#[cfg(test)] mod ...`) from `source`, stripping comments and
+/// Extracts ONLY test-module code (`#[cfg(test)]` spans) from `source`, stripping comments and
 /// string/char literals while preserving line structure.
 pub fn extract_test_only_code(source: &str) -> String {
-    let clean = strip_comments_and_literals_preserve_tests(source);
-    if !clean.contains("cfg") || !clean.contains("test") {
+    if !source.contains("cfg") || !source.contains("test") {
         return String::new();
     }
-    let clean_lines: Vec<&str> = clean.split('\n').collect();
-    let test_lines = find_cfg_test_module_lines_from_clean(&clean_lines);
-    if test_lines.is_empty() {
+    let ir = super::rust_ir::RustIr::parse(source);
+    if ir.cfg_test_spans.is_empty() {
         return String::new();
     }
-    clean_lines
-        .iter()
-        .enumerate()
-        .map(|(idx, &line)| if test_lines.contains(&idx) { line } else { "" })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut only_test = vec![b' '; source.len()];
+    for (idx, &b) in source.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            only_test[idx] = b'\n';
+        }
+    }
+    for &(start, end) in &ir.cfg_test_spans {
+        let clamped_end = end.min(source.len());
+        only_test[start..clamped_end].copy_from_slice(&source.as_bytes()[start..clamped_end]);
+    }
+    let raw_test = String::from_utf8(only_test).unwrap_or_default();
+    strip_comments_and_literals_preserve_tests(&raw_test)
 }
 
 /// Returns all `(byte_offset, ident)` occurrences in `text`.

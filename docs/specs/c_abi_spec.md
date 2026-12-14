@@ -14,10 +14,11 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 
 - **Version Policy**:
   - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 9`, `LMNK_ABI_VERSION_PATCH = 0`.
-  - `LMNK_ABI_VERSION_HEX = 0x0000_0900`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_FF00`, `LMNK_ABI_VERSION_STRING = "0.9.0"`.
+  - `LMNK_ABI_VERSION_HEX = 0x0000_0900`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_0000` (major-level bitmask), `LMNK_ABI_VERSION_STRING = "0.9.0"`.
+  - SemVer handshake helper `LMNK_ABI_IS_COMPATIBLE(runtime_ver, compiled_ver)` enforces exact minor equality while `major == 0`, and same-major with `runtime_minor >= compiled_minor` for `major >= 1`.
 - **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, state banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs operated directly in place (`0` full-bank copies on state-bank calls). There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `crates/ffi/tests/zero_alloc.rs`.
 - **Zero `void*` & Zero Floating-Point**: Every pointer parameter is strongly typed (`const uint8_t*`, `uint8_t*`, or concrete POD struct pointers), and zero `f32`/`f64` values cross the ABI.
-- **Strict `reserved == 0`, Zero-UB POD Validation & Error Atomicity**: Every C-readable struct uses fixed-width integer primitives only with zero implicit padding. All pointer inputs check `is_null()`, Strict Provenance `ptr.is_aligned()`, byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs, Q15/Q7 numeric ranges, and execute inside `std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). Every error return preserves caller output/inout buffers byte-for-byte unchanged (except documented size-query `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL` and zeroed `view_out` on `LMNK_ERR_NOT_FOUND`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
+- **Strict `reserved == 0`, Zero-UB POD Validation & Error Atomicity**: Every C-readable struct uses fixed-width integer primitives only with zero implicit padding. All pointer inputs route through `crates/ffi/src/ffi_ptr.rs` and check `is_null()`, Strict Provenance `ptr.is_aligned()`, byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs (including nested specs and shapes), Q15/Q7 numeric ranges, and execute inside `std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). Every error return — including `LMNK_ERR_NOT_FOUND` — preserves caller output/inout buffers byte-for-byte unchanged (except documented size-query `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
 - **Mandatory Result Checking**: Every export carries `LMNK_NODISCARD`. Canonical byte order is Little-Endian.
 
 ### 1.2 Capability Flags (`lmnk_abi_info_t.capability_flags`)
@@ -45,7 +46,7 @@ Rust exports (`crates/ffi/src/{lib,kernel,state_banks,container}.rs`) and C decl
 | `lmnk_abi_version_hex` | `(void) -> uint32_t` | Returns `0x00000900U`. |
 | `lmnk_abi_version_string` | `(void) -> const char*` | Returns static NUL-terminated `"0.9.0"`. |
 | `lmnk_status_to_string` | `(lmnk_status_t) -> const char*` | Maps status code to a static ASCII symbolic name. |
-| `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size == 64` and populates ABI version, capabilities, container constants (`container_signature`, `container_version_hex = 0x0000_0900`), and key POD sizes (`0 alloc`). |
+| `lmnk_abi_info` | `(lmnk_abi_info_t* info_out) -> lmnk_status_t` | Validates `info_out->struct_size == 64` and populates ABI version, capabilities, container constants (`container_signature`, `container_version_hex = 0x0000_0900`), and key POD sizes (`size_bound_summary`, etc.) (`0 alloc`). |
 
 ### 2.2 Spatial Kernel Single-Path Arbitration (3 Functions)
 
@@ -105,17 +106,17 @@ All sizes, alignments, and field offsets below are enforced at compile time on b
 | `lmnk_pending_map_t` | `liminika_ffi::LmnkPendingMap` | `512` | `4` | No |
 | `lmnk_abi_info_t` | `liminika_ffi::LmnkAbiInfo` | `64` | `8` | Yes (`64`) |
 | `lmnk_kernel_policy_t` | `liminika_ffi::LmnkKernelPolicy` | `52` | `4` | Yes (`52`) |
-| `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `280` | `4` | Yes (`280`) |
+| `lmnk_kernel_step_params_t` | `liminika_ffi::LmnkKernelStepParams` | `288` | `4` | Yes (`288`) |
 | `lmnk_kernel_step_decision_t` | `liminika_ffi::LmnkKernelStepDecision` | `24` | `4` | Yes (`24`) |
 | `lmnk_trace_bank_step_params_t` | `liminika_ffi::LmnkTraceBankStepParams` | `32` | `4` | Yes (`32`) |
 | `lmnk_trace_bank_step_result_t` | `liminika_ffi::LmnkTraceBankStepResult` | `24` | `4` | Yes (`24`) |
 | `lmnk_bound_bank_observe_params_t` | `liminika_ffi::LmnkBoundBankObserveParams` | `96` | `4` | Yes (`96`) |
 | `lmnk_pending_map_step_params_t` | `liminika_ffi::LmnkPendingMapStepParams` | `52` | `4` | Yes (`52`) |
-| `lmnk_pending_map_step_result_t` | `liminika_ffi::LmnkPendingMapStepResult` | `32` | `4` | Yes (`32`) |
+| `lmnk_pending_map_step_result_t` | `liminika_ffi::LmnkPendingMapStepResult` | `40` | `4` | Yes (`40`) |
 | `lmnk_container_write_params_t` | `liminika_ffi::LmnkContainerWriteParams` | `24` | `8` | Yes (`24`) |
 | `lmnk_container_verify_report_t` | `liminika_ffi::LmnkContainerVerifyReport` | `64` | `8` | Yes (`64`) |
 | `lmnk_section_input_t` | `liminika_ffi::LmnkSectionInput` | `24` (64b) / `16` (32b) | `ptr` | No |
-| `lmnk_container_section_view_t` | `liminika_ffi::LmnkContainerSectionView` | `40` (64b) / `32` (32b) | `ptr` | Yes (`sizeof`) |
+| `lmnk_container_section_view_t` | `liminika_ffi::LmnkContainerSectionView` | `32` (64b) / `24` (32b) | `ptr` | Yes (`sizeof`) |
 
 ---
 
@@ -159,11 +160,11 @@ The standalone C11 example lives in [`ffi/examples/minimal_kernel_example.c`](..
 # 1. Build liminika-ffi static/shared library
 cargo build --locked --release -p liminika-ffi
 
-# 2. Configure and build C11/C++20 targets via ffi/CMakeLists.txt
+# 2. Configure and build C11/C++20 targets via ffi/CMakeLists.txt (add -DLMNK_TEST_SHARED=ON for cdylib test)
 cmake -B build -S ffi -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 
-# 3. Execute CTest (minimal_kernel_example + test_c_abi_smoke)
+# 3. Execute CTest (minimal_kernel_example + test_c_abi_smoke [+ shared smoke when LMNK_TEST_SHARED=ON])
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 

@@ -8,8 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    CoverageState, EXTERNAL_TOOL_CONTRACTS, GLOBAL_IGNORE_ALLOWLIST, INVARIANT_OBLIGATIONS,
-    VERIFICATION_MAP_REL_PATH, VerificationAnchor, WIRE_SSOT_REL_PATH,
+    CoverageState, ENVELOPE_AXIOMS, EXTERNAL_TOOL_CONTRACTS, GLOBAL_IGNORE_ALLOWLIST,
+    INVARIANT_OBLIGATIONS, VERIFICATION_MAP_REL_PATH, VerificationAnchor, WIRE_SSOT_REL_PATH,
 };
 use crate::scanner::{read_abi_version_hex, read_workspace_version};
 
@@ -82,13 +82,13 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
          flowchart TD\n\
            Human[\"Human Maintainer<br/>(Amendment Sovereignty)\"]\n\
            subgraph StaticEnvelope[\"Static Verification Envelope (xtask/src/envelope/)\"]\n\
-             EnvData[\"envelope/{{workspace,policy,invariants,wire,excisions}}.rs<br/>\
+             EnvData[\"envelope/{{axioms,workspace,policy,invariants,wire,excisions}}.rs<br/>\
              ({total_obligations} invariants, {total_anchors} typed anchors)\"]\n\
-             Scanner[\"scanner/{{repo_tree,rust_lex,manifest,text_match,crypto,json}}.rs<br/>\
+             Scanner[\"scanner/{{repo_tree,rust_ir,rust_lex,manifest,text_match,crypto,json}}.rs<br/>\
              (Generic Zero-Dep Conformance Primitives)\"]\n\
-             Gates[\"gates/{{dag,passport,purity,verification,tree_audit}}.rs<br/>\
+             Gates[\"gates/{{axioms,dag,passport,purity,verification,tree_audit}}.rs<br/>\
              gates/{{c_header_parity,boundary_coverage,wire_audit,excisions,dead_audit}}.rs<br/>\
-             gates/{{unsafe_constitution,code_corrosion,doc_tone}}.rs<br/>\
+             gates/{{unsafe_constitution,confinement_constitution,code_corrosion,doc_tone}}.rs<br/>\
              (Read-Only Checks + Positive Controls)\"]\n\
              Render[\"render/{{architecture_map,verification_map,excision_map,benchmarks}}.rs<br/>\
              (Write-Only Sinks)\"]\n\
@@ -150,6 +150,16 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
             "| `{}` `[{}]` | {} | {} | {} |\n",
             ob.id, ob.slug, ob.scope, ob.failure_symptom, anchors_joined
         ));
+    }
+
+    out.push_str(
+        "\n## Envelope Axioms (`xtask/src/envelope/axioms.rs`)\n\n\
+         | Axiom | Title | Status |\n\
+         | :--- | :--- | :---: |\n",
+    );
+    for ax in ENVELOPE_AXIOMS {
+        let status = if ax.active { "`ACTIVE`" } else { "`PLANNED`" };
+        out.push_str(&format!("| `{}` | {} | {} |\n", ax.code, ax.title, status));
     }
 
     out.push_str(

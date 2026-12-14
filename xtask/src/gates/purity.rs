@@ -16,8 +16,8 @@ use crate::envelope::{
     WORKSPACE_CRATES,
 };
 use crate::scanner::{
-    blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path, iter_idents,
-    line_number_at, read_ident, rel_posix, scan_two_stage_forbidden_line, skip_ws,
+    RustIr, blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path,
+    iter_idents, line_number_at, read_ident, rel_posix, scan_two_stage_forbidden_line, skip_ws,
     split_ident_tokens, strip_attributes_preserve_lines, strip_cfg_test_tail, walk_rs_files,
 };
 
@@ -45,6 +45,15 @@ pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     compact_code.contains(&compact_needle)
 }
 
+/// Returns `true` when `raw` declares `compact_bracket_attr` (e.g. `"[no_std]"`) as a crate-top
+/// inner attribute `#![...]` strictly before the first non-attribute item in the file.
+pub fn has_crate_top_inner_attr(raw: &str, compact_bracket_attr: &str) -> bool {
+    let ir = RustIr::parse(raw);
+    ir.top_level_inner_attrs(raw)
+        .iter()
+        .any(|(_, compact)| compact == compact_bracket_attr)
+}
+
 /// Checks mandatory crate-root attributes and single `invariants.rs` ledger presence for a
 /// single workspace crate.
 pub fn check_single_crate_attributes_and_ledgers(
@@ -68,39 +77,43 @@ pub fn check_single_crate_attributes_and_ledgers(
             continue;
         };
 
-        if spec.no_std
-            && entry_rel == "src/lib.rs"
-            && !has_non_test_code_compact(&raw, "#![no_std]")
-        {
+        if spec.no_std && entry_rel == "src/lib.rs" && !has_crate_top_inner_attr(&raw, "[no_std]") {
             violations.push(format!(
-                "Purity gate: {rel}: missing mandatory crate attribute `#![no_std]`"
+                "Purity gate: {rel}: missing mandatory crate-top attribute `#![no_std]`"
             ));
         }
-        if !has_non_test_code_compact(&raw, "#![deny(missing_docs)]") {
+        if !has_crate_top_inner_attr(&raw, "[deny(missing_docs)]") {
             violations.push(format!(
-                "Purity gate: {rel}: missing mandatory crate attribute `#![deny(missing_docs)]`"
+                "Purity gate: {rel}: missing mandatory crate-top attribute `#![deny(missing_docs)]`"
             ));
         }
         match spec.unsafe_policy {
             UnsafePolicy::Forbid => {
-                if !has_non_test_code_compact(&raw, "#![forbid(unsafe_code)]") {
+                if !has_crate_top_inner_attr(&raw, "[forbid(unsafe_code)]") {
                     violations.push(format!(
-                        "Purity gate: {rel}: missing mandatory crate attribute \
+                        "Purity gate: {rel}: missing mandatory crate-top attribute \
                          `#![forbid(unsafe_code)]`"
                     ));
                 }
             }
             UnsafePolicy::AuditedFfi => {
-                for req in [
-                    "#![deny(unsafe_code)]",
-                    "#![deny(unsafe_op_in_unsafe_fn)]",
-                    "catch_unwind",
+                for (attr, label) in [
+                    ("[deny(unsafe_code)]", "#![deny(unsafe_code)]"),
+                    (
+                        "[deny(unsafe_op_in_unsafe_fn)]",
+                        "#![deny(unsafe_op_in_unsafe_fn)]",
+                    ),
                 ] {
-                    if !has_non_test_code_compact(&raw, req) {
+                    if !has_crate_top_inner_attr(&raw, attr) {
                         violations.push(format!(
-                            "FFI boundary gate: {rel}: missing mandatory guard `{req}`"
+                            "FFI boundary gate: {rel}: missing mandatory crate-top guard `{label}`"
                         ));
                     }
+                }
+                if !has_non_test_code_compact(&raw, "catch_unwind") {
+                    violations.push(format!(
+                        "FFI boundary gate: {rel}: missing mandatory guard `catch_unwind`"
+                    ));
                 }
             }
         }

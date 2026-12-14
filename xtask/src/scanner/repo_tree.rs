@@ -3,10 +3,14 @@
 
 //! `.gitignore`-driven repository tree inventory ([`RepoTree`]) and path walking utilities.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+
+use super::rust_ir::RustIr;
 
 /// Formats `path` relative to `base` using forward slashes.
 pub fn rel_posix(base: &Path, path: &Path) -> String {
@@ -75,8 +79,18 @@ pub struct RepoFile {
     pub size_bytes: u64,
 }
 
-/// Complete `.gitignore`-driven inventory of non-ignored repository files.
+/// Cached raw source text and single-pass [`RustIr`] for one `.rs` file in [`RepoTree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRustFile {
+    /// Original UTF-8 Rust source text.
+    pub source: String,
+    /// Single-pass balanced token stream, `#[cfg(test)]` byte spans, and syntax errors.
+    pub ir: RustIr,
+}
+
+/// Complete `.gitignore`-driven inventory of non-ignored repository files with a shared per-file
+/// [`RustIr`] parse cache so each `.rs` file is lexed at most once across all gates.
+#[derive(Debug, Clone)]
 pub struct RepoTree {
     /// Sorted list of all non-ignored regular files.
     pub files: Vec<RepoFile>,
@@ -84,7 +98,18 @@ pub struct RepoTree {
     pub total_bytes: u64,
     /// `true` when obtained via `git ls-files`, `false` when using the offline `.gitignore` walk.
     pub used_git: bool,
+    rust_ir_cache: RefCell<BTreeMap<String, Arc<ParsedRustFile>>>,
 }
+
+impl PartialEq for RepoTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.files == other.files
+            && self.total_bytes == other.total_bytes
+            && self.used_git == other.used_git
+    }
+}
+
+impl Eq for RepoTree {}
 
 #[derive(Debug, Clone)]
 struct GitIgnoreRule {
@@ -314,6 +339,7 @@ impl RepoTree {
             files,
             total_bytes,
             used_git: true,
+            rust_ir_cache: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -337,7 +363,44 @@ impl RepoTree {
             files,
             total_bytes,
             used_git: false,
+            rust_ir_cache: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// Constructs a synthetic [`RepoTree`] from pre-built file descriptors (used by self-tests).
+    #[cfg(test)]
+    pub fn from_parts(files: Vec<RepoFile>, total_bytes: u64, used_git: bool) -> Self {
+        Self {
+            files,
+            total_bytes,
+            used_git,
+            rust_ir_cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    /// Reads and parses `rel` into a cached [`ParsedRustFile`] at most once per [`RepoTree`].
+    pub fn get_or_parse_rs(
+        &self,
+        repo_root: &Path,
+        rel: &str,
+    ) -> Result<Arc<ParsedRustFile>, String> {
+        if let Some(cached) = self.rust_ir_cache.borrow().get(rel) {
+            return Ok(Arc::clone(cached));
+        }
+        let source = fs::read_to_string(repo_root.join(rel))
+            .map_err(|e| format!("failed to read `{rel}`: {e}"))?;
+        let ir = RustIr::parse(&source);
+        let parsed = Arc::new(ParsedRustFile { source, ir });
+        self.rust_ir_cache
+            .borrow_mut()
+            .insert(rel.to_string(), Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    /// Returns the number of `.rs` files currently cached in this [`RepoTree`].
+    #[cfg(test)]
+    pub fn cached_rs_count(&self) -> usize {
+        self.rust_ir_cache.borrow().len()
     }
 
     /// Returns a deterministic set of all POSIX relative file paths in the scanned tree.

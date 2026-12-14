@@ -282,6 +282,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 gate_id: "default_deny_capabilities",
                 file: "xtask/src/gates/dag.rs",
             },
+            VerificationAnchor::XtaskGate {
+                gate_id: "envelope_axioms",
+                file: "xtask/src/gates/axioms.rs",
+            },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/mod.rs",
                 fn_name: "lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map",
@@ -322,6 +326,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "unsafe_boundary",
                 file: "xtask/src/gates/unsafe_constitution.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "envelope_axioms",
+                file: "xtask/src/gates/axioms.rs",
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/unsafe_constitution.rs",
@@ -900,6 +908,10 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 test_name: "liminika_c_abi_smoke_test",
             },
             VerificationAnchor::CTest {
+                cmake_file: "ffi/tests/CMakeLists.txt",
+                test_name: "liminika_c_abi_shared_smoke_test",
+            },
+            VerificationAnchor::CTest {
                 cmake_file: "ffi/examples/CMakeLists.txt",
                 test_name: "lmnk_minimal_kernel_example_test",
             },
@@ -1019,6 +1031,15 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "verification_envelope",
                 file: "xtask/src/gates/verification.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "envelope_axioms",
+                file: "xtask/src/gates/axioms.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/axioms.rs",
+                fn_name: "adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_m1_m3a_m4",
+                allow_ignored: false,
             },
             VerificationAnchor::XtaskGate {
                 gate_id: "tree_audit",

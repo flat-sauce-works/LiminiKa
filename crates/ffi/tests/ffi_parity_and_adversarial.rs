@@ -132,7 +132,8 @@ fn handshake_exports_and_adversarial_checks() {
     assert_eq!(info.size_trace_bank, 256);
     assert_eq!(info.size_bound_bank, 132);
     assert_eq!(info.size_pending_map, 512);
-    assert_eq!(info.reserved, [0; 3]);
+    assert_eq!(info.size_bound_summary, 8);
+    assert_eq!(info.reserved, [0; 2]);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_ALLOC_CORE, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_ZERO_FLOAT_KERNEL, 0);
     assert_ne!(info.capability_flags & LMNK_CAP_CONTAINER_V3_CRC32, 0);
@@ -196,7 +197,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         LMNK_ERR_INVALID_ARGUMENT
     );
 
-    // Step 1: calm interior early return — bit-exact parity with Rust `step_kernel`.
+    // Step 1: nominal interior early return — bit-exact parity with Rust `step_kernel`.
     let mut rust_input = KernelInput::empty();
     rust_input.scope = ScopeFrame::new(0b0001, 0b0001, 0b0010);
     rust_input.load_sample_q15 = 8_192;
@@ -211,6 +212,7 @@ fn kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
+        reserved_tail: [0; 8],
     };
     let mut ffi_pulse = BoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
@@ -716,9 +718,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };
@@ -739,7 +739,10 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
     let found_slice = unsafe { core::slice::from_raw_parts(view.payload_ptr, view.payload_len) };
     assert_eq!(found_slice, &sec_b3);
 
-    // Absent section returns LMNK_ERR_NOT_FOUND.
+    // Absent section returns LMNK_ERR_NOT_FOUND and leaves `view` completely unchanged.
+    let prev_ptr = view.payload_ptr;
+    let prev_len = view.payload_len;
+    let prev_kind = view.kind;
     assert_eq!(
         // SAFETY: Valid container and view output.
         unsafe {
@@ -747,7 +750,9 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         },
         LMNK_ERR_NOT_FOUND
     );
-    assert!(view.payload_ptr.is_null());
+    assert_eq!(view.payload_ptr, prev_ptr);
+    assert_eq!(view.payload_len, prev_len);
+    assert_eq!(view.kind, prev_kind);
 
     // 0-section empty container accepts NULL `sections` pointer.
     let mut empty_buf = [0u8; 64];
@@ -884,9 +889,7 @@ fn container_exports_enforce_crc_namespaces_local_isolation_and_provenance() {
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };
@@ -954,6 +957,7 @@ fn uninit_outputs_and_overlapping_pointers_are_sound_under_miri() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: input.lane_scores_q7,
+        reserved_tail: [0; 8],
     };
     let mut pulse_uninit = MaybeUninit::<BoundaryPulse>::uninit();
     let mut dec_uninit = MaybeUninit::<LmnkKernelStepDecision>::uninit();
@@ -1236,6 +1240,7 @@ fn undersized_legacy_inputs_uninit_banks_and_full_bound_axes_are_miri_sound() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: [0; MAX_LANES],
+        reserved_tail: [0; 8],
     };
 
     // 1a. Undersized LmnkKernelPolicy.

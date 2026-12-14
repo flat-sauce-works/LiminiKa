@@ -75,9 +75,9 @@
 //! let _up: Clearance<Commit, u8> = action.relax();
 //! ```
 //!
-//! 4. A downstream type cannot add a clearance [`Level`]:
+//! 4. A downstream type cannot add a clearance [`Level`] (`E0277`):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use liminika_liminal::Level;
 //! struct Rogue;
 //! impl Level for Rogue {
@@ -87,9 +87,9 @@
 //! }
 //! ```
 //!
-//! 5. A downstream type cannot add a [`Polarity`]:
+//! 5. A downstream type cannot add a [`Polarity`] (`E0277`):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use liminika_liminal::Polarity;
 //! struct Third;
 //! impl Polarity for Third {
@@ -627,6 +627,29 @@ impl<T> Clearance<Commit, T> {
     }
 }
 
+/// Overwrites every byte of `buf` with zero in place (`#![no_std]`, `0 unsafe`, `0 alloc`).
+///
+/// Passes the zeroed slice through [`core::hint::black_box`] to discourage dead-store elimination
+/// in pure safe Rust while remaining strictly sound under Miri Strict Provenance. Because this
+/// primitive intentionally uses zero `unsafe`, inline assembly, or volatile pointers, it provides
+/// best-effort compiler-barrier zeroization rather than a formal hardware/LLVM volatile-store
+/// guarantee (cryptographic key material in `crates/store` additionally uses `zeroize`).
+///
+/// # Examples
+///
+/// ```
+/// use liminika_liminal::scrub_bytes_in_place;
+///
+/// let mut buf = [0x5Au8; 8];
+/// scrub_bytes_in_place(&mut buf);
+/// assert_eq!(buf, [0u8; 8]);
+/// ```
+#[inline]
+pub fn scrub_bytes_in_place(buf: &mut [u8]) {
+    buf.fill(0);
+    let _ = core::hint::black_box(buf);
+}
+
 const _: () = {
     assert!(size_of::<Lacuna>() == POD_SIZE_LACUNA);
     assert!(align_of::<Lacuna>() == POD_SIZE_LACUNA);
@@ -642,6 +665,17 @@ mod tests {
     use crate::epoch::LogicalEpoch;
     use crate::invariants::{MAX_TAG_CLAUSES, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK};
     use crate::policy::{PolicyTag, TagClause, eval_tag_clauses};
+
+    #[test]
+    fn scrub_bytes_in_place_zeroes_non_empty_and_empty_slices() {
+        let mut buf = [0xA5u8; 32];
+        scrub_bytes_in_place(&mut buf);
+        assert_eq!(buf, [0u8; 32]);
+
+        let mut empty: [u8; 0] = [];
+        scrub_bytes_in_place(&mut empty);
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn lacuna_classification_fault_isolation_and_codes() {

@@ -12,6 +12,16 @@
  * 2. Single-path spatial kernel arbitration (3 functions)
  * 3. In-place fixed-capacity state banks: `TraceBank`, `BoundBank`, `PendingMap` (3 functions)
  * 4. Generic 64B-aligned `LMNK` Container v3 (`0x00000900`) I/O & verification (3 functions)
+ *
+ * Uniform Error-Atomicity Contract:
+ * - Every function validates all pointers, alignments, overlaps, `struct_size`, and arguments
+ *   before mutating any output or in-out storage. On any non-`LMNK_OK` return (including
+ *   `LMNK_ERR_NOT_FOUND`), caller `*out` and `*inout` structs remain completely unchanged
+ *   (the sole exception is `lmnk_container_write` writing the required byte count into
+ *   `*out_written` when returning `LMNK_ERR_BUFFER_TOO_SMALL`, while still leaving `out_buf`
+ *   completely untouched).
+ * - `lmnk_boundary_pulse_t` requires 64-byte alignment (`aligned_alloc(64, 64)` /
+ *   `_aligned_malloc(64, 64)`; see `lmnk_types.h` regarding MSVC `C4324`).
  */
 
 #ifndef LIMINIKA_LMNK_ABI_H
@@ -78,7 +88,7 @@ lmnk_kernel_step(const lmnk_space_topology_t* LMNK_RESTRICT topology,
 /* -------------------------------------------------------------------------- */
 
 /**
- * Runs one `INIT`, `DEPOSIT`, `RECALL`, or `EVAPORATE` step directly in place on a caller-owned
+ * Runs one `INIT`, `DEPOSIT`, `RECALL`, or `DECAY` step directly in place on a caller-owned
  * 256-byte `lmnk_trace_bank_t` (`0 alloc`, `0 float`).
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
@@ -133,7 +143,8 @@ lmnk_container_verify(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len,
 /**
  * Verifies a `LMNK` Container v3 (`0x00000900`) buffer and emits a zero-copy typed view of
  * section `kind` pointing directly inside `bytes` (`0 alloc`, `0 void*`).
- * Returns `LMNK_ERR_NOT_FOUND` when the container is valid but `kind` is absent.
+ * Returns `LMNK_ERR_NOT_FOUND` when the container is valid but `kind` is absent (leaving
+ * `*view_out` unchanged).
  */
 LMNK_NODISCARD LMNK_API lmnk_status_t LMNK_CALL
 lmnk_container_find_section(const uint8_t* LMNK_RESTRICT bytes, size_t byte_len, uint16_t kind,

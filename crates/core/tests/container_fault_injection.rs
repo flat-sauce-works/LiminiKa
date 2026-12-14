@@ -122,7 +122,16 @@ fn build_sample_lmnkc() -> Vec<u8> {
 #[test]
 fn lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed() {
     let valid = build_sample_lmnkc();
-    assert!(ContainerView::parse(&valid).is_ok());
+    let parsed = ContainerView::parse(&valid).expect("valid sample container");
+    for (kind, expected_len) in [
+        (SECTION_KIND_KERNEL_STATE, 20usize),
+        (SECTION_KIND_BLAKE3_DIGEST, 32usize),
+        (SECTION_KIND_TRACE_BANK, 48usize),
+    ] {
+        let (entry, payload) = parsed.find_section(kind).expect("section present");
+        assert_eq!(entry.length as usize, expected_len);
+        assert_eq!(payload.len(), expected_len);
+    }
 
     let mut hits = ContainerFaultHits::default();
 

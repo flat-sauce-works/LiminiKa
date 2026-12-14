@@ -38,7 +38,7 @@ pub const LMNK_ABI_VERSION_PATCH: u32 = ABI_VERSION_PATCH;
 /// Packed hexadecimal ABI version (`0x0000_0900`).
 pub const LMNK_ABI_VERSION_HEX: u32 = ABI_VERSION_HEX;
 
-/// Compatibility mask matching major and minor ABI version bytes (`0xFFFF_FF00`).
+/// Compatibility mask selecting the major ABI version bytes (`0xFFFF_0000`).
 pub const LMNK_ABI_COMPAT_MASK: u32 = ABI_COMPAT_MASK;
 
 /// Capability bit `0`: portable scalar / SWAR baseline is always available.
@@ -134,7 +134,7 @@ pub const LMNK_TRACE_OP_DEPOSIT: u32 = 1;
 /// `lmnk_trace_bank_step` operation `2`: recall and consume the best matching trace slot.
 pub const LMNK_TRACE_OP_RECALL: u32 = 2;
 
-/// `lmnk_trace_bank_step` operation `3`: evaporate all occupied slots and reclaim settled ones.
+/// `lmnk_trace_bank_step` operation `3`: decay all occupied slots and reclaim settled ones.
 pub const LMNK_TRACE_OP_DECAY: u32 = 3;
 
 /// `lmnk_bound_bank_observe` operation `0`: initialize `axis_count` specs and initial baselines.
@@ -143,7 +143,7 @@ pub const LMNK_BOUND_OP_INIT: u32 = 0;
 /// `lmnk_bound_bank_observe` operation `1`: observe one turn of live samples and fault bits.
 pub const LMNK_BOUND_OP_OBSERVE: u32 = 1;
 
-/// `lmnk_pending_map_step` operation `0`: zero-initialize all 16 horizon slots.
+/// `lmnk_pending_map_step` operation `0`: zero-initialize all 16 pending slots.
 pub const LMNK_PENDING_OP_INIT: u32 = 0;
 
 /// `lmnk_pending_map_step` operation `1`: retain a validated `Predicted` descriptor.
@@ -152,10 +152,10 @@ pub const LMNK_PENDING_OP_RETAIN: u32 = 1;
 /// `lmnk_pending_map_step` operation `2`: probe retained hypotheses with an `Actual` descriptor.
 pub const LMNK_PENDING_OP_PROBE: u32 = 2;
 
-/// `lmnk_pending_map_step` operation `3`: decay all retained hypotheses and reap zero-energy ones.
+/// `lmnk_pending_map_step` operation `3`: decay all retained hypotheses and reclaim zero-energy ones.
 pub const LMNK_PENDING_OP_DECAY: u32 = 3;
 
-/// Decision flag bit `0`: single pipeline exited via calm stationary early return (`0x01`).
+/// Decision flag bit `0`: single pipeline exited via nominal stationary early return (`0x01`).
 pub const LMNK_DECISION_FLAG_EARLY_NOMINAL_RETURN: u8 = 1 << 0;
 
 /// Decision flag bit `1`: 3-Way Turn-Taint TCAM vetoed the turn's observed tag union (`0x02`).
@@ -196,8 +196,10 @@ pub struct LmnkAbiInfo {
     pub size_bound_bank: u32,
     /// Exact byte size of `LmnkPendingMap` (`512`).
     pub size_pending_map: u32,
-    /// Zero-initialized forward-extension words (`12` bytes).
-    pub reserved: [u32; 3],
+    /// Exact byte size of `BoundSummary` (`8`).
+    pub size_bound_summary: u32,
+    /// Zero-initialized forward-extension words (`8` bytes, 8-byte aligned).
+    pub reserved: [u32; 2],
 }
 
 /// Raw integer-only 4-byte (`#[repr(C)]`) C-ABI mirror of `ResidualPolicy` (avoids invalid Rust
@@ -205,11 +207,11 @@ pub struct LmnkAbiInfo {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkResidualPolicy {
-    /// Operating mode code (`0 = Strict`, `1 = Echo`).
+    /// Operating mode code (`0 = Strict`, `1 = Residual`).
     pub mode: u8,
-    /// Integer evaporation shift (`1..=7`).
+    /// Integer decay shift (`1..=7`).
     pub decay_shift: u8,
-    /// Minimum Q0.7 energy consumed on each echo emission (`1..=127`).
+    /// Minimum Q0.7 energy consumed on each residual emission (`1..=127`).
     pub emit_cost_q7: u8,
     /// Protected lower energy floor in Q0.7 (`0..=127`).
     pub floor_q7: u8,
@@ -235,11 +237,11 @@ pub struct LmnkKernelPolicy {
     pub reserved: [u8; 3],
 }
 
-/// Versioned 280-byte (`#[repr(C, align(4))]`) per-turn input packet for `lmnk_kernel_step`.
+/// Versioned 288-byte (`#[repr(C, align(4))]`) per-turn input packet for `lmnk_kernel_step`.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkKernelStepParams {
-    /// Caller must initialize to `sizeof(lmnk_kernel_step_params_t)` (`280`).
+    /// Caller must initialize to `sizeof(lmnk_kernel_step_params_t)` (`288`).
     pub struct_size: u32,
     /// Directed focal / read / write port scope (`8` bytes).
     pub scope: ScopeFrame,
@@ -249,10 +251,13 @@ pub struct LmnkKernelStepParams {
     pub load_sample_q15: u16,
     /// External fault sentinel (`0` = normal, `1` = fault; values `> 1` rejected fail-closed).
     pub external_fault: u8,
-    /// Explicit zero-initialized reserved byte (must be zero).
+    /// Explicit zero-initialized alignment byte (must be zero).
     pub reserved: u8,
     /// Optional dynamic per-lane scores in Q0.7 (`0..=127`).
     pub lane_scores_q7: [u8; MAX_LANES],
+    /// Explicit zero-initialized forward-extension tail (`8` bytes at 8-byte-aligned offset `280`;
+    /// must be zero).
+    pub reserved_tail: [u8; 8],
 }
 
 /// Optional versioned 24-byte (`#[repr(C, align(4))]`) detailed decision report emitted alongside
@@ -314,7 +319,7 @@ impl Default for LmnkTraceBank {
 pub struct LmnkTraceBankStepParams {
     /// Caller must initialize to `sizeof(lmnk_trace_bank_step_params_t)` (`32`).
     pub struct_size: u32,
-    /// Operation tag (`LMNK_TRACE_OP_*`: `0=INIT`, `1=DEPOSIT`, `2=RECALL`, `3=EVAPORATE`).
+    /// Operation tag (`LMNK_TRACE_OP_*`: `0=INIT`, `1=DEPOSIT`, `2=RECALL`, `3=DECAY`).
     pub op: u32,
     /// Record identifier for `DEPOSIT`.
     pub id: u32,
@@ -334,7 +339,7 @@ pub struct LmnkTraceBankStepParams {
     pub threshold_q7: u8,
     /// Q0.7 consumption cost for `RECALL`.
     pub emit_cost_q7: u8,
-    /// Integer decay right-shift (`1..=7`) for `EVAPORATE`.
+    /// Integer decay right-shift (`1..=7`) for `DECAY`.
     pub decay_shift: u8,
     /// Forbidden `PolicyTag` bits rejected during `RECALL` (e.g. `POLICY_TAG_SECRET`).
     pub forbid_tags: u8,
@@ -358,7 +363,7 @@ pub struct LmnkTraceBankStepResult {
     pub active_count: u16,
     /// Total occupied pinned slots after this operation.
     pub pinned_count: u16,
-    /// Number of settled unpinned slots reclaimed during `EVAPORATE`.
+    /// Number of settled unpinned slots reclaimed during `DECAY`.
     pub reclaimed_count: u16,
     /// `1` if `RECALL` found a matching slot or `DEPOSIT` succeeded, else `0`.
     pub found: u8,
@@ -418,7 +423,7 @@ pub type LmnkPendingSlot = PendingSlot;
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LmnkPendingMap {
-    /// Contiguous array of 16 horizon hypothesis slots (`16 x 32 = 512` bytes).
+    /// Contiguous array of 16 pending hypothesis slots (`16 x 32 = 512` bytes).
     pub slots: [LmnkPendingSlot; LMNK_PENDING_MAP_CAPACITY],
 }
 
@@ -436,13 +441,13 @@ impl Default for LmnkPendingMap {
 pub struct LmnkPendingMapStepParams {
     /// Caller must initialize to `sizeof(lmnk_pending_map_step_params_t)` (`52`).
     pub struct_size: u32,
-    /// Operation tag (`LMNK_HORIZON_OP_*`: `0=INIT`, `1=RETAIN`, `2=PROBE`, `3=DECAY`).
+    /// Operation tag (`LMNK_PENDING_OP_*`: `0=INIT`, `1=RETAIN`, `2=PROBE`, `3=DECAY`).
     pub op: u32,
     /// Logical epoch identifier (consumed on `RETAIN`).
     pub epoch_id: u32,
     /// Input [`ChannelFaceRaw`] descriptor (`Predicted` on `RETAIN`, `Actual` on `PROBE`).
     pub face: ChannelFaceRaw,
-    /// Pairwise seam TCAM policy (consumed on `PROBE`).
+    /// Pairwise junction TCAM policy (consumed on `PROBE`).
     pub junction_policy: JunctionPolicy,
     /// Integer decay shift (`1..=7`, consumed on `DECAY`).
     pub decay_shift: u8,
@@ -450,28 +455,30 @@ pub struct LmnkPendingMapStepParams {
     pub reserved: [u8; 3],
 }
 
-/// Versioned 32-byte (`#[repr(C, align(4))]`) result emitted by `lmnk_pending_map_step`.
+/// Versioned 40-byte (`#[repr(C, align(4))]`) result emitted by `lmnk_pending_map_step`.
 #[repr(C, align(4))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LmnkPendingMapStepResult {
-    /// Caller must initialize to `sizeof(lmnk_pending_map_step_result_t)` (`32`).
+    /// Caller must initialize to `sizeof(lmnk_pending_map_step_result_t)` (`40`).
     pub struct_size: u32,
-    /// Bridged match metadata populated when `PROBE` matches (`zeroed` otherwise).
+    /// Provisional match metadata populated when `PROBE` matches (`zeroed` otherwise).
     pub match_info: JunctionMatchInfo,
     /// Logical epoch when the matched hypothesis was originally retained.
     pub created_epoch: u32,
-    /// Number of currently occupied horizon slots after this operation.
+    /// Number of currently occupied pending slots after this operation.
     pub active_count: u16,
-    /// Number of decayed hypotheses reaped during `DECAY`.
+    /// Number of decayed hypotheses reclaimed during `DECAY`.
     pub reclaimed_count: u16,
-    /// `1` if `PROBE` produced a bridged match, else `0`.
+    /// `1` if `PROBE` produced a provisional match, else `0`.
     pub found: u8,
     /// `1` if `RETAIN` stored the hypothesis, else `0`.
     pub retained: u8,
     /// Remaining hypothesis energy in Q0.7 at the moment of match (`0` if no match).
     pub remaining_energy_q7: u8,
-    /// Explicit zero-initialized reserved byte.
+    /// Explicit zero-initialized alignment byte.
     pub reserved: u8,
+    /// Explicit zero-initialized forward-extension words (`8` bytes at 8-byte-aligned offset `32`).
+    pub reserved_tail: [u32; 2],
 }
 
 /// Transient typed section descriptor passed to `lmnk_container_write` (`0 void*`).
@@ -555,15 +562,11 @@ pub struct LmnkContainerSectionView {
     pub flags: u16,
     /// 64-byte aligned byte offset from container start.
     pub offset: u32,
-    /// Payload byte length.
-    pub length: u32,
     /// Validated IEEE 802.3 CRC32 of the section payload.
     pub payload_crc32: u32,
-    /// Explicit zero-initialized alignment word.
-    pub reserved: u32,
-    /// Zero-copy pointer into the caller's input container buffer (`NULL` if not found).
+    /// Zero-copy pointer into the caller's input container buffer.
     pub payload_ptr: *const u8,
-    /// Exact payload byte length matching `length`.
+    /// Exact payload byte length.
     pub payload_len: usize,
 }
 
@@ -621,7 +624,8 @@ const _: () = {
     assert!(offset_of!(LmnkAbiInfo, size_trace_bank) == 40);
     assert!(offset_of!(LmnkAbiInfo, size_bound_bank) == 44);
     assert!(offset_of!(LmnkAbiInfo, size_pending_map) == 48);
-    assert!(offset_of!(LmnkAbiInfo, reserved) == 52);
+    assert!(offset_of!(LmnkAbiInfo, size_bound_summary) == 52);
+    assert!(offset_of!(LmnkAbiInfo, reserved) == 56);
 
     assert!(size_of::<LmnkResidualPolicy>() == 4);
     assert!(align_of::<LmnkResidualPolicy>() == 1);
@@ -635,12 +639,13 @@ const _: () = {
     assert!(offset_of!(LmnkKernelPolicy, step_budget_limit) == 48);
     assert!(offset_of!(LmnkKernelPolicy, reserved) == 49);
 
-    assert!(size_of::<LmnkKernelStepParams>() == 280);
+    assert!(size_of::<LmnkKernelStepParams>() == 288);
     assert!(align_of::<LmnkKernelStepParams>() == 4);
     assert!(offset_of!(LmnkKernelStepParams, scope) == 4);
     assert!(offset_of!(LmnkKernelStepParams, observations) == 12);
     assert!(offset_of!(LmnkKernelStepParams, load_sample_q15) == 268);
     assert!(offset_of!(LmnkKernelStepParams, lane_scores_q7) == 272);
+    assert!(offset_of!(LmnkKernelStepParams, reserved_tail) == 280);
 
     assert!(size_of::<LmnkKernelStepDecision>() == 24);
     assert!(align_of::<LmnkKernelStepDecision>() == 4);
@@ -695,11 +700,13 @@ const _: () = {
     assert!(offset_of!(LmnkPendingMapStepParams, junction_policy) == 32);
     assert!(offset_of!(LmnkPendingMapStepParams, decay_shift) == 48);
 
-    assert!(size_of::<LmnkPendingMapStepResult>() == 32);
+    assert!(size_of::<LmnkPendingMapStepResult>() == 40);
     assert!(align_of::<LmnkPendingMapStepResult>() == 4);
     assert!(offset_of!(LmnkPendingMapStepResult, match_info) == 4);
     assert!(offset_of!(LmnkPendingMapStepResult, created_epoch) == 20);
     assert!(offset_of!(LmnkPendingMapStepResult, found) == 28);
+    assert!(offset_of!(LmnkPendingMapStepResult, reserved) == 31);
+    assert!(offset_of!(LmnkPendingMapStepResult, reserved_tail) == 32);
 
     assert!(size_of::<LmnkContainerWriteParams>() == 24);
     assert!(align_of::<LmnkContainerWriteParams>() == 8);
@@ -722,9 +729,10 @@ const _: () = {
     assert!(offset_of!(LmnkSectionInput, kind) == size_of::<*const u8>() + size_of::<usize>());
 
     assert!(
-        size_of::<LmnkContainerSectionView>() == 24 + size_of::<*const u8>() + size_of::<usize>()
+        size_of::<LmnkContainerSectionView>() == 16 + size_of::<*const u8>() + size_of::<usize>()
     );
     assert!(align_of::<LmnkContainerSectionView>() == align_of::<*const u8>());
-    assert!(offset_of!(LmnkContainerSectionView, payload_ptr) == 24);
-    assert!(offset_of!(LmnkContainerSectionView, payload_len) == 24 + size_of::<*const u8>());
+    assert!(offset_of!(LmnkContainerSectionView, payload_crc32) == 12);
+    assert!(offset_of!(LmnkContainerSectionView, payload_ptr) == 16);
+    assert!(offset_of!(LmnkContainerSectionView, payload_len) == 16 + size_of::<*const u8>());
 };

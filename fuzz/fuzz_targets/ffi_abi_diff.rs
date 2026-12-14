@@ -168,6 +168,7 @@ fuzz_target!(|data: &[u8]| {
         external_fault: u8::from(rust_input.external_fault),
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
+        reserved_tail: [0; 8],
     };
     let mut ffi_pulse = BoundaryPulse::zeroed();
     let mut ffi_dec = LmnkKernelStepDecision {
@@ -375,9 +376,7 @@ fuzz_target!(|data: &[u8]| {
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };

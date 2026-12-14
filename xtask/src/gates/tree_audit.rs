@@ -23,7 +23,7 @@ use crate::envelope::{
     REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
     SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES,
 };
-use crate::gates::purity::has_non_test_code_compact;
+use crate::gates::purity::has_crate_top_inner_attr;
 use crate::scanner::{
     RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
     parse_toml_section_value, parse_toml_string_array, read_workspace_version, strip_hash_comments,
@@ -504,13 +504,49 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             ));
         }
         if has_actual_lib && let Ok(raw) = fs::read_to_string(repo_root.join(&lib_rel)) {
-            let declares_no_std = has_non_test_code_compact(&raw, "#![no_std]");
+            let declares_no_std = has_crate_top_inner_attr(&raw, "[no_std]");
             if declares_no_std != spec.no_std {
                 violations.push(format!(
                     "Tree parity gate (no_std): `{lib_rel}` declares #![no_std]={declares_no_std} \
                      but WORKSPACE_CRATES says no_std={}",
                     spec.no_std
                 ));
+            }
+        }
+        // Cover `src/bin/*.rs` inside any workspace crate (Axiom M4): verify every extra bin
+        // carries mandatory crate-top attributes and is declared in Cargo.toml.
+        let bin_prefix = format!("{}/src/bin/", spec.dir);
+        let crate_manifest_bins: BTreeSet<String> =
+            fs::read_to_string(repo_root.join(spec.dir).join("Cargo.toml"))
+                .map(|t| parse_manifest_bin_paths(&t, spec.dir).into_iter().collect())
+                .unwrap_or_default();
+        for file in &tree.files {
+            let rel = file.rel.as_str();
+            if !rel.starts_with(&bin_prefix) || !rel.ends_with(".rs") {
+                continue;
+            }
+            if !crate_manifest_bins.contains(rel) {
+                violations.push(format!(
+                    "Tree parity gate (workspace src/bin): `{rel}` exists on disk but is \
+                     undeclared in `{}/Cargo.toml` `[[bin]]`",
+                    spec.dir
+                ));
+            }
+            if let Ok(raw) = fs::read_to_string(repo_root.join(rel)) {
+                if spec.unsafe_policy == crate::envelope::UnsafePolicy::Forbid
+                    && !has_crate_top_inner_attr(&raw, "[forbid(unsafe_code)]")
+                {
+                    violations.push(format!(
+                        "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
+                         `#![forbid(unsafe_code)]`"
+                    ));
+                }
+                if !has_crate_top_inner_attr(&raw, "[deny(missing_docs)]") {
+                    violations.push(format!(
+                        "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
+                         `#![deny(missing_docs)]`"
+                    ));
+                }
             }
         }
     }
@@ -873,11 +909,7 @@ mod tests {
             })
             .collect();
         let total_bytes = files.iter().map(|f| f.size_bytes).sum();
-        RepoTree {
-            files,
-            total_bytes,
-            used_git: false,
-        }
+        RepoTree::from_parts(files, total_bytes, false)
     }
 
     #[test]

@@ -9,25 +9,23 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_TEST_UNSAFE_FILES, CrateSpec,
-    FFI_FORBIDDEN_PRIMITIVES, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_HYGIENE_DIRS,
-    MAX_FFI_UNSAFE_BLOCKS, MIN_SAFETY_COMMENT_BODY_CHARS, UnsafePolicy, WORKSPACE_CRATES,
+    FFI_FORBIDDEN_PRIMITIVES, FFI_REQUIRED_GUARD_CALLEES, ISOLATED_FORBID_UNSAFE_ENTRIES,
+    ISOLATED_HYGIENE_DIRS, MAX_FFI_UNSAFE_BLOCKS, MIN_SAFETY_COMMENT_BODY_CHARS, UnsafePolicy,
+    WORKSPACE_CRATES,
 };
 use crate::scanner::{
-    blank_cfg_test_modules, extract_non_test_code, iter_all_attributes, iter_idents,
-    line_number_at, read_ident, rel_posix, skip_ws, strip_comments_and_literals_preserve_tests,
+    RustIr, TokKind, blank_cfg_test_modules, extract_non_test_code, iter_all_attributes,
+    iter_idents, line_number_at, rel_posix, skip_ws, strip_comments_and_literals_preserve_tests,
     walk_rs_files,
 };
 
-/// Verifies that `raw_source` declares an unconditional top-level `#![forbid(unsafe_code)]`
-/// (not wrapped in `cfg_attr` and not commented out).
+/// Verifies that `raw_source` declares an unconditional crate-top `#![forbid(unsafe_code)]`
+/// before the first non-attribute item (rejecting `cfg_attr`, comments, and nested modules).
 pub fn has_unconditional_forbid_unsafe(raw_source: &str) -> bool {
-    let code_only = extract_non_test_code(raw_source);
-    for (_, is_inner, compact) in iter_all_attributes(&code_only) {
-        if is_inner && compact == "[forbid(unsafe_code)]" {
-            return true;
-        }
-    }
-    false
+    let ir = RustIr::parse(raw_source);
+    ir.top_level_inner_attrs(raw_source)
+        .iter()
+        .any(|(_, compact)| compact == "[forbid(unsafe_code)]")
 }
 
 /// Scans `raw_source` for ANY `allow(...)` or `expect(...)` attribute (outer, inner, or nested in
@@ -82,13 +80,11 @@ pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<St
         }
     }
 
-    for (idx, line) in code_only.lines().enumerate() {
-        if line.contains("as *mut") && line.contains("*const") {
-            violations.push(format!(
-                "FFI unsafe constitution: {rel_path}:{}: disallowed `*const` to `*mut` cast",
-                idx + 1
-            ));
-        }
+    let ir = RustIr::parse(raw_source);
+    for lineno in ir.find_const_to_mut_casts(raw_source) {
+        violations.push(format!(
+            "FFI unsafe constitution: {rel_path}:{lineno}: disallowed `*const` to `*mut` cast"
+        ));
     }
 
     let code_bytes = code_only.as_bytes();
@@ -149,43 +145,33 @@ pub fn scan_ffi_unsafe_constitution(raw_source: &str, rel_path: &str) -> (Vec<St
                      terse ({safety_body_chars} < {MIN_SAFETY_COMMENT_BODY_CHARS} chars)"
                 ));
             }
-            continue;
         }
+    }
 
-        if let Some((next_kw, after_ext)) = read_ident(&code_only, after_ws)
-            && next_kw == "extern"
-        {
-            let before = code_only[..offset].trim_end();
-            if before.ends_with("pub") {
-                let mut pos = after_ext;
-                while pos < code_bytes.len() && code_bytes[pos] != b'{' {
-                    pos += 1;
-                }
-                if pos < code_bytes.len() {
-                    let body_start = pos;
-                    let mut depth = 0usize;
-                    while pos < code_bytes.len() {
-                        if code_bytes[pos] == b'{' {
-                            depth += 1;
-                        } else if code_bytes[pos] == b'}' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                pos += 1;
-                                break;
-                            }
-                        }
-                        pos += 1;
-                    }
-                    let body = &code_only[body_start..pos];
-                    if !body.contains("ffi_guard") && !body.contains("catch_unwind") {
-                        let lineno = line_number_at(&code_only, offset);
-                        violations.push(format!(
-                            "FFI unsafe constitution: {rel_path}:{lineno}: `pub unsafe extern` \
-                             export must wrap body in `ffi_guard` / `catch_unwind`"
-                        ));
-                    }
+    for ext_fn in ir.extract_pub_extern_c_fns(raw_source) {
+        let mut has_guard_call = false;
+        let mut i = ext_fn.body_open_tok + 1;
+        while i < ext_fn.body_close_tok {
+            let tok = ir.tokens[i];
+            if tok.kind == TokKind::Ident {
+                let ident = &raw_source[tok.start..tok.end];
+                if FFI_REQUIRED_GUARD_CALLEES.contains(&ident)
+                    && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenParen)
+                {
+                    has_guard_call = true;
+                    break;
                 }
             }
+            i += 1;
+        }
+        if !has_guard_call {
+            violations.push(format!(
+                "FFI unsafe constitution: {rel_path}:{}: `pub {}extern \"C\" fn {}` must wrap \
+                 body in `ffi_guard` / `ffi_guard_val` / `catch_unwind`",
+                ext_fn.line,
+                if ext_fn.is_unsafe { "unsafe " } else { "" },
+                ext_fn.name
+            ));
         }
     }
 

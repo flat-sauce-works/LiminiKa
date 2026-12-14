@@ -15,6 +15,11 @@
  *   bytes.
  * - Versioned parameter and report structs carry a leading `uint32_t struct_size` member validated
  *   fail-closed across the C-ABI boundary.
+ * - `lmnk_boundary_pulse_t` is the sole 64-byte (`align(64)`) over-aligned POD in this ABI.
+ *   Heap-allocated instances MUST use 64-byte aligned allocation (`aligned_alloc(64, 64)` in C11,
+ *   `_aligned_malloc(64, 64)` on MSVC, or C++17 `new` on `lmnk_boundary_pulse_t`); MSVC callers
+ *   compiling with `/W4 /WX` should disable or acknowledge warning `C4324` when embedding
+ *   `lmnk_boundary_pulse_t` inside unaligned outer structs.
  *
  * Canonical 4-State Lacuna Classification:
  * - `0` (`Unobserved`): non-interfering absence of observation
@@ -28,9 +33,6 @@
 
 #include "lmnk_config.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
 LMNK_EXTERN_C_BEGIN
 
 /* -------------------------------------------------------------------------- */
@@ -40,9 +42,14 @@ LMNK_EXTERN_C_BEGIN
 #define LMNK_ABI_VERSION_MINOR 9U
 #define LMNK_ABI_VERSION_PATCH 0U
 #define LMNK_ABI_VERSION_HEX 0x00000900U
-#define LMNK_ABI_COMPAT_MASK 0xFFFFFF00U
+#define LMNK_ABI_COMPAT_MASK 0xFFFF0000U
 #define LMNK_ABI_COMPAT_VERSION_HEX (LMNK_ABI_VERSION_HEX & LMNK_ABI_COMPAT_MASK)
 #define LMNK_ABI_VERSION_STRING "0.9.0"
+#define LMNK_ABI_IS_COMPATIBLE(runtime_hex, caller_hex)                                   \
+    ((((runtime_hex) & LMNK_ABI_COMPAT_MASK) == ((caller_hex) & LMNK_ABI_COMPAT_MASK)) && \
+     ((((runtime_hex) & LMNK_ABI_COMPAT_MASK) == 0U)                                      \
+          ? ((((caller_hex) >> 8) & 0xFFU) == (((runtime_hex) >> 8) & 0xFFU))             \
+          : ((((caller_hex) >> 8) & 0xFFU) <= (((runtime_hex) >> 8) & 0xFFU))))
 
 #define LMNK_CAP_SWAR_BASELINE (1ULL << 0)
 #define LMNK_CAP_SIMD_AVX2 (1ULL << 1)
@@ -178,7 +185,7 @@ typedef int32_t lmnk_status_t;
 #define LMNK_PULSE_FLAG_TOPOLOGY_VIEW (1U << 11)
 #define LMNK_PULSE_KNOWN_FLAGS 0x0FFFU
 
-/* Topology, port role, lane, kernel mode, lens, imprint, decision & seam polarity flags */
+/* Topology, port role, lane, kernel mode, lens, channel, decision & junction polarity flags */
 #define LMNK_TOPOLOGY_FLAG_ALLOW_BYPASS (1U << 0)
 #define LMNK_TOPOLOGY_FLAG_TIMELESS (1U << 1)
 
@@ -488,7 +495,8 @@ struct LMNK_ALIGN_PREFIX(8) lmnk_abi_info {
     uint32_t size_trace_bank;
     uint32_t size_bound_bank;
     uint32_t size_pending_map;
-    uint32_t reserved[3];
+    uint32_t size_bound_summary;
+    uint32_t reserved[2];
 } LMNK_ALIGN_SUFFIX(8);
 typedef struct lmnk_abi_info lmnk_abi_info_t;
 
@@ -511,6 +519,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_kernel_step_params {
     uint8_t external_fault;
     uint8_t reserved;
     uint8_t lane_scores_q7[LMNK_MAX_LANES];
+    uint8_t reserved_tail[8];
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_kernel_step_params lmnk_kernel_step_params_t;
 
@@ -628,6 +637,7 @@ struct LMNK_ALIGN_PREFIX(4) lmnk_pending_map_step_result {
     uint8_t retained;
     uint8_t remaining_energy_q7;
     uint8_t reserved;
+    uint32_t reserved_tail[2];
 } LMNK_ALIGN_SUFFIX(4);
 typedef struct lmnk_pending_map_step_result lmnk_pending_map_step_result_t;
 
@@ -672,9 +682,7 @@ typedef struct lmnk_container_section_view {
     uint16_t kind;
     uint16_t flags;
     uint32_t offset;
-    uint32_t length;
     uint32_t payload_crc32;
-    uint32_t reserved;
     const uint8_t* payload_ptr;
     size_t payload_len;
 } lmnk_container_section_view_t;
@@ -753,8 +761,8 @@ LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_abi_info_t) == 8U, "lmnk_abi_info_t must be
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_policy_t) == 52U, "lmnk_kernel_policy_t must be 52 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_policy_t) == 4U,
                    "lmnk_kernel_policy_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 280U,
-                   "lmnk_kernel_step_params_t must be 280 bytes");
+LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_params_t) == 288U,
+                   "lmnk_kernel_step_params_t must be 288 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_kernel_step_params_t) == 4U,
                    "lmnk_kernel_step_params_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_kernel_step_decision_t) == 24U,
@@ -789,8 +797,8 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_step_params_t) == 52U,
                    "lmnk_pending_map_step_params_t must be 52 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_map_step_params_t) == 4U,
                    "lmnk_pending_map_step_params_t must be 4-byte aligned");
-LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_step_result_t) == 32U,
-                   "lmnk_pending_map_step_result_t must be 32 bytes");
+LMNK_STATIC_ASSERT(sizeof(lmnk_pending_map_step_result_t) == 40U,
+                   "lmnk_pending_map_step_result_t must be 40 bytes");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_pending_map_step_result_t) == 4U,
                    "lmnk_pending_map_step_result_t must be 4-byte aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_write_params_t) == 24U,
@@ -806,7 +814,7 @@ LMNK_STATIC_ASSERT(sizeof(lmnk_section_input_t) == sizeof(const uint8_t*) + size
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_section_input_t) == LMNK_ALIGNOF(const uint8_t*),
                    "lmnk_section_input_t must be pointer-aligned");
 LMNK_STATIC_ASSERT(sizeof(lmnk_container_section_view_t) ==
-                       24U + sizeof(const uint8_t*) + sizeof(size_t),
+                       16U + sizeof(const uint8_t*) + sizeof(size_t),
                    "lmnk_container_section_view_t must have zero implicit padding");
 LMNK_STATIC_ASSERT(LMNK_ALIGNOF(lmnk_container_section_view_t) == LMNK_ALIGNOF(const uint8_t*),
                    "lmnk_container_section_view_t must be pointer-aligned");

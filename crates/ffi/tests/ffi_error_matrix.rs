@@ -85,6 +85,7 @@ fn build_valid_step_params() -> LmnkKernelStepParams {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: [0; 8],
+        reserved_tail: [0; 8],
     }
 }
 
@@ -1356,6 +1357,14 @@ fn category5_container_exports_error_matrix() {
             LMNK_ERR_INVALID_ARGUMENT
         );
         assert_eq!(
+            lmnk_container_verify(ptr::null(), 0, &mut rep),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_container_verify(out_buf.0.as_ptr(), MAX_CONTAINER_BYTES + 1, &mut rep),
+            LMNK_ERR_CONTAINER_CORRUPTED
+        );
+        assert_eq!(
             lmnk_container_verify(out_buf.0.as_ptr(), 0, &mut rep),
             LMNK_ERR_BUFFER_TOO_SMALL
         );
@@ -1370,15 +1379,13 @@ fn category5_container_exports_error_matrix() {
         );
     }
 
-    // 5. lmnk_container_find_section: NULL, +1 misaligned, partial overlap, struct_size, byte_len == 0.
+    // 5. lmnk_container_find_section: NULL, (NULL, 0), oversized cap, +1 misaligned, overlap.
     let mut view = LmnkContainerSectionView {
         struct_size: size_of::<LmnkContainerSectionView>() as u32,
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };
@@ -1387,6 +1394,19 @@ fn category5_container_exports_error_matrix() {
         assert_eq!(
             lmnk_container_find_section(ptr::null(), written, SECTION_KIND_KERNEL_STATE, &mut view),
             LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_container_find_section(ptr::null(), 0, SECTION_KIND_KERNEL_STATE, &mut view),
+            LMNK_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            lmnk_container_find_section(
+                out_buf.0.as_ptr(),
+                MAX_CONTAINER_BYTES + 1,
+                SECTION_KIND_KERNEL_STATE,
+                &mut view
+            ),
+            LMNK_ERR_CONTAINER_CORRUPTED
         );
         assert_eq!(
             lmnk_container_find_section(
@@ -1659,9 +1679,7 @@ fn category6_ffi_error_atomicity_preserves_caller_outputs_byte_exact() {
         kind: 0x1234,
         flags: 0,
         offset: 64,
-        length: 16,
         payload_crc32: 0xABCD_EF01,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 16,
     };
@@ -1737,4 +1755,149 @@ fn category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision() {
     assert_eq!(decision.action_clearance_count, 0);
     assert_eq!(decision.commit_clearance_count, 0);
     assert_eq!(pulse.clearance_code(), CLEARANCE_CODE_OBSERVED);
+}
+
+#[test]
+fn category8_pre10_zero_debt_reserved_role_deposit_and_size_bound_summary_checks() {
+    // 1. LmnkAbiInfo reports size_bound_summary == sizeof(BoundSummary) (8) with zeroed reserved.
+    let mut info = LmnkAbiInfo {
+        struct_size: size_of::<LmnkAbiInfo>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Valid aligned storage with exact `struct_size`.
+    assert_eq!(unsafe { lmnk_abi_info(&mut info) }, LMNK_OK);
+    assert_eq!(info.size_bound_summary, size_of::<BoundSummary>() as u32);
+    assert_eq!(info.reserved, [0; 2]);
+
+    // 2. ContactLens reserved role bits and LmnkKernelStepParams.reserved_tail rejected fail-closed.
+    let topo = build_valid_topology();
+    let mut state = KernelState::new(8_192, 0);
+    let mut pulse = BoundaryPulse::zeroed();
+    let mut bad_lens_policy = build_valid_policy();
+    bad_lens_policy.contact_lens.accept_roles = 0x40; // reserved bit 6
+    let valid_params = build_valid_step_params();
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &bad_lens_policy,
+                &mut state,
+                &valid_params,
+                &mut pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+    bad_lens_policy = build_valid_policy();
+    bad_lens_policy.contact_lens.forbid_roles = 0x80; // reserved bit 7
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &bad_lens_policy,
+                &mut state,
+                &valid_params,
+                &mut pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    let mut bad_tail_params = valid_params;
+    bad_tail_params.reserved_tail[7] = 1;
+    let valid_policy = build_valid_policy();
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers.
+        unsafe {
+            lmnk_kernel_step(
+                &topo,
+                &valid_policy,
+                &mut state,
+                &bad_tail_params,
+                &mut pulse,
+                ptr::null_mut(),
+            )
+        },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 3. TraceBank::DEPOSIT(0, 0) on a fresh ID returns INVALID_ARGUMENT (-1), not CAPACITY_EXHAUSTED.
+    let mut tbank = LmnkTraceBank::default();
+    let mut tres = LmnkTraceBankStepResult {
+        struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
+        ..Default::default()
+    };
+    let zero_deposit = LmnkTraceBankStepParams {
+        struct_size: size_of::<LmnkTraceBankStepParams>() as u32,
+        op: LMNK_TRACE_OP_DEPOSIT,
+        id: 77,
+        amount_q7: 0,
+        floor_q7: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers.
+        unsafe { lmnk_trace_bank_step(&mut tbank, &zero_deposit, &mut tres) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 4. BoundBank::OBSERVE rejects non-zero `p.specs[i].reserved`.
+    let mut bbank = LmnkBoundBank {
+        axis_count: 1,
+        reserved: [0; 3],
+        specs: [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES],
+        bounds: [liminika_kernel::ResourceBound::default(); LMNK_BOUND_BANK_MAX_AXES],
+    };
+    let mut bspecs = [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES];
+    bspecs[0] = PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40);
+    let mut bsum = BoundSummary::default();
+    let mut bp = LmnkBoundBankObserveParams {
+        struct_size: size_of::<LmnkBoundBankObserveParams>() as u32,
+        op: LMNK_BOUND_OP_INIT,
+        axis_count: 1,
+        reserved: [0; 3],
+        specs: bspecs,
+        samples_q15: [4_000, 0, 0, 0, 0, 0, 0, 0],
+        fault_mask: 0,
+        reserved_tail: [0; 3],
+    };
+    // SAFETY: Valid aligned disjoint pointers.
+    let init_st = unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) };
+    assert_eq!(init_st, LMNK_OK);
+    bp.op = LMNK_BOUND_OP_OBSERVE;
+    bp.specs[3].reserved = 1;
+    assert_eq!(
+        // SAFETY: Valid aligned disjoint pointers; nested reserved byte must fail closed.
+        unsafe { lmnk_bound_bank_observe(&mut bbank, &bp, &mut bsum) },
+        LMNK_ERR_INVALID_ARGUMENT
+    );
+
+    // 5. PendingMap INIT and DECAY reject non-zero `p.face.shape.reserved`.
+    let mut pmap = LmnkPendingMap::default();
+    let mut pres = LmnkPendingMapStepResult {
+        struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
+        ..Default::default()
+    };
+    let mut bad_face = ChannelFaceRaw::empty();
+    bad_face.shape.reserved = [0, 0, 1];
+    for op in [LMNK_PENDING_OP_INIT, LMNK_PENDING_OP_DECAY] {
+        let bad_hp = LmnkPendingMapStepParams {
+            struct_size: size_of::<LmnkPendingMapStepParams>() as u32,
+            op,
+            epoch_id: 0,
+            face: bad_face,
+            junction_policy: JunctionPolicy::with_egress_triad(),
+            decay_shift: 1,
+            reserved: [0; 3],
+        };
+        assert_eq!(
+            // SAFETY: Valid aligned disjoint pointers; nested shape reserved must fail closed.
+            unsafe { lmnk_pending_map_step(&mut pmap, &bad_hp, &mut pres) },
+            LMNK_ERR_INVALID_ARGUMENT
+        );
+    }
 }

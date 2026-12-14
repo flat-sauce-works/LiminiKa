@@ -9,9 +9,9 @@
 //!   fixed-capacity state banks, and `LMNK` Container v3 (`0x0000_0900`) binary containers.
 //! - **Zero heap allocation** and **zero opaque handles** (caller owns all fixed-size POD storage).
 //! - **Zero `void*` / `c_void`**: every pointer parameter is strongly typed.
-//! - **Isolated FFI boundary**: `crates/ffi` is the sole workspace crate permitted minimal audited
-//!   `unsafe` strictly for raw pointer checks (`is_null` + `is_aligned`) and `#[unsafe(no_mangle)]`
-//!   exports, wrapped in `std::panic::catch_unwind`.
+//! - **Isolated FFI pointer shell**: all raw pointer operations are confined to
+//!   `crates/ffi/src/ffi_ptr.rs` (`Envelope Axiom M3a`), and every `extern "C"` export is wrapped
+//!   in `std::panic::catch_unwind`.
 
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -21,6 +21,7 @@ use core::ffi::{CStr, c_char};
 use core::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use liminika_core::BoundSummary;
 use liminika_kernel::{KernelState, SpaceTopology};
 use liminika_liminal::{
     BoundaryPulse, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09, PortObservation,
@@ -28,6 +29,8 @@ use liminika_liminal::{
 
 /// Generic `LMNK` Container v3 (`0x0000_0900`) 64B-aligned binary container FFI exports.
 pub mod container;
+/// Audited raw-pointer thin shell confining all pointer dereferences and slice reconstruction.
+pub(crate) mod ffi_ptr;
 /// Single-path spatial kernel FFI exports.
 pub mod kernel;
 /// In-place fixed-capacity state-bank FFI exports (`TraceBank`, `BoundBank`, `PendingMap`).
@@ -44,8 +47,8 @@ pub use self::types::*;
 
 const ABI_VERSION_CSTR: &CStr = c"0.9.0";
 
-/// Wraps an FFI body in `std::panic::catch_unwind`, converting any panic into
-/// [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
+/// Wraps an FFI body returning [`LmnkStatus`] in `std::panic::catch_unwind`, converting any panic
+/// into [`LMNK_ERR_PANIC_CAUGHT`] without unwinding across the `extern "C"` boundary.
 #[inline]
 pub(crate) fn ffi_guard<F: FnOnce() -> LmnkStatus>(f: F) -> LmnkStatus {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -54,178 +57,53 @@ pub(crate) fn ffi_guard<F: FnOnce() -> LmnkStatus>(f: F) -> LmnkStatus {
     }
 }
 
-/// Validates that a versioned parameter or report struct carries the exact expected `struct_size`.
+/// Wraps a value-returning `extern "C"` diagnostic export in `std::panic::catch_unwind`, returning
+/// `fallback` if a panic ever occurs.
 #[inline]
-pub(crate) fn validate_struct_size<T>(actual: u32) -> Result<(), LmnkStatus> {
-    if (actual as usize) == size_of::<T>() {
-        Ok(())
-    } else {
-        Err(LMNK_ERR_STRUCT_SIZE)
+pub(crate) fn ffi_guard_val<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(val) => val,
+        Err(_) => fallback,
     }
 }
 
-/// Audited raw-pointer validation helpers using strict-provenance `pointer::is_aligned()`.
-pub(crate) mod ptr_util {
-    use core::mem::size_of;
-
-    use crate::types::{
-        LMNK_ERR_ALIGNMENT, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_NULL_POINTER, LmnkStatus,
-    };
-
-    /// Checks that `ptr` is non-null and properly aligned for `T` without forming a reference.
-    #[inline]
-    pub(crate) fn check_ptr_align<T>(ptr: *const T) -> Result<(), LmnkStatus> {
-        if ptr.is_null() {
-            return Err(LMNK_ERR_NULL_POINTER);
-        }
-        if !ptr.is_aligned() {
-            return Err(LMNK_ERR_ALIGNMENT);
-        }
-        Ok(())
+/// Evaluates SemVer compatibility between a caller-compiled packed ABI version (`caller_abi_hex`)
+/// and a runtime packed ABI version (`runtime_abi_hex`):
+/// - Pre-1.0 (`runtime_major == 0`): requires exact `(major, minor)` match (patch ignored).
+/// - `1.0+` (`runtime_major >= 1`): requires `caller_major == runtime_major` and
+///   `caller_minor <= runtime_minor` (patch ignored).
+#[inline]
+#[must_use]
+pub const fn is_abi_version_compatible_against(caller_abi_hex: u32, runtime_abi_hex: u32) -> bool {
+    let caller_major = (caller_abi_hex & LMNK_ABI_COMPAT_MASK) >> 16;
+    let runtime_major = (runtime_abi_hex & LMNK_ABI_COMPAT_MASK) >> 16;
+    if caller_major != runtime_major {
+        return false;
     }
-
-    /// Returns `true` when byte ranges `[a_addr, a_addr + a_bytes)` and
-    /// `[b_addr, b_addr + b_bytes)` overlap or overflow `usize`.
-    #[inline]
-    pub(crate) fn ranges_overlap(
-        a_addr: usize,
-        a_bytes: usize,
-        b_addr: usize,
-        b_bytes: usize,
-    ) -> bool {
-        if a_bytes == 0 || b_bytes == 0 {
-            return false;
-        }
-        let (Some(a_end), Some(b_end)) = (a_addr.checked_add(a_bytes), b_addr.checked_add(b_bytes))
-        else {
-            return true;
-        };
-        a_addr < b_end && b_addr < a_end
+    let caller_minor = (caller_abi_hex >> 8) & 0xFF;
+    let runtime_minor = (runtime_abi_hex >> 8) & 0xFF;
+    if runtime_major == 0 {
+        caller_minor == runtime_minor
+    } else {
+        caller_minor <= runtime_minor
     }
+}
 
-    /// Validates non-null and alignment on `ptr` before returning a shared reference.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and properly aligned, caller must ensure it points to an
-    /// initialized `T` that remains valid and unaliased for reads during `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_ref<'a, T>(ptr: *const T) -> Result<&'a T, LmnkStatus> {
-        if ptr.is_null() {
-            return Err(LMNK_ERR_NULL_POINTER);
-        }
-        if !ptr.is_aligned() {
-            return Err(LMNK_ERR_ALIGNMENT);
-        }
-        // SAFETY: Non-null and alignment were checked above; caller guarantees valid initialized
-        // storage for `'a`.
-        Ok(unsafe { &*ptr })
-    }
-
-    /// Validates non-null and alignment on `ptr` before returning an exclusive reference.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and properly aligned, caller must ensure it points to an
-    /// initialized `T` with exclusive access for `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_mut<'a, T>(ptr: *mut T) -> Result<&'a mut T, LmnkStatus> {
-        if ptr.is_null() {
-            return Err(LMNK_ERR_NULL_POINTER);
-        }
-        if !ptr.is_aligned() {
-            return Err(LMNK_ERR_ALIGNMENT);
-        }
-        // SAFETY: Non-null and alignment were checked above; caller guarantees valid exclusive
-        // storage for `'a`.
-        Ok(unsafe { &mut *ptr })
-    }
-
-    /// Validates non-null, alignment, and `isize::MAX` byte ceiling before forming an immutable
-    /// slice.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must ensure `len` initialized `T` elements are
-    /// readable at `ptr` for `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_slice<'a, T>(
-        ptr: *const T,
-        len: usize,
-    ) -> Result<&'a [T], LmnkStatus> {
-        if ptr.is_null() {
-            return Err(LMNK_ERR_NULL_POINTER);
-        }
-        if !ptr.is_aligned() {
-            return Err(LMNK_ERR_ALIGNMENT);
-        }
-        let elem_size = size_of::<T>().max(1);
-        if len > (isize::MAX as usize) / elem_size {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        // SAFETY: Non-null, alignment, and byte-length bounds were checked above; caller
-        // guarantees `len` readable initialized elements for `'a`.
-        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
-    }
-
-    /// Validates non-null and alignment on `ptr` and reads ONLY the leading `struct_size: u32`
-    /// member at offset `0` without forming `&T`/`&mut T` over potentially undersized or
-    /// uninitialized tail bytes.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned for `T`, `T` must be `#[repr(C)]` with a leading
-    /// `struct_size: u32` member at offset `0` that the caller has initialized.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn read_leading_struct_size<T>(ptr: *const T) -> Result<u32, LmnkStatus> {
-        check_ptr_align(ptr)?;
-        debug_assert!(size_of::<T>() >= size_of::<u32>());
-        debug_assert!(core::mem::align_of::<T>() >= core::mem::align_of::<u32>());
-        // SAFETY: Non-null and alignment for `T` (with `struct_size: u32` at offset 0) were
-        // verified above; caller guarantees the leading `u32` is initialized.
-        Ok(unsafe { ptr.cast::<u32>().read() })
-    }
-
-    /// Validates non-null and alignment on `ptr` and writes `val` directly via `ptr::write`
-    /// without forming `&mut T` over potentially uninitialized output memory.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must ensure exclusive writable storage for
-    /// `size_of::<T>()` bytes at `ptr`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn write_out<T>(ptr: *mut T, val: T) -> Result<(), LmnkStatus> {
-        check_ptr_align(ptr)?;
-        // SAFETY: Non-null and alignment were verified above; caller guarantees exclusive writable
-        // storage at `ptr`. `ptr::write` does not read prior bytes.
-        unsafe { ptr.write(val) };
-        Ok(())
-    }
-
-    /// Validates non-null, alignment, and `isize::MAX` byte ceiling, zero-initializes `len` bytes
-    /// at `ptr`, and returns an exclusive byte slice over those `len` initialized bytes.
-    ///
-    /// # Safety
-    /// When `ptr` is non-null and aligned, caller must ensure `len` writable bytes are exclusively
-    /// accessible at `ptr` for `'a`.
-    #[inline]
-    #[allow(unsafe_code)]
-    pub(crate) unsafe fn zero_and_slice_mut<'a>(
-        ptr: *mut u8,
-        len: usize,
-    ) -> Result<&'a mut [u8], LmnkStatus> {
-        check_ptr_align(ptr)?;
-        if len > (isize::MAX as usize) {
-            return Err(LMNK_ERR_INVALID_ARGUMENT);
-        }
-        // SAFETY: Non-null, alignment, and `isize::MAX` bounds were verified above; caller
-        // guarantees `len` exclusively writable bytes at `ptr`. Zeroing first guarantees every
-        // byte in the resulting `&mut [u8]` is initialized.
-        unsafe {
-            ptr.write_bytes(0, len);
-            Ok(core::slice::from_raw_parts_mut(ptr, len))
-        }
-    }
+/// Evaluates SemVer compatibility of `caller_abi_hex` against this binary's compiled
+/// [`LMNK_ABI_VERSION_HEX`].
+///
+/// # Examples
+///
+/// ```
+/// use liminika_ffi::{LMNK_ABI_VERSION_HEX, validate_abi_version};
+///
+/// assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
+/// assert!(!validate_abi_version(0x0000_0800));
+/// ```
+#[inline]
+#[must_use]
+pub const fn validate_abi_version(caller_abi_hex: u32) -> bool {
+    is_abi_version_compatible_against(caller_abi_hex, LMNK_ABI_VERSION_HEX)
 }
 
 const fn compiled_capability_flags() -> u64 {
@@ -253,44 +131,47 @@ const fn compiled_capability_flags() -> u64 {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_hex() -> u32 {
-    LMNK_ABI_VERSION_HEX
+    ffi_guard_val(LMNK_ABI_VERSION_HEX, || LMNK_ABI_VERSION_HEX)
 }
 
 /// Returns a static NUL-terminated UTF-8 version string (`"0.9.0"`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_abi_version_string() -> *const c_char {
-    ABI_VERSION_CSTR.as_ptr()
+    ffi_guard_val(ABI_VERSION_CSTR.as_ptr(), || ABI_VERSION_CSTR.as_ptr())
 }
 
 /// Returns a static NUL-terminated symbolic name for `status`.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
-    let label: &'static CStr = match status {
-        LMNK_OK => c"LMNK_OK",
-        LMNK_ERR_INVALID_ARGUMENT => c"LMNK_ERR_INVALID_ARGUMENT",
-        LMNK_ERR_BUFFER_TOO_SMALL => c"LMNK_ERR_BUFFER_TOO_SMALL",
-        LMNK_ERR_PANIC_CAUGHT => c"LMNK_ERR_PANIC_CAUGHT",
-        LMNK_ERR_NULL_POINTER => c"LMNK_ERR_NULL_POINTER",
-        LMNK_ERR_INVALID_STATE => c"LMNK_ERR_INVALID_STATE",
-        LMNK_ERR_VERSION_MISMATCH => c"LMNK_ERR_VERSION_MISMATCH",
-        LMNK_ERR_ALIGNMENT => c"LMNK_ERR_ALIGNMENT",
-        LMNK_ERR_CAPACITY_EXHAUSTED => c"LMNK_ERR_CAPACITY_EXHAUSTED",
-        LMNK_ERR_NOT_FOUND => c"LMNK_ERR_NOT_FOUND",
-        LMNK_ERR_CONTAINER_CORRUPTED => c"LMNK_ERR_CONTAINER_CORRUPTED",
-        LMNK_ERR_TOPOLOGY_INVALID => c"LMNK_ERR_TOPOLOGY_INVALID",
-        LMNK_ERR_LOCAL_CONTAMINATION => c"LMNK_ERR_LOCAL_CONTAMINATION",
-        LMNK_ERR_STRUCT_SIZE => c"LMNK_ERR_STRUCT_SIZE",
-        _ => c"LMNK_ERR_UNKNOWN",
-    };
-    label.as_ptr()
+    ffi_guard_val(c"LMNK_ERR_UNKNOWN".as_ptr(), || {
+        let label: &'static CStr = match status {
+            LMNK_OK => c"LMNK_OK",
+            LMNK_ERR_INVALID_ARGUMENT => c"LMNK_ERR_INVALID_ARGUMENT",
+            LMNK_ERR_BUFFER_TOO_SMALL => c"LMNK_ERR_BUFFER_TOO_SMALL",
+            LMNK_ERR_PANIC_CAUGHT => c"LMNK_ERR_PANIC_CAUGHT",
+            LMNK_ERR_NULL_POINTER => c"LMNK_ERR_NULL_POINTER",
+            LMNK_ERR_INVALID_STATE => c"LMNK_ERR_INVALID_STATE",
+            LMNK_ERR_VERSION_MISMATCH => c"LMNK_ERR_VERSION_MISMATCH",
+            LMNK_ERR_ALIGNMENT => c"LMNK_ERR_ALIGNMENT",
+            LMNK_ERR_CAPACITY_EXHAUSTED => c"LMNK_ERR_CAPACITY_EXHAUSTED",
+            LMNK_ERR_NOT_FOUND => c"LMNK_ERR_NOT_FOUND",
+            LMNK_ERR_CONTAINER_CORRUPTED => c"LMNK_ERR_CONTAINER_CORRUPTED",
+            LMNK_ERR_TOPOLOGY_INVALID => c"LMNK_ERR_TOPOLOGY_INVALID",
+            LMNK_ERR_LOCAL_CONTAMINATION => c"LMNK_ERR_LOCAL_CONTAMINATION",
+            LMNK_ERR_STRUCT_SIZE => c"LMNK_ERR_STRUCT_SIZE",
+            _ => c"LMNK_ERR_UNKNOWN",
+        };
+        label.as_ptr()
+    })
 }
 
 /// Populates a versioned [`LmnkAbiInfo`] handshake descriptor with ABI version, capability bits,
 /// and exact POD byte sizes.
 ///
 /// Caller must set `info_out->struct_size = sizeof(lmnk_abi_info_t)` (`64`) prior to calling.
+/// On any error, `*info_out` is left unchanged.
 ///
 /// # Safety
 /// `info_out` must either be `NULL` (rejected with [`LMNK_ERR_NULL_POINTER`]) or point to valid,
@@ -299,15 +180,12 @@ pub extern "C" fn lmnk_status_to_string(status: LmnkStatus) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus {
     ffi_guard(|| {
-        // SAFETY: `read_leading_struct_size` checks non-null and alignment and reads only the
-        // leading `struct_size` member initialized by caller.
-        let actual_size = match unsafe { ptr_util::read_leading_struct_size(info_out) } {
-            Ok(v) => v,
+        // SAFETY: Delegates exclusively to audited `ffi_ptr::OutSlot::from_raw_checked`, which
+        // validates non-null, alignment, and leading `struct_size` before returning a write slot.
+        let out_slot = match unsafe { ffi_ptr::OutSlot::from_raw_checked(info_out, true) } {
+            Ok(slot) => slot,
             Err(code) => return code,
         };
-        if let Err(code) = validate_struct_size::<LmnkAbiInfo>(actual_size) {
-            return code;
-        }
         let info = LmnkAbiInfo {
             struct_size: size_of::<LmnkAbiInfo>() as u32,
             abi_version_hex: LMNK_ABI_VERSION_HEX,
@@ -321,20 +199,20 @@ pub unsafe extern "C" fn lmnk_abi_info(info_out: *mut LmnkAbiInfo) -> LmnkStatus
             size_trace_bank: size_of::<LmnkTraceBank>() as u32,
             size_bound_bank: size_of::<LmnkBoundBank>() as u32,
             size_pending_map: size_of::<LmnkPendingMap>() as u32,
-            reserved: [0; 3],
+            size_bound_summary: size_of::<BoundSummary>() as u32,
+            reserved: [0; 2],
         };
-        // SAFETY: Non-null and alignment validated above; caller guarantees exclusive writable
-        // storage for `LmnkAbiInfo`.
-        match unsafe { ptr_util::write_out(info_out, info) } {
-            Ok(()) => LMNK_OK,
-            Err(code) => code,
-        }
+        out_slot.write(info);
+        LMNK_OK
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LMNK_ERR_PANIC_CAUGHT, LMNK_OK, LmnkStatus, ffi_guard};
+    use super::{
+        LMNK_ABI_VERSION_HEX, LMNK_ERR_PANIC_CAUGHT, LMNK_OK, LmnkStatus, ffi_guard, ffi_guard_val,
+        is_abi_version_compatible_against, validate_abi_version,
+    };
 
     #[test]
     fn ffi_guard_converts_unwind_panic_into_panic_caught_status() {
@@ -343,5 +221,28 @@ mod tests {
             panic!("intentional ffi_guard unwind boundary test");
         });
         assert_eq!(status, LMNK_ERR_PANIC_CAUGHT);
+        assert_eq!(
+            ffi_guard_val(42u32, || -> u32 { panic!("intentional guard_val") }),
+            42u32
+        );
+    }
+
+    #[test]
+    fn semver_abi_compatibility_is_exact_pre_1_0_and_minor_backward_compatible_post_1_0() {
+        // Pre-1.0 (0.9.x): exact (major, minor) required; patch ignored.
+        assert!(validate_abi_version(LMNK_ABI_VERSION_HEX));
+        assert!(validate_abi_version(0x0000_0905));
+        assert!(!validate_abi_version(0x0000_0800));
+        assert!(!validate_abi_version(0x0000_0A00));
+        assert!(!validate_abi_version(0x0001_0000));
+
+        // 1.x (e.g., runtime 1.3.2): accepts caller 1.0.x ..= 1.3.x; rejects 1.4.0 and 0.9.0 / 2.0.0.
+        let rt_1_3_2 = 0x0001_0302;
+        assert!(is_abi_version_compatible_against(0x0001_0000, rt_1_3_2));
+        assert!(is_abi_version_compatible_against(0x0001_0209, rt_1_3_2));
+        assert!(is_abi_version_compatible_against(0x0001_03FF, rt_1_3_2));
+        assert!(!is_abi_version_compatible_against(0x0001_0400, rt_1_3_2));
+        assert!(!is_abi_version_compatible_against(0x0000_0900, rt_1_3_2));
+        assert!(!is_abi_version_compatible_against(0x0002_0000, rt_1_3_2));
     }
 }

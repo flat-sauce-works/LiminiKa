@@ -17,9 +17,10 @@ use crate::envelope::{
 use crate::gates::purity::scan_raw_cjk_in_source;
 use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect;
 use crate::scanner::{
-    blank_cfg_test_modules, collect_all_files, contains_ascii_word_or_token, extract_non_test_code,
-    is_test_path, iter_all_attributes, iter_idents, line_number_at, read_ident, rel_posix,
-    sha256_hex, skip_ws, strip_cfg_test_tail, strip_comments_preserve_lines, walk_rs_files,
+    RustIr, blank_cfg_test_modules, collect_all_files, contains_ascii_word_or_token,
+    extract_non_test_code, is_test_path, iter_all_attributes, iter_idents, line_number_at,
+    read_ident, rel_posix, sha256_hex, skip_ws, strip_cfg_test_tail, strip_comments_preserve_lines,
+    walk_rs_files,
 };
 
 /// Offline `INV-03` check verifying every file under [`FROZEN_ARCHIVE_PATHS`] matches
@@ -111,6 +112,22 @@ fn scan_nondeterministic_apis_code(code: &str, rel_path: &str) -> Vec<String> {
                          core/projection production code"
                     ));
                 }
+            }
+        }
+    }
+    // Also expand braced `use std::{..., env, ...};` via RustIr so braced imports cannot bypass.
+    let ir = RustIr::parse(code);
+    for entry in ir.extract_prod_use_paths(code) {
+        if entry.segments.first().map(String::as_str) == Some("std")
+            && entry.segments.get(1).map(String::as_str) == Some("env")
+        {
+            let msg = format!(
+                "Determinism gate: {rel_path}:{}: `std::env` is forbidden in pure \
+                 core/projection production code",
+                entry.line
+            );
+            if !violations.contains(&msg) {
+                violations.push(msg);
             }
         }
     }

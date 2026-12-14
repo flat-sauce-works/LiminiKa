@@ -1067,4 +1067,25 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         guarding_anchor: "xtask:excisions + bridges/llama/tests/stream_arbiter_pipeline.rs",
         reconstruction_trigger: "None; stream_arbiter and Arbiter* are canonical for v0.9/v1.0.",
     },
+    ExcisionRecord {
+        id: "EXC-31",
+        locus: "Lv.3 FFI & C Headers / LMNK_SHARED_EXPORTS & duplicate LmnkContainerSectionView.length",
+        offset_or_scope: "ffi/include/liminika/lmnk_config.h, lmnk_types.h, crates/ffi/src/types.rs",
+        excised_in: "v0.9.0-dev (Pre-1.0 Zero-Debt C-ABI 0x0000_0900 Hardening)",
+        disposition: ExcisionDisposition::Deleted,
+        path_tombstones: &[],
+        ident_tombstones: &["LMNK_SHARED_EXPORTS"],
+        doc_tombstones: &["LMNK_SHARED_EXPORTS", "LmnkContainerSectionView.length"],
+        replacement: concat!(
+            "LMNK_SHARED_IMPORTS (consumer import macro for cdylib), ",
+            "LmnkContainerSectionView::payload_len (single canonical byte-length field)"
+        ),
+        rationale: concat!(
+            "LMNK_SHARED_EXPORTS was dead in C headers because Rust cdylib exports symbols via ",
+            "#[unsafe(no_mangle)], and LmnkContainerSectionView.length duplicated payload_len ",
+            "while forcing an extra reserved word."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:wire_audit + xtask:c_header_parity",
+        reconstruction_trigger: "None; C-ABI 0x0000_0900 removes both redundancies before v1.0 freeze.",
+    },
 ];

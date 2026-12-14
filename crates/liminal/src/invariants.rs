@@ -105,7 +105,7 @@ pub const CONTAINER_SIGNATURE_BYTES: [u8; 4] = *b"LMNK";
 /// Binary container format signature constant (`0x4B4E_4D4C` = ASCII `"LMNK"` in little-endian).
 pub const CONTAINER_SIGNATURE: u32 = u32::from_le_bytes(CONTAINER_SIGNATURE_BYTES);
 
-/// Clean-slate `v0.9` generic container format version (`0x0000_0900`, unified with C-ABI).
+/// Clean-slate `v0.9` generic container format version (`0x0000_0900`, independent of C-ABI version).
 pub const CONTAINER_VERSION_V09: u32 = 0x0000_0900;
 
 /// Fixed byte size of `ContainerHeader` (`ATOMIC_FRAME_BYTES = 64` bytes = 1 cache line).
@@ -195,8 +195,8 @@ pub const ABI_VERSION_PATCH: u32 = 0;
 pub const ABI_VERSION_HEX: u32 =
     (ABI_VERSION_MAJOR << 16) | (ABI_VERSION_MINOR << 8) | ABI_VERSION_PATCH;
 
-/// Compatibility mask matching major and minor C-ABI version bytes (`0xFFFF_FF00`).
-pub const ABI_COMPAT_MASK: u32 = 0xFFFF_FF00;
+/// Compatibility mask selecting the major C-ABI version bytes (`0xFFFF_0000`).
+pub const ABI_COMPAT_MASK: u32 = 0xFFFF_0000;
 
 const _: () = {
     assert!(ATOMIC_FRAME_BYTES == ATOMIC_OBSERVATION_BYTES * NESTING_FANOUT);
@@ -213,7 +213,7 @@ const _: () = {
     assert!(MAX_POLICY_CLAUSES == u16::BITS as usize);
     assert!(MAX_TAG_CLAUSES == u8::BITS as usize);
     assert!(CONTAINER_SIGNATURE == 0x4B4E_4D4C);
-    assert!(CONTAINER_VERSION_V09 == ABI_VERSION_HEX);
+    assert!(CONTAINER_VERSION_V09 == 0x0000_0900);
     assert!(ABI_VERSION_HEX == 0x0000_0900);
     assert!(CONTAINER_HEADER_BYTES == ATOMIC_FRAME_BYTES);
     assert!(SECTION_ENTRY_BYTES == ATOMIC_OBSERVATION_BYTES);

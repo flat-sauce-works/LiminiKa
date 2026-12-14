@@ -12,7 +12,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enable Position Independent Code (PIC) globally for Rust FFI static linking
+# Enable Position Independent Code (PIC) for Rust FFI static and shared linking
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Default to RelWithDebInfo if no build type is specified
@@ -20,26 +20,28 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "Choose the type of build." FORCE)
 endif()
 
-# Optional explicit directory containing Rust-built `liminika_ffi` static library
+# Optional explicit directory containing Rust-built `liminika_ffi` libraries
 set(LMNK_RUST_LIB_DIR "" CACHE PATH "Directory containing Rust-built liminika_ffi library")
+option(LMNK_TEST_SHARED "Build and run cdylib shared-library smoke CTest" OFF)
 
-# Enforce strict compiler warnings and 16MiB main-thread stack size
+# Target-scoped compiler and linker flags (never mutating global CMAKE_*_FLAGS)
+add_library(liminika_build_options INTERFACE)
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /W4 /WX /utf-8 /Zc:preprocessor /Zc:inline /wd4324")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /WX /utf-8 /permissive- /EHsc /Zc:preprocessor /Zc:inline /wd4324")
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /O2")
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /O2")
-    set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} /O2")
-    set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} /O2")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /STACK:16777216")
+    target_compile_options(liminika_build_options INTERFACE
+        $<$<COMPILE_LANGUAGE:C>:/W4 /WX /utf-8 /Zc:preprocessor /Zc:inline /wd4324>
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /utf-8 /permissive- /EHsc /Zc:preprocessor /Zc:inline /wd4324>
+        $<$<CONFIG:Release>:/O2>
+        $<$<CONFIG:RelWithDebInfo>:/O2>
+    )
+    target_link_options(liminika_build_options INTERFACE /STACK:16777216)
 else()
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter -Wstrict-prototypes")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter")
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fstrict-aliasing")
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fstrict-aliasing")
-    set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -O3 -fstrict-aliasing")
-    set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -O3 -fstrict-aliasing")
+    target_compile_options(liminika_build_options INTERFACE
+        $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter -Wstrict-prototypes>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-unused-parameter>
+        $<$<CONFIG:Release>:-O3 -fstrict-aliasing>
+        $<$<CONFIG:RelWithDebInfo>:-O3 -fstrict-aliasing>
+    )
 endif()
 
 # Define global header target for LiminiKa C-ABI
@@ -99,6 +101,51 @@ elseif(UNIX)
         pthread
         dl
     )
+endif()
+
+# Optional cdylib shared-library target for LMNK_SHARED_IMPORTS / dynamic linking CTest verification
+if(LMNK_TEST_SHARED)
+    if(WIN32)
+        find_library(LIMINIKA_FFI_SHARED_IMPLIB
+            NAMES liminika_ffi.dll.lib
+            PATHS ${_LMNK_LIB_SEARCH_PATHS}
+            NO_DEFAULT_PATH
+        )
+        find_file(LIMINIKA_FFI_SHARED_DLL
+            NAMES liminika_ffi.dll
+            PATHS ${_LMNK_LIB_SEARCH_PATHS}
+            NO_DEFAULT_PATH
+        )
+        if(NOT LIMINIKA_FFI_SHARED_IMPLIB OR NOT LIMINIKA_FFI_SHARED_DLL)
+            message(FATAL_ERROR
+                "Rust shared library `liminika_ffi.dll` / `liminika_ffi.dll.lib` was not found in "
+                "`${_LMNK_LIB_SEARCH_PATHS}`."
+            )
+        endif()
+        add_library(liminika_ffi_shared INTERFACE)
+        target_compile_definitions(liminika_ffi_shared INTERFACE LMNK_SHARED_IMPORTS)
+        target_link_libraries(liminika_ffi_shared INTERFACE
+            liminika_headers
+            "${LIMINIKA_FFI_SHARED_IMPLIB}"
+        )
+    else()
+        find_library(LIMINIKA_FFI_SHARED_LIB
+            NAMES libliminika_ffi.so libliminika_ffi.dylib
+            PATHS ${_LMNK_LIB_SEARCH_PATHS}
+            NO_DEFAULT_PATH
+        )
+        if(NOT LIMINIKA_FFI_SHARED_LIB)
+            message(FATAL_ERROR
+                "Rust shared library `libliminika_ffi.{so,dylib}` was not found in "
+                "`${_LMNK_LIB_SEARCH_PATHS}`."
+            )
+        endif()
+        add_library(liminika_ffi_shared INTERFACE)
+        target_link_libraries(liminika_ffi_shared INTERFACE
+            liminika_headers
+            "${LIMINIKA_FFI_SHARED_LIB}"
+        )
+    endif()
 endif()
 
 # Include examples subdirectory if CMakeLists.txt exists

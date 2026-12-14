@@ -312,6 +312,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         external_fault: u8::from(rust_input.external_fault),
         reserved: 0,
         lane_scores_q7: rust_input.lane_scores_q7,
+        reserved_tail: [0; 8],
     };
 
     let rust_dec = step_kernel(&topo, &rust_policy, &mut rust_state, &rust_input);
@@ -656,9 +657,7 @@ fn run_one_iteration(rng: &mut SplitMix64, iter: usize, hits: &mut FfiDiffHitCou
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };

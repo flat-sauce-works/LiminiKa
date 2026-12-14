@@ -48,9 +48,7 @@
 /* Symbol export / visibility and calling convention                          */
 /* -------------------------------------------------------------------------- */
 #if defined(_WIN32) || defined(__CYGWIN__)
-    #if defined(LMNK_SHARED_EXPORTS)
-        #define LMNK_API __declspec(dllexport)
-    #elif defined(LMNK_SHARED_IMPORTS)
+    #if defined(LMNK_SHARED_IMPORTS)
         #define LMNK_API __declspec(dllimport)
     #else
         #define LMNK_API
@@ -61,7 +59,7 @@
     #define LMNK_API
 #endif
 
-#if defined(_WIN32) && defined(_MSC_VER) && !defined(_M_X64) && !defined(_M_ARM64)
+#if defined(_WIN32) && (defined(_M_IX86) || defined(__i386__))
     #define LMNK_CALL __cdecl
 #else
     #define LMNK_CALL
@@ -114,6 +112,11 @@
     #define LMNK_ALIGN_SUFFIX(n)
     #define LMNK_ALIGN_MEMBER(n)
     #define LMNK_ALIGNOF(type) alignof(type)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+    #define LMNK_ALIGN_PREFIX(n)
+    #define LMNK_ALIGN_SUFFIX(n)
+    #define LMNK_ALIGN_MEMBER(n) _Alignas(n)
+    #define LMNK_ALIGNOF(type) _Alignof(type)
 #elif defined(_MSC_VER)
     #define LMNK_ALIGN_PREFIX(n) __declspec(align(n))
     #define LMNK_ALIGN_SUFFIX(n)
@@ -123,16 +126,7 @@
     #define LMNK_ALIGN_PREFIX(n)
     #define LMNK_ALIGN_SUFFIX(n) __attribute__((aligned(n)))
     #define LMNK_ALIGN_MEMBER(n)
-    #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-        #define LMNK_ALIGNOF(type) _Alignof(type)
-    #else
-        #define LMNK_ALIGNOF(type) __alignof__(type)
-    #endif
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-    #define LMNK_ALIGN_PREFIX(n)
-    #define LMNK_ALIGN_SUFFIX(n)
-    #define LMNK_ALIGN_MEMBER(n) _Alignas(n)
-    #define LMNK_ALIGNOF(type) _Alignof(type)
+    #define LMNK_ALIGNOF(type) __alignof__(type)
 #else
     #error "LiminiKa C-ABI requires C++11+, ISO C11+, MSVC, GCC, or Clang for alignment support."
 #endif

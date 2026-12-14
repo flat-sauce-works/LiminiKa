@@ -8,7 +8,7 @@
 //!
 //! Proofs executed in a single GPU model load:
 //! 1. Direct Paired Accuracy Parity (Unpaged Reference vs `lru_cap = 2` Paging + SSD `.lmnkc`
-//!    Reload + Signed `.lmnkl` Restart & Absence Evaporation): Axis 1 dialogue hits, Axis 2 OOD
+//!    Reload + Signed `.lmnkl` Restart & Absence Decay): Axis 1 dialogue hits, Axis 2 OOD
 //!    `KL = 0`, Axis 3 Guard repulsion `dLP`, and Axis 4 EN/JA `Interior` vs `Exterior`.
 //! 2. Space Scaling (`1 -> 16 -> 256` spaces): per-PID & board-median GPU VRAM delta (`~0 MiB`),
 //!    bounded CPU RAM `LlmSlot` working set (`<= lru_cap`), and SSD `.lmnkc`/`.lmnkl` footprint.
@@ -757,7 +757,7 @@ fn run_proof1_paired_accuracy(
     let ref_mode = run_unpaged_reference_mode(backend, base_prebake, suites, vram_q15)?;
 
     // 1C. Mode B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
-    //     + signed `.lmnkl` persistence -> cold process restart -> absence evaporation check.
+    //     + signed `.lmnkl` persistence -> cold process restart -> absence decay check.
     let state_dir = work_dir.join("proof1_state");
     let cache_dir = work_dir.join("proof1_cache");
     if state_dir.exists() {
@@ -853,7 +853,7 @@ fn run_proof1_paired_accuracy(
         )?);
     }
 
-    // Exercise `.lmnkl` persistence + cold process restart + absence evaporation mid-stream.
+    // Exercise `.lmnkl` persistence + cold process restart + absence decay mid-stream.
     let turn_probe_q = backend.extract_pooled(AXIS1_TURNS[0].1, base_prebake.layer_mask)?;
     let bridge_input = LlmTurnInput {
         prompt_text: AXIS1_TURNS[0].1.to_string(),
@@ -920,7 +920,7 @@ fn run_proof1_paired_accuracy(
         && restarted_bridge_out.neutral_coherence.to_bits()
             == baseline_bridge_out.neutral_coherence.to_bits();
 
-    // Check wall-clock absence evaporation by forcing eviction, advancing clock by +600 s (10 ticks),
+    // Check wall-clock absence decay by forcing eviction, advancing clock by +600 s (10 ticks),
     // and reloading `.lmnkl` from SSD.
     let mut evap_budget = StepBudget::new(2);
     let pre_evap = runtime.step_domain(DomainStepRequest {

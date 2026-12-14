@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod json;
 pub mod manifest;
 pub mod repo_tree;
+pub mod rust_ir;
 pub mod rust_lex;
 pub mod text_match;
 
@@ -29,6 +30,7 @@ pub use self::repo_tree::RepoFile;
 pub use self::repo_tree::{
     RepoTree, collect_all_files, is_excluded_dir_name, is_test_path, rel_posix, walk_rs_files,
 };
+pub use self::rust_ir::{RustIr, TokKind};
 pub use self::rust_lex::{
     blank_cfg_test_modules, extract_extern_c_fns, extract_non_test_code, extract_test_only_code,
     is_ident_cont, is_ident_start, iter_all_attributes, iter_idents, line_number_at,

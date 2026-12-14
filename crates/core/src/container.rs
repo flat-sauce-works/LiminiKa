@@ -773,7 +773,7 @@ mod tests {
             ContainerError::Corrupted
         );
 
-        // 5. Legacy v0.7 (`0x0000_0700`) header must be rejected fail-closed as VersionMismatch.
+        // 5. Unsupported older header version must be rejected fail-closed as VersionMismatch.
         let mut legacy = buf;
         legacy[HDR_OFF_VERSION..HDR_OFF_VERSION + 4].copy_from_slice(&0x0000_0700u32.to_le_bytes());
         assert_eq!(

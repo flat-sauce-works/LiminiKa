@@ -127,6 +127,7 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         external_fault: 0,
         reserved: 0,
         lane_scores_q7: [0; 8],
+        reserved_tail: [0; 8],
     };
 
     let mut info = LmnkAbiInfo {
@@ -245,9 +246,7 @@ fn all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths() {
         kind: 0,
         flags: 0,
         offset: 0,
-        length: 0,
         payload_crc32: 0,
-        reserved: 0,
         payload_ptr: ptr::null(),
         payload_len: 0,
     };

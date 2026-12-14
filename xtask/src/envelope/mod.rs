@@ -7,11 +7,18 @@
 //! dependencies on `gates/`, `render/`, or `scanner`). Downstream gates and write-only renderers
 //! read exclusively from this single boundary gateway.
 
+pub mod axioms;
 pub mod excisions;
 pub mod invariants;
 pub mod policy;
 pub mod wire;
 pub mod workspace;
+
+pub use self::axioms::{
+    BANNED_STD_ALIAS_OR_WILDCARD_ROOTS, ENVELOPE_AXIOMS, EnvelopeAxiomId, FFI_PTR_THIN_SHELL_FILE,
+    FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES,
+    M4_COMPILE_FAIL_SCAN_PREFIXES,
+};
 
 pub use self::excisions::{EXCISIONS, ExcisionRecord};
 pub use self::invariants::{

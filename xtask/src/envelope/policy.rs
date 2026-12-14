@@ -316,6 +316,7 @@ pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "excisions",
     "declassify_constitution",
     "no_raw_string_security_error",
+    "envelope_axioms",
 ];
 
 /// Copyleft and non-permissive license tokens prohibited across non-Markdown repository files
@@ -510,6 +511,7 @@ pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
 /// Audited source files inside `crates/ffi/src/` permitted to contain `unsafe` blocks or
 /// item-scoped `#[allow(unsafe_code)]`.
 pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
+    "crates/ffi/src/ffi_ptr.rs",
     "crates/ffi/src/lib.rs",
     "crates/ffi/src/kernel.rs",
     "crates/ffi/src/state_banks.rs",
@@ -517,7 +519,7 @@ pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
 ];
 
 /// Strict upper ceiling on audited `unsafe { ... }` blocks across `crates/ffi/src/`.
-pub const MAX_FFI_UNSAFE_BLOCKS: usize = 57;
+pub const MAX_FFI_UNSAFE_BLOCKS: usize = 19;
 
 /// Minimum non-whitespace character count required after `SAFETY:` in `// SAFETY:` comments.
 pub const MIN_SAFETY_COMMENT_BODY_CHARS: usize = 12;

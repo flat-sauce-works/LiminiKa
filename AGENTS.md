@@ -9,26 +9,26 @@ Maps: [`ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) | [`VERIF
 
 ### Core (`crates/`, `0` LLM/DB/net)
 
-- `liminal` (`Lv.0`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `Polarity`, `TemporalKind`, `TensionKind`, `Unclassified`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`.
+- `liminal` (`Lv.0`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Lacuna`, `Polarity`, `TemporalKind`, `TensionKind`, `Unclassified`, `Clearance`, `LogicalEpoch`, `PortObservation`, `BoundaryPulse`, `scrub_bytes_in_place`.
 - `kernel` (`Lv.1`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `step_kernel`, `ValidatedTopology`, `SpaceTopology`, `ResourceBound`, `StepBudget`, `EnergyTrace`, `ContactLens`, `lane_select`.
 - `core` (`Lv.2`): `#![no_std]`, `0 unsafe`/`float`/`ext`, WASM — `Aligned64`, CRC32, `vector_scale`, `LMNK` v3 (`0x0000_0900`), `TraceBank`/`BoundBank`/`PendingMap`.
 - `spec` (`Lv.3`): `std`, `0 unsafe`/`float`/`fs`/`net`/deps, WASM — `.lmnk` parser, validator, `detach_local`, renderer.
 - `host` (`Lv.3`): `std`, `0 unsafe`/`fs`/`net`/`ext`, WASM — `DomainRuntime`, `DomainWholeView`, `TopologyAtlas`, `PageManager`, `ObserverIndex` (`deviation_window_bits`), `MapTelemetryIndex` (`BoundaryStrain`), `OverlayPool` (`EphemeralOverlay`), `ResourceBroker`, `whole_view_dst`.
 - `store` (`Lv.3`): `std`, `0 unsafe`/`net`, sole 5 crypto crates (`blake3`/`ed25519-dalek`/`getrandom`/`sha2`/`zeroize`), path guard, `.lmnkl` v2, `.lmnkp`.
 - `cli` (`Lv.3`): `std`, `0 unsafe`/direct ext/`0 LLM` (`check`/`pack`/`verify [--simulate]`/`inspect`/`keygen`/`init`).
-- `ffi` (`Lv.3`): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — 13-fn `0x0000_0900` C-ABI over `Lv.0..=Lv.2`.
+- `ffi` (`Lv.3`): `std`, `cdylib`+`staticlib`+`rlib`, `0 ext`/`alloc`/`float`/`void*` — 13-fn `0x0000_0900` C-ABI (`ffi_ptr.rs`, `19` `unsafe` blocks).
 
 ### Adapters, Bridges, Tooling & Isolated Workspaces
 
 - `adapters/projection`: `std`, `0 unsafe`/deps/`fs`/`net`, WASM — PCA, `NullCalibrationEnvelope`, SimHash, Procrustes, Gram alignment.
 - `adapters/llm`: `std`, `0 unsafe`/`net`/direct ext (`slot_cache.rs` sole `std::fs`), `default = ["runtime"]` — `LlmContourProjector`, `DeepRopeSteerer`, `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`.
 - `bridges/llama` (isolated): `std`, `0 unsafe`/`0` ext deps (`transport.rs` sole `std::net`) — HTTP/1.1+SSE+JSON, 3-stage `StreamArbiter`, KV taint latch.
-- `xtask/` (`Envelope`): `std`, `0 unsafe`/`ext`/`0` ws deps — `envelope/` (`INV-01..23`, `EXC-01..30`), `gates/`, `render/`, `scanner/`, `--ci-local`, `--fix`, `--audit-dead`, `--why-locus`.
+- `xtask/` (`Envelope`): `std`, `0 unsafe`/`ext`/`0` ws deps — `envelope/` (`Envelope Axioms` `M1`/`M3a`/`M4`, `INV-01..23`, `EXC-01..31`), `gates/`, `render/`, `scanner/` (`rust_ir.rs`), `--ci-local`, `--fix`, `--audit-dead`, `--why-locus`.
 - `ffi/`: C11/C++20 + CTest. `eval/candle_eval/`: Isolated CPU/CUDA lab. `examples/spec/`: `.lmnk`. `fuzz/`: 7 targets.
 
 ## 2. Hard Invariants (Enforced by `xtask` & CI)
 
-- **Unsafe**: 11/12 crates forbid `unsafe`; audited `unsafe` stays in `crates/ffi` (`deny(unsafe_code)`, `deny(unsafe_op_in_unsafe_fn)`, `// SAFETY:`, `catch_unwind`, `ptr.is_aligned()`, `0 void*`/`float`/`alloc`).
+- **Unsafe**: 11/12 crates forbid `unsafe`; audited `unsafe` stays in `crates/ffi` (`ffi_ptr.rs`, `<= 19` blocks, `deny(unsafe_code)`, `deny(unsafe_op_in_unsafe_fn)`, `// SAFETY:`, `catch_unwind`, `ptr.is_aligned()`, `0 void*`/`float`/`alloc`).
 - **DAG, Roles & Air-Gap**: `crates/` has 0 deps on `adapters/`/`bridges/`/`xtask` and 0 domain vocab; `crates/ffi` has 0 reverse deps; `std::net` stays in `bridges/llama/src/transport.rs`; `std::fs` stays in `store`/`cli`/`slot_cache.rs`; 5 crypto crates stay in `crates/store`.
 - **Host Cold-Path Adaptation**: `deviation_window_bits`, two-plane `BoundaryStrain`, and `local_only` `EphemeralOverlay` (`INV-23`) stay in `crates/host` (`0 B` diff on `Lv.0..=Lv.2`/C-ABI `0x0000_0900`).
 - **Constants, Floats & Frozen Paths**: Constants in `invariants.rs`; `Lv.0..=Lv.2`/`spec`/`ffi` zero-float. Frozen (`0 B`): `CITATION.cff`, `docs/paper/`, `tests/fixtures/`.
