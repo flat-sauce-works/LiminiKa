@@ -9,10 +9,10 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN, CrateSpec,
-    FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
-    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS,
-    PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
+    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, BoundaryRole, CANONICAL_SPDX_TOKEN,
+    CrateSpec, FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS,
+    LIB_STDOUT_MACROS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS,
+    PROD_PANIC_MACROS, PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::purity::scan_raw_cjk_in_source;
 use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect;
@@ -379,7 +379,9 @@ pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<S
             continue;
         }
         let code = extract_non_test_code(&raw);
-        if spec.zero_external_deps_transitive {
+        let is_realization_transport = spec.boundary_role == BoundaryRole::Realization
+            && spec.allowed_std_net_src_files.contains(&rel.as_str());
+        if spec.zero_external_deps_transitive && !is_realization_transport {
             violations.extend(scan_nondeterministic_apis_code(&code, &rel));
         }
         violations.extend(scan_prod_panic_sources_code(&code, &rel));

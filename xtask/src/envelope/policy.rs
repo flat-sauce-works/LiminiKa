@@ -297,6 +297,8 @@ pub const EXCLUDED_DIR_PREFIXES: &[&str] = &["build-", "cmake-build"];
 pub const REGISTERED_XTASK_GATE_IDS: &[&str] = &[
     "dag",
     "passport",
+    "boundary_roles",
+    "sub_manifests",
     "copyleft",
     "purity",
     "unsafe_boundary",
@@ -344,6 +346,7 @@ pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = &[
 pub const COPYLEFT_SCAN_EXCLUDED_PATHS: &[&str] = &[
     "deny.toml",
     "eval/candle_eval/deny.toml",
+    "bridges/llama/deny.toml",
     ".github/workflows/ci.yml",
     "xtask/src/envelope/policy.rs",
 ];
@@ -352,6 +355,7 @@ pub const COPYLEFT_SCAN_EXCLUDED_PATHS: &[&str] = &[
 pub const IGNORE_SCAN_ROOTS: &[&str] = &[
     "crates",
     "adapters",
+    "bridges",
     "xtask",
     "eval/candle_eval/src",
     "eval/candle_eval/tests",
@@ -402,13 +406,14 @@ pub struct ExternalToolContract {
 /// Complementary external tools monitored by `xtask` in `.github/workflows/ci.yml`.
 pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
     ExternalToolContract {
-        name: "cargo-deny (root + candle_eval)",
+        name: "cargo-deny (root + candle_eval + bridges/llama)",
         ci_job: "license-ip-gate",
         required_tokens: &[
             "cargo deny --locked check advisories bans licenses sources",
             "eval/candle_eval/deny.toml",
+            "bridges/llama/deny.toml",
         ],
-        role: "Advisory, license, ban, and registry audit across both Cargo.lock files.",
+        role: "Advisory, license, ban, and registry audit across all Cargo.lock files.",
     },
     ExternalToolContract {
         name: "xtask copyleft scan",
@@ -439,10 +444,15 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Undefined-behavior and strict-provenance verification for Lv.0..Lv.2 and FFI.",
     },
     ExternalToolContract {
-        name: "Rustdoc + WASM + Fuzz compile",
+        name: "Rustdoc + WASM + Bridges + Fuzz compile",
         ci_job: "rust-check-matrix",
-        required_tokens: &["wasm32-unknown-unknown", "cargo doc --locked", "fuzz"],
-        role: "WASM portability, clean rustdoc, feature matrix, and fuzz target compilation.",
+        required_tokens: &[
+            "wasm32-unknown-unknown",
+            "cargo doc --locked",
+            "bridges/llama/Cargo.toml",
+            "fuzz",
+        ],
+        role: "WASM portability, clean rustdoc, isolated bridge tests, and fuzz compilation.",
     },
     ExternalToolContract {
         name: "lychee offline link check",
@@ -678,7 +688,11 @@ pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
 /// Canonical Cargo resolver version enforced across root, `eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
 /// Isolated standalone manifests checked for toolchain and version parity with root `Cargo.toml`.
-pub const ISOLATED_MANIFEST_PATHS: &[&str] = &["eval/candle_eval/Cargo.toml", "fuzz/Cargo.toml"];
+pub const ISOLATED_MANIFEST_PATHS: &[&str] = &[
+    "eval/candle_eval/Cargo.toml",
+    "bridges/llama/Cargo.toml",
+    "fuzz/Cargo.toml",
+];
 
 /// Maximum permitted total byte size across all non-ignored repository files (`16 MiB`; baseline
 /// is ~3.6 MiB — catches accidental `target/`, dataset, or model weight `.gitignore` leaks).
@@ -777,6 +791,7 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
     "README.md",
     "README_ja.md",
     "adapters",
+    "bridges",
     "crates",
     "deny.toml",
     "docs",
@@ -791,7 +806,11 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
 
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents
 /// accidental creation of `fuzz/Cargo.lock` or stray lockfiles).
-pub const ALLOWED_REPO_LOCKFILES: &[&str] = &["Cargo.lock", "eval/candle_eval/Cargo.lock"];
+pub const ALLOWED_REPO_LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "eval/candle_eval/Cargo.lock",
+    "bridges/llama/Cargo.lock",
+];
 
 /// Public boundary error enum monitored for test-only variant firing coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,6 +879,18 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
         file: "crates/cli/src/commands.rs",
         enum_name: "CliError",
+    },
+    MonitoredErrorEnum {
+        file: "bridges/llama/src/error.rs",
+        enum_name: "BridgeError",
+    },
+    MonitoredErrorEnum {
+        file: "bridges/llama/src/error.rs",
+        enum_name: "HttpError",
+    },
+    MonitoredErrorEnum {
+        file: "bridges/llama/src/error.rs",
+        enum_name: "JsonError",
     },
 ];
 
@@ -957,6 +988,14 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         corruption_tests: &[(
             "crates/store/tests/fault_injection_store.rs",
             "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
+        )],
+    },
+    ExternalFormatCoverage {
+        format_name: "http+sse+json",
+        fuzz_target_rel: "fuzz/fuzz_targets/bridge_llama_parser.rs",
+        corruption_tests: &[(
+            "bridges/llama/tests/fault_injection_and_confinement.rs",
+            "ten_fault_injection_scenarios_and_hit_count_guards_fail_closed",
         )],
     },
 ];

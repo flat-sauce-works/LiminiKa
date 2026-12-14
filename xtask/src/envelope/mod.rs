@@ -48,7 +48,9 @@ pub use self::wire::{
 #[cfg(test)]
 pub use self::workspace::LLM_RUNTIME_ISOLATION;
 pub use self::workspace::{
-    ARCHITECTURE_MAP_REL_PATH, CrateRole, CrateSpec, EXCISION_MAP_REL_PATH, EnvelopeProfile,
-    RuntimeFeatureIsolation, UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy,
-    WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
+    ALLOWED_BRIDGE_LLAMA_STD_NET_FILES, ALLOWED_INTERPRETATION_STD_FS_FILES,
+    ARCHITECTURE_MAP_REL_PATH, BoundaryRole, CrateRole, CrateSpec, EXCISION_MAP_REL_PATH,
+    EnvelopeProfile, RuntimeFeatureIsolation, SUB_MANIFESTS, SubManifestKind, SubManifestSpec,
+    UnsafePolicy, VERIFICATION_MAP_REL_PATH, VocabPolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
+    WorkspaceTier,
 };

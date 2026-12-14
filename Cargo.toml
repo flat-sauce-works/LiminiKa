@@ -30,6 +30,7 @@ default-members = [
 exclude = [
   "fuzz",
   "eval/candle_eval",
+  "bridges/llama",
 ]
 resolver = "3"
 

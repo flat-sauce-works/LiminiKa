@@ -14,7 +14,8 @@ use crate::envelope::{
 };
 use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
-    check_single_crate_dag, check_single_crate_lockfile_policy, check_single_crate_zero_fs,
+    check_single_crate_boundary_role, check_single_crate_dag, check_single_crate_lockfile_policy,
+    check_single_crate_zero_fs,
 };
 use crate::gates::purity::{
     check_single_crate_active_sources, check_single_crate_attributes_and_ledgers,
@@ -444,6 +445,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
     violations.extend(check_single_crate_lockfile_policy(repo_root, spec));
     violations.extend(check_single_crate_dag(repo_root, spec));
     violations.extend(check_single_crate_zero_fs(repo_root, spec));
+    violations.extend(check_single_crate_boundary_role(repo_root, spec));
     violations.extend(check_single_crate_attributes_and_ledgers(repo_root, spec));
     violations.extend(check_single_crate_active_sources(repo_root, spec));
     violations.extend(check_single_crate_unsafe_constitution(repo_root, spec));

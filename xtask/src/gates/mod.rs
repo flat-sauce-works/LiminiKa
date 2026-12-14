@@ -30,7 +30,10 @@ pub use self::c_header_parity::check_c_header_constant_parity;
 use self::code_corrosion::{
     check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
 };
-use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
+use self::dag::{
+    check_boundary_role_topology, check_dependency_dag, check_lockfile_per_crate_dep_policy,
+    check_zero_fs_crates,
+};
 pub use self::dead_audit::run_dead_audit;
 use self::doc_tone::check_public_docs_terminology_and_tone;
 use self::excisions::check_excision_tombstones;
@@ -63,6 +66,7 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
     violations.extend(check_dependency_dag(repo_root));
     violations.extend(check_zero_fs_crates(repo_root));
+    violations.extend(check_boundary_role_topology(repo_root));
     violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
     violations.extend(check_active_sources(repo_root));
     violations.extend(run_verification_envelope_checks(repo_root, &tree));
@@ -87,7 +91,10 @@ mod tests {
     use crate::render::{check_architecture_map_freshness, check_verification_map_freshness};
     use crate::scanner::{is_test_path, parse_workspace_version};
 
-    use super::dag::{scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source};
+    use super::dag::{
+        scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source,
+        scan_disallowed_std_module_in_source, scan_disallowed_std_net_in_source,
+    };
     use super::purity::{
         has_non_test_code_compact, scan_adapter_vocabulary_in_source,
         scan_disallowed_clearance_grant_in_source, scan_disallowed_clippy_allow_in_source,
@@ -683,5 +690,102 @@ liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
             .map(|(_, name, _)| name)
             .collect();
         assert_eq!(disallowed, vec!["liminika-llm".to_string()]);
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_boundary_role_topology_and_std_net_air_gap() {
+        // 1. crates/host (Interpretation) injecting `use std::net::TcpStream;` MUST FAIL.
+        let host_net = "use std::net::TcpStream;\npub fn leak() {}\n";
+        let host_hits =
+            scan_disallowed_std_net_in_source(host_net, "crates/host/src/leak.rs", "crates/host");
+        assert!(
+            host_hits.iter().any(|v| v.contains("std::net")),
+            "expected std::net violation in crates/host, got: {host_hits:?}"
+        );
+        let host_braced = "use std::{io, net::SocketAddr};\npub fn leak() {}\n";
+        assert!(
+            !scan_disallowed_std_net_in_source(
+                host_braced,
+                "crates/host/src/leak.rs",
+                "crates/host"
+            )
+            .is_empty()
+        );
+
+        // 2. Non-transport interpretation module inside bridges/llama/src/ injecting std::net MUST FAIL.
+        let bridge_parser_net = "use std::net::TcpStream;\npub fn parse() {}\n";
+        let bridge_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.dir == "bridges/llama")
+            .expect("bridges/llama spec");
+        assert!(
+            !bridge_spec
+                .allowed_std_net_src_files
+                .contains(&"bridges/llama/src/parser.rs")
+        );
+        assert!(
+            bridge_spec
+                .allowed_std_net_src_files
+                .contains(&"bridges/llama/src/transport.rs")
+        );
+        let parser_hits = scan_disallowed_std_net_in_source(
+            bridge_parser_net,
+            "bridges/llama/src/parser.rs",
+            "bridges/llama",
+        );
+        assert!(
+            parser_hits.iter().any(|v| v.contains("std::net")),
+            "expected std::net air-gap violation in non-transport bridge file, got: {parser_hits:?}"
+        );
+
+        // 3. Interpretation crate adapters/llm non-slot_cache file injecting `use std::fs;` MUST FAIL.
+        let llm_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.dir == "adapters/llm")
+            .expect("adapters/llm spec");
+        assert!(
+            llm_spec
+                .allowed_std_fs_src_files
+                .contains(&"adapters/llm/src/runtime_bridge/slot_cache.rs")
+        );
+        assert!(
+            !llm_spec
+                .allowed_std_fs_src_files
+                .contains(&"adapters/llm/src/packer.rs")
+        );
+        let packer_fs = "use std::fs;\npub fn sneak() { let _ = fs::read(\"x\"); }\n";
+        let packer_hits = scan_disallowed_std_module_in_source(
+            packer_fs,
+            "adapters/llm/src/packer.rs",
+            "adapters/llm",
+            "fs",
+            "Boundary-role Interpretation std::fs gate",
+        );
+        assert!(
+            packer_hits.iter().any(|v| v.contains("std::fs")),
+            "expected Interpretation std::fs violation in packer.rs, got: {packer_hits:?}"
+        );
+
+        // 4. Reverse dependency from crates/* (Abstraction/Interpretation) -> bridges/llama MUST FAIL.
+        let bad_core_to_bridge = r#"
+[package]
+name = "liminika-kernel"
+version = "0.8.0"
+
+[dependencies]
+liminika-liminal = { path = "../liminal", version = "0.8.0" }
+liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
+"#;
+        let kernel_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.pkg_name == "liminika-kernel")
+            .expect("kernel spec");
+        let deps = crate::scanner::parse_manifest_deps(bad_core_to_bridge);
+        let disallowed: Vec<String> = deps
+            .into_iter()
+            .filter(|(_, name, _)| !kernel_spec.allowed_internal_deps.contains(&name.as_str()))
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(disallowed, vec!["liminika-bridge-llama".to_string()]);
     }
 }

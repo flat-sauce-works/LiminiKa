@@ -4,7 +4,7 @@
 //! Top-level architectural invariant ledger (`INVARIANT_OBLIGATIONS`) driving `xtask` anchor
 //! verification and `docs/architecture/VERIFICATION_MAP.md` generation.
 //!
-//! Tracks the 20 load-bearing system invariants (not every individual unit test), pairing each
+//! Tracks the 22 load-bearing system invariants (not every individual unit test), pairing each
 //! obligation with a one-line `failure_symptom` for rapid fault triage, typed verification anchors,
 //! execution cadence, and an explicit 6-column coverage matrix distinguishing `COVERED`, `N/A`,
 //! and `GAP` (`Lacuna`).
@@ -107,7 +107,7 @@ pub enum VerificationAnchor {
 /// One top-level architectural invariant obligation in the Static Verification Envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvariantObligation {
-    /// Stable short identifier (`INV-01`..`INV-20`).
+    /// Stable short identifier (`INV-01`..`INV-22`).
     pub id: &'static str,
     /// Stable short kebab-case ASCII slug for human readability alongside [`Self::id`].
     pub slug: &'static str,
@@ -125,7 +125,7 @@ pub struct InvariantObligation {
     pub anchors: &'static [VerificationAnchor],
 }
 
-/// Top-level invariant obligation ledger (`20` obligations).
+/// Top-level invariant obligation ledger (`22` obligations).
 pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-01",
@@ -153,6 +153,14 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             VerificationAnchor::XtaskGate {
                 gate_id: "passport",
                 file: "xtask/src/gates/passport.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "boundary_roles",
+                file: "xtask/src/gates/dag.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "sub_manifests",
+                file: "xtask/src/gates/tree_audit.rs",
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/mod.rs",
@@ -266,6 +274,11 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 fn_name: "lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map",
                 allow_ignored: false,
             },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/mod.rs",
+                fn_name: "positive_and_negative_controls_for_boundary_role_topology_and_std_net_air_gap",
+                allow_ignored: false,
+            },
             VerificationAnchor::CiJob {
                 job_id: "rust-check-matrix",
             },
@@ -277,7 +290,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-05",
         slug: "forbid-unsafe-ffi-miri",
-        title: "10/11 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
+        title: "11/12 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
             "Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing ",
@@ -987,6 +1000,118 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::CiJob {
                 job_id: "docs-check",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-21",
+        slug: "bridge-liability-confinement",
+        title: "Isolated Bridge Liability, 3-Role Topology, std::net Air-Gap & Wire Confinement",
+        scope: "Envelope + Bridges",
+        failure_symptom: concat!(
+            "Unclassified sub-manifest, relaxed bridge deny.toml, std::net outside transport, ",
+            "reverse edge from crates/adapters to bridges, or secret leak over loopback wire/KV latch."
+        ),
+        cadence: ExecutionCadence::EveryCi,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::NotApplicable,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::XtaskGate {
+                gate_id: "boundary_roles",
+                file: "xtask/src/gates/dag.rs",
+            },
+            VerificationAnchor::XtaskGate {
+                gate_id: "sub_manifests",
+                file: "xtask/src/gates/tree_audit.rs",
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/tree_audit.rs",
+                fn_name: "positive_and_negative_controls_for_isolated_workspace_four_way_lockstep",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/mod.rs",
+                fn_name: "positive_and_negative_controls_for_boundary_role_topology_and_std_net_air_gap",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/src/endpoint.rs",
+                fn_name: "accepts_strict_numeric_loopback_and_rejects_dns_lan_public_and_port_zero",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                fn_name: "secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/src/diagnostics.rs",
+                fn_name: "coalescing_event_ring_enforces_zero_bit_non_interference_and_bounded_dedup",
+                allow_ignored: false,
+            },
+            VerificationAnchor::CiJob {
+                job_id: "license-ip-gate",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "rust-check-matrix",
+            },
+        ],
+    },
+    InvariantObligation {
+        id: "INV-22",
+        slug: "sidecar-ood-and-fault-resilience",
+        title: "Sidecar OOD Rejection, HTTP/SSE/JSON Fault Injection & 3-Stage Gray-Box Control",
+        scope: "Adapters + Bridge Llama + Fuzz",
+        failure_symptom: concat!(
+            "OOD query bleeds across null floor, malformed HTTP/SSE/JSON panics or accepts ",
+            "truncated stream/redirect, or Gray-Box bypasses Lv.1 arbitration / guard repack."
+        ),
+        cadence: ExecutionCadence::CiAndFuzz,
+        coverage: CoverageMatrix {
+            unit_integ: CoverageState::Covered,
+            dst: CoverageState::NotApplicable,
+            fuzz: CoverageState::Covered,
+            miri: CoverageState::NotApplicable,
+            c_abi: CoverageState::NotApplicable,
+            ci_static: CoverageState::Covered,
+        },
+        anchors: &[
+            VerificationAnchor::RustTest {
+                file: "adapters/llm/src/sketcher.rs",
+                fn_name: "calibrated_index_rejects_ood_at_64_anchors_and_isolates_confined_items_bit_for_bit",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                fn_name: "ten_fault_injection_scenarios_and_hit_count_guards_fail_closed",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/gray_box_pipeline.rs",
+                fn_name: "three_stage_gray_box_pipeline_elevates_buried_guards_over_43_competing_facts",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/gray_box_pipeline.rs",
+                fn_name: "core_non_bypass_control_proves_validated_topology_and_bound_drive_gray_box_action",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "bridges/llama/tests/loopback_socket.rs",
+                fn_name: "real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_deadline",
+                allow_ignored: false,
+            },
+            VerificationAnchor::FuzzTarget {
+                file: "fuzz/fuzz_targets/bridge_llama_parser.rs",
+            },
+            VerificationAnchor::CiJob {
+                job_id: "rust-check-matrix",
             },
         ],
     },

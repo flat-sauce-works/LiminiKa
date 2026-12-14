@@ -3,6 +3,120 @@
 
 //! Declarative workspace topology table (`WORKSPACE_CRATES`) and canonical generated map paths.
 
+/// Three-role ontological boundary classification enforced across all crates (`Abstraction` <->
+/// `Interpretation` <-> `Realization`, governed externally by `Envelope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryRole {
+    /// Pure abstraction (`0 std::fs`, `0 std::net`, `0 unsafe`, `0` external deps, WASM,
+    /// `0` dependencies on `Realization` crates).
+    Abstraction,
+    /// Boundary interpretation gateway mediating abstraction and realization (`0 std::net`,
+    /// `0 std::fs` except explicitly locked legacy exceptions).
+    Interpretation,
+    /// Physical realization and cutting layer (disk, process, or loopback TCP, with `std::net`
+    /// confined strictly to declared transport modules).
+    Realization,
+    /// Upper non-AI verification constitution (`xtask`, `0` runtime dependencies).
+    Envelope,
+}
+
+impl BoundaryRole {
+    /// Human-readable label rendered in `ARCHITECTURE_MAP.md`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Abstraction => "Abstraction",
+            Self::Interpretation => "Interpretation",
+            Self::Realization => "Realization",
+            Self::Envelope => "Envelope",
+        }
+    }
+}
+
+/// Classification of non-root Cargo manifests discovered under the repository tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubManifestKind {
+    /// Standalone isolated workspace requiring its own `Cargo.lock`, `deny.toml` (subset-strict),
+    /// CI coverage, and `--ci-local` execution.
+    IsolatedWorkspace,
+    /// Standalone `cargo-fuzz` harness requiring strictly zero tracked `Cargo.lock`.
+    FuzzHarness,
+}
+
+/// Single-source-of-truth declaration for a non-root standalone Cargo manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubManifestSpec {
+    /// Repository-relative directory (e.g., `"bridges/llama"`).
+    pub dir: &'static str,
+    /// Repository-relative manifest path (e.g., `"bridges/llama/Cargo.toml"`).
+    pub manifest_rel: &'static str,
+    /// Structural kind (`IsolatedWorkspace` or `FuzzHarness`).
+    pub kind: SubManifestKind,
+    /// Required lockfile path for `IsolatedWorkspace` (`None` for `FuzzHarness`).
+    pub lockfile_rel: Option<&'static str>,
+    /// Required `deny.toml` path for `IsolatedWorkspace` (`None` for `FuzzHarness`).
+    pub deny_toml_rel: Option<&'static str>,
+    /// Required `cargo test` invocation token verified in `.github/workflows/ci.yml`.
+    pub ci_test_token: Option<&'static str>,
+    /// Required `cargo clippy` invocation token verified in `.github/workflows/ci.yml`.
+    pub ci_clippy_token: Option<&'static str>,
+    /// Required `cargo deny` invocation token verified in `.github/workflows/ci.yml`.
+    pub ci_deny_token: Option<&'static str>,
+    /// Whether `--ci-local` runs `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
+    pub run_rustdoc: bool,
+    /// Extra arguments passed to `cargo test --locked --manifest-path ...` in `--ci-local`.
+    pub test_args: &'static [&'static str],
+    /// Whether `--ci-local` also executes `--doc` tests for this workspace.
+    pub run_doctests: bool,
+}
+
+/// Registered non-root standalone Cargo manifests enforced by bidirectional tree discovery and
+/// four-way lockstep verification.
+pub const SUB_MANIFESTS: &[SubManifestSpec] = &[
+    SubManifestSpec {
+        dir: "eval/candle_eval",
+        manifest_rel: "eval/candle_eval/Cargo.toml",
+        kind: SubManifestKind::IsolatedWorkspace,
+        lockfile_rel: Some("eval/candle_eval/Cargo.lock"),
+        deny_toml_rel: Some("eval/candle_eval/deny.toml"),
+        ci_test_token: Some("cargo test --locked --manifest-path eval/candle_eval/Cargo.toml"),
+        ci_clippy_token: Some("cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml"),
+        ci_deny_token: Some(
+            "cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml",
+        ),
+        run_rustdoc: false,
+        test_args: &["--lib", "--bins"],
+        run_doctests: false,
+    },
+    SubManifestSpec {
+        dir: "bridges/llama",
+        manifest_rel: "bridges/llama/Cargo.toml",
+        kind: SubManifestKind::IsolatedWorkspace,
+        lockfile_rel: Some("bridges/llama/Cargo.lock"),
+        deny_toml_rel: Some("bridges/llama/deny.toml"),
+        ci_test_token: Some("cargo test --locked --manifest-path bridges/llama/Cargo.toml"),
+        ci_clippy_token: Some("cargo clippy --locked --manifest-path bridges/llama/Cargo.toml"),
+        ci_deny_token: Some(
+            "cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml",
+        ),
+        run_rustdoc: true,
+        test_args: &["--all-targets"],
+        run_doctests: true,
+    },
+    SubManifestSpec {
+        dir: "fuzz",
+        manifest_rel: "fuzz/Cargo.toml",
+        kind: SubManifestKind::FuzzHarness,
+        lockfile_rel: None,
+        deny_toml_rel: None,
+        ci_test_token: None,
+        ci_clippy_token: None,
+        ci_deny_token: None,
+        run_rustdoc: false,
+        test_args: &[],
+        run_doctests: false,
+    },
+];
+
 /// Architectural tier of an active workspace crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTier {
@@ -231,6 +345,12 @@ pub struct CrateSpec {
     pub role: CrateRole,
     /// Self-declared conformance profile verified against `[package.metadata.liminika]`.
     pub envelope_profile: EnvelopeProfile,
+    /// Ontological three-role boundary classification (`Abstraction` / `Interpretation` /
+    /// `Realization` / `Envelope`).
+    pub boundary_role: BoundaryRole,
+    /// `true` when this crate is a member of root `Cargo.toml` `[workspace].members`;
+    /// `false` for standalone isolated bridge workspaces under `bridges/*`.
+    pub is_root_member: bool,
     /// Stable Mermaid node identifier.
     pub node_id: &'static str,
     /// Human-readable layer label for diagrams and inventory tables.
@@ -249,6 +369,10 @@ pub struct CrateSpec {
     pub zero_float: bool,
     /// When `true`, `std::fs` is forbidden across `src/` and `tests/` (including `#[cfg(test)]`).
     pub zero_fs: bool,
+    /// Explicitly locked `src/` files allowed to reference `std::fs` inside `Interpretation` crates.
+    pub allowed_std_fs_src_files: &'static [&'static str],
+    /// Explicitly locked `src/` files allowed to reference `std::net` inside `Realization` crates.
+    pub allowed_std_net_src_files: &'static [&'static str],
     /// When `true`, crate targets `wasm32-unknown-unknown` cleanly.
     pub wasm_compatible: bool,
     /// When `true`, requires single `src/invariants.rs` ledger and forbids raw literals `>= 2`.
@@ -286,11 +410,18 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
     ],
 };
 
-/// Single-source-of-truth table of all active workspace crates.
+/// Explicitly locked legacy `std::fs` exception inside `BoundaryRole::Interpretation` crates.
+pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] =
+    &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
+
+/// Explicitly locked physical transport file allowed to use `std::net` inside `bridges/llama`.
+pub const ALLOWED_BRIDGE_LLAMA_STD_NET_FILES: &[&str] = &["bridges/llama/src/transport.rs"];
+
+/// Single-source-of-truth table of all active workspace and runtime-bridge crates.
 ///
-/// Adding a new adapter or core crate requires adding one [`CrateSpec`] entry here; all DAG,
-/// lockfile, purity, attribute, zero-`std::fs`, hotspot, and Mermaid diagram gates derive
-/// automatically from this table.
+/// Adding a new core, adapter, or bridge crate requires adding one [`CrateSpec`] entry here; all
+/// DAG, lockfile, purity, boundary-role, attribute, zero-`std::fs`/`std::net`, hotspot, and
+/// Mermaid diagram gates derive automatically from this table.
 pub const WORKSPACE_CRATES: &[CrateSpec] = &[
     CrateSpec {
         dir: "crates/liminal",
@@ -299,6 +430,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
+        boundary_role: BoundaryRole::Abstraction,
+        is_root_member: true,
         node_id: "Lv0",
         level: "Lv.0",
         allowed_internal_deps: &[],
@@ -307,7 +440,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         no_std: true,
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
-        zero_fs: false,
+        zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -322,6 +457,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
+        boundary_role: BoundaryRole::Abstraction,
+        is_root_member: true,
         node_id: "Lv1",
         level: "Lv.1",
         allowed_internal_deps: &["liminika-liminal"],
@@ -330,7 +467,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         no_std: true,
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
-        zero_fs: false,
+        zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -345,6 +484,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreNoStd,
+        boundary_role: BoundaryRole::Abstraction,
+        is_root_member: true,
         node_id: "Lv2",
         level: "Lv.2",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel"],
@@ -353,7 +494,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         no_std: true,
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
-        zero_fs: false,
+        zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: true,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -368,6 +511,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
+        boundary_role: BoundaryRole::Interpretation,
+        is_root_member: true,
         node_id: "Spec",
         level: "Lv.3 Spec",
         allowed_internal_deps: &[],
@@ -377,6 +522,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: true,
         zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -391,6 +538,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdPure,
+        boundary_role: BoundaryRole::Interpretation,
+        is_root_member: true,
         node_id: "Host",
         level: "Lv.3 Host",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
@@ -400,6 +549,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -414,6 +565,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreStdIo,
+        boundary_role: BoundaryRole::Realization,
+        is_root_member: true,
         node_id: "Store",
         level: "Lv.3 Store",
         allowed_internal_deps: &[
@@ -429,6 +582,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -443,6 +598,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreCli,
+        boundary_role: BoundaryRole::Realization,
+        is_root_member: true,
         node_id: "Cli",
         level: "Lv.3 CLI",
         allowed_internal_deps: &["liminika-spec", "liminika-host", "liminika-store"],
@@ -452,6 +609,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -466,6 +625,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::CoreRuntime,
         role: CrateRole::CoreRuntime,
         envelope_profile: EnvelopeProfile::CoreFfiAudited,
+        boundary_role: BoundaryRole::Interpretation,
+        is_root_member: true,
         node_id: "Ffi",
         level: "Lv.3 FFI",
         allowed_internal_deps: &["liminika-liminal", "liminika-kernel", "liminika-core"],
@@ -474,7 +635,9 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         no_std: false,
         unsafe_policy: UnsafePolicy::AuditedFfi,
         zero_float: true,
-        zero_fs: false,
+        zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -489,6 +652,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::Adapter,
         role: CrateRole::PortableAdapter,
         envelope_profile: EnvelopeProfile::PortableAdapter,
+        boundary_role: BoundaryRole::Abstraction,
+        is_root_member: true,
         node_id: "AdapterProjection",
         level: "Adapter Projection",
         allowed_internal_deps: &[],
@@ -498,6 +663,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: true,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: true,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::CoreDomainAgnostic,
@@ -512,6 +679,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         tier: WorkspaceTier::Adapter,
         role: CrateRole::DomainAdapter,
         envelope_profile: EnvelopeProfile::DomainAdapter,
+        boundary_role: BoundaryRole::Interpretation,
+        is_root_member: true,
         node_id: "AdapterLlm",
         level: "Adapter LLM",
         allowed_internal_deps: &[
@@ -529,6 +698,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        allowed_std_fs_src_files: ALLOWED_INTERPRETATION_STD_FS_FILES,
+        allowed_std_net_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::AdapterGlobalOnly,
@@ -537,12 +708,48 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         runtime_feature_isolation: Some(LLM_RUNTIME_ISOLATION),
     },
     CrateSpec {
+        dir: "bridges/llama",
+        pkg_name: "liminika-bridge-llama",
+        ident_name: "liminika_bridge_llama",
+        tier: WorkspaceTier::RuntimeBridge,
+        role: CrateRole::RuntimeBridge,
+        envelope_profile: EnvelopeProfile::RuntimeBridge,
+        boundary_role: BoundaryRole::Realization,
+        is_root_member: false,
+        node_id: "BridgeLlama",
+        level: "Bridge Llama",
+        allowed_internal_deps: &[
+            "liminika-liminal",
+            "liminika-kernel",
+            "liminika-core",
+            "liminika-host",
+            "liminika-projection",
+            "liminika-llm",
+        ],
+        allowed_external_deps: &[],
+        zero_external_deps_transitive: true,
+        no_std: false,
+        unsafe_policy: UnsafePolicy::Forbid,
+        zero_float: false,
+        zero_fs: false,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        wasm_compatible: false,
+        single_invariants_ledger: false,
+        vocab_policy: VocabPolicy::AdapterGlobalOnly,
+        has_lib: true,
+        has_bin: false,
+        runtime_feature_isolation: None,
+    },
+    CrateSpec {
         dir: "xtask",
         pkg_name: "xtask",
         ident_name: "xtask",
         tier: WorkspaceTier::Tooling,
         role: CrateRole::Tooling,
         envelope_profile: EnvelopeProfile::VerificationEnvelope,
+        boundary_role: BoundaryRole::Envelope,
+        is_root_member: true,
         node_id: "Xtask",
         level: "Tooling",
         allowed_internal_deps: &[],
@@ -552,6 +759,8 @@ pub const WORKSPACE_CRATES: &[CrateSpec] = &[
         unsafe_policy: UnsafePolicy::Forbid,
         zero_float: false,
         zero_fs: false,
+        allowed_std_fs_src_files: &[],
+        allowed_std_net_src_files: &[],
         wasm_compatible: false,
         single_invariants_ledger: false,
         vocab_policy: VocabPolicy::ToolingExempt,

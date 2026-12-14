@@ -40,6 +40,7 @@ use liminika_liminal::{
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
 use crate::confinement::{PackScope, REDACTED_LABEL, TextSensitivity};
 use crate::contour::{LlmContourDirective, LlmContourProjector};
+use crate::diagnostics::{DiagnosticEventCode, SanitizedEvent};
 use crate::packer::BudgetHint;
 use crate::prebake::PrebakeError;
 use crate::steerer::{DeepRopeSteerer, SteeredPhaseOutcome};
@@ -58,6 +59,26 @@ use self::turn_bridge::{
 
 /// Guaranteed GPU VRAM residency growth per additional paged LLM space (`0 B`).
 pub const GPU_VRAM_DELTA_BYTES: usize = 0;
+
+impl SanitizedEvent {
+    /// Constructs a [`SanitizedEvent`] directly from host [`SpaceId`] and [`TelemetryScope`].
+    #[inline]
+    #[must_use]
+    pub const fn from_host_scope(
+        space_id: SpaceId,
+        epoch: liminika_liminal::LogicalEpoch,
+        lacuna: Lacuna,
+        tension_kind: liminika_liminal::TensionKind,
+        scope: TelemetryScope,
+        code: DiagnosticEventCode,
+    ) -> Self {
+        let pack_scope = match scope {
+            TelemetryScope::PublicOnly => PackScope::PublicOnly,
+            TelemetryScope::LocalInclusive => PackScope::LocalInclusive,
+        };
+        Self::new(space_id.0, epoch, lacuna, tension_kind, pack_scope, code)
+    }
+}
 
 impl From<TelemetryScope> for PackScope {
     #[inline]

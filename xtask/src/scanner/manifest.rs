@@ -477,6 +477,67 @@ pub fn parse_toml_string_array(text: &str, target_section: &str, key: &str) -> V
     out
 }
 
+/// Structured supply-chain security policy parsed from a `deny.toml` manifest, independent of
+/// comments and formatting whitespace.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DenyTomlPolicy {
+    /// Allowed SPDX license identifiers under `[licenses].allow`.
+    pub licenses_allow: Vec<String>,
+    /// Optional `[licenses].confidence-threshold` numeric value.
+    pub confidence_threshold: Option<f64>,
+    /// Optional `[bans].wildcards` directive (`"deny"` / `"warn"` / `"allow"`).
+    pub bans_wildcards: Option<String>,
+    /// Optional `[advisories].unmaintained` directive (`"all"` / `"workspace"` / ...).
+    pub advisories_unmaintained: Option<String>,
+    /// Optional `[advisories].yanked` directive (`"deny"` / `"warn"` / `"allow"`).
+    pub advisories_yanked: Option<String>,
+    /// Optional `[sources].unknown-registry` directive (`"deny"` / `"warn"` / `"allow"`).
+    pub sources_unknown_registry: Option<String>,
+    /// Optional `[sources].unknown-git` directive (`"deny"` / `"warn"` / `"allow"`).
+    pub sources_unknown_git: Option<String>,
+    /// Allowed crate registries under `[sources].allow-registry`.
+    pub sources_allow_registry: Vec<String>,
+    /// Allowed git repositories under `[sources].allow-git`.
+    pub sources_allow_git: Vec<String>,
+}
+
+/// Parses a single numeric `key = <f64>` entry inside `[target_section]` of a TOML document.
+pub fn parse_toml_section_f64(text: &str, target_section: &str, key: &str) -> Option<f64> {
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = strip_hash_comment_line(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section == target_section
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == key
+        {
+            return rhs.trim().parse::<f64>().ok();
+        }
+    }
+    None
+}
+
+/// Parses core security directives from a `deny.toml` file for structural subset-strictness checks.
+pub fn parse_deny_toml_policy(text: &str) -> DenyTomlPolicy {
+    DenyTomlPolicy {
+        licenses_allow: parse_toml_string_array(text, "licenses", "allow"),
+        confidence_threshold: parse_toml_section_f64(text, "licenses", "confidence-threshold"),
+        bans_wildcards: parse_toml_section_value(text, "bans", "wildcards"),
+        advisories_unmaintained: parse_toml_section_value(text, "advisories", "unmaintained"),
+        advisories_yanked: parse_toml_section_value(text, "advisories", "yanked"),
+        sources_unknown_registry: parse_toml_section_value(text, "sources", "unknown-registry"),
+        sources_unknown_git: parse_toml_section_value(text, "sources", "unknown-git"),
+        sources_allow_registry: parse_toml_string_array(text, "sources", "allow-registry"),
+        sources_allow_git: parse_toml_string_array(text, "sources", "allow-git"),
+    }
+}
+
 /// Parses all `[[bin]]` `path = "..."` entries from a `Cargo.toml` manifest, resolving relative to
 /// `manifest_dir` (POSIX slashes).
 pub fn parse_manifest_bin_paths(manifest_text: &str, manifest_dir: &str) -> Vec<String> {

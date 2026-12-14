@@ -10,18 +10,20 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_REPO_EXACT_FILENAMES,
-    ALLOWED_REPO_EXTENSIONS, ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES,
-    ALLOWED_TEST_UNSAFE_FILES, CI_WORKFLOW_REL_PATH, COPYLEFT_SCAN_EXCLUDED_PATHS,
+    ALLOWED_BRIDGE_LLAMA_STD_NET_FILES, ALLOWED_FFI_UNSAFE_FILES, ALLOWED_FUZZ_UNSAFE_FILES,
+    ALLOWED_INTERPRETATION_STD_FS_FILES, ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS,
+    ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_TEST_UNSAFE_FILES,
+    CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
     FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES,
     ISOLATED_MANIFEST_PATHS, MAX_REPO_SINGLE_FILE_BYTES, MAX_REPO_TREE_TOTAL_BYTES,
     PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION, REQUIRED_WORKSPACE_LICENSE,
-    REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, WORKSPACE_CRATES,
+    REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER, SUB_MANIFESTS, SubManifestKind,
+    SubManifestSpec, WORKSPACE_CRATES,
 };
 use crate::gates::purity::has_non_test_code_compact;
 use crate::scanner::{
-    RepoTree, parse_ci_job_blocks, parse_manifest_bin_paths, parse_toml_section_value,
-    parse_toml_string_array, read_workspace_version, strip_hash_comments,
+    RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
+    parse_toml_section_value, parse_toml_string_array, read_workspace_version, strip_hash_comments,
 };
 
 fn has_forbidden_extension(file_name: &str) -> Option<String> {
@@ -120,10 +122,166 @@ pub fn audit_repo_tree_safety_and_roots(tree: &RepoTree) -> Vec<String> {
     violations
 }
 
+/// Structurally verifies that an isolated workspace `deny.toml` is at least as strict as root
+/// `deny.toml` (comment- and whitespace-insensitive):
+/// - `[licenses].allow` is non-empty, contains zero copyleft tokens, and is a strict subset of
+///   root `[licenses].allow` (no license expansion).
+/// - `[licenses].confidence-threshold` is >= root threshold.
+/// - `[bans].wildcards == "deny"`, `[sources].unknown-registry == "deny"`,
+///   `[sources].unknown-git == "deny"`, `[sources].allow-git` is empty, and
+///   `[sources].allow-registry` is a subset of root.
+/// - `[advisories].unmaintained == "all"` and `[advisories].yanked` is `"warn"` or `"deny"`.
+pub fn audit_deny_toml_subset_strictness(
+    root_deny_text: &str,
+    sub_deny_text: &str,
+    sub_rel: &str,
+) -> Vec<String> {
+    let root = parse_deny_toml_policy(root_deny_text);
+    let sub = parse_deny_toml_policy(sub_deny_text);
+    let mut violations = Vec::new();
+
+    if sub.licenses_allow.is_empty() {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[licenses].allow` must not be empty"
+        ));
+    }
+    let root_licenses: BTreeSet<&str> = root.licenses_allow.iter().map(String::as_str).collect();
+    for lic in &sub.licenses_allow {
+        if !root_licenses.contains(lic.as_str()) {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): license `{lic}` expands beyond root \
+                 deny.toml `[licenses].allow`"
+            ));
+        }
+        let lower = lic.to_ascii_lowercase();
+        for &bad in COPYLEFT_FORBIDDEN_TOKENS {
+            if lower.contains(&bad.to_ascii_lowercase()) {
+                violations.push(format!(
+                    "Sub-manifest deny.toml gate ({sub_rel}): copyleft license `{lic}` is \
+                     forbidden"
+                ));
+            }
+        }
+    }
+
+    match (root.confidence_threshold, sub.confidence_threshold) {
+        (Some(root_thr), Some(sub_thr)) if sub_thr + f64::EPSILON >= root_thr => {}
+        (Some(root_thr), got) => {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): `[licenses].confidence-threshold` \
+                 expected >= {root_thr}, got {got:?}"
+            ));
+        }
+        (None, _) => {
+            violations.push(
+                "Sub-manifest deny.toml gate (deny.toml): root `[licenses].confidence-threshold` \
+                 is missing"
+                    .to_string(),
+            );
+        }
+    }
+
+    if sub.bans_wildcards.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[bans].wildcards` must be `\"deny\"`, got \
+             {:?}",
+            sub.bans_wildcards
+        ));
+    }
+    if sub.advisories_unmaintained.as_deref() != Some("all") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].unmaintained` must be \
+             `\"all\"`, got {:?}",
+            sub.advisories_unmaintained
+        ));
+    }
+    if !matches!(sub.advisories_yanked.as_deref(), Some("warn" | "deny")) {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].yanked` must be `\"warn\"` or \
+             `\"deny\"`, got {:?}",
+            sub.advisories_yanked
+        ));
+    }
+    if sub.sources_unknown_registry.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].unknown-registry` must be \
+             `\"deny\"`, got {:?}",
+            sub.sources_unknown_registry
+        ));
+    }
+    if sub.sources_unknown_git.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].unknown-git` must be `\"deny\"`, \
+             got {:?}",
+            sub.sources_unknown_git
+        ));
+    }
+    if !sub.sources_allow_git.is_empty() {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].allow-git` must be empty, got \
+             {:?}",
+            sub.sources_allow_git
+        ));
+    }
+    let root_regs: BTreeSet<&str> = root
+        .sources_allow_registry
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for reg in &sub.sources_allow_registry {
+        if !root_regs.contains(reg.as_str()) {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): registry `{reg}` expands beyond root \
+                 deny.toml `[sources].allow-registry`"
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Verifies `.github/workflows/ci.yml` executes `cargo test`, `cargo clippy`, and `cargo deny`
+/// for every registered `SubManifestKind::IsolatedWorkspace` (ignoring commented-out YAML lines).
+pub fn audit_ci_yaml_isolated_workspaces(
+    ci_yaml: &str,
+    sub_manifests: &[SubManifestSpec],
+) -> Vec<String> {
+    let active = strip_hash_comments(ci_yaml);
+    let mut violations = Vec::new();
+    for spec in sub_manifests {
+        if spec.kind != SubManifestKind::IsolatedWorkspace {
+            continue;
+        }
+        for (label, token) in [
+            ("cargo test", spec.ci_test_token),
+            ("cargo clippy", spec.ci_clippy_token),
+            ("cargo deny", spec.ci_deny_token),
+        ] {
+            let Some(tok) = token else {
+                violations.push(format!(
+                    "Sub-manifest CI gate ({}): missing required `{label}` contract token in \
+                     SUB_MANIFESTS",
+                    spec.dir
+                ));
+                continue;
+            };
+            if !active.contains(tok) {
+                violations.push(format!(
+                    "Sub-manifest CI gate ({}): {CI_WORKFLOW_REL_PATH} is missing `{label}` \
+                     invocation `{tok}`",
+                    spec.dir
+                ));
+            }
+        }
+    }
+    violations
+}
+
 /// Enforces bidirectional exact-set parity between the live `.gitignore`-driven [`RepoTree`] and
 /// the declarative [`crate::envelope`] tables:
-/// - All `Cargo.toml` manifests (`root ∪ WORKSPACE_CRATES ∪ ISOLATED_MANIFEST_PATHS`)
-/// - Root `Cargo.toml` `[workspace].members` & `[workspace].exclude`
+/// - All `Cargo.toml` manifests (`root ∪ root WORKSPACE_CRATES ∪ SUB_MANIFESTS`)
+/// - Four-way lockstep for all `SubManifestKind::{IsolatedWorkspace, FuzzHarness}` entries
+/// - Root `Cargo.toml` `[workspace].members` & `[workspace].exclude` (0 reverse bridge edges)
 /// - All `Cargo.lock` files (`ALLOWED_REPO_LOCKFILES`)
 /// - All `WORKSPACE_CRATES` `has_lib` / `has_bin` / `no_std` flags
 /// - All isolated `[[bin]]` targets (`eval/candle_eval` and `fuzz`)
@@ -132,7 +290,7 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
     let mut violations = audit_repo_tree_safety_and_roots(tree);
     let rel_set = tree.rel_set();
 
-    // 1. Exact set of Cargo.toml manifests.
+    // 1. Exact set of Cargo.toml manifests (root + root members + SUB_MANIFESTS).
     let actual_manifests: BTreeSet<&str> = tree
         .files
         .iter()
@@ -140,11 +298,11 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
         .map(|f| f.rel.as_str())
         .collect();
     let mut expected_manifests_owned: Vec<String> = vec!["Cargo.toml".to_string()];
-    for spec in WORKSPACE_CRATES {
+    for spec in WORKSPACE_CRATES.iter().filter(|s| s.is_root_member) {
         expected_manifests_owned.push(format!("{}/Cargo.toml", spec.dir));
     }
-    for &iso in ISOLATED_MANIFEST_PATHS {
-        expected_manifests_owned.push(iso.to_string());
+    for sub in SUB_MANIFESTS {
+        expected_manifests_owned.push(sub.manifest_rel.to_string());
     }
     let expected_manifests: BTreeSet<&str> = expected_manifests_owned
         .iter()
@@ -153,13 +311,71 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
     for &extra in actual_manifests.difference(&expected_manifests) {
         violations.push(format!(
             "Tree parity gate (unclassified manifest): `{extra}` is not declared in \
-             WORKSPACE_CRATES or ISOLATED_MANIFEST_PATHS"
+             WORKSPACE_CRATES or SUB_MANIFESTS"
         ));
     }
     for &ghost in expected_manifests.difference(&actual_manifests) {
         violations.push(format!(
             "Tree parity gate (ghost manifest): declared `{ghost}` does not exist in RepoTree"
         ));
+    }
+
+    // 1b. Sub-manifest 4-way lockstep: IsolatedWorkspace (Cargo.lock + strict deny.toml) vs
+    //     FuzzHarness (zero Cargo.lock).
+    let root_deny_text = fs::read_to_string(repo_root.join("deny.toml")).unwrap_or_default();
+    for sub in SUB_MANIFESTS {
+        match sub.kind {
+            SubManifestKind::IsolatedWorkspace => {
+                match sub.lockfile_rel {
+                    Some(lock_rel) => {
+                        if !rel_set.contains(lock_rel) {
+                            violations.push(format!(
+                                "Sub-manifest lockstep gate ({}): missing required `{lock_rel}`",
+                                sub.dir
+                            ));
+                        }
+                    }
+                    None => violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
+                         lockfile_rel",
+                        sub.dir
+                    )),
+                }
+                match sub.deny_toml_rel {
+                    Some(deny_rel) => {
+                        if !rel_set.contains(deny_rel) {
+                            violations.push(format!(
+                                "Sub-manifest lockstep gate ({}): missing required `{deny_rel}`",
+                                sub.dir
+                            ));
+                        } else if let Ok(sub_deny_text) =
+                            fs::read_to_string(repo_root.join(deny_rel))
+                        {
+                            violations.extend(audit_deny_toml_subset_strictness(
+                                &root_deny_text,
+                                &sub_deny_text,
+                                deny_rel,
+                            ));
+                        }
+                    }
+                    None => violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
+                         deny_toml_rel",
+                        sub.dir
+                    )),
+                }
+            }
+            SubManifestKind::FuzzHarness => {
+                let forbidden_lock = format!("{}/Cargo.lock", sub.dir);
+                if rel_set.contains(forbidden_lock.as_str()) {
+                    violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): FuzzHarness must not track \
+                         `{forbidden_lock}`",
+                        sub.dir
+                    ));
+                }
+            }
+        }
     }
 
     // 2. Exact set of Cargo.lock files (catches accidental fuzz/Cargo.lock).
@@ -185,11 +401,15 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
     if let Ok(root_toml) = fs::read_to_string(repo_root.join("Cargo.toml")) {
         let members_vec = parse_toml_string_array(&root_toml, "workspace", "members");
         let actual_members: BTreeSet<&str> = members_vec.iter().map(String::as_str).collect();
-        let expected_members: BTreeSet<&str> = WORKSPACE_CRATES.iter().map(|s| s.dir).collect();
+        let expected_members: BTreeSet<&str> = WORKSPACE_CRATES
+            .iter()
+            .filter(|s| s.is_root_member)
+            .map(|s| s.dir)
+            .collect();
         for &extra in actual_members.difference(&expected_members) {
             violations.push(format!(
                 "Tree parity gate (workspace member): `{extra}` in Cargo.toml is missing from \
-                 WORKSPACE_CRATES"
+                 root WORKSPACE_CRATES"
             ));
         }
         for &ghost in expected_members.difference(&actual_members) {
@@ -201,22 +421,17 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
 
         let exclude_vec = parse_toml_string_array(&root_toml, "workspace", "exclude");
         let actual_excludes: BTreeSet<&str> = exclude_vec.iter().map(String::as_str).collect();
-        let expected_excludes_owned: Vec<String> = ISOLATED_MANIFEST_PATHS
-            .iter()
-            .filter_map(|p| p.strip_suffix("/Cargo.toml").map(str::to_string))
-            .collect();
-        let expected_excludes: BTreeSet<&str> =
-            expected_excludes_owned.iter().map(String::as_str).collect();
+        let expected_excludes: BTreeSet<&str> = SUB_MANIFESTS.iter().map(|s| s.dir).collect();
         for &extra in actual_excludes.difference(&expected_excludes) {
             violations.push(format!(
                 "Tree parity gate (workspace exclude): `{extra}` in Cargo.toml is missing from \
-                 ISOLATED_MANIFEST_PATHS"
+                 SUB_MANIFESTS"
             ));
         }
         for &ghost in expected_excludes.difference(&actual_excludes) {
             violations.push(format!(
-                "Tree parity gate (workspace exclude): `{ghost}` from ISOLATED_MANIFEST_PATHS is \
-                 missing from Cargo.toml [workspace].exclude"
+                "Tree parity gate (workspace exclude): `{ghost}` from SUB_MANIFESTS is missing \
+                 from Cargo.toml [workspace].exclude"
             ));
         }
     }
@@ -337,6 +552,14 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
         ("ALLOWED_FFI_UNSAFE_FILES", ALLOWED_FFI_UNSAFE_FILES),
         ("ALLOWED_TEST_UNSAFE_FILES", ALLOWED_TEST_UNSAFE_FILES),
         ("ALLOWED_FUZZ_UNSAFE_FILES", ALLOWED_FUZZ_UNSAFE_FILES),
+        (
+            "ALLOWED_INTERPRETATION_STD_FS_FILES",
+            ALLOWED_INTERPRETATION_STD_FS_FILES,
+        ),
+        (
+            "ALLOWED_BRIDGE_LLAMA_STD_NET_FILES",
+            ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        ),
         ("COPYLEFT_SCAN_EXCLUDED_PATHS", COPYLEFT_SCAN_EXCLUDED_PATHS),
         ("HASH_HEADER_EXTRA_REL_PATHS", HASH_HEADER_EXTRA_REL_PATHS),
         ("PUBLIC_DOC_ROOT_FILES", PUBLIC_DOC_ROOT_FILES),
@@ -491,6 +714,7 @@ pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
         }
     }
 
+    violations.extend(audit_ci_yaml_isolated_workspaces(ci_yaml, SUB_MANIFESTS));
     violations
 }
 
@@ -689,13 +913,17 @@ mod tests {
         assert!(ci_hits.iter().any(|v| v.contains("ghost `wasm32`")));
         assert!(ci_hits.iter().any(|v| v.contains("ghost `#![no_std]`")));
 
-        // Positive control for unclassified manifest + stray fuzz/Cargo.lock.
+        // Positive control for unclassified manifest (incl. rogue bridge) + stray fuzz/Cargo.lock.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root");
         let mut tree = RepoTree::scan(root).expect("scan repo");
         tree.files.push(RepoFile {
             rel: "crates/rogue/Cargo.toml".to_string(),
+            size_bytes: 64,
+        });
+        tree.files.push(RepoFile {
+            rel: "bridges/rogue/Cargo.toml".to_string(),
             size_bytes: 64,
         });
         tree.files.push(RepoFile {
@@ -711,7 +939,77 @@ mod tests {
         assert!(
             parity_hits
                 .iter()
+                .any(|v| v.contains("unclassified manifest") && v.contains("bridges/rogue"))
+        );
+        assert!(
+            parity_hits
+                .iter()
                 .any(|v| v.contains("unexpected lockfile") && v.contains("fuzz/Cargo.lock"))
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_isolated_workspace_four_way_lockstep() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let root_deny = fs::read_to_string(root.join("deny.toml")).expect("read root deny.toml");
+        let bridge_deny = fs::read_to_string(root.join("bridges/llama/deny.toml"))
+            .expect("read bridges/llama/deny.toml");
+
+        // Negative control: valid subset-strict bridge deny.toml passes.
+        let clean_deny =
+            audit_deny_toml_subset_strictness(&root_deny, &bridge_deny, "bridges/llama/deny.toml");
+        assert!(
+            clean_deny.is_empty(),
+            "valid bridges/llama/deny.toml failed: {clean_deny:?}"
+        );
+
+        // Positive control: expanded license, weakened wildcards/yanked/unknown-git must FAIL.
+        let relaxed_deny = concat!(
+            "[licenses]\n",
+            "allow = [\"MIT\", \"Apache-2.0\", \"Artistic-2.0\"]\n",
+            "confidence-threshold = 0.5\n",
+            "[bans]\n",
+            "wildcards = \"warn\"\n",
+            "[advisories]\n",
+            "unmaintained = \"none\"\n",
+            "yanked = \"allow\"\n",
+            "[sources]\n",
+            "unknown-registry = \"warn\"\n",
+            "unknown-git = \"warn\"\n",
+            "allow-registry = [\"https://evil.example/index\"]\n",
+            "allow-git = [\"https://github.com/rogue/repo\"]\n",
+        );
+        let deny_hits =
+            audit_deny_toml_subset_strictness(&root_deny, relaxed_deny, "bridges/llama/deny.toml");
+        assert!(deny_hits.iter().any(|v| v.contains("Artistic-2.0")));
+        assert!(deny_hits.iter().any(|v| v.contains("confidence-threshold")));
+        assert!(deny_hits.iter().any(|v| v.contains("wildcards")));
+        assert!(deny_hits.iter().any(|v| v.contains("unmaintained")));
+        assert!(deny_hits.iter().any(|v| v.contains("yanked")));
+        assert!(deny_hits.iter().any(|v| v.contains("unknown-registry")));
+        assert!(deny_hits.iter().any(|v| v.contains("unknown-git")));
+        assert!(deny_hits.iter().any(|v| v.contains("allow-git")));
+        assert!(deny_hits.iter().any(|v| v.contains("evil.example")));
+
+        // Positive control: removing bridges/llama test line from ci.yml must FAIL.
+        let live_ci =
+            fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
+        assert!(
+            audit_ci_yaml_isolated_workspaces(&live_ci, SUB_MANIFESTS).is_empty(),
+            "live ci.yml must satisfy all SUB_MANIFESTS contracts"
+        );
+        let stripped_ci = live_ci.replace(
+            "cargo test --locked --manifest-path bridges/llama/Cargo.toml",
+            "# stripped",
+        );
+        let ci_hits = audit_ci_yaml_isolated_workspaces(&stripped_ci, SUB_MANIFESTS);
+        assert!(
+            ci_hits
+                .iter()
+                .any(|v| v.contains("bridges/llama") && v.contains("cargo test")),
+            "expected missing bridges/llama cargo test violation, got: {ci_hits:?}"
         );
     }
 }

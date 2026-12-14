@@ -30,6 +30,9 @@ pub mod confinement;
 pub mod contour;
 /// Grounded corpus routing and Guard anti-phase steering over `Lv.0 -> Lv.2`.
 pub mod corpus;
+/// Pure I/O-less string-free diagnostic events (`EventSink`, `CoalescingEventRing`) and latency
+/// pressure hysteresis filtering (`LatencyPressureFilter`).
+pub mod diagnostics;
 /// Pure safe `f32` geometry, Procrustes phase deltas, and norm-preserving RoPE steering.
 pub mod math;
 /// Model-side deterministic CKA layer selection.
@@ -63,6 +66,7 @@ pub use self::bridge::*;
 pub use self::confinement::*;
 pub use self::contour::*;
 pub use self::corpus::*;
+pub use self::diagnostics::*;
 pub use self::math::*;
 pub use self::model_adapter::*;
 pub use self::packer::*;
@@ -98,6 +102,10 @@ pub mod prelude {
     pub use crate::corpus::{
         CorpusAnchor, CorpusAnchorInput, CorpusQueryOutcome, CorpusRegime, CorpusRole,
         GroundedCorpus,
+    };
+    pub use crate::diagnostics::{
+        CoalescedEvent, CoalescingEventRing, DiagnosticEventCode, EventSink, LatencyPressureConfig,
+        LatencyPressureFilter, LatencyPressureSample, SanitizedEvent,
     };
     pub use crate::math::{
         RopeGeometry, RopeLayout, apply_rope_phase_deltas_f32, scaled_vector_phase_deltas_rad,

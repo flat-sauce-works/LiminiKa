@@ -266,6 +266,7 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         }
         let is_active_rs = (rel.starts_with("crates/")
             || rel.starts_with("adapters/")
+            || rel.starts_with("bridges/")
             || rel.starts_with("xtask/"))
             && rel.ends_with(".rs");
         let is_c_surface = (rel.starts_with("ffi/include/")

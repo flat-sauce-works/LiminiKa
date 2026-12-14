@@ -78,6 +78,7 @@ jobs:
             rust:
               - 'crates/**'
               - 'adapters/**'
+              - 'bridges/**'
               - 'eval/**'
               - 'ffi/**'
               - 'xtask/**'
@@ -115,6 +116,7 @@ jobs:
               - 'LICENSE*'
               - 'crates/**'
               - 'adapters/**'
+              - 'bridges/**'
               - 'eval/**'
               - 'ffi/**'
               - 'xtask/**'
@@ -231,6 +233,11 @@ jobs:
             exit 1
           fi
           cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
+          if [ ! -f "bridges/llama/deny.toml" ]; then
+            echo "Error: Required bridges/llama/deny.toml is missing."
+            exit 1
+          fi
+          cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml check advisories bans licenses sources
 
       - name: Scan Copyleft & Non-Permissive License Keywords (xtask Envelope)
         run: cargo run --locked -p xtask -- --check-copyleft
@@ -335,6 +342,11 @@ jobs:
               read("eval/candle_eval/Cargo.toml"),
               "eval/candle_eval/Cargo.toml version",
           ).group(1)
+          bridge_llama_ver = must_match(
+              r'(?m)^version\s*=\s*"([^"]+)"',
+              read("bridges/llama/Cargo.toml"),
+              "bridges/llama/Cargo.toml version",
+          ).group(1)
           fuzz_ver = must_match(
               r'(?m)^version\s*=\s*"([^"]+)"',
               read("fuzz/Cargo.toml"),
@@ -354,6 +366,7 @@ jobs:
 
           checks.extend([
               ("eval/candle_eval/Cargo.toml version", candle_eval_ver == ver),
+              ("bridges/llama/Cargo.toml version", bridge_llama_ver == ver),
               ("fuzz/Cargo.toml version", fuzz_ver == ver),
               ("ffi/CMakeLists.txt == workspace version", ffi_cmake == ver),
               ("ffi/include/liminika/lmnk_types.h == workspace version", c_str == ver),
@@ -718,6 +731,7 @@ jobs:
           workspaces: |
             . -> target
             eval/candle_eval -> eval/candle_eval/target
+            bridges/llama -> bridges/llama/target
 
       - name: Verify Rust formatting (Linux)
         if: runner.os == 'Linux'
@@ -725,6 +739,9 @@ jobs:
           cargo fmt --all -- --check
           if [ -f "eval/candle_eval/Cargo.toml" ]; then
             cargo fmt --manifest-path eval/candle_eval/Cargo.toml -- --check
+          fi
+          if [ -f "bridges/llama/Cargo.toml" ]; then
+            cargo fmt --manifest-path bridges/llama/Cargo.toml -- --check
           fi
           if [ -d "fuzz/fuzz_targets" ]; then
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
@@ -793,6 +810,29 @@ jobs:
           cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check & test standalone bridges/llama workspace (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked >/dev/null
+          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
+
+      - name: Check & test standalone bridges/llama workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify fuzz target compilation (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -814,6 +854,7 @@ jobs:
         run: |
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked --manifest-path bridges/llama/Cargo.toml --no-deps
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Unix)
         if: runner.os != 'Windows'
@@ -919,6 +960,7 @@ jobs:
           cargo check --locked -p liminika-llm --no-default-features --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
+          cargo check --locked --manifest-path bridges/llama/Cargo.toml --all-targets
 
   # =========================================================================
   # 5. SPEC, EXAMPLES & PACKAGE E2E VALIDATION

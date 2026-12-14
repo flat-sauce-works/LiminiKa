@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::cpp_check::{self, CppCheckMode};
-use crate::envelope::{ISOLATED_MANIFEST_PATHS, WORKSPACE_CRATES};
+use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES};
 use crate::fix::{self, FixMode};
 use crate::gates;
 use crate::render;
@@ -41,6 +41,8 @@ pub struct DiffImpact {
     pub host_store_spec_cli: bool,
     /// Touched `adapters/{projection,llm}`.
     pub adapters: bool,
+    /// Touched standalone runtime bridges (`bridges/*`).
+    pub bridges: bool,
     /// Touched `eval/candle_eval`.
     pub eval: bool,
     /// Touched `fuzz/`.
@@ -73,6 +75,8 @@ impl DiffImpact {
                 impact.host_store_spec_cli = true;
             } else if p.starts_with("adapters/") {
                 impact.adapters = true;
+            } else if p.starts_with("bridges/") {
+                impact.bridges = true;
             } else if p.starts_with("eval/") {
                 impact.eval = true;
             } else if p.starts_with("fuzz/") {
@@ -106,6 +110,9 @@ impl DiffImpact {
         if self.adapters {
             out.push("adapters (projection/llm)");
         }
+        if self.bridges {
+            out.push("bridges (runtime bridges)");
+        }
         if self.eval {
             out.push("eval (candle_eval)");
         }
@@ -127,6 +134,7 @@ impl DiffImpact {
             && !self.core_low
             && !self.host_store_spec_cli
             && !self.adapters
+            && !self.bridges
             && !self.eval
             && !self.fuzz
             && !self.envelope_or_meta
@@ -245,23 +253,23 @@ fn run_inprocess_envelope(root: &Path, results: &mut Vec<StepResult>) {
     );
 }
 
-fn run_fmt_checks(root: &Path, include_eval: bool, include_fuzz: bool) -> Result<(), String> {
+fn run_fmt_checks(root: &Path, include_isolated: bool, include_fuzz: bool) -> Result<(), String> {
     let cargo = cargo_bin();
     run_cmd_checked(&cargo, &["fmt", "--all", "--", "--check"], root, &[], false)?;
-    if include_eval && root.join("eval/candle_eval/Cargo.toml").is_file() {
-        run_cmd_checked(
-            &cargo,
-            &[
-                "fmt",
-                "--manifest-path",
-                "eval/candle_eval/Cargo.toml",
-                "--",
-                "--check",
-            ],
-            root,
-            &[],
-            false,
-        )?;
+    if include_isolated {
+        for sub in SUB_MANIFESTS {
+            if sub.kind == SubManifestKind::IsolatedWorkspace
+                && root.join(sub.manifest_rel).is_file()
+            {
+                run_cmd_checked(
+                    &cargo,
+                    &["fmt", "--manifest-path", sub.manifest_rel, "--", "--check"],
+                    root,
+                    &[],
+                    false,
+                )?;
+            }
+        }
     }
     if include_fuzz {
         let fuzz_dir = root.join("fuzz/fuzz_targets");
@@ -306,26 +314,33 @@ fn run_deny_checks(root: &Path) -> Result<(), String> {
         &[],
         false,
     )?;
-    if root.join("eval/candle_eval/deny.toml").is_file() {
-        run_cmd_checked(
-            &cargo,
-            &[
-                "deny",
-                "--locked",
-                "--manifest-path",
-                "eval/candle_eval/Cargo.toml",
-                "--config",
-                "eval/candle_eval/deny.toml",
-                "check",
-                "advisories",
-                "bans",
-                "licenses",
-                "sources",
-            ],
-            root,
-            &[],
-            false,
-        )?;
+    for sub in SUB_MANIFESTS {
+        if sub.kind != SubManifestKind::IsolatedWorkspace {
+            continue;
+        }
+        if let Some(deny_rel) = sub.deny_toml_rel
+            && root.join(deny_rel).is_file()
+        {
+            run_cmd_checked(
+                &cargo,
+                &[
+                    "deny",
+                    "--locked",
+                    "--manifest-path",
+                    sub.manifest_rel,
+                    "--config",
+                    deny_rel,
+                    "check",
+                    "advisories",
+                    "bans",
+                    "licenses",
+                    "sources",
+                ],
+                root,
+                &[],
+                false,
+            )?;
+        }
     }
     Ok(())
 }
@@ -514,14 +529,18 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_inprocess_envelope(root, &mut results);
 
-    run_step(&mut results, "cargo fmt + eval fmt + fuzz rustfmt", || {
-        run_fmt_checks(root, true, true)
-    });
+    run_step(
+        &mut results,
+        "cargo fmt + isolated workspaces + fuzz rustfmt",
+        || run_fmt_checks(root, true, true),
+    );
 
     if !opts.skip_deny {
-        run_step(&mut results, "cargo deny (root + eval/candle_eval)", || {
-            run_deny_checks(root)
-        });
+        run_step(
+            &mut results,
+            "cargo deny (root + isolated workspaces)",
+            || run_deny_checks(root),
+        );
     } else {
         println!("[ci-local] [SKIP] cargo deny (--skip-deny)");
     }
@@ -587,14 +606,17 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 &[],
                 false,
             )?;
-            if ISOLATED_MANIFEST_PATHS.contains(&"eval/candle_eval/Cargo.toml") {
+            for sub in SUB_MANIFESTS {
+                if sub.kind != SubManifestKind::IsolatedWorkspace {
+                    continue;
+                }
                 run_cmd_checked(
                     &cargo,
                     &[
                         "clippy",
                         "--locked",
                         "--manifest-path",
-                        "eval/candle_eval/Cargo.toml",
+                        sub.manifest_rel,
                         "--all-targets",
                         "--",
                         "-D",
@@ -604,14 +626,14 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                     &[],
                     false,
                 )?;
-                if opts.cuda {
+                if opts.cuda && sub.dir == "eval/candle_eval" {
                     run_cmd_checked(
                         &cargo,
                         &[
                             "clippy",
                             "--locked",
                             "--manifest-path",
-                            "eval/candle_eval/Cargo.toml",
+                            sub.manifest_rel,
                             "--features",
                             "cuda",
                             "--all-targets",
@@ -631,7 +653,7 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
 
     run_step(
         &mut results,
-        "rustdoc -D warnings (workspace excl. xtask + llm minimal)",
+        "rustdoc -D warnings (workspace + llm minimal + bridges)",
         || {
             run_cmd_checked(
                 &cargo,
@@ -665,7 +687,27 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 root,
                 &[("RUSTDOCFLAGS", "-D warnings")],
                 false,
-            )
+            )?;
+            for sub in SUB_MANIFESTS {
+                if sub.kind == SubManifestKind::IsolatedWorkspace && sub.run_rustdoc {
+                    run_cmd_checked(
+                        &cargo,
+                        &[
+                            "doc",
+                            "--locked",
+                            "--no-deps",
+                            "--manifest-path",
+                            sub.manifest_rel,
+                            "-j",
+                            "1",
+                        ],
+                        root,
+                        &[("RUSTDOCFLAGS", "-D warnings")],
+                        false,
+                    )?;
+                }
+            }
+            Ok(())
         },
     );
 
@@ -730,20 +772,30 @@ pub fn run_ci_local(root: &Path, opts: CiLocalOptions) -> Result<(), String> {
                 &[],
                 false,
             )?;
-            run_cmd_checked(
-                &cargo,
-                &[
-                    "test",
-                    "--locked",
-                    "--manifest-path",
-                    "eval/candle_eval/Cargo.toml",
-                    "--lib",
-                    "--bins",
-                ],
-                root,
-                &[],
-                false,
-            )
+            for sub in SUB_MANIFESTS {
+                if sub.kind != SubManifestKind::IsolatedWorkspace {
+                    continue;
+                }
+                let mut args = vec!["test", "--locked", "--manifest-path", sub.manifest_rel];
+                args.extend_from_slice(sub.test_args);
+                run_cmd_checked(&cargo, &args, root, &[], false)?;
+                if sub.run_doctests {
+                    run_cmd_checked(
+                        &cargo,
+                        &[
+                            "test",
+                            "--locked",
+                            "--manifest-path",
+                            sub.manifest_rel,
+                            "--doc",
+                        ],
+                        root,
+                        &[],
+                        false,
+                    )?;
+                }
+            }
+            Ok(())
         },
     );
 
@@ -864,6 +916,9 @@ pub fn plan_steps_for_impact(impact: DiffImpact) -> Vec<&'static str> {
             plan.push("clippy workspace (excl. xtask) + llm minimal");
             plan.push("test workspace (excl. xtask) + llm minimal");
         }
+        if impact.bridges {
+            plan.push("bridges/llama clippy + rustdoc + tests (--all-targets & --doc)");
+        }
         if impact.eval {
             plan.push("eval/candle_eval clippy + offline tests (--lib --bins)");
         }
@@ -918,7 +973,7 @@ pub fn run_verify_diff(
     }
 
     run_step(&mut results, "cargo fmt --check", || {
-        run_fmt_checks(root, impact.eval, impact.fuzz)
+        run_fmt_checks(root, impact.eval || impact.bridges, impact.fuzz)
     });
 
     if impact.core_low || impact.host_store_spec_cli || impact.adapters {
@@ -993,6 +1048,72 @@ pub fn run_verify_diff(
                         "-p",
                         "liminika-llm",
                         "--no-default-features",
+                    ],
+                    root,
+                    &[],
+                    false,
+                )
+            },
+        );
+    }
+
+    if impact.bridges {
+        run_step(
+            &mut results,
+            "bridges/llama clippy + rustdoc + tests",
+            || {
+                run_cmd_checked(
+                    &cargo,
+                    &[
+                        "clippy",
+                        "--locked",
+                        "--manifest-path",
+                        "bridges/llama/Cargo.toml",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ],
+                    root,
+                    &[],
+                    false,
+                )?;
+                run_cmd_checked(
+                    &cargo,
+                    &[
+                        "doc",
+                        "--locked",
+                        "--no-deps",
+                        "--manifest-path",
+                        "bridges/llama/Cargo.toml",
+                        "-j",
+                        "1",
+                    ],
+                    root,
+                    &[("RUSTDOCFLAGS", "-D warnings")],
+                    false,
+                )?;
+                run_cmd_checked(
+                    &cargo,
+                    &[
+                        "test",
+                        "--locked",
+                        "--manifest-path",
+                        "bridges/llama/Cargo.toml",
+                        "--all-targets",
+                    ],
+                    root,
+                    &[],
+                    false,
+                )?;
+                run_cmd_checked(
+                    &cargo,
+                    &[
+                        "test",
+                        "--locked",
+                        "--manifest-path",
+                        "bridges/llama/Cargo.toml",
+                        "--doc",
                     ],
                     root,
                     &[],

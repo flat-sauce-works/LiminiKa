@@ -7,8 +7,8 @@
 //!    dynamically extracted `extern "C" fn lmnk_*` export.
 //! 3. Test-code-only firing verification for every dynamically extracted variant of monitored
 //!    public error enums (`MONITORED_ERROR_ENUMS`) and every `LMNK_ERR_*` C-ABI status macro.
-//! 4. Dual deterministic corruption-test + `fuzz/fuzz_targets/` linkage for all 4 external input
-//!    formats (`.lmnk`, `.lmnkp`, `.lmnkc`, `.lmnkl`).
+//! 4. Dual deterministic corruption-test + `fuzz/fuzz_targets/` linkage for all 5 external input
+//!    formats (`.lmnk`, `.lmnkp`, `.lmnkc`, `.lmnkl`, and `http+sse+json`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -512,7 +512,9 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
                 cpp_ffi_test_code.push_str(&code);
                 cpp_ffi_test_code.push('\n');
             }
-        } else if (rel.starts_with("crates/") || rel.starts_with("adapters/"))
+        } else if (rel.starts_with("crates/")
+            || rel.starts_with("adapters/")
+            || rel.starts_with("bridges/"))
             && rel.ends_with(".rs")
             && let Ok(raw) = fs::read_to_string(repo_root.join(rel))
         {

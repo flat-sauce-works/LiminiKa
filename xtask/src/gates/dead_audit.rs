@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::envelope::{WORKSPACE_CRATES, WorkspaceTier};
+use crate::envelope::{SUB_MANIFESTS, SubManifestKind, WORKSPACE_CRATES, WorkspaceTier};
 use crate::scanner::{
     RepoTree, extract_non_test_code, extract_test_only_code, iter_idents, line_number_at,
     read_ident, skip_ws, strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
@@ -296,6 +296,7 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
                 test_corpus.push('\n');
             } else if rel.starts_with("crates/")
                 || rel.starts_with("adapters/")
+                || rel.starts_with("bridges/")
                 || rel.starts_with("eval/candle_eval/src/")
             {
                 if let Some(&cdir) = lib_crate_dirs
@@ -415,7 +416,7 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
             .output()
             .map_err(|e| format!("failed to run compiler-assisted dead audit: {e}"))?;
         let stderr = String::from_utf8_lossy(&cmd_out.stderr);
-        let warn_lines: Vec<&str> = stderr
+        let mut all_warn_lines: Vec<String> = stderr
             .lines()
             .filter(|l| {
                 l.contains("warning:")
@@ -423,17 +424,50 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
                     || l.contains("dead_code")
                     || l.contains("--> ")
             })
+            .map(str::to_string)
             .collect();
-        if warn_lines.is_empty() {
+
+        for sub in SUB_MANIFESTS {
+            if sub.kind != SubManifestKind::IsolatedWorkspace || !sub.dir.starts_with("bridges/") {
+                continue;
+            }
+            let target_dir = format!("target/dead-audit-{}", sub.dir.replace('/', "-"));
+            let sub_out = Command::new(&cargo)
+                .args([
+                    "check",
+                    "--locked",
+                    "--manifest-path",
+                    sub.manifest_rel,
+                    "--lib",
+                    "--target-dir",
+                    target_dir.as_str(),
+                ])
+                .env("RUSTFLAGS", "-W unreachable-pub -W dead-code")
+                .current_dir(repo_root)
+                .output()
+                .map_err(|e| format!("failed to run dead audit for `{}`: {e}", sub.dir))?;
+            let sub_stderr = String::from_utf8_lossy(&sub_out.stderr);
+            for line in sub_stderr.lines() {
+                if line.contains("warning:")
+                    || line.contains("unreachable_pub")
+                    || line.contains("dead_code")
+                    || line.contains("--> ")
+                {
+                    all_warn_lines.push(line.to_string());
+                }
+            }
+        }
+
+        if all_warn_lines.is_empty() {
             out.push_str("  (0 unreachable-pub / dead-code warnings)\n");
         } else {
-            for line in warn_lines.iter().take(80) {
+            for line in all_warn_lines.iter().take(80) {
                 out.push_str(&format!("  {line}\n"));
             }
-            if warn_lines.len() > 80 {
+            if all_warn_lines.len() > 80 {
                 out.push_str(&format!(
                     "  ... ({} additional warning lines truncated)\n",
-                    warn_lines.len() - 80
+                    all_warn_lines.len() - 80
                 ));
             }
         }

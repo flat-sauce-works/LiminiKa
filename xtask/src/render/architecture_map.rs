@@ -10,7 +10,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::envelope::{
-    ARCHITECTURE_MAP_REL_PATH, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
+    ARCHITECTURE_MAP_REL_PATH, BoundaryRole, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
+    WorkspaceTier,
 };
 use crate::scanner::{
     extract_non_test_code, is_test_path, parse_manifest_deps, read_abi_version_hex,
@@ -96,6 +97,7 @@ pub fn format_hotspots(repo_root: &Path) -> String {
 
 struct CrateSummary {
     tier: WorkspaceTier,
+    boundary_role: BoundaryRole,
     node_id: &'static str,
     level: &'static str,
     dir: &'static str,
@@ -167,6 +169,7 @@ fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
 
         out.push(CrateSummary {
             tier: spec.tier,
+            boundary_role: spec.boundary_role,
             node_id: spec.node_id,
             level: spec.level,
             dir: spec.dir,
@@ -298,8 +301,8 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
     out.push_str(
         "```\n\n\
          ## Active Crate Inventory\n\n\
-         | Tier | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |\n\
-         | :--- | :--- | :--- | :--- | ---: | ---: | :--- |\n",
+         | Tier | Role | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |\n\
+         | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- |\n",
     );
     for s in &summaries {
         let mut badges = Vec::new();
@@ -319,8 +322,9 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
             badges.push("`WASM`");
         }
         out.push_str(&format!(
-            "| {} | {} | `{}` | `{}` | {} | {} | {} |\n",
+            "| {} | `{}` | {} | `{}` | `{}` | {} | {} | {} |\n",
             s.tier.label(),
+            s.boundary_role.label(),
             s.level,
             s.pkg_name,
             s.dir,
@@ -330,7 +334,7 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
         ));
     }
     out.push_str(&format!(
-        "| **Total** | — | **{} crates** | — | **{}** | — | Unidirectional 2-tier DAG verified |\n",
+        "| **Total** | — | — | **{} crates** | — | **{}** | — | Unidirectional 3-tier DAG verified |\n",
         summaries.len(),
         total_loc
     ));
