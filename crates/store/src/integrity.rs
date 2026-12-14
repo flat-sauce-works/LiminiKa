@@ -21,10 +21,10 @@ use liminika_core::{
 };
 use liminika_host::WallClockSec;
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::fs_io::{
-    FsIoError, read_bounded_file, read_bounded_file_zeroizing, write_atomic_key_public,
+    FsIoError, read_bounded_file, read_secret_seed_file_zeroizing, write_atomic_key_public,
     write_atomic_secret_seed,
 };
 use crate::path_guard::PathGuardError;
@@ -226,7 +226,9 @@ impl From<FsIoError> for IntegrityError {
             FsIoError::LimitExceeded => {
                 Self::InvalidKey("key file exceeds size ceiling".to_string())
             }
-            FsIoError::Io(msg) => Self::Io(msg),
+            FsIoError::NotFound(msg) | FsIoError::Io(msg) | FsIoError::IoKind(_, msg) => {
+                Self::Io(msg)
+            }
         }
     }
 }
@@ -236,13 +238,19 @@ impl From<FsIoError> for IntegrityError {
 pub struct VerifyingPublicKey([u8; PUBLIC_KEY_BYTES]);
 
 impl VerifyingPublicKey {
-    /// Validates and wraps a 32-byte Ed25519 verifying public key.
+    /// Validates and wraps a 32-byte Ed25519 verifying public key, rejecting invalid compressed
+    /// Edwards points and small-order/weak keys.
     ///
     /// # Errors
-    /// Returns [`IntegrityError::InvalidKey`] if `bytes` is not a valid compressed Edwards point.
+    /// Returns [`IntegrityError::InvalidKey`] if `bytes` is invalid or weak.
     pub fn from_bytes(bytes: [u8; PUBLIC_KEY_BYTES]) -> Result<Self, IntegrityError> {
-        let _ = VerifyingKey::from_bytes(&bytes)
+        let vk = VerifyingKey::from_bytes(&bytes)
             .map_err(|e| IntegrityError::InvalidKey(format!("invalid public key: {e}")))?;
+        if vk.is_weak() {
+            return Err(IntegrityError::InvalidKey(
+                "weak or small-order Ed25519 public key rejected".to_string(),
+            ));
+        }
         Ok(Self(bytes))
     }
 
@@ -318,45 +326,57 @@ impl SigningKeyPair {
     /// Generates a fresh Ed25519 signing keypair from OS cryptographic randomness (`getrandom`).
     ///
     /// # Errors
-    /// Returns [`IntegrityError::Rng`] if OS entropy fails.
+    /// Returns [`IntegrityError::Rng`] if OS entropy fails or returns an all-zero seed.
     pub fn generate() -> Result<Self, IntegrityError> {
-        let mut raw = [0u8; SECRET_KEY_SEED_BYTES];
-        getrandom::fill(&mut raw).map_err(|e| IntegrityError::Rng(e.to_string()))?;
-        let kp = Self::from_seed(raw);
-        raw.zeroize();
-        Ok(kp)
+        let mut seed = Zeroizing::new([0u8; SECRET_KEY_SEED_BYTES]);
+        getrandom::fill(&mut *seed).map_err(|e| IntegrityError::Rng(e.to_string()))?;
+        if seed.iter().all(|&b| b == 0) {
+            return Err(IntegrityError::Rng(
+                "CSPRNG returned degenerate all-zero signing seed".to_string(),
+            ));
+        }
+        Ok(Self::from_zeroizing_seed(seed))
+    }
+
+    fn from_zeroizing_seed(seed: Zeroizing<[u8; SECRET_KEY_SEED_BYTES]>) -> Self {
+        let signing = SigningKey::from_bytes(&seed);
+        let pub_bytes = signing.verifying_key().to_bytes();
+        Self {
+            seed,
+            public: VerifyingPublicKey(pub_bytes),
+        }
     }
 
     /// Constructs a [`SigningKeyPair`] deterministically from a 32-byte seed, scrubbing the local
     /// copy on drop via [`Zeroizing`].
     #[must_use]
     pub fn from_seed(seed: [u8; SECRET_KEY_SEED_BYTES]) -> Self {
-        let signing = SigningKey::from_bytes(&seed);
-        let pub_bytes = signing.verifying_key().to_bytes();
-        Self {
-            seed: Zeroizing::new(seed),
-            public: VerifyingPublicKey(pub_bytes),
-        }
+        Self::from_zeroizing_seed(Zeroizing::new(seed))
     }
 
-    /// Loads a raw 32-byte Ed25519 signing seed from `path` with bounded reads
-    /// (`MAX_KEY_FILE_BYTES`), scrubbing the temporary read buffer via [`Zeroizing`].
+    /// Loads a raw 32-byte Ed25519 signing seed from `path` with bounded regular-file no-follow
+    /// reads (`MAX_KEY_FILE_BYTES`), enforcing Unix `0o600` owner-only permissions, rejecting
+    /// degenerate all-zero seeds, and scrubbing the temporary read buffer via [`Zeroizing`].
     ///
     /// # Errors
-    /// Returns [`IntegrityError`] on path guard rejection, I/O error, or invalid seed length.
+    /// Returns [`IntegrityError`] on path guard rejection, I/O error, overly permissive mode, or
+    /// invalid seed bytes.
     pub fn load_raw_file(path: &Path) -> Result<Self, IntegrityError> {
-        let buf = read_bounded_file_zeroizing(path, MAX_KEY_FILE_BYTES)?;
+        let buf = read_secret_seed_file_zeroizing(path, MAX_KEY_FILE_BYTES)?;
         if buf.len() != SECRET_KEY_SEED_BYTES {
             return Err(IntegrityError::InvalidKey(format!(
                 "expected {SECRET_KEY_SEED_BYTES} signing seed bytes, got {}",
                 buf.len()
             )));
         }
-        let mut arr = [0u8; SECRET_KEY_SEED_BYTES];
-        arr.copy_from_slice(&buf);
-        let kp = Self::from_seed(arr);
-        arr.zeroize();
-        Ok(kp)
+        if buf.iter().all(|&b| b == 0) {
+            return Err(IntegrityError::InvalidKey(
+                "degenerate all-zero signing seed rejected".to_string(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; SECRET_KEY_SEED_BYTES]);
+        seed.copy_from_slice(&buf);
+        Ok(Self::from_zeroizing_seed(seed))
     }
 
     /// Atomically writes the 32-byte raw signing seed to `path` after validating `path` through
@@ -898,6 +918,14 @@ pub fn verify_archive_entries_integrity(
     )
 }
 
+fn ct_eq_digest(a: &[u8; CONTENT_HASH_BYTES], b: &[u8; CONTENT_HASH_BYTES]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..CONTENT_HASH_BYTES {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn finalize_integrity_verification(
     sig_domain: &[u8],
     algo: HashAlgorithm,
@@ -910,7 +938,7 @@ fn finalize_integrity_verification(
         return Err(IntegrityError::SignatureWithoutContentHash);
     }
     if let Some(emb) = embedded_hash
-        && emb != computed_hash
+        && !ct_eq_digest(&emb, &computed_hash)
     {
         return Err(IntegrityError::ContentHashMismatch);
     }
@@ -1498,6 +1526,43 @@ mod tests {
             assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crypto_hardening_rejects_weak_pubkeys_zero_seeds_and_verifies_ct_digest_eq() {
+        // Small-order / identity Ed25519 points must be rejected fail-closed.
+        let mut identity_pt = [0u8; PUBLIC_KEY_BYTES];
+        identity_pt[0] = 1;
+        assert!(matches!(
+            VerifyingPublicKey::from_bytes(identity_pt),
+            Err(IntegrityError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            VerifyingPublicKey::from_bytes([0u8; PUBLIC_KEY_BYTES]),
+            Err(IntegrityError::InvalidKey(_))
+        ));
+
+        // Constant-time digest comparison helper must agree with exact equality.
+        let a = [0xAAu8; CONTENT_HASH_BYTES];
+        let mut b = a;
+        assert!(ct_eq_digest(&a, &b));
+        b[31] ^= 0x01;
+        assert!(!ct_eq_digest(&a, &b));
+
+        // Loading a degenerate all-zero 32-byte signing seed from disk must be rejected.
+        let dir = std::env::temp_dir().join(format!("liminika_zero_seed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let zero_kp = SigningKeyPair::from_seed([0u8; SECRET_KEY_SEED_BYTES]);
+        let zero_path = dir.join("zero.key");
+        zero_kp
+            .save_raw_file(&zero_path)
+            .expect("save zero seed for negative control");
+        assert!(matches!(
+            SigningKeyPair::load_raw_file(&zero_path),
+            Err(IntegrityError::InvalidKey(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

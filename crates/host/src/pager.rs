@@ -56,6 +56,19 @@ pub(crate) struct ResidencyTrace {
     pub(crate) evicted_spaces: Vec<SpaceId>,
     pub(crate) evicted_slots: Vec<ExecutorSlotId>,
     pub(crate) activated_slots: Vec<ExecutorSlotId>,
+    /// Uncommitted in-flight spaces evicted mid-turn under tight `lru_capacity`; flushed to
+    /// persistent cold storage strictly upon atomic turn commit (never mid-turn).
+    pub(crate) deferred_uncommitted_flushes: Vec<(SpaceId, DormantSpaceState)>,
+}
+
+/// Parameters bundled for [`PageManager::rollback_space_execution`].
+pub(crate) struct SpaceRollbackRestore {
+    pub(crate) id: SpaceId,
+    pub(crate) prev_state: DormantSpaceState,
+    pub(crate) prev_pulse: BoundaryPulse,
+    pub(crate) prev_step_count: u32,
+    pub(crate) prev_dirty: bool,
+    pub(crate) was_resident_before_turn: bool,
 }
 
 /// Active unfolded space resident inside the bounded LRU working set.
@@ -358,26 +371,73 @@ impl PageManager {
         &mut self.resident[res_idx].state
     }
 
-    /// Rolls back a space's state, dynamic pulse table entry, and (if it was evicted to persistent
-    /// cold storage during the failed turn) persisted snapshot to their pre-execution values.
+    /// Rolls back a space's state and dynamic pulse table entry to their pre-execution values.
+    ///
+    /// If the space was resident prior to the failed turn (`was_resident_before_turn`) and was
+    /// evicted mid-turn under tight `lru_capacity`, its exact pre-turn [`DormantSpaceState`] is
+    /// restored back into `self.resident` (evicting a space newly loaded during the failed turn if
+    /// needed to stay within `lru_capacity`), guaranteeing zero lost `Ephemeral` state and zero
+    /// disk writes of uncommitted state.
     pub(crate) fn rollback_space_execution(
         &mut self,
-        id: SpaceId,
-        prev_state: DormantSpaceState,
-        prev_pulse: BoundaryPulse,
-        prev_step_count: u32,
-        prev_dirty: bool,
+        restore: SpaceRollbackRestore,
+        newly_loaded_spaces: &[SpaceId],
     ) {
+        let SpaceRollbackRestore {
+            id,
+            prev_state,
+            prev_pulse,
+            prev_step_count,
+            prev_dirty,
+            was_resident_before_turn,
+        } = restore;
         if let Some(slot) = self.resident.iter_mut().find(|r| r.id == id) {
-            slot.state = prev_state;
-        } else if self.store.mode() == PersistenceMode::Persistent
-            && let Some(loc) = self.atlas.locator(id)
-            && let Some(ref state_rel) = loc.state_rel
-        {
-            let _ = self.store.save_state(state_rel, &prev_state);
+            if was_resident_before_turn {
+                slot.state = prev_state;
+            } else if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
+                self.resident.remove(pos);
+            }
+        } else if was_resident_before_turn {
+            if self.resident.len() >= self.lru_capacity {
+                let drop_pos = self
+                    .resident
+                    .iter()
+                    .position(|r| newly_loaded_spaces.contains(&r.id))
+                    .unwrap_or(0);
+                self.resident.remove(drop_pos);
+            }
+            self.lru_clock = self.lru_clock.saturating_add(1);
+            self.resident.push(ResidentSpace {
+                id,
+                lru_tick: self.lru_clock,
+                state: prev_state,
+            });
         }
         self.dynamic
             .restore_entry(id, prev_pulse, prev_step_count, prev_dirty);
+    }
+
+    /// Flushes deferred uncommitted evictions to persistent cold storage right before atomic turn
+    /// commit. Fails closed on store error so the caller can roll back cleanly.
+    pub(crate) fn flush_deferred_evictions(
+        &mut self,
+        deferred: &[(SpaceId, DormantSpaceState)],
+    ) -> Result<(), PagerError> {
+        if self.store.mode() != PersistenceMode::Persistent {
+            return Ok(());
+        }
+        for (id, state) in deferred {
+            if self.resident.iter().any(|r| r.id == *id) {
+                continue;
+            }
+            if let Some(loc) = self.atlas.locator(*id)
+                && let Some(ref state_rel) = loc.state_rel
+            {
+                self.store.save_state(state_rel, state)?;
+                self.dynamic.clear_dirty(*id);
+            }
+        }
+        Ok(())
     }
 
     /// Borrows the live [`DormantSpaceState`] of `id` if it is currently resident in the LRU
@@ -523,9 +583,10 @@ impl PageManager {
         id: SpaceId,
         now_unix_sec: WallClockSec,
         protected_spaces: &[SpaceId],
+        uncommitted_spaces: &[SpaceId],
         mut hook: Option<&mut (dyn ExecutorSlotHook + '_)>,
         trace: &mut ResidencyTrace,
-    ) -> Result<(usize, bool), PagerError> {
+    ) -> Result<(usize, bool, bool), PagerError> {
         if let Some(pos) = self.resident.iter().position(|r| r.id == id) {
             let exec_slot = self.atlas.node(id).and_then(|n| n.executor_slot);
             if let Some(exec_slot) = exec_slot
@@ -538,7 +599,7 @@ impl PageManager {
             if let Some(exec_slot) = exec_slot {
                 trace.activated_slots.push(exec_slot);
             }
-            return Ok((pos, false));
+            return Ok((pos, false, true));
         }
 
         let cold = *self
@@ -608,7 +669,9 @@ impl PageManager {
                 .map(|(i, _)| i)
                 .unwrap_or(0);
             let victim_id = self.resident[victim_pos].id;
-            if self.store.mode() == PersistenceMode::Persistent
+            let victim_is_uncommitted = uncommitted_spaces.contains(&victim_id);
+            if !victim_is_uncommitted
+                && self.store.mode() == PersistenceMode::Persistent
                 && self.dynamic.is_dirty(victim_id)
                 && let Some(loc) = self.atlas.locator(victim_id)
                 && let Some(ref state_rel) = loc.state_rel
@@ -618,6 +681,11 @@ impl PageManager {
                 self.dynamic.clear_dirty(victim_id);
             }
             let victim = self.resident.remove(victim_pos);
+            if victim_is_uncommitted {
+                trace
+                    .deferred_uncommitted_flushes
+                    .push((victim.id, victim.state));
+            }
             trace.evictions += 1;
             trace.evicted_spaces.push(victim.id);
             if let Some(victim_slot) = self.atlas.node(victim.id).and_then(|n| n.executor_slot) {
@@ -646,7 +714,7 @@ impl PageManager {
         if let Some(exec_slot) = exec_slot {
             trace.activated_slots.push(exec_slot);
         }
-        Ok((self.resident.len() - 1, loaded_from_store))
+        Ok((self.resident.len() - 1, loaded_from_store, false))
     }
 }
 

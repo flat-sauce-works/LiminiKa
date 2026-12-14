@@ -16,6 +16,11 @@ use liminika_llm::{
     SECTION_PREBAKE_META, SECTION_PREBAKE_PRIOR, SECTION_PREBAKE_REFS, SECTION_PREBAKE_SIMHASH,
     SECTION_PREBAKE_STEER,
 };
+use liminika_projection::{
+    DEFAULT_SIMHASH_SEED, PairLayout, RademacherSimHash, RobustScalarSummary,
+    build_orthonormal_basis, compute_2d_procrustes_phase_deltas_rad, cosine_similarity,
+    extract_principal_components, linear_gram_alignment, normalize_in_place,
+};
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, SigningKeyPair, VerifyingPublicKey,
     seal_container_sections_with_hash, verify_container_integrity,
@@ -191,5 +196,45 @@ fuzz_target!(|data: &[u8]| {
             &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
         );
         let _ = PrebakeArtifact::decode(&sealed, &fp);
+    }
+
+    // 3. Projection finite-float bulwark fuzzing over raw f32 bit patterns (NaN / Inf / f32::MAX).
+    let floats: Vec<f32> = data
+        .chunks_exact(4)
+        .take(64)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if floats.len() >= 8 {
+        let mid = floats.len() / 2;
+        let sim = cosine_similarity(&floats[..mid], &floats[mid..]);
+        assert!(sim.is_finite());
+
+        let mut norm_vec = floats[..8].to_vec();
+        assert!(normalize_in_place(&mut norm_vec).is_finite());
+        assert!(norm_vec.iter().all(|v| v.is_finite()));
+
+        let rows: Vec<Vec<f32>> = floats.chunks_exact(4).map(|c| c.to_vec()).collect();
+        if rows.len() >= 2 {
+            let basis = build_orthonormal_basis(&rows, 2);
+            assert!(basis.iter().flatten().all(|v| v.is_finite()));
+            let pcs = extract_principal_components(&rows, 2);
+            assert!(pcs.iter().flatten().all(|v| v.is_finite()));
+            assert!(linear_gram_alignment(&rows, &rows).is_finite());
+        }
+        let deltas = compute_2d_procrustes_phase_deltas_rad(
+            PairLayout::HalfSplit,
+            1,
+            4,
+            &floats[..4],
+            &floats[4..8],
+        );
+        assert!(deltas.iter().all(|v| v.is_finite()));
+        if let Some(summary) = RobustScalarSummary::from_values(&floats) {
+            assert!(summary.mean.is_finite() && summary.std.is_finite() && summary.mad.is_finite());
+            assert!(summary.high_bound().is_finite());
+        }
+        if let Some(hasher) = RademacherSimHash::new(8, DEFAULT_SIMHASH_SEED) {
+            let _ = hasher.encode(&floats[..8]);
+        }
     }
 });

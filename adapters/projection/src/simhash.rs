@@ -12,7 +12,10 @@
 use core::f32::consts::PI;
 
 use crate::base_prior::BasePriorProfile;
-use crate::geometry::{build_orthonormal_basis, dot_f32, extract_principal_components};
+use crate::geometry::{build_orthonormal_basis, dot_f64, extract_principal_components};
+
+/// Hard upper bound on SimHash vector dimension (`1,048,576`, 4 MiB packed sign table).
+pub const MAX_SIMHASH_DIM: usize = 1_048_576;
 
 /// Number of signature bits emitted by [`RademacherSimHash`] (`4` bands x `8` bits).
 pub const SIMHASH_BITS: usize = 32;
@@ -216,7 +219,7 @@ impl SimHashEncoder {
     /// fail-closed on dimension or non-finite faults.
     #[must_use]
     pub fn from_projection(dim: usize, proj: &SimHashProjection) -> Option<Self> {
-        if dim == 0 {
+        if !(1..=MAX_SIMHASH_DIM).contains(&dim) {
             return None;
         }
         match proj {
@@ -235,9 +238,11 @@ impl SimHashEncoder {
             }
             SimHashProjection::ContinuousOrthogonal { axes } => {
                 if axes.len() != SIMHASH_BITS
-                    || axes
-                        .iter()
-                        .any(|a| a.len() != dim || a.iter().any(|x| !x.is_finite()))
+                    || axes.iter().any(|a| {
+                        a.len() != dim
+                            || a.iter().any(|x| !x.is_finite())
+                            || crate::geometry::l2_norm_f64(a) <= 1e-12
+                    })
                 {
                     return None;
                 }
@@ -280,7 +285,7 @@ impl SimHashEncoder {
                 }
                 let mut sig = 0u32;
                 for (b, axis) in axes.iter().enumerate() {
-                    if dot_f32(vec, axis) >= 0.0 {
+                    if dot_f64(vec, axis) >= 0.0 {
                         sig |= 1u32 << b;
                     }
                 }
@@ -323,7 +328,7 @@ impl RademacherSimHash {
     /// Returns `None` fail-closed when `dim == 0`.
     #[must_use]
     pub fn new(dim: usize, seed: u64) -> Option<Self> {
-        if dim == 0 {
+        if !(1..=MAX_SIMHASH_DIM).contains(&dim) {
             return None;
         }
         let mut rng = seed;
@@ -342,7 +347,7 @@ impl RademacherSimHash {
     /// Wraps an externally supplied packed sign table (`packed_signs.len() == dim`).
     #[must_use]
     pub fn from_packed_signs(dim: usize, seed: u64, packed_signs: Vec<u32>) -> Option<Self> {
-        if dim == 0 || packed_signs.len() != dim {
+        if !(1..=MAX_SIMHASH_DIM).contains(&dim) || packed_signs.len() != dim {
             return None;
         }
         Some(Self {
@@ -382,16 +387,17 @@ impl RademacherSimHash {
         if vec.len() != self.dim {
             return 0;
         }
-        let mut acc = [0.0f32; SIMHASH_BITS];
+        let mut acc = [0.0_f64; SIMHASH_BITS];
         for (&v, &mask) in vec.iter().zip(self.packed_signs.iter()) {
             if !v.is_finite() {
                 return 0;
             }
+            let vf = f64::from(v);
             for (b, slot) in acc.iter_mut().enumerate() {
                 if ((mask >> b) & 1) != 0 {
-                    *slot += v;
+                    *slot += vf;
                 } else {
-                    *slot -= v;
+                    *slot -= vf;
                 }
             }
         }

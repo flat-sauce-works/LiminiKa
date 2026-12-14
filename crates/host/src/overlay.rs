@@ -49,6 +49,10 @@ use crate::telemetry::{HOST_BOUND_AXES, HostTelemetrySource};
 /// Maximum concurrent `local_only` ephemeral overlays permitted inside one [`OverlayPool`] (`16`).
 pub const MAX_EPHEMERAL_OVERLAYS: usize = 16;
 
+/// Hard upper bound on retained [`PromotedOverlayRecord`] entries inside one [`OverlayPool`]
+/// (`64`, ring-evicting the oldest record on overflow to guarantee bounded RAM across 100k+ turns).
+pub const MAX_PROMOTED_OVERLAY_RECORDS: usize = 64;
+
 /// Default initial [`EnergyTrace`] level assigned to a newly spawned ephemeral overlay (`64`).
 pub const DEFAULT_OVERLAY_ENERGY_Q7: u8 = 64;
 
@@ -755,6 +759,9 @@ impl OverlayPool {
             self.active_count = self.active_count.saturating_sub(1);
             self.deleted_count = self.deleted_count.saturating_add(1);
         }
+        if self.promoted.len() >= MAX_PROMOTED_OVERLAY_RECORDS {
+            let _ = self.promoted.remove(0);
+        }
         self.promoted.push(record);
         Ok(record)
     }
@@ -872,5 +879,54 @@ mod tests {
             .expect_err("zero-energy overlay must reject promotion");
         assert_eq!(err, OverlayError::OverlayDecayed(handle));
         assert!(err.to_string().contains("decayed"));
+    }
+
+    #[test]
+    fn promoted_overlay_ledger_is_ring_bounded_at_max_promoted_records() {
+        let atlas = local_only_atlas();
+        let bounds = [
+            PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+            PhysicalBoundSpec::new(26_000, 1_000, 2, 16, 40),
+        ];
+        let mut pool = OverlayPool::new(2);
+        let strain = BoundaryStrain {
+            level: 512,
+            consecutive_deviation_turns: 4,
+            consecutive_nominal_turns: 0,
+            total_deviation_events: 4,
+        };
+        let policy = JunctionPolicy::with_egress_triad();
+        let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+        let a = ChannelFace::actual(1, shape, PolicyTag::NONE, RESTRICT_PINNED, 100, 0).unwrap();
+        let b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+
+        let total_promotions = MAX_PROMOTED_OVERLAY_RECORDS + 36;
+        for step in 1..=(total_promotions as u32) {
+            let epoch = LogicalEpoch::new(step);
+            let h = pool
+                .spawn(
+                    &atlas,
+                    strain,
+                    bounds,
+                    epoch,
+                    OverlaySpawnRequest::for_local_space(SpaceId(0), 0x1000_0000 | step),
+                )
+                .expect("spawn overlay");
+            let link = match_verified(&a, &b, &policy).unwrap();
+            let commit = link.mint_commit_clearance_at(&policy, epoch).unwrap();
+            let _ = pool
+                .promote(&atlas, h, commit, epoch, epoch)
+                .expect("promote overlay");
+        }
+        assert_eq!(pool.promoted_records().len(), MAX_PROMOTED_OVERLAY_RECORDS);
+        assert_eq!(pool.summary().promoted_count, MAX_PROMOTED_OVERLAY_RECORDS);
+        assert_eq!(
+            pool.promoted_records().last().unwrap().promoted_at_epoch,
+            LogicalEpoch::new(total_promotions as u32)
+        );
+        assert_eq!(
+            pool.promoted_records().first().unwrap().promoted_at_epoch,
+            LogicalEpoch::new((total_promotions - MAX_PROMOTED_OVERLAY_RECORDS + 1) as u32)
+        );
     }
 }

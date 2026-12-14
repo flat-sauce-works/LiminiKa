@@ -8,7 +8,7 @@
 //! Headers (LFH) and Central Directory (CD) records, contiguous non-overlapping span proofs over
 //! `[0..cd_start)`, single zero-padded `0x4C4D` alignment extra records, and IEEE 802.3 CRC32.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use liminika_core::compute_crc32_ieee;
 
@@ -218,12 +218,46 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, LmnkPackageError> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+const NON_ALIGNED_METADATA_ENTRIES: &[&str] = &[
+    "manifest.json",
+    "source.lmnk",
+    "integrity.sha256",
+    "integrity.blake3",
+    "signature.ed25519",
+];
+
+fn expected_minimal_64b_extra_len(lfh_name_end: usize) -> usize {
+    let rem = lfh_name_end & 63;
+    if rem == 0 {
+        0
+    } else {
+        let needed = 64 - rem;
+        if needed < 4 { needed + 64 } else { needed }
+    }
+}
+
 /// Validates a Local File Header extra buffer strictly against the LiminiKa canonical alignment
-/// format: either empty (`0 B`) or a single `LMNKP_ALIGN_EXTRA_HEADER_ID` (`0x4C4D`) record with
-/// `data_size <= 63` and all zero padding bytes (eliminating unauthenticated metadata smuggling).
-fn validate_lfh_extra_tlv(extra: &[u8]) -> Result<(), LmnkPackageError> {
+/// format:
+/// - Empty (`0 B`) is always allowed.
+/// - Non-empty extra data is forbidden on metadata entries (`manifest.json`, `source.lmnk`,
+///   `integrity.*`, `signature.ed25519`), and on alignable entries must be a single zero-padded
+///   `LMNKP_ALIGN_EXTRA_HEADER_ID` (`0x4C4D`) record of the exact minimal length required to place
+///   the payload at a 64-byte offset (eliminating all unauthenticated framing covert channels).
+fn validate_lfh_extra_tlv(
+    entry_name: &str,
+    lfh_name_end: usize,
+    extra: &[u8],
+) -> Result<(), LmnkPackageError> {
     if extra.is_empty() {
         return Ok(());
+    }
+    if NON_ALIGNED_METADATA_ENTRIES
+        .iter()
+        .any(|m| entry_name.eq_ignore_ascii_case(m))
+    {
+        return Err(LmnkPackageError::MalformedArchive(format!(
+            "alignment extra header is forbidden on metadata entry '{entry_name}'"
+        )));
     }
     let header_id = read_u16_le(extra, 0)?;
     let data_size = usize::from(read_u16_le(extra, 2)?);
@@ -248,6 +282,13 @@ fn validate_lfh_extra_tlv(extra: &[u8]) -> Result<(), LmnkPackageError> {
         return Err(LmnkPackageError::MalformedArchive(
             "unexpected trailing or multiple extra TLV records in LFH".to_string(),
         ));
+    }
+    let minimal_len = expected_minimal_64b_extra_len(lfh_name_end);
+    if extra.len() != minimal_len {
+        return Err(LmnkPackageError::MalformedArchive(format!(
+            "non-canonical alignment extra length {} for '{entry_name}' (expected {minimal_len})",
+            extra.len()
+        )));
     }
     if extra[4..expected_len].iter().any(|&b| b != 0) {
         return Err(LmnkPackageError::MalformedArchive(
@@ -323,8 +364,8 @@ pub(crate) fn parse_and_validate_zip_bytes(
     }
 
     let mut pos = cd_start;
-    let mut seen = HashSet::with_capacity(entry_count);
-    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(entry_count);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut expected_lfh_cursor = 0usize;
     let mut entries = Vec::with_capacity(entry_count);
 
     for _ in 0..entry_count {
@@ -372,15 +413,21 @@ pub(crate) fn parse_and_validate_zip_bytes(
                     .to_string(),
             ));
         }
+        if cd_mod_time != 0 || cd_mod_date != 0 {
+            return Err(LmnkPackageError::UnsupportedFeature(
+                "non-zero PKZIP modification timestamp is rejected (canonical 0 required)"
+                    .to_string(),
+            ));
+        }
         if cd_method != PKZIP_METHOD_STORE {
             return Err(LmnkPackageError::UnsupportedFeature(format!(
                 "compression method {cd_method} rejected (Store-only 0 required)"
             )));
         }
-        if (cd_flags & !PKZIP_FLAG_UTF8) != 0 {
+        if cd_flags != PKZIP_FLAG_UTF8 {
             return Err(LmnkPackageError::UnsupportedFeature(format!(
-                "unsupported ZIP flags 0x{cd_flags:04x} \
-                 (only UTF-8 0x{PKZIP_FLAG_UTF8:04x} allowed)"
+                "non-canonical ZIP flags 0x{cd_flags:04x} \
+                 (exact UTF-8 flag 0x{PKZIP_FLAG_UTF8:04x} required)"
             )));
         }
         if cd_comp_size != cd_uncomp_size {
@@ -421,6 +468,12 @@ pub(crate) fn parse_and_validate_zip_bytes(
             )));
         }
 
+        if lfh_offset != expected_lfh_cursor {
+            return Err(LmnkPackageError::SpanViolation(format!(
+                "non-canonical entry order or gap for '{name}': expected LFH offset \
+                 {expected_lfh_cursor}, found {lfh_offset}"
+            )));
+        }
         // Cross-check Local File Header against Central Directory Header.
         let lfh_hdr_end = lfh_offset
             .checked_add(PKZIP_LFH_FIXED_BYTES)
@@ -488,7 +541,7 @@ pub(crate) fn parse_and_validate_zip_bytes(
         let lfh_extra = bytes
             .get(lfh_name_end..data_offset)
             .ok_or_else(|| LmnkPackageError::MalformedArchive("LFH extra out of bounds".into()))?;
-        validate_lfh_extra_tlv(lfh_extra)?;
+        validate_lfh_extra_tlv(&name, lfh_name_end, lfh_extra)?;
 
         let payload = bytes
             .get(data_offset..data_end)
@@ -505,7 +558,7 @@ pub(crate) fn parse_and_validate_zip_bytes(
         // Three-stage validation check on every entry during load.
         validate_portable_package_entry(&name, payload)?;
 
-        spans.push((lfh_offset, data_end));
+        expected_lfh_cursor = data_end;
         entries.push(LmnkPackageEntry {
             name,
             data_offset,
@@ -522,20 +575,10 @@ pub(crate) fn parse_and_validate_zip_bytes(
     }
 
     // Prove exact contiguous non-overlapping coverage of `[0..cd_start)`.
-    spans.sort_unstable_by_key(|&(start, _)| start);
-    let mut cursor = 0usize;
-    for (start, end) in spans {
-        if start != cursor {
-            return Err(LmnkPackageError::SpanViolation(format!(
-                "overlapping or gapped entry span: expected offset {cursor}, found {start}"
-            )));
-        }
-        cursor = end;
-    }
-    if cursor != cd_start {
+    if expected_lfh_cursor != cd_start {
         return Err(LmnkPackageError::SpanViolation(format!(
-            "interstitial gap before Central Directory: data ended at {cursor}, CD starts at \
-             {cd_start}"
+            "interstitial gap before Central Directory: data ended at {expected_lfh_cursor}, CD \
+             starts at {cd_start}"
         )));
     }
 

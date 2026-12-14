@@ -2637,3 +2637,132 @@ fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_t
         "faulted child cascade + secret upper port must grant zero clearances"
     );
 }
+
+#[test]
+fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_overlay_probe_clean() {
+    use liminika_host::{SlotHookError, SlotHookErrorKind};
+
+    struct FailSlot3 {
+        armed: bool,
+    }
+    impl ExecutorSlotHook for FailSlot3 {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if self.armed && slot == ExecutorSlotId(3) {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Io,
+                    space_id,
+                    slot,
+                    "injected tight-LRU sibling failure",
+                ));
+            }
+            Ok(())
+        }
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let origin = WallClockSec::new(1_770_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        None,
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(1));
+
+    let mut child_a = make_space(
+        "child_a",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_a.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_a.executor_slot = Some(ExecutorSlotId(2));
+
+    let mut child_b = make_space(
+        "child_b",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_b.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_b.executor_slot = Some(ExecutorSlotId(3));
+
+    let bp = AtlasBlueprint {
+        spaces: vec![root_sp, child_a, child_b],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    // Tight LRU capacity = 2 with 3 active spaces (root + child_a + child_b) in Ephemeral mode.
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        2,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+
+    // Warm child_a directly so it has pre-turn resident Ephemeral DormantSpaceState at epoch 1.
+    let mut b_warm = StepBudget::new(4);
+    rt.step_domain(
+        DomainStepRequest {
+            focus_id: SpaceId(1),
+            base_input: &inp,
+            query_sig: 0xAA_BB_CC_DD,
+            telemetry: &telemetry,
+            hop_budget: &mut b_warm,
+            now_unix_sec: origin,
+        },
+        None,
+    )
+    .expect("warm child_a");
+    let pre_state = rt
+        .resident_state(SpaceId(1))
+        .expect("child_a resident before turn")
+        .clone();
+    assert_eq!(pre_state.kernel_state.epoch_id, LogicalEpoch::new(1));
+
+    // Now step root with FailSlot3 armed: child_a succeeds, then child_b fails under tight LRU=2.
+    let mut hook = FailSlot3 { armed: true };
+    let mut b_fail = StepBudget::new(8);
+    let err = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b_fail,
+                now_unix_sec: WallClockSec::new(origin.raw() + 10),
+            },
+            Some(&mut hook),
+        )
+        .expect_err("sibling failure must roll back cleanly");
+    assert!(matches!(err, liminika_host::DomainRuntimeError::Pager(_)));
+
+    // INV-11: child_a's pre-turn Ephemeral DormantSpaceState MUST still be resident & exact!
+    let post_state = rt
+        .resident_state(SpaceId(1))
+        .expect("child_a pre-turn Ephemeral state must not be dropped on tight-LRU rollback");
+    assert_eq!(
+        post_state.kernel_state.epoch_id,
+        pre_state.kernel_state.epoch_id
+    );
+    assert_eq!(post_state.meta.last_pulse, pre_state.meta.last_pulse);
+}

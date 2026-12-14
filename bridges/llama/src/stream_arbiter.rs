@@ -98,6 +98,23 @@ impl ArbiterConfig {
         }
     }
 
+    /// Validates that all continuous thresholds are finite and within safe operational bounds.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidTopology`] if any threshold is non-finite or out of range.
+    pub fn validate(&self) -> Result<(), BridgeError> {
+        if !self.entropy_alert_nats.is_finite()
+            || self.entropy_alert_nats <= 0.0
+            || !self.min_margin_nats.is_finite()
+            || self.min_margin_nats < 0.0
+            || self.repeat_token_limit < 2
+            || self.trigger_hold_tokens == 0
+        {
+            return Err(BridgeError::InvalidTopology);
+        }
+        Ok(())
+    }
+
     #[inline]
     const fn effective_max_rewinds(self) -> u8 {
         if self.max_rewinds > MAX_ARBITER_REWINDS {
@@ -229,29 +246,52 @@ impl UpwardInterpreter {
             self.update_repetition(&event.text);
         }
 
-        let (entropy_nats, margin_nats) = compute_entropy_and_margin(&event.top_logprobs);
+        let has_non_finite_lp = event.top_logprobs.iter().any(|v| !v.is_finite());
+        let invalid_cfg = !self.config.entropy_alert_nats.is_finite()
+            || self.config.entropy_alert_nats <= 0.0
+            || !self.config.min_margin_nats.is_finite()
+            || self.config.min_margin_nats < 0.0;
+        let entropy_limit =
+            if self.config.entropy_alert_nats.is_finite() && self.config.entropy_alert_nats > 0.0 {
+                self.config.entropy_alert_nats
+            } else {
+                ArbiterConfig::conservative().entropy_alert_nats
+            };
+        let min_margin =
+            if self.config.min_margin_nats.is_finite() && self.config.min_margin_nats >= 0.0 {
+                self.config.min_margin_nats
+            } else {
+                ArbiterConfig::conservative().min_margin_nats
+            };
+
+        let (entropy_nats, margin_nats) = if has_non_finite_lp {
+            (entropy_limit * 2.0, 0.0)
+        } else {
+            compute_entropy_and_margin(&event.top_logprobs)
+        };
         let repetition_detected =
             self.repeat_streak >= self.config.repeat_token_limit.max(2) || self.has_ngram_loop();
         let high_entropy =
-            !event.top_logprobs.is_empty() && entropy_nats >= self.config.entropy_alert_nats;
+            has_non_finite_lp || (!event.top_logprobs.is_empty() && entropy_nats >= entropy_limit);
         let low_margin =
-            event.top_logprobs.len() >= 2 && margin_nats <= self.config.min_margin_nats;
-        let signal_distressed = external_fault || repetition_detected || high_entropy || low_margin;
+            has_non_finite_lp || (event.top_logprobs.len() >= 2 && margin_nats <= min_margin);
+        let signal_distressed =
+            external_fault || invalid_cfg || repetition_detected || high_entropy || low_margin;
 
-        let pressure_norm = if external_fault || repetition_detected {
-            1.0
-        } else if high_entropy || low_margin {
-            let e_ratio = (entropy_nats / self.config.entropy_alert_nats.max(0.1)).clamp(0.0, 1.5);
-            let m_ratio = if event.top_logprobs.len() >= 2 {
-                (1.0 - (margin_nats / self.config.min_margin_nats.max(0.05)).clamp(0.0, 1.0))
-                    .clamp(0.0, 1.0)
+        let pressure_norm =
+            if external_fault || invalid_cfg || has_non_finite_lp || repetition_detected {
+                1.0
+            } else if high_entropy || low_margin {
+                let e_ratio = (entropy_nats / entropy_limit.max(0.1)).clamp(0.0, 1.5);
+                let m_ratio = if event.top_logprobs.len() >= 2 {
+                    (1.0 - (margin_nats / min_margin.max(0.05)).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (0.65 * e_ratio.min(1.0) + 0.35 * m_ratio).clamp(0.55, 1.0)
             } else {
-                0.0
+                (entropy_nats / (entropy_limit.max(0.1) * 2.0)).clamp(0.0, 0.45)
             };
-            (0.65 * e_ratio.min(1.0) + 0.35 * m_ratio).clamp(0.55, 1.0)
-        } else {
-            (entropy_nats / (self.config.entropy_alert_nats.max(0.1) * 2.0)).clamp(0.0, 0.45)
-        };
 
         let load_sample_q15 = ((pressure_norm * f64::from(Q15_UNIT)).round() as u16).min(Q15_UNIT);
         let conflict_q7 = if signal_distressed {
@@ -265,7 +305,7 @@ impl UpwardInterpreter {
             Q7_UNIT
         };
 
-        let current_sig = self.sketcher.clone().finish().locality_sig();
+        let current_sig = self.sketcher.current_locality_sig();
         let mut input = KernelInput::empty();
         let mut read_mask = (1u16 << PORT_STREAM_SIGNAL) | (1u16 << PORT_GROUNDED_ANCHOR);
         let write_mask = if self.requests_egress {
@@ -782,16 +822,18 @@ impl StreamArbiter {
 }
 
 /// Computes normalized Shannon entropy (nats) and Top-1 minus Top-2 margin from `top_logprobs`.
+///
+/// Fails closed with maximal uncertainty `(f64::MAX, 0.0)` if `top_logprobs` is non-empty yet
+/// contains any non-finite (`NaN` / `±Inf`) values.
 #[must_use]
 pub fn compute_entropy_and_margin(top_logprobs: &[f64]) -> (f64, f64) {
-    let mut finite: Vec<f64> = top_logprobs
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
-    if finite.is_empty() {
+    if top_logprobs.is_empty() {
         return (0.0, f64::INFINITY);
     }
+    if top_logprobs.iter().any(|v| !v.is_finite()) {
+        return (f64::MAX, 0.0);
+    }
+    let mut finite: Vec<f64> = top_logprobs.to_vec();
     finite.sort_by(|a, b| b.total_cmp(a));
     let max_lp = finite[0];
     let margin = if finite.len() >= 2 {

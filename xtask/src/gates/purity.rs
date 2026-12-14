@@ -5,7 +5,6 @@
 //! `unsafe` boundary, clearance confinement, multi-domain vocabulary, raw-CJK, and active-source
 //! hygiene gates driven by [`crate::envelope`].
 
-use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
@@ -16,9 +15,10 @@ use crate::envelope::{
     WORKSPACE_CRATES,
 };
 use crate::scanner::{
-    RustIr, blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path,
-    iter_idents, line_number_at, read_ident, rel_posix, scan_two_stage_forbidden_line, skip_ws,
-    split_ident_tokens, strip_attributes_preserve_lines, strip_cfg_test_tail, walk_rs_files,
+    RepoTree, RustIr, blank_cfg_test_modules, extract_non_test_code, is_ident_cont, is_test_path,
+    iter_all_attributes, iter_idents, line_number_at, read_ident, rel_posix,
+    scan_two_stage_forbidden_line, skip_ws, split_ident_tokens, strip_attributes_preserve_lines,
+    strip_cfg_test_tail, walk_rs_files,
 };
 
 const PRIMITIVE_NUMERIC_TYPES: &[&str] = &[
@@ -32,6 +32,7 @@ const INTEGER_SUFFIXES: &[&str] = &[
 
 /// Returns `true` when `raw` contains `needle` in non-test, comment/literal-stripped code
 /// after removing all ASCII whitespace (preventing comment spoofing of `#![no_std]` etc.).
+#[cfg(test)]
 pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     let code_only = extract_non_test_code(raw);
     let compact_code: String = code_only
@@ -45,19 +46,19 @@ pub fn has_non_test_code_compact(raw: &str, needle: &str) -> bool {
     compact_code.contains(&compact_needle)
 }
 
-/// Returns `true` when `raw` declares `compact_bracket_attr` (e.g. `"[no_std]"`) as a crate-top
+/// Returns `true` when `ir` declares `compact_bracket_attr` (e.g. `"[no_std]"`) as a crate-top
 /// inner attribute `#![...]` strictly before the first non-attribute item in the file.
-pub fn has_crate_top_inner_attr(raw: &str, compact_bracket_attr: &str) -> bool {
-    let ir = RustIr::parse(raw);
+pub fn has_crate_top_inner_attr_ir(ir: &RustIr, raw: &str, compact_bracket_attr: &str) -> bool {
     ir.top_level_inner_attrs(raw)
         .iter()
         .any(|(_, compact)| compact == compact_bracket_attr)
 }
 
 /// Checks mandatory crate-root attributes and single `invariants.rs` ledger presence for a
-/// single workspace crate.
+/// single workspace crate using the shared [`RepoTree`] cache.
 pub fn check_single_crate_attributes_and_ledgers(
     repo_root: &Path,
+    tree: &RepoTree,
     spec: &CrateSpec,
 ) -> Vec<String> {
     let mut violations = Vec::new();
@@ -70,26 +71,30 @@ pub fn check_single_crate_attributes_and_ledgers(
     }
 
     for entry_rel in entry_files {
-        let entry_path = repo_root.join(spec.dir).join(entry_rel);
-        let rel = rel_posix(repo_root, &entry_path);
-        let Ok(raw) = fs::read_to_string(&entry_path) else {
+        let rel = format!("{}/{entry_rel}", spec.dir);
+        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
             violations.push(format!("Purity gate: missing {rel}"));
             continue;
         };
+        let raw = &parsed.source;
+        let ir = &parsed.ir;
 
-        if spec.no_std && entry_rel == "src/lib.rs" && !has_crate_top_inner_attr(&raw, "[no_std]") {
+        if spec.no_std
+            && entry_rel == "src/lib.rs"
+            && !has_crate_top_inner_attr_ir(ir, raw, "[no_std]")
+        {
             violations.push(format!(
                 "Purity gate: {rel}: missing mandatory crate-top attribute `#![no_std]`"
             ));
         }
-        if !has_crate_top_inner_attr(&raw, "[deny(missing_docs)]") {
+        if !has_crate_top_inner_attr_ir(ir, raw, "[deny(missing_docs)]") {
             violations.push(format!(
                 "Purity gate: {rel}: missing mandatory crate-top attribute `#![deny(missing_docs)]`"
             ));
         }
         match spec.unsafe_policy {
             UnsafePolicy::Forbid => {
-                if !has_crate_top_inner_attr(&raw, "[forbid(unsafe_code)]") {
+                if !has_crate_top_inner_attr_ir(ir, raw, "[forbid(unsafe_code)]") {
                     violations.push(format!(
                         "Purity gate: {rel}: missing mandatory crate-top attribute \
                          `#![forbid(unsafe_code)]`"
@@ -104,13 +109,18 @@ pub fn check_single_crate_attributes_and_ledgers(
                         "#![deny(unsafe_op_in_unsafe_fn)]",
                     ),
                 ] {
-                    if !has_crate_top_inner_attr(&raw, attr) {
+                    if !has_crate_top_inner_attr_ir(ir, raw, attr) {
                         violations.push(format!(
                             "FFI boundary gate: {rel}: missing mandatory crate-top guard `{label}`"
                         ));
                     }
                 }
-                if !has_non_test_code_compact(&raw, "catch_unwind") {
+                let prod_code = ir.render_code_preserve_lines(raw, false, false, true);
+                let compact: String = prod_code
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                if !compact.contains("catch_unwind") {
                     violations.push(format!(
                         "FFI boundary gate: {rel}: missing mandatory guard `catch_unwind`"
                     ));
@@ -142,10 +152,12 @@ pub fn check_single_crate_attributes_and_ledgers(
 /// Checks mandatory crate-root attributes (`#![no_std]`, `#![forbid(unsafe_code)]`,
 /// `#![deny(missing_docs)]`, FFI boundary guards) and single `invariants.rs` ledger presence
 /// directly from [`WORKSPACE_CRATES`].
-pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> {
+pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_attributes_and_ledgers(repo_root, spec));
+        violations.extend(check_single_crate_attributes_and_ledgers(
+            repo_root, tree, spec,
+        ));
     }
     violations
 }
@@ -155,19 +167,23 @@ pub fn check_pure_crate_attributes_and_ledgers(repo_root: &Path) -> Vec<String> 
 /// `cfg_attr` forms).
 pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
+    scan_disallowed_unsafe_code(&code_only, rel_path)
+}
+
+fn scan_disallowed_unsafe_code(code_only: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (offset, ident) in iter_idents(&code_only) {
+    for (offset, ident) in iter_idents(code_only) {
         if ident == "unsafe" {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(code_only, offset);
             violations.push(format!(
                 "Unsafe prohibition gate: {rel_path}:{lineno}: `unsafe` is forbidden across all \
                  non-FFI workspace crates"
             ));
         }
     }
-    for (offset, _, compact) in iter_attributes(&code_only) {
+    for (offset, _, compact) in iter_all_attributes(code_only) {
         if attr_allows_unsafe_code(&compact) {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(code_only, offset);
             violations.push(format!(
                 "Unsafe prohibition gate: {rel_path}:{lineno}: `allow(unsafe_code)` / \
                  `expect(unsafe_code)` is forbidden across all non-FFI workspace crates"
@@ -175,51 +191,6 @@ pub fn scan_disallowed_unsafe_in_source(raw_source: &str, rel_path: &str) -> Vec
         }
     }
     violations
-}
-
-fn iter_attributes(code_only: &str) -> Vec<(usize, bool, String)> {
-    let bytes = code_only.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            let mut is_inner = false;
-            if j < n && bytes[j] == b'!' {
-                is_inner = true;
-                j += 1;
-            }
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < n && bytes[j] == b'[' {
-                let mut depth = 0usize;
-                let mut k = j;
-                while k < n {
-                    if bytes[k] == b'[' {
-                        depth += 1;
-                    } else if bytes[k] == b']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            k += 1;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                let compact: String = code_only[j..k]
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                out.push((i, is_inner, compact));
-                i = k;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
 }
 
 fn attr_has_lint_in_directives(
@@ -276,12 +247,17 @@ fn attr_allows_unsafe_code(compact_attr: &str) -> bool {
 /// Rejects any `#[allow(clippy::...)]`, `#[expect(clippy::...)]`, `#![allow(clippy::...)]`, or
 /// `cfg_attr(..., allow/expect(clippy::...))` in non-test source across all workspace crates
 /// (including `crates/ffi`) and `eval/candle_eval/`.
+#[cfg(test)]
 pub fn scan_disallowed_clippy_allow_in_source(raw_source: &str, rel_path: &str) -> Vec<String> {
     let code_only = extract_non_test_code(raw_source);
+    scan_disallowed_clippy_allow_code(&code_only, rel_path)
+}
+
+fn scan_disallowed_clippy_allow_code(code_only: &str, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
-    for (offset, _, compact) in iter_attributes(&code_only) {
+    for (offset, _, compact) in iter_all_attributes(code_only) {
         if attr_allows_clippy(&compact) {
-            let lineno = line_number_at(&code_only, offset);
+            let lineno = line_number_at(code_only, offset);
             violations.push(format!(
                 "Clippy allow gate: {rel_path}:{lineno}: `allow(clippy::...)` / \
                  `expect(clippy::...)` is forbidden"
@@ -311,7 +287,7 @@ pub fn scan_ffi_boundary_source(raw_source: &str, rel_path: &str) -> Vec<String>
         }
     }
 
-    for (offset, is_inner, compact) in iter_attributes(&code_only) {
+    for (offset, is_inner, compact) in iter_all_attributes(&code_only) {
         if is_inner && attr_allows_unsafe_code(&compact) {
             let lineno = line_number_at(&code_only, offset);
             violations.push(format!(
@@ -902,8 +878,13 @@ pub fn scan_raw_cjk_in_source(text: &str, rel_path: &str) -> Vec<String> {
 }
 
 /// Enforces source hygiene, clippy-allow prohibition, ledger/zero-float, unsafe boundary,
-/// clearance confinement, vocabulary isolation, and adapter host isolation for a single crate.
-pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+/// clearance confinement, vocabulary isolation, and adapter host isolation for a single crate
+/// using the shared [`RepoTree`] parse cache.
+pub fn check_single_crate_active_sources(
+    repo_root: &Path,
+    tree: &RepoTree,
+    spec: &CrateSpec,
+) -> Vec<String> {
     let mut violations = Vec::new();
     let crate_root = repo_root.join(spec.dir);
     if !crate_root.is_dir() {
@@ -918,7 +899,15 @@ pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> 
 
     for rs_file in walk_rs_files(&crate_root) {
         let rel = rel_posix(repo_root, &rs_file);
-        let raw = fs::read_to_string(&rs_file).expect("read active workspace rs file");
+        let parsed = match tree.get_or_parse_rs(repo_root, &rel) {
+            Ok(p) => p,
+            Err(e) => {
+                violations.push(format!("Active crate gate: {e}"));
+                continue;
+            }
+        };
+        let raw = &parsed.source;
+        let ir = &parsed.ir;
 
         if raw.contains('\r') {
             violations.push(format!("Hygiene gate (LF): {rel}: contains CR (`\\r`)"));
@@ -938,7 +927,7 @@ pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> 
             ));
         }
 
-        violations.extend(scan_raw_cjk_in_source(&raw, &rel));
+        violations.extend(scan_raw_cjk_in_source(raw, &rel));
 
         for (idx, line) in lines.iter().enumerate() {
             let col_len = line.chars().count();
@@ -961,45 +950,46 @@ pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> 
             ));
         }
 
+        let code_only = ir.render_code_preserve_lines(raw, false, false, true);
+
         // Unconditionally enforce zero clippy allow/expect across every workspace crate
         // (including `crates/ffi` and `xtask`).
-        violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
+        violations.extend(scan_disallowed_clippy_allow_code(&code_only, &rel));
 
         if spec.single_invariants_ledger {
             if rel == canonical_invariants {
-                violations.extend(scan_invariants_ledger_source(&raw, &rel));
+                violations.extend(scan_invariants_ledger_source(raw, &rel));
             } else if ALLOWED_PURE_LUT_FILES.contains(&rel.as_str()) {
-                violations.extend(scan_pure_lut_source(&raw, &rel));
+                violations.extend(scan_pure_lut_source(raw, &rel));
             } else {
-                violations.extend(scan_magic_numbers_in_source(&raw, &rel));
+                violations.extend(scan_magic_numbers_in_source(raw, &rel));
             }
         } else if spec.zero_float && spec.unsafe_policy != UnsafePolicy::AuditedFfi {
-            let code_only = extract_non_test_code(&raw);
-            let code_no_attrs = strip_attributes_preserve_lines(&code_only);
+            let code_no_attrs = ir.render_code_preserve_lines(raw, false, false, false);
             violations.extend(scan_float_usage_in_source(&code_no_attrs, &rel));
         }
 
         match spec.unsafe_policy {
             UnsafePolicy::Forbid => {
-                violations.extend(scan_disallowed_unsafe_in_source(&raw, &rel));
+                violations.extend(scan_disallowed_unsafe_code(&code_only, &rel));
             }
             UnsafePolicy::AuditedFfi => {
-                violations.extend(scan_ffi_boundary_source(&raw, &rel));
+                violations.extend(scan_ffi_boundary_source(raw, &rel));
             }
         }
 
         if spec.vocab_policy != VocabPolicy::ToolingExempt
             && !ALLOWED_CLEARANCE_GRANT_FILES.contains(&rel.as_str())
         {
-            violations.extend(scan_disallowed_clearance_grant_in_source(&raw, &rel));
+            violations.extend(scan_disallowed_clearance_grant_in_source(raw, &rel));
         }
 
         match spec.vocab_policy {
             VocabPolicy::CoreDomainAgnostic => {
-                violations.extend(scan_pure_vocabulary_in_source(&raw, &rel));
+                violations.extend(scan_pure_vocabulary_in_source(raw, &rel));
             }
             VocabPolicy::AdapterGlobalOnly => {
-                violations.extend(scan_adapter_vocabulary_in_source(&raw, &rel));
+                violations.extend(scan_adapter_vocabulary_in_source(raw, &rel));
             }
             VocabPolicy::ToolingExempt => {}
         }
@@ -1010,7 +1000,7 @@ pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> 
                     .as_deref()
                     .is_some_and(|prefix| rel.starts_with(prefix));
             if !in_bridge {
-                violations.extend(scan_llm_host_isolation_in_source(&raw, &rel));
+                violations.extend(scan_llm_host_isolation_in_source(raw, &rel));
             }
         }
     }
@@ -1022,11 +1012,11 @@ pub fn check_single_crate_active_sources(repo_root: &Path, spec: &CrateSpec) -> 
 /// prohibition, pure LUT isolation, `unsafe` boundary isolation, and multi-domain vocabulary
 /// isolation across all crates in [`WORKSPACE_CRATES`] (plus clippy-allow enforcement on
 /// `eval/candle_eval/src/`).
-pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
+pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
     for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_active_sources(repo_root, spec));
+        violations.extend(check_single_crate_active_sources(repo_root, tree, spec));
     }
 
     // Enforce zero `#[allow(clippy::...)]` in isolated `eval/candle_eval/src/` without applying
@@ -1038,8 +1028,13 @@ pub fn check_active_sources(repo_root: &Path) -> Vec<String> {
                 continue;
             }
             let rel = rel_posix(repo_root, &rs_file);
-            let raw = fs::read_to_string(&rs_file).expect("read eval/candle_eval rs file");
-            violations.extend(scan_disallowed_clippy_allow_in_source(&raw, &rel));
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) {
+                let code_only =
+                    parsed
+                        .ir
+                        .render_code_preserve_lines(&parsed.source, false, false, true);
+                violations.extend(scan_disallowed_clippy_allow_code(&code_only, &rel));
+            }
         }
     }
 

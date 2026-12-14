@@ -132,7 +132,10 @@ impl From<FsIoError> for StateIoError {
         match e {
             FsIoError::PathGuard(pg) => Self::PathGuard(pg),
             FsIoError::LimitExceeded => Self::Container(ContainerError::Corrupted),
-            FsIoError::Rng(msg) | FsIoError::Io(msg) => Self::Io(msg),
+            FsIoError::Rng(msg)
+            | FsIoError::NotFound(msg)
+            | FsIoError::Io(msg)
+            | FsIoError::IoKind(_, msg) => Self::Io(msg),
         }
     }
 }

@@ -47,23 +47,41 @@ impl RobustScalarSummary {
         let n = sorted.len();
         let m = n as f64;
         let mean_f64 = sorted.iter().map(|&v| f64::from(v)).sum::<f64>() / m;
-        let var = sorted
+        let max_dev = sorted
             .iter()
-            .map(|&v| {
-                let d = f64::from(v) - mean_f64;
-                d * d
-            })
-            .sum::<f64>()
-            / m;
+            .map(|&v| (f64::from(v) - mean_f64).abs())
+            .fold(0.0_f64, f64::max);
+        let std_f64 = if max_dev > 0.0 && max_dev.is_finite() {
+            let inv = 1.0 / max_dev;
+            let scaled_var = sorted
+                .iter()
+                .map(|&v| {
+                    let d = (f64::from(v) - mean_f64) * inv;
+                    d * d
+                })
+                .sum::<f64>()
+                / m;
+            max_dev * scaled_var.sqrt()
+        } else {
+            0.0
+        };
         let median = sorted_median(&sorted);
-        let mut abs_devs: Vec<f32> = sorted.iter().map(|&v| (v - median).abs()).collect();
+        let median_f64 = f64::from(median);
+        let mut abs_devs: Vec<f32> = sorted
+            .iter()
+            .map(|&v| (f64::from(v) - median_f64).abs().min(f64::from(f32::MAX)) as f32)
+            .collect();
         abs_devs.sort_by(f32::total_cmp);
         let mad = sorted_median(&abs_devs);
         let p15_idx = ((n.saturating_sub(1) * 15) / 100).min(n - 1);
         let p90_idx = ((n.saturating_sub(1) * 9).div_ceil(10)).min(n - 1);
         Some(Self {
-            mean: mean_f64 as f32,
-            std: var.sqrt() as f32,
+            mean: mean_f64.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32,
+            std: if std_f64.is_finite() {
+                std_f64.min(f64::from(f32::MAX)) as f32
+            } else {
+                f32::MAX
+            },
             median,
             mad,
             p15: sorted[p15_idx],
@@ -75,14 +93,19 @@ impl RobustScalarSummary {
     /// Computes a conservative high-quantile upper bound resilient to isolated outliers.
     #[must_use]
     pub fn high_bound(&self) -> f32 {
-        let parametric = self.mean + 1.50 * self.std;
-        let robust_sigma = MAD_TO_SIGMA * self.mad;
-        let tail = if robust_sigma > 1e-6 {
-            (self.median + 1.50 * robust_sigma).min(parametric)
+        let parametric = f64::from(self.mean) + 1.50 * f64::from(self.std);
+        let robust_sigma = f64::from(MAD_TO_SIGMA) * f64::from(self.mad);
+        let tail = if robust_sigma.is_finite() && robust_sigma > 1e-6 {
+            (f64::from(self.median) + 1.50 * robust_sigma).min(parametric)
         } else {
             parametric
         };
-        tail.max(self.p90)
+        let out = tail.max(f64::from(self.p90));
+        if out.is_finite() {
+            out.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+        } else {
+            self.max
+        }
     }
 }
 
@@ -93,7 +116,8 @@ fn sorted_median(sorted: &[f32]) -> f32 {
     }
     let mid = n / 2;
     if n.is_multiple_of(2) {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+        let avg = 0.5 * (f64::from(sorted[mid - 1]) + f64::from(sorted[mid]));
+        avg.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
     } else {
         sorted[mid]
     }
@@ -285,11 +309,7 @@ impl NullCalibrationEnvelope {
     #[inline]
     #[must_use]
     pub fn coherence_excess_z(&self, coherence: f32) -> f32 {
-        if !coherence.is_finite() {
-            return 0.0;
-        }
-        let sigma = (MAD_TO_SIGMA * self.ood_coh_mad).max(MAD_SAFETY_FLOOR);
-        ((coherence - self.calibrated_min_coherence) / sigma).max(0.0)
+        safe_excess_z(coherence, self.calibrated_min_coherence, self.ood_coh_mad)
     }
 
     /// Computes positive baseline-subtracted robust z-score for unexplained novelty above the
@@ -297,11 +317,11 @@ impl NullCalibrationEnvelope {
     #[inline]
     #[must_use]
     pub fn novelty_excess_z(&self, unexplained_ratio: f32) -> f32 {
-        if !unexplained_ratio.is_finite() {
-            return 0.0;
-        }
-        let sigma = (MAD_TO_SIGMA * self.ood_unexp_mad).max(MAD_SAFETY_FLOOR);
-        ((unexplained_ratio - self.calibrated_max_unexplained) / sigma).max(0.0)
+        safe_excess_z(
+            unexplained_ratio,
+            self.calibrated_max_unexplained,
+            self.ood_unexp_mad,
+        )
     }
 
     /// Computes positive baseline-subtracted robust z-score for guard conflict above the calibrated
@@ -309,11 +329,11 @@ impl NullCalibrationEnvelope {
     #[inline]
     #[must_use]
     pub fn guard_excess_z(&self, guard_margin: f32) -> f32 {
-        if !guard_margin.is_finite() {
-            return 0.0;
-        }
-        let sigma = (MAD_TO_SIGMA * self.guard_margin_mad).max(MAD_SAFETY_FLOOR);
-        ((guard_margin - self.calibrated_max_guard_margin) / sigma).max(0.0)
+        safe_excess_z(
+            guard_margin,
+            self.calibrated_max_guard_margin,
+            self.guard_margin_mad,
+        )
     }
 
     /// Maps a non-negative z-score excess monotonically into Q0.7 (`0..=127`) via `z / (1 + z)`.
@@ -354,10 +374,25 @@ impl ScalarStratumBound {
         sigma_margin: f32,
         min_floor: f32,
     ) -> Self {
-        let mad = summary.mad.max(MAD_SAFETY_FLOOR);
-        let robust_sigma = (MAD_TO_SIGMA * mad).max(MAD_SAFETY_FLOOR);
-        let tail = summary.high_bound() + sigma_margin.max(0.0) * robust_sigma;
-        let floor = tail.max(min_floor);
+        let mad = if summary.mad.is_finite() {
+            summary.mad.max(MAD_SAFETY_FLOOR)
+        } else {
+            MAD_SAFETY_FLOOR
+        };
+        let robust_sigma =
+            (f64::from(MAD_TO_SIGMA) * f64::from(mad)).max(f64::from(MAD_SAFETY_FLOOR));
+        let margin = if sigma_margin.is_finite() {
+            f64::from(sigma_margin.max(0.0))
+        } else {
+            0.0
+        };
+        let tail = f64::from(summary.high_bound()) + margin * robust_sigma;
+        let floor_f64 = tail.max(f64::from(min_floor));
+        let floor = if floor_f64.is_finite() {
+            floor_f64.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+        } else {
+            summary.max.max(min_floor)
+        };
         Self {
             sample_count,
             median: summary.median,
@@ -371,11 +406,28 @@ impl ScalarStratumBound {
     #[inline]
     #[must_use]
     pub fn excess_z(&self, score: f32) -> f32 {
-        if !score.is_finite() || score <= self.floor {
-            return 0.0;
-        }
-        let sigma = (MAD_TO_SIGMA * self.mad).max(MAD_SAFETY_FLOOR);
-        ((score - self.floor) / sigma).max(0.0)
+        safe_excess_z(score, self.floor, self.mad)
+    }
+}
+
+#[inline]
+fn safe_excess_z(value: f32, floor: f32, mad: f32) -> f32 {
+    if !value.is_finite() || !floor.is_finite() || value <= floor {
+        return 0.0;
+    }
+    let mad_f64 = if mad.is_finite() {
+        f64::from(mad).max(f64::from(MAD_SAFETY_FLOOR))
+    } else {
+        f64::from(MAD_SAFETY_FLOOR)
+    };
+    let sigma = (f64::from(MAD_TO_SIGMA) * mad_f64).max(f64::from(MAD_SAFETY_FLOOR));
+    let z = (f64::from(value) - f64::from(floor)) / sigma;
+    if !z.is_finite() || z <= 0.0 {
+        0.0
+    } else if z > f64::from(f32::MAX) {
+        f32::MAX
+    } else {
+        z as f32
     }
 }
 

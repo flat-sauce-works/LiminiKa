@@ -397,6 +397,7 @@ impl TopologyAtlas {
         let mut topo_crcs = Vec::with_capacity(n);
         let mut validated_topos = Vec::with_capacity(n);
         let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
+        let mut seen_state_rels: BTreeSet<String> = BTreeSet::new();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree: Vec<usize> = vec![0; n];
 
@@ -423,13 +424,21 @@ impl TopologyAtlas {
                     error,
                 });
             }
-            if let Some(ref state_rel) = sp.page_locator.state_rel
-                && let Err(error) = validate_archive_relative_path(state_rel)
-            {
-                return Err(AtlasError::InvalidLocator {
-                    space_index: idx,
-                    error,
-                });
+            if let Some(ref state_rel) = sp.page_locator.state_rel {
+                if let Err(error) = validate_archive_relative_path(state_rel) {
+                    return Err(AtlasError::InvalidLocator {
+                        space_index: idx,
+                        error,
+                    });
+                }
+                if !seen_state_rels.insert(state_rel.to_ascii_lowercase()) {
+                    return Err(AtlasError::InvalidLocator {
+                        space_index: idx,
+                        error: PathGuardError::DisallowedPathSyntax(format!(
+                            "duplicate or case-colliding state_rel '{state_rel}'"
+                        )),
+                    });
+                }
             }
             if let Some(p_idx) = sp.parent {
                 if p_idx >= n || p_idx == idx {

@@ -394,7 +394,7 @@ impl SpecDocument {
         let mut out = String::new();
         for res in &self.resources {
             out.push_str(&format!("resource {} {{\n", res.name));
-            out.push_str(&format!("    path = \"{}\"\n", res.path));
+            out.push_str(&format!("    path = \"{}\"\n", escape_lmnk_str(&res.path)));
             out.push_str(&format!(
                 "    {} = \"{}\"\n",
                 res.digest.keyword(),
@@ -438,7 +438,7 @@ impl SpecDocument {
                 out.push_str("    allow_unfold = true\n");
             }
             if let Some(ref st) = sp.state_path {
-                out.push_str(&format!("    state = \"{st}\"\n"));
+                out.push_str(&format!("    state = \"{}\"\n", escape_lmnk_str(st)));
             }
             if sp.sig_hint != 0 {
                 out.push_str(&format!("    sig_hint = 0x{:08X}\n", sp.sig_hint));
@@ -504,6 +504,21 @@ impl SpecDocument {
         }
         out
     }
+}
+
+fn escape_lmnk_str(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 impl SpaceDecl {

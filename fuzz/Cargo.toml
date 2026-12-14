@@ -25,6 +25,7 @@ liminika-host = { path = "../crates/host" }
 liminika-kernel = { path = "../crates/kernel" }
 liminika-liminal = { path = "../crates/liminal" }
 liminika-llm = { path = "../adapters/llm", default-features = false }
+liminika-projection = { path = "../adapters/projection" }
 liminika-spec = { path = "../crates/spec" }
 liminika-store = { path = "../crates/store" }
 

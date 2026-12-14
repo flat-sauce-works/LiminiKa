@@ -34,6 +34,9 @@ pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 /// Hard ceiling for a single incoming SSE line (`64 KiB`).
 pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 
+/// Hard ceiling for a single incoming chunk-size / chunk-extension line (`1 KiB`).
+pub const MAX_CHUNK_LINE_BYTES: usize = 1024;
+
 /// Default ceiling for cumulative HTTP response body bytes (`4 MiB`).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -172,7 +175,7 @@ pub fn write_http_post_request<W: Write>(
 ) -> Result<(), BridgeError> {
     if path.is_empty()
         || !path.starts_with('/')
-        || has_header_injection(path)
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
         || has_header_injection(content_type)
     {
         return Err(BridgeError::Http(HttpError::HeaderInjection));
@@ -295,7 +298,8 @@ where
 
 #[inline]
 fn has_header_injection(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    s.bytes()
+        .any(|b| b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,10 +376,12 @@ fn read_response_head<R: Read>(reader: &mut R) -> Result<(ParsedHead, ScrubBytes
         let Some((raw_name, raw_val)) = line.split_once(':') else {
             return Err(BridgeError::Http(HttpError::MalformedHeader { offset }));
         };
-        let name = raw_name.trim();
-        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+        // RFC 9112 §5.1: reject any leading/trailing whitespace or control bytes in header names
+        // BEFORE trimming to prevent smuggling via `Content-Length : 5`.
+        if raw_name.is_empty() || raw_name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err(BridgeError::Http(HttpError::MalformedHeader { offset }));
         }
+        let name = raw_name;
         let val = raw_val.trim();
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
@@ -389,8 +395,12 @@ fn read_response_head<R: Read>(reader: &mut R) -> Result<(ParsedHead, ScrubBytes
                 .map_err(|_| BridgeError::Http(HttpError::MalformedHeader { offset }))?;
             content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            let lower = val.to_ascii_lowercase();
-            if lower.split(',').any(|part| part.trim() == "chunked") {
+            // Strict RFC 9112 framing: only a single unambiguous `chunked` transfer coding is
+            // accepted (rejects duplicate TE headers, `chunked, identity`, `gzip, chunked`, etc.).
+            if has_chunked {
+                return Err(BridgeError::Http(HttpError::SmugglingRejected));
+            }
+            if val.eq_ignore_ascii_case("chunked") {
                 has_chunked = true;
             } else {
                 return Err(BridgeError::Http(HttpError::MalformedHeader { offset }));
@@ -442,6 +452,9 @@ struct PrefixedReader<'a, R: Read> {
     inner: &'a mut R,
     prefix: ScrubBytes,
     prefix_pos: usize,
+    read_buf: ScrubStack<1024>,
+    buf_pos: usize,
+    buf_len: usize,
 }
 
 impl<'a, R: Read> PrefixedReader<'a, R> {
@@ -450,6 +463,9 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             inner,
             prefix,
             prefix_pos: 0,
+            read_buf: ScrubStack::<1024>::zeroed(),
+            buf_pos: 0,
+            buf_len: 0,
         }
     }
 
@@ -461,13 +477,45 @@ impl<'a, R: Read> PrefixedReader<'a, R> {
             self.prefix_pos += n;
             return Ok(n);
         }
-        Ok(self.inner.read(out)?)
+        if self.buf_pos < self.buf_len {
+            let avail = self.buf_len - self.buf_pos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.read_buf.0[self.buf_pos..self.buf_pos + n]);
+            self.buf_pos += n;
+            return Ok(n);
+        }
+        if out.len() >= self.read_buf.0.len() {
+            return Ok(self.inner.read(out)?);
+        }
+        let n = self.inner.read(&mut self.read_buf.0)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let take = n.min(out.len());
+        out[..take].copy_from_slice(&self.read_buf.0[..take]);
+        self.buf_pos = take;
+        self.buf_len = n;
+        Ok(take)
     }
 
     fn read_byte(&mut self) -> Result<Option<u8>, BridgeError> {
-        let mut b = [0u8; 1];
-        let n = self.read_raw(&mut b)?;
-        if n == 0 { Ok(None) } else { Ok(Some(b[0])) }
+        if self.prefix_pos < self.prefix.0.len() {
+            let b = self.prefix.0[self.prefix_pos];
+            self.prefix_pos += 1;
+            return Ok(Some(b));
+        }
+        if self.buf_pos < self.buf_len {
+            let b = self.read_buf.0[self.buf_pos];
+            self.buf_pos += 1;
+            return Ok(Some(b));
+        }
+        let n = self.inner.read(&mut self.read_buf.0)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.buf_pos = 1;
+        self.buf_len = n;
+        Ok(Some(self.read_buf.0[0]))
     }
 }
 
@@ -485,6 +533,7 @@ struct BodyStreamReader<'a, R: Read> {
     remaining_cl: usize,
     chunk_phase: ChunkPhase,
     total_body_bytes: usize,
+    total_framing_bytes: usize,
     max_response_bytes: usize,
     raw_offset: usize,
 }
@@ -506,6 +555,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             remaining_cl,
             chunk_phase: ChunkPhase::ReadSize,
             total_body_bytes: 0,
+            total_framing_bytes: 0,
             max_response_bytes,
             raw_offset: 0,
         }
@@ -521,6 +571,22 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
         if self.total_body_bytes > self.max_response_bytes {
             return Err(BridgeError::Http(HttpError::ResponseTooLarge {
                 bytes: self.total_body_bytes,
+            }));
+        }
+        Ok(())
+    }
+
+    fn account_framing_bytes(&mut self, n: usize) -> Result<(), BridgeError> {
+        self.total_framing_bytes = self.total_framing_bytes.saturating_add(n);
+        let wire_cap = self
+            .max_response_bytes
+            .saturating_add(MAX_HTTP_HEADER_BYTES);
+        let total_wire = self
+            .total_body_bytes
+            .saturating_add(self.total_framing_bytes);
+        if total_wire > wire_cap || self.total_framing_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(BridgeError::Http(HttpError::ResponseTooLarge {
+                bytes: total_wire,
             }));
         }
         Ok(())
@@ -557,7 +623,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
             match self.chunk_phase {
                 ChunkPhase::Done => return Ok(0),
                 ChunkPhase::ReadSize => {
-                    let line = self.read_crlf_line(MAX_HTTP_HEADER_BYTES)?;
+                    let line = self.read_crlf_line(MAX_CHUNK_LINE_BYTES)?;
                     let size_part = line.0.split(';').next().unwrap_or("").trim();
                     if size_part.is_empty()
                         || size_part.len() > 16
@@ -617,6 +683,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                         }));
                     }
                     self.raw_offset = self.raw_offset.saturating_add(2);
+                    self.account_framing_bytes(2)?;
                     self.chunk_phase = ChunkPhase::ReadSize;
                 }
             }
@@ -632,6 +699,7 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
                 }));
             };
             self.raw_offset = self.raw_offset.saturating_add(1);
+            self.account_framing_bytes(1)?;
             if b == b'\n' {
                 if line.0.last() != Some(&b'\r') {
                     return Err(BridgeError::Http(HttpError::InvalidChunkedEncoding {
@@ -661,7 +729,6 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
 
 struct SseDecoder {
     dialect: InferenceDialect,
-    utf8_pending: ScrubBytes,
     line_buf: ScrubBytes,
     data_buf: ScrubText,
     has_data: bool,
@@ -671,7 +738,6 @@ impl SseDecoder {
     fn new(dialect: InferenceDialect) -> Self {
         Self {
             dialect,
-            utf8_pending: ScrubBytes::with_capacity(4),
             line_buf: ScrubBytes::with_capacity(256),
             data_buf: ScrubText::new(),
             has_data: false,
@@ -722,33 +788,7 @@ impl SseDecoder {
                 return Ok(StreamControl::AbortEarly);
             }
         }
-        if !self.utf8_pending.0.is_empty() {
-            return Err(BridgeError::Http(HttpError::InvalidUtf8));
-        }
         self.flush_event(on_event)
-    }
-
-    fn decode_incremental_utf8(&mut self, bytes: &[u8]) -> Result<ScrubText, BridgeError> {
-        let mut combined = ScrubBytes::with_capacity(self.utf8_pending.0.len() + bytes.len());
-        combined.0.extend_from_slice(&self.utf8_pending.0);
-        combined.0.extend_from_slice(bytes);
-        self.utf8_pending.scrub_and_clear();
-
-        match core::str::from_utf8(&combined.0) {
-            Ok(valid) => Ok(ScrubText::from_string(valid.to_string())),
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                let valid_part = core::str::from_utf8(&combined.0[..valid_len])
-                    .map_err(|_| BridgeError::Http(HttpError::InvalidUtf8))?;
-                if err.error_len().is_some() {
-                    return Err(BridgeError::Http(HttpError::InvalidUtf8));
-                }
-                self.utf8_pending
-                    .0
-                    .extend_from_slice(&combined.0[valid_len..]);
-                Ok(ScrubText::from_string(valid_part.to_string()))
-            }
-        }
     }
 
     fn process_complete_line<F>(&mut self, on_event: &mut F) -> Result<StreamControl, BridgeError>
@@ -756,21 +796,23 @@ impl SseDecoder {
         F: FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     {
         if self.line_buf.0.is_empty() {
-            if !self.utf8_pending.0.is_empty() {
-                return Err(BridgeError::Http(HttpError::InvalidUtf8));
-            }
             return self.flush_event(on_event);
         }
         let line_bytes = ScrubBytes::from_vec(core::mem::take(&mut self.line_buf.0));
-        let decoded = self.decode_incremental_utf8(&line_bytes.0)?;
-        if !self.utf8_pending.0.is_empty() {
-            return Err(BridgeError::Http(HttpError::InvalidUtf8));
-        }
-        if decoded.0.starts_with(':') {
+        let line_str = core::str::from_utf8(&line_bytes.0)
+            .map_err(|_| BridgeError::Http(HttpError::InvalidUtf8))?;
+        if line_str.starts_with(':') {
             return Ok(StreamControl::Continue);
         }
-        if let Some(rest) = decoded.0.strip_prefix("data:") {
+        if let Some(rest) = line_str.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            let added = payload.len().saturating_add(usize::from(self.has_data));
+            let next_len = self.data_buf.0.len().saturating_add(added);
+            if next_len > MAX_SSE_LINE_BYTES {
+                return Err(BridgeError::Http(HttpError::SseLineTooLarge {
+                    bytes: next_len,
+                }));
+            }
             if self.has_data {
                 self.data_buf.0.push('\n');
             }

@@ -101,19 +101,62 @@ pub const FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL: &[&str] = &[
     "write_bytes",
     "write_unaligned",
     "read_unaligned",
+    "read",
+    "write",
+    "copy",
+    "copy_nonoverlapping",
     "offset",
     "byte_offset",
     "byte_add",
     "sub",
     "byte_sub",
     "add",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_offset",
+    "wrapping_byte_add",
+    "wrapping_byte_sub",
+    "wrapping_byte_offset",
+    "as_ref",
+    "as_mut",
+    "new_unchecked",
+    "transmute",
+    "transmute_copy",
+    "get_unchecked",
+    "get_unchecked_mut",
+    "assume_init",
+    "cast_mut",
+];
+
+/// Free-function / enum-variant calls permitted alongside `ffi_ptr::*` inside `unsafe { ... }`
+/// blocks outside [`FFI_PTR_THIN_SHELL_FILE`] in `crates/ffi/src/` (Axiom M3a).
+pub const FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS: &[&str] = &["Ok", "Err", "Some"];
+
+/// Method calls permitted inside `unsafe { ... }` blocks outside [`FFI_PTR_THIN_SHELL_FILE`] in
+/// `crates/ffi/src/` (Axiom M3a).
+pub const FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS: &[&str] = &["get", "is_null"];
+
+/// Explicitly locked `Rank 2` thin-shell files permitted to reference `std::os` in `System`
+/// production `src/` (Axiom M1 Default-Deny otherwise).
+pub const M1_ALLOWED_STD_OS_SRC_FILES: &[&str] = &[
+    "crates/store/src/fs_io.rs",
+    "crates/store/src/path_guard.rs",
+];
+
+/// Explicitly locked `Rank 2` thin-shell files permitted to reference `std::env` in `System`
+/// production `src/` (Axiom M1 Default-Deny otherwise).
+pub const M1_ALLOWED_STD_ENV_SRC_FILES: &[&str] = &[
+    "crates/cli/src/main.rs",
+    "crates/cli/src/commands.rs",
+    "crates/store/src/fs_io.rs",
 ];
 
 /// Approved panic-boundary wrapper function identifiers required at the root of every
 /// `pub [unsafe] extern "C" fn` body in `crates/ffi/src/` (Axiom M3a).
 pub const FFI_REQUIRED_GUARD_CALLEES: &[&str] = &["ffi_guard", "ffi_guard_val", "catch_unwind"];
 
-/// Repository directory prefixes scanned by Axiom M4 for bare ```` ```compile_fail ```` doctests.
+/// Repository directory prefixes scanned by Axiom M4 for bare ```` ```compile_fail ```` and
+/// disallowed ```` ```ignore ```` / ```` ```no_run ```` doctests.
 pub const M4_COMPILE_FAIL_SCAN_PREFIXES: &[&str] = &[
     "crates/",
     "adapters/",
@@ -122,3 +165,7 @@ pub const M4_COMPILE_FAIL_SCAN_PREFIXES: &[&str] = &[
     "eval/candle_eval/",
     "fuzz/",
 ];
+
+/// Files explicitly permitted to carry ```` ```ignore ```` or ```` ```no_run ```` doctests
+/// (strictly empty by default under Axiom M4).
+pub const M4_ALLOWED_IGNORED_DOCTEST_FILES: &[&str] = &[];

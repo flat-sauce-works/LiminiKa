@@ -82,14 +82,63 @@ pub struct UsePathEntry {
     pub alias: Option<String>,
 }
 
-/// Extracted `pub [unsafe] extern "C" fn <name>(...) { ... }` definition in production code.
+/// Extracted production `extern crate <name> [as <alias>];` declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternCrateEntry {
+    /// 1-based line number of the `extern` keyword.
+    pub line: usize,
+    /// Normalized crate identifier (with any `r#` prefix stripped).
+    pub crate_name: String,
+    /// Optional normalized alias identifier.
+    pub alias: Option<String>,
+}
+
+/// Extracted Rust outer (`#[...]`) or inner (`#![...]`) attribute span from [`RustIr`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrSpan {
+    /// Inclusive byte offset of `#`.
+    pub start_byte: usize,
+    /// Exclusive byte offset after closing `]`.
+    pub end_byte: usize,
+    /// 1-based line number of `#`.
+    pub line: usize,
+    /// `true` for inner attributes (`#![...]`), `false` for outer attributes (`#[...]`).
+    pub is_inner: bool,
+    /// Whitespace-free bracket text `[...]` (with `r#` prefixes normalized).
+    pub compact: String,
+    /// `true` when this attribute lies inside a `#[cfg(test)]` span.
+    pub in_cfg_test: bool,
+}
+
+/// Extracted production `struct` or `enum` definition for transitive type-closure audits (`M3b`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDefSpan {
+    /// Normalized type identifier.
+    pub name: String,
+    /// 1-based line number of `struct` or `enum`.
+    pub line: usize,
+    /// `true` for `enum`, `false` for `struct`.
+    pub is_enum: bool,
+    /// `true` when preceded by `pub` (including `pub(...)`).
+    pub is_pub: bool,
+    /// Short trait names extracted from attached `#[derive(...)]` and `#[cfg_attr(..., derive(...))]`.
+    pub derives: Vec<String>,
+    /// Opening delimiter token index (`{` or `(`) when a body exists.
+    pub body_open_tok: Option<usize>,
+    /// Closing delimiter token index (`}` or `)`) when a body exists.
+    pub body_close_tok: Option<usize>,
+    /// Normalized type identifiers referenced inside the body `(1-based line, ident)`.
+    pub body_type_idents: Vec<(usize, String)>,
+}
+
+/// Extracted `extern "C"` / `"C-unwind"` exported function definition in production code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternCFnSpan {
     /// Exported function name.
     pub name: String,
     /// 1-based line number of the `extern` keyword.
     pub line: usize,
-    /// `true` when declared `pub unsafe extern "C" fn`.
+    /// `true` when declared `unsafe extern`.
     pub is_unsafe: bool,
     /// Token index of the opening `{` of the function body.
     pub body_open_tok: usize,
@@ -130,6 +179,16 @@ fn is_raw_str_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
     }
 }
 
+#[inline]
+fn norm_ident_slice(tok: Token, src: &str) -> &str {
+    let raw = &src[tok.start..tok.end];
+    if tok.kind == TokKind::Ident {
+        raw.strip_prefix("r#").unwrap_or(raw)
+    } else {
+        raw
+    }
+}
+
 fn is_cfg_test_attr_tokens(tokens: &[Token], src: &str, hash_idx: usize) -> Option<usize> {
     let open = hash_idx + 1;
     if tokens.get(open).map(|t| t.kind) != Some(TokKind::OpenBracket) {
@@ -144,10 +203,10 @@ fn is_cfg_test_attr_tokens(tokens: &[Token], src: &str, hash_idx: usize) -> Opti
     let t_test = tokens.get(open + 3)?;
     let t_rp = tokens.get(open + 4)?;
     if t_cfg.kind == TokKind::Ident
-        && &src[t_cfg.start..t_cfg.end] == "cfg"
+        && norm_ident_slice(*t_cfg, src) == "cfg"
         && t_lp.kind == TokKind::OpenParen
         && t_test.kind == TokKind::Ident
-        && &src[t_test.start..t_test.end] == "test"
+        && norm_ident_slice(*t_test, src) == "test"
         && t_rp.kind == TokKind::CloseParen
     {
         Some(close)
@@ -174,10 +233,87 @@ fn find_item_end_token(tokens: &[Token], src: &str, start_idx: usize) -> Option<
             kw_idx = tokens[kw_idx].pair? + 1;
         }
     }
-    let terminates_with_semi = tokens.get(kw_idx).is_some_and(|t| {
-        t.kind == TokKind::Ident
-            && matches!(&src[t.start..t.end], "use" | "const" | "static" | "type")
-    });
+    let first_kw = tokens
+        .get(kw_idx)
+        .filter(|t| t.kind == TokKind::Ident)
+        .map(|t| &src[t.start..t.end]);
+    let is_item_keyword = matches!(
+        first_kw,
+        Some(
+            "fn" | "mod"
+                | "struct"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "use"
+                | "const"
+                | "static"
+                | "type"
+                | "extern"
+                | "macro_rules"
+                | "unsafe"
+                | "async"
+        )
+    );
+    let terminates_with_semi = match first_kw {
+        Some("use" | "static" | "type") => true,
+        Some("const") => {
+            let next_kw = tokens
+                .get(kw_idx + 1)
+                .filter(|t| t.kind == TokKind::Ident)
+                .map(|t| &src[t.start..t.end]);
+            !matches!(next_kw, Some("fn" | "unsafe"))
+        }
+        Some("extern") => {
+            let next_kw = tokens
+                .get(kw_idx + 1)
+                .filter(|t| t.kind == TokKind::Ident)
+                .map(|t| &src[t.start..t.end]);
+            matches!(next_kw, Some("crate"))
+        }
+        _ => false,
+    };
+
+    if is_item_keyword {
+        while idx < tokens.len() {
+            match tokens[idx].kind {
+                TokKind::Punct(b'#') => {
+                    if tokens.get(idx + 1).map(|t| t.kind) == Some(TokKind::OpenBracket) {
+                        idx = tokens[idx + 1].pair? + 1;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                TokKind::OpenParen | TokKind::OpenBracket => {
+                    idx = tokens[idx].pair? + 1;
+                }
+                TokKind::OpenBrace => {
+                    let close = tokens[idx].pair?;
+                    if terminates_with_semi {
+                        idx = close + 1;
+                    } else {
+                        return Some(close);
+                    }
+                }
+                TokKind::Punct(b';') => {
+                    return Some(idx);
+                }
+                TokKind::CloseBrace | TokKind::CloseParen | TokKind::CloseBracket => {
+                    return None;
+                }
+                _ => idx += 1,
+            }
+        }
+        return None;
+    }
+
+    // Non-item-keyword target (struct field, enum variant, match arm, statement, block, or expr):
+    // never cross an enclosing closing delimiter (`}`, `)`, `]`) and stop on top-level `,` or `;`.
+    if tokens.get(idx).map(|t| t.kind) == Some(TokKind::OpenBrace) {
+        return tokens[idx].pair;
+    }
+    let mut angle_depth = 0usize;
+    let mut saw_fat_arrow = false;
     while idx < tokens.len() {
         match tokens[idx].kind {
             TokKind::Punct(b'#') => {
@@ -192,14 +328,41 @@ fn find_item_end_token(tokens: &[Token], src: &str, start_idx: usize) -> Option<
             }
             TokKind::OpenBrace => {
                 let close = tokens[idx].pair?;
-                if terminates_with_semi {
-                    idx = close + 1;
-                } else {
+                if saw_fat_arrow {
+                    if tokens.get(close + 1).map(|t| t.kind) == Some(TokKind::Punct(b',')) {
+                        return Some(close + 1);
+                    }
                     return Some(close);
                 }
+                idx = close + 1;
             }
-            TokKind::Punct(b';') => {
+            TokKind::Punct(b'<') => {
+                angle_depth += 1;
+                idx += 1;
+            }
+            TokKind::Punct(b'>') => {
+                let is_arrow = idx > start_idx
+                    && matches!(
+                        tokens[idx - 1].kind,
+                        TokKind::Punct(b'=') | TokKind::Punct(b'-')
+                    );
+                if is_arrow {
+                    if tokens[idx - 1].kind == TokKind::Punct(b'=') {
+                        saw_fat_arrow = true;
+                    }
+                } else {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                idx += 1;
+            }
+            TokKind::Punct(b';') if angle_depth == 0 => {
                 return Some(idx);
+            }
+            TokKind::Punct(b',') if angle_depth == 0 => {
+                return Some(idx);
+            }
+            TokKind::CloseBrace | TokKind::CloseParen | TokKind::CloseBracket => {
+                return (idx > start_idx).then_some(idx - 1);
             }
             _ => idx += 1,
         }
@@ -605,12 +768,117 @@ impl RustIr {
         }
     }
 
+    /// Returns the normalized text of `tok`, stripping any leading `r#` raw-identifier prefix.
+    #[inline]
+    pub fn ident_text<'a>(&self, tok: Token, source: &'a str) -> &'a str {
+        norm_ident_slice(tok, source)
+    }
+
     /// Returns `true` when `byte_offset` lies inside any `#[cfg(test)]` item span.
     #[inline]
     pub fn is_in_cfg_test(&self, byte_offset: usize) -> bool {
         self.cfg_test_spans
             .iter()
             .any(|&(s, e)| byte_offset >= s && byte_offset < e)
+    }
+
+    /// Reconstructs comment-stripped Rust code directly from [`Self::tokens`], preserving exact
+    /// byte offsets and 1-based line numbers while selectively excluding `#[cfg(test)]` spans,
+    /// string/char literals, and attributes (`#[...]` / `#![...]`). Raw identifier `r#` prefixes
+    /// are blanked to ASCII spaces so downstream identifier matchers see normalized names.
+    pub fn render_code_preserve_lines(
+        &self,
+        source: &str,
+        include_cfg_test: bool,
+        include_literals: bool,
+        include_attrs: bool,
+    ) -> String {
+        let src_bytes = source.as_bytes();
+        let mut out = vec![b' '; src_bytes.len()];
+        for (idx, &b) in src_bytes.iter().enumerate() {
+            if b == b'\n' {
+                out[idx] = b'\n';
+            }
+        }
+        let n = self.tokens.len();
+        let mut i = 0usize;
+        while i < n {
+            let tok = self.tokens[i];
+            if !include_cfg_test && self.is_in_cfg_test(tok.start) {
+                i += 1;
+                continue;
+            }
+            if !include_attrs && tok.kind == TokKind::Punct(b'#') {
+                let bracket_idx =
+                    if self.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'!')) {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                if self.tokens.get(bracket_idx).map(|t| t.kind) == Some(TokKind::OpenBracket)
+                    && let Some(close) = self.tokens[bracket_idx].pair
+                {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if !include_literals && matches!(tok.kind, TokKind::StrLit | TokKind::CharLit) {
+                i += 1;
+                continue;
+            }
+            let start = if tok.kind == TokKind::Ident
+                && src_bytes.get(tok.start..tok.start + 2) == Some(b"r#")
+            {
+                tok.start + 2
+            } else {
+                tok.start
+            };
+            let end = tok.end.min(src_bytes.len());
+            for pos in start..end {
+                if src_bytes[pos] != b'\n' {
+                    out[pos] = src_bytes[pos];
+                }
+            }
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_default()
+    }
+
+    /// Reconstructs ONLY `#[cfg(test)]` code from [`Self::tokens`], stripping comments and
+    /// string/char literals while preserving exact byte offsets and line numbers.
+    pub fn render_test_only_code(&self, source: &str) -> String {
+        if self.cfg_test_spans.is_empty() {
+            return String::new();
+        }
+        let src_bytes = source.as_bytes();
+        let mut out = vec![b' '; src_bytes.len()];
+        for (idx, &b) in src_bytes.iter().enumerate() {
+            if b == b'\n' {
+                out[idx] = b'\n';
+            }
+        }
+        for &tok in &self.tokens {
+            if !self.is_in_cfg_test(tok.start) {
+                continue;
+            }
+            if matches!(tok.kind, TokKind::StrLit | TokKind::CharLit) {
+                continue;
+            }
+            let start = if tok.kind == TokKind::Ident
+                && src_bytes.get(tok.start..tok.start + 2) == Some(b"r#")
+            {
+                tok.start + 2
+            } else {
+                tok.start
+            };
+            let end = tok.end.min(src_bytes.len());
+            for pos in start..end {
+                if src_bytes[pos] != b'\n' {
+                    out[pos] = src_bytes[pos];
+                }
+            }
+        }
+        String::from_utf8(out).unwrap_or_default()
     }
 
     /// Blanks ONLY the exact byte spans of `#[cfg(test)]` items (replacing non-`\n` bytes with
@@ -631,6 +899,49 @@ impl RustIr {
         String::from_utf8(out).unwrap_or_else(|_| source.to_string())
     }
 
+    /// Extracts all outer (`#[...]`) and inner (`#![...]`) attributes from the parsed token stream.
+    pub fn iter_attributes(&self, source: &str, include_cfg_test: bool) -> Vec<AttrSpan> {
+        let mut out = Vec::new();
+        let n = self.tokens.len();
+        let mut i = 0usize;
+        while i < n {
+            let tok = self.tokens[i];
+            let in_test = self.is_in_cfg_test(tok.start);
+            if !include_cfg_test && in_test {
+                i += 1;
+                continue;
+            }
+            if tok.kind == TokKind::Punct(b'#') {
+                let (is_inner, bracket_idx) =
+                    if self.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::Punct(b'!')) {
+                        (true, i + 2)
+                    } else {
+                        (false, i + 1)
+                    };
+                if self.tokens.get(bracket_idx).map(|t| t.kind) == Some(TokKind::OpenBracket)
+                    && let Some(close) = self.tokens[bracket_idx].pair
+                {
+                    let mut compact = String::new();
+                    for t in &self.tokens[bracket_idx..=close] {
+                        compact.push_str(self.ident_text(*t, source));
+                    }
+                    out.push(AttrSpan {
+                        start_byte: tok.start,
+                        end_byte: self.tokens[close].end,
+                        line: tok.line,
+                        is_inner,
+                        compact,
+                        in_cfg_test: in_test,
+                    });
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
     /// Returns ONLY top-level crate inner attributes (`#![...]`) appearing before the first
     /// non-attribute item token in the file (rejecting nested `mod dummy { #![...] }` spoofing).
     pub fn top_level_inner_attrs(&self, source: &str) -> Vec<(usize, String)> {
@@ -642,10 +953,10 @@ impl RustIr {
                 && self.tokens.get(i + 2).map(|t| t.kind) == Some(TokKind::OpenBracket)
                 && let Some(close) = self.tokens[i + 2].pair
             {
-                let compact: String = source[self.tokens[i + 2].start..self.tokens[close].end]
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
+                let mut compact = String::new();
+                for t in &self.tokens[i + 2..=close] {
+                    compact.push_str(self.ident_text(*t, source));
+                }
                 out.push((self.tokens[i].line, compact));
                 i = close + 1;
                 continue;
@@ -655,8 +966,180 @@ impl RustIr {
         out
     }
 
+    /// Extracts all production `extern crate <name> [as <alias>];` declarations.
+    pub fn extract_prod_extern_crate_aliases(&self, source: &str) -> Vec<ExternCrateEntry> {
+        let mut out = Vec::new();
+        let n = self.tokens.len();
+        let mut i = 0usize;
+        while i + 2 < n {
+            let tok = self.tokens[i];
+            if self.is_in_cfg_test(tok.start) {
+                i += 1;
+                continue;
+            }
+            if tok.kind == TokKind::Ident
+                && &source[tok.start..tok.end] == "extern"
+                && self.tokens[i + 1].kind == TokKind::Ident
+                && &source[self.tokens[i + 1].start..self.tokens[i + 1].end] == "crate"
+                && self.tokens[i + 2].kind == TokKind::Ident
+            {
+                let crate_name = self.ident_text(self.tokens[i + 2], source).to_string();
+                let mut alias = None;
+                if i + 4 < n
+                    && self.tokens[i + 3].kind == TokKind::Ident
+                    && &source[self.tokens[i + 3].start..self.tokens[i + 3].end] == "as"
+                    && self.tokens[i + 4].kind == TokKind::Ident
+                {
+                    alias = Some(self.ident_text(self.tokens[i + 4], source).to_string());
+                }
+                out.push(ExternCrateEntry {
+                    line: tok.line,
+                    crate_name,
+                    alias,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Extracts all production macro invocations `<ident>!` (returning `(1-based line, norm_ident)`).
+    pub fn extract_prod_macro_calls(&self, source: &str) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let n = self.tokens.len();
+        for i in 0..n.saturating_sub(1) {
+            let tok = self.tokens[i];
+            if self.is_in_cfg_test(tok.start) {
+                continue;
+            }
+            if tok.kind == TokKind::Ident && self.tokens[i + 1].kind == TokKind::Punct(b'!') {
+                out.push((tok.line, self.ident_text(tok, source).to_string()));
+            }
+        }
+        out
+    }
+
+    /// Extracts production `struct` and `enum` definitions with attached `derive(...)` traits
+    /// (including `cfg_attr(..., derive(...))`) and normalized body type identifiers (`M3b`).
+    pub fn extract_prod_type_defs(&self, source: &str) -> Vec<TypeDefSpan> {
+        let mut out = Vec::new();
+        let attrs = self.iter_attributes(source, false);
+        let n = self.tokens.len();
+        let mut i = 0usize;
+        while i + 1 < n {
+            let tok = self.tokens[i];
+            if self.is_in_cfg_test(tok.start) {
+                i += 1;
+                continue;
+            }
+            if tok.kind == TokKind::Ident
+                && matches!(&source[tok.start..tok.end], "struct" | "enum")
+                && self.tokens[i + 1].kind == TokKind::Ident
+            {
+                let is_enum = &source[tok.start..tok.end] == "enum";
+                let name = self.ident_text(self.tokens[i + 1], source).to_string();
+                let line = tok.line;
+                let mut is_pub = false;
+                let mut header_start_byte = tok.start;
+                if i >= 1 {
+                    let prev = self.tokens[i - 1];
+                    if prev.kind == TokKind::Ident && &source[prev.start..prev.end] == "pub" {
+                        is_pub = true;
+                        header_start_byte = prev.start;
+                    } else if prev.kind == TokKind::CloseParen
+                        && let Some(open_p) = prev.pair
+                        && open_p >= 1
+                        && self.tokens[open_p - 1].kind == TokKind::Ident
+                        && &source[self.tokens[open_p - 1].start..self.tokens[open_p - 1].end]
+                            == "pub"
+                    {
+                        is_pub = true;
+                        header_start_byte = self.tokens[open_p - 1].start;
+                    }
+                }
+                // Walk backwards across consecutive outer attributes immediately before the item.
+                let mut attr_floor = header_start_byte;
+                let mut derives = Vec::new();
+                for attr in attrs.iter().rev() {
+                    if attr.is_inner || attr.end_byte > attr_floor {
+                        continue;
+                    }
+                    let between = &source[attr.end_byte..attr_floor];
+                    let only_ws_or_comments = between.lines().all(|l| {
+                        let t = l.trim();
+                        t.is_empty() || t.starts_with("//")
+                    });
+                    if !only_ws_or_comments {
+                        break;
+                    }
+                    attr_floor = attr.start_byte;
+                    collect_derives_from_compact_attr(&attr.compact, &mut derives);
+                }
+
+                // Locate body `{ ... }` or `(...)` or `;`.
+                let mut k = i + 2;
+                let mut angle = 0usize;
+                let mut body_open_tok = None;
+                let mut body_close_tok = None;
+                while k < n {
+                    match self.tokens[k].kind {
+                        TokKind::Punct(b'<') => angle += 1,
+                        TokKind::Punct(b'>') => angle = angle.saturating_sub(1),
+                        TokKind::OpenBrace | TokKind::OpenParen if angle == 0 => {
+                            if let Some(close) = self.tokens[k].pair {
+                                body_open_tok = Some(k);
+                                body_close_tok = Some(close);
+                                i = close;
+                            }
+                            break;
+                        }
+                        TokKind::Punct(b';') if angle == 0 => {
+                            i = k;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+
+                let mut body_type_idents = Vec::new();
+                if let (Some(bo), Some(bc)) = (body_open_tok, body_close_tok) {
+                    let mut ti = bo + 1;
+                    while ti < bc {
+                        let bt = self.tokens[ti];
+                        if bt.kind == TokKind::Punct(b'#')
+                            && self.tokens.get(ti + 1).map(|t| t.kind) == Some(TokKind::OpenBracket)
+                            && let Some(ac) = self.tokens[ti + 1].pair
+                        {
+                            ti = ac + 1;
+                            continue;
+                        }
+                        if bt.kind == TokKind::Ident {
+                            body_type_idents
+                                .push((bt.line, self.ident_text(bt, source).to_string()));
+                        }
+                        ti += 1;
+                    }
+                }
+                out.push(TypeDefSpan {
+                    name,
+                    line,
+                    is_enum,
+                    is_pub,
+                    derives,
+                    body_open_tok,
+                    body_close_tok,
+                    body_type_idents,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
     /// Extracts all flattened `use` paths from production (non-`#[cfg(test)]`) code, expanding
     /// arbitrarily nested `{ ... }` import trees and preserving `*` wildcards and `as` aliases.
+    /// Skips Rust 2024 `impl Trait + use<'a>` precise-capture bounds and `r#use` identifiers.
     pub fn extract_prod_use_paths(&self, source: &str) -> Vec<UsePathEntry> {
         let mut out = Vec::new();
         let mut i = 0usize;
@@ -667,13 +1150,26 @@ impl RustIr {
                 continue;
             }
             if tok.kind == TokKind::Ident && &source[tok.start..tok.end] == "use" {
+                let prev_is_path_or_plus = i > 0
+                    && matches!(
+                        self.tokens[i - 1].kind,
+                        TokKind::Punct(b'.') | TokKind::DoubleColon | TokKind::Punct(b'+')
+                    );
+                let next_is_generic_capture = self
+                    .tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokKind::Punct(b'<'));
+                if prev_is_path_or_plus || next_is_generic_capture {
+                    i += 1;
+                    continue;
+                }
                 let mut end = i + 1;
                 while end < self.tokens.len() {
                     match self.tokens[end].kind {
                         TokKind::OpenBrace | TokKind::OpenParen | TokKind::OpenBracket => {
                             end = self.tokens[end].pair.map_or(end + 1, |p| p + 1);
                         }
-                        TokKind::Punct(b';') => break,
+                        TokKind::Punct(b';') | TokKind::CloseBrace => break,
                         _ => end += 1,
                     }
                 }
@@ -704,11 +1200,13 @@ impl RustIr {
         while pos < end {
             match self.tokens[pos].kind {
                 TokKind::Ident => {
-                    let seg = &source[self.tokens[pos].start..self.tokens[pos].end];
+                    let seg = self.ident_text(self.tokens[pos], source);
                     let seg_line = self.tokens[pos].line;
-                    if seg == "as" {
+                    if seg == "as" && &source[self.tokens[pos].start..self.tokens[pos].end] == "as"
+                    {
                         let alias = self.tokens.get(pos + 1).and_then(|t| {
-                            (t.kind == TokKind::Ident).then(|| source[t.start..t.end].to_string())
+                            (t.kind == TokKind::Ident)
+                                .then(|| self.ident_text(*t, source).to_string())
                         });
                         if !prefix.is_empty() {
                             out.push(UsePathEntry {
@@ -790,7 +1288,8 @@ impl RustIr {
         prefix.truncate(saved_len);
     }
 
-    /// Extracts all production `pub [unsafe] extern "C" fn <name>(...) { ... }` spans.
+    /// Extracts all production exported `extern "C"` / `"C-unwind"` function spans (both `pub`
+    /// and `#[no_mangle]` / `#[unsafe(no_mangle)]` items).
     pub fn extract_pub_extern_c_fns(&self, source: &str) -> Vec<ExternCFnSpan> {
         let mut out = Vec::new();
         let n = self.tokens.len();
@@ -802,31 +1301,61 @@ impl RustIr {
                 continue;
             }
             if tok.kind == TokKind::Ident && &source[tok.start..tok.end] == "extern" {
-                let mut is_pub = false;
+                let mut is_exported = false;
                 let mut is_unsafe = false;
+                let mut head_idx = i;
                 if i >= 1
                     && self.tokens[i - 1].kind == TokKind::Ident
-                    && &source[self.tokens[i - 1].start..self.tokens[i - 1].end] == "pub"
-                {
-                    is_pub = true;
-                } else if i >= 2
-                    && self.tokens[i - 1].kind == TokKind::Ident
                     && &source[self.tokens[i - 1].start..self.tokens[i - 1].end] == "unsafe"
-                    && self.tokens[i - 2].kind == TokKind::Ident
-                    && &source[self.tokens[i - 2].start..self.tokens[i - 2].end] == "pub"
                 {
-                    is_pub = true;
                     is_unsafe = true;
+                    head_idx = i - 1;
                 }
-                if is_pub
-                    && i + 3 < n
+                if head_idx >= 1
+                    && self.tokens[head_idx - 1].kind == TokKind::Ident
+                    && &source[self.tokens[head_idx - 1].start..self.tokens[head_idx - 1].end]
+                        == "pub"
+                {
+                    is_exported = true;
+                    head_idx -= 1;
+                }
+                // Also recognize `#[no_mangle]` / `#[unsafe(no_mangle)]` on non-pub `extern "C" fn`.
+                if !is_exported
+                    && head_idx >= 1
+                    && self.tokens[head_idx - 1].kind == TokKind::CloseBracket
+                {
+                    let mut cur = head_idx;
+                    while cur >= 2
+                        && self.tokens[cur - 1].kind == TokKind::CloseBracket
+                        && let Some(open_b) = self.tokens[cur - 1].pair
+                        && open_b >= 1
+                        && self.tokens[open_b - 1].kind == TokKind::Punct(b'#')
+                    {
+                        let mut compact = String::new();
+                        for t in &self.tokens[open_b..cur] {
+                            compact.push_str(self.ident_text(*t, source));
+                        }
+                        if compact.contains("no_mangle") {
+                            is_exported = true;
+                            break;
+                        }
+                        cur = open_b - 1;
+                    }
+                }
+                let abi_is_c = i + 1 < n
                     && self.tokens[i + 1].kind == TokKind::StrLit
-                    && &source[self.tokens[i + 1].start..self.tokens[i + 1].end] == "\"C\""
+                    && matches!(
+                        &source[self.tokens[i + 1].start..self.tokens[i + 1].end],
+                        "\"C\"" | "\"C-unwind\""
+                    );
+                if is_exported
+                    && abi_is_c
+                    && i + 3 < n
                     && self.tokens[i + 2].kind == TokKind::Ident
                     && &source[self.tokens[i + 2].start..self.tokens[i + 2].end] == "fn"
                     && self.tokens[i + 3].kind == TokKind::Ident
                 {
-                    let name = source[self.tokens[i + 3].start..self.tokens[i + 3].end].to_string();
+                    let name = self.ident_text(self.tokens[i + 3], source).to_string();
                     let mut k = i + 4;
                     while k < n {
                         match self.tokens[k].kind {
@@ -947,44 +1476,113 @@ impl RustIr {
         hits
     }
 
-    /// Scans doc comments (`///` and `//!`) in `source` for bare ```` ```compile_fail ```` code
-    /// fences lacking an explicit compiler error code (e.g. `,E0277`). Returns 1-based line
-    /// numbers of offending fence openings.
-    pub fn find_bare_compile_fail_doctests(source: &str) -> Vec<usize> {
+    /// Scans doc comments (`///`, `//!`, `/** ... */`, and `/*! ... */`) in `source` for:
+    /// 1. Bare `compile_fail` doctests lacking an explicit rustc error code (`E\d{4}`), and
+    /// 2. Disallowed `ignore` or `no_run` doctest fences (3+ backticks or `~~~`).
+    ///
+    /// Returns `(1-based line number, reason_tag)` pairs.
+    pub fn find_disallowed_doctests(source: &str) -> Vec<(usize, &'static str)> {
         let mut hits = Vec::new();
-        let mut in_fence = false;
+        let mut in_fence: Option<(u8, usize)> = None;
+        let mut block_doc_depth = 0usize;
+
         for (idx, raw_line) in source.lines().enumerate() {
             let trimmed = raw_line.trim_start();
-            let doc_body = if let Some(rest) = trimmed.strip_prefix("///") {
+            let doc_body_owned: String;
+            let doc_body: &str = if block_doc_depth > 0 {
+                let mut body = trimmed;
+                if let Some(end_pos) = body.find("*/") {
+                    body = &body[..end_pos];
+                    block_doc_depth = block_doc_depth.saturating_sub(1);
+                }
+                body.trim_start_matches('*').trim_start()
+            } else if let Some(rest) = trimmed.strip_prefix("///") {
+                if rest.starts_with('/') {
+                    in_fence = None;
+                    continue;
+                }
                 rest.trim_start()
             } else if let Some(rest) = trimmed.strip_prefix("//!") {
                 rest.trim_start()
+            } else if let Some(rest) = trimmed
+                .strip_prefix("/**")
+                .filter(|r| !r.starts_with('*') && !r.starts_with('/'))
+                .or_else(|| trimmed.strip_prefix("/*!"))
+            {
+                if let Some(end_pos) = rest.find("*/") {
+                    doc_body_owned = rest[..end_pos].trim().to_string();
+                } else {
+                    block_doc_depth = 1;
+                    doc_body_owned = rest.trim().to_string();
+                }
+                doc_body_owned.as_str()
             } else {
-                in_fence = false;
+                in_fence = None;
                 continue;
             };
-            if let Some(after_ticks) = doc_body.strip_prefix("```") {
-                if in_fence {
-                    in_fence = false;
-                } else {
-                    in_fence = true;
-                    let info = after_ticks.trim();
-                    let tags: Vec<&str> = info
-                        .split([',', ' ', '\t'])
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let has_compile_fail = tags.contains(&"compile_fail");
-                    let has_error_code = tags.iter().any(|t| {
-                        t.starts_with('E')
-                            && t.len() == 5
-                            && t[1..].bytes().all(|b| b.is_ascii_digit())
-                    });
-                    if has_compile_fail && !has_error_code {
-                        hits.push(idx + 1);
+
+            let fence_char = doc_body.as_bytes().first().copied();
+            if let Some(fc @ (b'`' | b'~')) = fence_char {
+                let run_len = doc_body.bytes().take_while(|&b| b == fc).count();
+                if run_len >= 3 {
+                    let after = doc_body[run_len..].trim();
+                    if let Some((open_ch, open_len)) = in_fence {
+                        if fc == open_ch && run_len >= open_len && after.is_empty() {
+                            in_fence = None;
+                        }
+                    } else {
+                        in_fence = Some((fc, run_len));
+                        let tags: Vec<&str> = after
+                            .split([',', ' ', '\t'])
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let has_compile_fail = tags.contains(&"compile_fail");
+                        let has_error_code = tags.iter().any(|t| {
+                            t.starts_with('E')
+                                && t.len() == 5
+                                && t[1..].bytes().all(|b| b.is_ascii_digit())
+                        });
+                        if has_compile_fail && !has_error_code {
+                            hits.push((idx + 1, "bare_compile_fail"));
+                        }
+                        if tags.contains(&"ignore") {
+                            hits.push((idx + 1, "ignore"));
+                        }
+                        if tags.contains(&"no_run") {
+                            hits.push((idx + 1, "no_run"));
+                        }
                     }
                 }
             }
         }
         hits
+    }
+}
+
+fn collect_derives_from_compact_attr(compact: &str, out: &mut Vec<String>) {
+    let mut pos = 0usize;
+    while let Some(rel) = compact[pos..].find("derive(") {
+        let start = pos + rel + "derive(".len();
+        let bytes = compact.as_bytes();
+        let mut depth = 1usize;
+        let mut k = start;
+        while k < bytes.len() && depth > 0 {
+            match bytes[k] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            k += 1;
+        }
+        if depth == 0 {
+            let inner = &compact[start..k - 1];
+            for item in inner.split(',') {
+                let short = item.rsplit("::").next().unwrap_or(item).trim();
+                if !short.is_empty() && !out.iter().any(|d| d == short) {
+                    out.push(short.to_string());
+                }
+            }
+        }
+        pos = k;
     }
 }

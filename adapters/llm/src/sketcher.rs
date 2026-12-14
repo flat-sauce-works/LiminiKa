@@ -31,6 +31,10 @@ pub const STRATUM_NON_ASCII: u8 = 1;
 const MAX_ASCII_TOKEN_CHARS: usize = 64;
 const MAX_SCRIPT_RUN_CHARS: usize = 16;
 
+/// Hard upper bound on distinct features retained by [`StreamSketcher`] (`8,192`) to prevent
+/// unbounded memory growth on adversarial or multi-megabyte token streams.
+pub const MAX_SKETCH_FEATURES: usize = 8_192;
+
 const WEIGHT_EXACT_SYMBOL: f32 = 3.5;
 const WEIGHT_NON_ASCII_RUN: f32 = 2.4;
 const WEIGHT_ASCII_WORD: f32 = 2.0;
@@ -221,6 +225,7 @@ fn splitmix64(mut x: u64) -> u64 {
 #[derive(Debug, Clone)]
 pub struct StreamSketcher {
     features: BTreeMap<u64, SketchFeature>,
+    sig_acc: [f64; 32],
     ascii_buf: String,
     non_ascii_prev: [Option<char>; 2],
     script_run_kind: NonAsciiScript,
@@ -242,6 +247,7 @@ impl StreamSketcher {
     pub fn new() -> Self {
         Self {
             features: BTreeMap::new(),
+            sig_acc: [0.0_f64; 32],
             ascii_buf: String::new(),
             non_ascii_prev: [None, None],
             script_run_kind: NonAsciiScript::None,
@@ -257,6 +263,17 @@ impl StreamSketcher {
         for ch in chunk.chars() {
             self.push_char(ch);
         }
+    }
+
+    /// Returns the live 32-bit locality signature over all flushed features in $O(1)$ time with
+    /// zero cloning or heap allocation (eliminating per-token $O(T^2)$ `BTreeMap` copies).
+    #[inline]
+    #[must_use]
+    pub fn current_locality_sig(&self) -> u32 {
+        if self.features.is_empty() {
+            return 0;
+        }
+        finalize_sig_acc(&self.sig_acc)
     }
 
     /// Finalizes all pending boundary buffers and returns the deterministic [`TextSketch`].
@@ -434,15 +451,47 @@ impl StreamSketcher {
 
     fn record_feature(&mut self, kind: FeatureKind, bytes: &[u8], count_atom: bool) {
         let key = fnv1a_feature(kind.tag(), bytes);
+        let is_new = !self.features.contains_key(&key);
+        if is_new && self.features.len() >= MAX_SKETCH_FEATURES {
+            return;
+        }
         let entry = self
             .features
             .entry(key)
             .or_insert(SketchFeature { kind, tf: 0.0 });
+        let prev_w = if entry.tf > 0.0 {
+            f64::from(entry.kind.base_weight()) * (1.0 + f64::from(entry.tf).ln())
+        } else {
+            0.0
+        };
         if entry.tf == 0.0 && count_atom && kind.is_primary_atom() {
             self.primary_atoms = self.primary_atoms.saturating_add(1);
         }
         entry.tf += 1.0;
+        let next_w = f64::from(entry.kind.base_weight()) * (1.0 + f64::from(entry.tf).ln());
+        let delta_w = next_w - prev_w;
+        if delta_w.is_finite() {
+            let mask = splitmix64(key);
+            for (bit, slot) in self.sig_acc.iter_mut().enumerate() {
+                if ((mask >> bit) & 1) == 1 {
+                    *slot += delta_w;
+                } else {
+                    *slot -= delta_w;
+                }
+            }
+        }
     }
+}
+
+#[inline]
+fn finalize_sig_acc(acc: &[f64; 32]) -> u32 {
+    let mut sig = 0u32;
+    for (bit, &v) in acc.iter().enumerate() {
+        if v >= 0.0 {
+            sig |= 1u32 << bit;
+        }
+    }
+    if sig == 0 { 1 } else { sig }
 }
 
 #[inline]
@@ -466,13 +515,7 @@ fn compute_locality_sig(features: &BTreeMap<u64, SketchFeature>) -> u32 {
             }
         }
     }
-    let mut sig = 0u32;
-    for (bit, &v) in acc.iter().enumerate() {
-        if v >= 0.0 {
-            sig |= 1u32 << bit;
-        }
-    }
-    if sig == 0 { 1 } else { sig }
+    finalize_sig_acc(&acc)
 }
 
 /// Functional role of a public anchor registered inside [`CalibratedSketchIndex`].

@@ -14,10 +14,11 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{EXCISION_MAP_REL_PATH, EXCISIONS, ExcisionRecord};
+#[cfg(test)]
+use crate::scanner::strip_comments_and_literals_preserve_tests;
 use crate::scanner::{
     RepoTree, contains_ascii_word_or_token, iter_idents, line_number_at, read_ident, skip_ws,
-    strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
-    strip_literals_preserve_lines,
+    strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 /// Paths inherently self-referential or frozen that are exempt from tombstone scanning.
@@ -100,31 +101,49 @@ pub fn scan_ident_tombstones_in_code(
 }
 
 /// Extracts Rust `///`/`//!` doc comments, `//` line comments (excluding standard 2-line path and
-/// SPDX headers), and `fn <name>` test function identifiers from raw Rust source, returning
-/// `(1-based lineno, line_text)` pairs for Layer C scanning.
-fn extract_rust_doc_and_test_fn_lines(raw_rs: &str) -> Vec<(usize, String)> {
+/// SPDX headers), `/* ... */` block comments, and `fn <name>` test function identifiers from raw
+/// Rust source, returning `(1-based lineno, line_text)` pairs for Layer C scanning.
+fn extract_rust_doc_and_test_fn_lines(raw_rs: &str, code_stripped: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
+    let mut in_block = false;
     for (idx, raw_line) in raw_rs.lines().enumerate() {
+        let lineno = idx + 1;
         let trimmed = raw_line.trim_start();
+        if in_block {
+            if let Some(end) = raw_line.find("*/") {
+                out.push((lineno, raw_line[..end].to_string()));
+                in_block = false;
+            } else {
+                out.push((lineno, raw_line.to_string()));
+            }
+            continue;
+        }
         if trimmed.starts_with("//") {
             if idx < 2 && (trimmed.starts_with("// name:") || trimmed.starts_with("// SPDX-")) {
                 continue;
             }
-            out.push((idx + 1, trimmed.to_string()));
+            out.push((lineno, trimmed.to_string()));
+        } else if let Some(bs) = raw_line.find("/*") {
+            let rest = &raw_line[bs + 2..];
+            if let Some(end) = rest.find("*/") {
+                out.push((lineno, rest[..end].to_string()));
+            } else {
+                out.push((lineno, rest.to_string()));
+                in_block = true;
+            }
         }
     }
-    let code = strip_comments_and_literals_preserve_tests(raw_rs);
-    let bytes = code.as_bytes();
+    let bytes = code_stripped.as_bytes();
     let n = bytes.len();
     let mut pos = 0usize;
     while pos < n {
-        if let Some((ident, next)) = read_ident(&code, pos) {
+        if let Some((ident, next)) = read_ident(code_stripped, pos) {
             if ident == "fn" {
                 let name_pos = skip_ws(bytes, next);
-                if let Some((fn_name, after_name)) = read_ident(&code, name_pos) {
+                if let Some((fn_name, after_name)) = read_ident(code_stripped, name_pos) {
                     let p = skip_ws(bytes, after_name);
                     if p < n && (bytes[p] == b'(' || bytes[p] == b'<') {
-                        out.push((line_number_at(&code, pos), format!("fn {fn_name}")));
+                        out.push((line_number_at(code_stripped, pos), format!("fn {fn_name}")));
                     }
                     pos = after_name;
                     continue;
@@ -288,26 +307,36 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         if !(is_active_rs || is_c_surface || is_lmnk_example || is_public_md) {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
-            continue;
-        };
-
         if is_active_rs {
+            let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
+                continue;
+            };
+            let code = parsed
+                .ir
+                .render_code_preserve_lines(&parsed.source, true, false, true);
             if !rel.starts_with("xtask/") {
-                let code = strip_comments_and_literals_preserve_tests(&raw);
                 violations.extend(scan_ident_tombstones_in_code(EXCISIONS, &code, rel));
             }
-            let doc_lines = extract_rust_doc_and_test_fn_lines(&raw);
+            let doc_lines = extract_rust_doc_and_test_fn_lines(&parsed.source, &code);
             violations.extend(scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, rel));
         } else if is_c_surface {
+            let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
+                continue;
+            };
             let code = strip_literals_preserve_lines(&strip_comments_preserve_lines(&raw));
             violations.extend(scan_ident_tombstones_in_code(EXCISIONS, &code, rel));
             let comment_lines = extract_c_comment_lines(&raw);
             violations.extend(scan_doc_tombstones_in_lines(EXCISIONS, &comment_lines, rel));
         } else if is_lmnk_example {
+            let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
+                continue;
+            };
             let code = strip_literals_preserve_lines(&strip_comments_preserve_lines(&raw));
             violations.extend(scan_ident_tombstones_in_code(EXCISIONS, &code, rel));
         } else if is_public_md {
+            let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
+                continue;
+            };
             let md_lines: Vec<(usize, String)> = raw
                 .lines()
                 .enumerate()
@@ -434,11 +463,26 @@ mod tests {
             "#[test]\nfn empty_",
             "ensemble_case() {}\n",
         );
-        let doc_lines = extract_rust_doc_and_test_fn_lines(bad_rust);
+        let doc_lines = extract_rust_doc_and_test_fn_lines(
+            bad_rust,
+            &strip_comments_and_literals_preserve_tests(bad_rust),
+        );
         let doc_hits = scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "crates/demo/src/a.rs");
         assert!(doc_hits.iter().any(|h| h.contains("EXC-12")));
         assert!(doc_hits.iter().any(|h| h.contains("EXC-11")));
         assert!(doc_hits.iter().any(|h| h.contains("EXC-10")));
+
+        // Rust `/* ... */` block comments are also scanned by Layer C.
+        let bad_rust_block = concat!("/* legacy ", "0x0000", "0700 comment */\npub fn x() {}\n");
+        let block_lines = extract_rust_doc_and_test_fn_lines(
+            bad_rust_block,
+            &strip_comments_and_literals_preserve_tests(bad_rust_block),
+        );
+        assert!(
+            scan_doc_tombstones_in_lines(EXCISIONS, &block_lines, "crates/demo/src/b.rs")
+                .iter()
+                .any(|h| h.contains("EXC-12"))
+        );
 
         let bad_c = concat!("/* Legacy ", "0x0000", "0700 header */\n");
         let c_lines = extract_c_comment_lines(bad_c);
@@ -458,13 +502,19 @@ mod tests {
         // Identifier doc tombstones require identifier boundaries on both sides (so
         // `resolve_junctions` does not false-match `resolve_junctions_in_step`).
         let safe_super = "/// Delegates internally via `resolve_junctions_in_step`.\n";
-        let safe_lines = extract_rust_doc_and_test_fn_lines(safe_super);
+        let safe_lines = extract_rust_doc_and_test_fn_lines(
+            safe_super,
+            &strip_comments_and_literals_preserve_tests(safe_super),
+        );
         assert!(
             scan_doc_tombstones_in_lines(EXCISIONS, &safe_lines, "crates/kernel/src/demo.rs")
                 .is_empty()
         );
         let exact_obsolete = concat!("/// Calls `resolve_", "junctions` directly.\n");
-        let exact_lines = extract_rust_doc_and_test_fn_lines(exact_obsolete);
+        let exact_lines = extract_rust_doc_and_test_fn_lines(
+            exact_obsolete,
+            &strip_comments_and_literals_preserve_tests(exact_obsolete),
+        );
         assert!(
             scan_doc_tombstones_in_lines(EXCISIONS, &exact_lines, "crates/kernel/src/demo.rs")
                 .iter()

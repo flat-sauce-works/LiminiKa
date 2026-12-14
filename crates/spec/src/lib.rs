@@ -462,4 +462,51 @@ space root {
         let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical");
         assert_eq!(reparsed.render_canonical(), rendered);
     }
+
+    #[test]
+    fn rejects_bom_bidi_zero_width_duplicate_scalar_keys_nested_parent_and_roundtrips_escapes() {
+        // 1. UTF-8 BOM, NUL, C1 control, BiDi overrides, and zero-width characters are rejected
+        //    everywhere (including inside comments and string literals).
+        for bad in [
+            "\u{FEFF}space root { role = anchor }\n",
+            "space root { // \u{202E}hidden\n role = anchor }\n",
+            "space root { // \u{200B}zw\n role = anchor }\n",
+            "space root { state = \"a\u{2066}b.lmnkl\" }\n",
+            "space root { // \u{0085}c1\n role = anchor }\n",
+            "space root { state = \"a\0b.lmnkl\" }\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad).unwrap_err().kind,
+                SpecErrorKind::LexError,
+                "expected LexError for {bad:?}"
+            );
+        }
+
+        // 2. Duplicate scalar keys inside space/port/lane and explicit parent inside nested space.
+        for dup in [
+            "space r { local_only = false\n local_only = true }\n",
+            "space r { kind = temporal\n kind = timeless }\n",
+            "space r { allow_bypass = true\n allow_bypass = false }\n",
+            "space r { port p0 { slot = 0\n slot = 1 } }\n",
+            "space r { port p0 { role = anchor }\n lane l { ports = p0\n bypass_ok = true\n bypass_ok = false } }\n",
+            "space r {\n space c { parent = r }\n}\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(dup).unwrap_err().kind,
+                SpecErrorKind::SyntaxError,
+                "expected SyntaxError for {dup:?}"
+            );
+        }
+
+        // 3. String escapes in raw parsing + render_canonical round-trip equivalence.
+        let escaped_raw = "space r { state = \"dir/\\\"quoted\\\"\\\\x\\t1.lmnkl\" }\n";
+        let doc = parse_lmnk_raw(escaped_raw).expect("parse escaped string");
+        assert_eq!(
+            doc.spaces[0].state_path.as_deref(),
+            Some("dir/\"quoted\"\\x\t1.lmnkl")
+        );
+        let rendered = doc.render_canonical();
+        let reparsed = parse_lmnk_raw(&rendered).expect("reparse escaped canonical");
+        assert_eq!(reparsed.spaces[0].state_path, doc.spaces[0].state_path);
+    }
 }

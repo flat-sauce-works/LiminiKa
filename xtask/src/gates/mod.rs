@@ -69,19 +69,19 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
     violations.extend(check_envelope_axioms(repo_root, &tree));
     violations.extend(check_workspace_passports(repo_root));
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
-    violations.extend(check_dependency_dag(repo_root));
-    violations.extend(check_zero_fs_crates(repo_root));
-    violations.extend(check_boundary_role_topology(repo_root));
-    violations.extend(check_default_deny_capability_matrix(repo_root));
-    violations.extend(check_relative_topology_laws(repo_root));
-    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
-    violations.extend(check_active_sources(repo_root));
+    violations.extend(check_dependency_dag(repo_root, &tree));
+    violations.extend(check_zero_fs_crates(repo_root, &tree));
+    violations.extend(check_boundary_role_topology(repo_root, &tree));
+    violations.extend(check_default_deny_capability_matrix(repo_root, &tree));
+    violations.extend(check_relative_topology_laws(repo_root, &tree));
+    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root, &tree));
+    violations.extend(check_active_sources(repo_root, &tree));
     violations.extend(run_verification_envelope_checks(repo_root, &tree));
     violations.extend(check_frozen_archive_integrity(repo_root));
-    violations.extend(check_unsafe_constitution(repo_root));
-    violations.extend(check_confinement_constitution(repo_root));
-    violations.extend(check_isolated_crate_hygiene(repo_root));
-    violations.extend(check_long_term_corrosion(repo_root));
+    violations.extend(check_unsafe_constitution(repo_root, &tree));
+    violations.extend(check_confinement_constitution(repo_root, &tree));
+    violations.extend(check_isolated_crate_hygiene(repo_root, &tree));
+    violations.extend(check_long_term_corrosion(repo_root, &tree));
     violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));
     violations.extend(check_workspace_metadata_and_ci_parity(repo_root));
     violations.extend(check_c_header_constant_parity(repo_root));
@@ -751,16 +751,12 @@ liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
             "expected std::net air-gap violation in non-transport bridge file, got: {parser_hits:?}"
         );
 
-        // 3. Interpretation crate adapters/llm non-slot_cache file injecting `use std::fs;` MUST FAIL.
+        // 3. Interpretation crate adapters/llm has 0 allowed std::fs files; injecting `use std::fs;` MUST FAIL.
         let llm_spec = WORKSPACE_CRATES
             .iter()
             .find(|c| c.dir == "adapters/llm")
             .expect("adapters/llm spec");
-        assert!(
-            llm_spec
-                .allowed_std_fs_src_files
-                .contains(&"adapters/llm/src/runtime_bridge/slot_cache.rs")
-        );
+        assert!(llm_spec.allowed_std_fs_src_files.is_empty());
         assert!(
             !llm_spec
                 .allowed_std_fs_src_files

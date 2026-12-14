@@ -14,7 +14,7 @@
 //! - `init <out.lmnk> [--force]`
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -22,9 +22,10 @@ use liminika_host::{EXT_BLUEPRINT, EXT_PACKAGE, PathGuardError, TopologyAtlas};
 use liminika_spec::{LMNK_SPEC_MAX_INPUT_BYTES, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
-    SigningKeyPair, SpecCompileError, VerifyingPublicKey, compile_spec_to_blueprint,
-    default_host_bounds, default_host_residual, digest_to_hex, pack_lmnk_to_lmnkp,
-    validate_local_output_path, verify_lmnkp, write_lmnkp_file_atomic,
+    LocalFileIoError, SigningKeyPair, SpecCompileError, VerifyingPublicKey,
+    compile_spec_to_blueprint, default_host_bounds, default_host_residual, digest_to_hex,
+    pack_lmnk_to_lmnkp, same_existing_file_identity, validate_local_output_path, verify_lmnkp,
+    write_atomic_local_file, write_lmnkp_file_atomic,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
@@ -979,21 +980,6 @@ fn normalize_identity_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-#[cfg(unix)]
-fn same_existing_file_identity(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
-        _ => false,
-    }
-}
-
-#[cfg(not(unix))]
-fn same_existing_file_identity(_a: &Path, _b: &Path) -> bool {
-    false
-}
-
 fn ensure_distinct_output_paths(secret_out: &Path, public_out: &Path) -> Result<(), CliError> {
     if secret_out == public_out || same_existing_file_identity(secret_out, public_out) {
         return Err(CliError::Usage(
@@ -1041,12 +1027,6 @@ fn cmd_init<W: Write>(output: &Path, force: bool, out: &mut W) -> Result<(), Cli
             "`init` output path must use `.{EXT_BLUEPRINT}` extension"
         )));
     }
-    if output.exists() && !force {
-        return Err(CliError::Io(format!(
-            "refusing to overwrite existing '{}' (pass `--force` to replace)",
-            output.display()
-        )));
-    }
     let label = blueprint_rel_label(output);
     let stem = output
         .file_stem()
@@ -1055,30 +1035,16 @@ fn cmd_init<W: Write>(output: &Path, force: bool, out: &mut W) -> Result<(), Cli
     let content = render_starter_blueprint(&label, stem);
     let parsed = parse_and_validate_lmnk(&content).map_err(SpecCompileError::from)?;
 
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            CliError::Io(format!(
-                "cannot create directory '{}': {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    let mut file = if force {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(output)
-    } else {
-        OpenOptions::new().write(true).create_new(true).open(output)
-    }
-    .map_err(|e| CliError::Io(format!("cannot create '{}': {e}", output.display())))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| CliError::Io(format!("cannot write '{}': {e}", output.display())))?;
-    file.sync_all()
-        .map_err(|e| CliError::Io(format!("cannot flush '{}': {e}", output.display())))?;
+    write_atomic_local_file(output, content.as_bytes(), force).map_err(|e| match e {
+        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
+        LocalFileIoError::AlreadyExists => CliError::Io(format!(
+            "refusing to overwrite existing '{}' (pass `--force` to replace)",
+            output.display()
+        )),
+        LocalFileIoError::LimitExceeded | LocalFileIoError::Io { .. } => {
+            CliError::Io(format!("cannot write '{}': {e}", output.display()))
+        }
+    })?;
 
     write_line(
         out,
@@ -1287,9 +1253,27 @@ mod tests {
             Err(CliError::Integrity(_))
         ));
 
-        let sim_err = CliError::SimulationFailed("counterexample found".to_string());
+        // Genuine CliError::SimulationFailed via execute_command on a valid `.lmnk` exceeding
+        // MAX_SIMULATION_SPACES (256).
+        let oversize_lmnk = tmp.join("oversize_sim.lmnk");
+        let mut oversize_src = String::new();
+        for i in 0..=crate::simulate::MAX_SIMULATION_SPACES {
+            oversize_src.push_str(&format!("space s{i} {{ role = anchor }}\n"));
+        }
+        fs::write(&oversize_lmnk, oversize_src).expect("write oversize sim lmnk");
+        let sim_err = execute_command(
+            &CliCommand::Verify {
+                input: oversize_lmnk,
+                pubkey: None,
+                simulate: true,
+                steps: DEFAULT_SIMULATION_STEPS,
+                json: false,
+            },
+            &mut out,
+        )
+        .expect_err("oversize blueprint must trigger genuine CliError::SimulationFailed");
         assert!(matches!(sim_err, CliError::SimulationFailed(_)));
-        assert!(sim_err.to_string().contains("counterexample"));
+        assert!(sim_err.to_string().contains("simulation"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

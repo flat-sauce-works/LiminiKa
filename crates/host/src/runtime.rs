@@ -63,7 +63,7 @@ use crate::overlay::{
 };
 use crate::pager::{
     DEFAULT_LRU_CAPACITY, ExecutorSlotHook, MIN_SIG_BAND_MATCHES, PageManager, PagerError,
-    ResidencyTrace, UnfoldedChildOutcome, count_matching_bands,
+    ResidencyTrace, SpaceRollbackRestore, UnfoldedChildOutcome, count_matching_bands,
 };
 use crate::state_store::{
     DormantSpaceState, HOST_PENDING_CAP, HOST_TRACE_CAP, MAX_ABSENCE_TICKS, SpaceStateStore,
@@ -351,7 +351,15 @@ impl DomainRuntime {
         req: DomainStepRequest<'_>,
         hook: Option<&mut dyn ExecutorSlotHook>,
     ) -> Result<DomainStepOutcome, DomainRuntimeError> {
-        if self.pager.atlas().node(req.focus_id).is_none() {
+        // Phase 0 read-only pre-validation before any clock, observer, or residency mutation.
+        if self.pager.atlas().node(req.focus_id).is_none()
+            || self.pager.cold_spec(req.focus_id).is_none()
+            || self
+                .pager
+                .atlas()
+                .validated_topology_owned(req.focus_id)
+                .is_none()
+        {
             return Err(DomainRuntimeError::Pager(PagerError::UnknownSpace(
                 req.focus_id,
             )));
@@ -371,20 +379,31 @@ impl DomainRuntime {
             turn_input_confidential,
             pending_parent_epochs: Vec::new(),
             protected_spaces: Vec::new(),
+            uncommitted_spaces: Vec::new(),
+            newly_loaded_spaces: Vec::new(),
             unfolded: Vec::new(),
             dormant_skipped: 0,
             trace: ResidencyTrace::default(),
             pending_telemetry: Vec::new(),
             rollback_log: Vec::new(),
+            hydrated_headers: Vec::new(),
+            hydrated_pulses: Vec::new(),
             hook,
         };
 
-        let focus_exec = match self.step_space_recursive(req.focus_id, 0, &mut ctx) {
+        let step_result = self
+            .step_space_recursive(req.focus_id, 0, &mut ctx)
+            .and_then(|exec| {
+                self.pager
+                    .flush_deferred_evictions(&ctx.trace.deferred_uncommitted_flushes)?;
+                Ok(exec)
+            });
+
+        let focus_exec = match step_result {
             Ok(exec) => exec,
             Err(err) => {
-                // Roll back all partially executed child/sibling mutations so a failed turn never
-                // leaves speculative future `last_seen_parent_epoch`, `last_active_macro_epochs`,
-                // resident state, or live telemetry diverged from an unadvanced parent/macro clock.
+                // Roll back all partially executed child/sibling mutations AND speculative epoch/
+                // pulse hydrations so a failed turn leaves zero persistent or in-memory drift.
                 self.physical_clock = prev_clock;
                 for snap in ctx.rollback_log.into_iter().rev() {
                     self.observer_index.restore_exact(
@@ -393,12 +412,32 @@ impl DomainRuntime {
                         snap.prev_macro_epoch,
                     );
                     self.pager.rollback_space_execution(
-                        snap.space_id,
-                        snap.prev_state,
-                        snap.prev_pulse,
-                        snap.prev_step_count,
-                        snap.prev_dirty,
+                        SpaceRollbackRestore {
+                            id: snap.space_id,
+                            prev_state: snap.prev_state,
+                            prev_pulse: snap.prev_pulse,
+                            prev_step_count: snap.prev_step_count,
+                            prev_dirty: snap.prev_dirty,
+                            was_resident_before_turn: snap.was_resident_before_turn,
+                        },
+                        &ctx.newly_loaded_spaces,
                     );
+                }
+                for (space_id, prev_pulse, prev_step_count, prev_dirty) in
+                    ctx.hydrated_pulses.into_iter().rev()
+                {
+                    self.pager.dynamic_mut().restore_entry(
+                        space_id,
+                        prev_pulse,
+                        prev_step_count,
+                        prev_dirty,
+                    );
+                }
+                for (space_id, prev_header, prev_macro_epoch) in
+                    ctx.hydrated_headers.into_iter().rev()
+                {
+                    self.observer_index
+                        .restore_exact(space_id, prev_header, prev_macro_epoch);
                 }
                 return Err(err);
             }
@@ -913,16 +952,24 @@ impl DomainRuntime {
             age_epochs: AgeEpochs::ZERO,
             reserved: 0,
         };
-        let step_res = self.step_ephemeral_overlay(handle, &input, telemetry);
-        let del_res = self.delete_ephemeral_overlay_state(handle);
-        step_res?;
-        del_res?;
-        Ok(!self.has_ephemeral_overlay_residue())
+        match self.step_ephemeral_overlay(handle, &input, telemetry) {
+            Ok(outcome) => {
+                if !outcome.expired {
+                    self.delete_ephemeral_overlay_state(handle)?;
+                }
+                Ok(!self.has_ephemeral_overlay_residue())
+            }
+            Err(err) => {
+                let _ = self.delete_ephemeral_overlay_state(handle);
+                Err(err)
+            }
+        }
     }
 
     fn resolve_temporal_local_epoch(
         &mut self,
         id: SpaceId,
+        ctx: &mut DomainStepCtx<'_, '_>,
     ) -> Result<LogicalEpoch, DomainRuntimeError> {
         let cur = self.observer_index.local_epoch(id);
         if cur != LogicalEpoch::ZERO {
@@ -931,6 +978,9 @@ impl DomainRuntime {
         if let Some(res) = self.pager.resident_state(id) {
             let meta = res.meta;
             if meta.logical_epoch_id != LogicalEpoch::ZERO {
+                let prev_hdr = self.observer_index.header(id).copied().unwrap_or_default();
+                let prev_macro = self.observer_index.last_active_macro_epoch(id);
+                ctx.hydrated_headers.push((id, prev_hdr, prev_macro));
                 let _ = self.observer_index.restore_epoch_header(
                     id,
                     meta.logical_epoch_id,
@@ -942,6 +992,9 @@ impl DomainRuntime {
         }
         if let Some(persisted) = self.pager.peek_persisted_state(id)? {
             let meta = persisted.meta;
+            let prev_hdr = self.observer_index.header(id).copied().unwrap_or_default();
+            let prev_macro = self.observer_index.last_active_macro_epoch(id);
+            ctx.hydrated_headers.push((id, prev_hdr, prev_macro));
             let _ = self.observer_index.restore_epoch_header(
                 id,
                 meta.logical_epoch_id,
@@ -949,6 +1002,16 @@ impl DomainRuntime {
                 meta.phase_window_bits,
             );
             if meta.last_pulse.epoch_id != LogicalEpoch::ZERO {
+                let prev_pulse = self
+                    .pager
+                    .dynamic()
+                    .pulse(id)
+                    .copied()
+                    .unwrap_or_else(BoundaryPulse::zeroed);
+                let prev_step = self.pager.dynamic().step_count(id);
+                let prev_dirty = self.pager.dynamic().is_dirty(id);
+                ctx.hydrated_pulses
+                    .push((id, prev_pulse, prev_step, prev_dirty));
                 self.pager
                     .dynamic_mut()
                     .seed_dormant_pulse(id, meta.last_pulse);
@@ -1018,13 +1081,14 @@ impl DomainRuntime {
         // eviction while unfolding resonant children so children synchronize to the parent's current
         // turn rather than lagging 1 turn behind.
         let pushed_parent_epoch = if self_is_temporal && !resonant_candidates.is_empty() {
-            let cur_parent_ep = self.resolve_temporal_local_epoch(space_id)?;
+            let cur_parent_ep = self.resolve_temporal_local_epoch(space_id, ctx)?;
             ctx.pending_parent_epochs
                 .push((space_id, cur_parent_ep.next()));
             true
         } else {
             false
         };
+        let protected_mark = ctx.protected_spaces.len();
         ctx.protected_spaces.push(space_id);
 
         let unfold_res: Result<(), DomainRuntimeError> = (|| {
@@ -1036,6 +1100,9 @@ impl DomainRuntime {
                 let next_depth = depth.saturating_add(1);
                 let insert_pos = ctx.unfolded.len();
                 let child_exec = self.step_space_recursive(child_id, next_depth, ctx)?;
+                // Protect completed intra-turn siblings from premature mid-turn LRU eviction
+                // while subsequent siblings and this parent finish executing.
+                ctx.protected_spaces.push(child_id);
                 unfolded_count += 1;
 
                 let child_pulse = child_exec.decision.pulse;
@@ -1073,7 +1140,7 @@ impl DomainRuntime {
             Ok(())
         })();
 
-        let _ = ctx.protected_spaces.pop();
+        ctx.protected_spaces.truncate(protected_mark);
         if pushed_parent_epoch {
             let _ = ctx.pending_parent_epochs.pop();
         }
@@ -1090,15 +1157,39 @@ impl DomainRuntime {
         macro_spread_q7: u8,
         ctx: &mut DomainStepCtx<'_, '_>,
     ) -> Result<SingleSpaceExec, DomainRuntimeError> {
-        let (res_idx, loaded_from_store) = self.pager.ensure_resident_raw(
-            id,
-            ctx.now_unix_sec,
-            &ctx.protected_spaces,
-            ctx.hook.as_deref_mut(),
-            &mut ctx.trace,
-        )?;
+        let prev_pulse_pre_load = self
+            .pager
+            .dynamic()
+            .pulse(id)
+            .copied()
+            .unwrap_or_else(BoundaryPulse::zeroed);
+        let prev_step_pre_load = self.pager.dynamic().step_count(id);
+        let prev_dirty_pre_load = self.pager.dynamic().is_dirty(id);
+        let prev_header_pre_load = self.observer_index.header(id).copied().unwrap_or_default();
+        let prev_macro_pre_load = self.observer_index.last_active_macro_epoch(id);
 
+        let (res_idx, loaded_from_store, was_resident_before_turn) =
+            self.pager.ensure_resident_raw(
+                id,
+                ctx.now_unix_sec,
+                &ctx.protected_spaces,
+                &ctx.uncommitted_spaces,
+                ctx.hook.as_deref_mut(),
+                &mut ctx.trace,
+            )?;
+
+        if !was_resident_before_turn {
+            ctx.newly_loaded_spaces.push(id);
+        }
         if loaded_from_store {
+            ctx.hydrated_headers
+                .push((id, prev_header_pre_load, prev_macro_pre_load));
+            ctx.hydrated_pulses.push((
+                id,
+                prev_pulse_pre_load,
+                prev_step_pre_load,
+                prev_dirty_pre_load,
+            ));
             let meta = self.pager.resident_state_mut(res_idx).meta;
             let _ = self.observer_index.restore_epoch_header(
                 id,
@@ -1134,7 +1225,7 @@ impl DomainRuntime {
                 {
                     (Some(target_ep), true)
                 } else {
-                    (Some(self.resolve_temporal_local_epoch(p)?), false)
+                    (Some(self.resolve_temporal_local_epoch(p, ctx)?), false)
                 }
             }
             None => (None, false),
@@ -1159,6 +1250,7 @@ impl DomainRuntime {
         let prev_dirty = self.pager.dynamic().is_dirty(id);
         let prev_header = self.observer_index.header(id).copied().unwrap_or_default();
         let prev_macro_epoch = self.observer_index.last_active_macro_epoch(id);
+        ctx.uncommitted_spaces.push(id);
         ctx.rollback_log.push(SpaceRollbackSnapshot {
             space_id: id,
             prev_state,
@@ -1167,6 +1259,7 @@ impl DomainRuntime {
             prev_dirty,
             prev_header,
             prev_macro_epoch,
+            was_resident_before_turn,
         });
 
         let is_unstepped =
@@ -1294,6 +1387,14 @@ impl DomainRuntime {
                         if let Some(persisted) = self.pager.peek_persisted_state(link.target)?
                             && persisted.meta.last_pulse.epoch_id != LogicalEpoch::ZERO
                         {
+                            let prev_link_step = self.pager.dynamic().step_count(link.target);
+                            let prev_link_dirty = self.pager.dynamic().is_dirty(link.target);
+                            ctx.hydrated_pulses.push((
+                                link.target,
+                                target_pulse,
+                                prev_link_step,
+                                prev_link_dirty,
+                            ));
                             target_pulse = persisted.meta.last_pulse;
                             self.pager
                                 .dynamic_mut()
@@ -1574,6 +1675,7 @@ struct SpaceRollbackSnapshot {
     prev_dirty: bool,
     prev_header: SpaceEpochHeader,
     prev_macro_epoch: LogicalEpoch,
+    was_resident_before_turn: bool,
 }
 
 struct DomainStepCtx<'a, 'h> {
@@ -1586,11 +1688,15 @@ struct DomainStepCtx<'a, 'h> {
     turn_input_confidential: bool,
     pending_parent_epochs: Vec<(SpaceId, LogicalEpoch)>,
     protected_spaces: Vec<SpaceId>,
+    uncommitted_spaces: Vec<SpaceId>,
+    newly_loaded_spaces: Vec<SpaceId>,
     unfolded: Vec<UnfoldedChildOutcome>,
     dormant_skipped: usize,
     trace: ResidencyTrace,
     pending_telemetry: Vec<PendingTelemetryUpdate>,
     rollback_log: Vec<SpaceRollbackSnapshot>,
+    hydrated_headers: Vec<(SpaceId, SpaceEpochHeader, LogicalEpoch)>,
+    hydrated_pulses: Vec<(SpaceId, BoundaryPulse, u32, bool)>,
     hook: Option<&'h mut dyn ExecutorSlotHook>,
 }
 

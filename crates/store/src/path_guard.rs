@@ -96,7 +96,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
 /// Returns `true` when `meta` describes a symbolic link or an NTFS reparse point such as a
 /// directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
 #[cfg(windows)]
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -104,8 +104,57 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 
 /// Returns `true` when `meta` describes a symbolic link.
 #[cfg(not(windows))]
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+/// Walks upward from `dir` to its deepest existing ancestor and fails closed if that ancestor is
+/// a symbolic link or Windows NTFS reparse point.
+///
+/// Inspecting only the deepest existing directory avoids false positives on standard OS root
+/// symlinks (such as macOS `/var -> /private/var`) while still rejecting symlink/junction parents
+/// before any directory creation occurs.
+///
+/// # Errors
+/// Returns [`PathGuardError`] if the deepest existing ancestor is a symlink/reparse point or
+/// cannot be inspected.
+pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
+    let mut cur = dir;
+    loop {
+        if cur.as_os_str().is_empty() || cur == Path::new(".") {
+            return Ok(());
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    let label = cur
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("<ancestor>");
+                    return Err(PathGuardError::SymlinkComponent(label.to_string()));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return Ok(());
+                };
+                if parent == cur {
+                    return Ok(());
+                }
+                cur = parent;
+            }
+            Err(e) => {
+                let label = cur
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("<ancestor>");
+                return Err(PathGuardError::DisallowedPathSyntax(format!(
+                    "failed to inspect ancestor `{label}`: {e}"
+                )));
+            }
+        }
+    }
 }
 
 /// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS

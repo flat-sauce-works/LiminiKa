@@ -29,9 +29,8 @@ use crate::envelope::{
 };
 use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
 use crate::scanner::{
-    RepoTree, extract_non_test_code, extract_test_only_code, is_ident_cont, is_ident_start,
-    iter_idents, read_ident, skip_ws, strip_comments_and_literals_preserve_tests,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    RepoTree, extract_non_test_code, is_ident_cont, is_ident_start, iter_idents, read_ident,
+    skip_ws, strip_comments_preserve_lines, strip_literals_preserve_lines,
 };
 
 /// Parsed C `typedef struct` descriptor extracted from `lmnk_types.h`.
@@ -836,11 +835,11 @@ fn contains_exact_ident(code: &str, needle: &str) -> bool {
 pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
 
-    // 1a. Collect wire bit-flag definitions from ledger files.
+    // 1a. Collect wire bit-flag definitions from ledger files (cached in RepoTree).
     let mut ledger_owned = Vec::with_capacity(WIRE_FLAG_LEDGER_FILES.len());
     for &rel in WIRE_FLAG_LEDGER_FILES {
-        match fs::read_to_string(repo_root.join(rel)) {
-            Ok(s) => ledger_owned.push(s),
+        match tree.get_or_parse_rs(repo_root, rel) {
+            Ok(p) => ledger_owned.push(p.source.clone()),
             Err(e) => {
                 violations.push(format!("Wire audit: failed to read `{rel}`: {e}"));
                 return violations;
@@ -860,11 +859,13 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
     for file in &tree.files {
         let rel = file.rel.as_str();
         if rel.ends_with(".rs") && (rel.starts_with("crates/") || rel.starts_with("adapters/")) {
-            let Ok(raw) = fs::read_to_string(repo_root.join(rel)) else {
+            let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) else {
                 continue;
             };
             if rel.contains("/tests/") {
-                let tc = strip_comments_and_literals_preserve_tests(&raw);
+                let tc = parsed
+                    .ir
+                    .render_code_preserve_lines(&parsed.source, true, false, true);
                 output_consumer_code.push_str(&tc);
                 output_consumer_code.push('\n');
                 if rel.starts_with("crates/") {
@@ -872,7 +873,9 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
                     reserved_test_code.push('\n');
                 }
             } else {
-                let prod = extract_non_test_code(&raw);
+                let prod = parsed
+                    .ir
+                    .render_code_preserve_lines(&parsed.source, false, false, true);
                 let prod_no_use = strip_use_statements(&prod);
                 if !WIRE_FLAG_LEDGER_FILES.contains(&rel) {
                     flag_consumer_prod.push_str(&prod_no_use);
@@ -905,7 +908,7 @@ pub fn check_wire_and_c_abi_bulwarks(repo_root: &Path, tree: &RepoTree) -> Vec<S
                     output_consumer_code.push_str(&prod);
                     output_consumer_code.push('\n');
                 }
-                let unit_tests = extract_test_only_code(&raw);
+                let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
                 if !unit_tests.is_empty() {
                     output_consumer_code.push_str(&unit_tests);
                     output_consumer_code.push('\n');

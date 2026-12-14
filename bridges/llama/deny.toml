@@ -23,7 +23,7 @@ highlight = "all"
 
 [advisories]
 unmaintained = "all"
-yanked = "warn"
+yanked = "deny"
 ignore = []
 
 [sources]

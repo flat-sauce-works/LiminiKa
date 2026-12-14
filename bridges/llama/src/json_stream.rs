@@ -132,6 +132,7 @@ impl<'a> JsonCursor<'a> {
         self.check_depth(depth + 1)?;
         self.expect_byte(b'{')?;
         let mut ev = TokenEvent::default();
+        let mut saw_id_slot = false;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -146,6 +147,10 @@ impl<'a> JsonCursor<'a> {
             if key == "choices" {
                 self.parse_openai_choices(depth + 1, &mut ev)?;
             } else if key == "id_slot" {
+                if saw_id_slot {
+                    return Err(JsonError::UnexpectedByte { offset: self.pos });
+                }
+                saw_id_slot = true;
                 ev.id_slot = self.parse_optional_i64()?;
             } else {
                 self.skip_value(depth + 1)?;
@@ -503,6 +508,7 @@ impl<'a> JsonCursor<'a> {
         let mut ev = TokenEvent::default();
         let mut stop_flag = false;
         let mut stopped_limit = false;
+        let mut saw_id_slot = false;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -531,6 +537,10 @@ impl<'a> JsonCursor<'a> {
                     stopped_limit = self.parse_bool()?;
                 }
                 "id_slot" => {
+                    if saw_id_slot {
+                        return Err(JsonError::UnexpectedByte { offset: self.pos });
+                    }
+                    saw_id_slot = true;
                     ev.id_slot = self.parse_optional_i64()?;
                 }
                 "completion_probabilities" if self.peek() == Some(b'[') => {

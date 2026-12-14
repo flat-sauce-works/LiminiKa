@@ -364,6 +364,7 @@ pub const IGNORE_SCAN_ROOTS: &[&str] = &[
     "xtask",
     "eval/candle_eval/src",
     "eval/candle_eval/tests",
+    "fuzz",
 ];
 
 /// Single authorized `#[ignore]` entry in the workspace-wide allowlist.
@@ -550,7 +551,11 @@ pub const ALLOWED_FUZZ_UNSAFE_FILES: &[&str] = &["fuzz/fuzz_targets/ffi_abi_diff
 
 /// Isolated non-workspace Rust source directories subject to LF, two-line SPDX, `<= 120` cols,
 /// `< 2,000` prod LOC, zero raw CJK, zero `unsafe`, and zero `#[allow(...)]` checks.
-pub const ISOLATED_HYGIENE_DIRS: &[&str] = &["eval/candle_eval/src", "fuzz/fuzz_targets"];
+pub const ISOLATED_HYGIENE_DIRS: &[&str] = &[
+    "eval/candle_eval/src",
+    "eval/candle_eval/tests",
+    "fuzz/fuzz_targets",
+];
 
 /// Isolated crate/binary root files required to carry unconditional `#![forbid(unsafe_code)]`.
 pub const ISOLATED_FORBID_UNSAFE_ENTRIES: &[&str] = &[
@@ -567,9 +572,9 @@ pub const ISOLATED_FORBID_UNSAFE_ENTRIES: &[&str] = &[
 pub const HASH_HEADER_EXTRA_REL_PATHS: &[&str] =
     &["eval/candle_eval/fixtures/gcso_long_context_ruler.txt"];
 
-/// Non-deterministic stdlib API identifiers forbidden in production code of all
-/// `zero_external_deps_transitive` non-tooling crates (`crates/{liminal,kernel,core,spec,host,ffi}`
-/// and `adapters/projection`).
+/// Non-deterministic stdlib API identifiers forbidden in production code of all pure `Rank 0` and
+/// `Rank 1` `System` modules (`HashMap`/`HashSet` forbidden across all Rank 0/1 production files;
+/// `SystemTime`/`Instant` forbidden outside explicitly allowlisted OS-clock thin shells).
 pub const NONDETERMINISTIC_API_IDENTS: &[&str] = &["HashMap", "HashSet", "SystemTime", "Instant"];
 
 /// Production panic macros forbidden in non-test source of all `crates/*/src` and `adapters/*/src`.
@@ -707,6 +712,9 @@ pub const MAX_REPO_TREE_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum permitted byte size for any single non-ignored repository file (`512 KiB`; baseline max
 /// is ~135 KiB — catches stray binaries, logs, or unignored model shards).
 pub const MAX_REPO_SINGLE_FILE_BYTES: u64 = 512 * 1024;
+
+/// Maximum permitted byte size for root `AGENTS.md` (`8 KiB` pointer-driven contributor guide).
+pub const MAX_AGENTS_MD_BYTES: u64 = 8 * 1024;
 
 /// Exact basenames permitted anywhere in the non-ignored repository tree regardless of extension.
 pub const ALLOWED_REPO_EXACT_FILENAMES: &[&str] = &[
@@ -1047,7 +1055,7 @@ pub struct ExternalFormatCoverage {
     pub corruption_tests: &'static [(&'static str, &'static str)],
 }
 
-/// All 4 external binary/text input formats enforced for dual corruption-test + fuzz coverage.
+/// All 5 external binary/text input formats enforced for dual corruption-test + fuzz coverage.
 pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
     ExternalFormatCoverage {
         format_name: ".lmnk",

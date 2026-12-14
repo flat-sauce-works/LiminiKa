@@ -476,17 +476,15 @@ pub const LLM_RUNTIME_ISOLATION: RuntimeFeatureIsolation = RuntimeFeatureIsolati
     ],
 };
 
-/// Explicitly locked legacy `std::fs` exception inside `BoundaryRole::Interpretation` crates.
-pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] =
-    &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
+/// Retired legacy `std::fs` exception inside `BoundaryRole::Interpretation` crates (`0` files;
+/// `slot_cache.rs` delegates confined file I/O to `crates/store`).
+pub const ALLOWED_INTERPRETATION_STD_FS_FILES: &[&str] = &[];
 
-/// Explicitly locked `std::time` (OS clock) thin-shell file inside `adapters/llm` (`slot_cache.rs`
-/// temp-file nonce only; all core adapter modules are 100% OS-clock-free and deterministic).
-pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
+/// Retired `std::time` (OS clock) exception inside `adapters/llm` (`0` files).
+pub const ALLOWED_LLM_STD_TIME_FILES: &[&str] = &[];
 
-/// Explicitly locked legacy `std::process` ratchet inside `adapters/llm` (`slot_cache.rs` PID salt).
-pub const ALLOWED_LLM_STD_PROCESS_FILES: &[&str] =
-    &["adapters/llm/src/runtime_bridge/slot_cache.rs"];
+/// Retired `std::process` exception inside `adapters/llm` (`0` files).
+pub const ALLOWED_LLM_STD_PROCESS_FILES: &[&str] = &[];
 
 /// Explicitly locked `std::fs` thin-shell files inside `crates/store` (`Rank 2`, `0` `Rank 0`
 /// imports; all codec/integrity/package modules stay pure `Rank 1`).
@@ -495,9 +493,9 @@ pub const ALLOWED_STORE_STD_FS_FILES: &[&str] = &[
     "crates/store/src/path_guard.rs",
 ];
 
-/// Explicitly locked `std::time` (OS clock) thin-shell file inside `crates/store` (`fs_io.rs`
-/// temp-file nonce only).
-pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &["crates/store/src/fs_io.rs"];
+/// Retired `std::time` (OS clock) exception inside `crates/store` (`0` files; all temporary file
+/// nonces use CSPRNG `getrandom`).
+pub const ALLOWED_STORE_STD_TIME_FILES: &[&str] = &[];
 
 /// Explicitly locked `std::process` thin-shell file inside `crates/store` (`fs_io.rs` PID salt &
 /// Windows ACL helpers only).

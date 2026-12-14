@@ -8,7 +8,7 @@
 //! indirect egress hazard auditing remain owned solely by
 //! [`liminika_host::TopologyAtlas::from_blueprint`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -115,14 +115,14 @@ pub fn compile_spec_to_blueprint(
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
     default_residual: ResidualPolicy,
 ) -> Result<AtlasBlueprint, SpecCompileError> {
-    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(doc.spaces.len());
+    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, sp) in doc.spaces.iter().enumerate() {
         name_to_idx.insert(sp.name.as_str(), idx);
     }
 
     // First pass: compile each space's own topology and record named port -> slot lookup tables.
     let mut compiled_topos: Vec<SpaceTopology> = Vec::with_capacity(doc.spaces.len());
-    let mut port_name_maps: Vec<HashMap<String, u8>> = Vec::with_capacity(doc.spaces.len());
+    let mut port_name_maps: Vec<BTreeMap<String, u8>> = Vec::with_capacity(doc.spaces.len());
     for sp in &doc.spaces {
         let (topo, port_map) = compile_space_topology(sp)?;
         compiled_topos.push(topo);
@@ -439,7 +439,7 @@ pub fn compile_lmnk_source_to_atlas(
 
 fn compile_space_topology(
     sp: &SpaceDecl,
-) -> Result<(SpaceTopology, HashMap<String, u8>), SpecCompileError> {
+) -> Result<(SpaceTopology, BTreeMap<String, u8>), SpecCompileError> {
     let mut topo = SpaceTopology::empty();
     if sp.allow_bypass {
         topo.flags |= TOPOLOGY_FLAG_ALLOW_BYPASS;
@@ -461,7 +461,7 @@ fn compile_space_topology(
         space_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
     }
 
-    let mut port_name_map: HashMap<String, u8> = HashMap::new();
+    let mut port_name_map: BTreeMap<String, u8> = BTreeMap::new();
 
     if sp.ports.is_empty() {
         // Pure self-contained topology synthesis (independent of attached children):

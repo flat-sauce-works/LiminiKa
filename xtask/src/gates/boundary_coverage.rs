@@ -21,10 +21,12 @@ use crate::envelope::{
 };
 use crate::gates::c_header_parity::{C_TYPES_HEADER_REL_PATH, parse_c_header_defines};
 use crate::gates::verification::verify_rust_test_anchor_in_source;
+#[cfg(test)]
+use crate::scanner::extract_test_only_code;
 use crate::scanner::{
-    RepoTree, extract_extern_c_fns, extract_test_only_code, is_ident_cont,
-    parse_rust_enum_variants, read_ident, skip_ws, strip_comments_and_literals_preserve_tests,
-    strip_comments_preserve_lines, strip_literals_preserve_lines,
+    RepoTree, extract_extern_c_fns, is_ident_cont, parse_rust_enum_variants, read_ident, skip_ws,
+    strip_comments_and_literals_preserve_tests, strip_comments_preserve_lines,
+    strip_literals_preserve_lines,
 };
 
 fn has_call_site(code: &str, fn_name: &str) -> bool {
@@ -85,7 +87,35 @@ fn has_test_or_main_entry(code: &str) -> bool {
         || compact.contains("fnmain<")
 }
 
-/// Checks whether a test-only Rust code corpus references `enum_name::variant_name`.
+/// Extracts a bound local variable name when `stmt_prefix` (trimmed text from the last `;`/`{`/`}`
+/// up to `Enum::Variant`) is a bare manual construction `let [mut] <var> =`.
+fn manual_let_binding_var(stmt_prefix: &str) -> Option<&str> {
+    let trimmed = stmt_prefix.trim();
+    let after_let = trimmed.strip_prefix("let")?.trim_start();
+    let after_mut = after_let.strip_prefix("mut").map_or(after_let, |rest| {
+        if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            rest.trim_start()
+        } else {
+            after_let
+        }
+    });
+    let (lhs, rhs) = after_mut.split_once('=')?;
+    if !rhs.trim().is_empty() {
+        return None;
+    }
+    let var = lhs.trim();
+    if var == "_"
+        || (!var.is_empty() && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        Some(var)
+    } else {
+        None
+    }
+}
+
+/// Checks whether a test-only Rust code corpus genuinely asserts or pattern-matches
+/// `enum_name::variant_name` (rejecting vacuous manual self-constructions such as
+/// `let e = Enum::Variant(...); assert!(matches!(e, Enum::Variant(_)))` or `let _ = Enum::Variant`).
 pub fn has_qualified_variant_in_test_code(
     test_code: &str,
     enum_name: &str,
@@ -93,6 +123,9 @@ pub fn has_qualified_variant_in_test_code(
 ) -> bool {
     let bytes = test_code.as_bytes();
     let n = bytes.len();
+    let mut manual_vars: BTreeSet<&str> = BTreeSet::new();
+    let mut occurrences: Vec<usize> = Vec::new();
+
     let mut start = 0usize;
     while let Some(rel) = test_code[start..].find(enum_name) {
         let idx = start + rel;
@@ -106,11 +139,38 @@ pub fn has_qualified_variant_in_test_code(
                 if let Some((found, _)) = read_ident(test_code, v_pos)
                     && found == variant_name
                 {
-                    return true;
+                    let stmt_start = test_code[..idx].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+                    let prefix = &test_code[stmt_start..idx];
+                    if let Some(var) = manual_let_binding_var(prefix) {
+                        if var != "_" {
+                            manual_vars.insert(var);
+                        }
+                    } else {
+                        occurrences.push(idx);
+                    }
                 }
             }
         }
         start = after_enum;
+    }
+
+    for idx in occurrences {
+        let stmt_start = test_code[..idx].rfind([';', '{', '}']).map_or(0, |k| k + 1);
+        let prefix = &test_code[stmt_start..idx];
+        // Reject `matches!(manual_var, Enum::Variant...)` where `manual_var` was manually built.
+        if let Some(mpos) = prefix.rfind("matches!(") {
+            let arg_text = prefix[mpos + "matches!(".len()..].trim_start();
+            let first_arg = arg_text
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('&');
+            if manual_vars.contains(first_arg) {
+                continue;
+            }
+        }
+        return true;
     }
     false
 }
@@ -388,7 +448,7 @@ pub fn audit_error_and_c_err_coverage_sources(
     violations
 }
 
-/// Verifies all 4 external input formats are linked to both deterministic corruption tests and
+/// Verifies all 5 external input formats are linked to both deterministic corruption tests and
 /// live `fuzz/fuzz_targets/` harnesses.
 pub fn audit_external_format_coverage(
     repo_root: &Path,
@@ -403,8 +463,10 @@ pub fn audit_external_format_coverage(
                 "Boundary coverage (format {}): fuzz target `{}` is missing from RepoTree",
                 fmt.format_name, fmt.fuzz_target_rel
             ));
-        } else if let Ok(raw) = fs::read_to_string(repo_root.join(fmt.fuzz_target_rel)) {
-            let code = strip_comments_and_literals_preserve_tests(&raw);
+        } else if let Ok(parsed) = tree.get_or_parse_rs(repo_root, fmt.fuzz_target_rel) {
+            let code = parsed
+                .ir
+                .render_code_preserve_lines(&parsed.source, true, false, true);
             if !code.contains("fuzz_target!") {
                 violations.push(format!(
                     "Boundary coverage (format {}): `{}` does not invoke `fuzz_target!`",
@@ -433,11 +495,15 @@ pub fn audit_external_format_coverage(
                 ));
                 continue;
             }
-            match fs::read_to_string(repo_root.join(file)) {
-                Ok(raw) => {
+            match tree.get_or_parse_rs(repo_root, file) {
+                Ok(parsed) => {
                     let tag = format!("format {}", fmt.format_name);
                     violations.extend(verify_rust_test_anchor_in_source(
-                        &raw, file, fn_name, false, &tag,
+                        &parsed.source,
+                        file,
+                        fn_name,
+                        false,
+                        &tag,
                     ));
                 }
                 Err(e) => violations.push(format!(
@@ -460,9 +526,9 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
     let mut test_sources: BTreeMap<String, String> = BTreeMap::new();
     for file in &tree.files {
         if file.rel.ends_with(".rs") && file.rel.contains("/tests/") {
-            match fs::read_to_string(repo_root.join(&file.rel)) {
-                Ok(raw) => {
-                    test_sources.insert(file.rel.clone(), raw);
+            match tree.get_or_parse_rs(repo_root, &file.rel) {
+                Ok(parsed) => {
+                    test_sources.insert(file.rel.clone(), parsed.source.clone());
                 }
                 Err(e) => violations.push(format!(
                     "Boundary coverage: failed to read `{}`: {e}",
@@ -483,17 +549,19 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
     for file in &tree.files {
         let rel = file.rel.as_str();
         if rel.starts_with("crates/ffi/src/") && rel.ends_with(".rs") {
-            if let Ok(raw) = fs::read_to_string(repo_root.join(rel)) {
-                let unit_tests = extract_test_only_code(&raw);
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
                 ffi_test_only_code.push_str(&unit_tests);
                 ffi_test_only_code.push('\n');
                 all_test_only_code.push_str(&unit_tests);
                 all_test_only_code.push('\n');
-                ffi_src_owned.push(raw);
+                ffi_src_owned.push(parsed.source.clone());
             }
         } else if rel.starts_with("crates/ffi/tests/") && rel.ends_with(".rs") {
-            if let Ok(raw) = fs::read_to_string(repo_root.join(rel)) {
-                let code = strip_comments_and_literals_preserve_tests(&raw);
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                let code = parsed
+                    .ir
+                    .render_code_preserve_lines(&parsed.source, true, false, true);
                 rust_ffi_test_code.push_str(&code);
                 rust_ffi_test_code.push('\n');
                 ffi_test_only_code.push_str(&code);
@@ -516,13 +584,18 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
             || rel.starts_with("adapters/")
             || rel.starts_with("bridges/"))
             && rel.ends_with(".rs")
-            && let Ok(raw) = fs::read_to_string(repo_root.join(rel))
+            && let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel)
         {
             if rel.contains("/tests/") {
-                all_test_only_code.push_str(&strip_comments_and_literals_preserve_tests(&raw));
+                all_test_only_code.push_str(&parsed.ir.render_code_preserve_lines(
+                    &parsed.source,
+                    true,
+                    false,
+                    true,
+                ));
                 all_test_only_code.push('\n');
             } else {
-                let unit_tests = extract_test_only_code(&raw);
+                let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
                 if !unit_tests.is_empty() {
                     all_test_only_code.push_str(&unit_tests);
                     all_test_only_code.push('\n');
@@ -551,8 +624,8 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
     // 3. Test-only coverage of monitored Rust error enums + C-ABI `LMNK_ERR_*` macros.
     let mut enum_owned: Vec<(&MonitoredErrorEnum, String)> = Vec::new();
     for spec in MONITORED_ERROR_ENUMS {
-        match fs::read_to_string(repo_root.join(spec.file)) {
-            Ok(raw) => enum_owned.push((spec, raw)),
+        match tree.get_or_parse_rs(repo_root, spec.file) {
+            Ok(parsed) => enum_owned.push((spec, parsed.source.clone())),
             Err(e) => violations.push(format!(
                 "Boundary coverage (error enum): failed to read `{}`: {e}",
                 spec.file
@@ -579,7 +652,7 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
         )),
     }
 
-    // 4. External input 4-format corruption test + fuzz target linkage.
+    // 4. External input 5-format corruption test + fuzz target linkage.
     violations.extend(audit_external_format_coverage(
         repo_root,
         tree,
@@ -680,7 +753,10 @@ mod tests {
     fn covers_alpha_only() {
         // SampleError::Beta in a comment must NOT count.
         let _s = "SampleError::Gamma";
-        let _ = SampleError::Alpha;
+        // Vacuous manual construction of Beta must NOT count.
+        let fake_beta = SampleError::Beta { detail: String::new() };
+        assert!(matches!(fake_beta, SampleError::Beta { .. }));
+        assert!(matches!(run_real(), Err(SampleError::Alpha)));
     }
 }
 "#;
@@ -747,7 +823,8 @@ mod tests {
         );
 
         // Positive control for full coverage passing cleanly.
-        let full_tests = "let _ = SampleError::Alpha; let _ = SampleError::Beta { detail };";
+        let full_tests = "assert!(matches!(a(), Err(SampleError::Alpha))); \
+                          assert!(matches!(b(), Err(SampleError::Beta { .. })));";
         let full_ffi = "assert_eq!(a(), LMNK_ERR_REAL); assert_eq!(b(), LMNK_ERR_UNHIT);";
         let clean_hits = audit_error_and_c_err_coverage_sources(
             &[(&spec, enum_src)],

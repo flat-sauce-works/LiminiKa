@@ -9,18 +9,19 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, BoundaryRole, CANONICAL_SPDX_TOKEN,
-    CrateSpec, FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS,
-    LIB_STDOUT_MACROS, MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS,
-    PROD_PANIC_MACROS, PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
+    ADAPTER_FORBIDDEN_MODEL_TOKENS, ALLOWED_FFI_UNSAFE_FILES, CANONICAL_SPDX_TOKEN, CrateSpec,
+    FROZEN_ARCHIVE_PATHS, FROZEN_ARCHIVE_SHA256_MANIFEST, ISOLATED_HYGIENE_DIRS, LIB_STDOUT_MACROS,
+    MAX_LINE_COLS, MAX_PROD_LOC_PER_FILE, NONDETERMINISTIC_API_IDENTS, PROD_PANIC_MACROS,
+    PROD_PANIC_METHODS, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::gates::purity::scan_raw_cjk_in_source;
 use crate::gates::unsafe_constitution::scan_disallowed_allow_or_expect;
+#[cfg(test)]
+use crate::scanner::extract_non_test_code;
 use crate::scanner::{
-    RustIr, blank_cfg_test_modules, collect_all_files, contains_ascii_word_or_token,
-    extract_non_test_code, is_test_path, iter_all_attributes, iter_idents, line_number_at,
-    read_ident, rel_posix, sha256_hex, skip_ws, strip_cfg_test_tail, strip_comments_preserve_lines,
-    walk_rs_files,
+    RepoTree, RustIr, collect_all_files, contains_ascii_word_or_token, is_test_path,
+    iter_all_attributes, iter_idents, line_number_at, read_ident, rel_posix, sha256_hex, skip_ws,
+    strip_cfg_test_tail, walk_rs_files,
 };
 
 /// Offline `INV-03` check verifying every file under [`FROZEN_ARCHIVE_PATHS`] matches
@@ -81,15 +82,35 @@ pub fn check_frozen_archive_integrity(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+fn scan_nondeterministic_hash_collections_code(code: &str, rel_path: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (offset, ident) in iter_idents(code) {
+        if matches!(ident, "HashMap" | "HashSet") {
+            let lineno = line_number_at(code, offset);
+            violations.push(format!(
+                "Determinism gate: {rel_path}:{lineno}: non-deterministic `{ident}` is forbidden \
+                 in Rank 0/1 System production code (use `BTreeMap`/`BTreeSet`)"
+            ));
+        }
+    }
+    violations
+}
+
 /// Scans production source for non-deterministic stdlib APIs (`HashMap`, `HashSet`, `SystemTime`,
 /// `Instant`, `std::env`).
 #[cfg(test)]
 pub fn scan_nondeterministic_apis(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let code = extract_non_test_code(raw_source);
-    scan_nondeterministic_apis_code(&code, rel_path)
+    let ir = RustIr::parse(raw_source);
+    let code = ir.render_code_preserve_lines(raw_source, false, false, true);
+    scan_nondeterministic_apis_code(raw_source, &ir, &code, rel_path)
 }
 
-fn scan_nondeterministic_apis_code(code: &str, rel_path: &str) -> Vec<String> {
+fn scan_nondeterministic_apis_code(
+    raw_source: &str,
+    ir: &RustIr,
+    code: &str,
+    rel_path: &str,
+) -> Vec<String> {
     let mut violations = Vec::new();
     let bytes = code.as_bytes();
     for (offset, ident) in iter_idents(code) {
@@ -115,9 +136,7 @@ fn scan_nondeterministic_apis_code(code: &str, rel_path: &str) -> Vec<String> {
             }
         }
     }
-    // Also expand braced `use std::{..., env, ...};` via RustIr so braced imports cannot bypass.
-    let ir = RustIr::parse(code);
-    for entry in ir.extract_prod_use_paths(code) {
+    for entry in ir.extract_prod_use_paths(raw_source) {
         if entry.segments.first().map(String::as_str) == Some("std")
             && entry.segments.get(1).map(String::as_str) == Some("env")
         {
@@ -295,9 +314,14 @@ fn scan_secret_debug_derives_code(code: &str, rel_path: &str) -> Vec<String> {
 
 /// Scans non-test executable code AND string literals (excluding comments) inside
 /// `adapters/{llm,projection}/src/` for hardcoded model names or evaluation probe tokens.
+#[cfg(test)]
 pub fn scan_adapter_model_hardcoding(raw_source: &str, rel_path: &str) -> Vec<String> {
-    let prod = blank_cfg_test_modules(raw_source);
-    let no_comments = strip_comments_preserve_lines(&prod);
+    let ir = RustIr::parse(raw_source);
+    scan_adapter_model_hardcoding_ir(raw_source, &ir, rel_path)
+}
+
+fn scan_adapter_model_hardcoding_ir(raw_source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+    let no_comments = ir.render_code_preserve_lines(raw_source, false, true, true);
     let mut violations = Vec::new();
     for (idx, line) in no_comments.lines().enumerate() {
         if line.trim().is_empty() {
@@ -318,9 +342,9 @@ pub fn scan_adapter_model_hardcoding(raw_source: &str, rel_path: &str) -> Vec<St
 }
 
 /// Enforces LF, two-line SPDX header, `<= 120` cols, `< 2,000` prod LOC, zero raw CJK, and zero
-/// `#[allow(...)]`/`#[expect(...)]` across isolated `eval/candle_eval/src/` and
+/// `#[allow(...)]`/`#[expect(...)]` across isolated `eval/candle_eval/{src,tests}/` and
 /// `fuzz/fuzz_targets/`.
-pub fn check_isolated_crate_hygiene(repo_root: &Path) -> Vec<String> {
+pub fn check_isolated_crate_hygiene(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for &iso_dir in ISOLATED_HYGIENE_DIRS {
         let dir = repo_root.join(iso_dir);
@@ -329,10 +353,11 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path) -> Vec<String> {
         }
         for rs_file in walk_rs_files(&dir) {
             let rel = rel_posix(repo_root, &rs_file);
-            let Ok(raw) = fs::read_to_string(&rs_file) else {
+            let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
                 violations.push(format!("Isolated hygiene gate: failed to read `{rel}`"));
                 continue;
             };
+            let raw = &parsed.source;
             if raw.contains('\r') {
                 violations.push(format!("Isolated hygiene gate (LF): {rel}: contains CR"));
             }
@@ -349,7 +374,7 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path) -> Vec<String> {
                     "Isolated hygiene gate (SPDX): {rel}:2: expected `{expected_l2}`"
                 ));
             }
-            violations.extend(scan_raw_cjk_in_source(&raw, &rel));
+            violations.extend(scan_raw_cjk_in_source(raw, &rel));
             for (idx, line) in lines.iter().enumerate() {
                 let col_len = line.chars().count();
                 if col_len > MAX_LINE_COLS {
@@ -365,14 +390,18 @@ pub fn check_isolated_crate_hygiene(repo_root: &Path) -> Vec<String> {
                     "Isolated hygiene gate (LOC >= {MAX_PROD_LOC_PER_FILE}): {rel}: {prod_loc} LOC"
                 ));
             }
-            violations.extend(scan_disallowed_allow_or_expect(&raw, &rel, false));
+            violations.extend(scan_disallowed_allow_or_expect(raw, &rel, false));
         }
     }
     violations
 }
 
-/// Runs long-term corrosion gates for a single workspace crate.
-pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<String> {
+/// Runs long-term corrosion gates for a single workspace crate using the shared [`RepoTree`] cache.
+pub fn check_single_crate_corrosion(
+    repo_root: &Path,
+    tree: &RepoTree,
+    spec: &CrateSpec,
+) -> Vec<String> {
     let mut violations = Vec::new();
     let crate_root = repo_root.join(spec.dir);
     if !crate_root.is_dir() {
@@ -380,14 +409,16 @@ pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<S
     }
     for rs_file in walk_rs_files(&crate_root) {
         let rel = rel_posix(repo_root, &rs_file);
-        let Ok(raw) = fs::read_to_string(&rs_file) else {
+        let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
             continue;
         };
+        let raw = &parsed.source;
+        let ir = &parsed.ir;
         let is_test = is_test_path(repo_root, &rs_file);
         let allow_ffi_unsafe_attr = ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str());
         if spec.tier != WorkspaceTier::Tooling || !is_test {
             violations.extend(scan_disallowed_allow_or_expect(
-                &raw,
+                raw,
                 &rel,
                 allow_ffi_unsafe_attr && !is_test,
             ));
@@ -395,11 +426,12 @@ pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<S
         if is_test || spec.tier == WorkspaceTier::Tooling {
             continue;
         }
-        let code = extract_non_test_code(&raw);
-        let is_realization_transport = spec.boundary_role == BoundaryRole::Realization
-            && spec.allowed_std_net_src_files.contains(&rel.as_str());
-        if spec.zero_external_deps_transitive && !is_realization_transport {
-            violations.extend(scan_nondeterministic_apis_code(&code, &rel));
+        let code = ir.render_code_preserve_lines(raw, false, false, true);
+        let is_rank0_or_1 = spec.module_rank(&rel).is_some_and(|r| r <= 1);
+        if spec.zero_external_deps_transitive && is_rank0_or_1 {
+            violations.extend(scan_nondeterministic_apis_code(raw, ir, &code, &rel));
+        } else if is_rank0_or_1 {
+            violations.extend(scan_nondeterministic_hash_collections_code(&code, &rel));
         }
         violations.extend(scan_prod_panic_sources_code(&code, &rel));
         if !spec.has_bin {
@@ -407,19 +439,19 @@ pub fn check_single_crate_corrosion(repo_root: &Path, spec: &CrateSpec) -> Vec<S
         }
         violations.extend(scan_secret_debug_derives_code(&code, &rel));
         if spec.tier == WorkspaceTier::Adapter {
-            violations.extend(scan_adapter_model_hardcoding(&raw, &rel));
+            violations.extend(scan_adapter_model_hardcoding_ir(raw, ir, &rel));
         }
     }
     violations
 }
 
-/// Runs long-term corrosion gates across workspace crates (single lexical strip per file):
+/// Runs long-term corrosion gates across workspace crates (shared [`RepoTree`] `RustIr` cache):
 /// non-determinism, production panics, library stdout/stderr leaks, secret `#[derive(Debug)]`,
 /// global `#[allow/expect]`, and adapter model hardcoding.
-pub fn check_long_term_corrosion(repo_root: &Path) -> Vec<String> {
+pub fn check_long_term_corrosion(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for spec in WORKSPACE_CRATES {
-        violations.extend(check_single_crate_corrosion(repo_root, spec));
+        violations.extend(check_single_crate_corrosion(repo_root, tree, spec));
     }
     violations
 }

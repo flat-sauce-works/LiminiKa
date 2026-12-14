@@ -378,7 +378,16 @@ fn store_error_boundary_matrix_covers_all_variants() {
             IntegrityError::PolicyRequirementUnmet(_)
         ))
     ));
-    let io_err_check = StateIoError::Io("synthetic I/O check".to_string());
+    let dir_as_state = dir.join("dir_as_state.lmnkl");
+    fs::create_dir_all(&dir_as_state).expect("create directory at state path");
+    let state_store = LocalStateStore::new(
+        dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let io_err_check = state_store
+        .load_state_file("dir_as_state.lmnkl", topo_crc)
+        .expect_err("loading a directory as a .lmnkl state file must return StateIoError::Io");
     assert!(matches!(io_err_check, StateIoError::Io(_)));
 
     // 4. SpecCompileError::{Spec, Atlas, InvalidParentPortBinding, TopologyLimit}
@@ -487,10 +496,24 @@ fn store_error_boundary_matrix_covers_all_variants() {
         "resource bad_align {{\n    path = \"bad_align.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
          space root {{ role = anchor }}\n"
     );
+    let (_, _, res_atlas) = liminika_store::compile_lmnk_source_to_atlas(
+        &res_spec,
+        "source.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect("compile res_spec");
+    let pub_crc = res_atlas.public_base_crc32();
+    let canonical_manifest = format!(
+        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
+         \"public_base_crc32\": \"0x{pub_crc:08x}\",\n  \"space_count\": 1,\n  \
+         \"resource_count\": 1,\n  \"hash_algorithm\": \"blake3\",\n  \
+         \"source_entry\": \"source.lmnk\"\n}}\n"
+    );
     let res_container = seal_container_sections_with_hash(
         HashAlgorithm::Blake3,
         liminika_core::CONTAINER_FLAG_PORTABLE_PACKAGE | liminika_core::CONTAINER_FLAG_IMMUTABLE,
-        0,
+        pub_crc,
         WallClockSec::ZERO,
         &[SectionInput {
             kind: liminika_core::SECTION_KIND_TRACE_BANK,
@@ -502,7 +525,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
     .expect("seal valid immutable resource container");
     let mut unaligned_b = LmnkPackageBuilder::new();
     unaligned_b
-        .add_entry("manifest.json", b"{}".to_vec(), false)
+        .add_entry("manifest.json", canonical_manifest.into_bytes(), false)
         .unwrap();
     unaligned_b
         .add_entry("source.lmnk", res_spec.into_bytes(), false)

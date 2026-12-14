@@ -277,6 +277,7 @@ fn find_attached_fn_name(code: &str, attr_end: usize) -> Option<String> {
 /// Scans `raw_source` (preserving `#[cfg(test)]` modules while stripping comments and string
 /// literals) for every `#[ignore]` or `#[cfg_attr(..., ignore)]` attribute and returns
 /// `(1-based line, fn_name)` pairs.
+#[cfg(test)]
 pub fn scan_ignored_tests_in_source(raw_source: &str) -> Vec<(usize, String)> {
     let code = strip_comments_and_literals_preserve_tests(raw_source);
     let mut found = Vec::new();
@@ -384,9 +385,10 @@ pub fn verify_rust_test_anchor_in_source(
 }
 
 /// Checks all `.rs` files under [`IGNORE_SCAN_ROOTS`] against `allowlist`, failing closed on both
-/// unauthorized `#[ignore]` attributes and stale allowlist entries.
+/// unauthorized `#[ignore]` attributes and stale allowlist entries, using the shared [`RepoTree`].
 pub fn check_global_ignore_allowlist(
     repo_root: &Path,
+    tree: &RepoTree,
     allowlist: &[IgnoredTestAllowEntry],
 ) -> Vec<String> {
     let mut allowed: Vec<(&str, &str, bool)> = allowlist
@@ -402,8 +404,8 @@ pub fn check_global_ignore_allowlist(
         }
         for rs_file in walk_rs_files(&dir) {
             let rel = rel_posix(repo_root, &rs_file);
-            let raw = match fs::read_to_string(&rs_file) {
-                Ok(text) => text,
+            let parsed = match tree.get_or_parse_rs(repo_root, &rel) {
+                Ok(p) => p,
                 Err(e) => {
                     violations.push(format!(
                         "Global #[ignore] gate: failed to read `{rel}`: {e}"
@@ -411,17 +413,25 @@ pub fn check_global_ignore_allowlist(
                     continue;
                 }
             };
-            for (lineno, fn_name) in scan_ignored_tests_in_source(&raw) {
-                if let Some((_, _, seen)) = allowed
-                    .iter_mut()
-                    .find(|(file, name, _)| *file == rel.as_str() && *name == fn_name.as_str())
-                {
-                    *seen = true;
-                } else {
-                    violations.push(format!(
-                        "Global #[ignore] gate: {rel}:{lineno}: unauthorized ignored test \
-                         `{fn_name}` (not registered in GLOBAL_IGNORE_ALLOWLIST)"
-                    ));
+            let code = parsed
+                .ir
+                .render_code_preserve_lines(&parsed.source, true, false, true);
+            for (start, end, compact) in iter_outer_attributes(&code) {
+                if attr_is_ignore_marker(&compact) {
+                    let lineno = line_number_at(&code, start);
+                    let fn_name = find_attached_fn_name(&code, end)
+                        .unwrap_or_else(|| "<unattached>".to_string());
+                    if let Some((_, _, seen)) = allowed
+                        .iter_mut()
+                        .find(|(file, name, _)| *file == rel.as_str() && *name == fn_name.as_str())
+                    {
+                        *seen = true;
+                    } else {
+                        violations.push(format!(
+                            "Global #[ignore] gate: {rel}:{lineno}: unauthorized ignored test \
+                             `{fn_name}` (not registered in GLOBAL_IGNORE_ALLOWLIST)"
+                        ));
+                    }
                 }
             }
         }
@@ -491,9 +501,10 @@ fn is_valid_slug(slug: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Verifies every obligation and typed anchor in [`INVARIANT_OBLIGATIONS`].
+/// Verifies every obligation and typed anchor in [`INVARIANT_OBLIGATIONS`] using [`RepoTree`].
 pub fn check_invariant_obligations(
     repo_root: &Path,
+    tree: &RepoTree,
     obligations: &[InvariantObligation],
 ) -> Vec<String> {
     let mut violations = Vec::new();
@@ -545,15 +556,14 @@ pub fn check_invariant_obligations(
                     if file.contains("crates/ffi/") {
                         has_ctest_or_ffi_anchor = true;
                     }
-                    let path = repo_root.join(file);
-                    let Ok(raw) = fs::read_to_string(&path) else {
+                    let Ok(parsed) = tree.get_or_parse_rs(repo_root, file) else {
                         violations.push(format!(
                             "Verification envelope ({tag}): missing RustTest file `{file}`"
                         ));
                         continue;
                     };
                     violations.extend(verify_rust_test_anchor_in_source(
-                        &raw,
+                        &parsed.source,
                         file,
                         fn_name,
                         allow_ignored,
@@ -582,14 +592,16 @@ pub fn check_invariant_obligations(
                 }
                 VerificationAnchor::FuzzTarget { file } => {
                     has_fuzz_anchor = true;
-                    let path = repo_root.join(file);
-                    let Ok(raw) = fs::read_to_string(&path) else {
+                    let Ok(parsed) = tree.get_or_parse_rs(repo_root, file) else {
                         violations.push(format!(
                             "Verification envelope ({tag}): missing FuzzTarget file `{file}`"
                         ));
                         continue;
                     };
-                    let code = strip_comments_and_literals_preserve_tests(&raw);
+                    let code =
+                        parsed
+                            .ir
+                            .render_code_preserve_lines(&parsed.source, true, false, true);
                     if !code.contains("fuzz_target!") {
                         violations.push(format!(
                             "Verification envelope ({tag}): `{file}` does not invoke \
@@ -657,11 +669,13 @@ pub fn run_verification_envelope_checks(repo_root: &Path, tree: &RepoTree) -> Ve
     violations.extend(check_copyleft_keywords_in_tree(repo_root, tree));
     violations.extend(check_global_ignore_allowlist(
         repo_root,
+        tree,
         GLOBAL_IGNORE_ALLOWLIST,
     ));
     violations.extend(check_external_tool_contracts(repo_root));
     violations.extend(check_invariant_obligations(
         repo_root,
+        tree,
         INVARIANT_OBLIGATIONS,
     ));
     violations

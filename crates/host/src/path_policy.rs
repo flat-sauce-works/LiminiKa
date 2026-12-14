@@ -102,8 +102,8 @@ impl std::error::Error for PathGuardError {}
 /// Returns `true` when `segment` collides with a Windows reserved DOS/Win32 device name.
 ///
 /// Evaluated case-insensitively on the stem preceding the first `.` (after trimming trailing
-/// ASCII spaces), covering `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0..=COM9`,
-/// `LPT0..=LPT9`, and superscript digit variants (`¹`, `²`, `³`).
+/// ASCII spaces), covering `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `CONIN$`, `CONOUT$`,
+/// `COM0..=COM9`, `LPT0..=LPT9`, and superscript digit variants (`¹`, `²`, `³`).
 #[must_use]
 pub fn is_windows_reserved_device_name(segment: &str) -> bool {
     let raw_stem = segment.split('.').next().unwrap_or("");
@@ -115,6 +115,7 @@ pub fn is_windows_reserved_device_name(segment: &str) -> bool {
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")
         || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CLOCK$")
         || stem.eq_ignore_ascii_case("CONIN$")
         || stem.eq_ignore_ascii_case("CONOUT$")
     {
@@ -144,8 +145,24 @@ pub fn is_windows_reserved_device_name(segment: &str) -> bool {
     false
 }
 
-/// Validates a single OS-independent path segment (rejects empty, `.`, `..`, control chars,
-/// cross-platform forbidden characters, trailing dots/spaces, and Windows reserved device names).
+fn is_disallowed_control_or_invisible(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20
+        || cp == 0x7F
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{061C}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Validates a single OS-independent path segment (rejects empty, `.`, `..`, control/BiDi/zero-width
+/// chars, cross-platform forbidden characters, trailing dots/spaces, and Windows reserved device
+/// names).
 ///
 /// # Errors
 /// Returns [`PathGuardError`] when `segment` violates cross-platform safety rules.
@@ -157,7 +174,7 @@ pub fn validate_path_segment(segment: &str) -> Result<(), PathGuardError> {
     }
     for ch in segment.chars() {
         let cp = ch as u32;
-        if cp < 0x20 || cp == 0x7F || ch.is_control() {
+        if is_disallowed_control_or_invisible(ch) {
             return Err(PathGuardError::DisallowedControlChar {
                 segment: segment.to_string(),
                 codepoint: cp,
@@ -200,7 +217,7 @@ pub fn validate_archive_relative_path(path: &str) -> Result<(), PathGuardError> 
     }
     for ch in path.chars() {
         let cp = ch as u32;
-        if cp < 0x20 || cp == 0x7F || ch.is_control() {
+        if is_disallowed_control_or_invisible(ch) {
             return Err(PathGuardError::DisallowedControlChar {
                 segment: path.to_string(),
                 codepoint: cp,
@@ -246,6 +263,8 @@ mod tests {
             "nested/sub/aux.lmnk".to_string(),
             "CONIN$".to_string(),
             "conout$.txt".to_string(),
+            "CLOCK$".to_string(),
+            "clock$.lmnkl".to_string(),
         ];
         for digit in 0..=9 {
             cases.push(format!("COM{digit}"));
@@ -300,6 +319,10 @@ mod tests {
             "bad|pipe.lmnkl",
             "bad?query.lmnkl",
             "bad*star.lmnkl",
+            "bidi\u{202E}file.lmnkl",
+            "bidi\u{2066}file.lmnkl",
+            "zw\u{200B}file.lmnkl",
+            "\u{FEFF}manifest.json",
         ] {
             assert!(
                 validate_archive_relative_path(bad).is_err(),

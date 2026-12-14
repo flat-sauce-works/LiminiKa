@@ -37,7 +37,7 @@ impl ExcisionDisposition {
 /// Single declarative topological excision record (3-in-1 SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcisionRecord {
-    /// Stable short identifier (`EXC-01`..`EXC-30`).
+    /// Stable short identifier (`EXC-xx`).
     pub id: &'static str,
     /// Topological coordinate (`Layer / Crate / Module or Struct@offset`).
     pub locus: &'static str,
@@ -64,7 +64,7 @@ pub struct ExcisionRecord {
     pub reconstruction_trigger: &'static str,
 }
 
-/// Canonical Topological Excision Ledger ordered from `Lv.0` upward through `Lv.3`.
+/// Canonical Topological Excision Ledger ordered across `Lv.0..=Lv.3`, adapters, and bridges.
 pub const EXCISIONS: &[ExcisionRecord] = &[
     ExcisionRecord {
         id: "EXC-01",

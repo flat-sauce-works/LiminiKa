@@ -76,59 +76,21 @@ pub fn split_ident_tokens(ident: &str) -> BTreeSet<String> {
     words
 }
 
-/// If `text[idx..]` starts a string, raw string (`r`, `br`, `cr`), or char literal, returns the
-/// byte offset immediately following the literal. Lifetimes (`'a`, `'static`, `'_`) return `None`.
-pub fn advance_past_literal(text: &str, idx: usize) -> Option<usize> {
+/// Advances past a C/C++/`.lmnk` quoted string or character literal (`"..."`, `'...'`),
+/// handling escaped quotes (`'\"'`, `'\''`) and escaped backslashes (`'\\'`, `"\\"`) without
+/// mis-skipping closing quotes.
+fn advance_past_c_like_literal(text: &str, idx: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     if idx >= n {
         return None;
     }
-
-    let prev_is_ident = idx > 0 && is_ident_cont(bytes[idx - 1]);
     let ch = bytes[idx];
-
-    if !prev_is_ident {
-        let r_idx = if ch == b'r' {
-            Some(idx)
-        } else if matches!(ch, b'b' | b'c') && idx + 1 < n && bytes[idx + 1] == b'r' {
-            Some(idx + 1)
-        } else {
-            None
-        };
-        if let Some(ri) = r_idx {
-            let mut j = ri + 1;
-            let mut hashes = 0usize;
-            while j < n && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < n && bytes[j] == b'"' {
-                let mut closing = String::with_capacity(1 + hashes);
-                closing.push('"');
-                for _ in 0..hashes {
-                    closing.push('#');
-                }
-                return match text[j + 1..].find(&closing) {
-                    Some(rel) => Some(j + 1 + rel + closing.len()),
-                    None => Some(n),
-                };
-            }
-        }
-    }
-
-    let str_quote_idx = if ch == b'"' {
-        Some(idx)
-    } else if !prev_is_ident && matches!(ch, b'b' | b'c') && idx + 1 < n && bytes[idx + 1] == b'"' {
-        Some(idx + 1)
-    } else {
-        None
-    };
-    if let Some(sq) = str_quote_idx {
-        let mut j = sq + 1;
+    if ch == b'"' {
+        let mut j = idx + 1;
         while j < n {
             if bytes[j] == b'\\' {
-                j += 2;
+                j = (j + 2).min(n);
             } else if bytes[j] == b'"' {
                 return Some(j + 1);
             } else {
@@ -137,43 +99,33 @@ pub fn advance_past_literal(text: &str, idx: usize) -> Option<usize> {
         }
         return Some(n);
     }
-
-    let char_quote_idx = if ch == b'\'' && !prev_is_ident {
-        Some(idx)
-    } else if !prev_is_ident && ch == b'b' && idx + 1 < n && bytes[idx + 1] == b'\'' {
-        Some(idx + 1)
-    } else {
-        None
-    };
-    if let Some(q) = char_quote_idx {
-        if q + 1 < n && bytes[q + 1] == b'\\' {
-            let mut j = q + 2;
-            while j < n {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                } else if bytes[j] == b'\'' {
+    if ch == b'\'' {
+        if idx + 2 < n && bytes[idx + 1] == b'\\' {
+            // Skip `\` and the escaped byte itself (so `'\\'` and `'\''` close cleanly at the
+            // immediately following `'`).
+            let mut j = idx + 3;
+            while j < n && bytes[j] != b'\n' {
+                if bytes[j] == b'\'' {
                     return Some(j + 1);
-                } else if bytes[j] == b'\n' {
-                    break;
-                } else {
-                    j += 1;
                 }
+                j += 1;
             }
-        } else if q + 1 < n
-            && let Some(first_char) = text[q + 1..].chars().next()
+        } else if idx + 1 < n
+            && let Some(first_char) = text[idx + 1..].chars().next()
             && !matches!(first_char, '\'' | '\\' | '\n' | '\r')
         {
-            let after = q + 1 + first_char.len_utf8();
+            let after = idx + 1 + first_char.len_utf8();
             if after < n && bytes[after] == b'\'' {
                 return Some(after + 1);
             }
         }
     }
-
     None
 }
 
 /// Replaces `//` line comments and nested `/* ... */` block comments with spaces, preserving `\n`.
+/// Used for C/C++ headers, C/C++ tests, and `.lmnk` blueprints; Rust `.rs` files should use
+/// [`super::rust_ir::RustIr`] cached inside [`super::RepoTree`].
 pub fn strip_comments_preserve_lines(text: &str) -> String {
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -224,7 +176,7 @@ pub fn strip_comments_preserve_lines(text: &str) -> String {
             continue;
         }
 
-        if let Some(next_i) = advance_past_literal(text, i) {
+        if let Some(next_i) = advance_past_c_like_literal(text, i) {
             out.push_str(&text[i..next_i]);
             i = next_i;
             continue;
@@ -238,14 +190,14 @@ pub fn strip_comments_preserve_lines(text: &str) -> String {
     out
 }
 
-/// Replaces string and char literals with spaces while preserving line numbers.
+/// Replaces C/C++/`.lmnk` string and char literals with spaces while preserving line numbers.
 pub fn strip_literals_preserve_lines(clean_text: &str) -> String {
     let n = clean_text.len();
     let mut out = String::with_capacity(n);
     let mut i = 0;
 
     while i < n {
-        if let Some(next_i) = advance_past_literal(clean_text, i) {
+        if let Some(next_i) = advance_past_c_like_literal(clean_text, i) {
             let nl_count = clean_text.as_bytes()[i..next_i]
                 .iter()
                 .filter(|&&b| b == b'\n')
@@ -378,42 +330,28 @@ pub fn blank_cfg_test_modules(source: &str) -> String {
     ir.blank_cfg_test_exact(source)
 }
 
-/// Strips `#[cfg(test)]` items (exact byte ranges), comments, and string literals while preserving
-/// 1-based line numbers.
+/// Strips `#[cfg(test)]` items (exact byte ranges), comments, and string/char literals via
+/// [`super::rust_ir::RustIr`] while preserving 1-based line numbers and byte offsets.
 pub fn extract_non_test_code(source: &str) -> String {
-    let prod = blank_cfg_test_modules(source);
-    strip_literals_preserve_lines(&strip_comments_preserve_lines(&prod))
+    let ir = super::rust_ir::RustIr::parse(source);
+    ir.render_code_preserve_lines(source, false, false, true)
 }
 
-/// Strips comments and string/char literals while preserving `#[cfg(test)]` modules and 1-based
-/// line numbers. Used by test-attribute and `#[ignore]` scanners that must inspect unit tests.
+/// Strips comments and string/char literals via [`super::rust_ir::RustIr`] while preserving
+/// `#[cfg(test)]` modules and 1-based line numbers.
 pub fn strip_comments_and_literals_preserve_tests(source: &str) -> String {
-    let clean = strip_comments_preserve_lines(source);
-    strip_literals_preserve_lines(&clean)
+    let ir = super::rust_ir::RustIr::parse(source);
+    ir.render_code_preserve_lines(source, true, false, true)
 }
 
-/// Extracts ONLY test-module code (`#[cfg(test)]` spans) from `source`, stripping comments and
-/// string/char literals while preserving line structure.
+/// Extracts ONLY test-module code (`#[cfg(test)]` spans) from `source` via
+/// [`super::rust_ir::RustIr`], stripping comments and string/char literals while preserving lines.
 pub fn extract_test_only_code(source: &str) -> String {
     if !source.contains("cfg") || !source.contains("test") {
         return String::new();
     }
     let ir = super::rust_ir::RustIr::parse(source);
-    if ir.cfg_test_spans.is_empty() {
-        return String::new();
-    }
-    let mut only_test = vec![b' '; source.len()];
-    for (idx, &b) in source.as_bytes().iter().enumerate() {
-        if b == b'\n' {
-            only_test[idx] = b'\n';
-        }
-    }
-    for &(start, end) in &ir.cfg_test_spans {
-        let clamped_end = end.min(source.len());
-        only_test[start..clamped_end].copy_from_slice(&source.as_bytes()[start..clamped_end]);
-    }
-    let raw_test = String::from_utf8(only_test).unwrap_or_default();
-    strip_comments_and_literals_preserve_tests(&raw_test)
+    ir.render_test_only_code(source)
 }
 
 /// Returns all `(byte_offset, ident)` occurrences in `text`.
@@ -583,49 +521,11 @@ pub fn parse_rust_enum_variants(source: &str, enum_name: &str) -> Result<Vec<Str
 }
 
 /// Extracts all `pub [unsafe] extern "C" fn <name>(` exported symbol names from non-test Rust
-/// source (comments stripped, ABI string preserved).
+/// source via [`super::rust_ir::RustIr`].
 pub fn extract_extern_c_fns(source: &str) -> Vec<String> {
-    let prod = blank_cfg_test_modules(source);
-    let clean = strip_comments_preserve_lines(&prod);
-    let bytes = clean.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < n {
-        let Some((ident, next)) = read_ident(&clean, pos) else {
-            pos += 1;
-            continue;
-        };
-        if ident == "extern" {
-            let before = clean[..pos].trim_end();
-            let is_pub = before.ends_with("pub")
-                || before.ends_with("pub unsafe")
-                || (before.ends_with("unsafe")
-                    && before[..before.len() - "unsafe".len()]
-                        .trim_end()
-                        .ends_with("pub"));
-            if is_pub {
-                let abi_pos = skip_ws(bytes, next);
-                if clean[abi_pos..].starts_with("\"C\"") {
-                    let fn_pos = skip_ws(bytes, abi_pos + 3);
-                    if let Some((kw, after_kw)) = read_ident(&clean, fn_pos)
-                        && kw == "fn"
-                    {
-                        let name_pos = skip_ws(bytes, after_kw);
-                        if let Some((fn_name, after_name)) = read_ident(&clean, name_pos) {
-                            let paren = skip_ws(bytes, after_name);
-                            if paren < n && bytes[paren] == b'(' {
-                                out.push(fn_name.to_string());
-                                pos = paren + 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        pos = next;
-    }
-    out
+    let ir = super::rust_ir::RustIr::parse(source);
+    ir.extract_pub_extern_c_fns(source)
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
 }

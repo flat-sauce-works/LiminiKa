@@ -4,24 +4,40 @@
 //! Pure `f32` vector geometry, modified Gram-Schmidt orthonormalization, orthogonal residual
 //! projection, and deflated covariance PCA (`0` internal deps, `0` external deps, `0` `unsafe`).
 
-/// Computes the Euclidean L2 norm of `v` in `f64` accumulation for numerical stability.
+/// Computes the Euclidean L2 norm of `v` in `f64` accumulation (finite-guarded against `f32::MAX`
+/// squaring overflow).
 #[inline]
 #[must_use]
-pub fn l2_norm(v: &[f32]) -> f32 {
+pub fn l2_norm_f64(v: &[f32]) -> f64 {
+    let mut max_abs = 0.0_f64;
+    for &x in v {
+        if x.is_finite() {
+            let a = f64::from(x).abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return 0.0;
+    }
+    let inv = 1.0 / max_abs;
     let mut sum = 0.0_f64;
     for &x in v {
         if x.is_finite() {
-            let xd = f64::from(x);
-            sum += xd * xd;
+            let s = f64::from(x) * inv;
+            sum += s * s;
         }
     }
-    sum.sqrt() as f32
+    let norm = max_abs * sum.sqrt();
+    if norm.is_finite() { norm } else { 0.0 }
 }
 
-/// Computes the inner product `dot(a, b)` over the shared prefix in `f64` accumulation.
+/// Computes the inner product `dot(a, b)` over the shared prefix in `f64` accumulation, returning
+/// `0.0` fail-closed if the result overflows to non-finite.
 #[inline]
 #[must_use]
-pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+pub fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let mut sum = 0.0_f64;
     for i in 0..n {
@@ -31,34 +47,90 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
             sum += f64::from(ai) * f64::from(bi);
         }
     }
-    sum as f32
+    if sum.is_finite() { sum } else { 0.0 }
 }
 
-/// Computes the cosine similarity between `a` and `b`, returning `0.0` for degenerate inputs.
+/// Computes the Euclidean L2 norm of `v` in `f64` accumulation for numerical stability, saturating
+/// to `f32::MAX` if finite `f64` norm exceeds `f32` range.
+#[inline]
+#[must_use]
+pub fn l2_norm(v: &[f32]) -> f32 {
+    let n = l2_norm_f64(v);
+    if !n.is_finite() || n <= 0.0 {
+        0.0
+    } else if n > f64::from(f32::MAX) {
+        f32::MAX
+    } else {
+        n as f32
+    }
+}
+
+/// Computes the inner product `dot(a, b)` over the shared prefix in `f64` accumulation, clamped to
+/// finite `f32` bounds.
+#[inline]
+#[must_use]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let sum = dot_f64(a, b);
+    if !sum.is_finite() {
+        0.0
+    } else {
+        sum.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+    }
+}
+
+/// Computes the cosine similarity between `a` and `b` in `f64`, returning `0.0` for degenerate or
+/// non-finite inputs.
 #[inline]
 #[must_use]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    let na = l2_norm(a);
-    let nb = l2_norm(b);
-    if na <= 1e-12 || nb <= 1e-12 {
+    let na = l2_norm_f64(a);
+    let nb = l2_norm_f64(b);
+    if !na.is_finite() || !nb.is_finite() || na <= 1e-12 || nb <= 1e-12 {
         return 0.0;
     }
-    (dot_f32(a, b) / (na * nb)).clamp(-1.0, 1.0)
+    let n = a.len().min(b.len());
+    let inv_a = 1.0 / na;
+    let inv_b = 1.0 / nb;
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let ai = a[i];
+        let bi = b[i];
+        if ai.is_finite() && bi.is_finite() {
+            sum += (f64::from(ai) * inv_a) * (f64::from(bi) * inv_b);
+        }
+    }
+    if !sum.is_finite() {
+        0.0
+    } else {
+        sum.clamp(-1.0, 1.0) as f32
+    }
 }
 
-/// Normalizes `v` in-place to unit L2 norm, returning the original norm (zero-safe).
+/// Normalizes `v` in-place to unit L2 norm in `f64`, returning the original finite norm (zero-safe).
 #[inline]
 pub fn normalize_in_place(v: &mut [f32]) -> f32 {
-    let norm = l2_norm(v);
-    if norm <= 1e-12 {
+    let norm = l2_norm_f64(v);
+    if !norm.is_finite() || norm <= 1e-12 {
         v.fill(0.0);
         return 0.0;
     }
-    let inv = 1.0 / norm;
     for x in v.iter_mut() {
-        *x = if x.is_finite() { *x * inv } else { 0.0 };
+        *x = if x.is_finite() {
+            let scaled = f64::from(*x) / norm;
+            if scaled.is_finite() {
+                scaled as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
     }
-    norm
+    if norm > f64::from(f32::MAX) {
+        f32::MAX
+    } else {
+        norm as f32
+    }
 }
 
 /// Builds a deterministic modified Gram-Schmidt orthonormal basis from `vectors` (up to `max_rank`).
@@ -79,13 +151,22 @@ pub fn build_orthonormal_basis(vectors: &[Vec<f32>], max_rank: usize) -> Vec<Vec
         if cand.len() != dim {
             continue;
         }
-        let mut v = cand.clone();
+        let mut v: Vec<f32> = cand
+            .iter()
+            .map(|&x| if x.is_finite() { x } else { 0.0 })
+            .collect();
+        if normalize_in_place(&mut v) <= 1e-12 {
+            continue;
+        }
         // Two passes of modified Gram-Schmidt preserve orthogonality on ill-conditioned samples.
         for _ in 0..2 {
             for b in &basis {
-                let proj = dot_f32(&v, b);
-                for (vi, &bi) in v.iter_mut().zip(b.iter()) {
-                    *vi -= proj * bi;
+                let proj = dot_f64(&v, b);
+                if proj.is_finite() {
+                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                        let next = f64::from(*vi) - proj * f64::from(bi);
+                        *vi = if next.is_finite() { next as f32 } else { 0.0 };
+                    }
                 }
             }
         }
@@ -110,7 +191,12 @@ pub fn project_orthogonal_residual(
             .zip(mean.iter())
             .map(|(&v, &m)| {
                 if v.is_finite() && m.is_finite() {
-                    v - m
+                    let d = f64::from(v) - f64::from(m);
+                    if d.is_finite() {
+                        d.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 }
@@ -121,21 +207,32 @@ pub fn project_orthogonal_residual(
             .map(|&v| if v.is_finite() { v } else { 0.0 })
             .collect()
     };
-    let centered_norm = l2_norm(&centered);
-    if centered_norm <= 1e-12 {
+    let centered_norm = l2_norm_f64(&centered);
+    if !centered_norm.is_finite() || centered_norm <= 1e-12 {
         return (centered, 0.0);
     }
     for b in basis {
         if b.len() != centered.len() {
             continue;
         }
-        let proj = dot_f32(&centered, b);
-        for (vi, &bi) in centered.iter_mut().zip(b.iter()) {
-            *vi -= proj * bi;
+        let proj = dot_f64(&centered, b);
+        if proj.is_finite() {
+            for (vi, &bi) in centered.iter_mut().zip(b.iter()) {
+                let next = f64::from(*vi) - proj * f64::from(bi);
+                *vi = if next.is_finite() {
+                    next.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+                } else {
+                    0.0
+                };
+            }
         }
     }
-    let res_norm = l2_norm(&centered);
-    let ortho_ratio = (res_norm / centered_norm).clamp(0.0, 1.0);
+    let res_norm = l2_norm_f64(&centered);
+    let ortho_ratio = if res_norm.is_finite() && centered_norm > 1e-12 {
+        (res_norm / centered_norm).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     (centered, ortho_ratio)
 }
 
@@ -195,20 +292,40 @@ pub fn extract_principal_components(rows: &[Vec<f32>], max_rank: usize) -> Vec<V
         for _ in 0..POWER_ITERS {
             next.fill(0.0);
             for row in &work {
-                let proj = f64::from(dot_f32(row, &v));
-                for (acc, &x) in next.iter_mut().zip(row.iter()) {
-                    *acc += proj * f64::from(x);
+                let proj = dot_f64(row, &v);
+                if proj.is_finite() {
+                    for (acc, &x) in next.iter_mut().zip(row.iter()) {
+                        let term = proj * f64::from(x);
+                        if term.is_finite() {
+                            *acc += term;
+                        }
+                    }
                 }
             }
+            let max_abs = next
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .map(f64::abs)
+                .fold(0.0_f64, f64::max);
+            if max_abs <= 1e-12 || !max_abs.is_finite() {
+                v.fill(0.0);
+                break;
+            }
+            let inv_max = 1.0 / max_abs;
             for (dst, &src) in v.iter_mut().zip(next.iter()) {
-                *dst = src as f32;
+                let scaled = if src.is_finite() { src * inv_max } else { 0.0 };
+                *dst = scaled as f32;
             }
             // Re-orthogonalize against all previously extracted eigenvectors (2-pass).
             for _ in 0..2 {
                 for b in &basis {
-                    let p = dot_f32(&v, b);
-                    for (vi, &bi) in v.iter_mut().zip(b.iter()) {
-                        *vi -= p * bi;
+                    let p = dot_f64(&v, b);
+                    if p.is_finite() {
+                        for (vi, &bi) in v.iter_mut().zip(b.iter()) {
+                            let d = f64::from(*vi) - p * f64::from(bi);
+                            *vi = if d.is_finite() { d as f32 } else { 0.0 };
+                        }
                     }
                 }
             }
@@ -234,9 +351,16 @@ pub fn extract_principal_components(rows: &[Vec<f32>], max_rank: usize) -> Vec<V
 
         // Deflate `work` along `v`.
         for row in &mut work {
-            let p = dot_f32(row, &v);
-            for (ri, &vi) in row.iter_mut().zip(v.iter()) {
-                *ri -= p * vi;
+            let p = dot_f64(row, &v);
+            if p.is_finite() {
+                for (ri, &vi) in row.iter_mut().zip(v.iter()) {
+                    let d = f64::from(*ri) - p * f64::from(vi);
+                    *ri = if d.is_finite() {
+                        d.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
         basis.push(v);
@@ -265,5 +389,64 @@ mod tests {
         assert!(res[0].abs() < 1e-2);
         assert!((res[2] - 1.0).abs() < 1e-5);
         assert!(ratio > 0.1 && ratio < 0.3);
+    }
+
+    #[test]
+    fn finite_float_bulwark_guards_nan_inf_and_f32_max_across_projection_math() {
+        use crate::alignment::linear_gram_alignment;
+        use crate::null_calibration::RobustScalarSummary;
+        use crate::procrustes::{PairLayout, compute_2d_procrustes_phase_deltas_rad};
+        use crate::simhash::{DEFAULT_SIMHASH_SEED, RademacherSimHash};
+
+        let huge = vec![f32::MAX, f32::MAX, 1.0, 0.0];
+        let sim = cosine_similarity(&huge, &huge);
+        assert!(sim.is_finite() && (sim - 1.0).abs() < 1e-5);
+
+        let mut dirty = vec![f32::NAN, f32::INFINITY, f32::MAX, -f32::MAX];
+        let norm = normalize_in_place(&mut dirty);
+        assert!(norm.is_finite());
+        assert!(dirty.iter().all(|v| v.is_finite()));
+
+        let basis = build_orthonormal_basis(&[vec![f32::NAN, 1e38, 0.0], vec![0.0, 0.0, 1e38]], 2);
+        assert_eq!(basis.len(), 2);
+        assert!(basis.iter().flatten().all(|v| v.is_finite()));
+
+        let pcs = extract_principal_components(&[vec![1e30, 0.0, 0.0], vec![-1e30, 0.0, 0.0]], 1);
+        assert_eq!(pcs.len(), 1);
+        assert!(pcs[0].iter().all(|v| v.is_finite()));
+
+        let align = linear_gram_alignment(
+            &[vec![1e30, 0.0], vec![0.0, 1e30], vec![1e30, 1e30]],
+            &[vec![1e30, 0.0], vec![0.0, 1e30], vec![1e30, 1e30]],
+        );
+        assert!(align.is_finite() && (align - 1.0).abs() < 1e-5);
+
+        // Huge slice_count with empty inputs must return empty Vec without OOM.
+        let oom_guard = compute_2d_procrustes_phase_deltas_rad(
+            PairLayout::HalfSplit,
+            usize::MAX / 4,
+            2,
+            &[],
+            &[],
+        );
+        assert!(oom_guard.is_empty());
+
+        let proc_nan = compute_2d_procrustes_phase_deltas_rad(
+            PairLayout::Interleaved,
+            1,
+            4,
+            &[f32::NAN, 1.0, 1.0, 0.0],
+            &[f32::INFINITY, 0.0, 0.0, 1.0],
+        );
+        assert!(proc_nan.iter().all(|v| v.is_finite()));
+
+        let summary = RobustScalarSummary::from_values(&[-f32::MAX, f32::MAX, f32::NAN]).unwrap();
+        assert!(summary.mean.is_finite() && summary.std.is_finite() && summary.mad.is_finite());
+        assert!(summary.high_bound().is_finite());
+
+        let hasher = RademacherSimHash::new(8, DEFAULT_SIMHASH_SEED).unwrap();
+        let sig_huge = hasher.encode(&[f32::MAX; 8]);
+        assert_ne!(sig_huge, 0);
+        assert!(RademacherSimHash::new(usize::MAX, DEFAULT_SIMHASH_SEED).is_none());
     }
 }

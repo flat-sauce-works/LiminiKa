@@ -16,7 +16,6 @@
 //!    - Verifies that every `MONITORED_ERROR_ENUMS` entry with `forbid_raw_string == true`
 //!      declares strictly zero `String`, `PathBuf`, `OsString`, or `Vec` payload fields.
 
-use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
@@ -24,10 +23,7 @@ use crate::envelope::{
     CONFINED_SECRET_TYPE_NAMES, MAX_DECLASSIFY_CALLS, MIN_CONFINEMENT_COMMENT_BODY_CHARS,
     MONITORED_ERROR_ENUMS, SECURITY_ERROR_FORBIDDEN_FIELD_TYPES, WORKSPACE_CRATES, WorkspaceTier,
 };
-use crate::scanner::{
-    blank_cfg_test_modules, extract_non_test_code, iter_all_attributes, iter_idents,
-    line_number_at, read_ident, rel_posix, skip_ws, strip_attributes_preserve_lines, walk_rs_files,
-};
+use crate::scanner::{RepoTree, RustIr, iter_idents, line_number_at, rel_posix, walk_rs_files};
 
 fn is_declassify_method_name(ident: &str) -> bool {
     ALLOWED_DECLASSIFY_DEFINITIONS
@@ -100,13 +96,23 @@ fn has_substantive_confinement_comment(
 /// - Forbidden `#[derive(Debug/PartialEq/Eq/Hash)]` on `Confined*` and registered secret types.
 ///
 /// Returns `(violations, declassify_call_count)`.
+#[cfg(test)]
 pub fn scan_declassify_constitution_source(
     raw_source: &str,
     rel_path: &str,
 ) -> (Vec<String>, usize) {
+    let ir = RustIr::parse(raw_source);
+    scan_declassify_constitution_ir(raw_source, &ir, rel_path)
+}
+
+fn scan_declassify_constitution_ir(
+    raw_source: &str,
+    ir: &RustIr,
+    rel_path: &str,
+) -> (Vec<String>, usize) {
     let mut violations = Vec::new();
-    let code_only = extract_non_test_code(raw_source);
-    let prod_text = blank_cfg_test_modules(raw_source);
+    let code_only = ir.render_code_preserve_lines(raw_source, false, false, true);
+    let prod_text = ir.blank_cfg_test_exact(raw_source);
     let prod_lines: Vec<&str> = prod_text.lines().collect();
     let code_bytes = code_only.as_bytes();
     let idents = iter_idents(&code_only);
@@ -169,129 +175,76 @@ pub fn scan_declassify_constitution_source(
         }
     }
 
-    // 2. Scan `#[derive(...)]` attributes immediately preceding `Confined*` and registered secret
-    //    struct/enum declarations.
-    let attrs = iter_all_attributes(&code_only);
-    for (idx_i, &(offset, ident)) in idents.iter().enumerate() {
-        if ident != "struct" && ident != "enum" {
+    // 2. Scan `#[derive(...)]` and `#[cfg_attr(..., derive(...))]` on `Confined*` and registered
+    //    secret struct/enum declarations via shared `RustIr::extract_prod_type_defs`.
+    for def in ir.extract_prod_type_defs(raw_source) {
+        if !is_confined_secret_type(&def.name) {
             continue;
         }
-        let Some(&(name_off, type_name)) = idents.get(idx_i + 1) else {
-            continue;
-        };
-        if !is_confined_secret_type(type_name) {
-            continue;
-        }
-        // Locate start of the item header (walking back past visibility modifiers like `pub`).
-        let before = &code_only[..offset];
-        let trimmed_before = before.trim_end();
-        let item_start = if let Some(last_semi_or_brace) = trimmed_before.rfind([';', '}']) {
-            last_semi_or_brace + 1
-        } else {
-            0
-        };
-        let type_line = line_number_at(&code_only, name_off);
-        for &(attr_off, is_inner, ref compact) in &attrs {
-            if is_inner || attr_off < item_start || attr_off >= offset {
-                continue;
-            }
-            let Some(inner) = compact
-                .strip_prefix("[derive(")
-                .and_then(|s| s.strip_suffix(")]"))
-            else {
-                continue;
-            };
-            for trait_tok in inner.split(',') {
-                let short = trait_tok.rsplit("::").next().unwrap_or(trait_tok);
-                if CONFINED_FORBIDDEN_DERIVES.contains(&short) {
-                    let attr_line = line_number_at(&code_only, attr_off);
-                    violations.push(format!(
-                        "Declassify constitution: {rel_path}:{attr_line}: forbidden \
-                         `#[derive({short})]` on secret-bearing type `{type_name}` (line \
-                         {type_line})"
-                    ));
-                }
+        for trait_name in &def.derives {
+            if CONFINED_FORBIDDEN_DERIVES.contains(&trait_name.as_str()) {
+                violations.push(format!(
+                    "Declassify constitution: {rel_path}:{}: forbidden `#[derive({trait_name})]` \
+                     on secret-bearing type `{}`",
+                    def.line, def.name
+                ));
             }
         }
     }
 
-    // Suppress unused variable warning on `code_bytes` if unused by future helpers.
     let _ = code_bytes;
     (violations, declassify_calls)
 }
 
 /// Scans `enum <enum_name> { ... }` in `raw_source` for forbidden raw heap string/path/byte-buffer
 /// field types (`String`, `PathBuf`, `OsString`, `Vec`).
+#[cfg(test)]
 pub fn scan_no_raw_string_in_security_error(
     raw_source: &str,
     rel_path: &str,
     enum_name: &str,
 ) -> Vec<String> {
+    let ir = RustIr::parse(raw_source);
+    scan_no_raw_string_in_security_error_ir(raw_source, &ir, rel_path, enum_name)
+}
+
+fn scan_no_raw_string_in_security_error_ir(
+    raw_source: &str,
+    ir: &RustIr,
+    rel_path: &str,
+    enum_name: &str,
+) -> Vec<String> {
     let mut violations = Vec::new();
-    let code = strip_attributes_preserve_lines(&extract_non_test_code(raw_source));
-    let bytes = code.as_bytes();
-    let n = bytes.len();
-    let mut pos = 0usize;
-
-    while pos < n {
-        let Some((ident, next)) = read_ident(&code, pos) else {
-            pos += 1;
-            continue;
-        };
-        if ident == "enum" {
-            let name_pos = skip_ws(bytes, next);
-            if let Some((found, after_name)) = read_ident(&code, name_pos)
-                && found == enum_name
-            {
-                let mut brace_pos = after_name;
-                while brace_pos < n && bytes[brace_pos] != b'{' && bytes[brace_pos] != b';' {
-                    brace_pos += 1;
-                }
-                if brace_pos >= n || bytes[brace_pos] != b'{' {
-                    violations.push(format!(
-                        "NoRawStringInSecurityError: `{rel_path}` (`{enum_name}`): missing enum \
-                         body `{{ ... }}`"
-                    ));
-                    return violations;
-                }
-                let body_start = brace_pos + 1;
-                let mut i = body_start;
-                let mut depth = 1usize;
-                while i < n && depth > 0 {
-                    if bytes[i] == b'{' {
-                        depth += 1;
-                    } else if bytes[i] == b'}' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                let body = &code[body_start..i];
-                for (rel_off, tok) in iter_idents(body) {
-                    if SECURITY_ERROR_FORBIDDEN_FIELD_TYPES.contains(&tok) {
-                        let lineno = line_number_at(&code, body_start + rel_off);
-                        violations.push(format!(
-                            "NoRawStringInSecurityError: {rel_path}:{lineno}: security boundary \
-                             error enum `{enum_name}` must not carry raw `{tok}` payload"
-                        ));
-                    }
-                }
-                return violations;
-            }
-        }
-        pos = next;
+    let Some(def) = ir
+        .extract_prod_type_defs(raw_source)
+        .into_iter()
+        .find(|d| d.is_enum && d.name == enum_name)
+    else {
+        violations.push(format!(
+            "NoRawStringInSecurityError: `{rel_path}`: missing `pub enum {enum_name}` definition"
+        ));
+        return violations;
+    };
+    if def.body_open_tok.is_none() {
+        violations.push(format!(
+            "NoRawStringInSecurityError: `{rel_path}` (`{enum_name}`): missing enum body `{{ ... }}`"
+        ));
+        return violations;
     }
-
-    violations.push(format!(
-        "NoRawStringInSecurityError: `{rel_path}`: missing `pub enum {enum_name}` definition"
-    ));
+    for (lineno, tok) in &def.body_type_idents {
+        if SECURITY_ERROR_FORBIDDEN_FIELD_TYPES.contains(&tok.as_str()) {
+            violations.push(format!(
+                "NoRawStringInSecurityError: {rel_path}:{lineno}: security boundary error enum \
+                 `{enum_name}` must not carry raw `{tok}` payload"
+            ));
+        }
+    }
     violations
 }
 
-/// Runs both `declassify_constitution` and `NoRawStringInSecurityError` across the workspace.
-pub fn check_confinement_constitution(repo_root: &Path) -> Vec<String> {
+/// Runs both `declassify_constitution` and `NoRawStringInSecurityError` across the workspace
+/// using the shared [`RepoTree`] parse cache.
+pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     let mut total_calls = 0usize;
 
@@ -305,10 +258,10 @@ pub fn check_confinement_constitution(repo_root: &Path) -> Vec<String> {
         }
         for rs_file in walk_rs_files(&src_dir) {
             let rel = rel_posix(repo_root, &rs_file);
-            let Ok(raw) = fs::read_to_string(&rs_file) else {
+            let Ok(parsed) = tree.get_or_parse_rs(repo_root, &rel) else {
                 continue;
             };
-            let (file_v, calls) = scan_declassify_constitution_source(&raw, &rel);
+            let (file_v, calls) = scan_declassify_constitution_ir(&parsed.source, &parsed.ir, &rel);
             violations.extend(file_v);
             total_calls += calls;
         }
@@ -325,10 +278,11 @@ pub fn check_confinement_constitution(repo_root: &Path) -> Vec<String> {
         if !spec.forbid_raw_string {
             continue;
         }
-        match fs::read_to_string(repo_root.join(spec.file)) {
-            Ok(raw) => {
-                violations.extend(scan_no_raw_string_in_security_error(
-                    &raw,
+        match tree.get_or_parse_rs(repo_root, spec.file) {
+            Ok(parsed) => {
+                violations.extend(scan_no_raw_string_in_security_error_ir(
+                    &parsed.source,
+                    &parsed.ir,
                     spec.file,
                     spec.enum_name,
                 ));

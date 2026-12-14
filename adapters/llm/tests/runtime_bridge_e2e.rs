@@ -3789,8 +3789,29 @@ fn runtime_bridge_error_variants_are_sanitized_and_exercised() {
         .expect_err("unknown space must map to DomainRuntime");
     assert!(matches!(dr_err, RuntimeBridgeError::DomainRuntime(_)));
 
-    // 4. RuntimeBridgeError::SlotConstructionFailed (sanitized formatting)
-    let scf = RuntimeBridgeError::SlotConstructionFailed(ExecutorSlotId(9));
+    // 4. Genuine RuntimeBridgeError::SlotConstructionFailed via degenerate zero ContinuousOrthogonal
+    // hyperplane axis encoded inside an otherwise valid .lmnkc artifact.
+    let probes_8 = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+    let mut bad_art = bake_space_artifact(0x1111, geom, &probes_8, 1);
+    let dim = bad_art.fingerprint.activation_dim as usize;
+    bad_art.simhash_projection = liminika_llm::SimHashProjection::ContinuousOrthogonal {
+        axes: vec![vec![0.0_f32; dim]; liminika_llm::SIMHASH_BITS],
+    };
+    let mut bad_cache = LlmSlotCache::new(
+        tmp.join("bad_slot_cache"),
+        bad_art.fingerprint,
+        SlotMatchConfig::default(),
+        4,
+    );
+    bad_cache
+        .register_slot(ExecutorSlotId(9), "degenerate.lmnkc")
+        .expect("register degenerate slot");
+    bad_cache
+        .write_slot_cache(ExecutorSlotId(9), &bad_art)
+        .expect("write degenerate .lmnkc");
+    let scf = bad_cache
+        .ensure_loaded(SpaceId(0), ExecutorSlotId(9))
+        .expect_err("zero ContinuousOrthogonal axes must trigger genuine SlotConstructionFailed");
     assert!(matches!(
         scf,
         RuntimeBridgeError::SlotConstructionFailed(ExecutorSlotId(9))

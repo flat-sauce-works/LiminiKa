@@ -6,18 +6,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::compute_crc32_ieee;
 use liminika_host::{
     BrokerRecencyView, EXT_CACHE, ExecutorSlotId, SpaceId, validate_archive_relative_path,
 };
-use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_path};
+use liminika_store::{LocalFileIoError, read_confined_regular_file, write_atomic_confined_file};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, ShortTextMemory};
 use crate::confinement::REDACTED_LABEL;
@@ -663,24 +659,11 @@ impl LlmSlotCache {
         if !cache_rel_path.to_ascii_lowercase().ends_with(&expected_ext) {
             return Err(RuntimeBridgeError::InvalidCacheExtension);
         }
-        fs::create_dir_all(&self.cache_root).map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
-            slot: None,
-        })?;
-        let target = validate_confined_relative_path(&self.cache_root, cache_rel_path)?;
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| RuntimeBridgeError::Io {
-                kind: e.kind(),
-                slot: None,
-            })?;
-        }
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::SharedPrebake { error })?;
-        write_cache_file_atomic(&target, &encoded, None)?;
-        Ok(target)
+        write_atomic_confined_file(&self.cache_root, cache_rel_path, &encoded)
+            .map_err(|e| map_local_file_err(e, None))
     }
 
     /// Encodes `artifact` and writes it to the confined SSD `.lmnkc` path registered for `slot`.
@@ -699,24 +682,11 @@ impl LlmSlotCache {
                 space: None,
                 slot: Some(slot),
             })?;
-        fs::create_dir_all(&self.cache_root).map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
-            slot: Some(slot),
-        })?;
-        let target = validate_confined_relative_path(&self.cache_root, rel)?;
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| RuntimeBridgeError::Io {
-                kind: e.kind(),
-                slot: Some(slot),
-            })?;
-        }
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::Prebake { slot, error })?;
-        write_cache_file_atomic(&target, &encoded, Some(slot))?;
-        Ok(target)
+        write_atomic_confined_file(&self.cache_root, rel, &encoded)
+            .map_err(|e| map_local_file_err(e, Some(slot)))
     }
 
     fn intern_shared_model(
@@ -821,24 +791,8 @@ impl LlmSlotCache {
                     slot: Some(slot),
                 })?;
 
-        let disk_path = validate_confined_relative_path(&self.cache_root, &rel)?;
-        let file = File::open(&disk_path).map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
-            slot: Some(slot),
-        })?;
-        let mut raw = Vec::new();
-        file.take((MAX_LMNKC_BYTES as u64) + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| RuntimeBridgeError::Io {
-                kind: e.kind(),
-                slot: Some(slot),
-            })?;
-        if raw.len() > MAX_LMNKC_BYTES {
-            return Err(RuntimeBridgeError::Io {
-                kind: std::io::ErrorKind::InvalidData,
-                slot: Some(slot),
-            });
-        }
+        let raw = read_confined_regular_file(&self.cache_root, &rel, MAX_LMNKC_BYTES as u64)
+            .map_err(|e| map_local_file_err(e, Some(slot)))?;
 
         let payload_crc32 = compute_crc32_ieee(&raw);
         let decoded = match PrebakeArtifact::decode(&raw, &self.expected_fingerprint) {
@@ -1030,147 +984,17 @@ impl LlmSlotCache {
     }
 }
 
-struct TempCacheFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl TempCacheFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TempCacheFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn next_temp_cache_path(parent_dir: &Path, target: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos()) as u64;
-    let stem = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache.lmnkc");
-    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id());
-    parent_dir.join(file_name)
-}
-
-fn write_cache_file_atomic(
-    target: &Path,
-    bytes: &[u8],
-    slot: Option<ExecutorSlotId>,
-) -> Result<(), RuntimeBridgeError> {
-    const MAX_CREATE_ATTEMPTS: usize = 16;
-
-    let label = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache.lmnkc");
-    reject_symlink_or_reparse_at(target, label)?;
-
-    let parent_dir = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    if parent_dir != Path::new(".") {
-        fs::create_dir_all(parent_dir).map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
+fn map_local_file_err(err: LocalFileIoError, slot: Option<ExecutorSlotId>) -> RuntimeBridgeError {
+    match err {
+        LocalFileIoError::PathGuard(pg) => RuntimeBridgeError::PathGuard(pg),
+        LocalFileIoError::AlreadyExists => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::AlreadyExists,
             slot,
-        })?;
-    }
-
-    let mut created: Option<(PathBuf, File)> = None;
-    for _ in 0..MAX_CREATE_ATTEMPTS {
-        let candidate = next_temp_cache_path(parent_dir, target);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                created = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(RuntimeBridgeError::Io {
-                    kind: e.kind(),
-                    slot,
-                });
-            }
-        }
-    }
-    let (tmp_path, file) = created.ok_or(RuntimeBridgeError::Io {
-        kind: std::io::ErrorKind::AlreadyExists,
-        slot,
-    })?;
-    let mut guard = TempCacheFileGuard::new(tmp_path.clone());
-    {
-        let mut file = file;
-        file.write_all(bytes).map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
+        },
+        LocalFileIoError::LimitExceeded => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::InvalidData,
             slot,
-        })?;
-        file.sync_all().map_err(|e| RuntimeBridgeError::Io {
-            kind: e.kind(),
-            slot,
-        })?;
-    }
-
-    reject_symlink_or_reparse_at(target, label)?;
-    rename_cache_with_retry(&tmp_path, target).map_err(|e| RuntimeBridgeError::Io {
-        kind: e.kind(),
-        slot,
-    })?;
-    guard.disarm();
-    Ok(())
-}
-
-fn rename_cache_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        const MAX_ATTEMPTS: usize = 5;
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        const ERROR_LOCK_VIOLATION: i32 = 33;
-        let mut last_err = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match fs::rename(from, to) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if (e.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(
-                            e.raw_os_error(),
-                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-                        ))
-                        && attempt + 1 < MAX_ATTEMPTS =>
-                {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64 + 1) * 5));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "rename retry exhausted",
-            )
-        }))
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to)
+        },
+        LocalFileIoError::Io { kind, .. } => RuntimeBridgeError::Io { kind, slot },
     }
 }

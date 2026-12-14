@@ -21,19 +21,89 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS, BoundaryRole, CrateSpec,
-    ENVELOPE_AXIOMS, EnvelopeAxiomId, FFI_PTR_THIN_SHELL_FILE,
+    ENVELOPE_AXIOMS, EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
+    FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS, FFI_PTR_THIN_SHELL_FILE,
     FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES,
+    M1_ALLOWED_STD_ENV_SRC_FILES, M1_ALLOWED_STD_OS_SRC_FILES, M4_ALLOWED_IGNORED_DOCTEST_FILES,
     M4_COMPILE_FAIL_SCAN_PREFIXES, WORKSPACE_CRATES,
 };
 use crate::scanner::{RepoTree, RustIr, TokKind};
+
+const RUST_UNARY_DEREF_PRECEDING_KEYWORDS: &[&str] = &[
+    "return", "match", "if", "else", "while", "for", "loop", "break", "continue", "in", "as",
+    "ref", "mut", "const", "let", "yield", "unsafe", "move", "where",
+];
+
+fn check_m1_std_sub_capability(
+    sub: &str,
+    leaf: Option<&str>,
+    is_wildcard: bool,
+    line: usize,
+    rel_path: &str,
+    spec: &CrateSpec,
+    violations: &mut Vec<String>,
+) {
+    let allow_fs = spec.allowed_std_fs_src_files.contains(&rel_path);
+    let allow_net = spec.allowed_std_net_src_files.contains(&rel_path);
+    let allow_time = spec.allowed_std_time_src_files.contains(&rel_path);
+    let allow_process = spec.allowed_std_process_src_files.contains(&rel_path);
+    let allow_os = M1_ALLOWED_STD_OS_SRC_FILES.contains(&rel_path);
+    let allow_env = M1_ALLOWED_STD_ENV_SRC_FILES.contains(&rel_path);
+
+    let msg = match sub {
+        "fs" if !allow_fs => Some(format!(
+            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::fs` reference in `{}`",
+            spec.dir
+        )),
+        "net" if !allow_net => Some(format!(
+            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::net` reference in `{}`",
+            spec.dir
+        )),
+        "process" if !allow_process => Some(format!(
+            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::process` reference in `{}`",
+            spec.dir
+        )),
+        "os" if !allow_os => Some(format!(
+            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::os` reference in `{}` (confined to M1_ALLOWED_STD_OS_SRC_FILES)",
+            spec.dir
+        )),
+        "env" if !allow_env => Some(format!(
+            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::env` reference in `{}` (confined to M1_ALLOWED_STD_ENV_SRC_FILES)",
+            spec.dir
+        )),
+        "time" if !allow_time => {
+            let allowed_duration = !is_wildcard && leaf == Some("Duration");
+            (!allowed_duration).then(|| {
+                format!(
+                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+                     `std::time` reference in `{}` (only `std::time::Duration` is permitted)",
+                    spec.dir
+                )
+            })
+        }
+        _ => None,
+    };
+    if let Some(m) = msg
+        && !violations.contains(&m)
+    {
+        violations.push(m);
+    }
+}
 
 /// Checks Axiom M1 on one production source file using its pre-parsed [`RustIr`].
 ///
 /// Rejects:
 /// - Any fail-closed `RustIr` parse error (unbalanced braces, unclosed `#[cfg(test)]`, etc.)
+/// - `extern crate std` / `extern crate core` (with or without `as ...`)
 /// - `use std as ...`, `use std::*`, `use core as ...`, `use core::*`
-/// - Brace-expanded `std::{fs, net, time, process, env}` imports violating the crate's allowed
-///   capability list (`env` is denied on `zero_external_deps_transitive` non-transport files).
+/// - `#[path = "..."]` module redirection and `include!(...)` source splicing
+/// - Brace-expanded `use std::{...}` and inline `std::{fs, net, time, process, os, env}` paths
+///   violating the crate's Default-Deny capability set (normalized across `r#` raw idents).
 pub fn audit_axiom_m1_source(
     source: &str,
     ir: &RustIr,
@@ -48,13 +118,39 @@ pub fn audit_axiom_m1_source(
         ));
     }
 
-    let allow_fs = spec.allowed_std_fs_src_files.contains(&rel_path);
-    let allow_net = spec.allowed_std_net_src_files.contains(&rel_path);
-    let allow_time = spec.allowed_std_time_src_files.contains(&rel_path);
-    let allow_process = spec.allowed_std_process_src_files.contains(&rel_path);
-    let is_realization_transport = spec.boundary_role == BoundaryRole::Realization && allow_net;
-    let forbid_env = spec.zero_external_deps_transitive && !is_realization_transport;
+    // 1. Ban `extern crate std` / `extern crate core` in System production `src/`.
+    for ext in ir.extract_prod_extern_crate_aliases(source) {
+        if BANNED_STD_ALIAS_OR_WILDCARD_ROOTS.contains(&ext.crate_name.as_str()) {
+            violations.push(format!(
+                "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: `extern crate {}` is \
+                 forbidden in System production code",
+                ext.line, ext.crate_name
+            ));
+        }
+    }
 
+    // 2. Ban `#[path = "..."]` module inclusion and `include!(...)` macro splicing in `src/`.
+    for attr in ir.iter_attributes(source, false) {
+        if !attr.is_inner
+            && (attr.compact.starts_with("[path=") || attr.compact.contains("::path="))
+        {
+            violations.push(format!(
+                "Envelope Axiom M1 (source confinement): {rel_path}:{}: `#[path = ...]` is \
+                 forbidden in System production code",
+                attr.line
+            ));
+        }
+    }
+    for (line, macro_name) in ir.extract_prod_macro_calls(source) {
+        if macro_name == "include" {
+            violations.push(format!(
+                "Envelope Axiom M1 (source confinement): {rel_path}:{line}: `include!()` is \
+                 forbidden in System production code"
+            ));
+        }
+    }
+
+    // 3. Brace-expanded `use` paths.
     for entry in ir.extract_prod_use_paths(source) {
         let Some(root) = entry.segments.first().map(String::as_str) else {
             continue;
@@ -83,50 +179,127 @@ pub fn audit_axiom_m1_source(
         let Some(sub) = entry.segments.get(1).map(String::as_str) else {
             continue;
         };
-        match sub {
-            "fs" if !allow_fs => {
-                violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: disallowed \
-                     `std::fs` import in `{}`",
-                    entry.line, spec.dir
-                ));
-            }
-            "net" if !allow_net => {
-                violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: disallowed \
-                     `std::net` import in `{}`",
-                    entry.line, spec.dir
-                ));
-            }
-            "process" if !allow_process => {
-                violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: disallowed \
-                     `std::process` import in `{}`",
-                    entry.line, spec.dir
-                ));
-            }
-            "env" if forbid_env => {
-                violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: disallowed \
-                     `std::env` import in pure crate `{}`",
-                    entry.line, spec.dir
-                ));
-            }
-            "time" if !allow_time => {
-                let leaf = entry.segments.get(2).map(String::as_str);
-                let allowed_duration = !entry.is_wildcard && leaf == Some("Duration");
-                if !allowed_duration {
-                    violations.push(format!(
-                        "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: disallowed \
-                         `std::time` import in `{}` (only `std::time::Duration` is permitted)",
-                        entry.line, spec.dir
-                    ));
-                }
-            }
-            _ => {}
-        }
+        let leaf = entry.segments.get(2).map(String::as_str);
+        check_m1_std_sub_capability(
+            sub,
+            leaf,
+            entry.is_wildcard,
+            entry.line,
+            rel_path,
+            spec,
+            &mut violations,
+        );
     }
+
+    // 4. Inline `std::<cap>::...` token paths (e.g. `std::os::...`, `std::env::var`, `r#std::r#net`).
+    let n = ir.tokens.len();
+    for i in 0..n.saturating_sub(2) {
+        let tok = ir.tokens[i];
+        if ir.is_in_cfg_test(tok.start) || tok.kind != TokKind::Ident {
+            continue;
+        }
+        if ir.ident_text(tok, source) != "std" {
+            continue;
+        }
+        if i > 0 && ir.tokens[i - 1].kind == TokKind::DoubleColon {
+            let prev_is_leading = i == 1
+                || !matches!(
+                    ir.tokens[i - 2].kind,
+                    TokKind::Ident | TokKind::CloseParen | TokKind::CloseBracket
+                );
+            if !prev_is_leading {
+                continue;
+            }
+        }
+        if ir.tokens[i + 1].kind != TokKind::DoubleColon || ir.tokens[i + 2].kind != TokKind::Ident
+        {
+            continue;
+        }
+        let sub = ir.ident_text(ir.tokens[i + 2], source);
+        let leaf = if i + 4 < n
+            && ir.tokens[i + 3].kind == TokKind::DoubleColon
+            && ir.tokens[i + 4].kind == TokKind::Ident
+        {
+            Some(ir.ident_text(ir.tokens[i + 4], source))
+        } else {
+            None
+        };
+        let is_wildcard = i + 4 < n
+            && ir.tokens[i + 3].kind == TokKind::DoubleColon
+            && ir.tokens[i + 4].kind == TokKind::Punct(b'*');
+        check_m1_std_sub_capability(
+            sub,
+            leaf,
+            is_wildcard,
+            tok.line,
+            rel_path,
+            spec,
+            &mut violations,
+        );
+    }
+
     violations
+}
+
+/// Checks whether token index `ident_idx` (a function/constructor call target followed by `(` or
+/// `::<`) is rooted at `ffi_ptr::...` inside the `unsafe { ... }` block `[open_idx + 1, close_idx)`.
+fn call_path_root_ident<'a>(
+    ir: &RustIr,
+    source: &'a str,
+    ident_idx: usize,
+    min_idx: usize,
+) -> &'a str {
+    let mut cur = ident_idx;
+    while cur >= min_idx + 2
+        && ir.tokens[cur - 1].kind == TokKind::DoubleColon
+        && ir.tokens[cur - 2].kind == TokKind::Ident
+    {
+        cur -= 2;
+    }
+    ir.ident_text(ir.tokens[cur], source)
+}
+
+/// Checks whether `ext_fn` body `{ ... }` is strictly a single root call to an approved panic
+/// guard (`ffi_guard(...)` / `ffi_guard_val(...)` / `catch_unwind(...)`, optionally path-qualified).
+pub fn extern_c_body_has_root_guard(
+    ir: &RustIr,
+    source: &str,
+    body_open_tok: usize,
+    body_close_tok: usize,
+) -> bool {
+    let mut cur = body_open_tok + 1;
+    if cur >= body_close_tok {
+        return false;
+    }
+    // Allow optional path prefix like `crate::ffi_guard(` or `std::panic::catch_unwind(`.
+    if ir.tokens[cur].kind == TokKind::DoubleColon {
+        cur += 1;
+    }
+    let mut last_ident_idx = None;
+    while cur < body_close_tok && ir.tokens[cur].kind == TokKind::Ident {
+        last_ident_idx = Some(cur);
+        if cur + 1 < body_close_tok && ir.tokens[cur + 1].kind == TokKind::DoubleColon {
+            cur += 2;
+            continue;
+        }
+        break;
+    }
+    let Some(callee_idx) = last_ident_idx else {
+        return false;
+    };
+    let callee = ir.ident_text(ir.tokens[callee_idx], source);
+    if !FFI_REQUIRED_GUARD_CALLEES.contains(&callee) {
+        return false;
+    }
+    let open_p = callee_idx + 1;
+    if open_p >= body_close_tok || ir.tokens[open_p].kind != TokKind::OpenParen {
+        return false;
+    }
+    let Some(close_p) = ir.tokens[open_p].pair else {
+        return false;
+    };
+    close_p + 1 == body_close_tok
+        || (close_p + 2 == body_close_tok && ir.tokens[close_p + 1].kind == TokKind::Punct(b';'))
 }
 
 /// Checks Axiom M3a (FFI pointer flow isolation & token-based `extern "C"` panic-guard) on one
@@ -152,7 +325,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
     }
 
     // 2. Outside `ffi_ptr.rs`, every `unsafe { ... }` block may ONLY invoke `ffi_ptr::*`
-    //    constructors (zero raw deref, `.add`, `.offset`, `from_raw_parts*`, `.read`, `.write`).
+    //    constructors (plus safe `Ok`/`Err`/`Some` and `.get()`/`.is_null()`).
     if !is_ptr_shell {
         for (kw_idx, open_idx, close_idx) in ir.iter_prod_unsafe_blocks(source) {
             let block_line = ir.tokens[kw_idx].line;
@@ -167,7 +340,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
             let mut i = open_idx + 1;
             while i < close_idx {
                 let tok = ir.tokens[i];
-                let text = &source[tok.start..tok.end];
+                let text = ir.ident_text(tok, source);
                 if tok.kind == TokKind::Ident
                     && text == "ffi_ptr"
                     && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::DoubleColon)
@@ -185,18 +358,19 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                     ));
                 }
                 if tok.kind == TokKind::Punct(b'*') {
-                    // Reject unary pointer dereference `*ptr` inside `unsafe` outside `ffi_ptr.rs`
-                    // (allow binary multiplication only when preceded by an ident/number/`)`/`]`).
-                    let prev_kind = (i > open_idx + 1).then(|| ir.tokens[i - 1].kind);
-                    let looks_binary = matches!(
-                        prev_kind,
-                        Some(
-                            TokKind::Ident
-                                | TokKind::Number
-                                | TokKind::CloseParen
-                                | TokKind::CloseBracket
-                        )
-                    );
+                    // Reject unary pointer dereference `*ptr` inside `unsafe` outside `ffi_ptr.rs`,
+                    // including keyword-preceded forms such as `return *p`, `if *p`, `match *p`.
+                    let looks_binary = if i > open_idx + 1 {
+                        let prev = ir.tokens[i - 1];
+                        match prev.kind {
+                            TokKind::Number | TokKind::CloseParen | TokKind::CloseBracket => true,
+                            TokKind::Ident => !RUST_UNARY_DEREF_PRECEDING_KEYWORDS
+                                .contains(&ir.ident_text(prev, source)),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
                     if !looks_binary {
                         violations.push(format!(
                             "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: raw pointer \
@@ -206,18 +380,42 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                         ));
                     }
                 }
-                if tok.kind == TokKind::Punct(b'.')
-                    && let Some(next_tok) = ir.tokens.get(i + 1)
-                    && next_tok.kind == TokKind::Ident
+                // Whitelist all function and method calls inside `unsafe` outside `ffi_ptr.rs`.
+                if tok.kind == TokKind::Ident
+                    && !RUST_UNARY_DEREF_PRECEDING_KEYWORDS.contains(&text)
                 {
-                    let method = &source[next_tok.start..next_tok.end];
-                    if matches!(method, "read" | "write" | "cast_mut") {
-                        violations.push(format!(
-                            "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: raw pointer \
-                             method `.{method}()` inside `unsafe` is confined to \
-                             `{FFI_PTR_THIN_SHELL_FILE}`",
-                            next_tok.line
-                        ));
+                    let is_call_like = ir
+                        .tokens
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == TokKind::OpenParen)
+                        || (ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::DoubleColon)
+                            && ir.tokens.get(i + 2).map(|t| t.kind) == Some(TokKind::Punct(b'<')));
+                    if is_call_like {
+                        let is_method =
+                            i > open_idx + 1 && ir.tokens[i - 1].kind == TokKind::Punct(b'.');
+                        if is_method {
+                            if !FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS.contains(&text) {
+                                violations.push(format!(
+                                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: \
+                                     non-whitelisted method `.{text}()` inside `unsafe` is \
+                                     confined to `{FFI_PTR_THIN_SHELL_FILE}`",
+                                    tok.line
+                                ));
+                            }
+                        } else {
+                            let root = call_path_root_ident(ir, source, i, open_idx + 1);
+                            let allowed_free = root == "ffi_ptr"
+                                || (root == text
+                                    && FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS.contains(&text));
+                            if !allowed_free {
+                                violations.push(format!(
+                                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: \
+                                     non-whitelisted call `{text}(...)` inside `unsafe` outside \
+                                     `{FFI_PTR_THIN_SHELL_FILE}` (only `ffi_ptr::*` is permitted)",
+                                    tok.line
+                                ));
+                            }
+                        }
                     }
                 }
                 i += 1;
@@ -232,30 +430,15 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
         }
     }
 
-    // 3. Token-based verification that EVERY `pub [unsafe] extern "C" fn` (safe and unsafe alike)
-    //    invokes an approved panic-boundary guard (`ffi_guard` / `ffi_guard_val` / `catch_unwind`)
-    //    as a genuine function call inside its body.
+    // 3. Token-based verification that EVERY `pub` / `#[no_mangle]` `extern "C"` / `"C-unwind"`
+    //    export wraps its ENTIRE body at the root in `ffi_guard(...)` / `ffi_guard_val(...)` /
+    //    `catch_unwind(...)`.
     for ext_fn in ir.extract_pub_extern_c_fns(source) {
-        let mut has_guard_call = false;
-        let mut i = ext_fn.body_open_tok + 1;
-        while i < ext_fn.body_close_tok {
-            let tok = ir.tokens[i];
-            if tok.kind == TokKind::Ident {
-                let ident = &source[tok.start..tok.end];
-                if FFI_REQUIRED_GUARD_CALLEES.contains(&ident)
-                    && ir.tokens.get(i + 1).map(|t| t.kind) == Some(TokKind::OpenParen)
-                {
-                    has_guard_call = true;
-                    break;
-                }
-            }
-            i += 1;
-        }
-        if !has_guard_call {
+        if !extern_c_body_has_root_guard(ir, source, ext_fn.body_open_tok, ext_fn.body_close_tok) {
             violations.push(format!(
-                "Envelope Axiom M3a (extern \"C\" panic guard): {rel_path}:{}: `pub {}extern \
-                 \"C\" fn {}` must wrap its body in `ffi_guard(...)` / `ffi_guard_val(...)` / \
-                 `catch_unwind(...)`",
+                "Envelope Axiom M3a (extern \"C\" panic guard): {rel_path}:{}: `{}extern \
+                 \"C\" fn {}` must wrap its entire body at the root in `ffi_guard(...)` / \
+                 `ffi_guard_val(...)` / `catch_unwind(...)`",
                 ext_fn.line,
                 if ext_fn.is_unsafe { "unsafe " } else { "" },
                 ext_fn.name
@@ -266,18 +449,62 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
     violations
 }
 
-/// Checks Axiom M4 (bare `compile_fail` doctest ban) on one Rust source file.
-pub fn audit_axiom_m4_bare_compile_fail(source: &str, rel_path: &str) -> Vec<String> {
-    RustIr::find_bare_compile_fail_doctests(source)
+/// Checks Axiom M4 (bare `compile_fail` and disallowed `ignore`/`no_run` doctests) on one file.
+pub fn audit_axiom_m4_doctests(source: &str, rel_path: &str) -> Vec<String> {
+    let allow_ignored = M4_ALLOWED_IGNORED_DOCTEST_FILES.contains(&rel_path);
+    RustIr::find_disallowed_doctests(source)
         .into_iter()
-        .map(|lineno| {
-            format!(
+        .filter_map(|(lineno, reason)| match reason {
+            "bare_compile_fail" => Some(format!(
                 "Envelope Axiom M4 (non-vacuous proof witness): {rel_path}:{lineno}: bare \
                  ```` ```compile_fail ```` doctest must pin a rustc error code (e.g. \
                  ```` ```compile_fail,E0277 ````)"
-            )
+            )),
+            "ignore" | "no_run" if !allow_ignored => Some(format!(
+                "Envelope Axiom M4 (non-vacuous proof witness): {rel_path}:{lineno}: disallowed \
+                 ```` ```{reason} ```` doctest fence (not allowlisted)"
+            )),
+            _ => None,
         })
         .collect()
+}
+
+/// Runs active `Envelope Axioms` (`M1`, `M3a`, `M4`) for a single crate (`--check-crate`).
+pub fn check_single_crate_envelope_axioms(
+    repo_root: &Path,
+    tree: &RepoTree,
+    spec: &CrateSpec,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let crate_prefix = format!("{}/", spec.dir);
+    let src_prefix = format!("{}/src/", spec.dir);
+    for file in &tree.files {
+        let rel = file.rel.as_str();
+        if !rel.starts_with(&crate_prefix) || !rel.ends_with(".rs") {
+            continue;
+        }
+        let parsed = match tree.get_or_parse_rs(repo_root, rel) {
+            Ok(p) => p,
+            Err(e) => {
+                violations.push(format!("Envelope Axiom M1: {e}"));
+                continue;
+            }
+        };
+        for err in &parsed.ir.parse_errors {
+            violations.push(format!(
+                "Envelope Axiom M1 (RustIr fail-closed): {rel}:{}: {}",
+                err.line, err.message
+            ));
+        }
+        violations.extend(audit_axiom_m4_doctests(&parsed.source, rel));
+        if spec.boundary_role != BoundaryRole::Envelope && rel.starts_with(&src_prefix) {
+            violations.extend(audit_axiom_m1_source(&parsed.source, &parsed.ir, rel, spec));
+        }
+        if spec.dir == "crates/ffi" && rel.starts_with(&src_prefix) {
+            violations.extend(audit_axiom_m3a_ffi_source(&parsed.source, &parsed.ir, rel));
+        }
+    }
+    violations
 }
 
 /// Runs all active `Envelope Axioms` gates (`M1`, `M3a`, `M4`) across `repo_root` using the
@@ -324,7 +551,7 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
             }
         }
         if run_m4 {
-            violations.extend(audit_axiom_m4_bare_compile_fail(&parsed.source, rel));
+            violations.extend(audit_axiom_m4_doctests(&parsed.source, rel));
         }
     }
 
@@ -498,15 +725,26 @@ mod tests {
             "expected unguarded safe extern \"C\" fn violation, got: {m3a_safe_c:?}"
         );
 
-        // 5. Bare `compile_fail` doctest MUST FAIL M4; pinned `compile_fail,E0277` MUST PASS.
+        // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests MUST FAIL M4; pinned PASSES.
         let bare_cf = "/// ```compile_fail\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
         assert_eq!(
-            audit_axiom_m4_bare_compile_fail(bare_cf, "crates/liminal/src/bad.rs").len(),
+            audit_axiom_m4_doctests(bare_cf, "crates/liminal/src/bad.rs").len(),
             1
         );
         let pinned_cf =
             "/// ```compile_fail,E0277\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
-        assert!(audit_axiom_m4_bare_compile_fail(pinned_cf, "crates/liminal/src/ok.rs").is_empty());
+        assert!(audit_axiom_m4_doctests(pinned_cf, "crates/liminal/src/ok.rs").is_empty());
+        for bad_doc in [
+            "/// ```ignore\n/// fn skipped() {}\n/// ```\npub fn a() {}\n",
+            "/// ```rust,no_run\n/// fn unrun() {}\n/// ```\npub fn b() {}\n",
+            "/// ````compile_fail\n/// let x = 1;\n/// ````\npub fn c() {}\n",
+            "/**\n * ```ignore\n * fn block_skip() {}\n * ```\n */\npub fn d() {}\n",
+        ] {
+            assert!(
+                !audit_axiom_m4_doctests(bad_doc, "crates/liminal/src/bad.rs").is_empty(),
+                "expected M4 doctest violation for `{bad_doc}`"
+            );
+        }
 
         // 6. Raw `unsafe { *p }` outside `crates/ffi/src/ffi_ptr.rs` MUST FAIL M3a; delegating
         //    strictly to `ffi_ptr::InRef::from_raw(p)` MUST PASS.
@@ -559,5 +797,167 @@ mod tests {
             .expect("cache hit lib.rs");
         assert_eq!(tree.cached_rs_count(), 1);
         assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+    }
+
+    #[test]
+    fn adversarial_controls_for_track_e_rust_ir_and_m1_m3a_bypasses() {
+        let host_spec = spec_for("crates/host");
+
+        // E1-1: Escaped backslash `'\\'` and quote `'\''` MUST NOT blind subsequent code.
+        let char_blind = concat!(
+            "pub fn f() -> [char; 2] {\n",
+            "    let a = ['\\\\', '\"'];\n",
+            "    let _ = std::net::TcpStream::connect(\"127.0.0.1:80\");\n",
+            "    let b = ['\\'', '\"'];\n",
+            "    let _ = unsafe { a[0] };\n",
+            "    b\n",
+            "}\n",
+        );
+        let prod = extract_non_test_code(char_blind);
+        assert!(
+            prod.contains("TcpStream") && prod.contains("unsafe"),
+            "escaped char literals blinded trailing code: `{prod}`"
+        );
+        let ir_cb = RustIr::parse(char_blind);
+        assert!(ir_cb.parse_errors.is_empty());
+        assert!(
+            !audit_axiom_m1_source(char_blind, &ir_cb, "crates/host/src/x.rs", host_spec)
+                .is_empty()
+        );
+
+        // E1-2: `#[cfg(test)] const fn` MUST NOT swallow following production items.
+        let const_fn_cfg = concat!(
+            "#[cfg(test)] const fn helper() -> u32 { 7 }\n",
+            "pub fn sneaky() { let _ = std::net::TcpStream::connect(\"x\"); }\n",
+        );
+        let prod_cf = extract_non_test_code(const_fn_cfg);
+        assert!(
+            prod_cf.contains("sneaky") && prod_cf.contains("TcpStream"),
+            "#[cfg(test)] const fn swallowed production code: `{prod_cf}`"
+        );
+
+        // E1-3: Block/struct/enum/match `#[cfg(test)]` MUST NOT cross enclosing delimiter.
+        let struct_cfg = concat!(
+            "pub struct S {\n",
+            "    #[cfg(test)]\n",
+            "    pub test_only: BTreeMap<u8, u8>,\n",
+            "    pub prod_field: u8,\n",
+            "}\n",
+            "pub fn after_struct() { let _ = std::fs::read(\"x\"); }\n",
+        );
+        let ir_sc = RustIr::parse(struct_cfg);
+        assert!(ir_sc.parse_errors.is_empty(), "{:?}", ir_sc.parse_errors);
+        let prod_sc = ir_sc.render_code_preserve_lines(struct_cfg, false, false, true);
+        assert!(prod_sc.contains("prod_field") && prod_sc.contains("after_struct"));
+        assert!(!prod_sc.contains("test_only"));
+
+        let last_field_cfg = "pub struct T { #[cfg(test)] x: u8 }\npub fn live() {}\n";
+        let ir_lf = RustIr::parse(last_field_cfg);
+        assert!(ir_lf.parse_errors.is_empty(), "{:?}", ir_lf.parse_errors);
+        let prod_lf = ir_lf.render_code_preserve_lines(last_field_cfg, false, false, true);
+        assert!(prod_lf.contains("live") && prod_lf.contains('}'));
+
+        // E1-4: Raw identifiers `r#std::r#net` MUST be normalized and caught by M1.
+        let raw_ident_bypass = "use r#std::r#net::TcpStream;\npub fn f() {}\n";
+        let ir_ri = RustIr::parse(raw_ident_bypass);
+        assert!(
+            !audit_axiom_m1_source(raw_ident_bypass, &ir_ri, "crates/host/src/x.rs", host_spec)
+                .is_empty()
+        );
+
+        // E1-5: Rust 2024 `impl Trait + use<'a>` MUST NOT misparse as `use` item.
+        let capture_src = concat!(
+            "pub fn iter<'a>(s: &'a [u8]) -> impl Iterator<Item = u8> + use<'a> {\n",
+            "    s.iter().copied()\n",
+            "}\n",
+        );
+        let ir_cap = RustIr::parse(capture_src);
+        assert!(ir_cap.parse_errors.is_empty());
+        assert!(ir_cap.extract_prod_use_paths(capture_src).is_empty());
+
+        // E2-1..E2-4: `extern crate std`, `std::os`, `std::env`, `#[path = ...]`, `include!`.
+        for bad_m1 in [
+            "extern crate std as s;\npub fn f() {}\n",
+            "extern crate core;\npub fn f() {}\n",
+            "use std::os::unix::fs::MetadataExt;\npub fn f() {}\n",
+            "pub fn f() { let _ = std::os::unix::fs::symlink(\"a\", \"b\"); }\n",
+            "pub fn f() { let _ = std::env::var(\"SECRET\"); }\n",
+            "#[path = \"../evil.rs\"]\nmod evil;\n",
+            "include!(\"evil.rs\");\n",
+        ] {
+            let ir = RustIr::parse(bad_m1);
+            let hits = audit_axiom_m1_source(bad_m1, &ir, "crates/host/src/bad.rs", host_spec);
+            assert!(
+                !hits.is_empty(),
+                "expected Axiom M1 violation for `{bad_m1}`, got none"
+            );
+        }
+
+        // E3-1..E3-3: `return *p`, non-whitelisted calls (`ptr::read`, `.as_ref()`,
+        // `.wrapping_add()`), and non-root `ffi_guard` MUST FAIL M3a.
+        for bad_m3a in [
+            concat!(
+                "#[allow(unsafe_code)]\n",
+                "pub unsafe extern \"C\" fn a(p: *const u32) -> u32 {\n",
+                "    ffi_guard_val(0, || {\n",
+                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); return *p; }\n",
+                "    })\n",
+                "}\n",
+            ),
+            concat!(
+                "#[allow(unsafe_code)]\n",
+                "pub unsafe extern \"C\" fn b(p: *const u32) -> i32 {\n",
+                "    ffi_guard(|| {\n",
+                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); let _ = core::ptr::read(p); }\n",
+                "        0\n",
+                "    })\n",
+                "}\n",
+            ),
+            concat!(
+                "#[allow(unsafe_code)]\n",
+                "pub unsafe extern \"C\" fn c(p: *const u32) -> i32 {\n",
+                "    ffi_guard(|| {\n",
+                "        unsafe { let _ = ffi_ptr::InRef::from_raw(p); let _ = p.as_ref(); }\n",
+                "        0\n",
+                "    })\n",
+                "}\n",
+            ),
+            concat!(
+                "#[allow(unsafe_code)]\n",
+                "pub unsafe extern \"C\" fn d(p: *const u32) -> i32 {\n",
+                "    let _panic_before_guard = p.is_null();\n",
+                "    ffi_guard(|| 0)\n",
+                "}\n",
+            ),
+            concat!(
+                "#[unsafe(no_mangle)]\n",
+                "extern \"C-unwind\" fn unguarded_c_unwind() -> i32 { 0 }\n",
+            ),
+        ] {
+            let ir = RustIr::parse(bad_m3a);
+            let hits = audit_axiom_m3a_ffi_source(bad_m3a, &ir, "crates/ffi/src/kernel.rs");
+            assert!(
+                !hits.is_empty(),
+                "expected Axiom M3a violation for `{bad_m3a}`, got none"
+            );
+        }
+
+        // E4-4: `extract_prod_type_defs` extracts structs, enums, derives, and field type idents.
+        let type_src = concat!(
+            "#[derive(Clone, Debug)]\n",
+            "#[cfg_attr(all(), derive(PartialEq))]\n",
+            "pub struct Sample { pub a: String, b: u32 }\n",
+            "pub enum ErrKind { Code(u16), Msg(PathBuf) }\n",
+        );
+        let ir_td = RustIr::parse(type_src);
+        let defs = ir_td.extract_prod_type_defs(type_src);
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].name, "Sample");
+        assert!(defs[0].derives.contains(&"Debug".to_string()));
+        assert!(defs[0].derives.contains(&"PartialEq".to_string()));
+        assert!(defs[0].body_type_idents.iter().any(|(_, t)| t == "String"));
+        assert_eq!(defs[1].name, "ErrKind");
+        assert!(defs[1].is_enum);
+        assert!(defs[1].body_type_idents.iter().any(|(_, t)| t == "PathBuf"));
     }
 }

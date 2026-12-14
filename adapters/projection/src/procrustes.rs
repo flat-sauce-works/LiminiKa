@@ -27,9 +27,11 @@ pub fn compute_2d_procrustes_phase_deltas_rad(
     if slice_count == 0 || half == 0 {
         return Vec::new();
     }
-    let expected = slice_count.saturating_mul(slice_dim);
+    let Some(expected) = slice_count.checked_mul(slice_dim) else {
+        return Vec::new();
+    };
     if source.len() < expected || target.len() < expected {
-        return vec![0.0_f32; slice_count];
+        return Vec::new();
     }
 
     let mut deltas = vec![0.0_f32; slice_count];
@@ -44,8 +46,14 @@ pub fn compute_2d_procrustes_phase_deltas_rad(
                     let sy = f64::from(source[base + half + p]);
                     let tx = f64::from(target[base + p]);
                     let ty = f64::from(target[base + half + p]);
-                    cos_sum += sx * tx + sy * ty;
-                    sin_sum += sx * ty - sy * tx;
+                    if sx.is_finite() && sy.is_finite() && tx.is_finite() && ty.is_finite() {
+                        let c = sx * tx + sy * ty;
+                        let sn = sx * ty - sy * tx;
+                        if c.is_finite() && sn.is_finite() {
+                            cos_sum += c;
+                            sin_sum += sn;
+                        }
+                    }
                 }
             }
             PairLayout::Interleaved => {
@@ -55,13 +63,22 @@ pub fn compute_2d_procrustes_phase_deltas_rad(
                     let sy = f64::from(source[idx + 1]);
                     let tx = f64::from(target[idx]);
                     let ty = f64::from(target[idx + 1]);
-                    cos_sum += sx * tx + sy * ty;
-                    sin_sum += sx * ty - sy * tx;
+                    if sx.is_finite() && sy.is_finite() && tx.is_finite() && ty.is_finite() {
+                        let c = sx * tx + sy * ty;
+                        let sn = sx * ty - sy * tx;
+                        if c.is_finite() && sn.is_finite() {
+                            cos_sum += c;
+                            sin_sum += sn;
+                        }
+                    }
                 }
             }
         }
-        if cos_sum.hypot(sin_sum) > 1e-12 {
-            *delta_slot = sin_sum.atan2(cos_sum) as f32;
+        if cos_sum.is_finite() && sin_sum.is_finite() && cos_sum.hypot(sin_sum) > 1e-12 {
+            let angle = sin_sum.atan2(cos_sum);
+            if angle.is_finite() {
+                *delta_slot = angle as f32;
+            }
         }
     }
     deltas

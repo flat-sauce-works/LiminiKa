@@ -12,6 +12,7 @@ use std::path::Path;
 use crate::envelope::{
     CrateRole, CrateSpec, EnvelopeProfile, UnsafePolicy, VocabPolicy, WORKSPACE_CRATES,
 };
+use crate::gates::axioms::check_single_crate_envelope_axioms;
 use crate::gates::code_corrosion::check_single_crate_corrosion;
 use crate::gates::dag::{
     check_single_crate_boundary_role, check_single_crate_dag,
@@ -23,7 +24,7 @@ use crate::gates::purity::{
 };
 use crate::gates::tree_audit::passport_template_for_dir;
 use crate::gates::unsafe_constitution::check_single_crate_unsafe_constitution;
-use crate::scanner::{TomlValue, parse_manifest_deps, parse_toml_table_kv};
+use crate::scanner::{RepoTree, TomlValue, parse_manifest_deps, parse_toml_table_kv};
 
 /// Canonical TOML table path read from every workspace crate `Cargo.toml`.
 pub const PASSPORT_TABLE_SECTION: &str = "package.metadata.liminika";
@@ -434,6 +435,7 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
         ));
     };
 
+    let tree = RepoTree::scan(repo_root)?;
     let mut violations = Vec::new();
     let manifest_path = repo_root.join(spec.dir).join("Cargo.toml");
     match fs::read_to_string(&manifest_path) {
@@ -445,18 +447,23 @@ pub fn check_single_crate(repo_root: &Path, query: &str) -> Result<SingleCrateRe
             violations.push(format!("Passport gate: missing `{}/Cargo.toml`", spec.dir));
         }
     }
+    violations.extend(check_single_crate_envelope_axioms(repo_root, &tree, spec));
     violations.extend(check_single_crate_lockfile_policy(repo_root, spec));
-    violations.extend(check_single_crate_dag(repo_root, spec));
-    violations.extend(check_single_crate_zero_fs(repo_root, spec));
-    violations.extend(check_single_crate_boundary_role(repo_root, spec));
+    violations.extend(check_single_crate_dag(repo_root, &tree, spec));
+    violations.extend(check_single_crate_zero_fs(repo_root, &tree, spec));
+    violations.extend(check_single_crate_boundary_role(repo_root, &tree, spec));
     violations.extend(check_single_crate_default_deny_capabilities(
-        repo_root, spec,
+        repo_root, &tree, spec,
     ));
-    violations.extend(check_single_crate_relative_topology(repo_root, spec));
-    violations.extend(check_single_crate_attributes_and_ledgers(repo_root, spec));
-    violations.extend(check_single_crate_active_sources(repo_root, spec));
-    violations.extend(check_single_crate_unsafe_constitution(repo_root, spec));
-    violations.extend(check_single_crate_corrosion(repo_root, spec));
+    violations.extend(check_single_crate_relative_topology(repo_root, &tree, spec));
+    violations.extend(check_single_crate_attributes_and_ledgers(
+        repo_root, &tree, spec,
+    ));
+    violations.extend(check_single_crate_active_sources(repo_root, &tree, spec));
+    violations.extend(check_single_crate_unsafe_constitution(
+        repo_root, &tree, spec,
+    ));
+    violations.extend(check_single_crate_corrosion(repo_root, &tree, spec));
 
     Ok(SingleCrateReport {
         pkg_name: spec.pkg_name,

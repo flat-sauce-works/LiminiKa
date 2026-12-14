@@ -16,14 +16,15 @@ use crate::envelope::{
     ALLOWED_LLM_STD_TIME_FILES, ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS,
     ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_STORE_STD_FS_FILES,
     ALLOWED_STORE_STD_PROCESS_FILES, ALLOWED_STORE_STD_TIME_FILES, ALLOWED_TEST_UNSAFE_FILES,
-    CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
+    BoundaryRole, CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
     FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES,
-    ISOLATED_MANIFEST_PATHS, LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, MAX_REPO_SINGLE_FILE_BYTES,
+    ISOLATED_MANIFEST_PATHS, LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, M1_ALLOWED_STD_ENV_SRC_FILES,
+    M1_ALLOWED_STD_OS_SRC_FILES, MAX_AGENTS_MD_BYTES, MAX_REPO_SINGLE_FILE_BYTES,
     MAX_REPO_TREE_TOTAL_BYTES, PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION,
     REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
     SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES,
 };
-use crate::gates::purity::has_crate_top_inner_attr;
+use crate::gates::purity::has_crate_top_inner_attr_ir;
 use crate::scanner::{
     RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
     parse_toml_section_value, parse_toml_string_array, read_workspace_version, strip_hash_comments,
@@ -127,6 +128,13 @@ pub fn audit_repo_tree_safety_and_roots(tree: &RepoTree) -> Vec<String> {
                 "Tree audit gate (file size): `{}` is {} B, exceeding \
                  MAX_REPO_SINGLE_FILE_BYTES ({} B)",
                 file.rel, file.size_bytes, MAX_REPO_SINGLE_FILE_BYTES
+            ));
+        }
+        if file.rel == "AGENTS.md" && file.size_bytes > MAX_AGENTS_MD_BYTES {
+            violations.push(format!(
+                "Tree audit gate (AGENTS.md ceiling): `AGENTS.md` is {} B, exceeding \
+                 MAX_AGENTS_MD_BYTES ({} B)",
+                file.size_bytes, MAX_AGENTS_MD_BYTES
             ));
         }
 
@@ -240,11 +248,15 @@ pub fn audit_deny_toml_subset_strictness(
             sub.advisories_unmaintained
         ));
     }
-    if !matches!(sub.advisories_yanked.as_deref(), Some("warn" | "deny")) {
+    let yanked_ok = match root.advisories_yanked.as_deref() {
+        Some("deny") => sub.advisories_yanked.as_deref() == Some("deny"),
+        _ => matches!(sub.advisories_yanked.as_deref(), Some("warn" | "deny")),
+    };
+    if !yanked_ok {
         violations.push(format!(
-            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].yanked` must be `\"warn\"` or \
-             `\"deny\"`, got {:?}",
-            sub.advisories_yanked
+            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].yanked` must be at least as \
+             strict as root ({:?}), got {:?}",
+            root.advisories_yanked, sub.advisories_yanked
         ));
     }
     if sub.sources_unknown_registry.as_deref() != Some("deny") {
@@ -503,8 +515,9 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                 spec.dir, spec.has_bin
             ));
         }
-        if has_actual_lib && let Ok(raw) = fs::read_to_string(repo_root.join(&lib_rel)) {
-            let declares_no_std = has_crate_top_inner_attr(&raw, "[no_std]");
+        if has_actual_lib && let Ok(parsed) = tree.get_or_parse_rs(repo_root, &lib_rel) {
+            let declares_no_std =
+                has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[no_std]");
             if declares_no_std != spec.no_std {
                 violations.push(format!(
                     "Tree parity gate (no_std): `{lib_rel}` declares #![no_std]={declares_no_std} \
@@ -513,13 +526,37 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                 ));
             }
         }
+        // Default-Deny `build.rs` and custom `[package].build` scripts inside all System crates
+        // (Axiom M1: prevents build-time arbitrary code execution / ambient I/O bypass).
+        let crate_manifest_text =
+            fs::read_to_string(repo_root.join(spec.dir).join("Cargo.toml")).unwrap_or_default();
+        if spec.boundary_role != BoundaryRole::Envelope {
+            let build_rs_rel = format!("{}/build.rs", spec.dir);
+            if rel_set.contains(build_rs_rel.as_str()) {
+                violations.push(format!(
+                    "Envelope Axiom M1 (build script Default-Deny): `{build_rs_rel}` is forbidden \
+                     in System crate `{}`",
+                    spec.dir
+                ));
+            }
+            if let Some(custom_build) =
+                parse_toml_section_value(&crate_manifest_text, "package", "build")
+            {
+                violations.push(format!(
+                    "Envelope Axiom M1 (build script Default-Deny): `{}/Cargo.toml` sets \
+                     `[package].build = \"{custom_build}\"` (build scripts are forbidden in \
+                     System crates)",
+                    spec.dir
+                ));
+            }
+        }
         // Cover `src/bin/*.rs` inside any workspace crate (Axiom M4): verify every extra bin
         // carries mandatory crate-top attributes and is declared in Cargo.toml.
         let bin_prefix = format!("{}/src/bin/", spec.dir);
         let crate_manifest_bins: BTreeSet<String> =
-            fs::read_to_string(repo_root.join(spec.dir).join("Cargo.toml"))
-                .map(|t| parse_manifest_bin_paths(&t, spec.dir).into_iter().collect())
-                .unwrap_or_default();
+            parse_manifest_bin_paths(&crate_manifest_text, spec.dir)
+                .into_iter()
+                .collect();
         for file in &tree.files {
             let rel = file.rel.as_str();
             if !rel.starts_with(&bin_prefix) || !rel.ends_with(".rs") {
@@ -532,16 +569,21 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                     spec.dir
                 ));
             }
-            if let Ok(raw) = fs::read_to_string(repo_root.join(rel)) {
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
                 if spec.unsafe_policy == crate::envelope::UnsafePolicy::Forbid
-                    && !has_crate_top_inner_attr(&raw, "[forbid(unsafe_code)]")
+                    && !has_crate_top_inner_attr_ir(
+                        &parsed.ir,
+                        &parsed.source,
+                        "[forbid(unsafe_code)]",
+                    )
                 {
                     violations.push(format!(
                         "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
                          `#![forbid(unsafe_code)]`"
                     ));
                 }
-                if !has_crate_top_inner_attr(&raw, "[deny(missing_docs)]") {
+                if !has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[deny(missing_docs)]")
+                {
                     violations.push(format!(
                         "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
                          `#![deny(missing_docs)]`"
@@ -664,6 +706,8 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             "ALLOWED_BRIDGE_LLAMA_STD_NET_FILES",
             ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
         ),
+        ("M1_ALLOWED_STD_OS_SRC_FILES", M1_ALLOWED_STD_OS_SRC_FILES),
+        ("M1_ALLOWED_STD_ENV_SRC_FILES", M1_ALLOWED_STD_ENV_SRC_FILES),
         (
             "LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS",
             LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,
@@ -949,11 +993,15 @@ mod tests {
             rel: "stray_dir/foo.rs".to_string(),
             size_bytes: 32,
         });
+        if let Some(agents) = bad.files.iter_mut().find(|f| f.rel == "AGENTS.md") {
+            agents.size_bytes = MAX_AGENTS_MD_BYTES + 1;
+        }
         bad.total_bytes = MAX_REPO_TREE_TOTAL_BYTES + 1;
 
         let hits = audit_repo_tree_safety_and_roots(&bad);
         assert!(hits.iter().any(|v| v.contains("total size")));
         assert!(hits.iter().any(|v| v.contains("file size")));
+        assert!(hits.iter().any(|v| v.contains("AGENTS.md ceiling")));
         assert!(hits.iter().any(|v| v.contains("`.git` path leaked")));
         assert!(hits.iter().any(|v| v.contains("`.key`")));
         assert!(hits.iter().any(|v| v.contains("`.lmnkl`")));
@@ -1034,6 +1082,10 @@ mod tests {
             rel: "fuzz/Cargo.lock".to_string(),
             size_bytes: 64,
         });
+        tree.files.push(RepoFile {
+            rel: "crates/host/build.rs".to_string(),
+            size_bytes: 64,
+        });
         let parity_hits = check_bidirectional_tree_envelope_parity(root, &tree);
         assert!(parity_hits.iter().any(|v| {
             v.contains("unclassified manifest")
@@ -1053,6 +1105,12 @@ mod tests {
             parity_hits
                 .iter()
                 .any(|v| v.contains("unexpected lockfile") && v.contains("fuzz/Cargo.lock"))
+        );
+        assert!(
+            parity_hits
+                .iter()
+                .any(|v| v.contains("build script Default-Deny")
+                    && v.contains("crates/host/build.rs"))
         );
     }
 

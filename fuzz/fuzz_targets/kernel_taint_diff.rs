@@ -229,7 +229,7 @@ fuzz_target!(|data: &[u8]| {
         let primary = usize::from(dec.lane.primary_lane);
         assert!(primary < lane_count);
         if turn_blocks_egress {
-            assert_eq!(topo.lanes[primary].flags & LANE_FLAG_EGRESS_PATH, 0);
+            assert_eq!(topo.lanes[primary].lane_flags & LANE_FLAG_EGRESS_PATH, 0);
         }
     }
 

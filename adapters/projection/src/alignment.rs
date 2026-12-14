@@ -4,7 +4,10 @@
 //! Normalized linear Gram/HSIC matrix alignment and deterministic stage selection generalized
 //! across stage depths `L in 1..=64` (`0` internal deps, `0` external deps, `0` `unsafe`).
 
-use crate::geometry::dot_f32;
+use crate::geometry::dot_f64;
+
+/// Hard upper bound on samples admitted to quadratic `n x n` Gram alignment (`2,048` -> `32 MiB`).
+pub const MAX_GRAM_SAMPLES: usize = 2_048;
 
 /// Lower fractional depth of the default candidate stage band (`floor(0.35 * L)`).
 pub const DEFAULT_CANDIDATE_BAND_START_RATIO: f32 = 0.35;
@@ -14,17 +17,31 @@ pub const DEFAULT_CANDIDATE_BAND_START_RATIO: f32 = 0.35;
 #[must_use]
 pub fn linear_gram_alignment(x: &[Vec<f32>], y: &[Vec<f32>]) -> f32 {
     let n = x.len().min(y.len());
-    if n < 2 {
+    if !(2..=MAX_GRAM_SAMPLES).contains(&n) {
         return 0.0;
     }
     let gram = |rows: &[Vec<f32>]| -> Vec<f64> {
         let mut k = vec![0.0_f64; n * n];
         for i in 0..n {
             for j in i..n {
-                let d = f64::from(dot_f32(&rows[i], &rows[j]));
+                let d = dot_f64(&rows[i], &rows[j]);
                 k[i * n + j] = d;
                 k[j * n + i] = d;
             }
+        }
+        let max_abs = k
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if max_abs <= 1e-30 || !max_abs.is_finite() {
+            k.fill(0.0);
+            return k;
+        }
+        let inv_max = 1.0 / max_abs;
+        for v in &mut k {
+            *v = if v.is_finite() { *v * inv_max } else { 0.0 };
         }
         // Double-center K -> H K H.
         let mut row_mean = vec![0.0_f64; n];
@@ -40,7 +57,8 @@ pub fn linear_gram_alignment(x: &[Vec<f32>], y: &[Vec<f32>]) -> f32 {
         grand /= n as f64;
         for i in 0..n {
             for j in 0..n {
-                k[i * n + j] = k[i * n + j] - row_mean[i] - row_mean[j] + grand;
+                let centered = k[i * n + j] - row_mean[i] - row_mean[j] + grand;
+                k[i * n + j] = if centered.is_finite() { centered } else { 0.0 };
             }
         }
         k
@@ -56,7 +74,7 @@ pub fn linear_gram_alignment(x: &[Vec<f32>], y: &[Vec<f32>]) -> f32 {
         den_y += ky[i] * ky[i];
     }
     let denom = (den_x * den_y).sqrt();
-    if denom <= 1e-18 {
+    if !denom.is_finite() || !num.is_finite() || denom <= 1e-18 {
         0.0
     } else {
         (num / denom).clamp(0.0, 1.0) as f32

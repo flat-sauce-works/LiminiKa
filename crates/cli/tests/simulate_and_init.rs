@@ -299,24 +299,33 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
     assert!(clean_seal.violation.is_none());
     assert!(clean_seal.checked_entries >= 3);
 
-    // Negative control: contaminated .lmnkp carrying a host absolute path inside manifest.json
-    // passes raw ZIP/hash integrity but MUST be rejected by public-seal verification & CLI.
-    let leaked_manifest = "{\n\
-      \"format\": \"lmnkp\",\n\
-      \"format_version\": 2,\n\
-      \"source_entry\": \"source.lmnk\",\n\
-      \"host_hint\": \"C:\\\\Users\\\\alice\\\\private_vault\"\n\
-    }\n";
+    // Negative control: contaminated .lmnkp carrying a host absolute path inside raw source.lmnk
+    // comments passes raw ZIP/manifest/hash integrity but MUST be rejected by public-seal
+    // verification & CLI.
+    let tainted_spec = "// name: clean.lmnk\n\
+                        // SPDX-License-Identifier: MIT OR Apache-2.0\n\
+                        // leaked host hint: C:\\Users\\alice\\private_vault\n\
+                        space pub_root { role = anchor allow_bypass = true }\n";
+    let (_, _, clean_atlas) = liminika_store::compile_lmnk_source_to_atlas(
+        tainted_spec,
+        LMNKP_ENTRY_SOURCE,
+        liminika_store::default_host_bounds(),
+        liminika_store::default_host_residual(),
+    )
+    .expect("compile tainted spec");
+    let canonical_manifest = format!(
+        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
+         \"public_base_crc32\": \"0x{:08x}\",\n  \"space_count\": 1,\n  \
+         \"resource_count\": 0,\n  \"hash_algorithm\": \"blake3\",\n  \
+         \"source_entry\": \"source.lmnk\"\n}}\n",
+        clean_atlas.public_base_crc32(),
+    );
     let mut builder = LmnkPackageBuilder::new();
     builder
-        .add_entry(
-            LMNKP_ENTRY_MANIFEST,
-            leaked_manifest.as_bytes().to_vec(),
-            false,
-        )
+        .add_entry(LMNKP_ENTRY_MANIFEST, canonical_manifest.into_bytes(), false)
         .expect("add manifest");
     builder
-        .add_entry(LMNKP_ENTRY_SOURCE, clean_spec.as_bytes().to_vec(), true)
+        .add_entry(LMNKP_ENTRY_SOURCE, tainted_spec.as_bytes().to_vec(), false)
         .expect("add source");
     let tainted_bytes = builder
         .build_sealed(HashAlgorithm::Blake3, None)

@@ -1004,3 +1004,118 @@ fn vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross
         "Hit-Count Guard failed: expected >= 12 assertions, ran {hit_guard}"
     );
 }
+
+#[test]
+fn track_u_wire_dos_smuggling_duplicate_id_slot_and_arbiter_nan_fail_closed() {
+    use liminika_bridge_llama::http::{stream_http_sse, write_http_post_request};
+    use liminika_bridge_llama::json_stream::{TokenEvent, parse_sse_json_event};
+    use liminika_bridge_llama::stream_arbiter::{
+        ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
+    };
+
+    let ep = LoopbackEndpoint::parse_numeric_loopback("127.0.0.1:8080").unwrap();
+
+    // 1. 16 KiB chunk-extension DoS must fail closed immediately.
+    let ext = "a".repeat(16 * 1024);
+    let dos_http =
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;{ext}\r\nx\r\n0\r\n\r\n");
+    let mut cur = std::io::Cursor::new(dos_http.as_bytes());
+    let err = stream_http_sse(&mut cur, InferenceDialect::LlamaCompletion, 4096, |_| {
+        Ok(StreamControl::Continue)
+    })
+    .expect_err("16 KiB chunk extension DoS must fail closed");
+    assert!(matches!(
+        err,
+        BridgeError::Http(HttpError::ResponseTooLarge { .. })
+            | BridgeError::Http(HttpError::InvalidChunkedEncoding { .. })
+    ));
+
+    // 2. Header-name whitespace before ':' (`Content-Length : 5`) must be rejected.
+    let smuggle_ws = b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello";
+    let mut cur_ws = std::io::Cursor::new(smuggle_ws.as_slice());
+    assert!(matches!(
+        stream_http_sse(&mut cur_ws, InferenceDialect::LlamaCompletion, 4096, |_| {
+            Ok(StreamControl::Continue)
+        }),
+        Err(BridgeError::Http(HttpError::MalformedHeader { .. }))
+    ));
+
+    // 3. Duplicate Transfer-Encoding / non-chunked TE must fail closed.
+    let dup_te =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let mut cur_te = std::io::Cursor::new(dup_te.as_slice());
+    assert!(matches!(
+        stream_http_sse(&mut cur_te, InferenceDialect::LlamaCompletion, 4096, |_| {
+            Ok(StreamControl::Continue)
+        }),
+        Err(BridgeError::Http(HttpError::SmugglingRejected))
+    ));
+
+    // 4. Multi-line SSE data_buf > MAX_SSE_LINE_BYTES (64 KiB) must fail closed.
+    let mut big_sse = String::from("HTTP/1.1 200 OK\r\n\r\n");
+    let line_part = "x".repeat(30_000);
+    for _ in 0..3 {
+        big_sse.push_str("data: ");
+        big_sse.push_str(&line_part);
+        big_sse.push('\n');
+    }
+    big_sse.push('\n');
+    let mut cur_sse = std::io::Cursor::new(big_sse.as_bytes());
+    assert!(matches!(
+        stream_http_sse(
+            &mut cur_sse,
+            InferenceDialect::LlamaCompletion,
+            256 * 1024,
+            |_| { Ok(StreamControl::Continue) }
+        ),
+        Err(BridgeError::Http(HttpError::SseLineTooLarge { .. }))
+    ));
+
+    // 5. Duplicate JSON "id_slot" must fail closed on both dialects.
+    assert!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"a","id_slot":0,"id_slot":1,"stop":true}"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_sse_json_event(
+            InferenceDialect::OpenAiChatCompletions,
+            br#"{"id_slot":0,"id_slot":2,"choices":[]}"#
+        )
+        .is_err()
+    );
+
+    // 6. Request path whitespace/control injection must fail closed.
+    let mut sink = Vec::new();
+    assert!(matches!(
+        write_http_post_request(
+            &mut sink,
+            ep,
+            "/completion HTTP/1.1",
+            "application/json",
+            b"{}"
+        ),
+        Err(BridgeError::Http(HttpError::HeaderInjection))
+    ));
+
+    // 7. ArbiterConfig::validate() & non-finite top_logprobs fail closed.
+    let mut bad_cfg = ArbiterConfig::conservative();
+    bad_cfg.entropy_alert_nats = f64::NAN;
+    assert!(bad_cfg.validate().is_err());
+    let (h_nan, m_nan) = compute_entropy_and_margin(&[f64::NAN, f64::INFINITY]);
+    assert_eq!(h_nan, f64::MAX);
+    assert_eq!(m_nan, 0.0);
+
+    let mut up = UpwardInterpreter::new(ArbiterConfig::conservative(), 0, false, true);
+    let (metrics, _) = up.interpret_token(
+        &TokenEvent {
+            text: "tok".to_string(),
+            top_logprobs: vec![f64::NAN],
+            ..TokenEvent::default()
+        },
+        false,
+    );
+    assert!(metrics.signal_distressed);
+}
