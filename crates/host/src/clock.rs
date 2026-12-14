@@ -86,7 +86,7 @@ impl WallClockSec {
     ///
     /// - `unit.is_disabled()` (`0`) returns `0` (deterministic test mode).
     /// - Clock rollback (`self < earlier`) returns `0`.
-    /// - Arbitrary multi-year sleep (`u64::MAX` elapsed) saturates cleanly at `max_ticks`.
+    /// - Arbitrary multi-year absence (`u64::MAX` elapsed) saturates cleanly at `max_ticks`.
     #[inline(always)]
     #[must_use]
     pub const fn decay_ticks_since(self, earlier: Self, unit: DecayUnitSec, max_ticks: u32) -> u32 {
@@ -400,7 +400,7 @@ mod tests {
             0
         );
 
-        // Multi-decade sleep saturates cleanly at max_ticks without overflow.
+        // Multi-decade absence saturates cleanly at max_ticks without overflow.
         assert_eq!(
             WallClockSec::new(u64::MAX).decay_ticks_since(t0, unit60, 255),
             255

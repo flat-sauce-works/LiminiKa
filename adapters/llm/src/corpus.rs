@@ -440,7 +440,7 @@ impl GroundedCorpus {
     }
 
     /// Routes macro `query_q` through `Lv.3` calibrated geometry -> `Lv.1 step_kernel` -> `Lv.2`
-    /// clearance-gated [`DeepRopeSteerer`] with strict OOD calm bypass and disjoint
+    /// clearance-gated [`DeepRopeSteerer`] with strict OOD nominal bypass and disjoint
     /// `Interior`/`Exterior` sets.
     #[must_use]
     pub fn evaluate_query(
@@ -958,7 +958,7 @@ mod tests {
         assert!(!r_ext.exterior_ids.is_empty());
         assert!(r_ext.micro_unexplained_ratio >= corpus.exterior_unexp_threshold);
 
-        // Pure OOD query (macro + micro unexplained) remains calm Unobserved.
+        // Pure OOD query (macro + micro unexplained) remains nominal Unobserved.
         let ood_tok = prebake.base_prior.mean.clone();
         let r_ood = corpus.evaluate_query_with_tokens(
             &ood_tok,

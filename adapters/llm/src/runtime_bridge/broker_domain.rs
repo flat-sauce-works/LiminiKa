@@ -12,7 +12,7 @@ use liminika_host::{
 use super::slot_cache::LlmSlotCache;
 
 /// Maximum consecutive `.lmnkc` restore failures before quarantining a broken slot out of the
-/// automatic calm-time retry queue (`3`).
+/// automatic nominal-period retry queue (`3`).
 pub const MAX_RESTORE_RETRIES: u8 = 3;
 
 /// Default bounded capacity of the quarantined restore-slot table (`64`).
@@ -69,7 +69,7 @@ impl<'a> LlmBrokerDomain<'a> {
     /// `1..=MAX_QUARANTINED_RESTORE_SLOTS`).
     ///
     /// When saturated, newly quarantined slots evict the oldest quarantined record in FIFO order
-    /// without re-enqueueing either broken slot into automatic calm-time retries.
+    /// without re-enqueueing either broken slot into automatic nominal-period retries.
     #[must_use]
     pub fn with_quarantine_capacity(mut self, capacity: usize) -> Self {
         self.quarantine_capacity = capacity.clamp(1, MAX_QUARANTINED_RESTORE_SLOTS);
@@ -102,7 +102,7 @@ impl<'a> LlmBrokerDomain<'a> {
         self.cache
     }
 
-    /// Returns how many previously evicted slots are queued for gradual calm-time restoration.
+    /// Returns how many previously evicted slots are queued for gradual nominal-period restoration.
     #[inline]
     #[must_use]
     pub fn queued_restore_count(&self) -> usize {
@@ -131,7 +131,7 @@ impl<'a> LlmBrokerDomain<'a> {
     }
 
     /// Returns how many oldest quarantined entries were dropped upon reaching
-    /// [`Self::quarantine_capacity`] (without re-entering automatic calm-time retry spin).
+    /// [`Self::quarantine_capacity`] (without re-entering automatic nominal-period retry spin).
     #[inline]
     #[must_use]
     pub const fn quarantine_overflow_evictions(&self) -> u64 {
@@ -139,7 +139,7 @@ impl<'a> LlmBrokerDomain<'a> {
     }
 
     /// Explicitly releases `slot_id` from quarantine, resets its restore retry counter to `0`, and
-    /// re-enqueues it for calm-time restoration if it is not already resident.
+    /// re-enqueues it for nominal-period restoration if it is not already resident.
     ///
     /// Returns `true` when `slot_id` was present in the quarantine table.
     pub fn clear_quarantine_slot(&mut self, slot_id: ExecutorSlotId) -> bool {
@@ -161,7 +161,7 @@ impl<'a> LlmBrokerDomain<'a> {
     }
 
     /// Explicitly releases all quarantined slots, resets their restore retry counters and overflow
-    /// saturation counter, and re-enqueues every non-resident slot for calm-time restoration.
+    /// saturation counter, and re-enqueues every non-resident slot for nominal-period restoration.
     ///
     /// Returns the number of slots released from quarantine.
     pub fn clear_all_quarantine(&mut self) -> usize {

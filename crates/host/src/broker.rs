@@ -14,8 +14,9 @@
 //!   headroom recovers.
 //! - Enforces a unidirectional offload DAG (`Tier0 -> Tier1 -> Tier2`) gated by **two-axis
 //!   hysteresis** (pressure width deadband x consecutive [`HoldTicks`] duration).
-//! - Under sustained exogenous load exceeding combined accuracy floors, puts the stalest unfocused
-//!   domain cleanly to sleep (`Tier2`) so the focused domain preserves its 100% accuracy floor.
+//! - Under sustained exogenous load exceeding combined accuracy floors, transitions the stalest
+//!   unfocused domain cleanly into dormant suspension (`Tier2`) so the focused domain preserves
+//!   its 100% accuracy floor.
 
 use std::fmt;
 use std::mem::size_of;
@@ -77,7 +78,7 @@ pub enum OffloadTier {
     Tier0 = 0,
     /// Intermediate elastic backing tier.
     Tier1 = 1,
-    /// Wide downstream dormant tier (full domain sleep).
+    /// Wide downstream dormant tier (full domain suspension).
     Tier2 = 2,
 }
 
@@ -211,7 +212,7 @@ pub trait BrokerDomain {
     /// Stable identifier for deterministic tie-breaking and reporting.
     fn domain_id(&self) -> DomainId;
 
-    /// Bound [`SpaceId`] whose recency (`last_main_epoch`) is queried in [`ObserverIndex`].
+    /// Bound [`SpaceId`] whose recency (`local_epoch`) is queried in [`ObserverIndex`].
     fn space_id(&self) -> SpaceId;
 
     /// Bitmask of anonymous axes (`0..8`) consumed by this domain (`AxisId::bit()`).
@@ -223,7 +224,7 @@ pub trait BrokerDomain {
     /// `true` when this domain holds active user/foreground focus (accuracy floor protected).
     fn is_focused(&self) -> bool;
 
-    /// `true` when this domain is already dormant (`Tier2` asleep).
+    /// `true` when this domain is already dormant (`Tier2` suspended).
     fn is_suspended(&self) -> bool;
 
     /// Attempts to free one elastic slot on `axis` without degrading below accuracy floor.
@@ -234,11 +235,11 @@ pub trait BrokerDomain {
     fn reclaim_one(&mut self, axis: AxisId, recency: BrokerRecencyView<'_>) -> ReclaimResult;
 
     /// Transitions an unfocused domain into dormant suspension (`Tier2`), releasing upstream floor
-    /// capacity for the focused domain. Returns `true` if the domain entered sleep.
+    /// capacity for the focused domain. Returns `true` if the domain entered suspension.
     fn suspend_domain(&mut self) -> bool;
 
-    /// Restores at most one slot (or wakes from sleep) on `axis` during sustained calm.
-    /// Returns `true` if a restoration step occurred.
+    /// Restores at most one slot (or resumes from suspension) on `axis` during sustained nominal
+    /// load. Returns `true` if a restoration step occurred.
     fn restore_one(&mut self, axis: AxisId) -> bool;
 }
 
@@ -253,9 +254,9 @@ pub struct BrokerPolicy {
     pub pressure_exit_headroom_q7: u8,
     /// Consecutive pressure ticks required before fast elastic single-slot eviction fires.
     pub evict_hold: HoldTicks,
-    /// Consecutive pressure ticks required before heavy unfocused-domain sleep fires.
+    /// Consecutive pressure ticks required before heavy unfocused-domain suspension fires.
     pub suspend_hold: HoldTicks,
-    /// Consecutive calm ticks required before gradual single-slot restoration fires.
+    /// Consecutive nominal ticks required before gradual single-slot restoration fires.
     pub restore_hold: HoldTicks,
 }
 
@@ -283,15 +284,16 @@ const INLINE_BROKER_DOMAIN_CAP: usize = 64;
 pub enum BrokerActionPhase {
     /// Phase 1: reclaimed one elastic slot from an unfocused domain.
     UnfocusedElastic = 1,
-    /// Phase 2a: put an unfocused `MustSuspend` domain cleanly to sleep (`Tier2`).
+    /// Phase 2a: suspended an unfocused `MustSuspend` domain (`Tier2`).
     UnfocusedMustSuspend = 2,
-    /// Phase 2b: put an unfocused domain to sleep after `suspend_hold` was reached.
+    /// Phase 2b: suspended an unfocused domain after `suspend_hold` was reached.
     UnfocusedSuspendHold = 3,
-    /// Phase 3: reclaimed one elastic slot from the focused domain after unfocused sleep.
+    /// Phase 3: reclaimed one elastic slot from the focused domain after unfocused suspension.
     FocusedElastic = 4,
     /// Phase 4: protected the focused domain's 100% accuracy floor with no unfocused domains left.
     FocusedFloorProtected = 5,
-    /// Calm phase: restored one slot (or woke a dormant domain) after `restore_hold` was reached.
+    /// Nominal phase: restored one slot (or resumed a dormant domain) after `restore_hold` was
+    /// reached.
     NominalRestore = 6,
 }
 
@@ -308,9 +310,9 @@ pub struct BrokerActionReason {
     pub ceiling_or_fault: u8,
     /// Arbitration phase that emitted the action.
     pub phase: BrokerActionPhase,
-    /// Consecutive pressure hold ticks on `axis` (`0` on calm restoration).
+    /// Consecutive pressure hold ticks on `axis` (`0` on nominal restoration).
     pub pressure_hold: HoldTicks,
-    /// Consecutive calm hold ticks reached before window reset (`0` on pressure actions).
+    /// Consecutive nominal hold ticks reached before window reset (`0` on pressure actions).
     pub nominal_hold: HoldTicks,
 }
 
@@ -335,13 +337,13 @@ pub enum BrokerAction {
         /// Causal provenance for this reclamation.
         reason: BrokerActionReason,
     },
-    /// Put an unfocused domain cleanly to sleep (`Tier2`) after sustained floor-overflow pressure.
+    /// Suspended an unfocused domain (`Tier2`) after sustained floor-overflow pressure.
     SuspendDomain {
         /// Contended anonymous axis.
         axis: AxisId,
         /// Unfocused domain transitioned to dormant suspension.
         domain_id: DomainId,
-        /// Causal provenance for this sleep transition.
+        /// Causal provenance for this suspension transition.
         reason: BrokerActionReason,
     },
     /// All unfocused domains on `axis` are already dormant while the focused domain sits at its
@@ -354,7 +356,7 @@ pub enum BrokerAction {
         /// Causal provenance for this floor protection alert.
         reason: BrokerActionReason,
     },
-    /// Restored one slot (or woke) for `domain_id` on `axis` after sustained calm hold.
+    /// Restored one slot (or resumed) for `domain_id` on `axis` after sustained nominal hold.
     RestoredOneSlot {
         /// Recovered anonymous axis.
         axis: AxisId,
@@ -410,7 +412,7 @@ pub struct AxisHysteresisState {
     pub under_pressure: bool,
     /// Consecutive ticks spent inside the pressure band.
     pub pressure_hold: HoldTicks,
-    /// Consecutive ticks spent cleanly above the calm exit band.
+    /// Consecutive ticks spent cleanly above the nominal exit band.
     pub nominal_hold: HoldTicks,
 }
 
@@ -427,7 +429,7 @@ pub struct AxisTelemetryEntry {
     pub under_pressure: bool,
     /// Consecutive ticks spent inside the pressure band.
     pub pressure_hold: HoldTicks,
-    /// Consecutive ticks spent cleanly above the calm exit band.
+    /// Consecutive ticks spent cleanly above the nominal exit band.
     pub nominal_hold: HoldTicks,
 }
 
@@ -681,7 +683,7 @@ impl ResourceBroker {
     ///   canonical ascending axis order, keeping hysteresis counts and decisions invariant to
     ///   input ordering or repeated sensor reports.
     /// - Only domains whose `axis_mask` includes the contended axis are ever touched.
-    /// - At most one elastic reclamation or sleep action executes per contended axis per tick.
+    /// - At most one elastic reclamation or suspension action executes per contended axis per tick.
     /// - Momentary spikes shorter than `evict_hold` produce zero evictions.
     /// - Focused domains never silently degrade below their accuracy floor.
     /// - Axes omitted from `readings` in a tick conservatively retain their prior `under_pressure`
@@ -746,7 +748,7 @@ impl ResourceBroker {
                 st.pressure_hold = st.pressure_hold.increment();
                 st.nominal_hold = HoldTicks::ZERO;
             } else {
-                // Inside deadband while calm -> remain calm, do not advance restoration hold.
+                // Inside deadband while nominal -> remain nominal, do not advance restoration hold.
                 st.nominal_hold = HoldTicks::ZERO;
             }
 
@@ -958,10 +960,10 @@ impl ResourceBroker {
             }
         };
 
-        // Phase 2: Transition eligible unfocused domains to dormant suspension (`Tier2`) BEFORE touching any
-        // focused domain's elastic capacity. Explicit `MustSuspend` domains sleep immediately; once
-        // `suspend_hold` is reached, all remaining awake unfocused domains sleep in `max Delta t`
-        // order.
+        // Phase 2: Transition eligible unfocused domains to dormant suspension (`Tier2`) BEFORE
+        // touching any focused domain's elastic capacity. Explicit `MustSuspend` domains suspend
+        // immediately; once `suspend_hold` is reached, all remaining active unfocused domains
+        // suspend in `max Delta t` order.
         let suspend_hold_reached = pressure_hold.reached(self.policy.suspend_hold);
         for &(idx, domain_id) in unfocused_must_suspend {
             if !is_domain_dormant(&domains[idx]) && domains[idx].suspend_domain() {
@@ -991,7 +993,7 @@ impl ResourceBroker {
             !suspend_hold_reached && unfocused.iter().any(|&(idx, _, _)| !is_must_suspend(idx));
 
         // Phase 3: Reclaim one elastic slot from the focused domain only after all eligible
-        // unfocused elastic evictions and sleeps have been exhausted.
+        // unfocused elastic evictions and suspensions have been exhausted.
         for &(idx, _dt, domain_id) in focused.iter() {
             match domains[idx].reclaim_one(axis, recency) {
                 ReclaimResult::Freed => {
@@ -1008,8 +1010,8 @@ impl ResourceBroker {
             }
         }
 
-        // Phase 4: Protect the focused domain's 100% accuracy floor when no unfocused awake
-        // domain can still be put to sleep.
+        // Phase 4: Protect the focused domain's 100% accuracy floor when no active unfocused
+        // domain can still be suspended.
         if !any_unfocused_pending_suspend
             && (suspend_hold_reached || any_must_suspend)
             && let Some(&(_, _, focused_id)) = focused.first()
@@ -1046,7 +1048,7 @@ impl ResourceBroker {
 
         // Restore in reverse priority: focused first, then smallest `Delta t` (most recent), then
         // lowest `DomainId`. Never restore a domain while ANY axis in its `axis_mask` remains
-        // under pressure (prevents cross-axis sleep/wake thrashing) and cap each domain to at
+        // under pressure (prevents cross-axis suspend/resume thrashing) and cap each domain to at
         // most one restoration step per tick across all axes.
         let mut cand_inline = [(0usize, false, 0u32, DomainId(0)); INLINE_BROKER_DOMAIN_CAP];
         let mut cand_len = 0usize;
@@ -1327,7 +1329,7 @@ mod tests {
         assert_eq!(domains[0].elastic_slots, 1);
 
         // Scenario 4: Exogenous load on Axis0 pushes through elastic slots to accuracy floor:
-        // hold=3 frees DomainA's elastic slot; hold=4 puts unfocused DomainB to sleep (Tier2),
+        // hold=3 frees DomainA's elastic slot; hold=4 suspends unfocused DomainB (Tier2),
         // preserving focused DomainA's 100% accuracy floor.
         let d_h3 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 10, true)],
@@ -1377,7 +1379,8 @@ mod tests {
             BrokerActionPhase::FocusedFloorProtected
         );
 
-        // Sustained calm restores one slot at a time (focused DomainA first, then wakes DomainB).
+        // Sustained nominal load restores one slot at a time (focused DomainA first, then resumes
+        // DomainB).
         let _ = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 120, false)],
             &mut domains,
@@ -1406,7 +1409,7 @@ mod tests {
         assert_eq!(domains[0].elastic_slots, 1);
         assert_eq!(domains[0].current_tier(), OffloadTier::Tier0);
 
-        // Next calm hold window wakes DomainB one step (Tier2 -> Tier1).
+        // Next nominal hold window resumes DomainB one step (Tier2 -> Tier1).
         let _ = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 120, false)],
             &mut domains,
@@ -1502,7 +1505,7 @@ mod tests {
             );
         }
 
-        // Tick 3 (== suspend_hold): puts unfocused domain to sleep cleanly.
+        // Tick 3 (== suspend_hold): suspends unfocused domain cleanly.
         let dec3 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 20, false)],
             &mut domains,
@@ -1695,7 +1698,7 @@ mod tests {
         }
         assert_eq!(d_fail[0].restore_attempts, 2);
 
-        // 2. Unfocused MustSuspend sleeps immediately before suspend_hold=4.
+        // 2. Unfocused MustSuspend suspends immediately before suspend_hold=4.
         let mut b_ms = ResourceBroker::new(policy).unwrap();
         let mut d_ms = [
             CustomDomain {
@@ -1765,7 +1768,7 @@ mod tests {
         );
 
         // 4. Before `suspend_hold`, only the specific unfocused domain that returned `MustSuspend`
-        //    may be put to sleep; a staler unfocused `AlreadyAtFloor` peer must remain awake.
+        //    may be suspended; a staler unfocused `AlreadyAtFloor` peer must remain active.
         let mut obs_multi = ObserverIndex::new(3, 8);
         let _ = obs_multi.record_macro_activity(SpaceId(0), LogicalEpoch::new(100));
         let _ = obs_multi.record_macro_activity(SpaceId(1), LogicalEpoch::new(1)); // dt = 99
@@ -1922,7 +1925,7 @@ mod tests {
         ];
 
         // Tick 1: unfocused DomainId(2) signals MustSuspend while focused DomainId(1) still holds
-        // elastic slots. Broker must sleep DomainId(2) BEFORE evicting focused elastic slots.
+        // elastic slots. Broker must suspend DomainId(2) BEFORE evicting focused elastic slots.
         let dec1 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 10, true)],
             &mut domains,
@@ -1937,7 +1940,8 @@ mod tests {
         assert!(domains[1].is_suspended());
         assert_eq!(domains[0].elastic_slots, 2);
 
-        // Tick 2: now that all unfocused domains are sleeping, focused elastic reclamation proceeds.
+        // Tick 2: now that all unfocused domains are suspended, focused elastic reclamation
+        // proceeds.
         let dec2 = broker.arbitrate_tick(
             &[AxisReading::new(axis0, 10, true)],
             &mut domains,
@@ -1964,7 +1968,7 @@ mod tests {
         let now = LogicalEpoch::new(100);
 
         // (a) Zero unfocused domains: focused domain sheds elastic slots then enters
-        // FocusedFloorProtected without ever sleeping.
+        // FocusedFloorProtected without ever suspending.
         let policy_solo = BrokerPolicy {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
@@ -1997,8 +2001,8 @@ mod tests {
         );
         assert!(!d_solo[0].is_suspended());
 
-        // (b) Once suspend_hold is reached, ALL unfocused domains complete sleep in max Delta t
-        // order BEFORE focused elastic reclamation starts (zero skips, zero loops).
+        // (b) Once suspend_hold is reached, ALL unfocused domains complete suspension in
+        // max Delta t order BEFORE focused elastic reclamation starts (zero skips, zero loops).
         let policy_order = BrokerPolicy {
             pressure_enter_headroom_q7: 40,
             pressure_exit_headroom_q7: 80,
@@ -2037,7 +2041,7 @@ mod tests {
         // (c) Asymmetric axis pressure: Axis0 saturated while Axis1 & Axis2 have full headroom.
         // Domain 10 (mask 0b0011 = Axis0 | Axis1) steps cleanly Tier0 -> Tier1 -> Tier2 while
         // Domain 20 (mask 0b0110 = Axis1 | Axis2) stays 100% untouched at Tier0, then Domain 10
-        // restores smoothly when Axis0 returns to calm.
+        // restores smoothly when Axis0 returns to nominal.
         let policy_asym = BrokerPolicy {
             pressure_enter_headroom_q7: 32,
             pressure_exit_headroom_q7: 80,

@@ -1099,7 +1099,7 @@ mod tests {
     }
 
     /// Builds a synthetic artifact whose envelope upper bounds make random vectors novel and
-    /// prior-aligned vectors calm, independent of any language model.
+    /// prior-aligned vectors nominal, independent of any language model.
     fn build_artifact() -> PrebakeArtifact {
         let neutral: Vec<Vec<f32>> = (0..12u64).map(|k| synth_vec(DIM, 100 + k)).collect();
         let base_prior = BasePriorProfile::fit(&neutral, 2);
@@ -1173,7 +1173,7 @@ mod tests {
             .zip(noise.iter())
             .map(|(&a, &n)| 0.96 * a + 0.04 * n)
             .collect();
-        // Calm chat lies inside the neutral common-mode basis (tiny residual ratio).
+        // Nominal chat lies inside the neutral common-mode basis (tiny residual ratio).
         let noise2 = synth_vec(DIM, 5555);
         let basis0 = &artifact.base_prior.common_basis[0];
         let calm: Vec<f32> = artifact
@@ -1200,7 +1200,7 @@ mod tests {
         let t1_peak = t1.trace_peak_q7;
         assert!(t1_peak > 0);
 
-        // Turn 2: calm chat -> O(1) early return, nothing recalled, -1 LSB decay.
+        // Turn 2: nominal chat -> O(1) early return, nothing recalled, -1 LSB decay.
         let t2 = bridge.process_turn(&turn("miso soup", calm, false, false));
         assert_eq!(t2.input_lacuna, Lacuna::Interior);
         assert!(t2.decision.early_nominal_return);

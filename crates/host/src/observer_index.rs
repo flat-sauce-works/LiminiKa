@@ -717,7 +717,7 @@ impl ObserverIndex {
     ///
     /// - Single-observer spaces stay strictly in Tier 1 (`0` Tier 2 slots consumed).
     /// - When a second distinct observer channel first touches a single-observer space, the prior
-    ///   observer's frozen `last_main_epoch` is transferred losslessly into Tier 2 before writing
+    ///   observer's frozen `local_epoch` is transferred losslessly into Tier 2 before writing
     ///   the new channel's `epoch`.
     /// - Monotonicity is preserved: recording an older epoch never moves stored timestamps backward.
     ///
@@ -783,7 +783,7 @@ impl ObserverIndex {
     ///
     /// Returns `None` if `space_id` is out of range or `channel` has never observed `space_id`.
     /// Whenever a Tier 2 slot is unbound or reassigned (`owner_space_id[slot] != space_id.0`),
-    /// fails closed in one branch to Tier 1 `last_main_epoch` (monotonic, zero aliasing).
+    /// fails closed in one branch to Tier 1 `local_epoch` (monotonic, zero aliasing).
     #[inline]
     #[must_use]
     pub fn channel_epoch(
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(idx.warm_evictions(), 1);
 
         // s0 still holds stale warm_slot = 0 in Tier 1, yet read-time owner check catches reuse
-        // and fails closed to s0's own Tier 1 last_main_epoch (20), never aliasing s2's 900/950.
+        // and fails closed to s0's own Tier 1 local_epoch (20), never aliasing s2's 900/950.
         assert_eq!(idx.channel_epoch(s0, ch0), Some(LogicalEpoch::new(20)));
         assert_eq!(idx.channel_epoch(s0, ch1), Some(LogicalEpoch::new(20)));
         assert_eq!(idx.channel_epoch(s2, ch0), Some(LogicalEpoch::new(900)));

@@ -30,7 +30,7 @@ pub struct LlmContourDirective {
     pub commit_authorized: bool,
     /// Dominant epistemic [`Lacuna`] decoded from [`BoundaryPulse`].
     pub lacuna: Lacuna,
-    /// `true` when the kernel exited on the O(1) calm stationary early-return path.
+    /// `true` when the kernel exited on the O(1) nominal stationary early-return path.
     pub calm_bypass: bool,
     /// `true` when a fail-closed fault latched during this step.
     pub faulted: bool,
@@ -60,19 +60,19 @@ pub struct LlmContourDirective {
     pub parent_delta_epochs: u32,
     /// Number of absence decay ticks applied before this step (`0` for standalone kernel).
     pub absence_ticks: u32,
-    /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on calm).
+    /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on nominal).
     pub timeless_links_consulted: u16,
     /// Structural domain classification tag carried on [`BoundaryPulse`].
     pub domain_tag: u16,
     /// Structured guide: external caller should confirm intent before acting because authorization
-    /// is absent on a non-calm exterior, gap, divergence, or containment boundary.
+    /// is absent on a non-nominal exterior, gap, divergence, or containment boundary.
     pub requires_confirmation: bool,
     /// Structured guide: external caller should surface active non-veto tension rather than
     /// flattening competing constraints into a single silent guess.
     pub surface_tension: bool,
     /// Structured guide: external caller should acknowledge elapsed time / drift across turns.
     pub acknowledge_time_gap: bool,
-    /// Structured guide: external caller should keep prompt context minimal due to calm bypass,
+    /// Structured guide: external caller should keep prompt context minimal due to nominal bypass,
     /// containment, or contracted physical headroom.
     pub prefer_minimal_context: bool,
     /// Structured guide: deep weight/RoPE steering is structurally permitted when a `.lmnkc` slot
@@ -322,7 +322,7 @@ mod tests {
         let topo = sidecar_topology();
         let sig = 0x1122_3344;
 
-        // 1. Calm stationary turn -> calm_bypass = true, minimal context, no deep steering.
+        // 1. Nominal stationary turn -> calm_bypass = true, minimal context, no deep steering.
         let mut st_calm = KernelState::new(4_000, 0);
         let mut in_calm = KernelInput::empty();
         in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
@@ -343,7 +343,7 @@ mod tests {
         assert_eq!(dir_calm.tension_kind, TensionKind::None);
         assert!(!dir_calm.surface_tension);
 
-        // 2. UnobservedGap -> focal temporal port unobserved -> non-calm + UnobservedGap tension.
+        // 2. UnobservedGap -> focal temporal port unobserved -> non-nominal + UnobservedGap.
         let mut st_gap = KernelState::new(4_000, 0);
         let mut in_gap = KernelInput::empty();
         in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);

@@ -59,7 +59,7 @@ impl DeepRopeSteerer {
     /// Composes a `Lv.2` [`ScaledVector64`] strictly under a live
     /// [`Clearance<Action, JunctionMatchInfo>`] witness via [`scale_authorized`].
     ///
-    /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is calm,
+    /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is nominal,
     /// faulted, vetoed, or has zero active lanes.
     #[inline]
     #[must_use]
@@ -123,7 +123,7 @@ impl DeepRopeSteerer {
 
     /// Convenience entrypoint borrowing [`KernelDecision::action_clearance`] directly.
     ///
-    /// Returns `None` fail-closed whenever `decision` carries no live `Action` clearance (calm
+    /// Returns `None` fail-closed whenever `decision` carries no live `Action` clearance (nominal
     /// early return, policy veto, fault, or unverified hypothesis).
     #[must_use]
     pub fn steer_decision(
@@ -216,7 +216,7 @@ mod tests {
             step_budget_limit: 16,
         };
 
-        // 1. Authorized non-calm turn with verified Actual x Actual seam -> produces phase deltas.
+        // 1. Authorized non-nominal turn with verified Actual x Actual seam -> phase deltas.
         let mut st_auth = KernelState::new(4_000, 0);
         let mut in_auth = KernelInput::empty();
         in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(steered.layer_mask, artifact.layer_mask);
         assert!(steered.phase_deltas_rad.iter().any(|&r| r.abs() > 1e-6));
 
-        // 2. Calm turn -> zero clearance -> steer_decision returns None.
+        // 2. Nominal turn -> zero clearance -> steer_decision returns None.
         let mut st_calm = KernelState::new(4_000, 0);
         let mut in_calm = KernelInput::empty();
         in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
@@ -280,7 +280,7 @@ mod tests {
         assert!(dec_calm.early_nominal_return);
         assert!(dec_calm.action_clearance().is_none());
         assert!(DeepRopeSteerer::steer_decision(&dec_calm, &artifact).is_none());
-        // Even presenting a foreign Action clearance against a calm decision fails closed (`None`).
+        // Even presenting a foreign Action clearance against a nominal decision fails closed.
         assert!(DeepRopeSteerer::steer_authorized(clearance, &dec_calm, &artifact).is_none());
 
         // 3. PolicyVeto (TAINTED_EGRESS_TRIAD) -> zero clearance -> steer_decision returns None.
