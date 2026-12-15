@@ -24,7 +24,9 @@ pub mod commands;
 pub mod simulate;
 
 pub use self::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
-pub use self::commands::{CliCommand, CliError, execute_command, parse_cli_args, run_cli_args};
+pub use self::commands::{
+    CliCommand, CliError, execute_command, format_cli_error_json, parse_cli_args, run_cli_args,
+};
 pub use self::simulate::{
     DEFAULT_SIMULATION_STEPS, MAX_DDMIN_EVALUATIONS, MAX_SIMULATION_SPACES, MAX_SIMULATION_STEPS,
     PublicSealReport, SimEvent, SimEventKind, SimulationReport, SimulationViolation,

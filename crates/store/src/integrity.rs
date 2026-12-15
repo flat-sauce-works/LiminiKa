@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::fs_io::{
     FsIoError, read_bounded_file, read_secret_seed_file_zeroizing, write_atomic_key_public,
-    write_atomic_secret_seed,
+    write_atomic_key_public_checked, write_atomic_secret_seed, write_atomic_secret_seed_checked,
 };
 use crate::path_guard::PathGuardError;
 
@@ -294,6 +294,22 @@ impl VerifyingPublicKey {
         Ok(())
     }
 
+    /// Atomically writes this 32-byte verifying public key to `path` via `PathOpenGuard` thin
+    /// shell, refusing to overwrite an existing file when `overwrite == false` and rejecting any
+    /// symlink or Windows NTFS reparse point regardless of `overwrite`.
+    ///
+    /// # Errors
+    /// Returns [`IntegrityError`] on path guard/symlink rejection, existing target when
+    /// `!overwrite`, entropy error, or filesystem I/O failure.
+    pub fn save_raw_file_checked(
+        &self,
+        path: &Path,
+        overwrite: bool,
+    ) -> Result<(), IntegrityError> {
+        write_atomic_key_public_checked(path, "verifying_key", &self.0, overwrite)?;
+        Ok(())
+    }
+
     /// Returns the raw 32-byte public key.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; PUBLIC_KEY_BYTES] {
@@ -398,6 +414,22 @@ impl SigningKeyPair {
     /// platform ACL hardening failure, or filesystem I/O failure.
     pub fn save_raw_file(&self, path: &Path) -> Result<(), IntegrityError> {
         write_atomic_secret_seed(path, self.seed.as_slice())?;
+        Ok(())
+    }
+
+    /// Atomically writes the 32-byte raw signing seed to `path` with owner-only permission/ACL
+    /// hardening, refusing to overwrite an existing file when `overwrite == false` and rejecting
+    /// any symlink or Windows NTFS reparse point regardless of `overwrite`.
+    ///
+    /// # Errors
+    /// Returns [`IntegrityError`] on path guard/symlink rejection, existing target when
+    /// `!overwrite`, entropy error, platform ACL hardening failure, or filesystem I/O failure.
+    pub fn save_raw_file_checked(
+        &self,
+        path: &Path,
+        overwrite: bool,
+    ) -> Result<(), IntegrityError> {
+        write_atomic_secret_seed_checked(path, self.seed.as_slice(), overwrite)?;
         Ok(())
     }
 

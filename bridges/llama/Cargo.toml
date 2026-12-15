@@ -3,7 +3,7 @@
 
 [package]
 name = "liminika-bridge-llama"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -19,12 +19,12 @@ unsafe_policy = "forbid"
 resolver = "3"
 
 [dependencies]
-liminika-core = { path = "../../crates/core", version = "0.8.0" }
-liminika-host = { path = "../../crates/host", version = "0.8.0" }
-liminika-kernel = { path = "../../crates/kernel", version = "0.8.0" }
-liminika-liminal = { path = "../../crates/liminal", version = "0.8.0" }
-liminika-llm = { path = "../../adapters/llm", version = "0.8.0", default-features = false }
-liminika-projection = { path = "../../adapters/projection", version = "0.8.0" }
+liminika-core = { path = "../../crates/core", version = "0.9.0" }
+liminika-host = { path = "../../crates/host", version = "0.9.0" }
+liminika-kernel = { path = "../../crates/kernel", version = "0.9.0" }
+liminika-liminal = { path = "../../crates/liminal", version = "0.9.0" }
+liminika-llm = { path = "../../adapters/llm", version = "0.9.0", default-features = false }
+liminika-projection = { path = "../../adapters/projection", version = "0.9.0" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

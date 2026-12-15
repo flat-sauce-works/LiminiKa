@@ -17,9 +17,9 @@ use crate::envelope::{
     ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_STORE_STD_FS_FILES,
     ALLOWED_STORE_STD_PROCESS_FILES, ALLOWED_STORE_STD_TIME_FILES, ALLOWED_TEST_UNSAFE_FILES,
     BoundaryRole, CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
-    FORBIDDEN_REPO_EXTENSIONS, HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES,
-    ISOLATED_MANIFEST_PATHS, LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, M1_ALLOWED_STD_ENV_SRC_FILES,
-    M1_ALLOWED_STD_OS_SRC_FILES, MAX_AGENTS_MD_BYTES, MAX_REPO_SINGLE_FILE_BYTES,
+    EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, FORBIDDEN_REPO_EXTENSIONS,
+    HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS,
+    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, MAX_AGENTS_MD_BYTES, MAX_REPO_SINGLE_FILE_BYTES,
     MAX_REPO_TREE_TOTAL_BYTES, PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION,
     REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
     SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES,
@@ -527,15 +527,15 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             }
         }
         // Default-Deny `build.rs` and custom `[package].build` scripts inside all System crates
-        // (Axiom M1: prevents build-time arbitrary code execution / ambient I/O bypass).
+        // (Axiom EA-01: prevents build-time arbitrary code execution / ambient I/O bypass).
         let crate_manifest_text =
             fs::read_to_string(repo_root.join(spec.dir).join("Cargo.toml")).unwrap_or_default();
         if spec.boundary_role != BoundaryRole::Envelope {
             let build_rs_rel = format!("{}/build.rs", spec.dir);
             if rel_set.contains(build_rs_rel.as_str()) {
                 violations.push(format!(
-                    "Envelope Axiom M1 (build script Default-Deny): `{build_rs_rel}` is forbidden \
-                     in System crate `{}`",
+                    "Envelope Axiom EA-01 (build script Default-Deny): `{build_rs_rel}` is \
+                     forbidden in System crate `{}`",
                     spec.dir
                 ));
             }
@@ -543,14 +543,14 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
                 parse_toml_section_value(&crate_manifest_text, "package", "build")
             {
                 violations.push(format!(
-                    "Envelope Axiom M1 (build script Default-Deny): `{}/Cargo.toml` sets \
+                    "Envelope Axiom EA-01 (build script Default-Deny): `{}/Cargo.toml` sets \
                      `[package].build = \"{custom_build}\"` (build scripts are forbidden in \
                      System crates)",
                     spec.dir
                 ));
             }
         }
-        // Cover `src/bin/*.rs` inside any workspace crate (Axiom M4): verify every extra bin
+        // Cover `src/bin/*.rs` inside any workspace crate (Axiom EA-05): verify every extra bin
         // carries mandatory crate-top attributes and is declared in Cargo.toml.
         let bin_prefix = format!("{}/src/bin/", spec.dir);
         let crate_manifest_bins: BTreeSet<String> =
@@ -706,8 +706,14 @@ pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTre
             "ALLOWED_BRIDGE_LLAMA_STD_NET_FILES",
             ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
         ),
-        ("M1_ALLOWED_STD_OS_SRC_FILES", M1_ALLOWED_STD_OS_SRC_FILES),
-        ("M1_ALLOWED_STD_ENV_SRC_FILES", M1_ALLOWED_STD_ENV_SRC_FILES),
+        (
+            "EA01_ALLOWED_STD_OS_SRC_FILES",
+            EA01_ALLOWED_STD_OS_SRC_FILES,
+        ),
+        (
+            "EA01_ALLOWED_STD_ENV_SRC_FILES",
+            EA01_ALLOWED_STD_ENV_SRC_FILES,
+        ),
         (
             "LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS",
             LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,

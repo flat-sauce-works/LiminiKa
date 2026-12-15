@@ -861,6 +861,7 @@ pub const CONFINED_FORBIDDEN_DERIVES: &[&str] =
 /// alongside every `Confined*`-prefixed struct or enum.
 pub const CONFINED_SECRET_TYPE_NAMES: &[&str] = &[
     "ConfinedText",
+    "ConfinedAuthToken",
     "ConfinedWireBody",
     "ConfinedTurnResult",
     "BoundaryTextItem",

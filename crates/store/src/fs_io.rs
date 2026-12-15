@@ -639,15 +639,73 @@ pub fn write_atomic_confined_file(
     Ok(target)
 }
 
+/// Validates `path` via Track B path guard and verifies it is safe to write (rejecting any
+/// symlink/reparse point, directory, or existing file when `overwrite == false`).
+///
+/// # Errors
+/// Returns [`LocalFileIoError`] on path guard rejection, symlink/reparse point, existing file when
+/// `!overwrite`, or filesystem I/O error.
+pub fn ensure_local_output_creatable(path: &Path, overwrite: bool) -> Result<(), LocalFileIoError> {
+    validate_local_output_path(path)?;
+    reject_symlink_or_reparse_at(path, 0)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(LocalFileIoError::PathGuard(
+                    PathGuardError::SymlinkComponent { depth: 0 },
+                ));
+            }
+            if meta.is_dir() {
+                return Err(LocalFileIoError::Io {
+                    kind: std::io::ErrorKind::IsADirectory,
+                });
+            }
+            if !overwrite {
+                return Err(LocalFileIoError::AlreadyExists);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(LocalFileIoError::Io { kind: e.kind() }),
+    }
+}
+
+/// Atomically writes `bytes` to a Track-B-validated local output path using a CSPRNG sibling temp
+/// file, `sync_all`, symlink/reparse checks, and `rename_with_retry`.
+///
+/// When `overwrite == false`, fails closed with `AlreadyExists` via atomic `create_new(true)`.
+pub(crate) fn write_atomic_key_public_checked(
+    path: &Path,
+    _default_label: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), FsIoError> {
+    if !overwrite {
+        write_atomic_local_file(path, bytes, false).map_err(|e| match e {
+            LocalFileIoError::PathGuard(pg) => FsIoError::PathGuard(pg),
+            LocalFileIoError::AlreadyExists => FsIoError::IoKind(
+                std::io::ErrorKind::AlreadyExists,
+                "target key file already exists".to_string(),
+            ),
+            LocalFileIoError::LimitExceeded => FsIoError::LimitExceeded,
+            LocalFileIoError::Io { kind } => {
+                FsIoError::IoKind(kind, format!("local key write error: {kind:?}"))
+            }
+        })?;
+        return Ok(());
+    }
+    validate_local_output_path(path)?;
+    write_atomic_csprng_file(path, bytes, false)
+}
+
 /// Atomically writes `bytes` to a Track-B-validated local output path using a CSPRNG sibling temp
 /// file, `sync_all`, symlink/reparse checks, and `rename_with_retry`.
 pub(crate) fn write_atomic_key_public(
     path: &Path,
-    _default_label: &str,
+    default_label: &str,
     bytes: &[u8],
 ) -> Result<(), FsIoError> {
-    validate_local_output_path(path)?;
-    write_atomic_csprng_file(path, bytes, false)
+    write_atomic_key_public_checked(path, default_label, bytes, true)
 }
 
 /// Atomically writes a serialized package buffer to `output` with path validation, symlink/reparse
@@ -714,11 +772,34 @@ pub(crate) fn quarantine_corrupt_confined(root_dir: &Path, rel_path: &str) {
 
 /// Atomically writes a secret signing seed with platform owner-only ACL / permission hardening.
 pub(crate) fn write_atomic_secret_seed(path: &Path, seed: &[u8]) -> Result<(), FsIoError> {
+    write_atomic_secret_seed_checked(path, seed, true)
+}
+
+/// Atomically writes a secret signing seed with platform owner-only ACL / permission hardening,
+/// refusing to overwrite any existing file when `overwrite == false` and always rejecting
+/// symlinks/reparse points.
+pub(crate) fn write_atomic_secret_seed_checked(
+    path: &Path,
+    seed: &[u8],
+    overwrite: bool,
+) -> Result<(), FsIoError> {
     validate_local_output_path(path)?;
     reject_symlink_or_reparse_at(path, 0)?;
+    if !overwrite {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(FsIoError::IoKind(
+                    std::io::ErrorKind::AlreadyExists,
+                    "target secret key file already exists".to_string(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(FsIoError::IoKind(e.kind(), e.to_string())),
+        }
+    }
     let parent_dir = parent_dir_for_save(path);
     ensure_safe_dir_all(parent_dir)?;
-    write_secret_seed_platform(parent_dir, path, seed)
+    write_secret_seed_platform(parent_dir, path, seed, overwrite)
 }
 
 #[cfg(unix)]
@@ -726,6 +807,7 @@ fn write_secret_seed_platform(
     parent_dir: &Path,
     path: &Path,
     seed: &[u8],
+    overwrite: bool,
 ) -> Result<(), FsIoError> {
     let (tmp_path, file) = create_csprng_temp_file(parent_dir, path, true)?;
     let mut guard = TempFileGuard::armed(tmp_path.clone());
@@ -736,7 +818,12 @@ fn write_secret_seed_platform(
         file.sync_all().map_err(|e| FsIoError::Io(e.to_string()))?;
     }
     reject_symlink_or_reparse_at(path, 0)?;
-    fs::rename(&tmp_path, path).map_err(|e| FsIoError::Io(e.to_string()))?;
+    if !overwrite {
+        fs::hard_link(&tmp_path, path).map_err(|e| FsIoError::IoKind(e.kind(), e.to_string()))?;
+        let _ = fs::remove_file(&tmp_path);
+    } else {
+        fs::rename(&tmp_path, path).map_err(|e| FsIoError::Io(e.to_string()))?;
+    }
     guard.disarm();
     Ok(())
 }
@@ -890,6 +977,7 @@ fn write_secret_seed_platform(
     parent_dir: &Path,
     path: &Path,
     seed: &[u8],
+    overwrite: bool,
 ) -> Result<(), FsIoError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
@@ -991,6 +1079,18 @@ fn write_secret_seed_platform(
     }
 
     reject_symlink_or_reparse_at(path, 0)?;
+    if !overwrite {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(FsIoError::IoKind(
+                    std::io::ErrorKind::AlreadyExists,
+                    "target secret key file already exists".to_string(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(FsIoError::IoKind(e.kind(), e.to_string())),
+        }
+    }
     rename_with_retry(&tmp_path, path).map_err(|e| FsIoError::Io(e.to_string()))?;
     guard.disarm();
     Ok(())
@@ -1001,6 +1101,13 @@ fn write_secret_seed_platform(
     _parent_dir: &Path,
     path: &Path,
     seed: &[u8],
+    overwrite: bool,
 ) -> Result<(), FsIoError> {
+    if !overwrite && fs::symlink_metadata(path).is_ok() {
+        return Err(FsIoError::IoKind(
+            std::io::ErrorKind::AlreadyExists,
+            "target secret key file already exists".to_string(),
+        ));
+    }
     write_atomic_csprng_file(path, seed, true)
 }

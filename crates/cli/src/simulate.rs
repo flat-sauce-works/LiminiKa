@@ -422,7 +422,7 @@ pub fn verify_lmnkp_public_seal_bytes(
     Ok(verify_lmnkp_public_seal(&verified))
 }
 
-fn find_host_path_fragment(text: &str) -> Option<&'static str> {
+pub(crate) fn find_host_path_fragment(text: &str) -> Option<&'static str> {
     const LITERAL_LOWER_FRAGMENTS: &[&str] = &[
         "/users/",
         "/home/",
@@ -1166,7 +1166,7 @@ pub fn format_simulation_report_json(label: &str, report: &SimulationReport) -> 
     out
 }
 
-fn escape_json(input: &str) -> String {
+pub(crate) fn escape_json(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

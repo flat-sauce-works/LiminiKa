@@ -110,7 +110,7 @@ pub struct AttrSpan {
     pub in_cfg_test: bool,
 }
 
-/// Extracted production `struct` or `enum` definition for transitive type-closure audits (`M3b`).
+/// Extracted production `struct` or `enum` definition for transitive type-closure audits (`EA-04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDefSpan {
     /// Normalized type identifier.
@@ -1020,7 +1020,7 @@ impl RustIr {
     }
 
     /// Extracts production `struct` and `enum` definitions with attached `derive(...)` traits
-    /// (including `cfg_attr(..., derive(...))`) and normalized body type identifiers (`M3b`).
+    /// (including `cfg_attr(..., derive(...))`) and normalized body type identifiers (`EA-04`).
     pub fn extract_prod_type_defs(&self, source: &str) -> Vec<TypeDefSpan> {
         let mut out = Vec::new();
         let attrs = self.iter_attributes(source, false);

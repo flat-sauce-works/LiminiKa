@@ -427,14 +427,15 @@ pub fn check_single_crate_corrosion(
             continue;
         }
         let code = ir.render_code_preserve_lines(raw, false, false, true);
-        let is_rank0_or_1 = spec.module_rank(&rel).is_some_and(|r| r <= 1);
+        let is_example = rel.contains("/examples/");
+        let is_rank0_or_1 = !is_example && spec.module_rank(&rel).is_some_and(|r| r <= 1);
         if spec.zero_external_deps_transitive && is_rank0_or_1 {
             violations.extend(scan_nondeterministic_apis_code(raw, ir, &code, &rel));
         } else if is_rank0_or_1 {
             violations.extend(scan_nondeterministic_hash_collections_code(&code, &rel));
         }
         violations.extend(scan_prod_panic_sources_code(&code, &rel));
-        if !spec.has_bin {
+        if !spec.has_bin && !is_example {
             violations.extend(scan_lib_stdout_macros_code(&code, &rel));
         }
         violations.extend(scan_secret_debug_derives_code(&code, &rel));

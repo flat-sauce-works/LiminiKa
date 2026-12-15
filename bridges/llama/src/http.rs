@@ -28,7 +28,7 @@ use liminika_llm::confinement::{scrub_string_capacity, scrub_vec_capacity};
 use crate::endpoint::LoopbackEndpoint;
 use crate::error::{BridgeError, HttpError};
 use crate::json_stream::{TokenEvent, parse_sse_json_event};
-use crate::wire::InferenceDialect;
+use crate::wire::{ConfinedAuthToken, InferenceDialect, encode_http_post_frame};
 
 /// Hard ceiling for incoming HTTP response header blocks (`16 KiB`).
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -161,6 +161,23 @@ fn observe_stream_id_slot(summary: &mut StreamCompletionSummary, raw_slot: Optio
     }
 }
 
+/// Writes an HTTP/1.1 `POST` request with mandatory `Connection: close`, strict header injection
+/// checks, and optional drop-scrubbed `Authorization: Bearer <token>` framing.
+pub fn write_http_post_request_with_auth<W: Write>(
+    writer: &mut W,
+    endpoint: LoopbackEndpoint,
+    path: &str,
+    content_type: &str,
+    auth: Option<&ConfinedAuthToken>,
+    body: &[u8],
+) -> Result<(), BridgeError> {
+    let frame = encode_http_post_frame(endpoint, path, content_type, auth, body)?;
+    let res = frame.write_all_to(writer);
+    drop(frame);
+    res?;
+    Ok(())
+}
+
 /// Writes an HTTP/1.1 `POST` request with mandatory `Connection: close` and strict header
 /// injection checks.
 pub fn write_http_post_request<W: Write>(
@@ -170,30 +187,18 @@ pub fn write_http_post_request<W: Write>(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), BridgeError> {
-    if path.is_empty()
-        || !path.starts_with('/')
-        || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
-        || has_header_injection(content_type)
-    {
-        return Err(BridgeError::Http(HttpError::HeaderInjection));
-    }
-    let host = endpoint.host_header_value();
-    if has_header_injection(&host) {
-        return Err(BridgeError::Http(HttpError::HeaderInjection));
-    }
-    let header = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: {content_type}\r\n\
-         Accept: text/event-stream\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
-    );
-    writer.write_all(header.as_bytes())?;
-    writer.write_all(body)?;
-    writer.flush()?;
-    Ok(())
+    write_http_post_request_with_auth(writer, endpoint, path, content_type, None, body)
+}
+
+/// Writes an HTTP/1.1 `POST` control request with empty body and optional bearer authentication
+/// (e.g., `/slots/{id}?action=erase`).
+pub fn write_http_post_empty_with_auth<W: Write>(
+    writer: &mut W,
+    endpoint: LoopbackEndpoint,
+    path: &str,
+    auth: Option<&ConfinedAuthToken>,
+) -> Result<(), BridgeError> {
+    write_http_post_request_with_auth(writer, endpoint, path, "application/json", auth, &[])
 }
 
 /// Writes an HTTP/1.1 `POST` control request with empty body (e.g., `/slots/{id}?action=erase`).
@@ -202,17 +207,35 @@ pub fn write_http_post_empty<W: Write>(
     endpoint: LoopbackEndpoint,
     path: &str,
 ) -> Result<(), BridgeError> {
-    write_http_post_request(writer, endpoint, path, "application/json", &[])
+    write_http_post_empty_with_auth(writer, endpoint, path, None)
 }
 
-/// Reads strictly the HTTP response status and headers for control requests (e.g., slot erase),
-/// returning the status code while rejecting framing smuggling, header DoS, and `3xx` redirects.
+/// Reads and validates the HTTP response status, headers, and bounded control body (empty or JSON,
+/// `Content-Length` or `Transfer-Encoding: chunked`) for control requests such as
+/// `/slots/{id}?action=erase`, rejecting framing smuggling, header DoS, truncated/corrupt framing,
+/// and `3xx` redirects fail-closed.
 pub fn read_http_control_status<R: Read>(reader: &mut R) -> Result<u16, BridgeError> {
-    let (head, _remainder) = read_response_head(reader)?;
+    let (head, remainder) = read_response_head(reader)?;
     if (300..=399).contains(&head.status) {
         return Err(BridgeError::Http(HttpError::RedirectRejected {
             status: head.status,
         }));
+    }
+    if (200..=299).contains(&head.status) && head.status != 204 {
+        let mut body_reader =
+            BodyStreamReader::new(reader, remainder, head.framing, MAX_HTTP_HEADER_BYTES);
+        let mut collected = ScrubBytes::with_capacity(128);
+        let mut chunk = ScrubStack::<512>::zeroed();
+        loop {
+            let n = body_reader.read_decoded_chunk(&mut chunk.0)?;
+            if n == 0 {
+                break;
+            }
+            collected.0.extend_from_slice(&chunk.0[..n]);
+        }
+        if !collected.0.is_empty() && core::str::from_utf8(&collected.0).is_err() {
+            return Err(BridgeError::Http(HttpError::InvalidUtf8));
+        }
     }
     Ok(head.status)
 }
@@ -253,6 +276,8 @@ where
         id_slot_consistent: true,
     };
 
+    let close_delimited = head.framing == BodyFraming::CloseDelimited;
+    let mut stop_close_delimited = false;
     let mut raw_buf = ScrubStack::<1024>::zeroed();
     loop {
         let n = body_reader.read_decoded_chunk(&mut raw_buf.0)?;
@@ -261,8 +286,15 @@ where
         }
         summary.body_bytes = body_reader.total_body_bytes();
         let control = sse.push_bytes(&raw_buf.0[..n], &mut |ev| {
-            if ev.finish_reason.is_some() || ev.is_done_marker {
+            let is_done = ev.is_done_marker;
+            let has_finish = ev.finish_reason.is_some();
+            if has_finish || is_done {
                 summary.saw_terminal_marker = true;
+            }
+            if close_delimited
+                && (is_done || (dialect == InferenceDialect::LlamaCompletion && has_finish))
+            {
+                stop_close_delimited = true;
             }
             observe_stream_id_slot(&mut summary, ev.id_slot);
             summary.events_emitted = summary.events_emitted.saturating_add(1);
@@ -270,6 +302,9 @@ where
         })?;
         if control == StreamControl::AbortEarly {
             summary.aborted_early = true;
+            return Ok(summary);
+        }
+        if stop_close_delimited {
             return Ok(summary);
         }
     }
@@ -291,12 +326,6 @@ where
         return Err(BridgeError::Http(HttpError::IncompleteStream));
     }
     Ok(summary)
-}
-
-#[inline]
-fn has_header_injection(s: &str) -> bool {
-    s.bytes()
-        .any(|b| b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,13 +604,12 @@ impl<'a, R: Read> BodyStreamReader<'a, R> {
 
     fn account_framing_bytes(&mut self, n: usize) -> Result<(), BridgeError> {
         self.total_framing_bytes = self.total_framing_bytes.saturating_add(n);
-        let wire_cap = self
-            .max_response_bytes
-            .saturating_add(MAX_HTTP_HEADER_BYTES);
+        let framing_cap = MAX_HTTP_HEADER_BYTES.max(self.max_response_bytes / 2);
+        let wire_cap = self.max_response_bytes.saturating_add(framing_cap);
         let total_wire = self
             .total_body_bytes
             .saturating_add(self.total_framing_bytes);
-        if total_wire > wire_cap || self.total_framing_bytes > MAX_HTTP_HEADER_BYTES {
+        if total_wire > wire_cap || self.total_framing_bytes > framing_cap {
             return Err(BridgeError::Http(HttpError::ResponseTooLarge {
                 bytes: total_wire,
             }));
@@ -729,6 +757,8 @@ struct SseDecoder {
     line_buf: ScrubBytes,
     data_buf: ScrubText,
     has_data: bool,
+    pending_cr: bool,
+    at_stream_start: bool,
 }
 
 impl SseDecoder {
@@ -738,6 +768,8 @@ impl SseDecoder {
             line_buf: ScrubBytes::with_capacity(256),
             data_buf: ScrubText::new(),
             has_data: false,
+            pending_cr: false,
+            at_stream_start: true,
         }
     }
 
@@ -750,10 +782,20 @@ impl SseDecoder {
         F: FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     {
         for &b in bytes {
-            if b == b'\n' {
-                if self.line_buf.0.last() == Some(&b'\r') {
-                    self.line_buf.0.pop();
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    continue;
                 }
+            }
+            if b == b'\r' {
+                self.pending_cr = true;
+                let ctrl = self.process_complete_line(on_event)?;
+                self.line_buf.scrub_and_clear();
+                if ctrl == StreamControl::AbortEarly {
+                    return Ok(StreamControl::AbortEarly);
+                }
+            } else if b == b'\n' {
                 let ctrl = self.process_complete_line(on_event)?;
                 self.line_buf.scrub_and_clear();
                 if ctrl == StreamControl::AbortEarly {
@@ -775,10 +817,8 @@ impl SseDecoder {
     where
         F: FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     {
+        self.pending_cr = false;
         if !self.line_buf.0.is_empty() {
-            if self.line_buf.0.last() == Some(&b'\r') {
-                self.line_buf.0.pop();
-            }
             let ctrl = self.process_complete_line(on_event)?;
             self.line_buf.scrub_and_clear();
             if ctrl == StreamControl::AbortEarly {
@@ -793,11 +833,20 @@ impl SseDecoder {
         F: FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     {
         if self.line_buf.0.is_empty() {
+            self.at_stream_start = false;
             return self.flush_event(on_event);
         }
         let line_bytes = ScrubBytes::from_vec(core::mem::take(&mut self.line_buf.0));
-        let line_str = core::str::from_utf8(&line_bytes.0)
+        let raw_line_str = core::str::from_utf8(&line_bytes.0)
             .map_err(|_| BridgeError::Http(HttpError::InvalidUtf8))?;
+        let line_str = if self.at_stream_start {
+            self.at_stream_start = false;
+            raw_line_str
+                .strip_prefix('\u{FEFF}')
+                .unwrap_or(raw_line_str)
+        } else {
+            raw_line_str
+        };
         if line_str.starts_with(':') {
             return Ok(StreamControl::Continue);
         }

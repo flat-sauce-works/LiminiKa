@@ -1,0 +1,383 @@
+// name: bridges/llama/tests/wire_replay.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Deterministic 100% offline (`0 std::net`, `0` secrets) replay tests covering all 6 real
+//! `llama-server` protocol compatibility dialects plus fail-closed fault and `ConfinedAuthToken`
+//! zero-leak invariants.
+
+use std::collections::VecDeque;
+use std::io::Cursor;
+
+use liminika_bridge_llama::{
+    BridgeError, ConfinedAuthToken, FinishReason, HttpError, InferenceDialect, JsonError,
+    LlamaSidecarClient, LoopbackConfinedRequest, LoopbackEndpoint, PublicCompletionRequest,
+    SidecarClientConfig, SsePostParams, StreamControl, StreamTransport, TokenEvent,
+    TransportTurnTiming, parse_sse_json_event, read_http_control_status, stream_http_sse,
+    write_http_post_empty_with_auth, write_http_post_request_with_auth,
+};
+use liminika_host::AxisId;
+use liminika_llm::confinement::{ConfinedText, PublicText, REDACTED_LABEL};
+use liminika_llm::diagnostics::CoalescingEventRing;
+
+struct ReplayTransport {
+    sse_responses: VecDeque<Vec<u8>>,
+    erase_responses: VecDeque<Vec<u8>>,
+    captured_raw_frames: Vec<Vec<u8>>,
+}
+
+impl ReplayTransport {
+    fn new() -> Self {
+        Self {
+            sse_responses: VecDeque::new(),
+            erase_responses: VecDeque::new(),
+            captured_raw_frames: Vec::new(),
+        }
+    }
+}
+
+impl StreamTransport for ReplayTransport {
+    fn execute_sse_post(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        path: &str,
+        body: &[u8],
+        dialect: InferenceDialect,
+        max_response_bytes: usize,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        self.execute_sse_post_with_auth(
+            SsePostParams {
+                endpoint,
+                path,
+                body,
+                auth: None,
+                dialect,
+                max_response_bytes,
+            },
+            on_event,
+        )
+    }
+
+    fn execute_sse_post_with_auth(
+        &mut self,
+        params: SsePostParams<'_>,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        let mut wire = Vec::new();
+        write_http_post_request_with_auth(
+            &mut wire,
+            params.endpoint,
+            params.path,
+            "application/json",
+            params.auth,
+            params.body,
+        )?;
+        self.captured_raw_frames.push(wire);
+        let raw = self
+            .sse_responses
+            .pop_front()
+            .ok_or(BridgeError::ReadTimeout)?;
+        let mut cursor = Cursor::new(raw);
+        let summary = stream_http_sse(
+            &mut cursor,
+            params.dialect,
+            params.max_response_bytes,
+            on_event,
+        )?;
+        Ok(TransportTurnTiming {
+            stream: summary,
+            ttft_ms: Some(42),
+            mean_itl_ms: Some(8),
+        })
+    }
+
+    fn post_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+    ) -> Result<u16, BridgeError> {
+        self.post_slot_erase_with_auth(endpoint, slot_id, None)
+    }
+
+    fn post_slot_erase_with_auth(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedAuthToken>,
+    ) -> Result<u16, BridgeError> {
+        let path = format!("/slots/{slot_id}?action=erase");
+        let mut wire = Vec::new();
+        write_http_post_empty_with_auth(&mut wire, endpoint, &path, auth)?;
+        self.captured_raw_frames.push(wire);
+        let raw = self
+            .erase_responses
+            .pop_front()
+            .ok_or(BridgeError::ReadTimeout)?;
+        let mut cursor = Cursor::new(raw);
+        read_http_control_status(&mut cursor)
+    }
+}
+
+#[test]
+fn replay_six_real_llama_server_dialects_and_fail_closed_anomalies() {
+    // 1. Native `/completion` dialect with `probabilities`, `stop_type: "eos"`, `slot_id`,
+    //    and finite `timings` object.
+    let completion_wire = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Connection: keep-alive\r\n\r\n",
+        "\u{FEFF}: server keepalive comment\r\n",
+        "data: {\"content\":\"Hello\",\"stop\":false,\"slot_id\":2,",
+        "\"probabilities\":[{\"probs\":[{\"logprob\":-0.1},{\"logprob\":-2.0}]}]}\r\n\r\n",
+        "data: {\"content\":\" world\",\"stop\":true,\"stop_type\":\"eos\",\"slot_id\":2,",
+        "\"timings\":{\"prompt_ms\":12.5,\"predicted_ms\":48.0,",
+        "\"predicted_per_token_ms\":8.0,\"predicted_per_second\":125.0}}\r\n\r\n",
+    );
+    let mut r1 = Cursor::new(completion_wire.as_bytes());
+    let mut text1 = String::new();
+    let mut saw_timings = None;
+    let mut saw_finish = None;
+    let sum1 = stream_http_sse(
+        &mut r1,
+        InferenceDialect::LlamaCompletion,
+        64 * 1024,
+        |ev| {
+            text1.push_str(&ev.text);
+            if ev.timings.is_some() {
+                saw_timings = ev.timings;
+            }
+            if ev.finish_reason.is_some() {
+                saw_finish = ev.finish_reason;
+            }
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("native completion replay must pass");
+    assert_eq!(text1, "Hello world");
+    assert_eq!(saw_finish, Some(FinishReason::Stop));
+    assert_eq!(sum1.observed_id_slot, Some(2));
+    assert!(sum1.id_slot_consistent);
+    let t = saw_timings.expect("finite timings decoded");
+    assert_eq!(t.prompt_ms, Some(12.5));
+    assert_eq!(t.predicted_per_second, Some(125.0));
+
+    // 2. OpenAI `/v1/chat/completions` dialect with multi-line SSE `data:`, chunked framing,
+    //    `finish_reason: "length"`, `slot_id`, `timings`, and `[DONE]`.
+    let sse_chat = concat!(
+        "event: message\r",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",",
+        "\n",
+        "data: \"content\":\"chunked\"},\"finish_reason\":null}],\"slot_id\":0}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],",
+        "\"timings\":{\"prompt_ms\":5.0,\"predicted_ms\":10.0}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let chunked_chat = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n\
+         {:X}\r\n{sse_chat}\r\n0\r\n\r\n",
+        sse_chat.len()
+    );
+    let mut r2 = Cursor::new(chunked_chat.as_bytes());
+    let mut text2 = String::new();
+    let mut saw_done = false;
+    let sum2 = stream_http_sse(
+        &mut r2,
+        InferenceDialect::OpenAiChatCompletions,
+        64 * 1024,
+        |ev| {
+            text2.push_str(&ev.text);
+            if ev.is_done_marker {
+                saw_done = true;
+            }
+            Ok(StreamControl::Continue)
+        },
+    )
+    .expect("openai chat replay must pass");
+    assert_eq!(text2, "chunked");
+    assert!(saw_done && sum2.saw_terminal_marker);
+    assert_eq!(sum2.observed_id_slot, Some(0));
+
+    // 3. `/slots/{id}?action=erase` dialects: 200 empty body, 200 JSON body, 200 chunked JSON,
+    //    302 redirect fail-closed, and truncated Content-Length fail-closed.
+    let erase_empty = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(
+        read_http_control_status(&mut Cursor::new(&erase_empty[..])).unwrap(),
+        200
+    );
+    let erase_json = concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
+        "Content-Length: 31\r\n\r\n",
+        "{\"id_slot\":0,\"action\":\"erase\"}\n",
+    );
+    assert_eq!(
+        read_http_control_status(&mut Cursor::new(erase_json.as_bytes())).unwrap(),
+        200
+    );
+    let erase_chunked = concat!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "1e\r\n{\"id_slot\":0,\"action\":\"erase\"}\r\n0\r\n\r\n",
+    );
+    assert_eq!(
+        read_http_control_status(&mut Cursor::new(erase_chunked.as_bytes())).unwrap(),
+        200
+    );
+    let erase_redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/\r\n\r\n";
+    assert_eq!(
+        read_http_control_status(&mut Cursor::new(&erase_redirect[..])),
+        Err(BridgeError::Http(HttpError::RedirectRejected {
+            status: 302
+        }))
+    );
+    let erase_trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"id_slot\":0}";
+    assert_eq!(
+        read_http_control_status(&mut Cursor::new(&erase_trunc[..])),
+        Err(BridgeError::Http(HttpError::IncompleteStream))
+    );
+
+    // 4. Anomaly rejection: duplicate `id_slot`/`slot_id`, negative `slot_id: -1` fails latch clear,
+    //    `NaN` / `Infinity` / negative `timings`, and truncated SSE fail closed.
+    assert!(matches!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"x","id_slot":0,"slot_id":1,"stop":true}"#
+        ),
+        Err(JsonError::UnexpectedByte { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(
+            InferenceDialect::OpenAiChatCompletions,
+            br#"{"choices":[],"id_slot":0,"slot_id":0}"#
+        ),
+        Err(JsonError::UnexpectedByte { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"x","stop":true,"timings":{"prompt_ms":NaN}}"#
+        ),
+        Err(JsonError::InvalidNumber { .. })
+    ));
+    assert!(matches!(
+        parse_sse_json_event(
+            InferenceDialect::LlamaCompletion,
+            br#"{"content":"x","stop":true,"timings":{"predicted_ms":-1.0}}"#
+        ),
+        Err(JsonError::InvalidNumber { .. })
+    ));
+    let neg_slot_wire = concat!(
+        "HTTP/1.1 200 OK\r\n\r\n",
+        "data: {\"content\":\"ok\",\"stop\":true,\"slot_id\":-1}\n\n",
+    );
+    let neg_sum = stream_http_sse(
+        &mut Cursor::new(neg_slot_wire.as_bytes()),
+        InferenceDialect::LlamaCompletion,
+        64 * 1024,
+        |_| Ok(StreamControl::Continue),
+    )
+    .expect("negative slot parses as inconsistent");
+    assert!(!neg_sum.id_slot_consistent);
+    assert_eq!(neg_sum.observed_id_slot, None);
+}
+
+#[test]
+fn confined_auth_token_blocks_crlf_injection_and_leaks_zero_bytes_across_public_and_confined_turns()
+{
+    let token_canary = "LMNK_BEARER_CANARY_7741AA";
+
+    // 1. Reject empty, CRLF, NUL, whitespace, and non-ASCII tokens fail-closed.
+    for bad in [
+        "",
+        "abc\r\nX-Injected: 1",
+        "abc\ndef",
+        "abc\0def",
+        "abc def",
+        "abc\tdef",
+        "tok-\u{00E9}",
+    ] {
+        let err = ConfinedAuthToken::new(bad).expect_err("invalid auth token must fail closed");
+        assert_eq!(err, BridgeError::Http(HttpError::HeaderInjection));
+        assert!(!format!("{err:?}").contains(bad) || bad.is_empty());
+    }
+
+    // 2. Valid token redacts Debug/Display completely and attaches Authorization header on both
+    //    public turns, confined turns, and /slots/{id}?action=erase without leaking into outputs,
+    //    EventSink, or errors.
+    let token = ConfinedAuthToken::new(token_canary).expect("valid visible ASCII bearer token");
+    assert_eq!(format!("{token:?}"), REDACTED_LABEL);
+    assert_eq!(format!("{token}"), REDACTED_LABEL);
+    assert!(!format!("{token:?}").contains(token_canary));
+
+    let ep = LoopbackEndpoint::ipv4_loopback(8080).expect("loopback");
+    let mut transport = ReplayTransport::new();
+    transport.sse_responses.push_back(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"content\":\"pub-ok\",\"stop\":true,\"slot_id\":1}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    transport.sse_responses.push_back(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            "data: {\"content\":\"conf-ok\",\"stop\":true,\"slot_id\":3}\n\n",
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    transport.erase_responses.push_back(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 31\r\n\r\n{\"id_slot\":3,\"action\":\"erase\"}\n"
+            .to_vec(),
+    );
+
+    let mut client =
+        LlamaSidecarClient::new(transport, SidecarClientConfig::new(AxisId::new(0).unwrap()))
+            .with_auth_token(token);
+    assert!(client.has_auth_token());
+
+    let mut sink = CoalescingEventRing::<32>::new();
+    let pub_req = PublicCompletionRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("local"),
+        PublicText::new("hello"),
+    );
+    let pub_res = client
+        .run_public_turn(&pub_req, &mut sink)
+        .expect("authenticated public turn");
+    assert_eq!(pub_res.text, "pub-ok");
+    assert!(!format!("{pub_res:?}").contains(token_canary));
+
+    let mut conf_req = LoopbackConfinedRequest::new(
+        ep,
+        InferenceDialect::LlamaCompletion,
+        PublicText::new("local"),
+        ConfinedText::new("private-note"),
+    );
+    conf_req.dedicated_slot_id = Some(3);
+    let conf_res = client
+        .run_confined_turn(&conf_req, &mut sink)
+        .expect("authenticated confined turn");
+    assert!(
+        !client.is_kv_tainted(),
+        "verified slot_id=3 erase clears latch"
+    );
+    assert!(!format!("{conf_res:?}").contains(token_canary));
+    assert_eq!(format!("{conf_res}"), REDACTED_LABEL);
+
+    // Every emitted HTTP wire frame (public POST, confined POST, and slot erase POST) carried
+    // `Authorization: Bearer <token>` and `Connection: close`.
+    let frames = &client.transport().captured_raw_frames;
+    assert_eq!(frames.len(), 3);
+    for frame in frames {
+        let s = std::str::from_utf8(frame).expect("utf8 wire");
+        assert!(s.contains(&format!("Authorization: Bearer {token_canary}\r\n")));
+        assert!(s.contains("Connection: close\r\n"));
+    }
+
+    // EventSink carries zero token bytes across both public and local partitions.
+    let pub_events_dbg = format!("{:?}", sink.public_events());
+    let local_events_dbg = format!("{:?}", sink.local_events());
+    assert!(!pub_events_dbg.contains(token_canary));
+    assert!(!local_events_dbg.contains(token_canary));
+}

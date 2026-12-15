@@ -36,8 +36,8 @@ pub mod spec_bridge;
 pub mod state_io;
 
 pub use self::fs_io::{
-    LocalFileIoError, read_confined_regular_file, same_existing_file_identity,
-    write_atomic_confined_file, write_atomic_local_file,
+    LocalFileIoError, ensure_local_output_creatable, read_confined_regular_file,
+    same_existing_file_identity, write_atomic_confined_file, write_atomic_local_file,
 };
 pub use self::integrity::*;
 pub use self::package::*;

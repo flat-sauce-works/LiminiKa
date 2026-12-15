@@ -12,15 +12,15 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use crate::client::{StreamTransport, TransportTurnTiming};
+use crate::client::{SsePostParams, StreamTransport, TransportTurnTiming};
 use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
 use crate::error::BridgeError;
 use crate::http::{
-    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty,
-    write_http_post_request,
+    StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty_with_auth,
+    write_http_post_request_with_auth,
 };
 use crate::json_stream::TokenEvent;
-use crate::wire::InferenceDialect;
+use crate::wire::{ConfinedAuthToken, InferenceDialect};
 
 /// Configuration for [`TcpLoopbackTransport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,10 +132,35 @@ impl StreamTransport for TcpLoopbackTransport {
         max_response_bytes: usize,
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     ) -> Result<TransportTurnTiming, BridgeError> {
+        self.execute_sse_post_with_auth(
+            SsePostParams {
+                endpoint,
+                path,
+                body,
+                auth: None,
+                dialect,
+                max_response_bytes,
+            },
+            on_event,
+        )
+    }
+
+    fn execute_sse_post_with_auth(
+        &mut self,
+        params: SsePostParams<'_>,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(self.config.turn_deadline_ms.max(1));
-        let mut stream = self.connect(endpoint)?;
-        write_http_post_request(&mut stream, endpoint, path, "application/json", body)?;
+        let mut stream = self.connect(params.endpoint)?;
+        write_http_post_request_with_auth(
+            &mut stream,
+            params.endpoint,
+            params.path,
+            "application/json",
+            params.auth,
+            params.body,
+        )?;
 
         let mut ttft_ms: Option<u32> = None;
         let mut last_token_at: Option<Instant> = None;
@@ -148,30 +173,35 @@ impl StreamTransport for TcpLoopbackTransport {
             per_read_timeout: Duration::from_millis(self.config.read_timeout_ms.max(1)),
         };
 
-        let result = stream_http_sse(&mut deadline_reader, dialect, max_response_bytes, |ev| {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(BridgeError::TurnDeadlineExceeded);
-            }
-            if !ev.is_done_marker {
-                if ttft_ms.is_none() {
-                    ttft_ms = Some(
-                        now.saturating_duration_since(start)
-                            .as_millis()
-                            .min(u128::from(u32::MAX)) as u32,
-                    );
-                } else if let Some(prev) = last_token_at {
-                    itl_sum_ms = itl_sum_ms.saturating_add(
-                        now.saturating_duration_since(prev)
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64,
-                    );
-                    itl_count = itl_count.saturating_add(1);
+        let result = stream_http_sse(
+            &mut deadline_reader,
+            params.dialect,
+            params.max_response_bytes,
+            |ev| {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(BridgeError::TurnDeadlineExceeded);
                 }
-                last_token_at = Some(now);
-            }
-            on_event(ev)
-        });
+                if !ev.is_done_marker {
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(
+                            now.saturating_duration_since(start)
+                                .as_millis()
+                                .min(u128::from(u32::MAX)) as u32,
+                        );
+                    } else if let Some(prev) = last_token_at {
+                        itl_sum_ms = itl_sum_ms.saturating_add(
+                            now.saturating_duration_since(prev)
+                                .as_millis()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
+                        itl_count = itl_count.saturating_add(1);
+                    }
+                    last_token_at = Some(now);
+                }
+                on_event(ev)
+            },
+        );
 
         let _ = stream.shutdown(Shutdown::Both);
         drop(stream);
@@ -202,9 +232,18 @@ impl StreamTransport for TcpLoopbackTransport {
         endpoint: LoopbackEndpoint,
         slot_id: u32,
     ) -> Result<u16, BridgeError> {
+        self.post_slot_erase_with_auth(endpoint, slot_id, None)
+    }
+
+    fn post_slot_erase_with_auth(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedAuthToken>,
+    ) -> Result<u16, BridgeError> {
         let mut stream = self.connect(endpoint)?;
         let path = format!("/slots/{slot_id}?action=erase");
-        write_http_post_empty(&mut stream, endpoint, &path)?;
+        write_http_post_empty_with_auth(&mut stream, endpoint, &path, auth)?;
         let status = read_http_control_status(&mut stream);
         let _ = stream.shutdown(Shutdown::Both);
         status

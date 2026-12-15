@@ -40,6 +40,7 @@ fn token_event(text: &str, top_logprobs: &[f64]) -> TokenEvent {
         finish_reason: None,
         is_done_marker: false,
         id_slot: None,
+        timings: None,
     }
 }
 

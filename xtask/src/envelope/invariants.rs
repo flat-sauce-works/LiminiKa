@@ -1038,7 +1038,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
             },
             VerificationAnchor::RustTest {
                 file: "xtask/src/gates/axioms.rs",
-                fn_name: "adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_m1_m3a_m4",
+                fn_name: "adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_ea01_ea03_ea05",
+                allow_ignored: false,
+            },
+            VerificationAnchor::RustTest {
+                file: "xtask/src/gates/axioms.rs",
+                fn_name: "adversarial_positive_and_negative_controls_for_axiom_ea04",
                 allow_ignored: false,
             },
             VerificationAnchor::XtaskGate {

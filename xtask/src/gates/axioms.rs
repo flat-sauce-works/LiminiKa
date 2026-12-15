@@ -1,24 +1,24 @@
 // name: xtask/src/gates/axioms.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `Envelope Axioms` static enforcer (`M1`, `M3a`, `M3b`, `M4`) operating over the shared
-//! [`RepoTree`] [`RustIr`] parse cache.
+//! `Envelope Axioms` static enforcer (`EA-01`, `EA-03`, `EA-04`, `EA-05`) operating over the
+//! shared [`RepoTree`] [`RustIr`] parse cache (`EA-02` runs in `gates/dag.rs`).
 //!
 //! - **Fail-closed `RustIr` syntax gate**: rejects any unclosed comment, literal, delimiter, or
 //!   `#[cfg(test)]` item across all active `.rs` files.
-//! - **Axiom M1 (Capability Monotonicity)**: bans `use std as ...`, `use std::*`,
+//! - **Axiom EA-01 (Capability Monotonicity)**: bans `use std as ...`, `use std::*`,
 //!   `use core as ...`, `use core::*` in `System` `src/` and checks brace-expanded `use std::{...}`
 //!   paths against each crate's Default-Deny capability set (`fs`, `net`, `time`, `process`, `env`).
-//! - **Axiom M3a (FFI Pointer Flow)**: isolates raw pointer dereferencing, offset arithmetic,
+//! - **Axiom EA-03 (FFI Pointer Flow)**: isolates raw pointer dereferencing, offset arithmetic,
 //!   and `slice::from_raw_parts*` strictly to `crates/ffi/src/ffi_ptr.rs`; requires every
 //!   `unsafe { ... }` block outside `ffi_ptr.rs` inside `crates/ffi/src/` to delegate exclusively
 //!   to `ffi_ptr::*`; enforces token-based `*const -> *mut` prohibition and `ffi_guard` wrapping
 //!   on all `pub [unsafe] extern "C" fn` exports.
-//! - **Axiom M3b (Transitive Security Type Closure)**: enforces transitive `struct`+`enum` payload
+//! - **Axiom EA-04 (Transitive Security Type Closure)**: enforces transitive `struct`+`enum` payload
 //!   purity on `forbid_raw_string` security errors + `SlotHookError`, secret-type derive/Move-only
 //!   and `impl Confined*` raw-return bans, non-vacuous `impl Drop` scrub duty, and `PublicOnly`
 //!   match-arm / `public_*` function isolation.
-//! - **Axiom M4 (Non-Vacuous Proof Witness)**: bans bare ```` ```compile_fail ```` doctests
+//! - **Axiom EA-05 (Non-Vacuous Proof Witness)**: bans bare ```` ```compile_fail ```` doctests
 //!   lacking an explicit rustc error code (e.g., `,E0277`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -27,14 +27,14 @@ use std::path::Path;
 use crate::envelope::{
     ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS,
     BoundaryRole, CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_NAMES, CrateSpec,
-    ENVELOPE_AXIOMS, EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
+    EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, EA04_ALLOWED_SCALAR_LEAF_TYPES,
+    EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES, EA04_MONITORED_ERROR_STRUCTS, EA04_MOVE_ONLY_SECRET_TYPES,
+    EA04_PUBLIC_FN_PREFIXES, EA04_PUBLIC_ISOLATION_SRC_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS,
+    EA04_SCRUB_CALLEE_NAMES, EA04_SCRUB_DROP_TYPES, EA04_VERIFIED_SCRUB_WRAPPER_TYPES,
+    EA05_ALLOWED_IGNORED_DOCTEST_FILES, EA05_COMPILE_FAIL_SCAN_PREFIXES, ENVELOPE_AXIOMS,
+    EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
     FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS, FFI_PTR_THIN_SHELL_FILE,
-    FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES,
-    M1_ALLOWED_STD_ENV_SRC_FILES, M1_ALLOWED_STD_OS_SRC_FILES, M3B_ALLOWED_SCALAR_LEAF_TYPES,
-    M3B_FORBIDDEN_ERROR_PAYLOAD_TYPES, M3B_MONITORED_ERROR_STRUCTS, M3B_MOVE_ONLY_SECRET_TYPES,
-    M3B_PUBLIC_FN_PREFIXES, M3B_PUBLIC_ISOLATION_SRC_PREFIXES, M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS,
-    M3B_SCRUB_CALLEE_NAMES, M3B_SCRUB_DROP_TYPES, M3B_VERIFIED_SCRUB_WRAPPER_TYPES,
-    M4_ALLOWED_IGNORED_DOCTEST_FILES, M4_COMPILE_FAIL_SCAN_PREFIXES, MONITORED_ERROR_ENUMS,
+    FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES, MONITORED_ERROR_ENUMS,
     WORKSPACE_CRATES,
 };
 use crate::scanner::rust_ir::TypeDefSpan;
@@ -45,7 +45,7 @@ const RUST_UNARY_DEREF_PRECEDING_KEYWORDS: &[&str] = &[
     "ref", "mut", "const", "let", "yield", "unsafe", "move", "where",
 ];
 
-fn check_m1_std_sub_capability(
+fn check_ea01_std_sub_capability(
     sub: &str,
     leaf: Option<&str>,
     is_wildcard: bool,
@@ -58,41 +58,42 @@ fn check_m1_std_sub_capability(
     let allow_net = spec.allowed_std_net_src_files.contains(&rel_path);
     let allow_time = spec.allowed_std_time_src_files.contains(&rel_path);
     let allow_process = spec.allowed_std_process_src_files.contains(&rel_path);
-    let allow_os = M1_ALLOWED_STD_OS_SRC_FILES.contains(&rel_path);
-    let allow_env = M1_ALLOWED_STD_ENV_SRC_FILES.contains(&rel_path);
+    let allow_os = EA01_ALLOWED_STD_OS_SRC_FILES.contains(&rel_path);
+    let allow_env = EA01_ALLOWED_STD_ENV_SRC_FILES.contains(&rel_path);
 
     let msg = match sub {
         "fs" if !allow_fs => Some(format!(
-            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
              `std::fs` reference in `{}`",
             spec.dir
         )),
         "net" if !allow_net => Some(format!(
-            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
              `std::net` reference in `{}`",
             spec.dir
         )),
         "process" if !allow_process => Some(format!(
-            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
              `std::process` reference in `{}`",
             spec.dir
         )),
         "os" if !allow_os => Some(format!(
-            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::os` reference in `{}` (confined to M1_ALLOWED_STD_OS_SRC_FILES)",
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::os` reference in `{}` (confined to EA01_ALLOWED_STD_OS_SRC_FILES)",
             spec.dir
         )),
         "env" if !allow_env => Some(format!(
-            "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
-             `std::env` reference in `{}` (confined to M1_ALLOWED_STD_ENV_SRC_FILES)",
+            "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: disallowed \
+             `std::env` reference in `{}` (confined to EA01_ALLOWED_STD_ENV_SRC_FILES)",
             spec.dir
         )),
         "time" if !allow_time => {
             let allowed_duration = !is_wildcard && leaf == Some("Duration");
             (!allowed_duration).then(|| {
                 format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{line}: disallowed \
-                     `std::time` reference in `{}` (only `std::time::Duration` is permitted)",
+                    "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{line}: \
+                     disallowed `std::time` reference in `{}` (only `std::time::Duration` is \
+                     permitted)",
                     spec.dir
                 )
             })
@@ -106,7 +107,7 @@ fn check_m1_std_sub_capability(
     }
 }
 
-/// Checks Axiom M1 on one production source file using its pre-parsed [`RustIr`].
+/// Checks Axiom EA-01 on one production source file using its pre-parsed [`RustIr`].
 ///
 /// Rejects:
 /// - Any fail-closed `RustIr` parse error (unbalanced braces, unclosed `#[cfg(test)]`, etc.)
@@ -115,7 +116,7 @@ fn check_m1_std_sub_capability(
 /// - `#[path = "..."]` module redirection and `include!(...)` source splicing
 /// - Brace-expanded `use std::{...}` and inline `std::{fs, net, time, process, os, env}` paths
 ///   violating the crate's Default-Deny capability set (normalized across `r#` raw idents).
-pub fn audit_axiom_m1_source(
+pub fn audit_axiom_ea01_source(
     source: &str,
     ir: &RustIr,
     rel_path: &str,
@@ -124,7 +125,7 @@ pub fn audit_axiom_m1_source(
     let mut violations = Vec::new();
     for err in &ir.parse_errors {
         violations.push(format!(
-            "Envelope Axiom M1 (RustIr fail-closed): {rel_path}:{}: {}",
+            "Envelope Axiom EA-01 (RustIr fail-closed): {rel_path}:{}: {}",
             err.line, err.message
         ));
     }
@@ -133,8 +134,8 @@ pub fn audit_axiom_m1_source(
     for ext in ir.extract_prod_extern_crate_aliases(source) {
         if BANNED_STD_ALIAS_OR_WILDCARD_ROOTS.contains(&ext.crate_name.as_str()) {
             violations.push(format!(
-                "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: `extern crate {}` is \
-                 forbidden in System production code",
+                "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{}: `extern crate \
+                 {}` is forbidden in System production code",
                 ext.line, ext.crate_name
             ));
         }
@@ -146,7 +147,7 @@ pub fn audit_axiom_m1_source(
             && (attr.compact.starts_with("[path=") || attr.compact.contains("::path="))
         {
             violations.push(format!(
-                "Envelope Axiom M1 (source confinement): {rel_path}:{}: `#[path = ...]` is \
+                "Envelope Axiom EA-01 (source confinement): {rel_path}:{}: `#[path = ...]` is \
                  forbidden in System production code",
                 attr.line
             ));
@@ -155,7 +156,7 @@ pub fn audit_axiom_m1_source(
     for (line, macro_name) in ir.extract_prod_macro_calls(source) {
         if macro_name == "include" {
             violations.push(format!(
-                "Envelope Axiom M1 (source confinement): {rel_path}:{line}: `include!()` is \
+                "Envelope Axiom EA-01 (source confinement): {rel_path}:{line}: `include!()` is \
                  forbidden in System production code"
             ));
         }
@@ -169,7 +170,7 @@ pub fn audit_axiom_m1_source(
         if BANNED_STD_ALIAS_OR_WILDCARD_ROOTS.contains(&root) {
             if entry.segments.len() == 1 && entry.alias.is_some() {
                 violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: aliasing \
+                    "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{}: aliasing \
                      `use {root} as ...` is forbidden in System production code",
                     entry.line
                 ));
@@ -177,7 +178,7 @@ pub fn audit_axiom_m1_source(
             }
             if entry.segments.len() == 1 && entry.is_wildcard {
                 violations.push(format!(
-                    "Envelope Axiom M1 (capability monotonicity): {rel_path}:{}: wildcard \
+                    "Envelope Axiom EA-01 (capability monotonicity): {rel_path}:{}: wildcard \
                      `use {root}::*` is forbidden in System production code",
                     entry.line
                 ));
@@ -191,7 +192,7 @@ pub fn audit_axiom_m1_source(
             continue;
         };
         let leaf = entry.segments.get(2).map(String::as_str);
-        check_m1_std_sub_capability(
+        check_ea01_std_sub_capability(
             sub,
             leaf,
             entry.is_wildcard,
@@ -238,7 +239,7 @@ pub fn audit_axiom_m1_source(
         let is_wildcard = i + 4 < n
             && ir.tokens[i + 3].kind == TokKind::DoubleColon
             && ir.tokens[i + 4].kind == TokKind::Punct(b'*');
-        check_m1_std_sub_capability(
+        check_ea01_std_sub_capability(
             sub,
             leaf,
             is_wildcard,
@@ -313,23 +314,23 @@ pub fn extern_c_body_has_root_guard(
         || (close_p + 2 == body_close_tok && ir.tokens[close_p + 1].kind == TokKind::Punct(b';'))
 }
 
-/// Checks Axiom M3a (FFI pointer flow isolation & token-based `extern "C"` panic-guard) on one
+/// Checks Axiom EA-03 (FFI pointer flow isolation & token-based `extern "C"` panic-guard) on one
 /// `crates/ffi/src/*.rs` file using its pre-parsed [`RustIr`].
-pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+pub fn audit_axiom_ea03_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let is_ptr_shell = rel_path == FFI_PTR_THIN_SHELL_FILE;
 
     // 1. Token-based multi-line `*const ... as *mut` and bare `as *mut` prohibition.
     for lineno in ir.find_const_to_mut_casts(source) {
         violations.push(format!(
-            "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{lineno}: disallowed `*const` to \
+            "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{lineno}: disallowed `*const` to \
              `*mut` cast"
         ));
     }
     for lineno in ir.find_bare_as_mut_ptr_casts(source) {
         if !is_ptr_shell {
             violations.push(format!(
-                "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{lineno}: raw `as *mut` cast \
+                "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{lineno}: raw `as *mut` cast \
                  is forbidden outside `{FFI_PTR_THIN_SHELL_FILE}`"
             ));
         }
@@ -342,7 +343,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
             let block_line = ir.tokens[kw_idx].line;
             if !ALLOWED_FFI_UNSAFE_FILES.contains(&rel_path) {
                 violations.push(format!(
-                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{block_line}: `unsafe` \
+                    "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{block_line}: `unsafe` \
                      block is forbidden in non-allowlisted FFI module"
                 ));
                 continue;
@@ -362,7 +363,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                     && FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL.contains(&text)
                 {
                     violations.push(format!(
-                        "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: raw pointer \
+                        "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{}: raw pointer \
                          operation `{text}` inside `unsafe` is confined to \
                          `{FFI_PTR_THIN_SHELL_FILE}`",
                         tok.line
@@ -384,7 +385,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                     };
                     if !looks_binary {
                         violations.push(format!(
-                            "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: raw pointer \
+                            "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{}: raw pointer \
                              dereference inside `unsafe` is confined to \
                              `{FFI_PTR_THIN_SHELL_FILE}`",
                             tok.line
@@ -407,7 +408,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                         if is_method {
                             if !FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS.contains(&text) {
                                 violations.push(format!(
-                                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: \
+                                    "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{}: \
                                      non-whitelisted method `.{text}()` inside `unsafe` is \
                                      confined to `{FFI_PTR_THIN_SHELL_FILE}`",
                                     tok.line
@@ -420,7 +421,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
                                     && FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS.contains(&text));
                             if !allowed_free {
                                 violations.push(format!(
-                                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{}: \
+                                    "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{}: \
                                      non-whitelisted call `{text}(...)` inside `unsafe` outside \
                                      `{FFI_PTR_THIN_SHELL_FILE}` (only `ffi_ptr::*` is permitted)",
                                     tok.line
@@ -433,9 +434,9 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
             }
             if !saw_ffi_ptr_call {
                 violations.push(format!(
-                    "Envelope Axiom M3a (FFI pointer flow): {rel_path}:{block_line}: raw `unsafe` \
-                     block outside `{FFI_PTR_THIN_SHELL_FILE}` must delegate strictly through \
-                     `ffi_ptr::*`"
+                    "Envelope Axiom EA-03 (FFI pointer flow): {rel_path}:{block_line}: raw \
+                     `unsafe` block outside `{FFI_PTR_THIN_SHELL_FILE}` must delegate strictly \
+                     through `ffi_ptr::*`"
                 ));
             }
         }
@@ -447,7 +448,7 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
     for ext_fn in ir.extract_pub_extern_c_fns(source) {
         if !extern_c_body_has_root_guard(ir, source, ext_fn.body_open_tok, ext_fn.body_close_tok) {
             violations.push(format!(
-                "Envelope Axiom M3a (extern \"C\" panic guard): {rel_path}:{}: `{}extern \
+                "Envelope Axiom EA-03 (extern \"C\" panic guard): {rel_path}:{}: `{}extern \
                  \"C\" fn {}` must wrap its entire body at the root in `ffi_guard(...)` / \
                  `ffi_guard_val(...)` / `catch_unwind(...)`",
                 ext_fn.line,
@@ -460,20 +461,20 @@ pub fn audit_axiom_m3a_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> 
     violations
 }
 
-/// Checks Axiom M4 (bare `compile_fail` and disallowed `ignore`/`no_run` doctests) on one file.
-pub fn audit_axiom_m4_doctests(source: &str, rel_path: &str) -> Vec<String> {
-    let allow_ignored = M4_ALLOWED_IGNORED_DOCTEST_FILES.contains(&rel_path);
+/// Checks Axiom EA-05 (bare `compile_fail` and disallowed `ignore`/`no_run` doctests) on one file.
+pub fn audit_axiom_ea05_doctests(source: &str, rel_path: &str) -> Vec<String> {
+    let allow_ignored = EA05_ALLOWED_IGNORED_DOCTEST_FILES.contains(&rel_path);
     RustIr::find_disallowed_doctests(source)
         .into_iter()
         .filter_map(|(lineno, reason)| match reason {
             "bare_compile_fail" => Some(format!(
-                "Envelope Axiom M4 (non-vacuous proof witness): {rel_path}:{lineno}: bare \
+                "Envelope Axiom EA-05 (non-vacuous proof witness): {rel_path}:{lineno}: bare \
                  ```` ```compile_fail ```` doctest must pin a rustc error code (e.g. \
                  ```` ```compile_fail,E0277 ````)"
             )),
             "ignore" | "no_run" if !allow_ignored => Some(format!(
-                "Envelope Axiom M4 (non-vacuous proof witness): {rel_path}:{lineno}: disallowed \
-                 ```` ```{reason} ```` doctest fence (not allowlisted)"
+                "Envelope Axiom EA-05 (non-vacuous proof witness): {rel_path}:{lineno}: \
+                 disallowed ```` ```{reason} ```` doctest fence (not allowlisted)"
             )),
             _ => None,
         })
@@ -481,7 +482,7 @@ pub fn audit_axiom_m4_doctests(source: &str, rel_path: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Axiom M3b: Transitive Security Error & Confined Type Closure
+// Axiom EA-04: Transitive Security Error & Confined Type Closure
 // ---------------------------------------------------------------------------
 
 const TYPE_POSITION_SKIP_KEYWORDS: &[&str] = &[
@@ -786,8 +787,8 @@ pub type IndexedTypeDef = (String, usize, Vec<TypeFieldRef>);
 /// Workspace-wide production type index keyed by bare type name.
 pub type WorkspaceTypeIndex = BTreeMap<String, Vec<IndexedTypeDef>>;
 
-/// Checks Axiom M3b-1 (transitive security error payload closure) over pre-extracted type defs.
-pub fn audit_axiom_m3b_1_error_closure(
+/// Checks Axiom EA-04-1 (transitive security error payload closure) over pre-extracted type defs.
+pub fn audit_axiom_ea04_1_error_closure(
     type_index: &WorkspaceTypeIndex,
     roots: &[(&str, &str)],
 ) -> Vec<String> {
@@ -795,7 +796,7 @@ pub fn audit_axiom_m3b_1_error_closure(
     for &(root_file, root_name) in roots {
         let Some(entries) = type_index.get(root_name) else {
             violations.push(format!(
-                "Envelope Axiom M3b-1 (transitive error closure): `{root_file}`: missing type \
+                "Envelope Axiom EA-04-1 (transitive error closure): `{root_file}`: missing type \
                  definition `{root_name}`"
             ));
             continue;
@@ -803,7 +804,7 @@ pub fn audit_axiom_m3b_1_error_closure(
         let matching: Vec<_> = entries.iter().filter(|(f, _, _)| f == root_file).collect();
         if matching.is_empty() {
             violations.push(format!(
-                "Envelope Axiom M3b-1 (transitive error closure): `{root_file}`: missing type \
+                "Envelope Axiom EA-04-1 (transitive error closure): `{root_file}`: missing type \
                  definition `{root_name}`"
             ));
             continue;
@@ -821,15 +822,15 @@ pub fn audit_axiom_m3b_1_error_closure(
         }
         while let Some((_cur_name, cur_file, chain, refs)) = queue.pop_front() {
             for (lineno, ty_ref) in refs {
-                if M3B_FORBIDDEN_ERROR_PAYLOAD_TYPES.contains(&ty_ref.as_str()) {
+                if EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES.contains(&ty_ref.as_str()) {
                     violations.push(format!(
-                        "Envelope Axiom M3b-1 (transitive error closure): {cur_file}:{lineno}: \
+                        "Envelope Axiom EA-04-1 (transitive error closure): {cur_file}:{lineno}: \
                          security error `{root_name}` reaches forbidden payload `{ty_ref}` via \
                          `{chain} -> {ty_ref}`"
                     ));
                     continue;
                 }
-                if M3B_ALLOWED_SCALAR_LEAF_TYPES.contains(&ty_ref.as_str()) {
+                if EA04_ALLOWED_SCALAR_LEAF_TYPES.contains(&ty_ref.as_str()) {
                     continue;
                 }
                 if visited.insert(ty_ref.clone())
@@ -851,9 +852,9 @@ pub fn audit_axiom_m3b_1_error_closure(
     violations
 }
 
-/// Checks Axiom M3b-2 (forbidden derives, Move-only `Clone` ban, `Confined*` coercion/raw-return
+/// Checks Axiom EA-04-2 (forbidden derives, Move-only `Clone` ban, `Confined*` coercion/raw-return
 /// declassification ban) on one production source file.
-pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
+pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     for def in ir.extract_prod_type_defs(source) {
         let is_secret = def.name.starts_with("Confined")
@@ -862,18 +863,18 @@ pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str)
             for tr in &def.derives {
                 if CONFINED_FORBIDDEN_DERIVES.contains(&tr.as_str()) {
                     violations.push(format!(
-                        "Envelope Axiom M3b-2 (secret type derive ban): {rel_path}:{}: \
+                        "Envelope Axiom EA-04-2 (secret type derive ban): {rel_path}:{}: \
                          forbidden `#[derive({tr})]` on secret-bearing type `{}`",
                         def.line, def.name
                     ));
                 }
             }
         }
-        if M3B_MOVE_ONLY_SECRET_TYPES.contains(&def.name.as_str())
+        if EA04_MOVE_ONLY_SECRET_TYPES.contains(&def.name.as_str())
             && def.derives.iter().any(|t| t == "Clone")
         {
             violations.push(format!(
-                "Envelope Axiom M3b-2 (Move-only secret type): {rel_path}:{}: \
+                "Envelope Axiom EA-04-2 (Move-only secret type): {rel_path}:{}: \
                  `#[derive(Clone)]` is forbidden on Move-only secret type `{}`",
                 def.line, def.name
             ));
@@ -882,10 +883,10 @@ pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str)
 
     for imp in extract_prod_impl_blocks(ir, source) {
         if imp.trait_name.as_deref() == Some("Clone")
-            && M3B_MOVE_ONLY_SECRET_TYPES.contains(&imp.target_type.as_str())
+            && EA04_MOVE_ONLY_SECRET_TYPES.contains(&imp.target_type.as_str())
         {
             violations.push(format!(
-                "Envelope Axiom M3b-2 (Move-only secret type): {rel_path}:{}: manual `impl \
+                "Envelope Axiom EA-04-2 (Move-only secret type): {rel_path}:{}: manual `impl \
                  Clone for {}` is forbidden",
                 imp.line, imp.target_type
             ));
@@ -897,7 +898,7 @@ pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str)
             )
         {
             violations.push(format!(
-                "Envelope Axiom M3b-2 (Confined coercion ban): {rel_path}:{}: `impl {} for {}` \
+                "Envelope Axiom EA-04-2 (Confined coercion ban): {rel_path}:{}: `impl {} for {}` \
                  is forbidden",
                 imp.line,
                 imp.trait_name.as_deref().unwrap_or(""),
@@ -981,7 +982,7 @@ pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str)
                                 if bad_ret.is_some() || has_byte_slice {
                                     let what = bad_ret.map(|(_, t)| t.as_str()).unwrap_or("[u8]");
                                     violations.push(format!(
-                                        "Envelope Axiom M3b-2 (Confined raw-return ban): \
+                                        "Envelope Axiom EA-04-2 (Confined raw-return ban): \
                                          {rel_path}:{fn_line}: `{}::{fn_name}` returns raw \
                                          `{what}` outside ALLOWED_DECLASSIFY_DEFINITIONS",
                                         imp.target_type
@@ -1006,9 +1007,9 @@ pub fn audit_axiom_m3b_2_secret_types(source: &str, ir: &RustIr, rel_path: &str)
     violations
 }
 
-/// Checks Axiom M3b-3 (non-vacuous `impl Drop` scrub duty on raw secret buffers and verified-wrapper
-/// bare-buffer prohibition on composite secret types) on one source file.
-pub fn audit_axiom_m3b_3_drop_scrub(
+/// Checks Axiom EA-04-3 (non-vacuous `impl Drop` scrub duty on raw secret buffers and
+/// verified-wrapper bare-buffer prohibition on composite secret types) on one source file.
+pub fn audit_axiom_ea04_3_drop_scrub(
     source: &str,
     ir: &RustIr,
     rel_path: &str,
@@ -1023,7 +1024,7 @@ pub fn audit_axiom_m3b_3_drop_scrub(
             .find(|imp| imp.trait_name.as_deref() == Some("Drop") && imp.target_type == ty)
         else {
             violations.push(format!(
-                "Envelope Axiom M3b-3 (Drop scrub duty): `{rel_path}`: secret-bearing type \
+                "Envelope Axiom EA-04-3 (Drop scrub duty): `{rel_path}`: secret-bearing type \
                  `{ty}` is missing production `impl Drop for {ty}`"
             ));
             continue;
@@ -1039,7 +1040,7 @@ pub fn audit_axiom_m3b_3_drop_scrub(
                         || (ir.tokens[k + 1].kind == TokKind::DoubleColon
                             && k + 2 < drop_imp.body_close
                             && ir.tokens[k + 2].kind == TokKind::Punct(b'<')));
-                if followed_by_call && M3B_SCRUB_CALLEE_NAMES.contains(&text) {
+                if followed_by_call && EA04_SCRUB_CALLEE_NAMES.contains(&text) {
                     saw_scrub_call = true;
                     break;
                 }
@@ -1048,10 +1049,10 @@ pub fn audit_axiom_m3b_3_drop_scrub(
         }
         if !saw_scrub_call {
             violations.push(format!(
-                "Envelope Axiom M3b-3 (non-vacuous Drop scrub): {rel_path}:{}: `impl Drop for \
+                "Envelope Axiom EA-04-3 (non-vacuous Drop scrub): {rel_path}:{}: `impl Drop for \
                  {ty}` must invoke a recognized scrub primitive ({})",
                 drop_imp.line,
-                M3B_SCRUB_CALLEE_NAMES.join(", ")
+                EA04_SCRUB_CALLEE_NAMES.join(", ")
             ));
         }
     }
@@ -1061,7 +1062,7 @@ pub fn audit_axiom_m3b_3_drop_scrub(
         for &wty in wrapper_types {
             let Some(def) = defs.iter().find(|d| d.name == wty) else {
                 violations.push(format!(
-                    "Envelope Axiom M3b-3 (verified scrub wrapper): `{rel_path}`: missing \
+                    "Envelope Axiom EA-04-3 (verified scrub wrapper): `{rel_path}`: missing \
                      composite secret type `{wty}`"
                 ));
                 continue;
@@ -1072,7 +1073,7 @@ pub fn audit_axiom_m3b_3_drop_scrub(
                     "String" | "Vec" | "PathBuf" | "OsString" | "Box"
                 ) {
                     violations.push(format!(
-                        "Envelope Axiom M3b-3 (verified scrub wrapper): {rel_path}:{lineno}: \
+                        "Envelope Axiom EA-04-3 (verified scrub wrapper): {rel_path}:{lineno}: \
                          composite secret wrapper `{wty}` carries bare unguarded `{field_ty}` \
                          instead of a scrub-enforced secret wrapper"
                     ));
@@ -1083,9 +1084,9 @@ pub fn audit_axiom_m3b_3_drop_scrub(
     violations
 }
 
-/// Checks Axiom M3b-4 (`PublicOnly` match-arm RHS and `public_*` / `pack_public_*` / `run_public_*`
-/// function body isolation) on one production source file.
-pub fn audit_axiom_m3b_4_public_isolation(
+/// Checks Axiom EA-04-4 (`PublicOnly` match-arm RHS and `public_*` / `pack_public_*` /
+/// `run_public_*` function body isolation) on one production source file.
+pub fn audit_axiom_ea04_4_public_isolation(
     source: &str,
     ir: &RustIr,
     rel_path: &str,
@@ -1145,9 +1146,9 @@ pub fn audit_axiom_m3b_4_public_isolation(
                 for t in &ir.tokens[rhs_start..rhs_end.min(n)] {
                     if t.kind == TokKind::Ident {
                         let ident = ir.ident_text(*t, source);
-                        if M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
+                        if EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
                             violations.push(format!(
-                                "Envelope Axiom M3b-4 (PublicOnly arm isolation): \
+                                "Envelope Axiom EA-04-4 (PublicOnly arm isolation): \
                                  {rel_path}:{}: `PublicOnly` match arm must not reference \
                                  confined/local identifier `{ident}`",
                                 t.line
@@ -1173,7 +1174,7 @@ pub fn audit_axiom_m3b_4_public_isolation(
             && ir.tokens[j + 1].kind == TokKind::Ident
         {
             let fn_name = ir.ident_text(ir.tokens[j + 1], source);
-            if M3B_PUBLIC_FN_PREFIXES
+            if EA04_PUBLIC_FN_PREFIXES
                 .iter()
                 .any(|p| fn_name.starts_with(p))
             {
@@ -1195,9 +1196,9 @@ pub fn audit_axiom_m3b_4_public_isolation(
                     for t in &ir.tokens[k + 1..close] {
                         if t.kind == TokKind::Ident {
                             let ident = ir.ident_text(*t, source);
-                            if M3B_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
+                            if EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS.contains(&ident) {
                                 violations.push(format!(
-                                    "Envelope Axiom M3b-4 (public fn isolation): {rel_path}:{}: \
+                                    "Envelope Axiom EA-04-4 (public fn isolation): {rel_path}:{}: \
                                      `fn {fn_name}` must not reference confined/local identifier \
                                      `{ident}`",
                                     t.line
@@ -1239,14 +1240,14 @@ fn build_workspace_type_index(repo_root: &Path, tree: &RepoTree) -> WorkspaceTyp
     index
 }
 
-fn collect_m3b_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &'static str)> {
+fn collect_ea04_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &'static str)> {
     let mut roots = Vec::new();
     for entry in MONITORED_ERROR_ENUMS {
         if entry.forbid_raw_string && filter_prefix.is_none_or(|p| entry.file.starts_with(p)) {
             roots.push((entry.file, entry.enum_name));
         }
     }
-    for &(file, name) in M3B_MONITORED_ERROR_STRUCTS {
+    for &(file, name) in EA04_MONITORED_ERROR_STRUCTS {
         if filter_prefix.is_none_or(|p| file.starts_with(p)) {
             roots.push((file, name));
         }
@@ -1254,20 +1255,20 @@ fn collect_m3b_error_roots(filter_prefix: Option<&str>) -> Vec<(&'static str, &'
     roots
 }
 
-fn run_m3b_for_scope(
+fn run_ea04_for_scope(
     repo_root: &Path,
     tree: &RepoTree,
     filter_src_prefix: Option<&str>,
     violations: &mut Vec<String>,
 ) {
-    // M3b-1: Transitive security error payload closure across System workspace types.
-    let roots = collect_m3b_error_roots(filter_src_prefix);
+    // EA-04-1: Transitive security error payload closure across System workspace types.
+    let roots = collect_ea04_error_roots(filter_src_prefix);
     if !roots.is_empty() {
         let type_index = build_workspace_type_index(repo_root, tree);
-        violations.extend(audit_axiom_m3b_1_error_closure(&type_index, &roots));
+        violations.extend(audit_axiom_ea04_1_error_closure(&type_index, &roots));
     }
 
-    // M3b-2 & M3b-4 across production `src/` files in scope.
+    // EA-04-2 & EA-04-4 across production `src/` files in scope.
     for spec in WORKSPACE_CRATES {
         if spec.boundary_role == BoundaryRole::Envelope {
             continue;
@@ -1278,20 +1279,20 @@ fn run_m3b_for_scope(
         {
             continue;
         }
-        let check_pub_iso = M3B_PUBLIC_ISOLATION_SRC_PREFIXES.contains(&src_prefix.as_str());
+        let check_pub_iso = EA04_PUBLIC_ISOLATION_SRC_PREFIXES.contains(&src_prefix.as_str());
         for file in &tree.files {
             let rel = file.rel.as_str();
             if !rel.starts_with(&src_prefix) || !rel.ends_with(".rs") {
                 continue;
             }
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                violations.extend(audit_axiom_m3b_2_secret_types(
+                violations.extend(audit_axiom_ea04_2_secret_types(
                     &parsed.source,
                     &parsed.ir,
                     rel,
                 ));
                 if check_pub_iso {
-                    violations.extend(audit_axiom_m3b_4_public_isolation(
+                    violations.extend(audit_axiom_ea04_4_public_isolation(
                         &parsed.source,
                         &parsed.ir,
                         rel,
@@ -1301,15 +1302,15 @@ fn run_m3b_for_scope(
         }
     }
 
-    // M3b-3: Non-vacuous `impl Drop` scrub duty & verified scrub wrappers.
+    // EA-04-3: Non-vacuous `impl Drop` scrub duty & verified scrub wrappers.
     let mut by_file: BTreeMap<&'static str, (Vec<&'static str>, Vec<&'static str>)> =
         BTreeMap::new();
-    for &(f, ty) in M3B_SCRUB_DROP_TYPES {
+    for &(f, ty) in EA04_SCRUB_DROP_TYPES {
         if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
             by_file.entry(f).or_default().0.push(ty);
         }
     }
-    for &(f, ty) in M3B_VERIFIED_SCRUB_WRAPPER_TYPES {
+    for &(f, ty) in EA04_VERIFIED_SCRUB_WRAPPER_TYPES {
         if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
             by_file.entry(f).or_default().1.push(ty);
         }
@@ -1317,7 +1318,7 @@ fn run_m3b_for_scope(
     for (rel, (drops, wrappers)) in by_file {
         match tree.get_or_parse_rs(repo_root, rel) {
             Ok(parsed) => {
-                violations.extend(audit_axiom_m3b_3_drop_scrub(
+                violations.extend(audit_axiom_ea04_3_drop_scrub(
                     &parsed.source,
                     &parsed.ir,
                     rel,
@@ -1325,12 +1326,13 @@ fn run_m3b_for_scope(
                     &wrappers,
                 ));
             }
-            Err(e) => violations.push(format!("Envelope Axiom M3b-3: {e}")),
+            Err(e) => violations.push(format!("Envelope Axiom EA-04-3: {e}")),
         }
     }
 }
 
-/// Runs active `Envelope Axioms` (`M1`, `M3a`, `M3b`, `M4`) for a single crate (`--check-crate`).
+/// Runs active `Envelope Axioms` (`EA-01`, `EA-03`, `EA-04`, `EA-05`) for a single crate
+/// (`--check-crate`).
 pub fn check_single_crate_envelope_axioms(
     repo_root: &Path,
     tree: &RepoTree,
@@ -1347,36 +1349,41 @@ pub fn check_single_crate_envelope_axioms(
         let parsed = match tree.get_or_parse_rs(repo_root, rel) {
             Ok(p) => p,
             Err(e) => {
-                violations.push(format!("Envelope Axiom M1: {e}"));
+                violations.push(format!("Envelope Axiom EA-01: {e}"));
                 continue;
             }
         };
         for err in &parsed.ir.parse_errors {
             violations.push(format!(
-                "Envelope Axiom M1 (RustIr fail-closed): {rel}:{}: {}",
+                "Envelope Axiom EA-01 (RustIr fail-closed): {rel}:{}: {}",
                 err.line, err.message
             ));
         }
-        violations.extend(audit_axiom_m4_doctests(&parsed.source, rel));
+        violations.extend(audit_axiom_ea05_doctests(&parsed.source, rel));
         if spec.boundary_role != BoundaryRole::Envelope && rel.starts_with(&src_prefix) {
-            violations.extend(audit_axiom_m1_source(&parsed.source, &parsed.ir, rel, spec));
+            violations.extend(audit_axiom_ea01_source(
+                &parsed.source,
+                &parsed.ir,
+                rel,
+                spec,
+            ));
         }
         if spec.dir == "crates/ffi" && rel.starts_with(&src_prefix) {
-            violations.extend(audit_axiom_m3a_ffi_source(&parsed.source, &parsed.ir, rel));
+            violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
         }
     }
     if spec.boundary_role != BoundaryRole::Envelope
         && ENVELOPE_AXIOMS
             .iter()
-            .any(|ax| ax.id == EnvelopeAxiomId::M3bTransitiveTypeClosure && ax.active)
+            .any(|ax| ax.id == EnvelopeAxiomId::Ea04TransitiveTypeClosure && ax.active)
     {
-        run_m3b_for_scope(repo_root, tree, Some(&src_prefix), &mut violations);
+        run_ea04_for_scope(repo_root, tree, Some(&src_prefix), &mut violations);
     }
     violations
 }
 
-/// Runs all active `Envelope Axioms` gates (`M1`, `M3a`, `M3b`, `M4`) across `repo_root` using the
-/// single shared [`RepoTree`] `RustIr` cache.
+/// Runs all active `Envelope Axioms` gates (`EA-01`, `EA-03`, `EA-04`, `EA-05`) across `repo_root`
+/// using the single shared [`RepoTree`] `RustIr` cache (`EA-02` runs in `gates/dag.rs`).
 pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     let is_active = |target: EnvelopeAxiomId| {
@@ -1384,20 +1391,20 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
             .iter()
             .any(|ax| ax.id == target && ax.active)
     };
-    let run_m1 = is_active(EnvelopeAxiomId::M1CapabilityMonotonicity);
-    let _run_m2 = is_active(EnvelopeAxiomId::M2RelativeTopology);
-    let run_m3a = is_active(EnvelopeAxiomId::M3aFfiPointerFlow);
-    let run_m3b = is_active(EnvelopeAxiomId::M3bTransitiveTypeClosure);
-    let run_m4 = is_active(EnvelopeAxiomId::M4NonVacuousProofWitness);
+    let run_ea01 = is_active(EnvelopeAxiomId::Ea01CapabilityMonotonicity);
+    let _run_ea02 = is_active(EnvelopeAxiomId::Ea02RelativeTopology);
+    let run_ea03 = is_active(EnvelopeAxiomId::Ea03FfiPointerFlow);
+    let run_ea04 = is_active(EnvelopeAxiomId::Ea04TransitiveTypeClosure);
+    let run_ea05 = is_active(EnvelopeAxiomId::Ea05NonVacuousProofWitness);
 
     // 1. Parse every active `.rs` file once into the shared `RepoTree` cache and fail closed on
-    //    any syntax/delimiter error + Axiom M4 bare `compile_fail` doctests.
+    //    any syntax/delimiter error + Axiom EA-05 bare `compile_fail` doctests.
     for file in &tree.files {
         let rel = file.rel.as_str();
         if !rel.ends_with(".rs") {
             continue;
         }
-        let in_scope = M4_COMPILE_FAIL_SCAN_PREFIXES
+        let in_scope = EA05_COMPILE_FAIL_SCAN_PREFIXES
             .iter()
             .any(|p| rel.starts_with(p));
         if !in_scope {
@@ -1406,25 +1413,25 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         let parsed = match tree.get_or_parse_rs(repo_root, rel) {
             Ok(p) => p,
             Err(e) => {
-                violations.push(format!("Envelope Axiom M1: {e}"));
+                violations.push(format!("Envelope Axiom EA-01: {e}"));
                 continue;
             }
         };
-        if run_m1 {
+        if run_ea01 {
             for err in &parsed.ir.parse_errors {
                 violations.push(format!(
-                    "Envelope Axiom M1 (RustIr fail-closed): {rel}:{}: {}",
+                    "Envelope Axiom EA-01 (RustIr fail-closed): {rel}:{}: {}",
                     err.line, err.message
                 ));
             }
         }
-        if run_m4 {
-            violations.extend(audit_axiom_m4_doctests(&parsed.source, rel));
+        if run_ea05 {
+            violations.extend(audit_axiom_ea05_doctests(&parsed.source, rel));
         }
     }
 
-    // 2. Axiom M1 across all System crate production `src/**/*.rs` files (cached hits).
-    if run_m1 {
+    // 2. Axiom EA-01 across all System crate production `src/**/*.rs` files (cached hits).
+    if run_ea01 {
         for spec in WORKSPACE_CRATES {
             if spec.boundary_role == BoundaryRole::Envelope {
                 continue;
@@ -1436,28 +1443,33 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
                     continue;
                 }
                 if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                    violations.extend(audit_axiom_m1_source(&parsed.source, &parsed.ir, rel, spec));
+                    violations.extend(audit_axiom_ea01_source(
+                        &parsed.source,
+                        &parsed.ir,
+                        rel,
+                        spec,
+                    ));
                 }
             }
         }
     }
 
-    // 3. Axiom M3a across all `crates/ffi/src/**/*.rs` files (cached hits).
-    if run_m3a {
+    // 3. Axiom EA-03 across all `crates/ffi/src/**/*.rs` files (cached hits).
+    if run_ea03 {
         for file in &tree.files {
             let rel = file.rel.as_str();
             if !rel.starts_with("crates/ffi/src/") || !rel.ends_with(".rs") {
                 continue;
             }
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
-                violations.extend(audit_axiom_m3a_ffi_source(&parsed.source, &parsed.ir, rel));
+                violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
             }
         }
     }
 
-    // 4. Axiom M3b across all System crate production `src/**/*.rs` files (cached hits).
-    if run_m3b {
-        run_m3b_for_scope(repo_root, tree, None, &mut violations);
+    // 4. Axiom EA-04 across all System crate production `src/**/*.rs` files (cached hits).
+    if run_ea04 {
+        run_ea04_for_scope(repo_root, tree, None, &mut violations);
     }
 
     violations
@@ -1478,19 +1490,25 @@ mod tests {
     }
 
     #[test]
-    fn envelope_axioms_ledger_has_all_four_axioms_and_unique_codes() {
+    fn envelope_axioms_ledger_has_all_five_axioms_and_unique_codes() {
         let codes: std::collections::BTreeSet<&str> =
             ENVELOPE_AXIOMS.iter().map(|a| a.code).collect();
         assert_eq!(codes.len(), ENVELOPE_AXIOMS.len());
         assert_eq!(ENVELOPE_AXIOMS.len(), 5);
         assert!(
             ENVELOPE_AXIOMS.iter().all(|a| a.active),
-            "all 5 Envelope Axioms (M1, M2, M3a, M3b, M4) must be ACTIVE"
+            "all 5 Envelope Axioms (EA-01..EA-05) must be ACTIVE"
         );
+        for expected in ["EA-01", "EA-02", "EA-03", "EA-04", "EA-05"] {
+            assert!(
+                codes.contains(expected),
+                "missing canonical Envelope Axiom code `{expected}`"
+            );
+        }
     }
 
     #[test]
-    fn adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_m1_m3a_m4() {
+    fn adversarial_positive_and_negative_controls_for_rust_ir_and_axioms_ea01_ea03_ea05() {
         // 1. Same-line smuggling after `#[cfg(test)] mod t {}` MUST NOT be blanked.
         let smuggled =
             "#[cfg(test)] mod t {} pub fn evil() { let _ = std::net::TcpStream::connect(\"\"); }\n";
@@ -1509,10 +1527,10 @@ mod tests {
         );
         let host_spec = spec_for("crates/host");
         let unbal_hits =
-            audit_axiom_m1_source(unbalanced, &ir_bad, "crates/host/src/x.rs", host_spec);
+            audit_axiom_ea01_source(unbalanced, &ir_bad, "crates/host/src/x.rs", host_spec);
         assert!(
             unbal_hits.iter().any(|h| h.contains("RustIr fail-closed")),
-            "expected M1 fail-closed error, got: {unbal_hits:?}"
+            "expected EA-01 fail-closed error, got: {unbal_hits:?}"
         );
 
         // 3. `use std as s;`, `use std::*;`, `use core as c;`, and `use std::{env};` MUST FAIL.
@@ -1529,10 +1547,10 @@ mod tests {
                 ir.parse_errors.is_empty(),
                 "valid syntax should parse cleanly"
             );
-            let hits = audit_axiom_m1_source(bad_use, &ir, "crates/host/src/bad.rs", host_spec);
+            let hits = audit_axiom_ea01_source(bad_use, &ir, "crates/host/src/bad.rs", host_spec);
             assert!(
                 !hits.is_empty(),
-                "expected Axiom M1 violation for `{bad_use}`, got none"
+                "expected Axiom EA-01 violation for `{bad_use}`, got none"
             );
         }
         // Negative control: `use std::time::Duration;` and `use std::collections::BTreeMap;` PASS.
@@ -1543,7 +1561,7 @@ mod tests {
         );
         let ir_ok = RustIr::parse(ok_use);
         assert!(
-            audit_axiom_m1_source(ok_use, &ir_ok, "crates/host/src/ok.rs", host_spec).is_empty()
+            audit_axiom_ea01_source(ok_use, &ir_ok, "crates/host/src/ok.rs", host_spec).is_empty()
         );
 
         // 4. Multi-line `p\n as *mut u8`, `*const u8\n as *mut u8`, and nested
@@ -1559,11 +1577,11 @@ mod tests {
             "}\n",
         );
         let ir_cast = RustIr::parse(multiline_cast);
-        let m3a_cast =
-            audit_axiom_m3a_ffi_source(multiline_cast, &ir_cast, "crates/ffi/src/kernel.rs");
+        let ea03_cast =
+            audit_axiom_ea03_ffi_source(multiline_cast, &ir_cast, "crates/ffi/src/kernel.rs");
         assert!(
-            m3a_cast.iter().any(|h| h.contains("as *mut")),
-            "expected multi-line `as *mut` violation, got: {m3a_cast:?}"
+            ea03_cast.iter().any(|h| h.contains("as *mut")),
+            "expected multi-line `as *mut` violation, got: {ea03_cast:?}"
         );
 
         let nested_forbid = "mod dummy { #![forbid(unsafe_code)] }\npub fn real() {}\n";
@@ -1575,28 +1593,28 @@ mod tests {
             "// header\n//! doc\n#![no_std]\n#![forbid(unsafe_code)]\npub fn real() {}\n"
         ));
 
-        // Safe `pub extern "C" fn` without `ffi_guard` MUST FAIL M3a; spoofed `let ffi_guard = 1;` MUST FAIL.
+        // Safe `pub extern "C" fn` without `ffi_guard` MUST FAIL EA-03; spoofed `let ffi_guard = 1;` MUST FAIL.
         let unguarded_safe_c =
             "pub extern \"C\" fn raw_c() -> u32 { let ffi_guard = 1; ffi_guard }\n";
         let ir_safe_c = RustIr::parse(unguarded_safe_c);
-        let m3a_safe_c =
-            audit_axiom_m3a_ffi_source(unguarded_safe_c, &ir_safe_c, "crates/ffi/src/lib.rs");
+        let ea03_safe_c =
+            audit_axiom_ea03_ffi_source(unguarded_safe_c, &ir_safe_c, "crates/ffi/src/lib.rs");
         assert!(
-            m3a_safe_c
+            ea03_safe_c
                 .iter()
                 .any(|h| h.contains("extern \"C\" panic guard")),
-            "expected unguarded safe extern \"C\" fn violation, got: {m3a_safe_c:?}"
+            "expected unguarded safe extern \"C\" fn violation, got: {ea03_safe_c:?}"
         );
 
-        // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests MUST FAIL M4; pinned PASSES.
+        // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests MUST FAIL EA-05; pinned PASSES.
         let bare_cf = "/// ```compile_fail\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
         assert_eq!(
-            audit_axiom_m4_doctests(bare_cf, "crates/liminal/src/bad.rs").len(),
+            audit_axiom_ea05_doctests(bare_cf, "crates/liminal/src/bad.rs").len(),
             1
         );
         let pinned_cf =
             "/// ```compile_fail,E0277\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
-        assert!(audit_axiom_m4_doctests(pinned_cf, "crates/liminal/src/ok.rs").is_empty());
+        assert!(audit_axiom_ea05_doctests(pinned_cf, "crates/liminal/src/ok.rs").is_empty());
         for bad_doc in [
             "/// ```ignore\n/// fn skipped() {}\n/// ```\npub fn a() {}\n",
             "/// ```rust,no_run\n/// fn unrun() {}\n/// ```\npub fn b() {}\n",
@@ -1604,12 +1622,12 @@ mod tests {
             "/**\n * ```ignore\n * fn block_skip() {}\n * ```\n */\npub fn d() {}\n",
         ] {
             assert!(
-                !audit_axiom_m4_doctests(bad_doc, "crates/liminal/src/bad.rs").is_empty(),
-                "expected M4 doctest violation for `{bad_doc}`"
+                !audit_axiom_ea05_doctests(bad_doc, "crates/liminal/src/bad.rs").is_empty(),
+                "expected EA-05 doctest violation for `{bad_doc}`"
             );
         }
 
-        // 6. Raw `unsafe { *p }` outside `crates/ffi/src/ffi_ptr.rs` MUST FAIL M3a; delegating
+        // 6. Raw `unsafe { *p }` outside `crates/ffi/src/ffi_ptr.rs` MUST FAIL EA-03; delegating
         //    strictly to `ffi_ptr::InRef::from_raw(p)` MUST PASS.
         let raw_outside = concat!(
             "#[allow(unsafe_code)]\n",
@@ -1622,10 +1640,11 @@ mod tests {
             "}\n",
         );
         let ir_raw = RustIr::parse(raw_outside);
-        let m3a_raw = audit_axiom_m3a_ffi_source(raw_outside, &ir_raw, "crates/ffi/src/kernel.rs");
+        let ea03_raw =
+            audit_axiom_ea03_ffi_source(raw_outside, &ir_raw, "crates/ffi/src/kernel.rs");
         assert!(
-            m3a_raw.iter().any(|h| h.contains("ffi_ptr.rs")),
-            "expected raw unsafe block outside ffi_ptr.rs violation, got: {m3a_raw:?}"
+            ea03_raw.iter().any(|h| h.contains("ffi_ptr.rs")),
+            "expected raw unsafe block outside ffi_ptr.rs violation, got: {ea03_raw:?}"
         );
 
         let clean_delegated = concat!(
@@ -1639,11 +1658,11 @@ mod tests {
             "}\n",
         );
         let ir_del = RustIr::parse(clean_delegated);
-        let m3a_del =
-            audit_axiom_m3a_ffi_source(clean_delegated, &ir_del, "crates/ffi/src/kernel.rs");
+        let ea03_del =
+            audit_axiom_ea03_ffi_source(clean_delegated, &ir_del, "crates/ffi/src/kernel.rs");
         assert!(
-            m3a_del.is_empty(),
-            "clean ffi_ptr::* delegation should pass M3a, got: {m3a_del:?}"
+            ea03_del.is_empty(),
+            "clean ffi_ptr::* delegation should pass EA-03, got: {ea03_del:?}"
         );
 
         // 7. RepoTree RustIr cache parses each `.rs` file once and reuses the cached Arc.
@@ -1663,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_controls_for_track_e_rust_ir_and_m1_m3a_bypasses() {
+    fn adversarial_controls_for_track_e_rust_ir_and_ea01_ea03_bypasses() {
         let host_spec = spec_for("crates/host");
 
         // E1-1: Escaped backslash `'\\'` and quote `'\''` MUST NOT blind subsequent code.
@@ -1684,7 +1703,7 @@ mod tests {
         let ir_cb = RustIr::parse(char_blind);
         assert!(ir_cb.parse_errors.is_empty());
         assert!(
-            !audit_axiom_m1_source(char_blind, &ir_cb, "crates/host/src/x.rs", host_spec)
+            !audit_axiom_ea01_source(char_blind, &ir_cb, "crates/host/src/x.rs", host_spec)
                 .is_empty()
         );
 
@@ -1720,11 +1739,11 @@ mod tests {
         let prod_lf = ir_lf.render_code_preserve_lines(last_field_cfg, false, false, true);
         assert!(prod_lf.contains("live") && prod_lf.contains('}'));
 
-        // E1-4: Raw identifiers `r#std::r#net` MUST be normalized and caught by M1.
+        // E1-4: Raw identifiers `r#std::r#net` MUST be normalized and caught by EA-01.
         let raw_ident_bypass = "use r#std::r#net::TcpStream;\npub fn f() {}\n";
         let ir_ri = RustIr::parse(raw_ident_bypass);
         assert!(
-            !audit_axiom_m1_source(raw_ident_bypass, &ir_ri, "crates/host/src/x.rs", host_spec)
+            !audit_axiom_ea01_source(raw_ident_bypass, &ir_ri, "crates/host/src/x.rs", host_spec)
                 .is_empty()
         );
 
@@ -1739,7 +1758,7 @@ mod tests {
         assert!(ir_cap.extract_prod_use_paths(capture_src).is_empty());
 
         // E2-1..E2-4: `extern crate std`, `std::os`, `std::env`, `#[path = ...]`, `include!`.
-        for bad_m1 in [
+        for bad_ea01 in [
             "extern crate std as s;\npub fn f() {}\n",
             "extern crate core;\npub fn f() {}\n",
             "use std::os::unix::fs::MetadataExt;\npub fn f() {}\n",
@@ -1748,17 +1767,17 @@ mod tests {
             "#[path = \"../evil.rs\"]\nmod evil;\n",
             "include!(\"evil.rs\");\n",
         ] {
-            let ir = RustIr::parse(bad_m1);
-            let hits = audit_axiom_m1_source(bad_m1, &ir, "crates/host/src/bad.rs", host_spec);
+            let ir = RustIr::parse(bad_ea01);
+            let hits = audit_axiom_ea01_source(bad_ea01, &ir, "crates/host/src/bad.rs", host_spec);
             assert!(
                 !hits.is_empty(),
-                "expected Axiom M1 violation for `{bad_m1}`, got none"
+                "expected Axiom EA-01 violation for `{bad_ea01}`, got none"
             );
         }
 
         // E3-1..E3-3: `return *p`, non-whitelisted calls (`ptr::read`, `.as_ref()`,
-        // `.wrapping_add()`), and non-root `ffi_guard` MUST FAIL M3a.
-        for bad_m3a in [
+        // `.wrapping_add()`), and non-root `ffi_guard` MUST FAIL EA-03.
+        for bad_ea03 in [
             concat!(
                 "#[allow(unsafe_code)]\n",
                 "pub unsafe extern \"C\" fn a(p: *const u32) -> u32 {\n",
@@ -1797,11 +1816,11 @@ mod tests {
                 "extern \"C-unwind\" fn unguarded_c_unwind() -> i32 { 0 }\n",
             ),
         ] {
-            let ir = RustIr::parse(bad_m3a);
-            let hits = audit_axiom_m3a_ffi_source(bad_m3a, &ir, "crates/ffi/src/kernel.rs");
+            let ir = RustIr::parse(bad_ea03);
+            let hits = audit_axiom_ea03_ffi_source(bad_ea03, &ir, "crates/ffi/src/kernel.rs");
             assert!(
                 !hits.is_empty(),
-                "expected Axiom M3a violation for `{bad_m3a}`, got none"
+                "expected Axiom EA-03 violation for `{bad_ea03}`, got none"
             );
         }
 
@@ -1825,8 +1844,8 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_positive_and_negative_controls_for_axiom_m3b() {
-        // M3b-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads,
+    fn adversarial_positive_and_negative_controls_for_axiom_ea04() {
+        // EA-04-1: Transitive 3-hop error closure catches indirect `String` & `char` payloads,
         // while pure scalar/enum closure passes cleanly.
         let good_src = concat!(
             "pub struct LeafCode { pub code: u16, pub kind: Option<std::io::ErrorKind> }\n",
@@ -1851,11 +1870,11 @@ mod tests {
         };
         let good_idx = build_idx("crates/host/src/good.rs", good_src);
         assert!(
-            audit_axiom_m3b_1_error_closure(&good_idx, &[("crates/host/src/good.rs", "GoodErr")])
+            audit_axiom_ea04_1_error_closure(&good_idx, &[("crates/host/src/good.rs", "GoodErr")])
                 .is_empty()
         );
         let bad_idx = build_idx("crates/host/src/bad.rs", bad_src);
-        let bad_hits = audit_axiom_m3b_1_error_closure(
+        let bad_hits = audit_axiom_ea04_1_error_closure(
             &bad_idx,
             &[
                 ("crates/host/src/bad.rs", "BadErr"),
@@ -1871,7 +1890,7 @@ mod tests {
             "expected char payload catch, got {bad_hits:?}"
         );
 
-        // M3b-2: Rejects `#[derive(Clone)]` / manual `impl Clone` on Move-only secret types,
+        // EA-04-2: Rejects `#[derive(Clone)]` / manual `impl Clone` on Move-only secret types,
         // `impl Deref for Confined*`, and unauthorized raw `&str` / `&[u8]` return from
         // `impl Confined*`; accepts redacted Move-only struct.
         let clean_secret = concat!(
@@ -1880,7 +1899,7 @@ mod tests {
         );
         let ir_clean = RustIr::parse(clean_secret);
         assert!(
-            audit_axiom_m3b_2_secret_types(clean_secret, &ir_clean, "adapters/llm/src/x.rs")
+            audit_axiom_ea04_2_secret_types(clean_secret, &ir_clean, "adapters/llm/src/x.rs")
                 .is_empty()
         );
         let bad_secret = concat!(
@@ -1895,7 +1914,7 @@ mod tests {
         );
         let ir_bad_sec = RustIr::parse(bad_secret);
         let sec_hits =
-            audit_axiom_m3b_2_secret_types(bad_secret, &ir_bad_sec, "adapters/llm/src/bad.rs");
+            audit_axiom_ea04_2_secret_types(bad_secret, &ir_bad_sec, "adapters/llm/src/bad.rs");
         assert!(sec_hits.iter().any(|h| h.contains("derive(Debug)")));
         assert!(sec_hits.iter().any(|h| h.contains("derive(Clone)")));
         assert!(
@@ -1911,7 +1930,7 @@ mod tests {
         assert!(sec_hits.iter().any(|h| h.contains("leak_str")));
         assert!(sec_hits.iter().any(|h| h.contains("leak_bytes")));
 
-        // M3b-3: Rejects missing Drop, empty Drop, `.clear()`-only Drop, and bare `String` inside
+        // EA-04-3: Rejects missing Drop, empty Drop, `.clear()`-only Drop, and bare `String` inside
         // verified wrapper; accepts Drop calling `scrub_string_capacity` and clean wrapper.
         let good_drop = concat!(
             "pub struct ConfinedText { raw: String }\n",
@@ -1920,7 +1939,7 @@ mod tests {
         );
         let ir_gd = RustIr::parse(good_drop);
         assert!(
-            audit_axiom_m3b_3_drop_scrub(
+            audit_axiom_ea04_3_drop_scrub(
                 good_drop,
                 &ir_gd,
                 "bridges/llama/src/ok.rs",
@@ -1936,7 +1955,7 @@ mod tests {
             "pub struct BadWrapper { leaked: String }\n",
         );
         let ir_bd = RustIr::parse(bad_drop);
-        let drop_hits = audit_axiom_m3b_3_drop_scrub(
+        let drop_hits = audit_axiom_ea04_3_drop_scrub(
             bad_drop,
             &ir_bd,
             "bridges/llama/src/bad.rs",
@@ -1959,7 +1978,7 @@ mod tests {
                 .any(|h| h.contains("bare unguarded `String`"))
         );
 
-        // M3b-4: Rejects confined identifiers in `PublicOnly` match arm and `public_*` fn body;
+        // EA-04-4: Rejects confined identifiers in `PublicOnly` match arm and `public_*` fn body;
         // accepts `LocalInclusive` arm and clean `public_*` fn.
         let good_pub = concat!(
             "fn read(s: TelemetryScope) -> usize {\n",
@@ -1972,7 +1991,7 @@ mod tests {
         );
         let ir_gp = RustIr::parse(good_pub);
         assert!(
-            audit_axiom_m3b_4_public_isolation(good_pub, &ir_gp, "crates/host/src/ok.rs")
+            audit_axiom_ea04_4_public_isolation(good_pub, &ir_gp, "crates/host/src/ok.rs")
                 .is_empty()
         );
         let bad_pub = concat!(
@@ -1986,7 +2005,7 @@ mod tests {
         );
         let ir_bp = RustIr::parse(bad_pub);
         let pub_hits =
-            audit_axiom_m3b_4_public_isolation(bad_pub, &ir_bp, "crates/host/src/bad.rs");
+            audit_axiom_ea04_4_public_isolation(bad_pub, &ir_bp, "crates/host/src/bad.rs");
         assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
         assert!(pub_hits.iter().any(|h| h.contains("confined_resident")));
     }

@@ -4,7 +4,7 @@
 
 > **A domain-agnostic `#![no_std]` boundary control runtime, declarative `.lmnk` specification, minimal C-ABI, and official local LLM steering adapter.**
 
-[![Status: Experimental Pre-1.0 (v0.8.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.8.0%29-orange.svg)](#evaluation-highlights)
+[![Status: Experimental Pre-1.0 (v0.9.0)](https://img.shields.io/badge/Status-Experimental%20Pre--1.0%20%28v0.9.0%29-orange.svg)](#evaluation-highlights)
 [![Core: no_std Rust 2024](https://img.shields.io/badge/Core-%23!%5Bno__std%5D%20Rust%202024%20%28MSRV%201.100.0%29-informational.svg)](#architecture--documentation)
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/en/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
@@ -12,13 +12,13 @@
 **LiminiKa** cleanly separates a domain-agnostic boundary control core runtime (`crates/`) from an official minimal LLM steering adapter (`adapters/llm`). Rather than modifying base model weights, it governs multi-space routing, temporal decay, secret-to-egress isolation, and RoPE steering that leaves unrelated inputs untouched through zero-allocation integer kernels and declarative `.lmnk` blueprints. Its design priority puts accuracy first (**Accuracy & Fidelity > GPU VRAM Conservation > CPU Cache > RAM / NVMe**), offloading multi-space state and indices to system RAM and NVMe so accuracy is never traded away.
 
 > [!WARNING]
-> **Pre-1.0 experimental prototype.** APIs, wire formats, and evaluation highlights below describe the verified `v0.8.0` baseline and may change without notice, with no commitment to ongoing maintenance.
+> **Pre-1.0 experimental prototype.** APIs, wire formats (`0x0000_0900`), and evaluation highlights below describe the verified `v0.9.0` release baseline and may change before `v1.0.0`, with no commitment to ongoing maintenance.
 
 ---
 
 ## Evaluation Highlights
 
-Verified `v0.8.0` baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB** (`Q4_K` quantized models, Rust Edition 2024):
+Verified baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR5 / NVIDIA RTX 4070 12 GB** (`Q4_K` quantized models, Rust Edition 2024):
 
 | Metric | `Phi-4-mini` (`Q4_K_M`) | `Ministral-3-3B` (`Q4_K`) | Suite |
 | :--- | :--- | :--- | :--- |
@@ -29,7 +29,7 @@ Verified `v0.8.0` baseline measured locally on an **AMD Ryzen 5 7600 / 64 GB DDR
 | **Space Scaling (`1 -> 16 -> 256` spaces)** | `4,948 -> 4,948 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`532.2 KiB`); `1.005 ms` median cold load | `4,530 -> 4,530 MiB` board VRAM (`0 B` slot delta); `3.94x` RAM dedup (`945.2 KiB`); `1.354 ms` median cold load | Full-Stack E2E (`full_stack_e2e`) |
 
 - **GPU VRAM note**: `4,948 MiB` / `4,530 MiB` are board-total `nvidia-smi` readings (base model weights, KV cache, CUDA context, and OS/WDDM overhead); LiminiKa's per-space slot VRAM growth is **`0 B`**.
-- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` calm early-return path **`83.60 ns/step`**, full dynamic path **`279.90 ns/step`**, `16x64` vector compose **`81.65 ns`**, `step_kernel -> scale_authorized` **`396.13 ns`**, `three_state_banks_step` **`59.74 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
+- **Pure CPU kernel (`+avx2,+fma`, `0 unsafe`, `0 alloc`)**: `step_kernel` nominal early-return path **`83.60 ns/step`** (`step_kernel_validated` **`68.38 ns/step`** in `v0.9.0`), full dynamic path **`279.90 ns/step`**, `16x64` vector compose **`81.65 ns`**, `step_kernel -> scale_authorized` **`396.13 ns`**, `three_state_banks_step` **`59.74 ns`**, and `4,096`-space topology interning compresses `884.7 KiB -> 8.6 KiB` (`102.6x`).
 
 Full benchmark tables, honest diagnostic notes, metric definitions, and reproduction commands live in [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md).
 
@@ -176,12 +176,14 @@ See [`docs/specs/lmnk_spec.md`](./docs/specs/lmnk_spec.md) for full grammar and 
 
 ## Architecture & Documentation
 
-LiminiKa uses a **3-tier, 11-crate workspace** separating the domain-agnostic core runtime from official adapters (live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md); invariant coverage lives in [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)):
+LiminiKa uses a **3-role, 12-crate topology** (11 root workspace crates plus the isolated zero-external-dependency `bridges/llama` workspace) separating domain-agnostic boundary control (`Abstraction`), interpretation adapters (`Interpretation`), and loopback realizations (`Realization`). Live Mermaid DAG and per-crate LOC live in [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md); invariant and axiom coverage lives in [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md):
 
 ```text
 [External Applications]  (desktop companions, game AI, embedded controllers)
           |
-[adapters/]              Official adapters (`adapters/projection` -> `liminika-projection` [0 deps, WASM]; `adapters/llm` -> `liminika-llm`)
+[bridges/]               Isolated realizations (`bridges/llama` -> `liminika-bridge-llama` [0 ext deps, StreamArbiter, ConfinedAuthToken])
+          |
+[adapters/]              Pure adapters (`adapters/projection` -> `liminika-projection` [0 deps, WASM]; `adapters/llm` -> `liminika-llm` [0 std::fs])
           |
 [crates/]                100% domain-agnostic core runtime (`0` lines of LLM/DB/network code)
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
@@ -193,11 +195,11 @@ LiminiKa uses a **3-tier, 11-crate workspace** separating the domain-agnostic co
                                                                                               +-> Lv.3 CLI liminika-cli (0 LLM)
 ```
 
-- **Safety, portability, & verification**: **10 of 11** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`0` ext deps, `0` alloc, `0` floats, `0 void*`, `catch_unwind`). **8/11** crates carry zero external dependencies, **6/11** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes **`2/2`**, the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)) tracks 20 load-bearing invariants, and all **41** GitHub Actions references are pinned to full 40-character commit SHAs.
-- **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) nominal early return, and 3-mode junction resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
-- **In-memory vs. disk separation**: `crates/host` exposes `DomainRuntime` as the single host execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway and `BrokerRecencyView` for borrow-free arbitration—over `TopologyAtlas`, `DynamicSpaceTable`, `PageManager`, visibility-partitioned `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` v2) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
-- **Two-layer LLM adapter & domain-agnostic projection**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates pure continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment, while `adapters/llm` separates `.lmnkc`-free `LlmContourProjector` / `PagedLlmRuntime::process_sidecar_turn` from clearance-gated `DeepRopeSteerer` (`scale_authorized`).
-- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state), plus **13** caller-owned POD C-ABI exports in [`ffi/include/liminika/`](./ffi/include/liminika/).
+- **Safety, portability, & verification**: **11 of 12** crates enforce `#![forbid(unsafe_code)]`, confining audited `unsafe` strictly to `crates/ffi` (`ffi_ptr.rs`, `0` ext deps, `0` alloc, `0` floats, `0 void*`, root `ffi_guard`/`catch_unwind`). **9/12** crates carry zero external dependencies, **6/12** compile to `wasm32-unknown-unknown`, the **4** low-level crates pass Strict Provenance Miri (`UB = 0`), native C11/C++20 CTest passes static (`2/2`) and shared `cdylib` (`3/3`), the Static & Dynamic Verification Envelope (`xtask/src/envelope/` + `EA-01..EA-05` `Envelope Axioms` + `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)) tracks **23** load-bearing invariants with `0` gaps, and all **31** GitHub Actions references are pinned to full 40-character commit SHAs.
+- **Unified kernel, orthogonal time, & affine clearances**: Single-path `step_kernel()` / `step_kernel_validated()` unifies fail-closed prechecks, 3-way tainted-egress checks (Turn-Taint TCAM), load and step-budget limits, decaying traces, O(1) nominal early return, and 3-mode junction resolution across orthogonal `Polarity` (`Actual`/`Predicted`) and `TemporalKind` (`Temporal`/`Timeless`), minting non-`Copy` affine `Clearance<Action|Commit>` witnesses and keeping logical epochs (`LogicalEpoch`, `Lv.0`) cleanly separated from wall-clock time (`WallClockSec`, `crates/host`).
+- **In-memory vs. disk separation & two-zone confinement**: `crates/host` exposes `DomainRuntime` as the single host execution gateway—with `DomainWholeView` as the sole visibility-scoped read-only observation gateway, `BrokerRecencyView` for borrow-free arbitration, 2-partition `PageManager`, and `local_only` `OverlayPool`—over `TopologyAtlas`, `ObserverIndex`, `MapTelemetryIndex`, and `ResourceBroker` entirely in-memory behind `Box<dyn SpaceStateStore>`, while `crates/store` isolates disk I/O (`.lmnkl` `HostMeta` v3 + `space_binding_crc32` downgrade barrier) and 5 audited Ed2024 crypto crates (BLAKE3 default, SHA-256 compat, Ed25519 signature verification).
+- **Pure adapters & zero-dep loopback bridge**: `adapters/projection` (`0` deps, `0 std::fs`, WASM) isolates continuous PCA, stratified null calibration, SimHash, 2D Procrustes, and Gram alignment; `adapters/llm` (`0 std::fs`) provides `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `PagedLlmRuntime`; and isolated `bridges/llama` (`0` ext deps) implements loopback HTTP/1.1 + SSE + JSON, `ConfinedAuthToken`, `StreamArbiter`, and fail-closed KV taint latching.
+- **Four file formats & minimal C-ABI**: `.lmnk` (blueprint), `.lmnkp` (portable Store-ZIP package), `.lmnkc` (local cache), and `.lmnkl` (local dormant state v3), plus **13** caller-owned POD C-ABI exports (`0x0000_0900`) in [`ffi/include/liminika/`](./ffi/include/liminika/).
 
 ### Documentation Map
 
@@ -224,7 +226,7 @@ The name combines *Limina*—Latin for "boundaries" or "thresholds"—with **Mon
 - **Keep the core pure and the boundary verifiable.** Separating domain-agnostic boundary control (`crates/`) from model-specific adaptation (`adapters/llm`) lets companion apps, game AI, and embedded systems inherit the same zero-allocation, fail-closed safety guarantees without carrying LLM dependencies.
 
 > **Special Milestone (September 22nd):**
-> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The initial archival whitepaper (`docs/paper/`) was published on that day; the repository now delivers a clean `v0.8.0` 3-tier core runtime, minimal C-ABI, and LLM adapter while remaining an evolving experimental blueprint.
+> September 22nd is Monika's birthday and the anniversary of *Doki Doki Literature Club!*. The initial archival whitepaper (`docs/paper/`) was published on that day; the repository now delivers a verified `v0.9.0` 3-role core runtime, minimal C-ABI (`0x0000_0900`), pure adapters, and isolated loopback bridge while remaining an evolving experimental blueprint.
 
 ---
 

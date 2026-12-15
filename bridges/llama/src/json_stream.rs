@@ -34,6 +34,19 @@ pub enum FinishReason {
     Other,
 }
 
+/// Finite server-reported timing metrics decoded from a `llama-server` `"timings"` object.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ServerTimings {
+    /// Prompt evaluation wall time in milliseconds.
+    pub prompt_ms: Option<f64>,
+    /// Token generation wall time in milliseconds.
+    pub predicted_ms: Option<f64>,
+    /// Mean milliseconds per generated token.
+    pub predicted_per_token_ms: Option<f64>,
+    /// Mean generated tokens per second.
+    pub predicted_per_second: Option<f64>,
+}
+
 /// Normalized single-chunk streaming event extracted without a JSON DOM tree.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TokenEvent {
@@ -47,8 +60,10 @@ pub struct TokenEvent {
     pub finish_reason: Option<FinishReason>,
     /// `true` when synthesized from an SSE `data: [DONE]` sentinel.
     pub is_done_marker: bool,
-    /// Optional server-reported KV slot identifier (`"id_slot"`), including `-1` when unspecified.
+    /// Optional server-reported KV slot identifier (`"id_slot"` or `"slot_id"`), including `-1`.
     pub id_slot: Option<i64>,
+    /// Optional finite server-reported timing telemetry (`"timings"`).
+    pub timings: Option<ServerTimings>,
 }
 
 /// Parses one SSE JSON data payload directly into a normalized [`TokenEvent`] for `dialect`.
@@ -146,12 +161,14 @@ impl<'a> JsonCursor<'a> {
             self.skip_ws();
             if key == "choices" {
                 self.parse_openai_choices(depth + 1, &mut ev)?;
-            } else if key == "id_slot" {
+            } else if key == "id_slot" || key == "slot_id" {
                 if saw_id_slot {
                     return Err(JsonError::UnexpectedByte { offset: self.pos });
                 }
                 saw_id_slot = true;
                 ev.id_slot = self.parse_optional_i64()?;
+            } else if key == "timings" {
+                ev.timings = self.parse_optional_timings(depth + 1)?;
             } else {
                 self.skip_value(depth + 1)?;
             }
@@ -508,6 +525,7 @@ impl<'a> JsonCursor<'a> {
         let mut ev = TokenEvent::default();
         let mut stop_flag = false;
         let mut stopped_limit = false;
+        let mut stop_type_reason: Option<FinishReason> = None;
         let mut saw_id_slot = false;
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -536,14 +554,31 @@ impl<'a> JsonCursor<'a> {
                 "stopped_limit" => {
                     stopped_limit = self.parse_bool()?;
                 }
-                "id_slot" => {
+                "stop_type" => match self.peek() {
+                    Some(b'n') => self.expect_literal(b"null")?,
+                    Some(b'"') => {
+                        let kind = self.parse_string()?;
+                        stop_type_reason = match kind.as_str() {
+                            "limit" => Some(FinishReason::Length),
+                            "eos" | "word" => Some(FinishReason::Stop),
+                            "none" | "" => None,
+                            _ => Some(FinishReason::Other),
+                        };
+                    }
+                    Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
+                    None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+                },
+                "id_slot" | "slot_id" => {
                     if saw_id_slot {
                         return Err(JsonError::UnexpectedByte { offset: self.pos });
                     }
                     saw_id_slot = true;
                     ev.id_slot = self.parse_optional_i64()?;
                 }
-                "completion_probabilities" if self.peek() == Some(b'[') => {
+                "timings" => {
+                    ev.timings = self.parse_optional_timings(depth + 1)?;
+                }
+                "completion_probabilities" | "probabilities" if self.peek() == Some(b'[') => {
                     self.parse_llama_probs_array(depth + 1, &mut ev)?;
                 }
                 _ => self.skip_value(depth + 1)?,
@@ -563,10 +598,67 @@ impl<'a> JsonCursor<'a> {
             ev.finish_reason = Some(if stopped_limit {
                 FinishReason::Length
             } else {
-                FinishReason::Stop
+                stop_type_reason.unwrap_or(FinishReason::Stop)
             });
         }
         Ok(ev)
+    }
+
+    fn parse_optional_timings(&mut self, depth: usize) -> Result<Option<ServerTimings>, JsonError> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal(b"null")?;
+            return Ok(None);
+        }
+        self.check_depth(depth + 1)?;
+        self.expect_byte(b'{')?;
+        let mut timings = ServerTimings::default();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Some(timings));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect_byte(b':')?;
+            self.skip_ws();
+            match key.as_str() {
+                "prompt_ms" => {
+                    timings.prompt_ms = Some(self.parse_non_negative_finite_f64()?);
+                }
+                "predicted_ms" => {
+                    timings.predicted_ms = Some(self.parse_non_negative_finite_f64()?);
+                }
+                "predicted_per_token_ms" => {
+                    timings.predicted_per_token_ms = Some(self.parse_non_negative_finite_f64()?);
+                }
+                "predicted_per_second" => {
+                    timings.predicted_per_second = Some(self.parse_non_negative_finite_f64()?);
+                }
+                _ => self.skip_value(depth + 1)?,
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => return Err(JsonError::UnexpectedByte { offset: self.pos }),
+                None => return Err(JsonError::UnexpectedEof { offset: self.pos }),
+            }
+        }
+        Ok(Some(timings))
+    }
+
+    fn parse_non_negative_finite_f64(&mut self) -> Result<f64, JsonError> {
+        let start = self.pos;
+        let val = self.parse_number()?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(JsonError::InvalidNumber { offset: start });
+        }
+        Ok(val)
     }
 
     fn parse_llama_probs_array(

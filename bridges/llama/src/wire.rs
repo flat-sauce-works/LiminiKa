@@ -13,6 +13,7 @@
 //!   buffer with zeroes on [`Drop`] using `0-unsafe` safe Rust (`core::hint::black_box`).
 
 use core::fmt;
+use std::io::Write;
 
 use liminika_llm::confinement::{
     ConfinedText, PublicText, REDACTED_LABEL, scrub_string_capacity, scrub_vec_capacity,
@@ -20,7 +21,7 @@ use liminika_llm::confinement::{
 use liminika_llm::packer::PublicPackedContext;
 
 use crate::endpoint::LoopbackEndpoint;
-use crate::error::{BridgeError, JsonError};
+use crate::error::{BridgeError, HttpError, JsonError};
 
 /// Target inference HTTP dialect supported by `liminika-bridge-llama`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,6 +134,83 @@ impl PublicCompletionRequest {
             slot_id: self.slot_id,
         })
     }
+
+    /// Encodes the public JSON request body into a drop-scrubbed [`ConfinedWireBody`] for
+    /// authenticated public turns so outbound buffers are deterministically zeroed on drop.
+    pub fn encode_confined_wire_body(
+        &self,
+        force_disable_cache: bool,
+    ) -> Result<ConfinedWireBody, BridgeError> {
+        let bytes = self.encode_json_body(force_disable_cache)?;
+        Ok(ConfinedWireBody::from_vec(bytes, true))
+    }
+}
+
+/// Move-only, redacted, drop-scrubbed bearer authentication token for loopback `llama-server`
+/// instances configured with `--api-key`.
+///
+/// Security contract (`EA-04`):
+/// - Rejects empty strings and any byte outside visible ASCII (`0x21..=0x7E`), closing HTTP header
+///   and CRLF/NUL injection fail-closed while scrubbing rejected buffers before returning `Err`.
+/// - Intentionally omits `Clone`, `Deref`, `AsRef`, `PartialEq`, `Eq`, `Hash`, and raw `&str`
+///   getters so callers cannot log, copy, or declassify the token outside `encode_http_post_frame`.
+/// - [`core::fmt::Debug`] and [`core::fmt::Display`] always emit constant `"[REDACTED]"`.
+/// - [`Drop`] overwrites full heap capacity with zeroes via safe Rust (`scrub_string_capacity`).
+///
+/// ```compile_fail,E0277
+/// use liminika_bridge_llama::wire::ConfinedAuthToken;
+///
+/// fn assert_clone<T: Clone>() {}
+/// fn reject_clone() {
+///     assert_clone::<ConfinedAuthToken>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use liminika_bridge_llama::wire::ConfinedAuthToken;
+///
+/// fn log_token(_s: &str) {}
+/// fn reject_borrow(tok: ConfinedAuthToken) {
+///     log_token(&tok);
+/// }
+/// ```
+pub struct ConfinedAuthToken {
+    token: String,
+}
+
+impl ConfinedAuthToken {
+    /// Validates and seals a bearer authentication token.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Http`] with [`HttpError::HeaderInjection`] if the token is empty or
+    /// contains any byte outside visible ASCII `0x21..=0x7E` (rejecting `\r`, `\n`, `\0`, spaces,
+    /// control characters, and non-ASCII bytes).
+    pub fn new(raw: impl Into<String>) -> Result<Self, BridgeError> {
+        let mut token = raw.into();
+        if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+            scrub_string_capacity(&mut token);
+            return Err(BridgeError::Http(HttpError::HeaderInjection));
+        }
+        Ok(Self { token })
+    }
+}
+
+impl Drop for ConfinedAuthToken {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.token);
+    }
+}
+
+impl fmt::Debug for ConfinedAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
+}
+
+impl fmt::Display for ConfinedAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
 }
 
 /// Sealed JSON wire buffer for confined (`local_only` / `SECRET`) loopback requests.
@@ -183,6 +261,12 @@ impl ConfinedWireBody {
     #[inline]
     pub(crate) fn as_wire_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    #[inline]
+    pub(crate) fn write_all_to<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_all(&self.bytes)?;
+        writer.flush()
     }
 
     /// Returns `true` when encoding completed without a single heap buffer reallocation
@@ -613,6 +697,73 @@ pub(crate) fn push_json_escaped_str(out: &mut String, s: &str) {
     out.push('"');
     push_json_escaped_inner(out, s);
     out.push('"');
+}
+
+#[inline]
+fn has_wire_header_injection(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b == 0 || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7F)
+}
+
+/// Encodes a complete HTTP/1.1 `POST` request frame (mandatory `Connection: close` plus optional
+/// `Authorization: Bearer <token>`) directly into a zero-realloc, drop-scrubbed
+/// [`ConfinedWireBody`] without exposing raw token getters outside `wire.rs`.
+pub(crate) fn encode_http_post_frame(
+    endpoint: LoopbackEndpoint,
+    path: &str,
+    content_type: &str,
+    auth: Option<&ConfinedAuthToken>,
+    body: &[u8],
+) -> Result<ConfinedWireBody, BridgeError> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| b <= 0x20 || b >= 0x7F)
+        || has_wire_header_injection(content_type)
+    {
+        return Err(BridgeError::Http(HttpError::HeaderInjection));
+    }
+    let host = endpoint.host_header_value();
+    if has_wire_header_injection(&host) {
+        return Err(BridgeError::Http(HttpError::HeaderInjection));
+    }
+    let len_str = body.len().to_string();
+    let auth_bytes = auth.map(|tok| tok.token.as_bytes());
+    let auth_len = auth_bytes.map_or(0, |b| {
+        "Authorization: Bearer ".len() + b.len() + "\r\n".len()
+    });
+    let exact_len = "POST ".len()
+        + path.len()
+        + " HTTP/1.1\r\nHost: ".len()
+        + host.len()
+        + "\r\nContent-Type: ".len()
+        + content_type.len()
+        + "\r\nAccept: text/event-stream\r\n".len()
+        + auth_len
+        + "Content-Length: ".len()
+        + len_str.len()
+        + "\r\nConnection: close\r\n\r\n".len()
+        + body.len();
+
+    let mut buf = Vec::with_capacity(exact_len);
+    let initial_cap = buf.capacity();
+    buf.extend_from_slice(b"POST ");
+    buf.extend_from_slice(path.as_bytes());
+    buf.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    buf.extend_from_slice(host.as_bytes());
+    buf.extend_from_slice(b"\r\nContent-Type: ");
+    buf.extend_from_slice(content_type.as_bytes());
+    buf.extend_from_slice(b"\r\nAccept: text/event-stream\r\n");
+    if let Some(tok_bytes) = auth_bytes {
+        buf.extend_from_slice(b"Authorization: Bearer ");
+        buf.extend_from_slice(tok_bytes);
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"Content-Length: ");
+    buf.extend_from_slice(len_str.as_bytes());
+    buf.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    buf.extend_from_slice(body);
+    let zero_realloc = buf.capacity() == initial_cap && buf.len() == exact_len;
+    Ok(ConfinedWireBody::from_vec(buf, zero_realloc))
 }
 
 #[cfg(test)]

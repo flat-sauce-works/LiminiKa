@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "liminika-bridge-llama"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "liminika-core",
  "liminika-host",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "liminika-kernel",
  "liminika-liminal",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "liminika-host"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "liminika-core",
  "liminika-kernel",
@@ -33,18 +33,18 @@ dependencies = [
 
 [[package]]
 name = "liminika-kernel"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "liminika-liminal",
 ]
 
 [[package]]
 name = "liminika-liminal"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "liminika-llm"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "liminika-core",
  "liminika-kernel",
@@ -54,4 +54,4 @@ dependencies = [
 
 [[package]]
 name = "liminika-projection"
-version = "0.8.0"
+version = "0.9.0"

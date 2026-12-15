@@ -5,15 +5,15 @@
 //! `liminika-spec`, `liminika-host`, and `liminika-store`.
 //!
 //! Supported subcommands:
-//! - `check <file.lmnk> [--detach-local]`
+//! - `check <file.lmnk> [--detach-local] [--json]`
 //! - `pack <file.lmnk> --out <out.lmnkp> [--detach-local] [--hash blake3|sha256]`
-//!   `[--sign-key <key>] [--asset-root <dir>]`
+//!   `[--sign-key <key>] [--asset-root <dir>] [--json]`
 //! - `verify <file.lmnkp|file.lmnk> [--pubkey <pub>] [--simulate] [--steps N] [--json]`
-//! - `inspect <file.lmnk> [--mermaid] [--detach-local]`
-//! - `keygen --secret <secret.key> --public <public.pub>`
-//! - `init <out.lmnk> [--force]`
+//! - `inspect <file.lmnk> [--mermaid] [--detach-local] [--json]`
+//! - `keygen --secret <secret.key> --public <public.pub> [--force] [--json]`
+//! - `init <out.lmnk> [--force] [--json]`
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -24,14 +24,15 @@ use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, LMNKP_MAX_PACKAGE_BYTES, LmnkPackageError,
     LocalFileIoError, SigningKeyPair, SpecCompileError, VerifyingPublicKey,
     compile_spec_to_blueprint, default_host_bounds, default_host_residual, digest_to_hex,
-    pack_lmnk_to_lmnkp, same_existing_file_identity, validate_local_output_path, verify_lmnkp,
-    write_atomic_local_file, write_lmnkp_file_atomic,
+    ensure_local_output_creatable, pack_lmnk_to_lmnkp, same_existing_file_identity,
+    validate_local_output_path, verify_lmnkp, write_atomic_local_file, write_lmnkp_file_atomic,
 };
 
 use crate::blueprint::{DEFAULT_STARTER_ROOT_NAME, render_starter_blueprint};
 use crate::simulate::{
-    DEFAULT_SIMULATION_STEPS, MAX_SIMULATION_STEPS, format_simulation_report_json,
-    format_simulation_report_text, simulate_lmnk_source, simulate_lmnkp_bytes,
+    DEFAULT_SIMULATION_STEPS, MAX_SIMULATION_STEPS, escape_json, find_host_path_fragment,
+    format_simulation_report_json, format_simulation_report_text, simulate_lmnk_source,
+    simulate_lmnkp_bytes,
 };
 
 /// Upper byte bound enforced when reading a `.lmnk` source file from disk (`1 MiB`).
@@ -50,6 +51,8 @@ pub enum CliCommand {
         input: PathBuf,
         /// Strip `local_only` subtrees and `.lmnkl` bindings before auditing.
         detach_local: bool,
+        /// Emit canonical machine-readable JSON output with zero host paths.
+        json: bool,
     },
     /// Pack a `.lmnk` blueprint into a 64B-aligned Store-only `.lmnkp` package with three-stage
     /// validation and optional Ed25519 signing.
@@ -66,6 +69,8 @@ pub enum CliCommand {
         sign_key: Option<PathBuf>,
         /// Optional directory root for resolving relative `resource` paths (defaults to input dir).
         asset_root: Option<PathBuf>,
+        /// Emit canonical machine-readable JSON output with zero host paths.
+        json: bool,
     },
     /// Verify a `.lmnkp` package (or `.lmnk` blueprint with `--simulate`) fail-closed:
     /// 64B Store-ZIP framing, three-stage validation, SHA-256/BLAKE3 digest, optional strict
@@ -80,7 +85,7 @@ pub enum CliCommand {
         simulate: bool,
         /// Bounded simulation event budget (`1..=256`, default `16`).
         steps: usize,
-        /// Emit canonical machine-readable JSON output for simulation verification.
+        /// Emit canonical machine-readable JSON output with zero host paths.
         json: bool,
     },
     /// Inspect a `.lmnk` blueprint and emit either a write-only Mermaid graph (`--mermaid`) or a
@@ -92,6 +97,8 @@ pub enum CliCommand {
         mermaid: bool,
         /// Strip `local_only` subtrees before rendering.
         detach_local: bool,
+        /// Emit canonical machine-readable JSON output with zero host paths.
+        json: bool,
     },
     /// Generate a fresh CSPRNG Ed25519 signing seed and verifying public key pair.
     Keygen {
@@ -99,6 +106,10 @@ pub enum CliCommand {
         secret_out: PathBuf,
         /// Output path for the raw 32-byte verifying public key.
         public_out: PathBuf,
+        /// Overwrite existing regular key files (symlinks and reparse points are always rejected).
+        force: bool,
+        /// Emit canonical machine-readable JSON output with zero host paths or secret bytes.
+        json: bool,
     },
     /// Initialize a self-contained starter `.lmnk` blueprint on disk.
     Init {
@@ -106,6 +117,8 @@ pub enum CliCommand {
         output: PathBuf,
         /// Overwrite an existing `.lmnk` file if present.
         force: bool,
+        /// Emit canonical machine-readable JSON output with zero host paths.
+        json: bool,
     },
 }
 
@@ -126,6 +139,62 @@ pub enum CliError {
     SimulationFailed(String),
     /// Bounded filesystem or output-stream I/O error.
     Io(String),
+}
+
+impl CliError {
+    /// Returns the deterministic process exit code for this error:
+    /// - `1`: runtime, I/O, or specification parse error
+    /// - `2`: CLI argument or flag misuse
+    /// - `3`: policy, path-confinement, integrity, package-verification, or simulation violation
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => 2,
+            Self::Io(_) => 1,
+            Self::PathGuard(_) | Self::SimulationFailed(_) => 3,
+            Self::Compile(SpecCompileError::Spec(_)) => 1,
+            Self::Compile(_) => 3,
+            Self::Integrity(IntegrityError::Io(_) | IntegrityError::Rng(_)) => 1,
+            Self::Integrity(_) => 3,
+            Self::Package(LmnkPackageError::Io(_)) => 1,
+            Self::Package(LmnkPackageError::Compile(SpecCompileError::Spec(_))) => 1,
+            Self::Package(LmnkPackageError::Integrity(
+                IntegrityError::Io(_) | IntegrityError::Rng(_),
+            )) => 1,
+            Self::Package(_) => 3,
+        }
+    }
+
+    /// Returns a stable, host-path-free machine-readable error code identifier for `--json` output.
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::Usage(_) => "usage_error",
+            Self::PathGuard(_) => "path_guard_rejected",
+            Self::Compile(SpecCompileError::Spec(_)) => "spec_parse_error",
+            Self::Compile(_) => "policy_compile_rejected",
+            Self::Package(LmnkPackageError::LocalContamination(_)) => "package_local_contamination",
+            Self::Package(LmnkPackageError::EphemeralPersistenceDenied(_)) => {
+                "package_ephemeral_denied"
+            }
+            Self::Package(LmnkPackageError::Io(_)) => "package_io_error",
+            Self::Package(_) => "package_verification_failed",
+            Self::Integrity(IntegrityError::Io(_) | IntegrityError::Rng(_)) => "integrity_io_error",
+            Self::Integrity(_) => "integrity_verification_failed",
+            Self::SimulationFailed(_) => "simulation_failed",
+            Self::Io(_) => "io_error",
+        }
+    }
+}
+
+/// Formats any [`CliError`] as canonical host-path-free JSON for `--json` failure reporting.
+#[must_use]
+pub fn format_cli_error_json(err: &CliError) -> String {
+    format!(
+        "{{\n  \"ok\": false,\n  \"error_code\": \"{}\",\n  \"exit_code\": {}\n}}",
+        err.error_code(),
+        err.exit_code(),
+    )
 }
 
 impl fmt::Display for CliError {
@@ -200,9 +269,11 @@ where
 fn parse_check_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut detach_local = false;
+    let mut json = false;
     for arg in it.by_ref() {
         match arg.as_str() {
             "--detach-local" => detach_local = true,
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `check`")));
@@ -219,12 +290,13 @@ fn parse_check_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand,
     }
     let Some(input) = input else {
         return Err(CliError::Usage(
-            "liminika check <file.lmnk> [--detach-local]".to_string(),
+            "liminika check <file.lmnk> [--detach-local] [--json]".to_string(),
         ));
     };
     Ok(CliCommand::Check {
         input,
         detach_local,
+        json,
     })
 }
 
@@ -235,6 +307,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let mut hash = HashAlgorithm::default();
     let mut sign_key: Option<PathBuf> = None;
     let mut asset_root: Option<PathBuf> = None;
+    let mut json = false;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -263,6 +336,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
                 })?;
                 asset_root = Some(PathBuf::from(val));
             }
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `pack`")));
@@ -282,7 +356,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
     let (Some(input), Some(output)) = (input, output) else {
         return Err(CliError::Usage(
             "liminika pack <file.lmnk> --out <out.lmnkp> [--detach-local] \
-             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>]"
+             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>] [--json]"
                 .to_string(),
         ));
     };
@@ -293,6 +367,7 @@ fn parse_pack_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
         hash,
         sign_key,
         asset_root,
+        json,
     })
 }
 
@@ -353,9 +428,9 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 .to_string(),
         ));
     };
-    if (steps_explicit || json) && !simulate {
+    if steps_explicit && !simulate {
         return Err(CliError::Usage(
-            "`--steps` and `--json` require `--simulate` on `verify`".to_string(),
+            "`--steps` requires `--simulate` on `verify`".to_string(),
         ));
     }
     Ok(CliCommand::Verify {
@@ -370,10 +445,12 @@ fn parse_verify_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
 fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut output: Option<PathBuf> = None;
     let mut force = false;
+    let mut json = false;
 
     for arg in it.by_ref() {
         match arg.as_str() {
             "--force" => force = true,
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `init`")));
@@ -391,21 +468,27 @@ fn parse_init_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, 
 
     let Some(output) = output else {
         return Err(CliError::Usage(
-            "liminika init <out.lmnk> [--force]".to_string(),
+            "liminika init <out.lmnk> [--force] [--json]".to_string(),
         ));
     };
-    Ok(CliCommand::Init { output, force })
+    Ok(CliCommand::Init {
+        output,
+        force,
+        json,
+    })
 }
 
 fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut mermaid = false;
     let mut detach_local = false;
+    let mut json = false;
 
     for arg in it.by_ref() {
         match arg.as_str() {
             "--mermaid" => mermaid = true,
             "--detach-local" => detach_local = true,
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `inspect`")));
@@ -423,19 +506,22 @@ fn parse_inspect_args(it: &mut impl Iterator<Item = String>) -> Result<CliComman
 
     let Some(input) = input else {
         return Err(CliError::Usage(
-            "liminika inspect <file.lmnk> [--mermaid] [--detach-local]".to_string(),
+            "liminika inspect <file.lmnk> [--mermaid] [--detach-local] [--json]".to_string(),
         ));
     };
     Ok(CliCommand::Inspect {
         input,
         mermaid,
         detach_local,
+        json,
     })
 }
 
 fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand, CliError> {
     let mut secret_out: Option<PathBuf> = None;
     let mut public_out: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = false;
     let mut positional: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = it.next() {
@@ -452,6 +538,8 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
                 })?;
                 public_out = Some(PathBuf::from(val));
             }
+            "--force" => force = true,
+            "--json" => json = true,
             "-h" | "--help" => return Ok(CliCommand::Help),
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unknown flag '{s}' for `keygen`")));
@@ -465,13 +553,15 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
         public_out = Some(positional[1].clone());
     } else if !positional.is_empty() {
         return Err(CliError::Usage(
-            "liminika keygen --secret <secret.key> --public <public.pub>".to_string(),
+            "liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]"
+                .to_string(),
         ));
     }
 
     let (Some(secret_out), Some(public_out)) = (secret_out, public_out) else {
         return Err(CliError::Usage(
-            "liminika keygen --secret <secret.key> --public <public.pub>".to_string(),
+            "liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]"
+                .to_string(),
         ));
     };
     if secret_out == public_out {
@@ -482,6 +572,8 @@ fn parse_keygen_args(it: &mut impl Iterator<Item = String>) -> Result<CliCommand
     Ok(CliCommand::Keygen {
         secret_out,
         public_out,
+        force,
+        json,
     })
 }
 
@@ -522,7 +614,8 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
         CliCommand::Check {
             input,
             detach_local,
-        } => cmd_check(input, *detach_local, out),
+            json,
+        } => cmd_check(input, *detach_local, *json, out),
         CliCommand::Pack {
             input,
             output,
@@ -530,13 +623,17 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             hash,
             sign_key,
             asset_root,
+            json,
         } => cmd_pack(
-            input,
-            output,
-            *detach_local,
-            *hash,
-            sign_key.as_deref(),
-            asset_root.as_deref(),
+            &PackArgs {
+                input,
+                output,
+                detach_local: *detach_local,
+                hash: *hash,
+                sign_key_path: sign_key.as_deref(),
+                asset_root_override: asset_root.as_deref(),
+                json: *json,
+            },
             out,
         ),
         CliCommand::Verify {
@@ -550,12 +647,19 @@ pub fn execute_command<W: Write>(cmd: &CliCommand, out: &mut W) -> Result<(), Cl
             input,
             mermaid,
             detach_local,
-        } => cmd_inspect(input, *mermaid, *detach_local, out),
+            json,
+        } => cmd_inspect(input, *mermaid, *detach_local, *json, out),
         CliCommand::Keygen {
             secret_out,
             public_out,
-        } => cmd_keygen(secret_out, public_out, out),
-        CliCommand::Init { output, force } => cmd_init(output, *force, out),
+            force,
+            json,
+        } => cmd_keygen(secret_out, public_out, *force, *json, out),
+        CliCommand::Init {
+            output,
+            force,
+            json,
+        } => cmd_init(output, *force, *json, out),
     }
 }
 
@@ -566,14 +670,14 @@ fn write_usage<W: Write>(out: &mut W) -> Result<(), CliError> {
             "LiminiKa CLI v{}\n\
              \n\
              Usage:\n\
-               liminika check <file.{EXT_BLUEPRINT}> [--detach-local]\n\
-               liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] [--hash blake3|sha256] \
-             [--sign-key <key>] [--asset-root <dir>]\n\
+               liminika check <file.{EXT_BLUEPRINT}> [--detach-local] [--json]\n\
+               liminika pack <file.{EXT_BLUEPRINT}> --out <out.{EXT_PACKAGE}> [--detach-local] \
+             [--hash blake3|sha256] [--sign-key <key>] [--asset-root <dir>] [--json]\n\
                liminika verify <file.{EXT_PACKAGE}|file.{EXT_BLUEPRINT}> [--pubkey <pub>] \
              [--simulate] [--steps N] [--json]\n\
-               liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local]\n\
-               liminika keygen --secret <secret.key> --public <public.pub>\n\
-               liminika init <out.{EXT_BLUEPRINT}> [--force]\n\
+               liminika inspect <file.{EXT_BLUEPRINT}> [--mermaid] [--detach-local] [--json]\n\
+               liminika keygen --secret <secret.key> --public <public.pub> [--force] [--json]\n\
+               liminika init <out.{EXT_BLUEPRINT}> [--force] [--json]\n\
                liminika --version | --help",
             env!("CARGO_PKG_VERSION")
         ),
@@ -619,15 +723,34 @@ fn read_lmnkp_bounded(path: &Path) -> Result<Vec<u8>, CliError> {
     Ok(buf)
 }
 
-fn blueprint_rel_label(path: &Path) -> String {
-    path.file_name()
+fn sanitized_logical_name(path: &Path, fallback: &str) -> String {
+    let candidate = path
+        .file_name()
         .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("source.lmnk")
-        .to_string()
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains('/')
+                && !s.contains('\\')
+                && !s.contains(':')
+                && !s.chars().any(char::is_control)
+                && find_host_path_fragment(s).is_none()
+        })
+        .unwrap_or(fallback);
+    candidate.to_string()
 }
 
-fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<(), CliError> {
+fn blueprint_rel_label(path: &Path) -> String {
+    sanitized_logical_name(path, "source.lmnk")
+}
+
+fn cmd_check<W: Write>(
+    input: &Path,
+    detach_local: bool,
+    json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
     let raw = read_lmnk_bounded(input)?;
     let parsed = parse_and_validate_lmnk(&raw).map_err(SpecCompileError::from)?;
     let doc = if detach_local {
@@ -648,6 +771,22 @@ fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<
         .count();
     let portable_count = atlas.len().saturating_sub(local_count);
 
+    if json {
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"check\",\n  \"target\": \"{}\",\n  \
+             \"spaces\": {},\n  \"portable\": {},\n  \"local\": {},\n  \"resources\": {},\n  \
+             \"public_base_crc32\": \"0x{:08x}\",\n  \"map_crc32\": \"0x{:08x}\"\n}}",
+            escape_json(&rel),
+            atlas.len(),
+            portable_count,
+            local_count,
+            doc.resources.len(),
+            atlas.public_base_crc32(),
+            atlas.map_crc32(TelemetryScope::LocalInclusive),
+        );
+        return write_line(out, &payload);
+    }
+
     write_line(
         out,
         &format!(
@@ -664,26 +803,29 @@ fn cmd_check<W: Write>(input: &Path, detach_local: bool, out: &mut W) -> Result<
     )
 }
 
-fn cmd_pack<W: Write>(
-    input: &Path,
-    output: &Path,
+struct PackArgs<'a> {
+    input: &'a Path,
+    output: &'a Path,
     detach_local: bool,
     hash: HashAlgorithm,
-    sign_key_path: Option<&Path>,
-    asset_root_override: Option<&Path>,
-    out: &mut W,
-) -> Result<(), CliError> {
-    let raw = read_lmnk_bounded(input)?;
-    validate_local_output_path(output)?;
+    sign_key_path: Option<&'a Path>,
+    asset_root_override: Option<&'a Path>,
+    json: bool,
+}
 
-    let signing_key = match sign_key_path {
+fn cmd_pack<W: Write>(args: &PackArgs<'_>, out: &mut W) -> Result<(), CliError> {
+    let raw = read_lmnk_bounded(args.input)?;
+    validate_local_output_path(args.output)?;
+
+    let signing_key = match args.sign_key_path {
         Some(kp_path) => Some(SigningKeyPair::load_raw_file(kp_path)?),
         None => None,
     };
 
-    let inferred_root: Option<&Path> = match asset_root_override {
+    let inferred_root: Option<&Path> = match args.asset_root_override {
         Some(dir) => Some(dir),
-        None => input
+        None => args
+            .input
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .or(Some(Path::new("."))),
@@ -692,22 +834,39 @@ fn cmd_pack<W: Write>(
     let pkg_bytes = pack_lmnk_to_lmnkp(
         &raw,
         inferred_root,
-        detach_local,
-        hash,
+        args.detach_local,
+        args.hash,
         signing_key.as_ref(),
     )?;
-    write_lmnkp_file_atomic(output, &pkg_bytes)?;
+    write_lmnkp_file_atomic(args.output, &pkg_bytes)?;
+
+    if args.json {
+        let in_name = blueprint_rel_label(args.input);
+        let out_name = sanitized_logical_name(args.output, "package.lmnkp");
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"pack\",\n  \"input\": \"{}\",\n  \
+             \"output\": \"{}\",\n  \"bytes\": {},\n  \"hash\": \"{}\",\n  \
+             \"signed\": {},\n  \"detach_local\": {}\n}}",
+            escape_json(&in_name),
+            escape_json(&out_name),
+            pkg_bytes.len(),
+            args.hash,
+            signing_key.is_some(),
+            args.detach_local,
+        );
+        return write_line(out, &payload);
+    }
 
     write_line(
         out,
         &format!(
             "PACKED {} -> {} bytes={} hash={} signed={} detach_local={}",
-            input.display(),
-            output.display(),
+            args.input.display(),
+            args.output.display(),
             pkg_bytes.len(),
-            hash,
+            args.hash,
             signing_key.is_some(),
-            detach_local,
+            args.detach_local,
         ),
     )
 }
@@ -734,10 +893,10 @@ fn cmd_verify<W: Write>(
         let raw = read_lmnk_bounded(input)?;
         let rel = blueprint_rel_label(input);
         let report = simulate_lmnk_source(&raw, &rel, steps)?;
-        let target_label = input.display().to_string();
         let rendered = if json {
-            format_simulation_report_json(&target_label, &report)
+            format_simulation_report_json(&rel, &report)
         } else {
+            let target_label = input.display().to_string();
             format_simulation_report_text(&target_label, &report)
         };
         write_line(out, &rendered)?;
@@ -761,10 +920,11 @@ fn cmd_verify<W: Write>(
 
     if simulate {
         let (verified, report) = simulate_lmnkp_bytes(&bytes, &policy, steps)?;
-        let target_label = input.display().to_string();
         if json {
-            write_line(out, &format_simulation_report_json(&target_label, &report))?;
+            let safe_target = sanitized_logical_name(input, "package.lmnkp");
+            write_line(out, &format_simulation_report_json(&safe_target, &report))?;
         } else {
+            let target_label = input.display().to_string();
             let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
             write_line(
                 out,
@@ -796,6 +956,23 @@ fn cmd_verify<W: Write>(
     let (_bp, atlas) = verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     let digest_hex = digest_to_hex(&verified.integrity.computed_hash);
 
+    if json {
+        let safe_target = sanitized_logical_name(input, "package.lmnkp");
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"verify\",\n  \"target\": \"{}\",\n  \
+             \"trust\": \"{}\",\n  \"hash\": \"{}\",\n  \"digest\": \"{}\",\n  \
+             \"spaces\": {},\n  \"resources\": {},\n  \"public_base_crc32\": \"0x{:08x}\"\n}}",
+            escape_json(&safe_target),
+            verified.integrity.trust_level,
+            verified.integrity.algorithm,
+            digest_hex,
+            atlas.len(),
+            verified.document.resources.len(),
+            atlas.public_base_crc32(),
+        );
+        return write_line(out, &payload);
+    }
+
     write_line(
         out,
         &format!(
@@ -816,6 +993,7 @@ fn cmd_inspect<W: Write>(
     input: &Path,
     mermaid: bool,
     detach_local: bool,
+    json: bool,
     out: &mut W,
 ) -> Result<(), CliError> {
     let raw = read_lmnk_bounded(input)?;
@@ -828,6 +1006,59 @@ fn cmd_inspect<W: Write>(
     let rel = blueprint_rel_label(input);
     let bp = compile_spec_to_blueprint(&doc, &rel, default_host_bounds(), default_host_residual())?;
     let atlas = TopologyAtlas::from_blueprint(&bp).map_err(SpecCompileError::from)?;
+
+    if json {
+        let mut payload = String::with_capacity(512);
+        let _ = writeln!(payload, "{{");
+        let _ = writeln!(payload, "  \"ok\": true,");
+        let _ = writeln!(payload, "  \"command\": \"inspect\",");
+        let _ = writeln!(payload, "  \"target\": \"{}\",", escape_json(&rel));
+        let _ = writeln!(payload, "  \"spaces_count\": {},", atlas.len());
+        let _ = writeln!(
+            payload,
+            "  \"public_base_crc32\": \"0x{:08x}\",",
+            atlas.public_base_crc32()
+        );
+        let _ = writeln!(
+            payload,
+            "  \"map_crc32\": \"0x{:08x}\",",
+            atlas.map_crc32(TelemetryScope::LocalInclusive)
+        );
+        if mermaid {
+            let diagram = atlas.render_mermaid(None, TelemetryScope::LocalInclusive);
+            let _ = writeln!(payload, "  \"mermaid\": \"{}\",", escape_json(&diagram));
+        }
+        payload.push_str("  \"spaces\": [");
+        if !atlas.is_empty() {
+            payload.push('\n');
+            for idx in 0..atlas.len() {
+                let id = liminika_host::SpaceId(idx as u32);
+                if let Some(node) = atlas.node(id) {
+                    let name = atlas.name(id).unwrap_or("space");
+                    let scope = if node.is_local_only {
+                        "LocalOnly"
+                    } else {
+                        "Portable"
+                    };
+                    let comma = if idx + 1 < atlas.len() { "," } else { "" };
+                    let _ = writeln!(
+                        payload,
+                        "    {{\"id\": {}, \"name\": \"{}\", \"scope\": \"{scope}\", \
+                         \"tags\": \"0x{:02x}\", \"topology_crc32\": \"0x{:08x}\"}}{comma}",
+                        id.0,
+                        escape_json(name),
+                        node.transitive_tags.raw(),
+                        node.topology_crc32,
+                    );
+                }
+            }
+            payload.push_str("  ]\n");
+        } else {
+            payload.push_str("]\n");
+        }
+        payload.push('}');
+        return write_line(out, &payload);
+    }
 
     if mermaid {
         let diagram = atlas.render_mermaid(None, TelemetryScope::LocalInclusive);
@@ -996,15 +1227,52 @@ fn ensure_distinct_output_paths(secret_out: &Path, public_out: &Path) -> Result<
     Ok(())
 }
 
-fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Result<(), CliError> {
+fn map_local_file_io_err(path: &Path, err: LocalFileIoError) -> CliError {
+    match err {
+        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
+        LocalFileIoError::AlreadyExists => CliError::Io(format!(
+            "refusing to overwrite existing '{}' (pass `--force` to replace)",
+            path.display()
+        )),
+        LocalFileIoError::LimitExceeded | LocalFileIoError::Io { .. } => {
+            CliError::Io(format!("cannot write '{}': {err}", path.display()))
+        }
+    }
+}
+
+fn cmd_keygen<W: Write>(
+    secret_out: &Path,
+    public_out: &Path,
+    force: bool,
+    json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
     validate_local_output_path(secret_out)?;
     validate_local_output_path(public_out)?;
     ensure_distinct_output_paths(secret_out, public_out)?;
+    ensure_local_output_creatable(secret_out, force)
+        .map_err(|e| map_local_file_io_err(secret_out, e))?;
+    ensure_local_output_creatable(public_out, force)
+        .map_err(|e| map_local_file_io_err(public_out, e))?;
+
     let kp = SigningKeyPair::generate()?;
-    kp.save_raw_file(secret_out)?;
+    kp.save_raw_file_checked(secret_out, force)?;
     let pk = kp.verifying_key();
-    pk.save_raw_file(public_out)?;
+    pk.save_raw_file_checked(public_out, force)?;
     let pub_hex = digest_to_hex(pk.as_bytes());
+    if json {
+        let sec_name = sanitized_logical_name(secret_out, "secret.key");
+        let pub_name = sanitized_logical_name(public_out, "public.pub");
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"keygen\",\n  \"secret_name\": \"{}\",\n  \
+             \"public_name\": \"{}\",\n  \"pubkey_hex\": \"{}\",\n  \"overwritten\": {}\n}}",
+            escape_json(&sec_name),
+            escape_json(&pub_name),
+            pub_hex,
+            force,
+        );
+        return write_line(out, &payload);
+    }
     write_line(
         out,
         &format!(
@@ -1016,7 +1284,7 @@ fn cmd_keygen<W: Write>(secret_out: &Path, public_out: &Path, out: &mut W) -> Re
     )
 }
 
-fn cmd_init<W: Write>(output: &Path, force: bool, out: &mut W) -> Result<(), CliError> {
+fn cmd_init<W: Write>(output: &Path, force: bool, json: bool, out: &mut W) -> Result<(), CliError> {
     validate_local_output_path(output)?;
     let has_lmnk_ext = output
         .extension()
@@ -1035,16 +1303,20 @@ fn cmd_init<W: Write>(output: &Path, force: bool, out: &mut W) -> Result<(), Cli
     let content = render_starter_blueprint(&label, stem);
     let parsed = parse_and_validate_lmnk(&content).map_err(SpecCompileError::from)?;
 
-    write_atomic_local_file(output, content.as_bytes(), force).map_err(|e| match e {
-        LocalFileIoError::PathGuard(pg) => CliError::PathGuard(pg),
-        LocalFileIoError::AlreadyExists => CliError::Io(format!(
-            "refusing to overwrite existing '{}' (pass `--force` to replace)",
-            output.display()
-        )),
-        LocalFileIoError::LimitExceeded | LocalFileIoError::Io { .. } => {
-            CliError::Io(format!("cannot write '{}': {e}", output.display()))
-        }
-    })?;
+    write_atomic_local_file(output, content.as_bytes(), force)
+        .map_err(|e| map_local_file_io_err(output, e))?;
+
+    if json {
+        let payload = format!(
+            "{{\n  \"ok\": true,\n  \"command\": \"init\",\n  \"target\": \"{}\",\n  \
+             \"bytes\": {},\n  \"spaces\": {},\n  \"overwritten\": {}\n}}",
+            escape_json(&label),
+            content.len(),
+            parsed.spaces.len(),
+            force,
+        );
+        return write_line(out, &payload);
+    }
 
     write_line(
         out,
@@ -1070,6 +1342,15 @@ mod tests {
             CliCommand::Check {
                 input: PathBuf::from("a.lmnk"),
                 detach_local: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["check", "a.lmnk", "--json"]).unwrap(),
+            CliCommand::Check {
+                input: PathBuf::from("a.lmnk"),
+                detach_local: false,
+                json: true,
             }
         );
         assert_eq!(
@@ -1081,6 +1362,7 @@ mod tests {
                 hash: HashAlgorithm::Blake3,
                 sign_key: None,
                 asset_root: None,
+                json: false,
             }
         );
         assert_eq!(
@@ -1094,6 +1376,7 @@ mod tests {
                 "sha256",
                 "--sign-key",
                 "k.key",
+                "--json",
             ])
             .unwrap(),
             CliCommand::Pack {
@@ -1103,16 +1386,17 @@ mod tests {
                 hash: HashAlgorithm::Sha256,
                 sign_key: Some(PathBuf::from("k.key")),
                 asset_root: None,
+                json: true,
             }
         );
         assert_eq!(
-            parse_cli_args(["verify", "a.lmnkp", "--pubkey", "k.pub"]).unwrap(),
+            parse_cli_args(["verify", "a.lmnkp", "--pubkey", "k.pub", "--json"]).unwrap(),
             CliCommand::Verify {
                 input: PathBuf::from("a.lmnkp"),
                 pubkey: Some(PathBuf::from("k.pub")),
                 simulate: false,
                 steps: DEFAULT_SIMULATION_STEPS,
-                json: false,
+                json: true,
             }
         );
         assert_eq!(
@@ -1126,27 +1410,34 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_cli_args(["init", "starter.lmnk", "--force"]).unwrap(),
+            parse_cli_args(["init", "starter.lmnk", "--force", "--json"]).unwrap(),
             CliCommand::Init {
                 output: PathBuf::from("starter.lmnk"),
                 force: true,
+                json: true,
             }
         );
-        assert!(parse_cli_args(["verify", "a.lmnkp", "--json"]).is_err());
+        assert!(parse_cli_args(["verify", "a.lmnkp", "--steps", "16"]).is_err());
         assert!(parse_cli_args(["verify", "a.lmnk", "--simulate", "--steps", "0"]).is_err());
         assert_eq!(
-            parse_cli_args(["inspect", "a.lmnk", "--mermaid"]).unwrap(),
+            parse_cli_args(["inspect", "a.lmnk", "--mermaid", "--json"]).unwrap(),
             CliCommand::Inspect {
                 input: PathBuf::from("a.lmnk"),
                 mermaid: true,
                 detach_local: false,
+                json: true,
             }
         );
         assert_eq!(
-            parse_cli_args(["keygen", "--secret", "s.key", "--public", "p.pub"]).unwrap(),
+            parse_cli_args([
+                "keygen", "--secret", "s.key", "--public", "p.pub", "--force", "--json",
+            ])
+            .unwrap(),
             CliCommand::Keygen {
                 secret_out: PathBuf::from("s.key"),
                 public_out: PathBuf::from("p.pub"),
+                force: true,
+                json: true,
             }
         );
 
@@ -1171,6 +1462,7 @@ mod tests {
                 &CliCommand::Check {
                     input: PathBuf::from(""),
                     detach_local: false,
+                    json: false,
                 },
                 &mut out,
             ),
@@ -1179,6 +1471,7 @@ mod tests {
 
         let tmp =
             std::env::temp_dir().join(format!("liminika_cli_err_matrix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
         let _ = fs::create_dir_all(&tmp);
 
         let missing_lmnk = tmp.join("missing_file.lmnk");
@@ -1187,6 +1480,7 @@ mod tests {
                 &CliCommand::Check {
                     input: missing_lmnk,
                     detach_local: false,
+                    json: false,
                 },
                 &mut out,
             ),
@@ -1200,6 +1494,7 @@ mod tests {
                 &CliCommand::Check {
                     input: bad_lmnk,
                     detach_local: false,
+                    json: false,
                 },
                 &mut out,
             ),
@@ -1235,6 +1530,7 @@ mod tests {
                 hash: HashAlgorithm::Blake3,
                 sign_key: None,
                 asset_root: None,
+                json: false,
             },
             &mut out,
         )

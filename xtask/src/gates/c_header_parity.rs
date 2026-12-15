@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::scanner::{strip_comments_preserve_lines, strip_literals_preserve_lines};
+use crate::scanner::{
+    read_workspace_version, strip_comments_preserve_lines, strip_literals_preserve_lines,
+};
 
 /// Rust constant source files forming the wire-constant SSOT chain.
 const RUST_WIRE_CONST_FILES: &[&str] = &[
@@ -554,7 +556,64 @@ pub fn audit_c_header_against_rust_consts(
     violations
 }
 
-/// Runs the mechanical Rust <-> `ffi/include/liminika/lmnk_types.h` constant parity check.
+/// Parses `project(LiminiKa VERSION <X.Y.Z> ...)` from `ffi/CMakeLists.txt`.
+pub fn parse_cmake_project_version(cmake_text: &str) -> Option<String> {
+    for raw_line in cmake_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let Some(rest) = line.strip_prefix("project(") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.trim_end_matches(')').split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "VERSION" {
+                return Some(pair[1].trim_end_matches(')').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Mirrors `.github/workflows/ci.yml`'s `Cargo.toml == ffi/CMakeLists.txt == lmnk_types.h`
+/// version parity and `lmnk_abi.h` include invariant.
+pub fn audit_workspace_cmake_c_version_parity(
+    workspace_ver: &str,
+    cmake_text: &str,
+    header_text: &str,
+    abi_header_text: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    match parse_cmake_project_version(cmake_text) {
+        Some(cmake_ver) if cmake_ver == workspace_ver => {}
+        Some(cmake_ver) => violations.push(format!(
+            "Version parity gate: `ffi/CMakeLists.txt` project VERSION (\"{cmake_ver}\") \
+             disagrees with root Cargo.toml workspace version (\"{workspace_ver}\")"
+        )),
+        None => violations.push(
+            "Version parity gate: missing `project(LiminiKa VERSION ...)` in `ffi/CMakeLists.txt`"
+                .to_string(),
+        ),
+    }
+    match parse_c_abi_version_string(header_text) {
+        Some(c_ver) if c_ver == workspace_ver => {}
+        Some(c_ver) => violations.push(format!(
+            "Version parity gate: `{C_TYPES_HEADER_REL_PATH}` `LMNK_ABI_VERSION_STRING` \
+             (\"{c_ver}\") disagrees with root Cargo.toml workspace version (\"{workspace_ver}\")"
+        )),
+        None => violations.push(format!(
+            "Version parity gate: missing `LMNK_ABI_VERSION_STRING` in `{C_TYPES_HEADER_REL_PATH}`"
+        )),
+    }
+    if !abi_header_text.contains("#include \"lmnk_types.h\"") {
+        violations.push(
+            "Version parity gate: `ffi/include/liminika/lmnk_abi.h` must `#include \"lmnk_types.h\"`"
+                .to_string(),
+        );
+    }
+    violations
+}
+
+/// Runs the mechanical Rust <-> `ffi/include/liminika/lmnk_types.h` constant parity check and
+/// workspace <-> CMake <-> C-header version parity mirror.
 pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
     let mut owned_sources = Vec::with_capacity(RUST_WIRE_CONST_FILES.len());
     for &rel in RUST_WIRE_CONST_FILES {
@@ -601,6 +660,36 @@ pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
             )),
         }
     }
+
+    // Mirror `.github/workflows/ci.yml` workspace Cargo.toml == ffi/CMakeLists.txt == lmnk_types.h
+    // version string parity and `lmnk_abi.h` include invariant.
+    let workspace_ver = read_workspace_version(repo_root);
+    let cmake_text = match fs::read_to_string(repo_root.join("ffi/CMakeLists.txt")) {
+        Ok(s) => s,
+        Err(e) => {
+            violations.push(format!(
+                "Version parity gate: failed to read `ffi/CMakeLists.txt`: {e}"
+            ));
+            return violations;
+        }
+    };
+    let abi_header_text =
+        match fs::read_to_string(repo_root.join("ffi/include/liminika/lmnk_abi.h")) {
+            Ok(s) => s,
+            Err(e) => {
+                violations.push(format!(
+                    "Version parity gate: failed to read `ffi/include/liminika/lmnk_abi.h`: {e}"
+                ));
+                return violations;
+            }
+        };
+    violations.extend(audit_workspace_cmake_c_version_parity(
+        &workspace_ver,
+        &cmake_text,
+        &header_text,
+        &abi_header_text,
+    ));
+
     violations
 }
 
@@ -653,6 +742,31 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("LMNK_ABI_VERSION_STRING") && v.contains("0.8.0")),
             "expected drift violation on LMNK_ABI_VERSION_STRING, got: {ver_hits:?}"
+        );
+
+        // Positive control 3: workspace <-> CMake <-> C-header version parity mirror catches drift.
+        let cmake = fs::read_to_string(root.join("ffi/CMakeLists.txt")).expect("read cmake");
+        let abi_h =
+            fs::read_to_string(root.join("ffi/include/liminika/lmnk_abi.h")).expect("read abi h");
+        let ws_ver = read_workspace_version(root);
+        assert!(
+            audit_workspace_cmake_c_version_parity(&ws_ver, &cmake, &header, &abi_h).is_empty()
+        );
+        let drifted_cmake = cmake.replace("VERSION 0.9.0", "VERSION 0.8.0");
+        let cmake_hits =
+            audit_workspace_cmake_c_version_parity(&ws_ver, &drifted_cmake, &header, &abi_h);
+        assert!(
+            cmake_hits
+                .iter()
+                .any(|v| v.contains("ffi/CMakeLists.txt") && v.contains("0.8.0")),
+            "expected CMake version drift catch, got: {cmake_hits:?}"
+        );
+        let drifted_abi = abi_h.replace("#include \"lmnk_types.h\"", "");
+        let abi_hits =
+            audit_workspace_cmake_c_version_parity(&ws_ver, &cmake, &header, &drifted_abi);
+        assert!(
+            abi_hits.iter().any(|v| v.contains("lmnk_abi.h")),
+            "expected missing lmnk_types.h include catch, got: {abi_hits:?}"
         );
     }
 }

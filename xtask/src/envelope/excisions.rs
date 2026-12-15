@@ -1091,8 +1091,8 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
     ExcisionRecord {
         id: "EXC-32",
         locus: "Host / Store / LLM / Bridges / Unscoped APIs, v2 .lmnkl decoders, SidecarTurnResult & calm_bypass",
-        offset_or_scope: "crates/{host,store}, adapters/llm, bridges/llama (Two-Zone Confinement & M3b Closure)",
-        excised_in: "v0.9.0-dev (Full-Stack 2-Zone Secret Confinement & Envelope Axiom M3b)",
+        offset_or_scope: "crates/{host,store}, adapters/llm, bridges/llama (Two-Zone Confinement & EA-04 Closure)",
+        excised_in: "v0.9.0-dev (Full-Stack 2-Zone Secret Confinement & Envelope Axiom EA-04)",
         disposition: ExcisionDisposition::Deleted,
         path_tombstones: &[],
         ident_tombstones: &[
@@ -1131,7 +1131,7 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
             "public/confined turn results, and legacy calm_bypass naming so all visibility and ",
             "two-zone confinement boundaries are structurally unbypassable."
         ),
-        guarding_anchor: "xtask:excisions + xtask:envelope_axioms (M3b)",
+        guarding_anchor: "xtask:excisions + xtask:envelope_axioms (EA-04)",
         reconstruction_trigger: "None; scoped APIs and two-zone topologies are canonical for v0.9/v1.0.",
     },
 ];

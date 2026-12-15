@@ -5,7 +5,9 @@ Consult generated SSOT maps instead of hardcoding counts:
 [`ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md) |
 [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) |
 [`EXCISION_MAP.md`](./docs/architecture/EXCISION_MAP.md) |
-[`docs/specs/`](./docs/specs/README.md) |
+[`c_abi_spec.md`](./docs/specs/c_abi_spec.md) |
+[`container_spec.md`](./docs/specs/container_spec.md) |
+[`lmnk_spec.md`](./docs/specs/lmnk_spec.md) |
 [`docs/guides/testing.md`](./docs/guides/testing.md).
 
 ## 1. Repository Map (Three-Role Topology Governed by `Envelope`)
@@ -27,9 +29,9 @@ Crate specs, allowlists, and `Envelope Axioms` live in [`xtask/src/envelope/`](.
 ### Adapters, Bridges, Envelope & Support Surfaces
 
 - `adapters/projection`: `std`, `0 unsafe`/deps/`fs`/`net`, WASM — PCA, `NullCalibrationEnvelope`, SimHash, Procrustes, Gram alignment.
-- `adapters/llm`: `std`, `0 unsafe`/`net`/direct ext (`slot_cache.rs` sole `std::fs`), `default = ["runtime"]` — `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`.
-- `bridges/llama` (isolated): `std`, `0 unsafe`, `0` ext deps (`transport.rs` sole `std::net`, `0 std::fs`) — HTTP/1.1+SSE+JSON, `StreamArbiter`, KV taint latch.
-- `xtask/` (`Envelope`): `std`, `0 unsafe`/`ext`/`0` ws deps — [`envelope/`](./xtask/src/envelope/mod.rs) ([`axioms.rs`](./xtask/src/envelope/axioms.rs)), cached [`RustIr`](./xtask/src/scanner/rust_ir.rs) in `RepoTree`, `gates/`, `render/`.
+- `adapters/llm`: `std`, `0 unsafe`/`net`/`fs`/direct ext, `default = ["runtime"]` — `PagedLlmRuntime`, `EventSink`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`.
+- `bridges/llama` (isolated): `std`, `0 unsafe`, `0` ext deps (`transport.rs` sole `std::net`, `0 std::fs`) — HTTP/1.1+SSE+JSON, `ConfinedAuthToken`, `StreamArbiter`, KV taint latch.
+- `xtask/` (`Envelope`): `std`, `0 unsafe`/`ext`/`0` ws deps — [`envelope/`](./xtask/src/envelope/mod.rs) (`EA-01..EA-05` in [`axioms.rs`](./xtask/src/envelope/axioms.rs)), cached [`RustIr`](./xtask/src/scanner/rust_ir.rs) in `RepoTree`, `gates/`, `render/`.
 - `ffi/`: C11/C++20 + CTest. `eval/candle_eval/`: isolated GPU lab. `examples/spec/`: `.lmnk`. `fuzz/`: libFuzzer targets (never track `fuzz/Cargo.lock`).
 
 ## 2. Permanent Principles & Hard Invariants (Enforced by `xtask` & CI)

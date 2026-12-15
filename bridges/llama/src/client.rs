@@ -28,7 +28,10 @@ use crate::host_bridge::latency_sample_to_axis_reading;
 use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
 use crate::json_stream::TokenEvent;
 use crate::stream_arbiter::{ArbiterAction, StreamArbiter};
-use crate::wire::{InferenceDialect, LoopbackConfinedRequest, PublicCompletionRequest};
+use crate::wire::{
+    ConfinedAuthToken, ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest,
+    PublicCompletionRequest,
+};
 
 /// Hard ceiling on transient HTTP `429` / `503` retries per turn.
 pub const MAX_TRANSIENT_RETRIES: u8 = 2;
@@ -54,6 +57,22 @@ pub struct TransportTurnTiming {
     pub mean_itl_ms: Option<u32>,
 }
 
+/// Borrowed parameters for a single loopback HTTP/SSE `POST` attempt.
+pub struct SsePostParams<'a> {
+    /// Validated numeric loopback endpoint.
+    pub endpoint: LoopbackEndpoint,
+    /// HTTP request target path (e.g., `/completion` or `/v1/chat/completions`).
+    pub path: &'a str,
+    /// Serialized JSON request payload bytes.
+    pub body: &'a [u8],
+    /// Optional validated Move-only bearer authentication token.
+    pub auth: Option<&'a ConfinedAuthToken>,
+    /// Target inference streaming dialect.
+    pub dialect: InferenceDialect,
+    /// Hard cumulative response byte ceiling.
+    pub max_response_bytes: usize,
+}
+
 /// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
 /// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
 pub trait StreamTransport {
@@ -69,12 +88,41 @@ pub trait StreamTransport {
         on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
     ) -> Result<TransportTurnTiming, BridgeError>;
 
+    /// Sends a `POST` request with optional [`ConfinedAuthToken`] bearer header and streams decoded
+    /// [`TokenEvent`] chunks to `on_event` (defaults to [`Self::execute_sse_post`]).
+    fn execute_sse_post_with_auth(
+        &mut self,
+        params: SsePostParams<'_>,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        self.execute_sse_post(
+            params.endpoint,
+            params.path,
+            params.body,
+            params.dialect,
+            params.max_response_bytes,
+            on_event,
+        )
+    }
+
     /// Sends a `POST /slots/{slot_id}?action=erase` control call, returning the raw HTTP status.
     fn post_slot_erase(
         &mut self,
         endpoint: LoopbackEndpoint,
         slot_id: u32,
     ) -> Result<u16, BridgeError>;
+
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call with optional
+    /// [`ConfinedAuthToken`] bearer header (defaults to [`Self::post_slot_erase`]).
+    fn post_slot_erase_with_auth(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedAuthToken>,
+    ) -> Result<u16, BridgeError> {
+        let _ = auth;
+        self.post_slot_erase(endpoint, slot_id)
+    }
 }
 
 /// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
@@ -212,6 +260,7 @@ impl SidecarClientConfig {
 pub struct LlamaSidecarClient<T: StreamTransport> {
     transport: T,
     config: SidecarClientConfig,
+    auth_token: Option<ConfinedAuthToken>,
     public_latency_filter: LatencyPressureFilter,
     confined_latency_filter: LatencyPressureFilter,
     kv_tainted_by_confined: bool,
@@ -227,6 +276,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         Self {
             transport,
             config,
+            auth_token: None,
             public_latency_filter: LatencyPressureFilter::new(config.latency_config),
             confined_latency_filter: LatencyPressureFilter::new(config.latency_config),
             kv_tainted_by_confined: false,
@@ -234,6 +284,27 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             public_turn_epoch: 0,
             confined_turn_epoch: 0,
         }
+    }
+
+    /// Attaches a validated, Move-only [`ConfinedAuthToken`] used to emit
+    /// `Authorization: Bearer <token>` inside drop-scrubbed [`ConfinedWireBody`] frames.
+    #[must_use]
+    pub fn with_auth_token(mut self, token: ConfinedAuthToken) -> Self {
+        self.auth_token = Some(token);
+        self
+    }
+
+    /// Replaces or clears the client's [`ConfinedAuthToken`] (immediately drop-scrubbing any prior
+    /// token).
+    pub fn set_auth_token(&mut self, token: Option<ConfinedAuthToken>) {
+        self.auth_token = token;
+    }
+
+    /// Returns `true` when an authenticated bearer token is configured on this client.
+    #[inline]
+    #[must_use]
+    pub const fn has_auth_token(&self) -> bool {
+        self.auth_token.is_some()
     }
 
     /// Returns `true` while a prior confined turn keeps the fail-closed KV taint latch active.
@@ -293,15 +364,29 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         sink: &mut S,
     ) -> Result<PublicTurnResult, BridgeError> {
         let force_no_cache = self.kv_tainted_by_confined;
-        let body = request.encode_json_body(force_no_cache)?;
-        let (text, attempts, timing) = self.execute_with_bounded_retry(
-            request.endpoint,
-            request.dialect.endpoint_path(),
-            &body,
-            request.dialect,
-            PackScope::PublicOnly,
-            sink,
-        )?;
+        let (text, attempts, timing) = if self.auth_token.is_some() {
+            let wire_body = request.encode_confined_wire_body(force_no_cache)?;
+            let outcome = self.execute_with_bounded_retry(
+                request.endpoint,
+                request.dialect.endpoint_path(),
+                OutboundPayload::Confined(&wire_body),
+                request.dialect,
+                PackScope::PublicOnly,
+                sink,
+            );
+            drop(wire_body);
+            outcome?
+        } else {
+            let body = request.encode_json_body(force_no_cache)?;
+            self.execute_with_bounded_retry(
+                request.endpoint,
+                request.dialect.endpoint_path(),
+                OutboundPayload::Plain(&body),
+                request.dialect,
+                PackScope::PublicOnly,
+                sink,
+            )?
+        };
         let sample = self.record_latency(
             timing.ttft_ms,
             timing.mean_itl_ms,
@@ -356,13 +441,10 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
             DiagnosticEventCode::KvTaintLatched,
         ));
 
-        // CONFINEMENT: Transmitted exclusively over validated numeric loopback endpoint with
-        // KV taint latch active and immediate `drop(body)` zero-scrub after write.
-        let wire_bytes = body.as_wire_bytes();
         let outcome = self.execute_with_bounded_retry(
             request.endpoint,
             request.dialect.endpoint_path(),
-            wire_bytes,
+            OutboundPayload::Confined(&body),
             request.dialect,
             PackScope::LocalInclusive,
             sink,
@@ -443,7 +525,21 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
 
         loop {
             let force_no_cache = self.kv_tainted_by_confined;
-            let body = active_req.encode_json_body(force_no_cache)?;
+            let plain_body = if self.auth_token.is_some() {
+                None
+            } else {
+                Some(active_req.encode_json_body(force_no_cache)?)
+            };
+            let confined_body = if self.auth_token.is_some() {
+                Some(active_req.encode_confined_wire_body(force_no_cache)?)
+            } else {
+                None
+            };
+            let payload = match (&plain_body, &confined_body) {
+                (Some(b), _) => OutboundPayload::Plain(b),
+                (_, Some(c)) => OutboundPayload::Confined(c),
+                (None, None) => return Err(BridgeError::InvalidRequest),
+            };
             let mut retry_idx = 0u8;
             let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
             let (accumulated, pending_repack, fail_closed, timing) = loop {
@@ -452,12 +548,11 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                 let mut pending_repack = None;
                 let mut fail_closed = false;
 
-                let res = self.transport.execute_sse_post(
+                let res = self.send_sse_attempt(
                     active_req.endpoint,
                     active_req.dialect.endpoint_path(),
-                    &body,
+                    payload,
                     active_req.dialect,
-                    self.config.max_response_bytes,
                     &mut |ev| {
                         if ev.is_done_marker {
                             return Ok(StreamControl::Continue);
@@ -499,6 +594,7 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
                     }
                 }
             };
+            drop(confined_body);
 
             let sample = self.record_latency(
                 timing.ttft_ms,
@@ -546,11 +642,49 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
     }
 
+    fn send_sse_attempt(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        path: &str,
+        payload: OutboundPayload<'_>,
+        dialect: InferenceDialect,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        let bytes = match payload {
+            OutboundPayload::Plain(b) => b,
+            // CONFINEMENT: Sole wire-bytes declassification gateway in `client.rs`; transmitted
+            // strictly over validated numeric loopback and immediately drop-scrubbed by caller.
+            OutboundPayload::Confined(body) => body.as_wire_bytes(),
+        };
+        if self.auth_token.is_some() {
+            self.transport.execute_sse_post_with_auth(
+                SsePostParams {
+                    endpoint,
+                    path,
+                    body: bytes,
+                    auth: self.auth_token.as_ref(),
+                    dialect,
+                    max_response_bytes: self.config.max_response_bytes,
+                },
+                on_event,
+            )
+        } else {
+            self.transport.execute_sse_post(
+                endpoint,
+                path,
+                bytes,
+                dialect,
+                self.config.max_response_bytes,
+                on_event,
+            )
+        }
+    }
+
     fn execute_with_bounded_retry<S: EventSink>(
         &mut self,
         endpoint: LoopbackEndpoint,
         path: &str,
-        body: &[u8],
+        payload: OutboundPayload<'_>,
         dialect: InferenceDialect,
         scope: PackScope,
         sink: &mut S,
@@ -561,19 +695,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         loop {
             attempt = attempt.saturating_add(1);
             let mut text = PartialTextGuard::new(scrub_on_err);
-            let res = self.transport.execute_sse_post(
-                endpoint,
-                path,
-                body,
-                dialect,
-                self.config.max_response_bytes,
-                &mut |ev| {
-                    if !ev.is_done_marker {
-                        text.0.push_str(&ev.text);
-                    }
-                    Ok(StreamControl::Continue)
-                },
-            );
+            let res = self.send_sse_attempt(endpoint, path, payload, dialect, &mut |ev| {
+                if !ev.is_done_marker {
+                    text.0.push_str(&ev.text);
+                }
+                Ok(StreamControl::Continue)
+            });
             match res {
                 Ok(timing) => return Ok((text.into_string(), attempt, timing)),
                 Err(BridgeError::Http(HttpError::HttpStatus { status }))
@@ -612,7 +739,13 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         sink: &mut S,
     ) {
         let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
-        match self.transport.post_slot_erase(endpoint, slot_id) {
+        let erase_res = if self.auth_token.is_some() {
+            self.transport
+                .post_slot_erase_with_auth(endpoint, slot_id, self.auth_token.as_ref())
+        } else {
+            self.transport.post_slot_erase(endpoint, slot_id)
+        };
+        match erase_res {
             Ok(status) if (200..=299).contains(&status) => {
                 if allow_clear {
                     self.kv_tainted_by_confined = false;
@@ -727,6 +860,12 @@ impl<T: StreamTransport> LlamaSidecarClient<T> {
         }
         sample
     }
+}
+
+#[derive(Clone, Copy)]
+enum OutboundPayload<'a> {
+    Plain(&'a [u8]),
+    Confined(&'a ConfinedWireBody),
 }
 
 struct PartialTextGuard(String, bool);

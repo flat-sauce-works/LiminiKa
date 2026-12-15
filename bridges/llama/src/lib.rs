@@ -35,7 +35,7 @@ pub mod wire;
 
 pub use self::client::{
     CompletionResumeMode, ConfinedTurnResult, LlamaSidecarClient, MAX_TRANSIENT_RETRIES,
-    PublicTurnResult, SidecarClientConfig, StreamTransport, TransportTurnTiming,
+    PublicTurnResult, SidecarClientConfig, SsePostParams, StreamTransport, TransportTurnTiming,
 };
 pub use self::endpoint::{LoopbackEndpoint, LoopbackHost};
 pub use self::error::{BridgeError, HttpError, JsonError};
@@ -46,10 +46,10 @@ pub use self::host_bridge::{
 pub use self::http::{
     DEFAULT_MAX_RESPONSE_BYTES, MAX_HTTP_HEADER_BYTES, MAX_SSE_LINE_BYTES, StreamCompletionSummary,
     StreamControl, read_http_control_status, stream_http_sse, write_http_post_empty,
-    write_http_post_request,
+    write_http_post_empty_with_auth, write_http_post_request, write_http_post_request_with_auth,
 };
 pub use self::json_stream::{
-    FinishReason, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS, TokenEvent, parse_sse_json_event,
+    FinishReason, MAX_JSON_DEPTH, MAX_TOP_LOGPROBS, ServerTimings, TokenEvent, parse_sse_json_event,
 };
 pub use self::stream_arbiter::{
     ArbiterAction, ArbiterConfig, ArbiterSession, ArbiterStepOutput, DownwardInterpreter,
@@ -59,5 +59,6 @@ pub use self::stream_arbiter::{
 };
 pub use self::transport::{LoopbackTransportConfig, TcpLoopbackTransport};
 pub use self::wire::{
-    ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest, PublicCompletionRequest,
+    ConfinedAuthToken, ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest,
+    PublicCompletionRequest,
 };

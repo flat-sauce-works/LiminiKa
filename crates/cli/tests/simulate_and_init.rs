@@ -212,9 +212,10 @@ space parent_hub {\n\
         "16",
         "--json",
     ]);
-    assert!(
-        !res.status.success(),
-        "verify --simulate MUST fail on resonant narrower child scope fault"
+    assert_eq!(
+        res.status.code(),
+        Some(3),
+        "verify --simulate MUST fail with exit code 3 on resonant narrower child scope fault"
     );
     let stdout = String::from_utf8(res.stdout).unwrap();
     assert!(stdout.contains("\"passed\": false"));
@@ -350,9 +351,10 @@ fn lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package() {
         "--simulate",
         "--json",
     ]);
-    assert!(
-        !cli_res.status.success(),
-        "CLI verify --simulate MUST reject .lmnkp failing public seal"
+    assert_eq!(
+        cli_res.status.code(),
+        Some(3),
+        "CLI verify --simulate MUST reject .lmnkp failing public seal with exit code 3"
     );
     let cli_json = String::from_utf8(cli_res.stdout).unwrap();
     assert!(cli_json.contains("\"passed\": false"));
