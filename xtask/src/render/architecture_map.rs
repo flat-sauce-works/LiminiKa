@@ -1,0 +1,439 @@
+// name: xtask/src/render/architecture_map.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Production LOC hotspot reporting, live Mermaid workspace DAG rendering, and
+//! `docs/architecture/ARCHITECTURE_MAP.md` generation and freshness checks.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::envelope::{
+    ARCHITECTURE_MAP_REL_PATH, AbstractionDomain, BoundaryRole,
+    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy,
+    WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
+};
+use crate::scanner::{
+    extract_non_test_code, is_test_path, parse_manifest_deps, read_abi_version_hex,
+    read_workspace_version, rel_posix, strip_cfg_test_tail, walk_rs_files,
+};
+
+fn collect_recent_git_churn(
+    repo_root: &Path,
+    commit_window: usize,
+) -> Option<BTreeMap<String, usize>> {
+    if !repo_root.join(".git").exists() {
+        return None;
+    }
+    let limit = format!("-n{commit_window}");
+    let output = Command::new("git")
+        .args(["log", &limit, "--name-only", "--pretty=format:"])
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            let norm = trimmed.replace('\\', "/");
+            *counts.entry(norm).or_insert(0) += 1;
+        }
+    }
+    Some(counts)
+}
+
+/// Formats production LOC hotspot table across active workspace crates plus optional Git
+/// churn x LOC instability diagnostics (last 50 commits) when `.git` is available.
+pub fn format_hotspots(repo_root: &Path) -> String {
+    let mut rows: Vec<(usize, String)> = Vec::new();
+    for spec in WORKSPACE_CRATES {
+        let src_dir = repo_root.join(spec.dir).join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for rs_file in walk_rs_files(&src_dir) {
+            if is_test_path(repo_root, &rs_file) {
+                continue;
+            }
+            let rel = rel_posix(repo_root, &rs_file);
+            let raw = fs::read_to_string(&rs_file).expect("read rs file for hotspots");
+            let lines: Vec<&str> = raw.lines().collect();
+            let prod_loc = strip_cfg_test_tail(&lines).len();
+            rows.push((prod_loc, rel));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::from("Active workspace production LOC report:\n");
+    let mut total = 0usize;
+    for (loc, rel) in &rows {
+        total += *loc;
+        out.push_str(&format!("  {loc:5}  {rel}\n"));
+    }
+    out.push_str(&format!("  {total:5}  TOTAL\n"));
+
+    if let Some(churn_map) = collect_recent_git_churn(repo_root, 50) {
+        let mut churn_rows: Vec<(usize, usize, usize, &str)> = rows
+            .iter()
+            .filter_map(|(loc, rel)| {
+                let commits = churn_map.get(rel).copied().unwrap_or(0);
+                (commits > 0).then_some((commits.saturating_mul(*loc), commits, *loc, rel.as_str()))
+            })
+            .collect();
+        churn_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.3.cmp(b.3)));
+        if !churn_rows.is_empty() {
+            out.push_str("\nTop Git Churn x Prod LOC hotspots (last 50 commits):\n");
+            for (score, commits, loc, rel) in churn_rows.iter().take(15) {
+                out.push_str(&format!(
+                    "  score={score:6}  commits={commits:2}  loc={loc:5}  {rel}\n"
+                ));
+            }
+        }
+    }
+    out
+}
+
+struct CrateSummary {
+    tier: WorkspaceTier,
+    boundary_role: BoundaryRole,
+    crate_rank: Option<u8>,
+    abstraction_domain: Option<AbstractionDomain>,
+    node_id: &'static str,
+    level: &'static str,
+    dir: &'static str,
+    pkg_name: String,
+    prod_loc: usize,
+    internal_deps: Vec<String>,
+    external_dep_count: usize,
+    is_no_std: bool,
+    forbids_unsafe: bool,
+    audited_ffi: bool,
+    zero_float: bool,
+    zero_fs: bool,
+    wasm_compatible: bool,
+    thin_shell_count: usize,
+    std_net_count: usize,
+    std_fs_count: usize,
+    std_time_count: usize,
+    std_process_count: usize,
+}
+
+fn collect_crate_summaries(repo_root: &Path) -> Vec<CrateSummary> {
+    let local_pkg_names: BTreeSet<&str> = WORKSPACE_CRATES.iter().map(|s| s.pkg_name).collect();
+    let mut out = Vec::with_capacity(WORKSPACE_CRATES.len());
+
+    for spec in WORKSPACE_CRATES {
+        let manifest_path = repo_root.join(spec.dir).join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path).unwrap_or_default();
+        let pkg_name = manifest
+            .lines()
+            .find_map(|l| {
+                let t = l.trim();
+                t.strip_prefix("name = \"")
+                    .and_then(|r| r.strip_suffix('"'))
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| spec.pkg_name.to_string());
+
+        let mut internal_deps = Vec::new();
+        let mut external_dep_count = 0usize;
+        for (_, dep, _) in parse_manifest_deps(&manifest) {
+            if local_pkg_names.contains(dep.as_str()) {
+                internal_deps.push(dep);
+            } else {
+                external_dep_count += 1;
+            }
+        }
+        internal_deps.sort();
+
+        let src_dir = repo_root.join(spec.dir).join("src");
+        let mut prod_loc = 0usize;
+        if src_dir.is_dir() {
+            for rs_file in walk_rs_files(&src_dir) {
+                if is_test_path(repo_root, &rs_file) {
+                    continue;
+                }
+                let raw = fs::read_to_string(&rs_file).unwrap_or_default();
+                let lines: Vec<&str> = raw.lines().collect();
+                prod_loc += strip_cfg_test_tail(&lines).len();
+            }
+        }
+
+        let entry_path = if src_dir.join("lib.rs").is_file() {
+            src_dir.join("lib.rs")
+        } else {
+            src_dir.join("main.rs")
+        };
+        let entry_raw = fs::read_to_string(&entry_path).unwrap_or_default();
+        let entry_compact: String = extract_non_test_code(&entry_raw)
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let is_no_std = entry_compact.contains("#![no_std]");
+        let forbids_unsafe = entry_compact.contains("#![forbid(unsafe_code)]");
+
+        out.push(CrateSummary {
+            tier: spec.tier,
+            boundary_role: spec.boundary_role,
+            crate_rank: spec.crate_rank(),
+            abstraction_domain: spec.abstraction_domain,
+            node_id: spec.node_id,
+            level: spec.level,
+            dir: spec.dir,
+            pkg_name,
+            prod_loc,
+            internal_deps,
+            external_dep_count,
+            is_no_std,
+            forbids_unsafe,
+            audited_ffi: spec.unsafe_policy == UnsafePolicy::AuditedFfi,
+            zero_float: spec.zero_float,
+            zero_fs: spec.no_std || spec.zero_fs,
+            wasm_compatible: spec.wasm_compatible,
+            thin_shell_count: spec.thin_shell_src_files.len(),
+            std_net_count: spec.allowed_std_net_src_files.len(),
+            std_fs_count: spec.allowed_std_fs_src_files.len(),
+            std_time_count: spec.allowed_std_time_src_files.len(),
+            std_process_count: spec.allowed_std_process_src_files.len(),
+        });
+    }
+    out
+}
+
+fn format_mermaid_node(s: &CrateSummary) -> String {
+    let mut badges = Vec::new();
+    if s.is_no_std {
+        badges.push("#![no_std]");
+    } else {
+        badges.push("std");
+    }
+    if s.forbids_unsafe {
+        badges.push("0 unsafe");
+    } else if s.audited_ffi {
+        badges.push("audited FFI unsafe");
+    }
+    if s.zero_float {
+        badges.push("0 float");
+    }
+    if s.zero_fs && !s.is_no_std {
+        badges.push("0 fs/WASM");
+    }
+    let ext_label = if s.external_dep_count == 0 {
+        "0 ext deps".to_string()
+    } else {
+        format!("{} audited ext deps", s.external_dep_count)
+    };
+    format!(
+        "{}[\"{} {}<br/>({}, {}, {} prod LOC)\"]",
+        s.node_id,
+        s.level,
+        s.pkg_name,
+        badges.join(", "),
+        ext_label,
+        s.prod_loc
+    )
+}
+
+fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
+    let id_by_pkg: BTreeMap<&str, &str> = summaries
+        .iter()
+        .map(|s| (s.pkg_name.as_str(), s.node_id))
+        .collect();
+
+    let mut out = String::from("flowchart TD\n");
+    out.push_str("  subgraph CoreRuntime[\"crates/ (Core Runtime — 100% Domain-Agnostic)\"]\n");
+    for s in summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::CoreRuntime)
+    {
+        out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+    }
+    out.push_str("  end\n");
+    out.push_str("  subgraph Adapters[\"adapters/ (Official Minimal Adapters)\"]\n");
+    for s in summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::Adapter)
+    {
+        out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+    }
+    out.push_str("  end\n");
+    let bridges: Vec<&CrateSummary> = summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::RuntimeBridge)
+        .collect();
+    if !bridges.is_empty() {
+        out.push_str("  subgraph Bridges[\"bridges/ (Environment-Dependent Runtime Bridges)\"]\n");
+        for s in bridges {
+            out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+        }
+        out.push_str("  end\n");
+    }
+    for s in summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::Tooling)
+    {
+        out.push_str(&format!("  {}\n", format_mermaid_node(s)));
+    }
+    for s in summaries {
+        for dep in &s.internal_deps {
+            if let Some(&target_id) = id_by_pkg.get(dep.as_str()) {
+                out.push_str(&format!("  {} --> {}\n", s.node_id, target_id));
+            }
+        }
+    }
+    out
+}
+
+/// Dynamically renders a 2-tier Mermaid `flowchart TD` separating Core Runtime (`crates/`) from
+/// Official Adapters (`adapters/`) directly from live workspace manifests and production LOC.
+pub fn render_mermaid_workspace(repo_root: &Path) -> String {
+    let summaries = collect_crate_summaries(repo_root);
+    render_mermaid_from_summaries(&summaries)
+}
+
+/// Renders the auto-generated `docs/architecture/ARCHITECTURE_MAP.md` Markdown report directly
+/// from live workspace manifests, source files, and `Cargo.lock`.
+pub fn render_architecture_map_md(repo_root: &Path) -> String {
+    let summaries = collect_crate_summaries(repo_root);
+    let mermaid = render_mermaid_from_summaries(&summaries);
+    let total_loc: usize = summaries.iter().map(|s| s.prod_loc).sum();
+    let version = read_workspace_version(repo_root);
+    let abi_hex = read_abi_version_hex(repo_root, WIRE_SSOT_REL_PATH);
+
+    let mut out = format!(
+        "# LiminiKa Workspace Architecture Map (crate `v{version}`, ABI `{abi_hex}`)\n\n\
+         > Auto-generated by `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`.\n\
+         > Verified automatically for staleness by `cargo xtask --check`.\n\
+         > Companion maps: [VERIFICATION_MAP.md](./VERIFICATION_MAP.md) | \
+         [EXCISION_MAP.md](./EXCISION_MAP.md).\n\n\
+         ## Crate Dependency DAG\n\n\
+         ```mermaid\n"
+    );
+    out.push_str(&mermaid);
+    out.push_str(
+        "```\n\n\
+         ## Active Crate Inventory\n\n\
+         | Tier | Role | Layer | Crate | Path | Prod LOC | Direct Ext Deps | Purity Badges |\n\
+         | :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- |\n",
+    );
+    for s in &summaries {
+        let mut badges = Vec::new();
+        badges.push(if s.is_no_std { "`#![no_std]`" } else { "`std`" });
+        if s.forbids_unsafe {
+            badges.push("`0 unsafe`");
+        } else if s.audited_ffi {
+            badges.push("`audited FFI unsafe`");
+        }
+        if s.zero_float {
+            badges.push("`0 float`");
+        }
+        if s.zero_fs {
+            badges.push("`0 std::fs`");
+        }
+        if s.wasm_compatible {
+            badges.push("`WASM`");
+        }
+        out.push_str(&format!(
+            "| {} | `{}` | {} | `{}` | `{}` | {} | {} | {} |\n",
+            s.tier.label(),
+            s.boundary_role.label(),
+            s.level,
+            s.pkg_name,
+            s.dir,
+            s.prod_loc,
+            s.external_dep_count,
+            badges.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "| **Total** | — | — | **{} crates** | — | **{}** | — | Unidirectional 3-tier DAG verified |\n",
+        summaries.len(),
+        total_loc
+    ));
+    out.push_str(
+        "\n## Relative Topology Ranks & Default-Deny Capability Matrix\n\n\
+         - **Law R1** (Orthogonal Abstraction Isolation): `Rank 0 -> Rank 0` edges stay strictly \
+         within the same `AbstractionDomain` (`CoreBoundary` vs `ProjectionMath`).\n\
+         - **Law R2** (Realization Thin-Shell Cut): `Rank 2` thin-shell files must not directly \
+         reference `Rank 0` crates (legacy ratchet: `",
+    );
+    out.push_str(&format!(
+        "{}` files in `crates/store`).\n\
+         - **Law R3** (Monotonic Rank Direction): `Rank(u) >= Rank(v)` across `System` crates \
+         (legacy ratchet: `{}` edge).\n\n\
+         | Crate | Rank | Domain | Thin-Shell | `unsafe` | `std::net` | `std::fs` \
+         | `std::time` (clock) | `std::process` |\n\
+         | :--- | :---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: |\n",
+        LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.len(),
+        LEGACY_R3_RANK_INVERSION_EXCEPTIONS.len()
+    ));
+    for s in &summaries {
+        let rank_str = match s.crate_rank {
+            Some(r) => format!("`R{r}`"),
+            None => "`Envelope`".to_string(),
+        };
+        let domain_str = match s.abstraction_domain {
+            Some(d) => format!("`{}`", d.label()),
+            None => "—".to_string(),
+        };
+        let unsafe_str = if s.audited_ffi {
+            "`audited_ffi`"
+        } else {
+            "`forbid`"
+        };
+        if s.crate_rank.is_none() {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | — | {} | `0` | tooling | tooling | tooling |\n",
+                s.pkg_name, rank_str, domain_str, unsafe_str
+            ));
+        } else {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                s.pkg_name,
+                rank_str,
+                domain_str,
+                s.thin_shell_count,
+                unsafe_str,
+                s.std_net_count,
+                s.std_fs_count,
+                s.std_time_count,
+                s.std_process_count
+            ));
+        }
+    }
+    out
+}
+
+/// Verifies that `docs/architecture/ARCHITECTURE_MAP.md` exists and matches live workspace state
+/// exactly, failing closed if missing or stale.
+pub fn check_architecture_map_freshness(repo_root: &Path) -> Vec<String> {
+    let map_path = repo_root.join(ARCHITECTURE_MAP_REL_PATH);
+    if !map_path.is_file() {
+        return vec![format!(
+            "Architecture map gate: missing {ARCHITECTURE_MAP_REL_PATH}; generate with \
+             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
+    }
+    let expected = render_architecture_map_md(repo_root);
+    let Ok(actual) = fs::read_to_string(&map_path) else {
+        return vec![format!(
+            "Architecture map gate: failed to read {ARCHITECTURE_MAP_REL_PATH}"
+        )];
+    };
+    if actual.contains('\r') {
+        return vec![format!(
+            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} contains CR (`\\r`); regenerate \
+             with `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
+    }
+    if actual != expected {
+        return vec![format!(
+            "Architecture map gate: {ARCHITECTURE_MAP_REL_PATH} is stale; regenerate with \
+             `cargo xtask --mermaid-workspace --output {ARCHITECTURE_MAP_REL_PATH}`"
+        )];
+    }
+    Vec::new()
+}

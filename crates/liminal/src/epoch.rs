@@ -5,8 +5,8 @@
 //!
 //! Lower layers never depend on wall-clock seconds, OS clocks, or timezone calendars. All temporal
 //! progression inside `liminika-liminal`, `liminika-kernel`, and `liminika-core` is expressed
-//! strictly through monotonic discrete epochs ([`LogicalEpoch`]), truncated 16-bit wire tags
-//! ([`EpochLow16`]), and saturating 8-bit ages ([`AgeEpochs`]).
+//! strictly through monotonic discrete epochs ([`LogicalEpoch`]) and saturating 8-bit ages
+//! ([`AgeEpochs`]).
 //!
 //! # Compile-Time Unit Isolation
 //!
@@ -25,9 +25,7 @@
 use core::fmt;
 use core::mem::{align_of, size_of};
 
-use crate::invariants::{
-    LOW16_MASK, POD_SIZE_AGE_EPOCHS, POD_SIZE_EPOCH_LOW16, POD_SIZE_LOGICAL_EPOCH,
-};
+use crate::invariants::{POD_SIZE_AGE_EPOCHS, POD_SIZE_LOGICAL_EPOCH};
 
 /// Monotonic 32-bit clockless logical epoch counter (`#[repr(transparent)]`, `4` bytes).
 ///
@@ -94,13 +92,6 @@ impl LogicalEpoch {
         AgeEpochs::from_u32_saturating(self.elapsed_since(earlier))
     }
 
-    /// Extracts the canonical low 16-bit wire tag ([`EpochLow16`]) without ad-hoc integer casts.
-    #[inline(always)]
-    #[must_use]
-    pub const fn low16(self) -> EpochLow16 {
-        EpochLow16((self.0 & LOW16_MASK) as u16)
-    }
-
     /// Serializes as canonical little-endian bytes.
     #[inline(always)]
     #[must_use]
@@ -117,51 +108,6 @@ impl LogicalEpoch {
 }
 
 impl fmt::Display for LogicalEpoch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Low 16-bit logical epoch wire tag carried inside the 16-byte [`crate::PortObservation`] wire
-/// unit (`#[repr(transparent)]`, `2` bytes).
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct EpochLow16(u16);
-
-impl EpochLow16 {
-    /// Zero wire tag (`0`).
-    pub const ZERO: Self = Self(0);
-
-    /// Wraps a raw 16-bit epoch wire tag.
-    #[inline(always)]
-    #[must_use]
-    pub const fn new(raw: u16) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the raw 16-bit wire tag value.
-    #[inline(always)]
-    #[must_use]
-    pub const fn raw(self) -> u16 {
-        self.0
-    }
-
-    /// Serializes as canonical little-endian bytes.
-    #[inline(always)]
-    #[must_use]
-    pub const fn to_le_bytes(self) -> [u8; POD_SIZE_EPOCH_LOW16] {
-        self.0.to_le_bytes()
-    }
-
-    /// Deserializes from canonical little-endian bytes.
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_le_bytes(bytes: [u8; POD_SIZE_EPOCH_LOW16]) -> Self {
-        Self(u16::from_le_bytes(bytes))
-    }
-}
-
-impl fmt::Display for EpochLow16 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
@@ -242,8 +188,6 @@ impl fmt::Display for AgeEpochs {
 const _: () = {
     assert!(size_of::<LogicalEpoch>() == POD_SIZE_LOGICAL_EPOCH);
     assert!(align_of::<LogicalEpoch>() == POD_SIZE_LOGICAL_EPOCH);
-    assert!(size_of::<EpochLow16>() == POD_SIZE_EPOCH_LOW16);
-    assert!(align_of::<EpochLow16>() == POD_SIZE_EPOCH_LOW16);
     assert!(size_of::<AgeEpochs>() == POD_SIZE_AGE_EPOCHS);
     assert!(align_of::<AgeEpochs>() == POD_SIZE_AGE_EPOCHS);
 };
@@ -263,7 +207,6 @@ mod tests {
         assert_eq!(LogicalEpoch::MAX.saturating_add(10), LogicalEpoch::MAX);
 
         let high = LogicalEpoch::new(0x0001_002A);
-        assert_eq!(high.low16(), EpochLow16::new(0x002A));
         assert_eq!(high.abs_diff(LogicalEpoch::new(0x0001_0020)), 10);
         assert_eq!(
             LogicalEpoch::new(500).age_since(LogicalEpoch::new(10)),
@@ -284,9 +227,5 @@ mod tests {
         assert_eq!(AgeEpochs::new(3).saturating_sub(9), AgeEpochs::ZERO);
 
         assert_eq!(LogicalEpoch::from_le_bytes(high.to_le_bytes()), high);
-        assert_eq!(
-            EpochLow16::from_le_bytes(high.low16().to_le_bytes()),
-            high.low16()
-        );
     }
 }

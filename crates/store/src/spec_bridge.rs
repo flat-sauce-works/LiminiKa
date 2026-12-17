@@ -8,19 +8,18 @@
 //! indirect egress hazard auditing remain owned solely by
 //! [`liminika_host::TopologyAtlas::from_blueprint`].
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, EvaporationUnitSec,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, CrossBoundaryLinkBlueprint, DecayUnitSec,
     HOST_BOUND_AXES, PageLocator, SpaceBlueprint, TopologyAtlas,
 };
 use liminika_kernel::{
-    KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LANE_FLAG_SPECULATIVE, LaneSpec,
-    MAX_LANES, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE, PORT_ROLE_TIMELESS,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM, TOPOLOGY_FLAG_TIMELESS,
+    KernelMode, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LaneSpec, MAX_LANES, PORT_ROLE_ANCHOR,
+    PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+    ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS,
 };
 use liminika_liminal::{
     MAX_PORTS, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_LOCAL_ONLY,
@@ -95,10 +94,10 @@ pub const fn default_host_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-/// Canonical domain-agnostic default resonance policy (`Strict` mode, zero magic floats).
+/// Canonical domain-agnostic default residual policy (`Strict` mode, zero empirical floats).
 #[must_use]
-pub const fn default_host_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+pub const fn default_host_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 /// Compiles a validated structure-only [`SpecDocument`] into an [`AtlasBlueprint`].
@@ -114,16 +113,16 @@ pub fn compile_spec_to_blueprint(
     doc: &SpecDocument,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    default_resonance: ResonancePolicy,
+    default_residual: ResidualPolicy,
 ) -> Result<AtlasBlueprint, SpecCompileError> {
-    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(doc.spaces.len());
+    let mut name_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, sp) in doc.spaces.iter().enumerate() {
         name_to_idx.insert(sp.name.as_str(), idx);
     }
 
     // First pass: compile each space's own topology and record named port -> slot lookup tables.
     let mut compiled_topos: Vec<SpaceTopology> = Vec::with_capacity(doc.spaces.len());
-    let mut port_name_maps: Vec<HashMap<String, u8>> = Vec::with_capacity(doc.spaces.len());
+    let mut port_name_maps: Vec<BTreeMap<String, u8>> = Vec::with_capacity(doc.spaces.len());
     for sp in &doc.spaces {
         let (topo, port_map) = compile_space_topology(sp)?;
         compiled_topos.push(topo);
@@ -132,9 +131,15 @@ pub fn compile_spec_to_blueprint(
 
     // Second pass: pre-mark explicitly bound parent_port slots and explicit port `observes` slots
     // per space so auto-assigned siblings and space-level `observes` never collide.
-    let mut used_parent_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
+    // Second pass: reserve all explicitly bound ports on parents and cross-boundary observers.
+    // Track portable-only reservations separately from all reservations so `detach_local()`
+    // preserves every portable space's `parent_port` and space-level `observes` slot bit-for-bit
+    // (`public_base_crc32()` invariance).
+    let mut used_public_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
+    let mut used_all_slots: Vec<[bool; MAX_PORTS]> = vec![[false; MAX_PORTS]; doc.spaces.len()];
     let mut cross_links: Vec<CrossBoundaryLinkBlueprint> = Vec::new();
     for (idx, sp) in doc.spaces.iter().enumerate() {
+        let observer_portable = !sp.is_local_only_effective();
         for p in &sp.ports {
             if let Some(ref target_name) = p.observes {
                 let &t_idx = name_to_idx.get(target_name.as_str()).ok_or_else(|| {
@@ -150,7 +155,10 @@ pub fn compile_spec_to_blueprint(
                     }
                 })?;
                 if (slot as usize) < MAX_PORTS {
-                    used_parent_slots[idx][slot as usize] = true;
+                    used_all_slots[idx][slot as usize] = true;
+                    if observer_portable && !doc.spaces[t_idx].is_local_only_effective() {
+                        used_public_slots[idx][slot as usize] = true;
+                    }
                 }
                 cross_links.push(CrossBoundaryLinkBlueprint {
                     observer: idx,
@@ -186,17 +194,32 @@ pub fn compile_spec_to_blueprint(
             if let Some(slot) = explicit_slot
                 && (slot as usize) < MAX_PORTS
             {
-                used_parent_slots[p_idx][slot as usize] = true;
+                used_all_slots[p_idx][slot as usize] = true;
+                if !sp.is_local_only_effective() {
+                    used_public_slots[p_idx][slot as usize] = true;
+                }
             }
         }
     }
 
-    // Third pass: resolve parent indices and deterministic parent_port slot bindings.
-    let mut next_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
-    let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
+    // Third pass: resolve parent indices and deterministic `parent_port` slot bindings.
+    // Assign portable spaces first using strictly `used_public_slots` so `detach_local()` can
+    // never shift any portable child's `parent_port` (rejecting explicit `local_only` slots that
+    // collide with a lower portable auto-assigned slot).
+    let mut resolved_parents: Vec<(Option<usize>, u8)> = vec![(None, 0u8); doc.spaces.len()];
+    let mut next_public_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
+    let mut next_local_auto_slot: Vec<u8> = vec![1u8; doc.spaces.len()];
 
-    for (idx, sp) in doc.spaces.iter().enumerate() {
-        let (parent_idx, parent_port) = if let Some(ref parent_name) = sp.parent {
+    for pass_portable in [true, false] {
+        for (idx, sp) in doc.spaces.iter().enumerate() {
+            let is_portable = !sp.is_local_only_effective();
+            if is_portable != pass_portable {
+                continue;
+            }
+            let Some(ref parent_name) = sp.parent else {
+                resolved_parents[idx] = (None, 0u8);
+                continue;
+            };
             let &p_idx = name_to_idx.get(parent_name.as_str()).ok_or_else(|| {
                 SpecCompileError::InvalidParentPortBinding {
                     space: sp.name.clone(),
@@ -214,9 +237,9 @@ pub fn compile_spec_to_blueprint(
                             "parent space '{parent_name}' has no port named '{port_name}'"
                         ),
                     })?,
-                None => {
-                    let mut s = next_auto_slot[p_idx];
-                    while (s as usize) < MAX_PORTS && used_parent_slots[p_idx][s as usize] {
+                None if is_portable => {
+                    let mut s = next_public_auto_slot[p_idx];
+                    while (s as usize) < MAX_PORTS && used_public_slots[p_idx][s as usize] {
                         s += 1;
                     }
                     if (s as usize) >= MAX_PORTS {
@@ -227,15 +250,46 @@ pub fn compile_spec_to_blueprint(
                             ),
                         });
                     }
-                    used_parent_slots[p_idx][s as usize] = true;
-                    next_auto_slot[p_idx] = s.saturating_add(1);
+                    if used_all_slots[p_idx][s as usize] {
+                        return Err(SpecCompileError::InvalidParentPortBinding {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "auto parent_port slot {s} on '{parent_name}' collides with a \
+                                 local_only sibling (assign explicit parent_port to preserve \
+                                 detach_local invariance)"
+                            ),
+                        });
+                    }
+                    used_public_slots[p_idx][s as usize] = true;
+                    used_all_slots[p_idx][s as usize] = true;
+                    next_public_auto_slot[p_idx] = s.saturating_add(1);
+                    s
+                }
+                None => {
+                    let mut s = next_local_auto_slot[p_idx];
+                    while (s as usize) < MAX_PORTS && used_all_slots[p_idx][s as usize] {
+                        s += 1;
+                    }
+                    if (s as usize) >= MAX_PORTS {
+                        return Err(SpecCompileError::TopologyLimit {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "parent space '{parent_name}' has no free parent_port slot (max {MAX_PORTS})"
+                            ),
+                        });
+                    }
+                    used_all_slots[p_idx][s as usize] = true;
+                    next_local_auto_slot[p_idx] = s.saturating_add(1);
                     s
                 }
             };
-            (Some(p_idx), slot)
-        } else {
-            (None, 0u8)
-        };
+            resolved_parents[idx] = (Some(p_idx), slot);
+        }
+    }
+
+    let mut spaces: Vec<SpaceBlueprint> = Vec::with_capacity(doc.spaces.len());
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        let (parent_idx, parent_port) = resolved_parents[idx];
 
         let mut role_flags = 0u8;
         for role in &sp.roles {
@@ -246,10 +300,10 @@ pub fn compile_spec_to_blueprint(
                 PORT_ROLE_TIMELESS
             } else if parent_idx.is_none() {
                 PORT_ROLE_ANCHOR
-            } else if sp.allow_zoom {
+            } else if sp.allow_unfold {
                 PORT_ROLE_SUBSPACE
             } else {
-                PORT_ROLE_HYPOTHESIS
+                PORT_ROLE_TEMPORAL
             };
         }
 
@@ -259,11 +313,11 @@ pub fn compile_spec_to_blueprint(
         };
         let absence_mode = if temporal_kind == TemporalKind::Timeless {
             None
-        } else if let Some(epochs) = sp.parent_evap_epochs {
+        } else if let Some(epochs) = sp.parent_decay_epochs {
             Some(AbsenceClockMode::ParentTurns(epochs))
         } else {
-            sp.evaporation_unit_sec
-                .map(|sec| AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(sec)))
+            sp.decay_unit_sec
+                .map(|sec| AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(sec)))
         };
 
         spaces.push(SpaceBlueprint {
@@ -277,7 +331,7 @@ pub fn compile_spec_to_blueprint(
             domain_tag: 0,
             topology: compiled_topos[idx],
             bound_specs: default_bounds,
-            resonance: default_resonance,
+            residual: default_residual,
             page_locator: PageLocator {
                 blueprint_rel: blueprint_rel.to_string(),
                 state_rel: sp.state_path.clone(),
@@ -288,32 +342,73 @@ pub fn compile_spec_to_blueprint(
     }
 
     // Fourth pass: bind space-level `observes` links preferentially to free PORT_ROLE_TIMELESS
-    // ports, falling back to the next free port slot on the observer's topology.
-    for (idx, sp) in doc.spaces.iter().enumerate() {
-        for target_name in &sp.observes {
-            let &t_idx = name_to_idx.get(target_name.as_str()).ok_or_else(|| {
-                SpecCompileError::InvalidParentPortBinding {
-                    space: sp.name.clone(),
-                    detail: format!("space '{}' observes unknown space '{target_name}'", sp.name),
-                }
-            })?;
-            let p_count = compiled_topos[idx].port_count as usize;
-            let chosen = (0..p_count)
-                .find(|&s| !used_parent_slots[idx][s] && compiled_topos[idx].ports[s].is_timeless())
-                .or_else(|| (1..p_count).find(|&s| !used_parent_slots[idx][s]))
-                .ok_or_else(|| SpecCompileError::TopologyLimit {
-                    space: sp.name.clone(),
-                    detail: format!(
-                        "space '{}' has no free port slot for `observes = {target_name}`",
-                        sp.name
-                    ),
+    // ports, falling back to the next free port slot. Allocate portable observers first against
+    // `used_public_slots` so `detach_local()` never shifts portable link `local_port`s.
+    for pass_portable in [true, false] {
+        for (idx, sp) in doc.spaces.iter().enumerate() {
+            let observer_portable = !sp.is_local_only_effective();
+            if observer_portable != pass_portable {
+                continue;
+            }
+            for target_name in &sp.observes {
+                let &t_idx = name_to_idx.get(target_name.as_str()).ok_or_else(|| {
+                    SpecCompileError::InvalidParentPortBinding {
+                        space: sp.name.clone(),
+                        detail: format!(
+                            "space '{}' observes unknown space '{target_name}'",
+                            sp.name
+                        ),
+                    }
                 })?;
-            used_parent_slots[idx][chosen] = true;
-            cross_links.push(CrossBoundaryLinkBlueprint {
-                observer: idx,
-                local_port: chosen as u8,
-                target: t_idx,
-            });
+                let p_count = compiled_topos[idx].port_count as usize;
+                let chosen = if observer_portable {
+                    let c = (0..p_count)
+                        .find(|&s| {
+                            !used_public_slots[idx][s] && compiled_topos[idx].ports[s].is_timeless()
+                        })
+                        .or_else(|| (1..p_count).find(|&s| !used_public_slots[idx][s]))
+                        .ok_or_else(|| SpecCompileError::TopologyLimit {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "space '{}' has no free port slot for `observes = {target_name}`",
+                                sp.name
+                            ),
+                        })?;
+                    if used_all_slots[idx][c] {
+                        return Err(SpecCompileError::InvalidParentPortBinding {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "auto `observes = {target_name}` slot {c} on '{}' collides with a \
+                                 local_only child slot (bind `observes` to an explicit port)",
+                                sp.name
+                            ),
+                        });
+                    }
+                    used_public_slots[idx][c] = true;
+                    used_all_slots[idx][c] = true;
+                    c
+                } else {
+                    let c = (0..p_count)
+                        .find(|&s| {
+                            !used_all_slots[idx][s] && compiled_topos[idx].ports[s].is_timeless()
+                        })
+                        .or_else(|| (1..p_count).find(|&s| !used_all_slots[idx][s]))
+                        .ok_or_else(|| SpecCompileError::TopologyLimit {
+                            space: sp.name.clone(),
+                            detail: format!(
+                                "space '{}' has no free port slot for `observes = {target_name}`",
+                                sp.name
+                            ),
+                        })?;
+                    used_all_slots[idx][c] = true;
+                    c
+                };
+                cross_links.push(CrossBoundaryLinkBlueprint {
+                    observer: idx,
+                    local_port: chosen as u8,
+                    target: t_idx,
+                });
+            }
         }
     }
 
@@ -333,24 +428,21 @@ pub fn compile_lmnk_source_to_atlas(
     src: &str,
     blueprint_rel: &str,
     default_bounds: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    default_resonance: ResonancePolicy,
+    default_residual: ResidualPolicy,
 ) -> Result<(SpecDocument, AtlasBlueprint, Arc<TopologyAtlas>), SpecCompileError> {
     let doc = parse_and_validate_lmnk(src)?;
     let blueprint =
-        compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_resonance)?;
+        compile_spec_to_blueprint(&doc, blueprint_rel, default_bounds, default_residual)?;
     let atlas = TopologyAtlas::from_blueprint(&blueprint)?;
     Ok((doc, blueprint, atlas))
 }
 
 fn compile_space_topology(
     sp: &SpaceDecl,
-) -> Result<(SpaceTopology, HashMap<String, u8>), SpecCompileError> {
+) -> Result<(SpaceTopology, BTreeMap<String, u8>), SpecCompileError> {
     let mut topo = SpaceTopology::empty();
     if sp.allow_bypass {
         topo.flags |= TOPOLOGY_FLAG_ALLOW_BYPASS;
-    }
-    if sp.allow_zoom {
-        topo.flags |= TOPOLOGY_FLAG_ALLOW_ZOOM;
     }
     if sp.kind == SpecTemporalKind::Timeless {
         topo.flags |= TOPOLOGY_FLAG_TIMELESS;
@@ -369,15 +461,15 @@ fn compile_space_topology(
         space_restrict |= RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
     }
 
-    let mut port_name_map: HashMap<String, u8> = HashMap::new();
+    let mut port_name_map: BTreeMap<String, u8> = BTreeMap::new();
 
     if sp.ports.is_empty() {
         // Pure self-contained topology synthesis (independent of attached children):
-        // - `allow_zoom = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
-        // - `allow_zoom = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 hypothesis,
+        // - `allow_unfold = true` -> 16-port canonical hub (slot 0 anchor, slots 1..16 subspace)
+        // - `allow_unfold = false` -> 2 + `observes.len()` leaf (slot 0 anchor, slot 1 temporal,
         //   slots 2..`2 + observes.len()` timeless observation ports)
         let obs_slots = sp.observes.len();
-        let count: u8 = if sp.allow_zoom {
+        let count: u8 = if sp.allow_unfold {
             MAX_PORTS as u8
         } else {
             let need = 2usize.saturating_add(obs_slots);
@@ -395,7 +487,7 @@ fn compile_space_topology(
             RESTRICT_PINNED | space_restrict,
             PORT_ROLE_ANCHOR,
         );
-        if sp.allow_zoom {
+        if sp.allow_unfold {
             for port in topo.ports.iter_mut().take(count as usize).skip(1) {
                 *port = PortSpec::new(
                     PolicyTag::new(space_tags),
@@ -407,7 +499,7 @@ fn compile_space_topology(
             topo.ports[1] = PortSpec::new(
                 PolicyTag::new(space_tags),
                 space_restrict,
-                PORT_ROLE_HYPOTHESIS,
+                PORT_ROLE_TEMPORAL,
             );
             for port in topo.ports.iter_mut().take(count as usize).skip(2) {
                 *port = PortSpec::new(
@@ -560,9 +652,6 @@ fn compile_space_topology(
             if lane.bypass_ok {
                 flags |= LANE_FLAG_BYPASS_OK;
             }
-            if lane.speculative {
-                flags |= LANE_FLAG_SPECULATIVE;
-            }
             if lane.egress_path {
                 flags |= LANE_FLAG_EGRESS_PATH;
             }
@@ -585,7 +674,7 @@ mod tests {
         let src = r#"
 space hub {
     role = anchor
-    allow_zoom = true
+    allow_unfold = true
     port p_anchor {
         slot = 0
         role = anchor
@@ -630,7 +719,7 @@ space hub {
             src,
             "test.lmnk",
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .expect("compile must avoid collisions with explicit sibling bindings");
         assert_eq!(atlas.len(), 5);

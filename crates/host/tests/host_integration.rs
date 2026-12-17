@@ -4,7 +4,7 @@
 //! Pure in-memory, zero-filesystem integration proofs for `liminika-host`:
 //! 1. 4,096-space virtual-memory on-demand paging (`< 1 MiB` index RAM, `StepBudget` cap,
 //!    child internal `Interior` vs `Exterior` inspection + strict parent `Exterior` demotion).
-//! 2. In-memory `SpaceStateStore` eviction/reload roundtrip + wall-clock absence evaporation +
+//! 2. In-memory `SpaceStateStore` eviction/reload roundtrip + wall-clock absence decay +
 //!    clock-rollback safety.
 //! 3. Public/local `CRC32` separation + pre-unfold indirect egress side-channel rejection +
 //!    `NoopStateStore` ephemeral persistence hard-denial + Mermaid projection.
@@ -17,19 +17,20 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
-use liminika_core::{BoundBank, HorizonMap, TraceBank, TraceDeposit};
+use liminika_core::{BoundBank, PendingMap, TraceBank, TraceDeposit};
 use liminika_host::{
-    AbsenceClockMode, AtlasBlueprint, AtlasError, DomainRuntime, DomainRuntimeError,
-    DomainStepRequest, DormantSpaceState, EvaporationUnitSec, ExecutorSlotHook, ExecutorSlotId,
-    HOST_BOUND_AXES, HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator,
-    PageManager, PagerError, PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint,
-    SpaceId, SpaceStateStore, StateStoreError, StaticTelemetrySource, TopologyAtlas, WallClockSec,
-    compute_topology_crc32, validate_archive_relative_path,
+    AbsenceClockMode, AtlasBlueprint, AtlasError, DecayUnitSec, DomainRuntime, DomainRuntimeError,
+    DomainStepRequest, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, HOST_BOUND_AXES,
+    HOST_TRACE_CAP, HostMeta, LMNKL_SCHEMA_VERSION, NoopStateStore, PageLocator, PageManager,
+    PagerError, PersistenceMode, SlotHookError, SlotHookErrorKind, SpaceBlueprint, SpaceId,
+    SpaceStateStore, StateLoadExpectation, StateStoreError, StateVerificationFailure,
+    StaticTelemetrySource, TelemetryScope, TopologyAtlas, WallClockSec, compute_topology_crc32,
+    validate_archive_relative_path,
 };
 use liminika_kernel::{
-    CutFace, CutShape, KernelInput, KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec,
-    MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE,
-    PhysicalBoundSpec, PortSpec, ResonancePolicy, SeamPolicy, SpaceTopology, StepBudget,
+    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, KernelState,
+    LANE_FLAG_BYPASS_OK, LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, StepBudget,
     TOPOLOGY_FLAG_ALLOW_BYPASS, match_verified,
 };
 use liminika_liminal::{
@@ -46,8 +47,8 @@ fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
     ]
 }
 
-fn default_resonance() -> ResonancePolicy {
-    ResonancePolicy::new(KernelMode::Strict, 2, 8, 0)
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
 }
 
 fn make_hub_topology(port_count: u8) -> SpaceTopology {
@@ -82,10 +83,10 @@ fn make_leaf_topology(local_only: bool) -> SpaceTopology {
         PortSpec::new(
             PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
             RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
-            PORT_ROLE_HYPOTHESIS,
+            PORT_ROLE_TEMPORAL,
         )
     } else {
-        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS)
+        PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL)
     };
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -108,17 +109,26 @@ impl SpaceStateStore for MemoryStateStore {
     fn load_state(
         &self,
         rel_path: &str,
-        expected_topology_crc32: u32,
+        expect: StateLoadExpectation,
     ) -> Result<Option<DormantSpaceState>, StateStoreError> {
         validate_archive_relative_path(rel_path)?;
         let Some(state) = self.entries.borrow().get(rel_path).cloned() else {
             return Ok(None);
         };
-        if state.meta.topology_crc32 != expected_topology_crc32 {
-            return Err(StateStoreError::VerificationFailed(format!(
-                "topology_crc32 mismatch: expected 0x{expected_topology_crc32:08X}, found 0x{:08X}",
-                state.meta.topology_crc32
-            )));
+        if state.meta.topology_crc32 != expect.topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if state.meta.space_binding_crc32 != expect.space_binding_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch,
+            ));
+        }
+        if !expect.is_local_only && state.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
+            ));
         }
         Ok(Some(state))
     }
@@ -139,7 +149,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     let hub_topo = make_hub_topology(16);
     let leaf_topo = make_leaf_topology(false);
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
 
     spaces.push(SpaceBlueprint {
         name: "r".to_string(),
@@ -152,7 +162,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         domain_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: "r.lmnk".to_string(),
             state_rel: None,
@@ -180,7 +190,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
             domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: format!("h1/{i}.lmnk"),
                 state_rel: None,
@@ -206,7 +216,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 domain_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("h2/{idx}.lmnk"),
                     state_rel: None,
@@ -233,7 +243,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("h3/{idx}.lmnk"),
                     state_rel: None,
@@ -258,7 +268,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
                 domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("l4/{idx}.lmnk"),
                     state_rel: None,
@@ -278,7 +288,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(1_000),
     )
     .expect("4096 runtime");
@@ -287,8 +297,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert_eq!(runtime.atlas().topology_template_count(), 2);
     assert_eq!(topo_bytes, 2 * 216 + 4_096 * 2);
     assert!(topo_bytes < 16_384);
-    let ram_total =
-        runtime.atlas().estimated_ram_bytes() + runtime.pager().dynamic().estimated_ram_bytes();
+    let ram_total = runtime
+        .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+        .estimated_index_ram_bytes()
+        .unwrap();
     assert!(
         ram_total < 1_048_576,
         "4,096-space index+pulse RAM {ram_total} B exceeded 1 MiB ceiling"
@@ -296,7 +308,7 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input_interior = KernelInput::empty();
-    input_interior.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input_interior.scope = ScopeFrame::new(0b01, 0b01, 0);
     input_interior.observations[0].lacuna_code = Lacuna::Interior.code();
     input_interior.observations[0].confidence_q7 = 96;
 
@@ -319,13 +331,14 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     assert!(elapsed_us < 100_000);
     assert_eq!(rep_int.unfolded_children.len(), 2);
     assert_eq!(rep_int.dormant_skipped, 43);
-    assert!(runtime.pager().resident_count() <= 8);
+    let view = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert!(view.resident_space_count().unwrap() <= 8);
 
     let child_out = rep_int.unfolded_children[0];
     assert_eq!(child_out.child_internal_lacuna, Lacuna::Interior);
     assert_eq!(
-        runtime.pager().dynamic().space_lacuna(child_out.child_id),
-        Lacuna::Interior
+        view.space_lacuna(child_out.child_id),
+        Some(Lacuna::Interior)
     );
     assert_eq!(child_out.folded_observation.lacuna(), Lacuna::Exterior);
     assert_ne!(
@@ -334,12 +347,12 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
     );
 
     let touched: usize = (0..4_096u32)
-        .filter(|&i| runtime.pager().dynamic().step_count(SpaceId(i)) > 0)
+        .filter(|&i| view.space_step_count(SpaceId(i)).unwrap_or(0) > 0)
         .count();
     assert_eq!(touched, 3);
 
     let mut input_ext = KernelInput::empty();
-    input_ext.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    input_ext.scope = ScopeFrame::new(0b10, 0b11, 0);
     input_ext.observations[0].lacuna_code = Lacuna::Interior.code();
     input_ext.observations[0].confidence_q7 = 80;
     input_ext.observations[1].lacuna_code = Lacuna::Exterior.code();
@@ -386,10 +399,10 @@ fn test1_4096_space_on_demand_paging_budget_and_trust_boundary() {
 }
 
 #[test]
-fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
+fn test2_in_memory_store_eviction_reload_and_absence_decay() {
     let store = MemoryStateStore::default();
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let root_topo = make_hub_topology(4);
     let child_topo = make_leaf_topology(false);
 
@@ -406,15 +419,13 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: Some("local/root.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
             SpaceBlueprint {
                 name: "sub_a".to_string(),
@@ -427,15 +438,13 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
                 domain_tag: 0,
                 topology: child_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "sub_a.lmnk".to_string(),
                     state_rel: Some("local/sub_a.lmnkl".to_string()),
                 },
                 executor_slot: None,
-                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                    60,
-                ))),
+                absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
             },
         ],
         cross_links: Vec::new(),
@@ -446,14 +455,14 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
         &blueprint,
         Box::new(store.clone()),
         1,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::new(1_700_000_000),
     )
     .expect("runtime");
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
 
@@ -480,7 +489,7 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
         &blueprint,
         Box::new(store),
         2,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::new(1_700_000_300),
     )
     .expect("runtime2");
@@ -499,13 +508,18 @@ fn test2_in_memory_store_eviction_reload_and_absence_evaporation() {
         )
         .expect("step 2 after reload");
     assert_eq!(rep2.unfolded_children.len(), 1);
-    assert_eq!(runtime2.pager().resident_count(), 2);
+    assert_eq!(
+        runtime2
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_space_count(),
+        Some(2)
+    );
 }
 
 #[test]
 fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let root_topo = make_hub_topology(4);
     let pub_child_topo = make_leaf_topology(false);
     let local_child_topo = make_leaf_topology(true);
@@ -523,7 +537,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
@@ -542,7 +556,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 domain_tag: 0,
                 topology: pub_child_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "pub.lmnk".to_string(),
                     state_rel: None,
@@ -567,7 +581,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         domain_tag: 0,
         topology: local_child_topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: "local.lmnk".to_string(),
             state_rel: Some("local/vault.lmnkl".to_string()),
@@ -581,11 +595,11 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         atlas_with_local.public_base_crc32()
     );
     assert_ne!(
-        atlas_base.active_map_crc32(),
-        atlas_with_local.active_map_crc32()
+        atlas_base.map_crc32(TelemetryScope::LocalInclusive),
+        atlas_with_local.map_crc32(TelemetryScope::LocalInclusive)
     );
 
-    let mmd = atlas_with_local.render_mermaid(None);
+    let mmd = atlas_with_local.render_mermaid(None, TelemetryScope::LocalInclusive);
     assert!(mmd.starts_with("flowchart TD\n"));
     assert!(mmd.contains("local_vault [LocalOnly, Dormant]"));
     assert!(mmd.contains("S0 -->|\"p2"));
@@ -608,7 +622,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     secret_child.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     secret_child.recompute_masks();
 
@@ -625,7 +639,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 domain_tag: 0,
                 topology: leaky_parent,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "leaky.lmnk".to_string(),
                     state_rel: None,
@@ -639,12 +653,12 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
                 parent_port: 1,
                 role_flags: PORT_ROLE_SUBSPACE,
                 temporal_kind: TemporalKind::Temporal,
-                is_local_only: false,
+                is_local_only: true,
                 locality_sig_hint: 0,
                 domain_tag: 0,
                 topology: secret_child,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "secret.lmnk".to_string(),
                     state_rel: None,
@@ -668,10 +682,12 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
     let dummy_state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: 0,
             logical_epoch_id: LogicalEpoch::ZERO,
             last_active_unix_sec: WallClockSec::new(100),
-            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: compute_topology_crc32(&pub_child_topo),
+            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -679,7 +695,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
         kernel_state: KernelState::new(0, 0),
         trace_bank: TraceBank::empty(),
         bound_bank: BoundBank::new(bounds, [0, 0]).unwrap(),
-        horizon_map: HorizonMap::empty(),
+        pending_map: PendingMap::empty(),
     };
     assert_eq!(
         eph_store
@@ -692,7 +708,7 @@ fn test3_public_local_isolation_indirect_sidechannel_and_ephemeral_deny() {
 #[test]
 fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let root_topo = make_hub_topology(4);
     let child_topo = make_leaf_topology(false);
 
@@ -708,7 +724,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
             domain_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: "root.lmnk".to_string(),
                 state_rel: None,
@@ -730,7 +746,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         domain_tag: 0,
         topology: child_topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: "child_v2.lmnk".to_string(),
             state_rel: None,
@@ -743,27 +759,27 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
         &bp1,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
     )
     .expect("pager");
     assert_eq!(pager.atlas().len(), 1);
 
-    let policy = SeamPolicy::with_egress_triad();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let policy = JunctionPolicy::with_egress_triad();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let trusted_a =
-        CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+        ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
     let untrusted_b =
-        CutFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+        ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
     let untrusted_link = match_verified(&trusted_a, &untrusted_b, &policy).unwrap();
     assert!(untrusted_link.mint_commit_clearance(&policy).is_none());
 
-    let trusted_b = CutFace::actual(3, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+    let trusted_b = ChannelFace::actual(3, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
     let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
     let commit_clearance = verified_link
         .mint_commit_clearance(&policy)
         .expect("trusted commit clearance");
     pager
-        .commit_atlas_mutation(commit_clearance, &bp2, EvaporationUnitSec::DISABLED)
+        .commit_atlas_mutation(commit_clearance, &bp2, DecayUnitSec::DISABLED)
         .expect("atomic atlas swap");
     assert_eq!(pager.atlas().len(), 2);
 
@@ -780,7 +796,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "a.lmnk".to_string(),
                     state_rel: None,
@@ -799,7 +815,7 @@ fn test4_clearance_commit_mutation_gate_and_dag_cycle_rejection() {
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "b.lmnk".to_string(),
                     state_rel: None,
@@ -824,7 +840,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     let hub_topo = make_hub_topology(16);
     let leaf_topo = make_leaf_topology(false);
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
 
     spaces.push(SpaceBlueprint {
         name: "r".to_string(),
@@ -837,15 +853,13 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         domain_tag: 0,
         topology: root_topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: "r.lmnk".to_string(),
             state_rel: None,
         },
         executor_slot: Some(ExecutorSlotId(0)),
-        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-            86_400,
-        ))),
+        absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(86_400))),
     });
 
     for i in 0..15usize {
@@ -865,15 +879,13 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
             domain_tag: 0,
             topology: hub_topo,
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: format!("h1/{i}.lmnk"),
                 state_rel: None,
             },
             executor_slot: None,
-            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(EvaporationUnitSec::new(
-                3_600,
-            ))),
+            absence_mode: Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(3_600))),
         });
     }
 
@@ -898,7 +910,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 domain_tag: 0,
                 topology: hub_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("h2/{idx}.lmnk"),
                     state_rel: None,
@@ -930,7 +942,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("h3/{idx}.lmnk"),
                     state_rel: None,
@@ -955,7 +967,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
                 domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: format!("l4/{idx}.lmnk"),
                     state_rel: None,
@@ -975,7 +987,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
         &blueprint,
         Box::new(NoopStateStore::new()),
         8,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(1_700_000_000),
     )
     .expect("runtime");
@@ -983,7 +995,7 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
 
     let telemetry = StaticTelemetrySource::new([6_000, 5_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
 
@@ -1044,7 +1056,13 @@ fn test5_4096_space_multihop_recursive_unfolding_and_budget_cutoff() {
     assert_eq!(outcome_2.unfolded_children[0].hop_depth, 1);
     assert_eq!(outcome_2.unfolded_children[1].hop_depth, 2);
 
-    assert!(runtime.pager().resident_count() <= 4);
+    assert!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_space_count()
+            .unwrap()
+            <= 4
+    );
 }
 
 #[test]
@@ -1079,10 +1097,12 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     let mut disabled_state = DormantSpaceState {
         meta: HostMeta {
             schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: 0,
             logical_epoch_id: LogicalEpoch::MAX,
             last_active_unix_sec: WallClockSec::new(1_700_000_000),
-            evaporation_unit_sec: EvaporationUnitSec::DISABLED,
+            decay_unit_sec: DecayUnitSec::DISABLED,
             topology_crc32: topo_crc,
+            space_binding_crc32: 0,
             last_seen_parent_epoch: LogicalEpoch::ZERO,
             phase_window_bits: 0,
             last_pulse: BoundaryPulse::zeroed(),
@@ -1090,17 +1110,17 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
         kernel_state: kstate,
         trace_bank: tbank,
         bound_bank: bbank,
-        horizon_map: HorizonMap::empty(),
+        pending_map: PendingMap::empty(),
     };
     assert_eq!(
-        disabled_state.apply_absence_evaporation(WallClockSec::new(u64::MAX), 2, 4),
+        disabled_state.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 4),
         0
     );
     assert_eq!(disabled_state.trace_bank.get(1).unwrap().trace.level_q7, 64);
 
     let mut huge_sleep_echo = disabled_state.clone();
-    huge_sleep_echo.meta.evaporation_unit_sec = EvaporationUnitSec::new(60);
-    let ticks = huge_sleep_echo.apply_absence_evaporation(WallClockSec::new(u64::MAX), 2, 4);
+    huge_sleep_echo.meta.decay_unit_sec = DecayUnitSec::new(60);
+    let ticks = huge_sleep_echo.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 4);
     assert_eq!(ticks, 255);
     assert_eq!(huge_sleep_echo.trace_bank.active_count(), 1);
     assert_eq!(
@@ -1110,9 +1130,9 @@ fn test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled() {
     assert_eq!(huge_sleep_echo.kernel_state.residual_trace.level_q7, 4);
 
     let mut huge_sleep_strict = disabled_state;
-    huge_sleep_strict.meta.evaporation_unit_sec = EvaporationUnitSec::new(60);
+    huge_sleep_strict.meta.decay_unit_sec = DecayUnitSec::new(60);
     huge_sleep_strict.kernel_state.residual_trace = liminika_kernel::EnergyTrace::new(40, 0);
-    let _ = huge_sleep_strict.apply_absence_evaporation(WallClockSec::new(u64::MAX), 2, 0);
+    let _ = huge_sleep_strict.apply_absence_decay(WallClockSec::new(u64::MAX), 2, 0);
     assert_eq!(huge_sleep_strict.kernel_state.residual_trace.level_q7, 0);
 }
 
@@ -1128,7 +1148,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         fn load_state(
             &self,
             _rel_path: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             Ok(None)
         }
@@ -1138,13 +1158,13 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             _rel_path: &str,
             _state: &DormantSpaceState,
         ) -> Result<(), StateStoreError> {
-            Err(StateStoreError::Io("simulated disk full".to_string()))
+            Err(StateStoreError::Io(std::io::ErrorKind::StorageFull))
         }
     }
 
     let topo = make_leaf_topology(false);
     let bounds = default_bounds();
-    let resonance = ResonancePolicy::new(KernelMode::Strict, 2, 8, 0);
+    let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
     let blueprint = AtlasBlueprint {
         spaces: vec![
             SpaceBlueprint {
@@ -1158,7 +1178,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "s0.lmnk".to_string(),
                     state_rel: Some("s0.lmnkl".to_string()),
@@ -1177,7 +1197,7 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "s1.lmnk".to_string(),
                     state_rel: Some("s1.lmnkl".to_string()),
@@ -1193,13 +1213,13 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         &blueprint,
         Box::new(FailingSaveStore),
         1,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(100),
     )
     .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1217,8 +1237,9 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
             None,
         )
         .expect("load s0");
-    assert_eq!(runtime.pager().resident_count(), 1);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    let v_load = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_load.resident_space_count(), Some(1));
+    assert_eq!(v_load.space_is_dirty(SpaceId(0)), Some(true));
 
     let mut b1 = StepBudget::new(2);
     let err = runtime
@@ -1238,12 +1259,13 @@ fn pager_preserves_dirty_resident_victim_when_eviction_save_fails() {
         err,
         DomainRuntimeError::Pager(PagerError::StateStore(StateStoreError::Io(_)))
     ));
-    assert_eq!(runtime.pager().resident_count(), 1);
+    let v_after = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_after.resident_space_count(), Some(1));
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(0)]
+        v_after.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(0)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_after.space_is_dirty(SpaceId(0)), Some(true));
 }
 
 #[test]
@@ -1258,7 +1280,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         fn load_state(
             &self,
             rel_path: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             Ok(self.0.borrow().get(rel_path).cloned())
         }
@@ -1289,12 +1311,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             slot: ExecutorSlotId,
         ) -> Result<(), SlotHookError> {
             if self.fail_slot == Some(slot) {
-                return Err(SlotHookError::new(
-                    self.fail_kind,
-                    space_id,
-                    slot,
-                    "simulated slot activation failure",
-                ));
+                return Err(SlotHookError::new(self.fail_kind, space_id, slot, None));
             }
             self.activated.push(slot);
             Ok(())
@@ -1307,7 +1324,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
 
     let topo = make_leaf_topology(false);
     let bounds = default_bounds();
-    let resonance = ResonancePolicy::new(KernelMode::Strict, 2, 8, 0);
+    let residual = ResidualPolicy::new(KernelMode::Strict, 2, 8, 0);
     let make_space = |name: &str, sig: u32, slot: u32| SpaceBlueprint {
         name: name.to_string(),
         parent: None,
@@ -1319,7 +1336,7 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         domain_tag: 0,
         topology: topo,
         bound_specs: bounds,
-        resonance,
+        residual,
         page_locator: PageLocator {
             blueprint_rel: format!("{name}.lmnk"),
             state_rel: Some(format!("{name}.lmnkl")),
@@ -1341,14 +1358,14 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
         &blueprint,
         Box::new(RecordingStore(Rc::clone(&backing))),
         2,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(100),
     )
     .expect("runtime");
 
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1380,12 +1397,13 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(runtime.pager().resident_count(), 0);
+    let v_cold = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_cold.resident_space_count(), Some(0));
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
+        v_cold.space_pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
-    assert!(!runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_cold.space_is_dirty(SpaceId(0)), Some(false));
     assert!(cold_fail_hook.activated.is_empty());
 
     // 2. Populate s0 (LRU tick 1) and s1 (LRU tick 2) cleanly.
@@ -1414,13 +1432,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
             )
             .expect("load space");
     }
-    assert_eq!(runtime.pager().resident_count(), 2);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
-    let s0_pulse_before = *runtime
-        .pager()
-        .dynamic()
-        .pulse(SpaceId(0))
-        .expect("s0 pulse");
+    let v_pop = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_pop.resident_space_count(), Some(2));
+    assert_eq!(v_pop.space_is_dirty(SpaceId(0)), Some(true));
+    let s0_pulse_before = *v_pop.space_pulse(SpaceId(0)).expect("s0 pulse");
     assert_eq!(s0_pulse_before.epoch_id, LogicalEpoch::new(1));
 
     // 3. Cache-hit hook failure on dirty s0 must preserve s0 resident + dirty state and MUST NOT
@@ -1452,12 +1467,10 @@ fn pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit() 
                 && e.space_id() == SpaceId(0)
                 && e.slot() == ExecutorSlotId(0)
     ));
-    assert_eq!(runtime.pager().resident_count(), 2);
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
-    assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
-        Some(&s0_pulse_before)
-    );
+    let v_hit = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_hit.resident_space_count(), Some(2));
+    assert_eq!(v_hit.space_is_dirty(SpaceId(0)), Some(true));
+    assert_eq!(v_hit.space_pulse(SpaceId(0)), Some(&s0_pulse_before));
     assert!(hit_fail_hook.activated.is_empty());
 
     // 4. Stepping s2 must evict s0 (NOT s1), proving s0's lru_tick was not bumped on failed hit,
@@ -1504,7 +1517,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                     SlotHookErrorKind::Corrupted,
                     space_id,
                     slot,
-                    "child payload corrupted",
+                    None,
                 ));
             }
             Ok(())
@@ -1514,7 +1527,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
     }
 
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let bp = AtlasBlueprint {
         spaces: vec![
             SpaceBlueprint {
@@ -1528,7 +1541,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 domain_tag: 0,
                 topology: make_hub_topology(4),
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
@@ -1547,7 +1560,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 domain_tag: 0,
                 topology: make_leaf_topology(false),
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "child.lmnk".to_string(),
                     state_rel: None,
@@ -1563,13 +1576,13 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
         &bp,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(200),
     )
     .expect("runtime");
     let telemetry = StaticTelemetrySource::new([4_000, 4_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
 
@@ -1595,13 +1608,14 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
                 && e.space_id() == SpaceId(1)
                 && e.slot() == ExecutorSlotId(1)
     ));
-    assert_eq!(runtime.pager().resident_count(), 0);
+    let v_abort = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
+    assert_eq!(v_abort.resident_space_count(), Some(0));
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(0)),
+        v_abort.space_pulse(SpaceId(0)),
         Some(&BoundaryPulse::zeroed())
     );
     assert_eq!(
-        runtime.pager().dynamic().pulse(SpaceId(1)),
+        v_abort.space_pulse(SpaceId(1)),
         Some(&BoundaryPulse::zeroed())
     );
 }
@@ -1609,7 +1623,7 @@ fn pager_multihop_unfolding_aborts_cleanly_when_child_hook_fails() {
 #[test]
 fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_names() {
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let hub = make_hub_topology(4);
     let leaf = make_leaf_topology(false);
     let bp = AtlasBlueprint {
@@ -1625,7 +1639,7 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 domain_tag: 0,
                 topology: hub,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
@@ -1644,7 +1658,7 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
                 domain_tag: 0,
                 topology: leaf,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "evil.lmnk".to_string(),
                     state_rel: None,
@@ -1657,7 +1671,7 @@ fn atlas_render_mermaid_escapes_syntax_and_control_chars_without_altering_plain_
     };
 
     let atlas = TopologyAtlas::from_blueprint(&bp).expect("atlas");
-    let mmd = atlas.render_mermaid(None);
+    let mmd = atlas.render_mermaid(None, TelemetryScope::LocalInclusive);
     let lines: Vec<&str> = mmd.lines().collect();
     // Exact line count: header + 2 nodes + 1 edge (embedded \n/\r must never split lines).
     assert_eq!(lines.len(), 4, "unexpected Mermaid lines:\n{mmd}");
@@ -1706,7 +1720,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let root_topo = make_hub_topology(16);
     let leaf_topo = make_leaf_topology(false);
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
 
     let bp1 = AtlasBlueprint {
         spaces: vec![
@@ -1721,7 +1735,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: None,
@@ -1740,7 +1754,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
                 domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "child.lmnk".to_string(),
                     state_rel: None,
@@ -1756,7 +1770,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         &bp1,
         Box::new(NoopStateStore::new()),
         4,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(100),
     )
     .expect("runtime");
@@ -1764,7 +1778,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut budget = StepBudget::new(4);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     input.observations[0].locality_sig = 0xAA00_0001;
@@ -1784,14 +1798,17 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             Some(&mut tracker),
         )
         .expect("step root");
-    let before_slots = runtime.pager().resident_executor_slots();
+    let before_slots = runtime
+        .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+        .resident_executor_slots()
+        .unwrap();
     assert!(!before_slots.is_empty());
 
-    let policy = SeamPolicy::with_egress_triad();
-    let shape = CutShape::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let policy = JunctionPolicy::with_egress_triad();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
     let trusted_a =
-        CutFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
-    let trusted_b = CutFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
+        ChannelFace::actual(1, shape, PolicyTag::new(POLICY_TAG_PINNED_GUARD), 0, 100, 0).unwrap();
+    let trusted_b = ChannelFace::actual(2, shape, PolicyTag::NONE, 0, 100, 0).unwrap();
     let verified_link = match_verified(&trusted_a, &trusted_b, &policy).unwrap();
 
     // Failed blueprint audit must not notify on_slot_evicted and must leave residents intact.
@@ -1805,13 +1822,19 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             .commit_topology_mutation(
                 bad_clearance,
                 &bad_bp,
-                EvaporationUnitSec::DISABLED,
+                DecayUnitSec::DISABLED,
                 Some(&mut tracker),
             )
             .is_err()
     );
     assert!(tracker.evicted.is_empty());
-    assert_eq!(runtime.pager().resident_executor_slots(), before_slots);
+    assert_eq!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_executor_slots()
+            .unwrap(),
+        before_slots
+    );
 
     // Valid swap notifies on_slot_evicted for every bound resident slot before clearing.
     let bp2 = AtlasBlueprint {
@@ -1826,7 +1849,7 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
             domain_tag: 0,
             topology: root_topo,
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: "root_v2.lmnk".to_string(),
                 state_rel: None,
@@ -1841,12 +1864,18 @@ fn commit_atlas_mutation_with_hook_evicts_resident_slots_and_preserves_state_on_
         .commit_topology_mutation(
             ok_clearance,
             &bp2,
-            EvaporationUnitSec::DISABLED,
+            DecayUnitSec::DISABLED,
             Some(&mut tracker),
         )
         .expect("commit with hook");
     assert_eq!(runtime.atlas().len(), 1);
-    assert!(runtime.pager().resident_executor_slots().is_empty());
+    assert!(
+        runtime
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .resident_executor_slots()
+            .unwrap()
+            .is_empty()
+    );
     let evicted_slots: Vec<ExecutorSlotId> = tracker.evicted.iter().map(|(_, s)| *s).collect();
     assert_eq!(evicted_slots, before_slots);
 }
@@ -1865,11 +1894,11 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         fn load_state(
             &self,
             state_rel: &str,
-            _expected_topology_crc32: u32,
+            _expect: StateLoadExpectation,
         ) -> Result<Option<DormantSpaceState>, StateStoreError> {
             if state_rel == self.fail_rel {
                 return Err(StateStoreError::VerificationFailed(
-                    "simulated corrupt .lmnkl".to_string(),
+                    StateVerificationFailure::ContainerCorrupted,
                 ));
             }
             Ok(None)
@@ -1903,7 +1932,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
     }
 
     let bounds = default_bounds();
-    let resonance = default_resonance();
+    let residual = default_residual();
     let root_topo = make_hub_topology(16);
     let leaf_topo = make_leaf_topology(false);
     let bp = AtlasBlueprint {
@@ -1919,7 +1948,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 domain_tag: 0,
                 topology: root_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "root.lmnk".to_string(),
                     state_rel: Some("state/root.lmnkl".to_string()),
@@ -1938,7 +1967,7 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
                 domain_tag: 0,
                 topology: leaf_topo,
                 bound_specs: bounds,
-                resonance,
+                residual,
                 page_locator: PageLocator {
                     blueprint_rel: "child.lmnk".to_string(),
                     state_rel: Some("state/corrupt_child.lmnkl".to_string()),
@@ -1956,14 +1985,14 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             fail_rel: "state/corrupt_child.lmnkl".to_string(),
         }),
         1,
-        EvaporationUnitSec::DISABLED,
+        DecayUnitSec::DISABLED,
         WallClockSec::new(100),
     )
     .expect("runtime");
 
     let tel = StaticTelemetrySource::new([2_000, 2_000]);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 96;
     input.observations[0].locality_sig = 0x1122_3344;
@@ -1986,11 +2015,12 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
             Some(&mut recorder),
         )
         .expect("step root");
+    let v_slots = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(1)]
+        v_slots.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(1)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_slots.space_is_dirty(SpaceId(0)), Some(true));
 
     // Cold-miss load failure on corrupt_child must NOT evict the healthy dirty root resident.
     let mut budget2 = StepBudget::new(4);
@@ -2012,9 +2042,10 @@ fn ensure_resident_load_failure_does_not_evict_healthy_resident() {
         DomainRuntimeError::Pager(PagerError::StateStore(_))
     ));
     assert!(recorder.evicted.is_empty());
+    let v_slots = runtime.whole_view(liminika_host::TelemetryScope::LocalInclusive);
     assert_eq!(
-        runtime.pager().resident_executor_slots(),
-        vec![ExecutorSlotId(1)]
+        v_slots.resident_executor_slots(),
+        Some(vec![ExecutorSlotId(1)])
     );
-    assert!(runtime.pager().dynamic().is_dirty(SpaceId(0)));
+    assert_eq!(v_slots.space_is_dirty(SpaceId(0)), Some(true));
 }

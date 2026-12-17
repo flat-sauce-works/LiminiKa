@@ -1,7 +1,7 @@
 // name: crates/cli/tests/cli_e2e.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! End-to-end integration tests invoking the compiled `liminika` binary across all `v0.8.0`
+//! End-to-end integration tests invoking the compiled `liminika` binary across all
 //! example `.lmnk` blueprints (`check`, `pack`, `verify`, `inspect --mermaid`, `keygen`).
 
 use std::fs;
@@ -80,7 +80,7 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         let lmnk_path = root.join(rel);
         let lmnk_str = lmnk_path.to_str().unwrap();
 
-        // 2. `check` passes and reports public_base_crc32 / active_map_crc32.
+        // 2. `check` passes and reports public_base_crc32 / map_crc32.
         let chk = run_bin(&["check", lmnk_str]);
         assert!(
             chk.status.success(),
@@ -89,9 +89,9 @@ fn cli_check_inspect_pack_verify_across_all_example_blueprints() {
         );
         let chk_out = String::from_utf8(chk.stdout).unwrap();
         assert!(chk_out.contains("public_base_crc32=0x"));
-        assert!(chk_out.contains("active_map_crc32=0x"));
+        assert!(chk_out.contains("map_crc32=0x"));
 
-        // 3. `inspect --mermaid` emits valid SSOT flowchart TD.
+        // 3. `inspect --mermaid` emits valid write-only flowchart TD.
         let insp = run_bin(&["inspect", lmnk_str, "--mermaid"]);
         assert!(
             insp.status.success(),
@@ -413,6 +413,209 @@ fn cli_keygen_rejects_aliased_secret_and_public_paths_without_creating_files() {
             "expected keygen to reject Unix symlink alias"
         );
         assert_eq!(fs::read(&target).unwrap(), b"keep-unix");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_keygen_overwrite_guard_exit_codes_and_json_zero_host_path_leak() {
+    let tmp = fresh_temp_dir("HOST_DIR_CANARY_C3");
+    let dir_canary = "HOST_DIR_CANARY_C3";
+    let tmp_str = tmp.to_string_lossy().to_string();
+
+    let assert_no_host_path = |label: &str, out: &Output| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for (stream_name, text) in [("stdout", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+            assert!(
+                !text.contains(dir_canary) && !text.contains(&tmp_str),
+                "{label} ({stream_name}) leaked host path directory `{dir_canary}`:\n{text}"
+            );
+            assert!(
+                !text.contains(":\\") && !text.contains(":/"),
+                "{label} ({stream_name}) leaked drive/scheme prefix:\n{text}"
+            );
+        }
+    };
+
+    // 1. Keygen creates pair, never prints secret hex, refuses overwrite without --force,
+    //    and overwrites regular files cleanly with --force.
+    let sk = tmp.join("guarded.key");
+    let pk = tmp.join("guarded.pub");
+    let kg1 = run_bin(&[
+        "keygen",
+        "--secret",
+        sk.to_str().unwrap(),
+        "--public",
+        pk.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(kg1.status.code(), Some(0));
+    assert_no_host_path("keygen --json", &kg1);
+    let sk_bytes_1 = fs::read(&sk).unwrap();
+    assert_eq!(sk_bytes_1.len(), 32);
+    let sk_hex_1 = digest_to_hex(&sk_bytes_1.as_slice().try_into().unwrap());
+    let kg1_stdout = String::from_utf8(kg1.stdout.clone()).unwrap();
+    let kg1_stderr = String::from_utf8(kg1.stderr.clone()).unwrap();
+    assert!(!kg1_stdout.contains(&sk_hex_1) && !kg1_stderr.contains(&sk_hex_1));
+    assert!(kg1_stdout.contains("\"secret_name\": \"guarded.key\""));
+    assert!(kg1_stdout.contains("\"public_name\": \"guarded.pub\""));
+
+    let kg_refuse = run_bin(&[
+        "keygen",
+        "--secret",
+        sk.to_str().unwrap(),
+        "--public",
+        pk.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(kg_refuse.status.code(), Some(1));
+    assert_no_host_path("keygen refuse --json", &kg_refuse);
+    assert_eq!(fs::read(&sk).unwrap(), sk_bytes_1);
+    let refuse_stdout = String::from_utf8(kg_refuse.stdout).unwrap();
+    assert!(refuse_stdout.contains("\"ok\": false"));
+    assert!(refuse_stdout.contains("\"error_code\": \"io_error\""));
+
+    let kg_force = run_bin(&[
+        "keygen",
+        "--secret",
+        sk.to_str().unwrap(),
+        "--public",
+        pk.to_str().unwrap(),
+        "--force",
+        "--json",
+    ]);
+    assert_eq!(kg_force.status.code(), Some(0));
+    assert_no_host_path("keygen --force --json", &kg_force);
+    assert_ne!(fs::read(&sk).unwrap(), sk_bytes_1);
+
+    // 2. All 6 subcommands in --json success mode emit zero host paths.
+    let starter = tmp.join("agent_c3.lmnk");
+    let pkg = tmp.join("agent_c3.lmnkp");
+
+    let init_res = run_bin(&["init", starter.to_str().unwrap(), "--json"]);
+    assert_eq!(init_res.status.code(), Some(0));
+    assert_no_host_path("init --json", &init_res);
+    assert!(String::from_utf8_lossy(&init_res.stdout).contains("\"target\": \"agent_c3.lmnk\""));
+
+    let check_res = run_bin(&["check", starter.to_str().unwrap(), "--json"]);
+    assert_eq!(check_res.status.code(), Some(0));
+    assert_no_host_path("check --json", &check_res);
+
+    let inspect_res = run_bin(&["inspect", starter.to_str().unwrap(), "--mermaid", "--json"]);
+    assert_eq!(inspect_res.status.code(), Some(0));
+    assert_no_host_path("inspect --json", &inspect_res);
+    assert!(String::from_utf8_lossy(&inspect_res.stdout).contains("\"mermaid\":"));
+
+    // Pack without --detach-local on starter (which has local_only) -> exit code 3 + zero host paths.
+    let pack_policy_fail = run_bin(&[
+        "pack",
+        starter.to_str().unwrap(),
+        "--out",
+        pkg.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(pack_policy_fail.status.code(), Some(3));
+    assert_no_host_path("pack policy fail --json", &pack_policy_fail);
+    assert!(
+        String::from_utf8_lossy(&pack_policy_fail.stdout)
+            .contains("\"error_code\": \"package_local_contamination\"")
+    );
+
+    let pack_ok = run_bin(&[
+        "pack",
+        starter.to_str().unwrap(),
+        "--out",
+        pkg.to_str().unwrap(),
+        "--detach-local",
+        "--sign-key",
+        sk.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(pack_ok.status.code(), Some(0));
+    assert_no_host_path("pack --json", &pack_ok);
+
+    let ver_ok = run_bin(&[
+        "verify",
+        pkg.to_str().unwrap(),
+        "--pubkey",
+        pk.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(ver_ok.status.code(), Some(0));
+    assert_no_host_path("verify --json", &ver_ok);
+    assert!(String::from_utf8_lossy(&ver_ok.stdout).contains("\"target\": \"agent_c3.lmnkp\""));
+
+    let sim_ok = run_bin(&[
+        "verify",
+        starter.to_str().unwrap(),
+        "--simulate",
+        "--steps",
+        "12",
+        "--json",
+    ]);
+    assert_eq!(sim_ok.status.code(), Some(0));
+    assert_no_host_path("verify --simulate --json", &sim_ok);
+    assert!(String::from_utf8_lossy(&sim_ok.stdout).contains("\"target\": \"agent_c3.lmnk\""));
+
+    // 3. Exit code contract: 1 (I/O / parse), 2 (usage), 3 (policy / integrity / path guard).
+    let missing_io = run_bin(&["check", tmp.join("nope.lmnk").to_str().unwrap(), "--json"]);
+    assert_eq!(missing_io.status.code(), Some(1));
+    assert_no_host_path("missing io --json", &missing_io);
+
+    let bad_usage = run_bin(&["verify", pkg.to_str().unwrap(), "--steps", "8", "--json"]);
+    assert_eq!(bad_usage.status.code(), Some(2));
+    assert_no_host_path("usage error --json", &bad_usage);
+
+    let wrong_sk = tmp.join("wrong2.key");
+    let wrong_pk = tmp.join("wrong2.pub");
+    assert_eq!(
+        run_bin(&[
+            "keygen",
+            "--secret",
+            wrong_sk.to_str().unwrap(),
+            "--public",
+            wrong_pk.to_str().unwrap(),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    let sig_fail = run_bin(&[
+        "verify",
+        pkg.to_str().unwrap(),
+        "--pubkey",
+        wrong_pk.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(sig_fail.status.code(), Some(3));
+    assert_no_host_path("verify bad sig --json", &sig_fail);
+
+    let path_guard_fail = run_bin(&["check", "", "--json"]);
+    assert_eq!(path_guard_fail.status.code(), Some(3));
+    assert_no_host_path("path guard --json", &path_guard_fail);
+
+    // 4. Unix symlink target must be rejected by keygen even with --force.
+    #[cfg(unix)]
+    {
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let sym_sk = tmp.join("sym.key");
+        let fresh_pk = tmp.join("fresh.pub");
+        std::os::unix::fs::symlink(&victim, &sym_sk).unwrap();
+        let sym_res = run_bin(&[
+            "keygen",
+            "--secret",
+            sym_sk.to_str().unwrap(),
+            "--public",
+            fresh_pk.to_str().unwrap(),
+            "--force",
+            "--json",
+        ]);
+        assert_eq!(sym_res.status.code(), Some(3));
+        assert_no_host_path("keygen symlink --force --json", &sym_res);
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
     }
 
     let _ = fs::remove_dir_all(&tmp);

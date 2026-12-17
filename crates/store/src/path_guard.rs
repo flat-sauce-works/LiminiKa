@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub use liminika_host::path_policy::{
-    MAX_ARCHIVE_PATH_BYTES, PathGuardError, is_windows_reserved_device_name,
+    MAX_ARCHIVE_PATH_BYTES, PathGuardError, PathSyntaxReason, is_windows_reserved_device_name,
     validate_archive_relative_path, validate_path_segment,
 };
 
@@ -36,7 +36,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
     }
     if raw_str.starts_with(r"\/") || raw_str.starts_with(r"/\") {
         return Err(PathGuardError::DisallowedPathSyntax(
-            "mixed leading separator prefix is rejected".to_string(),
+            PathSyntaxReason::MixedLeadingSeparator,
         ));
     }
 
@@ -57,8 +57,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
                     | Prefix::VerbatimUNC(_, _)
                     | Prefix::UNC(_, _) => {
                         return Err(PathGuardError::DisallowedPathSyntax(
-                            "Win32 device, UNC, or non-disk verbatim namespace prefix is rejected"
-                                .to_string(),
+                            PathSyntaxReason::DisallowedNamespacePrefix,
                         ));
                     }
                 }
@@ -84,7 +83,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
 
     if saw_disk_prefix && !saw_root_after_disk {
         return Err(PathGuardError::DisallowedPathSyntax(
-            "drive-relative path without root separator is rejected".to_string(),
+            PathSyntaxReason::DriveRelativePath,
         ));
     }
     if !saw_normal || !last_was_normal {
@@ -96,7 +95,7 @@ pub fn validate_local_output_path(path: &Path) -> Result<(), PathGuardError> {
 /// Returns `true` when `meta` describes a symbolic link or an NTFS reparse point such as a
 /// directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
 #[cfg(windows)]
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -104,8 +103,51 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 
 /// Returns `true` when `meta` describes a symbolic link.
 #[cfg(not(windows))]
-fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
+}
+
+/// Walks upward from `dir` to its deepest existing ancestor and fails closed if that ancestor is
+/// a symbolic link or Windows NTFS reparse point.
+///
+/// Inspecting only the deepest existing directory avoids false positives on standard OS root
+/// symlinks (such as macOS `/var -> /private/var`) while still rejecting symlink/junction parents
+/// before any directory creation occurs.
+///
+/// # Errors
+/// Returns [`PathGuardError`] if the deepest existing ancestor is a symlink/reparse point or
+/// cannot be inspected.
+pub fn reject_deepest_existing_ancestor_reparse(dir: &Path) -> Result<(), PathGuardError> {
+    let mut cur = dir;
+    let mut depth = 0usize;
+    loop {
+        if cur.as_os_str().is_empty() || cur == Path::new(".") {
+            return Ok(());
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(PathGuardError::SymlinkComponent { depth });
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return Ok(());
+                };
+                if parent == cur {
+                    return Ok(());
+                }
+                cur = parent;
+                depth = depth.saturating_add(1);
+            }
+            Err(_) => {
+                return Err(PathGuardError::DisallowedPathSyntax(
+                    PathSyntaxReason::MetadataInspectionFailed,
+                ));
+            }
+        }
+    }
 }
 
 /// Checks `path` via `symlink_metadata` and fails closed if `path` is a symlink or Windows NTFS
@@ -114,18 +156,18 @@ fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 /// # Errors
 /// Returns [`PathGuardError::SymlinkComponent`] if `path` is a symbolic link or NTFS reparse
 /// point, or [`PathGuardError::DisallowedPathSyntax`] on any other metadata inspection error.
-pub fn reject_symlink_or_reparse_at(path: &Path, label: &str) -> Result<(), PathGuardError> {
+pub fn reject_symlink_or_reparse_at(path: &Path, depth: usize) -> Result<(), PathGuardError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
-                return Err(PathGuardError::SymlinkComponent(label.to_string()));
+                return Err(PathGuardError::SymlinkComponent { depth });
             }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(PathGuardError::DisallowedPathSyntax(format!(
-            "failed to inspect path component `{label}`: {e}"
-        ))),
+        Err(_) => Err(PathGuardError::DisallowedPathSyntax(
+            PathSyntaxReason::MetadataInspectionFailed,
+        )),
     }
 }
 
@@ -147,7 +189,7 @@ pub fn validate_confined_relative_path(
     }
     if root.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(PathGuardError::DisallowedPathSyntax(
-            "confined root path must not contain parent traversal (`..`) components".to_string(),
+            PathSyntaxReason::ParentTraversalInRoot,
         ));
     }
     // Syntactically validate the joined path BEFORE any `fs::symlink_metadata` syscall so UNC
@@ -159,16 +201,12 @@ pub fn validate_confined_relative_path(
     }
     validate_local_output_path(&precheck)?;
 
-    let normalized_root = root.components().as_path();
-    let root_label = normalized_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("<root>");
-    reject_symlink_or_reparse_at(normalized_root, root_label)?;
-    let mut cur = root.to_path_buf();
-    for segment in relative.split('/') {
+    let normalized_root: PathBuf = root.components().collect();
+    reject_symlink_or_reparse_at(&normalized_root, 0)?;
+    let mut cur = normalized_root;
+    for (idx, segment) in relative.split('/').enumerate() {
         cur.push(segment);
-        reject_symlink_or_reparse_at(&cur, segment)?;
+        reject_symlink_or_reparse_at(&cur, idx + 1)?;
     }
     Ok(cur)
 }
@@ -183,7 +221,7 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
     }
     if raw.starts_with(r"\\.\") || raw.starts_with(r"//./") {
         return Err(PathGuardError::DisallowedPathSyntax(
-            "Win32 device namespace prefix (\\\\.\\) is rejected".to_string(),
+            PathSyntaxReason::DisallowedNamespacePrefix,
         ));
     }
 
@@ -193,7 +231,7 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
     let remainder = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         if bytes.len() < 3 || !matches!(bytes[2], b'/' | b'\\') {
             return Err(PathGuardError::DisallowedPathSyntax(
-                "drive-relative path without root separator is rejected".to_string(),
+                PathSyntaxReason::DriveRelativePath,
             ));
         }
         &raw[2..]
@@ -207,13 +245,12 @@ pub fn validate_windows_style_output_path(raw: &str) -> Result<(), PathGuardErro
             &stripped[2..]
         } else {
             return Err(PathGuardError::DisallowedPathSyntax(
-                "Win32 non-disk or drive-relative verbatim prefix (\\\\?\\) is rejected"
-                    .to_string(),
+                PathSyntaxReason::DisallowedNamespacePrefix,
             ));
         }
     } else if starts_two_seps {
         return Err(PathGuardError::DisallowedPathSyntax(
-            "UNC or mixed-separator network path prefix is rejected".to_string(),
+            PathSyntaxReason::DisallowedNamespacePrefix,
         ));
     } else {
         raw
@@ -363,7 +400,7 @@ mod tests {
         if linked {
             let err = validate_confined_relative_path(&link_root, "spaces/root.lmnkl")
                 .expect_err("symlink or junction root must be rejected");
-            assert!(matches!(err, PathGuardError::SymlinkComponent(_)));
+            assert!(matches!(err, PathGuardError::SymlinkComponent { .. }));
 
             // Trailing separator on junction/symlink root must also be rejected without
             // dereferencing.
@@ -374,7 +411,19 @@ mod tests {
             ));
             let err_sep = validate_confined_relative_path(&with_sep, "spaces/root.lmnkl")
                 .expect_err("trailing-separator symlink/junction root must be rejected");
-            assert!(matches!(err_sep, PathGuardError::SymlinkComponent(_)));
+            assert!(matches!(err_sep, PathGuardError::SymlinkComponent { .. }));
+
+            // Trailing `/.` (`CurDir`) on junction/symlink root must also be rejected (Store-P1-4).
+            let with_dot = link_root.join(".");
+            let err_dot = validate_confined_relative_path(&with_dot, "spaces/root.lmnkl")
+                .expect_err("trailing-CurDir symlink/junction root must be rejected");
+            assert!(matches!(err_dot, PathGuardError::SymlinkComponent { .. }));
+
+            // Direct parent-directory reparse guard (Store-P1-5).
+            assert!(matches!(
+                reject_symlink_or_reparse_at(&link_root, 0),
+                Err(PathGuardError::SymlinkComponent { .. })
+            ));
             let _ = fs::remove_dir(&link_root);
         }
 

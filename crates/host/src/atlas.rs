@@ -2,33 +2,37 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Runtime domain-agnostic metacognitive registry: immutable [`TopologyAtlas`] (structural SSOT
-//! sealed by separated `public_base_crc32` and `active_map_crc32`) paired with a strictly separated
-//! mutable [`DynamicSpaceTable`] (`64 B` dormant [`liminika_liminal::BoundaryPulse`] array with
-//! O(1) turn updates).
+//! sealed by visibility-scoped `public_base_crc32` and `map_crc32`) paired with a strictly
+//! separated mutable [`DynamicSpaceTable`] (`64 B` dormant [`liminika_liminal::BoundaryPulse`]
+//! array with O(1) turn updates).
 //!
 //! Structural mutations require consuming a
-//! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::SeamMatchInfo`]`>`
-//! issued solely by `Lv.1` `liminika_kernel::seam` (never forged or loosened inside host code).
+//! [`liminika_liminal::Clearance`]`<`[`liminika_liminal::Commit`]`, `[`liminika_kernel::JunctionMatchInfo`]`>`
+//! issued solely by `Lv.1` `liminika_kernel::junction` (never forged or loosened inside host code).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use liminika_core::compute_crc32_ieee;
 use liminika_kernel::{
-    PhysicalBoundSpec, ResonancePolicy, SeamMatchInfo, SpaceTopology, TopologyError,
+    JunctionMatchInfo, PhysicalBoundSpec, ResidualPolicy, SpaceTopology, TopologyError,
+    ValidatedTopology, ValidatedTopologyRef,
 };
 use liminika_liminal::{
     BoundaryPulse, CROSS_SPACE_PROPAGATED_TAG_MASK, Clearance, Commit, Lacuna, MAX_POLICY_CLAUSES,
-    MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY,
-    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_EXTERIOR_ALERT,
+    MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_NOMINAL_RETURN,
     PULSE_FLAG_POLICY_VETO, PolicyTag, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
     TemporalKind, propagate_upward, restrict_blocks_egress,
 };
 
 use crate::clock::AbsenceClockMode;
-use crate::domain_map::{DomainMapFilter, render_static_domain_map_mermaid};
-use crate::path_policy::{PathGuardError, validate_archive_relative_path};
+use crate::domain_map::{
+    DomainMapFilter, TelemetryScope, is_pulse_public_eligible, is_space_public_eligible,
+    render_static_domain_map_mermaid_scoped,
+};
+use crate::path_policy::{PathGuardError, PathSyntaxReason, validate_archive_relative_path};
 use crate::telemetry::HOST_BOUND_AXES;
 
 /// Unique dense index identifying one space inside a [`TopologyAtlas`].
@@ -98,7 +102,7 @@ pub struct SpaceBlueprint {
     pub temporal_kind: TemporalKind,
     /// `true` when this space is strictly local-only (never exported into `.lmnkp`).
     pub is_local_only: bool,
-    /// Static 4x8-bit locality signature hint for zero-unfold dormant resonance matching.
+    /// Static 4x8-bit locality signature hint for zero-unfold dormant locality matching.
     pub locality_sig_hint: u32,
     /// Optional domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
     pub domain_tag: u16,
@@ -106,13 +110,13 @@ pub struct SpaceBlueprint {
     pub topology: SpaceTopology,
     /// Turn-cadence physical bound specifications for [`HOST_BOUND_AXES`].
     pub bound_specs: [PhysicalBoundSpec; HOST_BOUND_AXES],
-    /// Residual trace operating mode (`Strict` vs `Echo`) and evaporation parameters.
-    pub resonance: ResonancePolicy,
+    /// Residual trace operating mode (`Strict` vs `Residual`) and decay parameters.
+    pub residual: ResidualPolicy,
     /// Backing storage locator for `.lmnk` / `.lmnkl`.
     pub page_locator: PageLocator,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
-    /// Optional per-space absence evaporation clock mode (`HostPhysicalSec` strictly at
+    /// Optional per-space absence decay clock mode (`HostPhysicalSec` strictly at
     /// `depth <= 1`; `ParentTurns` at any `Temporal` depth; disabled for `Timeless`).
     pub absence_mode: Option<AbsenceClockMode>,
 }
@@ -149,20 +153,23 @@ pub struct SpaceNode {
     pub transitive_tags: PolicyTag,
     /// Transitive upward-propagated restriction bits from this space and all descendants.
     pub transitive_restrict: u8,
-    /// Resolved absence evaporation clock mode enforced by depth and temporal kind.
+    /// Resolved absence decay clock mode enforced by depth and temporal kind.
     pub absence_mode: AbsenceClockMode,
     /// Domain classification tag stamped onto emitted `BoundaryPulse::domain_tag`.
     pub domain_tag: u16,
-    /// 4x8-bit locality signature hint for dormant resonance routing.
+    /// 4x8-bit locality signature hint for dormant locality routing.
     pub locality_sig_hint: u32,
     /// Deterministic IEEE CRC32 over this space's canonical [`SpaceTopology`].
     pub topology_crc32: u32,
+    /// Deterministic IEEE CRC32 binding this space's identity (`name`, parent, `is_local_only`,
+    /// canonical `state_rel`) to its `.lmnkl` v3 state file.
+    pub space_binding_crc32: u32,
     /// Optional opaque executor slot handle.
     pub executor_slot: Option<ExecutorSlotId>,
 }
 
 /// Structured fail-closed error returned while constructing or mutating a [`TopologyAtlas`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtlasError {
     /// Blueprint contained zero spaces or exceeded `u32::MAX` capacity.
     EmptyBlueprint,
@@ -173,7 +180,7 @@ pub enum AtlasError {
         /// Underlying `Lv.1` validation error.
         error: TopologyError,
     },
-    /// Physical bound specification or resonance policy failed `Lv.1` validation.
+    /// Physical bound specification or residual policy failed `Lv.1` validation.
     InvalidPolicy {
         /// Offending space index.
         space_index: usize,
@@ -218,12 +225,21 @@ pub enum AtlasError {
         /// Local-only parent space index.
         parent_index: usize,
     },
+    /// Portable (`!is_local_only`) space declared a confidential or egress-blocking port
+    /// (`POLICY_TAG_SECRET`, `POLICY_TAG_LOCAL_ONLY`, `RESTRICT_LOCAL_ONLY`, or
+    /// `RESTRICT_NO_EGRESS`), violating the two-zone confinement axiom.
+    ConfidentialPortInPortableSpace {
+        /// Offending portable space index.
+        space_index: usize,
+        /// Port index carrying the confidential marker.
+        port: u8,
+    },
     /// Structural mutation clearance carried `UNTRUSTED_IN` or `RESTRICT_EPHEMERAL`.
     UntrustedMutationClearance,
     /// Distinct [`SpaceTopology`] templates exceeded the `u16` intern table limit (`65,535`).
     TopologyTemplateOverflow,
     /// Space declared an absence clock incompatible with its tree depth (`HostPhysicalSec` at
-    /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence evaporation).
+    /// `depth >= 2`) or temporal ontology (`Timeless` with non-disabled absence decay).
     InvalidAbsenceClock {
         /// Offending space index.
         space_index: usize,
@@ -255,7 +271,7 @@ impl fmt::Display for AtlasError {
             Self::InvalidPolicy { space_index } => {
                 write!(
                     f,
-                    "space {space_index} has invalid bound spec or resonance policy"
+                    "space {space_index} has invalid bound spec or residual policy"
                 )
             }
             Self::InvalidLocator { space_index, error } => {
@@ -290,6 +306,10 @@ impl fmt::Display for AtlasError {
             } => write!(
                 f,
                 "portable space {space_index} cannot attach under local_only parent {parent_index}"
+            ),
+            Self::ConfidentialPortInPortableSpace { space_index, port } => write!(
+                f,
+                "portable space {space_index} cannot declare confidential or egress-blocking port {port}"
             ),
             Self::UntrustedMutationClearance => {
                 f.write_str("structural mutation clearance carries untrusted or ephemeral taint")
@@ -349,6 +369,32 @@ pub fn compute_topology_crc32(topology: &SpaceTopology) -> u32 {
     compute_crc32_ieee(&buf)
 }
 
+/// Computes a deterministic IEEE 802.3 CRC32 binding a `.lmnkl` v3 dormant state file to one
+/// specific space identity (`space_name`, `parent_name`, `is_local_only`, and canonical
+/// ASCII-lowercase `state_rel`).
+#[must_use]
+pub fn compute_space_binding_crc32(
+    space_name: &str,
+    parent_name: Option<&str>,
+    is_local_only: bool,
+    state_rel: Option<&str>,
+) -> u32 {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(b"LMNKL-BIND-V3");
+    buf.extend_from_slice(&(space_name.len() as u32).to_le_bytes());
+    buf.extend_from_slice(space_name.as_bytes());
+    let parent = parent_name.unwrap_or("");
+    buf.extend_from_slice(&(parent.len() as u32).to_le_bytes());
+    buf.extend_from_slice(parent.as_bytes());
+    buf.push(u8::from(is_local_only));
+    let rel = state_rel.unwrap_or("");
+    buf.extend_from_slice(&(rel.len() as u32).to_le_bytes());
+    for byte in rel.bytes() {
+        buf.push(byte.to_ascii_lowercase());
+    }
+    compute_crc32_ieee(&buf)
+}
+
 /// Immutable RAM-resident structural registry of spaces (domain-agnostic, lock-free via `Arc`).
 ///
 /// Mutable per-turn pulses and step counters live strictly outside this struct inside
@@ -356,17 +402,24 @@ pub fn compute_topology_crc32(topology: &SpaceTopology) -> u32 {
 #[derive(Debug, Clone)]
 pub struct TopologyAtlas {
     public_base_crc32: u32,
-    active_map_crc32: u32,
+    full_map_crc32: u32,
     nodes: Box<[SpaceNode]>,
-    child_ranges: Box<[(u32, u16)]>,
+    /// `(offset, total_len, public_len)` into `child_ids` (`8 B`, reusing former tuple padding).
+    /// Public-eligible children occupy `[offset .. offset + public_len]`.
+    child_ranges: Box<[(u32, u16, u16)]>,
     child_ids: Box<[SpaceId]>,
     cross_link_ranges: Box<[(u32, u16)]>,
     cross_links: Box<[CrossBoundaryLink]>,
     subtree_ranges: Box<[(u32, u32)]>,
+    /// Populated only when at least one space is non-public; `None` means `subtree_ranges` is
+    /// already 100% public-eligible (zero extra RAM on pure-public atlases).
+    public_subtree_ranges: Option<Box<[(u32, u32)]>>,
     dfs_order: Box<[SpaceId]>,
+    /// Populated only when at least one space is non-public; `None` aliases `dfs_order`.
+    public_dfs_order: Option<Box<[SpaceId]>>,
     names: Box<[String]>,
     locators: Box<[PageLocator]>,
-    topology_templates: Box<[SpaceTopology]>,
+    topology_templates: Box<[ValidatedTopology]>,
     topology_indices: Box<[u16]>,
 }
 
@@ -375,11 +428,11 @@ impl TopologyAtlas {
     /// `Arc<TopologyAtlas>` fail-closed.
     ///
     /// Enforces:
-    /// 1. Every `SpaceTopology`, `PhysicalBoundSpec`, `ResonancePolicy`, and `PageLocator` validity.
+    /// 1. Every `SpaceTopology`, `PhysicalBoundSpec`, `ResidualPolicy`, and `PageLocator` validity.
     /// 2. Unique parent-port bindings and strict acyclicity (zero cycles).
     /// 3. Pre-unfold transitive taint audit rejecting static indirect leaks of `LOCAL_ONLY` or
     ///    `SECRET | UNTRUSTED_IN` into `EGRESS_SINK` lanes.
-    /// 4. Separated `public_base_crc32` (portable spaces only) and `active_map_crc32` (all spaces).
+    /// 4. Separated `public_base_crc32` (portable spaces only) and full `map_crc32` (all spaces).
     ///
     /// # Errors
     /// Returns [`AtlasError`] on any structural, validation, cycle, or static taint violation.
@@ -390,18 +443,39 @@ impl TopologyAtlas {
         }
 
         let mut topo_crcs = Vec::with_capacity(n);
+        let mut validated_topos = Vec::with_capacity(n);
         let mut bound_ports: BTreeSet<(usize, u8)> = BTreeSet::new();
+        let mut seen_state_rels: BTreeSet<String> = BTreeSet::new();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut indegree: Vec<usize> = vec![0; n];
 
         for (idx, sp) in blueprint.spaces.iter().enumerate() {
-            if let Err(error) = sp.topology.validate() {
-                return Err(AtlasError::InvalidTopology {
-                    space_index: idx,
-                    error,
-                });
+            let vtopo = match ValidatedTopology::try_new(sp.topology) {
+                Ok(v) => v,
+                Err(error) => {
+                    return Err(AtlasError::InvalidTopology {
+                        space_index: idx,
+                        error,
+                    });
+                }
+            };
+            validated_topos.push(vtopo);
+            if !sp.is_local_only {
+                let p_cnt = (sp.topology.port_count as usize).min(MAX_PORTS);
+                for (p_idx, port) in sp.topology.ports.iter().take(p_cnt).enumerate() {
+                    if port
+                        .policy_tag
+                        .has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+                        || restrict_blocks_egress(port.restrict_mask)
+                    {
+                        return Err(AtlasError::ConfidentialPortInPortableSpace {
+                            space_index: idx,
+                            port: p_idx as u8,
+                        });
+                    }
+                }
             }
-            if !sp.resonance.is_valid()
+            if !sp.residual.is_valid()
                 || sp.bound_specs.iter().any(|b| !b.is_valid())
                 || sp.topology.is_timeless_domain() != (sp.temporal_kind == TemporalKind::Timeless)
             {
@@ -413,13 +487,21 @@ impl TopologyAtlas {
                     error,
                 });
             }
-            if let Some(ref state_rel) = sp.page_locator.state_rel
-                && let Err(error) = validate_archive_relative_path(state_rel)
-            {
-                return Err(AtlasError::InvalidLocator {
-                    space_index: idx,
-                    error,
-                });
+            if let Some(ref state_rel) = sp.page_locator.state_rel {
+                if let Err(error) = validate_archive_relative_path(state_rel) {
+                    return Err(AtlasError::InvalidLocator {
+                        space_index: idx,
+                        error,
+                    });
+                }
+                if !seen_state_rels.insert(state_rel.to_ascii_lowercase()) {
+                    return Err(AtlasError::InvalidLocator {
+                        space_index: idx,
+                        error: PathGuardError::DisallowedPathSyntax(
+                            PathSyntaxReason::DuplicateStateLocator,
+                        ),
+                    });
+                }
             }
             if let Some(p_idx) = sp.parent {
                 if p_idx >= n || p_idx == idx {
@@ -662,14 +744,36 @@ impl TopologyAtlas {
             }
         }
 
-        // Pack CSR child slices, CSR cross-boundary links, and iterative Euler-tour DFS slices.
+        // Pre-classify public eligibility so CSR child slices pack public-eligible children first
+        // (`[offset .. offset + public_len]`) with zero duplicate child storage.
+        let is_public_flags: Vec<bool> = (0..n)
+            .map(|u| {
+                is_space_public_eligible(
+                    blueprint.spaces[u].is_local_only,
+                    trans_tags[u],
+                    trans_restrict[u],
+                )
+            })
+            .collect();
         let mut child_ranges = Vec::with_capacity(n);
         let mut child_ids = Vec::with_capacity(n);
-        for children in &adj {
+        for children in &mut adj {
+            let mut pub_first = Vec::with_capacity(children.len());
+            let mut conf_rest = Vec::new();
+            for &c in children.iter() {
+                if is_public_flags[c] {
+                    pub_first.push(c);
+                } else {
+                    conf_rest.push(c);
+                }
+            }
+            let pub_len = pub_first.len() as u16;
+            pub_first.extend_from_slice(&conf_rest);
+            *children = pub_first;
             let offset = child_ids.len() as u32;
-            let len = children.len() as u16;
-            child_ranges.push((offset, len));
-            for &c in children {
+            let total_len = children.len() as u16;
+            child_ranges.push((offset, total_len, pub_len));
+            for &c in children.iter() {
                 child_ids.push(SpaceId(c as u32));
             }
         }
@@ -690,27 +794,34 @@ impl TopologyAtlas {
         let mut nodes = Vec::with_capacity(n);
         let mut names = Vec::with_capacity(n);
         let mut locators = Vec::with_capacity(n);
-        let mut topology_templates: Vec<SpaceTopology> = Vec::new();
+        let mut topology_templates: Vec<ValidatedTopology> = Vec::new();
         let mut topology_indices: Vec<u16> = Vec::with_capacity(n);
-        let mut crc_buckets: HashMap<u32, Vec<u16>> = HashMap::new();
+        let mut crc_buckets: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
 
         for (idx, sp) in blueprint.spaces.iter().enumerate() {
             let topo_crc = topo_crcs[idx];
             let bucket = crc_buckets.entry(topo_crc).or_default();
             let tmpl_idx = if let Some(&existing) = bucket
                 .iter()
-                .find(|&&ti| topology_templates[usize::from(ti)] == sp.topology)
+                .find(|&&ti| *topology_templates[usize::from(ti)].inner() == sp.topology)
             {
                 existing
             } else {
                 let next_idx = u16::try_from(topology_templates.len())
                     .map_err(|_| AtlasError::TopologyTemplateOverflow)?;
-                topology_templates.push(sp.topology);
+                topology_templates.push(validated_topos[idx]);
                 bucket.push(next_idx);
                 next_idx
             };
             topology_indices.push(tmpl_idx);
 
+            let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
+            let space_binding_crc32 = compute_space_binding_crc32(
+                &sp.name,
+                parent_name,
+                sp.is_local_only,
+                sp.page_locator.state_rel.as_deref(),
+            );
             let node = SpaceNode {
                 id: SpaceId(idx as u32),
                 parent: sp.parent.map(|p| SpaceId(p as u32)),
@@ -726,9 +837,9 @@ impl TopologyAtlas {
                 domain_tag: sp.domain_tag,
                 locality_sig_hint: sp.locality_sig_hint,
                 topology_crc32: topo_crc,
+                space_binding_crc32,
                 executor_slot: sp.executor_slot,
             };
-            let parent_name = sp.parent.map(|p| blueprint.spaces[p].name.as_str());
             append_active_node_digest(&mut act_hash_buf, &node, &sp.name, parent_name);
             if !sp.is_local_only {
                 append_public_node_digest(&mut pub_hash_buf, &node, &sp.name, parent_name);
@@ -751,18 +862,48 @@ impl TopologyAtlas {
         }
 
         let public_base_crc32 = compute_crc32_ieee(&pub_hash_buf);
-        let active_map_crc32 = compute_crc32_ieee(&act_hash_buf);
+        let full_map_crc32 = compute_crc32_ieee(&act_hash_buf);
+
+        // When every space is public-eligible, reuse `dfs_order` and `subtree_ranges` directly
+        // with zero extra allocation; otherwise build prefix-mapped public CSR indices (`O(N)`
+        // build, `O(1)` Zero-Touch lookup).
+        let all_public = is_public_flags.iter().all(|&flag| flag);
+        let (public_dfs_order, public_subtree_ranges) = if all_public {
+            (None, None)
+        } else {
+            let mut public_prefix = Vec::with_capacity(dfs_order.len() + 1);
+            let mut pub_dfs = Vec::new();
+            public_prefix.push(0u32);
+            for &id in &dfs_order {
+                if is_public_flags[id.index()] {
+                    pub_dfs.push(id);
+                }
+                public_prefix.push(pub_dfs.len() as u32);
+            }
+            let mut pub_sub = Vec::with_capacity(n);
+            for &(start, len) in &subtree_ranges {
+                let p_start = public_prefix[start as usize];
+                let p_end = public_prefix[(start as usize) + (len as usize)];
+                pub_sub.push((p_start, p_end.saturating_sub(p_start)));
+            }
+            (
+                Some(pub_dfs.into_boxed_slice()),
+                Some(pub_sub.into_boxed_slice()),
+            )
+        };
 
         Ok(Arc::new(Self {
             public_base_crc32,
-            active_map_crc32,
+            full_map_crc32,
             nodes: nodes.into_boxed_slice(),
             child_ranges: child_ranges.into_boxed_slice(),
             child_ids: child_ids.into_boxed_slice(),
             cross_link_ranges: cross_link_ranges.into_boxed_slice(),
             cross_links: cross_links.into_boxed_slice(),
             subtree_ranges: subtree_ranges.into_boxed_slice(),
+            public_subtree_ranges,
             dfs_order: dfs_order.into_boxed_slice(),
+            public_dfs_order,
             names: names.into_boxed_slice(),
             locators: locators.into_boxed_slice(),
             topology_templates: topology_templates.into_boxed_slice(),
@@ -771,9 +912,9 @@ impl TopologyAtlas {
     }
 
     /// Atomically constructs a replacement immutable `Arc<TopologyAtlas>` **only** after consuming
-    /// a `Lv.1`-minted [`Clearance<Commit, SeamMatchInfo>`].
+    /// a `Lv.1`-minted [`Clearance<Commit, JunctionMatchInfo>`].
     ///
-    /// Because `Clearance::mint_verified` is strictly confined to `crates/kernel/src/seam.rs`, no
+    /// Because `Clearance::mint_verified` is strictly confined to `crates/kernel/src/junction.rs`, no
     /// untrusted (`UNTRUSTED_IN`) or ephemeral (`RESTRICT_EPHEMERAL`) proposal can ever acquire
     /// commit clearance to mutate the live topology graph.
     ///
@@ -781,7 +922,7 @@ impl TopologyAtlas {
     /// Returns [`AtlasError`] if the clearance carries unexpected taint or `next_blueprint` fails
     /// structural or static safety validation.
     pub fn commit_mutation(
-        clearance: Clearance<Commit, SeamMatchInfo>,
+        clearance: Clearance<Commit, JunctionMatchInfo>,
         next_blueprint: &AtlasBlueprint,
     ) -> Result<Arc<Self>, AtlasError> {
         let info = clearance.into_inner();
@@ -816,11 +957,16 @@ impl TopologyAtlas {
         self.public_base_crc32
     }
 
-    /// CRC32 over the complete active graph (portable plus local-only spaces).
+    /// Visibility-scoped structural map CRC32 (`public_base_crc32` under
+    /// [`TelemetryScope::PublicOnly`]; complete graph digest under
+    /// [`TelemetryScope::LocalInclusive`]).
     #[inline(always)]
     #[must_use]
-    pub const fn active_map_crc32(&self) -> u32 {
-        self.active_map_crc32
+    pub const fn map_crc32(&self, scope: TelemetryScope) -> u32 {
+        match scope {
+            TelemetryScope::PublicOnly => self.public_base_crc32,
+            TelemetryScope::LocalInclusive => self.full_map_crc32,
+        }
     }
 
     /// Borrows immutable descriptor for `id`.
@@ -847,12 +993,23 @@ impl TopologyAtlas {
     /// Returns the slice of direct child [`SpaceId`] entries folded into `id`.
     #[inline(always)]
     #[must_use]
-    pub fn children(&self, id: SpaceId) -> &[SpaceId] {
-        let Some(&(offset, len)) = self.child_ranges.get(id.index()) else {
+    pub(crate) fn children(&self, id: SpaceId) -> &[SpaceId] {
+        let Some(&(offset, total_len, _)) = self.child_ranges.get(id.index()) else {
             return &[];
         };
         let start = offset as usize;
-        let end = start + (len as usize);
+        let end = start + (total_len as usize);
+        &self.child_ids[start..end]
+    }
+
+    #[inline(always)]
+    #[must_use]
+    fn public_children(&self, id: SpaceId) -> &[SpaceId] {
+        let Some(&(offset, _, public_len)) = self.child_ranges.get(id.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + (public_len as usize);
         &self.child_ids[start..end]
     }
 
@@ -873,7 +1030,7 @@ impl TopologyAtlas {
     /// (`O(K)` slice).
     #[inline(always)]
     #[must_use]
-    pub fn subtree_members(&self, root: SpaceId) -> &[SpaceId] {
+    pub(crate) fn subtree_members(&self, root: SpaceId) -> &[SpaceId] {
         let Some(&(offset, len)) = self.subtree_ranges.get(root.index()) else {
             return &[];
         };
@@ -882,43 +1039,145 @@ impl TopologyAtlas {
         &self.dfs_order[start..end]
     }
 
-    /// Extracts space IDs matching `filter` strictly in `O(K)` time where `K` is the number of
-    /// returned spaces.
+    #[inline(always)]
     #[must_use]
-    pub fn filter_spaces(&self, filter: DomainMapFilter) -> Vec<SpaceId> {
-        match filter {
-            DomainMapFilter::All => self.dfs_order.to_vec(),
-            DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
-            DomainMapFilter::BoundedSubtree { root, max_depth } => {
-                let Some(root_node) = self.node(root) else {
-                    return Vec::new();
-                };
-                let max_abs_depth = root_node.depth.saturating_add(max_depth);
-                let mut out = Vec::new();
-                let mut stack = vec![root];
-                while let Some(u) = stack.pop() {
-                    let Some(u_node) = self.node(u) else {
-                        continue;
+    fn public_subtree_members(&self, root: SpaceId) -> &[SpaceId] {
+        let (Some(ranges), Some(order)) = (&self.public_subtree_ranges, &self.public_dfs_order)
+        else {
+            return self.subtree_members(root);
+        };
+        let Some(&(offset, len)) = ranges.get(root.index()) else {
+            return &[];
+        };
+        let start = offset as usize;
+        let end = start + (len as usize);
+        &order[start..end]
+    }
+
+    /// Returns the precomputed DFS pre-order slice of strictly public-eligible [`SpaceId`]
+    /// entries (`O(1)` access; zero touches of `local_only` or secret-tainted spaces).
+    #[inline(always)]
+    #[must_use]
+    pub fn public_spaces(&self) -> &[SpaceId] {
+        self.public_dfs_order.as_deref().unwrap_or(&self.dfs_order)
+    }
+
+    /// Extracts space IDs matching `filter` and visibility `scope` in `O(K)` time.
+    ///
+    /// Under [`TelemetryScope::PublicOnly`], `All`, `Subtree`, and `BoundedSubtree` read strictly
+    /// from the precomputed public CSR indices (`0` touches of `local_only` / secret spaces).
+    #[must_use]
+    pub fn filter_spaces_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> Vec<SpaceId> {
+        self.filter_spaces_scoped_counted(filter, scope).0
+    }
+
+    /// Extracts space IDs matching `filter` and visibility `scope` together with the exact
+    /// deterministic number of nodes visited during selection (for Zero-Touch non-interference
+    /// verification).
+    #[must_use]
+    pub fn filter_spaces_scoped_counted(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> (Vec<SpaceId>, usize) {
+        match scope {
+            TelemetryScope::PublicOnly => match filter {
+                DomainMapFilter::All => {
+                    let out = self.public_spaces().to_vec();
+                    let visited = out.len();
+                    (out, visited)
+                }
+                DomainMapFilter::Subtree(root) => {
+                    let out = self.public_subtree_members(root).to_vec();
+                    let visited = out.len();
+                    (out, visited)
+                }
+                DomainMapFilter::BoundedSubtree { root, max_depth } => {
+                    let Some(root_node) = self.node(root) else {
+                        return (Vec::new(), 0);
                     };
-                    out.push(u);
-                    if u_node.depth < max_abs_depth {
-                        let ch = self.children(u);
-                        for &c in ch.iter().rev() {
-                            stack.push(c);
+                    let max_abs_depth = root_node.depth.saturating_add(max_depth);
+                    if is_space_public_eligible(
+                        root_node.is_local_only,
+                        root_node.transitive_tags,
+                        root_node.transitive_restrict,
+                    ) {
+                        let mut out = Vec::new();
+                        let mut stack = vec![root];
+                        while let Some(u) = stack.pop() {
+                            let Some(u_node) = self.node(u) else {
+                                continue;
+                            };
+                            out.push(u);
+                            if u_node.depth < max_abs_depth {
+                                for &c in self.public_children(u).iter().rev() {
+                                    stack.push(c);
+                                }
+                            }
                         }
+                        let visited = out.len();
+                        (out, visited)
+                    } else {
+                        let pub_sub = self.public_subtree_members(root);
+                        if pub_sub.is_empty() {
+                            return (Vec::new(), 0);
+                        }
+                        let mut out = Vec::new();
+                        let mut visited = 0usize;
+                        for &u in pub_sub {
+                            visited += 1;
+                            if self.node(u).is_some_and(|n| n.depth <= max_abs_depth) {
+                                out.push(u);
+                            }
+                        }
+                        (out, visited)
                     }
                 }
-                out
+            },
+            TelemetryScope::LocalInclusive => {
+                let out = match filter {
+                    DomainMapFilter::All => self.dfs_order.to_vec(),
+                    DomainMapFilter::Subtree(root) => self.subtree_members(root).to_vec(),
+                    DomainMapFilter::BoundedSubtree { root, max_depth } => {
+                        let Some(root_node) = self.node(root) else {
+                            return (Vec::new(), 0);
+                        };
+                        let max_abs_depth = root_node.depth.saturating_add(max_depth);
+                        let mut out = Vec::new();
+                        let mut stack = vec![root];
+                        while let Some(u) = stack.pop() {
+                            let Some(u_node) = self.node(u) else {
+                                continue;
+                            };
+                            out.push(u);
+                            if u_node.depth < max_abs_depth {
+                                for &c in self.children(u).iter().rev() {
+                                    stack.push(c);
+                                }
+                            }
+                        }
+                        out
+                    }
+                };
+                let visited = out.len();
+                (out, visited)
             }
         }
     }
 
-    /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter`,
-    /// separating `Temporal` trees from `Timeless` spaces and distinguishing solid time-ownership
-    /// edges from dashed non-unfolding [`CrossBoundaryLink`] edges.
+    /// Renders a Mode-1 static domain blueprint Mermaid `flowchart TD` diagram over `filter` and
+    /// visibility `scope`.
     #[must_use]
-    pub fn render_domain_map_mermaid(&self, filter: DomainMapFilter) -> String {
-        render_static_domain_map_mermaid(self, filter)
+    pub fn render_domain_map_mermaid_scoped(
+        &self,
+        filter: DomainMapFilter,
+        scope: TelemetryScope,
+    ) -> String {
+        render_static_domain_map_mermaid_scoped(self, filter, scope)
     }
 
     /// Borrows the deduplicated shared [`SpaceTopology`] template assigned to `id`.
@@ -926,7 +1185,27 @@ impl TopologyAtlas {
     #[must_use]
     pub fn topology(&self, id: SpaceId) -> Option<&SpaceTopology> {
         let &tmpl_idx = self.topology_indices.get(id.index())?;
-        self.topology_templates.get(usize::from(tmpl_idx))
+        self.topology_templates
+            .get(usize::from(tmpl_idx))
+            .map(ValidatedTopology::inner)
+    }
+
+    /// Borrows the deduplicated pre-validated [`ValidatedTopologyRef`] proof assigned to `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn validated_topology(&self, id: SpaceId) -> Option<ValidatedTopologyRef<'_>> {
+        let &tmpl_idx = self.topology_indices.get(id.index())?;
+        self.topology_templates
+            .get(usize::from(tmpl_idx))
+            .map(ValidatedTopology::as_ref)
+    }
+
+    /// Returns a copy of the pre-validated [`ValidatedTopology`] proof assigned to `id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn validated_topology_owned(&self, id: SpaceId) -> Option<ValidatedTopology> {
+        let &tmpl_idx = self.topology_indices.get(id.index())?;
+        self.topology_templates.get(usize::from(tmpl_idx)).copied()
     }
 
     /// Returns the number of unique deduplicated [`SpaceTopology`] templates held by this atlas.
@@ -954,7 +1233,15 @@ impl TopologyAtlas {
             + std::mem::size_of_val(self.cross_link_ranges.as_ref())
             + std::mem::size_of_val(self.cross_links.as_ref())
             + std::mem::size_of_val(self.subtree_ranges.as_ref())
+            + self
+                .public_subtree_ranges
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
             + std::mem::size_of_val(self.dfs_order.as_ref())
+            + self
+                .public_dfs_order
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
             + std::mem::size_of_val(self.names.as_ref())
             + std::mem::size_of_val(self.locators.as_ref())
             + self.topology_storage_bytes();
@@ -968,23 +1255,38 @@ impl TopologyAtlas {
     }
 
     /// Projects this immutable atlas (plus optional live [`DynamicSpaceTable`] telemetry) into a
-    /// human-readable Mermaid `flowchart TD` diagram directly from the runtime SSOT.
+    /// visibility-scoped human-readable Mermaid `flowchart TD` diagram directly from the runtime
+    /// SSOT.
     #[must_use]
-    pub fn render_mermaid(&self, dynamic: Option<&DynamicSpaceTable>) -> String {
+    pub fn render_mermaid(
+        &self,
+        dynamic: Option<&DynamicSpaceTable>,
+        scope: TelemetryScope,
+    ) -> String {
         let mut out = String::from("flowchart TD\n");
-        for node in self.nodes.iter() {
-            let id = node.id;
+        let selected: &[SpaceId] = match scope {
+            TelemetryScope::PublicOnly => self.public_spaces(),
+            TelemetryScope::LocalInclusive => &self.dfs_order,
+        };
+        let visible_set: BTreeSet<SpaceId> = selected.iter().copied().collect();
+        for &id in selected {
+            let Some(node) = self.node(id) else {
+                continue;
+            };
             let label = escape_mermaid_label(self.name(id).unwrap_or("space"));
             let scope_badge = if node.is_local_only {
                 "LocalOnly"
             } else {
                 "Portable"
             };
-            let state_badge = match dynamic.and_then(|d| d.pulse(id)) {
+            let pulse = dynamic
+                .and_then(|d| d.pulse(id))
+                .filter(|p| scope == TelemetryScope::LocalInclusive || is_pulse_public_eligible(p));
+            let state_badge = match pulse {
                 None => "Dormant",
                 Some(p) if p.is_fault() => "Fault",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0 => "Veto",
-                Some(p) if (p.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0 => "Calm",
+                Some(p) if (p.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0 => "Nominal",
                 Some(p) if (p.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0 => "Exterior",
                 Some(p) if matches!(p.lacuna(), Lacuna::Interior) => "Interior",
                 Some(_) => "Dormant",
@@ -994,8 +1296,13 @@ impl TopologyAtlas {
                 id.0, label, scope_badge, state_badge
             ));
         }
-        for node in self.nodes.iter() {
-            if let Some(parent) = node.parent {
+        for &id in selected {
+            let Some(node) = self.node(id) else {
+                continue;
+            };
+            if let Some(parent) = node.parent
+                && visible_set.contains(&parent)
+            {
                 out.push_str(&format!(
                     "  S{} -->|\"p{} tags=0x{:02X}\"| S{}\n",
                     parent.0,

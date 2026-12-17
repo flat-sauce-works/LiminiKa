@@ -10,5 +10,10 @@ license.workspace = true
 publish = false
 description = "Zero-dependency architecture gate, hygiene fixer, C-ABI verifier, and Mermaid map generator for LiminiKa"
 
+[package.metadata.liminika]
+role = "tooling"
+envelope_profile = "verification_envelope"
+unsafe_policy = "forbid"
+
 [lints]
 workspace = true

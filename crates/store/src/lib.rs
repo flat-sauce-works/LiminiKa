@@ -21,6 +21,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod fs_io;
+mod zip_codec;
+
 /// Audited BLAKE3 (`0xFF03`) / SHA-256 (`0xFF01`) and strict Ed25519 (`0xFF02`) integrity layer.
 pub mod integrity;
 /// 64B-aligned Store-only `.lmnkp` packer/verifier with three-stage validation & immutable assets.
@@ -32,6 +35,10 @@ pub mod spec_bridge;
 /// Universal `.lmnkl` dormant state codec and atomic `LocalStateStore`.
 pub mod state_io;
 
+pub use self::fs_io::{
+    LocalFileIoError, ensure_local_output_creatable, read_confined_regular_file,
+    same_existing_file_identity, write_atomic_confined_file, write_atomic_local_file,
+};
 pub use self::integrity::*;
 pub use self::package::*;
 pub use self::path_guard::*;

@@ -2,43 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Model-agnostic RoPE steering layer bitmask helpers and deterministic CKA-based adaptive layer
-//! selection generalized across depths `L in 1..=64` (`0` external deps, `0` `unsafe`).
+//! selection generalized across depths `L in 1..=64`, delegating core alignment math to
+//! `liminika-projection` (`0` external deps, `0` `unsafe`).
 
-use crate::math::linear_cka;
+pub use liminika_projection::alignment::{
+    DEFAULT_CANDIDATE_BAND_START_RATIO, active_stages_mask as active_layers_mask,
+    clip_stage_mask as clip_layer_mask, top_half_stage_mask as top_half_layer_mask,
+};
 
-/// Lower fractional depth of the default candidate steering band (`floor(0.35 * L)`).
-pub const DEFAULT_CANDIDATE_BAND_START_RATIO: f32 = 0.35;
-
-/// Returns a bitmask covering layers `0..num_layers` (`num_layers` clamped to `64`).
-#[inline]
-#[must_use]
-pub const fn active_layers_mask(num_layers: usize) -> u64 {
-    if num_layers == 0 {
-        0
-    } else if num_layers >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << num_layers) - 1
-    }
-}
-
-/// Clips `mask` strictly to valid layers `0..num_layers`.
-#[inline]
-#[must_use]
-pub const fn clip_layer_mask(mask: u64, num_layers: usize) -> u64 {
-    mask & active_layers_mask(num_layers)
-}
-
-/// Returns the upper-half layer bitmask `[num_layers / 2 .. num_layers)`.
-#[inline]
-#[must_use]
-pub const fn top_half_layer_mask(num_layers: usize) -> u64 {
-    let clamped = if num_layers > 64 { 64 } else { num_layers };
-    let start = clamped / 2;
-    let full = active_layers_mask(clamped);
-    let below = active_layers_mask(start);
-    full & !below
-}
+use liminika_projection::alignment::select_stages_by_alignment;
 
 /// Result of deterministic CKA-guided layer selection.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,41 +31,11 @@ pub fn select_layers_by_cka(
     per_layer_probes: &[Vec<Vec<f32>>],
     target_count: usize,
 ) -> LayerSelectionResult {
-    let num_layers = per_layer_probes.len().min(64);
-    if num_layers == 0 || target_count == 0 {
-        return LayerSelectionResult {
-            layer_mask: 0,
-            primary_probe_layer: 0,
-            layer_scores: Vec::new(),
-        };
-    }
-    if num_layers == 1 {
-        return LayerSelectionResult {
-            layer_mask: 1u64,
-            primary_probe_layer: 0,
-            layer_scores: vec![(0, 1.0)],
-        };
-    }
-    let start = ((num_layers as f32) * DEFAULT_CANDIDATE_BAND_START_RATIO).floor() as usize;
-    let band_start = start.max(1).min(num_layers - 1);
-    let mut scores: Vec<(usize, f32)> = Vec::with_capacity(num_layers - band_start);
-    for l in band_start..num_layers {
-        let cka = linear_cka(&per_layer_probes[l - 1], &per_layer_probes[l]);
-        let novelty = (1.0 - cka).clamp(0.0, 1.0);
-        scores.push((l, novelty));
-    }
-    scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut mask = 0u64;
-    let take_n = target_count.min(scores.len());
-    for &(layer_idx, _) in scores.iter().take(take_n) {
-        mask |= 1u64 << layer_idx;
-    }
-    let primary_probe_layer = scores.first().map_or(num_layers / 2, |&(l, _)| l);
+    let selected = select_stages_by_alignment(per_layer_probes, target_count);
     LayerSelectionResult {
-        layer_mask: clip_layer_mask(mask, num_layers),
-        primary_probe_layer,
-        layer_scores: scores,
+        layer_mask: selected.stage_mask,
+        primary_probe_layer: selected.primary_probe_stage,
+        layer_scores: selected.stage_scores,
     }
 }
 

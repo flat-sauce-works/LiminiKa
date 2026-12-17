@@ -4,9 +4,9 @@
 space composite_hub {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     sig_hint = 0x10203040
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
 
     port core_anchor {
         slot = 0
@@ -17,8 +17,8 @@ space composite_hub {
 
     port fact_port {
         slot = 1
-        role = subspace | read_only
-        restrict = immutable
+        role = subspace
+        restrict = pinned
     }
 
     port egress_port {
@@ -47,11 +47,11 @@ space composite_hub {
 
     space fact_archive {
         parent_port = fact_port
-        role = subspace | read_only
-        restrict = immutable
+        role = subspace
+        restrict = pinned
         allow_bypass = true
         sig_hint = 0x20304050
-        evaporation_unit_sec = 86400
+        decay_unit_sec = 86400
     }
 
     space egress_gateway {
@@ -71,6 +71,6 @@ space composite_hub {
         state = "state/history_local.lmnkl"
         allow_bypass = true
         sig_hint = 0x40506070
-        evaporation_unit_sec = 600
+        decay_unit_sec = 600
     }
 }

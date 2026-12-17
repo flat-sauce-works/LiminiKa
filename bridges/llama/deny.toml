@@ -1,0 +1,35 @@
+# name: bridges/llama/deny.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# Isolated supply-chain policy for the standalone `bridges/llama` runtime-bridge workspace.
+# Allowed licenses are a strict subset of root `deny.toml` (`0` external crates.io dependencies).
+
+[licenses]
+private = { ignore = true }
+unused-allowed-license = "allow"
+
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]
+allow-git = []

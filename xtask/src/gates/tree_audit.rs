@@ -1,0 +1,1187 @@
+// name: xtask/src/gates/tree_audit.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Full `.gitignore`-driven repository tree safety valves, bidirectional exact-set checks
+//! (`Cargo.toml`, `[[bin]]`, `#![no_std]`, `wasm32`, top-level entries, `Cargo.lock`, allowlist
+//! ghost detection), and multi-workspace metadata + CI parity gates.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use crate::envelope::{
+    ALLOWED_BRIDGE_LLAMA_STD_NET_FILES, ALLOWED_CLI_STD_FS_FILES, ALLOWED_CLI_STD_PROCESS_FILES,
+    ALLOWED_CLI_THIN_SHELL_FILES, ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_FFI_UNSAFE_FILES,
+    ALLOWED_FUZZ_UNSAFE_FILES, ALLOWED_INTERPRETATION_STD_FS_FILES, ALLOWED_LLM_STD_PROCESS_FILES,
+    ALLOWED_LLM_STD_TIME_FILES, ALLOWED_REPO_EXACT_FILENAMES, ALLOWED_REPO_EXTENSIONS,
+    ALLOWED_REPO_LOCKFILES, ALLOWED_REPO_ROOT_ENTRIES, ALLOWED_STORE_STD_FS_FILES,
+    ALLOWED_STORE_STD_PROCESS_FILES, ALLOWED_STORE_STD_TIME_FILES, ALLOWED_TEST_UNSAFE_FILES,
+    BoundaryRole, CI_WORKFLOW_REL_PATH, COPYLEFT_FORBIDDEN_TOKENS, COPYLEFT_SCAN_EXCLUDED_PATHS,
+    EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, FORBIDDEN_REPO_EXTENSIONS,
+    HASH_HEADER_EXTRA_REL_PATHS, ISOLATED_FORBID_UNSAFE_ENTRIES, ISOLATED_MANIFEST_PATHS,
+    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, MAX_AGENTS_MD_BYTES, MAX_REPO_SINGLE_FILE_BYTES,
+    MAX_REPO_TREE_TOTAL_BYTES, PUBLIC_DOC_ROOT_FILES, REQUIRED_WORKSPACE_EDITION,
+    REQUIRED_WORKSPACE_LICENSE, REQUIRED_WORKSPACE_MSRV, REQUIRED_WORKSPACE_RESOLVER,
+    SUB_MANIFESTS, SubManifestKind, SubManifestSpec, WORKSPACE_CRATES,
+};
+use crate::gates::purity::has_crate_top_inner_attr_ir;
+use crate::scanner::{
+    RepoTree, parse_ci_job_blocks, parse_deny_toml_policy, parse_manifest_bin_paths,
+    parse_toml_section_value, parse_toml_string_array, read_workspace_version, strip_hash_comments,
+};
+
+fn has_forbidden_extension(file_name: &str) -> Option<String> {
+    let mut parts = file_name.split('.');
+    let _stem = parts.next()?;
+    for seg in parts {
+        let lower = seg.to_ascii_lowercase();
+        if FORBIDDEN_REPO_EXTENSIONS.contains(&lower.as_str()) {
+            return Some(lower);
+        }
+    }
+    None
+}
+
+fn is_allowed_repo_file_name(file_name: &str) -> bool {
+    if ALLOWED_REPO_EXACT_FILENAMES.contains(&file_name) {
+        return true;
+    }
+    if let Some((_, ext)) = file_name.rsplit_once('.') {
+        let lower = ext.to_ascii_lowercase();
+        return ALLOWED_REPO_EXTENSIONS.contains(&lower.as_str());
+    }
+    false
+}
+
+/// Returns a copy-pasteable Default-Deny `[package.metadata.liminika]` passport template inferred
+/// from a crate directory path (`crates/*`, `adapters/*`, `bridges/*`, or fallback).
+pub fn passport_template_for_dir(crate_dir: &str) -> String {
+    let (role, profile, registration_hint) = if crate_dir.starts_with("crates/") {
+        (
+            "core_runtime",
+            "core_std_pure",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
+             `Cargo.toml` `[workspace].members`.",
+        )
+    } else if crate_dir.starts_with("adapters/") {
+        (
+            "domain_adapter",
+            "domain_adapter",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES`) and root \
+             `Cargo.toml` `[workspace].members`.",
+        )
+    } else if crate_dir.starts_with("bridges/") {
+        (
+            "runtime_bridge",
+            "runtime_bridge",
+            "Register in `xtask/src/envelope/workspace.rs` (`WORKSPACE_CRATES` + `SUB_MANIFESTS`), \
+             add isolated `Cargo.lock` + subset-strict `deny.toml`, and exclude in root `Cargo.toml`.",
+        )
+    } else {
+        (
+            "domain_adapter",
+            "domain_adapter",
+            "Place under `crates/`, `adapters/`, or `bridges/` and register in \
+             `xtask/src/envelope/workspace.rs`.",
+        )
+    };
+    format!(
+        "Add to `{crate_dir}/Cargo.toml`:\n\
+         [package.metadata.liminika]\n\
+         role = \"{role}\"\n\
+         envelope_profile = \"{profile}\"\n\
+         unsafe_policy = \"forbid\"\n\
+         {registration_hint}"
+    )
+}
+
+/// Checks non-ignored repository tree size safety valves (total & single-file ceilings),
+/// forbidden extension blocklist, allowed filename/extension allowlist, and bidirectional exact
+/// top-level root entries.
+pub fn audit_repo_tree_safety_and_roots(tree: &RepoTree) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    if tree.files.is_empty() {
+        violations.push("Tree audit gate: scanned repository tree is empty".to_string());
+        return violations;
+    }
+
+    if tree.total_bytes > MAX_REPO_TREE_TOTAL_BYTES {
+        violations.push(format!(
+            "Tree audit gate (total size): {} B exceeds MAX_REPO_TREE_TOTAL_BYTES ({} B); \
+             check for .gitignore leaks (target/, models/, datasets/)",
+            tree.total_bytes, MAX_REPO_TREE_TOTAL_BYTES
+        ));
+    }
+
+    let mut actual_roots: BTreeSet<&str> = BTreeSet::new();
+    for file in &tree.files {
+        if file.rel == ".git" || file.rel.starts_with(".git/") {
+            violations.push(format!(
+                "Tree audit gate: `.git` path leaked into scanned tree: `{}`",
+                file.rel
+            ));
+            continue;
+        }
+        if file.size_bytes > MAX_REPO_SINGLE_FILE_BYTES {
+            violations.push(format!(
+                "Tree audit gate (file size): `{}` is {} B, exceeding \
+                 MAX_REPO_SINGLE_FILE_BYTES ({} B)",
+                file.rel, file.size_bytes, MAX_REPO_SINGLE_FILE_BYTES
+            ));
+        }
+        if file.rel == "AGENTS.md" && file.size_bytes > MAX_AGENTS_MD_BYTES {
+            violations.push(format!(
+                "Tree audit gate (AGENTS.md ceiling): `AGENTS.md` is {} B, exceeding \
+                 MAX_AGENTS_MD_BYTES ({} B)",
+                file.size_bytes, MAX_AGENTS_MD_BYTES
+            ));
+        }
+
+        let root_entry = file.rel.split('/').next().unwrap_or(file.rel.as_str());
+        actual_roots.insert(root_entry);
+
+        let base = file.rel.rsplit('/').next().unwrap_or(file.rel.as_str());
+        if !ALLOWED_REPO_EXACT_FILENAMES.contains(&base) {
+            if let Some(bad_ext) = has_forbidden_extension(base) {
+                violations.push(format!(
+                    "Tree audit gate (forbidden ext): `{}` carries forbidden extension `.{bad_ext}`",
+                    file.rel
+                ));
+            } else if !is_allowed_repo_file_name(base) {
+                violations.push(format!(
+                    "Tree audit gate (unknown ext/name): `{}` is not in \
+                     ALLOWED_REPO_EXACT_FILENAMES or ALLOWED_REPO_EXTENSIONS",
+                    file.rel
+                ));
+            }
+        }
+    }
+
+    let expected_roots: BTreeSet<&str> = ALLOWED_REPO_ROOT_ENTRIES.iter().copied().collect();
+    for &extra in actual_roots.difference(&expected_roots) {
+        violations.push(format!(
+            "Tree audit gate (unclassified root): top-level entry `{extra}` is not registered in \
+             ALLOWED_REPO_ROOT_ENTRIES"
+        ));
+    }
+    for &ghost in expected_roots.difference(&actual_roots) {
+        violations.push(format!(
+            "Tree audit gate (ghost root): ALLOWED_REPO_ROOT_ENTRIES contains non-existent \
+             `{ghost}`"
+        ));
+    }
+
+    violations
+}
+
+/// Structurally verifies that an isolated workspace `deny.toml` is at least as strict as root
+/// `deny.toml` (comment- and whitespace-insensitive):
+/// - `[licenses].allow` is non-empty, contains zero copyleft tokens, and is a strict subset of
+///   root `[licenses].allow` (no license expansion).
+/// - `[licenses].confidence-threshold` is >= root threshold.
+/// - `[bans].wildcards == "deny"`, `[sources].unknown-registry == "deny"`,
+///   `[sources].unknown-git == "deny"`, `[sources].allow-git` is empty, and
+///   `[sources].allow-registry` is a subset of root.
+/// - `[advisories].unmaintained == "all"` and `[advisories].yanked` is `"warn"` or `"deny"`.
+pub fn audit_deny_toml_subset_strictness(
+    root_deny_text: &str,
+    sub_deny_text: &str,
+    sub_rel: &str,
+) -> Vec<String> {
+    let root = parse_deny_toml_policy(root_deny_text);
+    let sub = parse_deny_toml_policy(sub_deny_text);
+    let mut violations = Vec::new();
+
+    if sub.licenses_allow.is_empty() {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[licenses].allow` must not be empty"
+        ));
+    }
+    let root_licenses: BTreeSet<&str> = root.licenses_allow.iter().map(String::as_str).collect();
+    for lic in &sub.licenses_allow {
+        if !root_licenses.contains(lic.as_str()) {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): license `{lic}` expands beyond root \
+                 deny.toml `[licenses].allow`"
+            ));
+        }
+        let lower = lic.to_ascii_lowercase();
+        for &bad in COPYLEFT_FORBIDDEN_TOKENS {
+            if lower.contains(&bad.to_ascii_lowercase()) {
+                violations.push(format!(
+                    "Sub-manifest deny.toml gate ({sub_rel}): copyleft license `{lic}` is \
+                     forbidden"
+                ));
+            }
+        }
+    }
+
+    match (root.confidence_threshold, sub.confidence_threshold) {
+        (Some(root_thr), Some(sub_thr)) if sub_thr + f64::EPSILON >= root_thr => {}
+        (Some(root_thr), got) => {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): `[licenses].confidence-threshold` \
+                 expected >= {root_thr}, got {got:?}"
+            ));
+        }
+        (None, _) => {
+            violations.push(
+                "Sub-manifest deny.toml gate (deny.toml): root `[licenses].confidence-threshold` \
+                 is missing"
+                    .to_string(),
+            );
+        }
+    }
+
+    if sub.bans_wildcards.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[bans].wildcards` must be `\"deny\"`, got \
+             {:?}",
+            sub.bans_wildcards
+        ));
+    }
+    if sub.advisories_unmaintained.as_deref() != Some("all") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].unmaintained` must be \
+             `\"all\"`, got {:?}",
+            sub.advisories_unmaintained
+        ));
+    }
+    let yanked_ok = match root.advisories_yanked.as_deref() {
+        Some("deny") => sub.advisories_yanked.as_deref() == Some("deny"),
+        _ => matches!(sub.advisories_yanked.as_deref(), Some("warn" | "deny")),
+    };
+    if !yanked_ok {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[advisories].yanked` must be at least as \
+             strict as root ({:?}), got {:?}",
+            root.advisories_yanked, sub.advisories_yanked
+        ));
+    }
+    if sub.sources_unknown_registry.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].unknown-registry` must be \
+             `\"deny\"`, got {:?}",
+            sub.sources_unknown_registry
+        ));
+    }
+    if sub.sources_unknown_git.as_deref() != Some("deny") {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].unknown-git` must be `\"deny\"`, \
+             got {:?}",
+            sub.sources_unknown_git
+        ));
+    }
+    if !sub.sources_allow_git.is_empty() {
+        violations.push(format!(
+            "Sub-manifest deny.toml gate ({sub_rel}): `[sources].allow-git` must be empty, got \
+             {:?}",
+            sub.sources_allow_git
+        ));
+    }
+    let root_regs: BTreeSet<&str> = root
+        .sources_allow_registry
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for reg in &sub.sources_allow_registry {
+        if !root_regs.contains(reg.as_str()) {
+            violations.push(format!(
+                "Sub-manifest deny.toml gate ({sub_rel}): registry `{reg}` expands beyond root \
+                 deny.toml `[sources].allow-registry`"
+            ));
+        }
+    }
+
+    violations
+}
+
+/// Verifies `.github/workflows/ci.yml` executes `cargo test`, `cargo clippy`, and `cargo deny`
+/// for every registered `SubManifestKind::IsolatedWorkspace` (ignoring commented-out YAML lines).
+pub fn audit_ci_yaml_isolated_workspaces(
+    ci_yaml: &str,
+    sub_manifests: &[SubManifestSpec],
+) -> Vec<String> {
+    let active = strip_hash_comments(ci_yaml);
+    let mut violations = Vec::new();
+    for spec in sub_manifests {
+        if spec.kind != SubManifestKind::IsolatedWorkspace {
+            continue;
+        }
+        for (label, token) in [
+            ("cargo test", spec.ci_test_token),
+            ("cargo clippy", spec.ci_clippy_token),
+            ("cargo deny", spec.ci_deny_token),
+        ] {
+            let Some(tok) = token else {
+                violations.push(format!(
+                    "Sub-manifest CI gate ({}): missing required `{label}` contract token in \
+                     SUB_MANIFESTS",
+                    spec.dir
+                ));
+                continue;
+            };
+            if !active.contains(tok) {
+                violations.push(format!(
+                    "Sub-manifest CI gate ({}): {CI_WORKFLOW_REL_PATH} is missing `{label}` \
+                     invocation `{tok}`",
+                    spec.dir
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Enforces bidirectional exact-set parity between the live `.gitignore`-driven [`RepoTree`] and
+/// the declarative [`crate::envelope`] tables:
+/// - All `Cargo.toml` manifests (`root ∪ root WORKSPACE_CRATES ∪ SUB_MANIFESTS`)
+/// - Four-way lockstep for all `SubManifestKind::{IsolatedWorkspace, FuzzHarness}` entries
+/// - Root `Cargo.toml` `[workspace].members` & `[workspace].exclude` (0 reverse bridge edges)
+/// - All `Cargo.lock` files (`ALLOWED_REPO_LOCKFILES`)
+/// - All `WORKSPACE_CRATES` `has_lib` / `has_bin` / `no_std` flags
+/// - All isolated `[[bin]]` targets (`eval/candle_eval` and `fuzz`)
+/// - Zero ghost paths in policy allowlists
+pub fn check_bidirectional_tree_envelope_parity(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
+    let mut violations = audit_repo_tree_safety_and_roots(tree);
+    let rel_set = tree.rel_set();
+
+    // 1. Exact set of Cargo.toml manifests (root + root members + SUB_MANIFESTS).
+    let actual_manifests: BTreeSet<&str> = tree
+        .files
+        .iter()
+        .filter(|f| f.rel == "Cargo.toml" || f.rel.ends_with("/Cargo.toml"))
+        .map(|f| f.rel.as_str())
+        .collect();
+    let mut expected_manifests_owned: Vec<String> = vec!["Cargo.toml".to_string()];
+    for spec in WORKSPACE_CRATES.iter().filter(|s| s.is_root_member) {
+        expected_manifests_owned.push(format!("{}/Cargo.toml", spec.dir));
+    }
+    for sub in SUB_MANIFESTS {
+        expected_manifests_owned.push(sub.manifest_rel.to_string());
+    }
+    let expected_manifests: BTreeSet<&str> = expected_manifests_owned
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for &extra in actual_manifests.difference(&expected_manifests) {
+        let dir = extra.strip_suffix("/Cargo.toml").unwrap_or(extra);
+        let tpl = passport_template_for_dir(dir);
+        violations.push(format!(
+            "Tree parity gate (unclassified manifest): `{extra}` is not declared in \
+             WORKSPACE_CRATES or SUB_MANIFESTS. {tpl}"
+        ));
+    }
+    for &ghost in expected_manifests.difference(&actual_manifests) {
+        violations.push(format!(
+            "Tree parity gate (ghost manifest): declared `{ghost}` does not exist in RepoTree"
+        ));
+    }
+
+    // 1b. Sub-manifest 4-way lockstep: IsolatedWorkspace (Cargo.lock + strict deny.toml) vs
+    //     FuzzHarness (zero Cargo.lock).
+    let root_deny_text = fs::read_to_string(repo_root.join("deny.toml")).unwrap_or_default();
+    for sub in SUB_MANIFESTS {
+        match sub.kind {
+            SubManifestKind::IsolatedWorkspace => {
+                match sub.lockfile_rel {
+                    Some(lock_rel) => {
+                        if !rel_set.contains(lock_rel) {
+                            violations.push(format!(
+                                "Sub-manifest lockstep gate ({}): missing required `{lock_rel}`",
+                                sub.dir
+                            ));
+                        }
+                    }
+                    None => violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
+                         lockfile_rel",
+                        sub.dir
+                    )),
+                }
+                match sub.deny_toml_rel {
+                    Some(deny_rel) => {
+                        if !rel_set.contains(deny_rel) {
+                            violations.push(format!(
+                                "Sub-manifest lockstep gate ({}): missing required `{deny_rel}`",
+                                sub.dir
+                            ));
+                        } else if let Ok(sub_deny_text) =
+                            fs::read_to_string(repo_root.join(deny_rel))
+                        {
+                            violations.extend(audit_deny_toml_subset_strictness(
+                                &root_deny_text,
+                                &sub_deny_text,
+                                deny_rel,
+                            ));
+                        }
+                    }
+                    None => violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): IsolatedWorkspace must declare \
+                         deny_toml_rel",
+                        sub.dir
+                    )),
+                }
+            }
+            SubManifestKind::FuzzHarness => {
+                let forbidden_lock = format!("{}/Cargo.lock", sub.dir);
+                if rel_set.contains(forbidden_lock.as_str()) {
+                    violations.push(format!(
+                        "Sub-manifest lockstep gate ({}): FuzzHarness must not track \
+                         `{forbidden_lock}`",
+                        sub.dir
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Exact set of Cargo.lock files (catches accidental fuzz/Cargo.lock).
+    let actual_locks: BTreeSet<&str> = tree
+        .files
+        .iter()
+        .filter(|f| f.rel == "Cargo.lock" || f.rel.ends_with("/Cargo.lock"))
+        .map(|f| f.rel.as_str())
+        .collect();
+    let expected_locks: BTreeSet<&str> = ALLOWED_REPO_LOCKFILES.iter().copied().collect();
+    for &extra in actual_locks.difference(&expected_locks) {
+        violations.push(format!(
+            "Tree parity gate (unexpected lockfile): `{extra}` is not in ALLOWED_REPO_LOCKFILES"
+        ));
+    }
+    for &ghost in expected_locks.difference(&actual_locks) {
+        violations.push(format!(
+            "Tree parity gate (missing lockfile): `{ghost}` is absent from RepoTree"
+        ));
+    }
+
+    // 3. Root Cargo.toml [workspace].members and [workspace].exclude bidirectional parity.
+    if let Ok(root_toml) = fs::read_to_string(repo_root.join("Cargo.toml")) {
+        let members_vec = parse_toml_string_array(&root_toml, "workspace", "members");
+        let actual_members: BTreeSet<&str> = members_vec.iter().map(String::as_str).collect();
+        let expected_members: BTreeSet<&str> = WORKSPACE_CRATES
+            .iter()
+            .filter(|s| s.is_root_member)
+            .map(|s| s.dir)
+            .collect();
+        for &extra in actual_members.difference(&expected_members) {
+            violations.push(format!(
+                "Tree parity gate (workspace member): `{extra}` in Cargo.toml is missing from \
+                 root WORKSPACE_CRATES"
+            ));
+        }
+        for &ghost in expected_members.difference(&actual_members) {
+            violations.push(format!(
+                "Tree parity gate (workspace member): `{ghost}` in WORKSPACE_CRATES is missing \
+                 from Cargo.toml [workspace].members"
+            ));
+        }
+
+        let exclude_vec = parse_toml_string_array(&root_toml, "workspace", "exclude");
+        let actual_excludes: BTreeSet<&str> = exclude_vec.iter().map(String::as_str).collect();
+        let expected_excludes: BTreeSet<&str> = SUB_MANIFESTS.iter().map(|s| s.dir).collect();
+        for &extra in actual_excludes.difference(&expected_excludes) {
+            violations.push(format!(
+                "Tree parity gate (workspace exclude): `{extra}` in Cargo.toml is missing from \
+                 SUB_MANIFESTS"
+            ));
+        }
+        for &ghost in expected_excludes.difference(&actual_excludes) {
+            violations.push(format!(
+                "Tree parity gate (workspace exclude): `{ghost}` from SUB_MANIFESTS is missing \
+                 from Cargo.toml [workspace].exclude"
+            ));
+        }
+    }
+
+    // 4. Bidirectional has_lib / has_bin / no_std verification on every WORKSPACE_CRATES entry.
+    for spec in WORKSPACE_CRATES {
+        let lib_rel = format!("{}/src/lib.rs", spec.dir);
+        let main_rel = format!("{}/src/main.rs", spec.dir);
+        let has_actual_lib = rel_set.contains(lib_rel.as_str());
+        let has_actual_bin = rel_set.contains(main_rel.as_str());
+        if has_actual_lib != spec.has_lib {
+            violations.push(format!(
+                "Tree parity gate (target): `{}` has_lib={} in WORKSPACE_CRATES but `{lib_rel}` \
+                 exists={has_actual_lib}",
+                spec.dir, spec.has_lib
+            ));
+        }
+        if has_actual_bin != spec.has_bin {
+            violations.push(format!(
+                "Tree parity gate (target): `{}` has_bin={} in WORKSPACE_CRATES but `{main_rel}` \
+                 exists={has_actual_bin}",
+                spec.dir, spec.has_bin
+            ));
+        }
+        if has_actual_lib && let Ok(parsed) = tree.get_or_parse_rs(repo_root, &lib_rel) {
+            let declares_no_std =
+                has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[no_std]");
+            if declares_no_std != spec.no_std {
+                violations.push(format!(
+                    "Tree parity gate (no_std): `{lib_rel}` declares #![no_std]={declares_no_std} \
+                     but WORKSPACE_CRATES says no_std={}",
+                    spec.no_std
+                ));
+            }
+        }
+        // Default-Deny `build.rs` and custom `[package].build` scripts inside all System crates
+        // (Axiom EA-01: prevents build-time arbitrary code execution / ambient I/O bypass).
+        let crate_manifest_text =
+            fs::read_to_string(repo_root.join(spec.dir).join("Cargo.toml")).unwrap_or_default();
+        if spec.boundary_role != BoundaryRole::Envelope {
+            let build_rs_rel = format!("{}/build.rs", spec.dir);
+            if rel_set.contains(build_rs_rel.as_str()) {
+                violations.push(format!(
+                    "Envelope Axiom EA-01 (build script Default-Deny): `{build_rs_rel}` is \
+                     forbidden in System crate `{}`",
+                    spec.dir
+                ));
+            }
+            if let Some(custom_build) =
+                parse_toml_section_value(&crate_manifest_text, "package", "build")
+            {
+                violations.push(format!(
+                    "Envelope Axiom EA-01 (build script Default-Deny): `{}/Cargo.toml` sets \
+                     `[package].build = \"{custom_build}\"` (build scripts are forbidden in \
+                     System crates)",
+                    spec.dir
+                ));
+            }
+        }
+        // Cover `src/bin/*.rs` inside any workspace crate (Axiom EA-05): verify every extra bin
+        // carries mandatory crate-top attributes and is declared in Cargo.toml.
+        let bin_prefix = format!("{}/src/bin/", spec.dir);
+        let crate_manifest_bins: BTreeSet<String> =
+            parse_manifest_bin_paths(&crate_manifest_text, spec.dir)
+                .into_iter()
+                .collect();
+        for file in &tree.files {
+            let rel = file.rel.as_str();
+            if !rel.starts_with(&bin_prefix) || !rel.ends_with(".rs") {
+                continue;
+            }
+            if !crate_manifest_bins.contains(rel) {
+                violations.push(format!(
+                    "Tree parity gate (workspace src/bin): `{rel}` exists on disk but is \
+                     undeclared in `{}/Cargo.toml` `[[bin]]`",
+                    spec.dir
+                ));
+            }
+            if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
+                if spec.unsafe_policy == crate::envelope::UnsafePolicy::Forbid
+                    && !has_crate_top_inner_attr_ir(
+                        &parsed.ir,
+                        &parsed.source,
+                        "[forbid(unsafe_code)]",
+                    )
+                {
+                    violations.push(format!(
+                        "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
+                         `#![forbid(unsafe_code)]`"
+                    ));
+                }
+                if !has_crate_top_inner_attr_ir(&parsed.ir, &parsed.source, "[deny(missing_docs)]")
+                {
+                    violations.push(format!(
+                        "Tree parity gate (workspace src/bin): `{rel}` missing crate-top \
+                         `#![deny(missing_docs)]`"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Bidirectional [[bin]] target verification for isolated crates.
+    if let Ok(eval_toml) = fs::read_to_string(repo_root.join("eval/candle_eval/Cargo.toml")) {
+        let mut eval_entries: BTreeSet<String> =
+            parse_manifest_bin_paths(&eval_toml, "eval/candle_eval")
+                .into_iter()
+                .collect();
+        if rel_set.contains("eval/candle_eval/src/lib.rs") {
+            eval_entries.insert("eval/candle_eval/src/lib.rs".to_string());
+        }
+        let actual_eval_bins: BTreeSet<String> = tree
+            .files
+            .iter()
+            .filter(|f| {
+                if f.rel == "eval/candle_eval/src/lib.rs" {
+                    return true;
+                }
+                if let Some(after) = f.rel.strip_prefix("eval/candle_eval/src/bin/") {
+                    return (after.ends_with(".rs") && !after.contains('/'))
+                        || after.ends_with("/main.rs");
+                }
+                false
+            })
+            .map(|f| f.rel.clone())
+            .collect();
+        let expected_forbid: BTreeSet<String> = ISOLATED_FORBID_UNSAFE_ENTRIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        for extra in actual_eval_bins.difference(&eval_entries) {
+            violations.push(format!(
+                "Tree parity gate (eval bin): `{extra}` exists on disk but is undeclared in \
+                 eval/candle_eval/Cargo.toml [[bin]]"
+            ));
+        }
+        for ghost in eval_entries.difference(&actual_eval_bins) {
+            violations.push(format!(
+                "Tree parity gate (eval bin): `{ghost}` declared in eval/candle_eval/Cargo.toml \
+                 does not exist in RepoTree"
+            ));
+        }
+        for extra in eval_entries.difference(&expected_forbid) {
+            violations.push(format!(
+                "Tree parity gate (eval unsafe): `{extra}` is missing from \
+                 ISOLATED_FORBID_UNSAFE_ENTRIES"
+            ));
+        }
+        for ghost in expected_forbid.difference(&eval_entries) {
+            violations.push(format!(
+                "Tree parity gate (eval unsafe): ghost entry `{ghost}` in \
+                 ISOLATED_FORBID_UNSAFE_ENTRIES"
+            ));
+        }
+    }
+
+    if let Ok(fuzz_toml) = fs::read_to_string(repo_root.join("fuzz/Cargo.toml")) {
+        let declared_fuzz: BTreeSet<String> = parse_manifest_bin_paths(&fuzz_toml, "fuzz")
+            .into_iter()
+            .collect();
+        let actual_fuzz: BTreeSet<String> = tree
+            .files
+            .iter()
+            .filter(|f| f.rel.starts_with("fuzz/fuzz_targets/") && f.rel.ends_with(".rs"))
+            .map(|f| f.rel.clone())
+            .collect();
+        for extra in actual_fuzz.difference(&declared_fuzz) {
+            violations.push(format!(
+                "Tree parity gate (fuzz bin): `{extra}` exists on disk but is undeclared in \
+                 fuzz/Cargo.toml [[bin]]"
+            ));
+        }
+        for ghost in declared_fuzz.difference(&actual_fuzz) {
+            violations.push(format!(
+                "Tree parity gate (fuzz bin): `{ghost}` declared in fuzz/Cargo.toml does not \
+                 exist in RepoTree"
+            ));
+        }
+    }
+
+    // 6. Zero ghost entries across static path allowlists.
+    for (list_name, entries) in [
+        (
+            "ALLOWED_DECLASSIFY_CALL_FILES",
+            ALLOWED_DECLASSIFY_CALL_FILES,
+        ),
+        ("ALLOWED_FFI_UNSAFE_FILES", ALLOWED_FFI_UNSAFE_FILES),
+        ("ALLOWED_TEST_UNSAFE_FILES", ALLOWED_TEST_UNSAFE_FILES),
+        ("ALLOWED_FUZZ_UNSAFE_FILES", ALLOWED_FUZZ_UNSAFE_FILES),
+        (
+            "ALLOWED_INTERPRETATION_STD_FS_FILES",
+            ALLOWED_INTERPRETATION_STD_FS_FILES,
+        ),
+        ("ALLOWED_LLM_STD_TIME_FILES", ALLOWED_LLM_STD_TIME_FILES),
+        (
+            "ALLOWED_LLM_STD_PROCESS_FILES",
+            ALLOWED_LLM_STD_PROCESS_FILES,
+        ),
+        ("ALLOWED_STORE_STD_FS_FILES", ALLOWED_STORE_STD_FS_FILES),
+        ("ALLOWED_STORE_STD_TIME_FILES", ALLOWED_STORE_STD_TIME_FILES),
+        (
+            "ALLOWED_STORE_STD_PROCESS_FILES",
+            ALLOWED_STORE_STD_PROCESS_FILES,
+        ),
+        ("ALLOWED_CLI_THIN_SHELL_FILES", ALLOWED_CLI_THIN_SHELL_FILES),
+        ("ALLOWED_CLI_STD_FS_FILES", ALLOWED_CLI_STD_FS_FILES),
+        (
+            "ALLOWED_CLI_STD_PROCESS_FILES",
+            ALLOWED_CLI_STD_PROCESS_FILES,
+        ),
+        (
+            "ALLOWED_BRIDGE_LLAMA_STD_NET_FILES",
+            ALLOWED_BRIDGE_LLAMA_STD_NET_FILES,
+        ),
+        (
+            "EA01_ALLOWED_STD_OS_SRC_FILES",
+            EA01_ALLOWED_STD_OS_SRC_FILES,
+        ),
+        (
+            "EA01_ALLOWED_STD_ENV_SRC_FILES",
+            EA01_ALLOWED_STD_ENV_SRC_FILES,
+        ),
+        (
+            "LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS",
+            LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,
+        ),
+        ("COPYLEFT_SCAN_EXCLUDED_PATHS", COPYLEFT_SCAN_EXCLUDED_PATHS),
+        ("HASH_HEADER_EXTRA_REL_PATHS", HASH_HEADER_EXTRA_REL_PATHS),
+        ("PUBLIC_DOC_ROOT_FILES", PUBLIC_DOC_ROOT_FILES),
+    ] {
+        for &entry in entries {
+            if !rel_set.contains(entry) {
+                violations.push(format!(
+                    "Tree parity gate (ghost allowlist): `{entry}` in {list_name} does not exist \
+                     in RepoTree"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+fn extract_ci_flag_pkgs(active_block: &str, prefix: &str) -> BTreeSet<String> {
+    let mut pkgs = BTreeSet::new();
+    let mut rest = active_block;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let trimmed = after.trim_start();
+        let pkg: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !pkg.is_empty() {
+            pkgs.insert(pkg);
+        }
+        rest = after;
+    }
+    pkgs
+}
+
+/// Audits CI YAML for 40-char lowercase hex SHA pinning on every `uses:`, `persist-credentials:
+/// false` on every `actions/checkout`, and **bidirectional** `no_std` / `wasm32` crate list parity
+/// with [`WORKSPACE_CRATES`].
+pub fn audit_ci_yaml_pins_and_matrix(ci_yaml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lines: Vec<&str> = ci_yaml.lines().collect();
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let stripped = strip_hash_comments(raw_line);
+        let trimmed = stripped.trim();
+        let Some(after_uses) = trimmed
+            .strip_prefix("uses:")
+            .or_else(|| trimmed.strip_prefix("- uses:"))
+        else {
+            continue;
+        };
+        let target = after_uses.trim();
+        if target.starts_with("./") {
+            continue;
+        }
+        let lineno = idx + 1;
+        let Some((_, sha)) = target.split_once('@') else {
+            violations.push(format!(
+                "CI pinning gate: {CI_WORKFLOW_REL_PATH}:{lineno}: unpinned action `{target}`"
+            ));
+            continue;
+        };
+        let valid_sha = sha.len() == 40
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid_sha {
+            violations.push(format!(
+                "CI pinning gate: {CI_WORKFLOW_REL_PATH}:{lineno}: action `{target}` is not pinned \
+                 to a 40-char lowercase hex SHA"
+            ));
+        }
+
+        if target.starts_with("actions/checkout@") {
+            let mut has_persist_false = false;
+            for next_line in lines.iter().skip(idx + 1).take(6) {
+                let nt = strip_hash_comments(next_line);
+                let ntrim = nt.trim();
+                if ntrim.starts_with("- ") {
+                    break;
+                }
+                if ntrim == "persist-credentials: false" {
+                    has_persist_false = true;
+                    break;
+                }
+            }
+            if !has_persist_false {
+                violations.push(format!(
+                    "CI security gate: {CI_WORKFLOW_REL_PATH}:{lineno}: `actions/checkout` must \
+                     set `persist-credentials: false`"
+                ));
+            }
+        }
+    }
+
+    let expected_no_std: BTreeSet<String> = WORKSPACE_CRATES
+        .iter()
+        .filter(|c| c.no_std)
+        .map(|c| c.pkg_name.to_string())
+        .collect();
+    let expected_wasm: BTreeSet<String> = WORKSPACE_CRATES
+        .iter()
+        .filter(|c| c.wasm_compatible)
+        .map(|c| c.pkg_name.to_string())
+        .collect();
+
+    let jobs = parse_ci_job_blocks(ci_yaml);
+    if let Some(rust_block) = jobs.get("rust-check-matrix") {
+        let active = strip_hash_comments(rust_block);
+        for pkg in &expected_no_std {
+            let needle = format!("cargo rustc --locked -p {pkg} --no-default-features");
+            if !active.contains(&needle) {
+                violations.push(format!(
+                    "CI parity gate: `rust-check-matrix` missing `#![no_std]` check `{needle}`"
+                ));
+            }
+        }
+        let actual_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
+        for ghost in actual_no_std.difference(&expected_no_std) {
+            violations.push(format!(
+                "CI parity gate: `rust-check-matrix` has ghost `#![no_std]` crate `{ghost}` not \
+                 marked `no_std` in WORKSPACE_CRATES"
+            ));
+        }
+
+        let actual_wasm = extract_ci_flag_pkgs(&active, "--target wasm32-unknown-unknown -p ");
+        for missing in expected_wasm.difference(&actual_wasm) {
+            violations.push(format!(
+                "CI parity gate: `rust-check-matrix` missing `wasm32` check for `{missing}`"
+            ));
+        }
+        for ghost in actual_wasm.difference(&expected_wasm) {
+            violations.push(format!(
+                "CI parity gate: `rust-check-matrix` has ghost `wasm32` crate `{ghost}` not \
+                 marked `wasm_compatible` in WORKSPACE_CRATES"
+            ));
+        }
+    }
+
+    if let Some(msrv_block) = jobs.get("msrv-check") {
+        let active = strip_hash_comments(msrv_block);
+        let actual_msrv_no_std = extract_ci_flag_pkgs(&active, "cargo rustc --locked -p ");
+        for missing in expected_no_std.difference(&actual_msrv_no_std) {
+            violations.push(format!(
+                "CI parity gate: `msrv-check` missing `#![no_std]` check for `{missing}`"
+            ));
+        }
+        for ghost in actual_msrv_no_std.difference(&expected_no_std) {
+            violations.push(format!(
+                "CI parity gate: `msrv-check` has ghost `#![no_std]` crate `{ghost}`"
+            ));
+        }
+    }
+
+    violations.extend(audit_ci_yaml_isolated_workspaces(ci_yaml, SUB_MANIFESTS));
+    violations
+}
+
+/// Checks multi-workspace `Cargo.toml` metadata parity (version, edition, MSRV, license, resolver)
+/// and `.github/workflows/ci.yml` SHA pinning + bidirectional `no_std`/`wasm32` crate list parity.
+pub fn check_workspace_metadata_and_ci_parity(repo_root: &Path) -> Vec<String> {
+    let mut violations = Vec::new();
+    let root_ver = read_workspace_version(repo_root);
+    let root_toml_path = repo_root.join("Cargo.toml");
+    if let Ok(root_toml) = fs::read_to_string(&root_toml_path) {
+        let checks = [
+            ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
+            ("workspace.package", "edition", REQUIRED_WORKSPACE_EDITION),
+            ("workspace.package", "rust-version", REQUIRED_WORKSPACE_MSRV),
+            ("workspace.package", "license", REQUIRED_WORKSPACE_LICENSE),
+        ];
+        for (sec, key, want) in checks {
+            let got = parse_toml_section_value(&root_toml, sec, key);
+            if got.as_deref() != Some(want) {
+                violations.push(format!(
+                    "Metadata parity gate: Cargo.toml [{sec}].{key} expected `{want}`, got \
+                     `{got:?}`"
+                ));
+            }
+        }
+    } else {
+        violations.push("Metadata parity gate: missing root Cargo.toml".to_string());
+    }
+
+    for &manifest_rel in ISOLATED_MANIFEST_PATHS {
+        let path = repo_root.join(manifest_rel);
+        let Ok(text) = fs::read_to_string(&path) else {
+            violations.push(format!("Metadata parity gate: missing `{manifest_rel}`"));
+            continue;
+        };
+        let checks = [
+            ("package", "version", root_ver.as_str()),
+            ("package", "edition", REQUIRED_WORKSPACE_EDITION),
+            ("package", "rust-version", REQUIRED_WORKSPACE_MSRV),
+            ("package", "license", REQUIRED_WORKSPACE_LICENSE),
+            ("workspace", "resolver", REQUIRED_WORKSPACE_RESOLVER),
+        ];
+        for (sec, key, want) in checks {
+            let got = parse_toml_section_value(&text, sec, key);
+            if got.as_deref() != Some(want) {
+                violations.push(format!(
+                    "Metadata parity gate: {manifest_rel} [{sec}].{key} expected `{want}`, got \
+                     `{got:?}`"
+                ));
+            }
+        }
+    }
+
+    let ci_path = repo_root.join(CI_WORKFLOW_REL_PATH);
+    if let Ok(ci_yaml) = fs::read_to_string(&ci_path) {
+        violations.extend(audit_ci_yaml_pins_and_matrix(&ci_yaml));
+    } else {
+        violations.push(format!("CI parity gate: missing `{CI_WORKFLOW_REL_PATH}`"));
+    }
+
+    violations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::RepoFile;
+
+    fn make_synthetic_clean_tree() -> RepoTree {
+        let files: Vec<RepoFile> = ALLOWED_REPO_ROOT_ENTRIES
+            .iter()
+            .map(|&entry| {
+                let is_dir = matches!(entry, ".cargo" | ".github")
+                    || (!entry.contains('.') && !entry.starts_with("LICENSE"));
+                let rel = if is_dir {
+                    format!("{entry}/ok.rs")
+                } else {
+                    entry.to_string()
+                };
+                RepoFile {
+                    rel,
+                    size_bytes: 128,
+                }
+            })
+            .collect();
+        let total_bytes = files.iter().map(|f| f.size_bytes).sum();
+        RepoTree::from_parts(files, total_bytes, false)
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_tree_size_ext_git_and_root_audits() {
+        let clean = make_synthetic_clean_tree();
+        let clean_hits = audit_repo_tree_safety_and_roots(&clean);
+        assert!(
+            clean_hits.is_empty(),
+            "unexpected clean tree hits: {clean_hits:?}"
+        );
+
+        // Positive controls: oversized file, total size overflow, forbidden ext, unknown ext,
+        // leaked `.git/`, unclassified root, and ghost root.
+        let mut bad = clean.clone();
+        bad.files.retain(|f| !f.rel.starts_with("models/"));
+        bad.files.push(RepoFile {
+            rel: ".git/HEAD".to_string(),
+            size_bytes: 23,
+        });
+        bad.files.push(RepoFile {
+            rel: "crates/core/secret.key".to_string(),
+            size_bytes: 64,
+        });
+        bad.files.push(RepoFile {
+            rel: "crates/core/state.lmnkl.corrupt".to_string(),
+            size_bytes: 64,
+        });
+        bad.files.push(RepoFile {
+            rel: "crates/core/weird.xyz".to_string(),
+            size_bytes: 64,
+        });
+        bad.files.push(RepoFile {
+            rel: "crates/core/huge.rs".to_string(),
+            size_bytes: MAX_REPO_SINGLE_FILE_BYTES + 1,
+        });
+        bad.files.push(RepoFile {
+            rel: "stray_dir/foo.rs".to_string(),
+            size_bytes: 32,
+        });
+        if let Some(agents) = bad.files.iter_mut().find(|f| f.rel == "AGENTS.md") {
+            agents.size_bytes = MAX_AGENTS_MD_BYTES + 1;
+        }
+        bad.total_bytes = MAX_REPO_TREE_TOTAL_BYTES + 1;
+
+        let hits = audit_repo_tree_safety_and_roots(&bad);
+        assert!(hits.iter().any(|v| v.contains("total size")));
+        assert!(hits.iter().any(|v| v.contains("file size")));
+        assert!(hits.iter().any(|v| v.contains("AGENTS.md ceiling")));
+        assert!(hits.iter().any(|v| v.contains("`.git` path leaked")));
+        assert!(hits.iter().any(|v| v.contains("`.key`")));
+        assert!(hits.iter().any(|v| v.contains("`.lmnkl`")));
+        assert!(hits.iter().any(|v| v.contains("unknown ext/name")));
+        assert!(hits.iter().any(|v| v.contains("unclassified root")));
+        assert!(hits.iter().any(|v| v.contains("ghost root")));
+    }
+
+    #[test]
+    fn offline_gitignore_fallback_matches_git_ls_files_exactly_and_excludes_dot_git() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let fallback = RepoTree::scan_fallback(root);
+        assert!(
+            !fallback
+                .files
+                .iter()
+                .any(|f| f.rel == ".git" || f.rel.starts_with(".git/")),
+            "fallback walker must never include .git/"
+        );
+        if root.join(".git").exists()
+            && let Ok(git_tree) = RepoTree::scan_git(root)
+        {
+            let git_set = git_tree.rel_set();
+            let fb_set = fallback.rel_set();
+            let only_git: Vec<&&str> = git_set.difference(&fb_set).collect();
+            let only_fb: Vec<&&str> = fb_set.difference(&git_set).collect();
+            assert!(
+                only_git.is_empty() && only_fb.is_empty(),
+                "git vs fallback tree mismatch: only_git={only_git:?}, only_fb={only_fb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_bidirectional_ci_and_unclassified_manifest() {
+        let bad_ci = concat!(
+            "jobs:\n",
+            "  rust-check-matrix:\n",
+            "    steps:\n",
+            "      - uses: actions/checkout@v4\n",
+            "      - run: cargo rustc --locked -p ghost-crate --no-default-features --lib\n",
+            "      - run: cargo rustc --locked --target wasm32-unknown-unknown -p ghost-wasm\n",
+            "  msrv-check:\n",
+            "    steps:\n",
+            "      - run: cargo rustc --locked -p ghost-msrv --no-default-features --lib\n",
+        );
+        let ci_hits = audit_ci_yaml_pins_and_matrix(bad_ci);
+        assert!(
+            ci_hits
+                .iter()
+                .any(|v| v.contains("40-char lowercase hex SHA"))
+        );
+        assert!(
+            ci_hits
+                .iter()
+                .any(|v| v.contains("persist-credentials: false"))
+        );
+        assert!(ci_hits.iter().any(|v| v.contains("missing `wasm32`")));
+        assert!(ci_hits.iter().any(|v| v.contains("ghost `wasm32`")));
+        assert!(ci_hits.iter().any(|v| v.contains("ghost `#![no_std]`")));
+
+        // Positive control for unclassified manifest (incl. rogue bridge) + stray fuzz/Cargo.lock.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let mut tree = RepoTree::scan(root).expect("scan repo");
+        tree.files.push(RepoFile {
+            rel: "crates/rogue/Cargo.toml".to_string(),
+            size_bytes: 64,
+        });
+        tree.files.push(RepoFile {
+            rel: "bridges/rogue/Cargo.toml".to_string(),
+            size_bytes: 64,
+        });
+        tree.files.push(RepoFile {
+            rel: "fuzz/Cargo.lock".to_string(),
+            size_bytes: 64,
+        });
+        tree.files.push(RepoFile {
+            rel: "crates/host/build.rs".to_string(),
+            size_bytes: 64,
+        });
+        let parity_hits = check_bidirectional_tree_envelope_parity(root, &tree);
+        assert!(parity_hits.iter().any(|v| {
+            v.contains("unclassified manifest")
+                && v.contains("crates/rogue")
+                && v.contains("[package.metadata.liminika]")
+                && v.contains("role = \"core_runtime\"")
+                && v.contains("unsafe_policy = \"forbid\"")
+        }));
+        assert!(parity_hits.iter().any(|v| {
+            v.contains("unclassified manifest")
+                && v.contains("bridges/rogue")
+                && v.contains("[package.metadata.liminika]")
+                && v.contains("role = \"runtime_bridge\"")
+                && v.contains("unsafe_policy = \"forbid\"")
+        }));
+        assert!(
+            parity_hits
+                .iter()
+                .any(|v| v.contains("unexpected lockfile") && v.contains("fuzz/Cargo.lock"))
+        );
+        assert!(
+            parity_hits
+                .iter()
+                .any(|v| v.contains("build script Default-Deny")
+                    && v.contains("crates/host/build.rs"))
+        );
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_isolated_workspace_four_way_lockstep() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let root_deny = fs::read_to_string(root.join("deny.toml")).expect("read root deny.toml");
+        let bridge_deny = fs::read_to_string(root.join("bridges/llama/deny.toml"))
+            .expect("read bridges/llama/deny.toml");
+
+        // Negative control: valid subset-strict bridge deny.toml passes.
+        let clean_deny =
+            audit_deny_toml_subset_strictness(&root_deny, &bridge_deny, "bridges/llama/deny.toml");
+        assert!(
+            clean_deny.is_empty(),
+            "valid bridges/llama/deny.toml failed: {clean_deny:?}"
+        );
+
+        // Positive control: expanded license, weakened wildcards/yanked/unknown-git must FAIL.
+        let relaxed_deny = concat!(
+            "[licenses]\n",
+            "allow = [\"MIT\", \"Apache-2.0\", \"Artistic-2.0\"]\n",
+            "confidence-threshold = 0.5\n",
+            "[bans]\n",
+            "wildcards = \"warn\"\n",
+            "[advisories]\n",
+            "unmaintained = \"none\"\n",
+            "yanked = \"allow\"\n",
+            "[sources]\n",
+            "unknown-registry = \"warn\"\n",
+            "unknown-git = \"warn\"\n",
+            "allow-registry = [\"https://evil.example/index\"]\n",
+            "allow-git = [\"https://github.com/rogue/repo\"]\n",
+        );
+        let deny_hits =
+            audit_deny_toml_subset_strictness(&root_deny, relaxed_deny, "bridges/llama/deny.toml");
+        assert!(deny_hits.iter().any(|v| v.contains("Artistic-2.0")));
+        assert!(deny_hits.iter().any(|v| v.contains("confidence-threshold")));
+        assert!(deny_hits.iter().any(|v| v.contains("wildcards")));
+        assert!(deny_hits.iter().any(|v| v.contains("unmaintained")));
+        assert!(deny_hits.iter().any(|v| v.contains("yanked")));
+        assert!(deny_hits.iter().any(|v| v.contains("unknown-registry")));
+        assert!(deny_hits.iter().any(|v| v.contains("unknown-git")));
+        assert!(deny_hits.iter().any(|v| v.contains("allow-git")));
+        assert!(deny_hits.iter().any(|v| v.contains("evil.example")));
+
+        // Positive control: removing bridges/llama test line from ci.yml must FAIL.
+        let live_ci =
+            fs::read_to_string(root.join(CI_WORKFLOW_REL_PATH)).expect("read live ci.yml");
+        assert!(
+            audit_ci_yaml_isolated_workspaces(&live_ci, SUB_MANIFESTS).is_empty(),
+            "live ci.yml must satisfy all SUB_MANIFESTS contracts"
+        );
+        let stripped_ci = live_ci.replace(
+            "cargo test --locked --manifest-path bridges/llama/Cargo.toml",
+            "# stripped",
+        );
+        let ci_hits = audit_ci_yaml_isolated_workspaces(&stripped_ci, SUB_MANIFESTS);
+        assert!(
+            ci_hits
+                .iter()
+                .any(|v| v.contains("bridges/llama") && v.contains("cargo test")),
+            "expected missing bridges/llama cargo test violation, got: {ci_hits:?}"
+        );
+    }
+}

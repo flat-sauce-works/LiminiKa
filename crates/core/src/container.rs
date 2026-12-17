@@ -5,14 +5,17 @@
 //! ([`ContainerHeader`], [`SectionEntry`], [`SectionInput`], [`ContainerView`],
 //! [`encode_container`]).
 //!
-//! Preserves canonical `v0.7` security and framing invariants:
-//! - Magic `"LMNK"`, format version `0x0000_0700`, 64-byte header and section payload alignment
+//! Preserves canonical `v0.9` (Container v3) security and framing invariants:
+//! - Format signature `"LMNK"`, version `0x0000_0900` (unified with C-ABI; older versions fail
+//!   closed with [`ContainerError::VersionMismatch`]), 64-byte header and section payload alignment
 //! - Checked integer arithmetic and bounds validation on every span
 //! - Duplicate section `kind` hard-reject
 //! - Strict namespace enforcement (`0x0000..=0x00FF` known core IDs, `0x0100..=0xFEFF` custom
 //!   host extensions, `0xFF00..=0xFFFF` reserved security `{0xFF01, 0xFF02, 0xFF03}` only)
 //! - Double hard-reject of `CONTAINER_FLAG_LOCAL` inside `CONTAINER_FLAG_PORTABLE_PACKAGE`
-//! - Full IEEE 802.3 CRC32 verification on header and every section payload.
+//! - Full IEEE 802.3 CRC32 verification on header (`0..60`), section directory table
+//!   (`section_table_crc32`, covering every `SectionEntry::{kind, flags, offset, length, crc32}`),
+//!   strict zero-reserved validation (`reserved_future == [0; 16]`), and every section payload.
 
 #![deny(missing_docs)]
 
@@ -23,15 +26,15 @@ use crate::invariants::{
     CONTAINER_ALIGN_MASK, CONTAINER_ERR_BUFFER_TOO_SMALL, CONTAINER_ERR_CORRUPTED,
     CONTAINER_ERR_INVALID_ARGUMENT, CONTAINER_ERR_LOCAL_CONTAMINATION,
     CONTAINER_ERR_VERSION_MISMATCH, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_PORTABLE_PACKAGE,
-    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS, CONTAINER_MAGIC,
-    CONTAINER_RESERVED_LEN, CONTAINER_VERSION_V07, HDR_OFF_FLAGS, HDR_OFF_HEADER_CRC32,
-    HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT, HDR_OFF_TABLE_OFFSET,
-    HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32, HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION,
-    MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS, SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH,
-    SEC_OFF_OFFSET, SECTION_ENTRY_BYTES, SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK,
-    SECTION_KIND_CONTENT_HASH, SECTION_KIND_HORIZON_MAP, SECTION_KIND_KERNEL_STATE,
-    SECTION_KIND_SIGNATURE, SECTION_KIND_TOPOLOGY, SECTION_KIND_TRACE_BANK,
-    SECTION_KIND_VECTOR_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
+    CONTAINER_HEADER_BYTES, CONTAINER_HEADER_CRC_SPAN, CONTAINER_KNOWN_FLAGS,
+    CONTAINER_RESERVED_LEN, CONTAINER_SIGNATURE, CONTAINER_VERSION_V09, HDR_OFF_FLAGS,
+    HDR_OFF_HEADER_CRC32, HDR_OFF_HEADER_SIZE, HDR_OFF_RESERVED, HDR_OFF_SECTION_COUNT,
+    HDR_OFF_SECTION_TABLE_CRC32, HDR_OFF_TABLE_OFFSET, HDR_OFF_TIMESTAMP, HDR_OFF_TOPOLOGY_CRC32,
+    HDR_OFF_TOTAL_SIZE, HDR_OFF_VERSION, MAX_CONTAINER_BYTES, MAX_CONTAINER_SECTIONS,
+    SEC_OFF_CRC32, SEC_OFF_FLAGS, SEC_OFF_LENGTH, SEC_OFF_OFFSET, SECTION_ENTRY_BYTES,
+    SECTION_KIND_BLAKE3_DIGEST, SECTION_KIND_BOUND_BANK, SECTION_KIND_CONTENT_HASH,
+    SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_SIGNATURE,
+    SECTION_KIND_TRACE_BANK, SECTION_NS_SECURITY_MIN, SECTION_NS_STRICT_MAX, U16_BYTES, U32_BYTES,
     U64_BYTES,
 };
 
@@ -41,9 +44,9 @@ use crate::invariants::{
 pub enum ContainerError {
     /// Destination or source byte slice is too small.
     BufferTooSmall = CONTAINER_ERR_BUFFER_TOO_SMALL,
-    /// Invalid magic, alignment, span overlap/OOB, or CRC32 mismatch.
+    /// Invalid format signature, alignment, span overlap/OOB, or CRC32 mismatch.
     Corrupted = CONTAINER_ERR_CORRUPTED,
-    /// Container format version does not match `CONTAINER_VERSION_V07`.
+    /// Container format version does not match `CONTAINER_VERSION_V09`.
     VersionMismatch = CONTAINER_ERR_VERSION_MISMATCH,
     /// Invalid flags, empty payload, duplicate section kind, or disallowed namespace.
     InvalidArgument = CONTAINER_ERR_INVALID_ARGUMENT,
@@ -55,27 +58,29 @@ pub enum ContainerError {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerHeader {
-    /// Format magic (`CONTAINER_MAGIC` = `"LMNK"`).
-    pub magic: u32,
-    /// Format version (`CONTAINER_VERSION_V07`).
+    /// Format signature (`CONTAINER_SIGNATURE` = `"LMNK"` little-endian, offset `0`).
+    pub signature: u32,
+    /// Format version (`CONTAINER_VERSION_V09` = `0x0000_0900`, offset `4`).
     pub version: u32,
-    /// Bound topology integrity CRC32 (`0` if unbound).
+    /// Bound topology integrity CRC32 (`0` if unbound, offset `8`).
     pub topology_crc32: u32,
-    /// Bitwise OR of `CONTAINER_FLAG_*` flags.
+    /// Bitwise OR of `CONTAINER_FLAG_*` flags (offset `12`).
     pub container_flags: u32,
-    /// Exact total container byte length including header, table, padding, and payloads.
+    /// Exact total container byte length including header, table, padding, and payloads (offset `16`).
     pub total_size: u64,
-    /// Logical or wall-clock epoch timestamp.
+    /// Logical or wall-clock epoch timestamp (offset `24`).
     pub timestamp_epoch_sec: u64,
-    /// Byte offset of section directory (`64`).
+    /// Byte offset of section directory (`64`, offset `32`).
     pub section_table_offset: u32,
-    /// Number of section entries (`0..=32`).
+    /// Number of section entries (`0..=32`, offset `36`).
     pub section_count: u16,
-    /// Fixed header byte size (`64`).
+    /// Fixed header byte size (`64`, offset `38`).
     pub header_size: u16,
-    /// Explicit zero-filled forward-extension bytes (`20` bytes).
+    /// IEEE 802.3 CRC32 over canonical section table bytes `64..table_end` (offset `40`).
+    pub section_table_crc32: u32,
+    /// Explicit zero-filled forward-extension bytes (`16` bytes, offset `44..60`; must be zero).
     pub reserved_future: [u8; CONTAINER_RESERVED_LEN],
-    /// IEEE 802.3 CRC32 over canonical little-endian bytes `0..60`.
+    /// IEEE 802.3 CRC32 over canonical little-endian bytes `0..60` (offset `60`).
     pub header_crc32: u32,
 }
 
@@ -121,8 +126,8 @@ const fn align_up_64(value: usize) -> Option<usize> {
     }
 }
 
-/// Returns `true` iff `kind` obeys the `v0.7` section namespace contract:
-/// - `0x0000..=0x00FF`: strict canonical `v0.7` core section IDs (`1..=6`) only
+/// Returns `true` iff `kind` obeys the Container v3 (`0x0000_0900`) section namespace contract:
+/// - `0x0000..=0x00FF`: strict canonical core section IDs (`1`, `2`, `3`, `6`; `4`/`5` reserved)
 /// - `0x0100..=0xFEFF`: open custom host namespace
 /// - `0xFF00..=0xFFFF`: reserved security namespace (`0xFF01`, `0xFF02`, `0xFF03`) only.
 #[inline(always)]
@@ -133,9 +138,7 @@ pub const fn is_valid_section_kind(kind: u16) -> bool {
             kind,
             SECTION_KIND_TRACE_BANK
                 | SECTION_KIND_BOUND_BANK
-                | SECTION_KIND_HORIZON_MAP
-                | SECTION_KIND_TOPOLOGY
-                | SECTION_KIND_VECTOR_BANK
+                | SECTION_KIND_PENDING_MAP
                 | SECTION_KIND_KERNEL_STATE
         )
     } else if kind >= SECTION_NS_SECURITY_MIN {
@@ -205,7 +208,7 @@ impl ContainerHeader {
     #[must_use]
     pub fn to_le_bytes(&self) -> [u8; CONTAINER_HEADER_BYTES] {
         let mut out = [0u8; CONTAINER_HEADER_BYTES];
-        write_u32_le(&mut out, 0, self.magic);
+        write_u32_le(&mut out, 0, self.signature);
         write_u32_le(&mut out, HDR_OFF_VERSION, self.version);
         write_u32_le(&mut out, HDR_OFF_TOPOLOGY_CRC32, self.topology_crc32);
         write_u32_le(&mut out, HDR_OFF_FLAGS, self.container_flags);
@@ -214,6 +217,11 @@ impl ContainerHeader {
         write_u32_le(&mut out, HDR_OFF_TABLE_OFFSET, self.section_table_offset);
         write_u16_le(&mut out, HDR_OFF_SECTION_COUNT, self.section_count);
         write_u16_le(&mut out, HDR_OFF_HEADER_SIZE, self.header_size);
+        write_u32_le(
+            &mut out,
+            HDR_OFF_SECTION_TABLE_CRC32,
+            self.section_table_crc32,
+        );
         out[HDR_OFF_RESERVED..HDR_OFF_HEADER_CRC32].copy_from_slice(&self.reserved_future);
         write_u32_le(&mut out, HDR_OFF_HEADER_CRC32, self.header_crc32);
         out
@@ -231,7 +239,7 @@ impl ContainerHeader {
         let mut reserved_future = [0u8; CONTAINER_RESERVED_LEN];
         reserved_future.copy_from_slice(&bytes[HDR_OFF_RESERVED..HDR_OFF_HEADER_CRC32]);
         Ok(Self {
-            magic: read_u32_le(bytes, 0)?,
+            signature: read_u32_le(bytes, 0)?,
             version: read_u32_le(bytes, HDR_OFF_VERSION)?,
             topology_crc32: read_u32_le(bytes, HDR_OFF_TOPOLOGY_CRC32)?,
             container_flags: read_u32_le(bytes, HDR_OFF_FLAGS)?,
@@ -240,6 +248,7 @@ impl ContainerHeader {
             section_table_offset: read_u32_le(bytes, HDR_OFF_TABLE_OFFSET)?,
             section_count: read_u16_le(bytes, HDR_OFF_SECTION_COUNT)?,
             header_size: read_u16_le(bytes, HDR_OFF_HEADER_SIZE)?,
+            section_table_crc32: read_u32_le(bytes, HDR_OFF_SECTION_TABLE_CRC32)?,
             reserved_future,
             header_crc32: read_u32_le(bytes, HDR_OFF_HEADER_CRC32)?,
         })
@@ -314,8 +323,8 @@ pub fn required_container_len(sections: &[SectionInput<'_>]) -> Result<usize, Co
     Ok(cursor)
 }
 
-/// Encodes `sections` into a 64B-aligned canonical little-endian container inside `out_buf`,
-/// returning total bytes written (`0 alloc`, `0 unsafe`).
+/// Encodes `sections` into a 64B-aligned canonical little-endian v3 (`0x0000_0900`) container
+/// inside `out_buf`, returning total bytes written (`0 alloc`, `0 unsafe`).
 ///
 /// # Errors
 /// Returns [`ContainerError::LocalContamination`] if `CONTAINER_FLAG_LOCAL` and
@@ -329,6 +338,35 @@ pub fn encode_container(
     sections: &[SectionInput<'_>],
     out_buf: &mut [u8],
 ) -> Result<usize, ContainerError> {
+    let total_len = required_container_len(sections)?;
+    encode_container_inner(
+        container_flags,
+        topology_crc32,
+        timestamp_epoch_sec,
+        sections,
+        total_len,
+        out_buf,
+    )
+}
+
+/// Encodes `sections` into `out_buf` using a caller-computed `total_len` from
+/// [`required_container_len`], validating sections and exact `total_len` fail-closed before
+/// mutating `out_buf` (`0 alloc`, `0 unsafe`).
+///
+/// # Errors
+/// Returns [`ContainerError::LocalContamination`] if `CONTAINER_FLAG_LOCAL` and
+/// `CONTAINER_FLAG_PORTABLE_PACKAGE` are set together, [`ContainerError::InvalidArgument`] for
+/// invalid flags, invalid/duplicate/empty sections, or mismatched `total_len`, or
+/// [`ContainerError::BufferTooSmall`] if `out_buf` is shorter than `total_len`.
+#[inline]
+pub fn encode_container_with_len(
+    container_flags: u32,
+    topology_crc32: u32,
+    timestamp_epoch_sec: u64,
+    sections: &[SectionInput<'_>],
+    total_len: usize,
+    out_buf: &mut [u8],
+) -> Result<usize, ContainerError> {
     if (container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {
         return Err(ContainerError::InvalidArgument);
     }
@@ -337,16 +375,52 @@ pub fn encode_container(
     if is_local && is_portable {
         return Err(ContainerError::LocalContamination);
     }
+    let exact_len = required_container_len(sections)?;
+    if exact_len != total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
+    encode_container_inner(
+        container_flags,
+        topology_crc32,
+        timestamp_epoch_sec,
+        sections,
+        total_len,
+        out_buf,
+    )
+}
 
-    let total_len = required_container_len(sections)?;
+#[inline]
+fn encode_container_inner(
+    container_flags: u32,
+    topology_crc32: u32,
+    timestamp_epoch_sec: u64,
+    sections: &[SectionInput<'_>],
+    total_len: usize,
+    out_buf: &mut [u8],
+) -> Result<usize, ContainerError> {
+    if (container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {
+        return Err(ContainerError::InvalidArgument);
+    }
+    let is_local = (container_flags & CONTAINER_FLAG_LOCAL) != 0;
+    let is_portable = (container_flags & CONTAINER_FLAG_PORTABLE_PACKAGE) != 0;
+    if is_local && is_portable {
+        return Err(ContainerError::LocalContamination);
+    }
+    if sections.len() > (MAX_CONTAINER_SECTIONS as usize) || total_len > MAX_CONTAINER_BYTES {
+        return Err(ContainerError::InvalidArgument);
+    }
     if out_buf.len() < total_len {
         return Err(ContainerError::BufferTooSmall);
     }
-    out_buf[..total_len].fill(0);
 
     let table_end = CONTAINER_HEADER_BYTES + sections.len() * SECTION_ENTRY_BYTES;
-    let mut cursor = align_up_64(table_end).ok_or(ContainerError::InvalidArgument)?;
+    let first_payload_off = align_up_64(table_end).ok_or(ContainerError::InvalidArgument)?;
+    if first_payload_off > total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
+    out_buf[table_end..first_payload_off].fill(0);
 
+    let mut cursor = first_payload_off;
     let mut i = 0usize;
     while i < sections.len() {
         let sec = sections[i];
@@ -355,7 +429,12 @@ pub fn encode_container(
         let end = off
             .checked_add(len)
             .ok_or(ContainerError::InvalidArgument)?;
+        let next_cursor = align_up_64(end).ok_or(ContainerError::InvalidArgument)?;
+        if next_cursor > total_len {
+            return Err(ContainerError::InvalidArgument);
+        }
         out_buf[off..end].copy_from_slice(sec.payload);
+        out_buf[end..next_cursor].fill(0);
 
         let entry = SectionEntry {
             kind: sec.kind,
@@ -367,13 +446,17 @@ pub fn encode_container(
         let entry_off = CONTAINER_HEADER_BYTES + i * SECTION_ENTRY_BYTES;
         entry.write_le_bytes(&mut out_buf[entry_off..entry_off + SECTION_ENTRY_BYTES]);
 
-        cursor = align_up_64(end).ok_or(ContainerError::InvalidArgument)?;
+        cursor = next_cursor;
         i += 1;
     }
+    if cursor != total_len {
+        return Err(ContainerError::InvalidArgument);
+    }
 
+    let section_table_crc32 = compute_crc32_ieee(&out_buf[CONTAINER_HEADER_BYTES..table_end]);
     let mut hdr = ContainerHeader {
-        magic: CONTAINER_MAGIC,
-        version: CONTAINER_VERSION_V07,
+        signature: CONTAINER_SIGNATURE,
+        version: CONTAINER_VERSION_V09,
         topology_crc32,
         container_flags,
         total_size: total_len as u64,
@@ -381,6 +464,7 @@ pub fn encode_container(
         section_table_offset: CONTAINER_HEADER_BYTES as u32,
         section_count: sections.len() as u16,
         header_size: CONTAINER_HEADER_BYTES as u16,
+        section_table_crc32,
         reserved_future: [0; CONTAINER_RESERVED_LEN],
         header_crc32: 0,
     };
@@ -394,7 +478,7 @@ pub fn encode_container(
 
 impl<'a> ContainerView<'a> {
     /// Parses and exhaustively validates a `.lmnk` container buffer fail-closed (`0 alloc`,
-    /// `0 unsafe`): verifies magic, version, flags, local-portable isolation, header CRC32,
+    /// `0 unsafe`): verifies format signature, version, flags, local-portable isolation, header CRC32,
     /// section alignment, monotonic non-overlapping spans, duplicate kinds, namespaces, and
     /// per-section payload CRC32.
     ///
@@ -406,10 +490,10 @@ impl<'a> ContainerView<'a> {
             return Err(ContainerError::BufferTooSmall);
         }
         let hdr = ContainerHeader::from_le_bytes(bytes)?;
-        if hdr.magic != CONTAINER_MAGIC {
+        if hdr.signature != CONTAINER_SIGNATURE {
             return Err(ContainerError::Corrupted);
         }
-        if hdr.version != CONTAINER_VERSION_V07 {
+        if hdr.version != CONTAINER_VERSION_V09 {
             return Err(ContainerError::VersionMismatch);
         }
         if (hdr.container_flags & !CONTAINER_KNOWN_FLAGS) != 0 {
@@ -455,6 +539,10 @@ impl<'a> ContainerView<'a> {
             .ok_or(ContainerError::Corrupted)?;
         let mut min_offset = align_up_64(table_end).ok_or(ContainerError::Corrupted)?;
         if min_offset > total_size {
+            return Err(ContainerError::Corrupted);
+        }
+        let expected_table_crc = compute_crc32_ieee(&bytes[CONTAINER_HEADER_BYTES..table_end]);
+        if hdr.section_table_crc32 != expected_table_crc {
             return Err(ContainerError::Corrupted);
         }
         let mut pad = table_end;
@@ -683,6 +771,46 @@ mod tests {
         assert_eq!(
             ContainerView::parse(&slack[..written + 64]).unwrap_err(),
             ContainerError::Corrupted
+        );
+
+        // 5. Unsupported older header version must be rejected fail-closed as VersionMismatch.
+        let mut legacy = buf;
+        legacy[HDR_OFF_VERSION..HDR_OFF_VERSION + 4].copy_from_slice(&0x0000_0700u32.to_le_bytes());
+        assert_eq!(
+            ContainerView::parse(&legacy[..written]).unwrap_err(),
+            ContainerError::VersionMismatch
+        );
+
+        // 6. Non-zero `reserved_future` byte (even with recomputed header CRC32) must fail closed.
+        let mut bad_res = buf;
+        bad_res[HDR_OFF_RESERVED] = 1;
+        let bad_res_crc = compute_crc32_ieee(&bad_res[..CONTAINER_HEADER_CRC_SPAN]);
+        bad_res[HDR_OFF_HEADER_CRC32..CONTAINER_HEADER_BYTES]
+            .copy_from_slice(&bad_res_crc.to_le_bytes());
+        assert_eq!(
+            ContainerView::parse(&bad_res[..written]).unwrap_err(),
+            ContainerError::Corrupted
+        );
+
+        // 7. 1-bit flip inside `SectionEntry::flags` must fail closed via `section_table_crc32`.
+        let mut bad_sec_flags = buf;
+        bad_sec_flags[CONTAINER_HEADER_BYTES + SEC_OFF_FLAGS] ^= 0x01;
+        assert_eq!(
+            ContainerView::parse(&bad_sec_flags[..written]).unwrap_err(),
+            ContainerError::Corrupted
+        );
+
+        // 8. Reserved core section IDs 4 and 5 fail closed.
+        assert!(!is_valid_section_kind(4));
+        assert!(!is_valid_section_kind(5));
+        let bad_kind = SectionInput {
+            kind: 4,
+            flags: 0,
+            payload: b"reserved4",
+        };
+        assert_eq!(
+            required_container_len(&[bad_kind]).unwrap_err(),
+            ContainerError::InvalidArgument
         );
     }
 }

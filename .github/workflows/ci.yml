@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -46,7 +46,9 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Filter path changes
         id: filter
@@ -76,6 +78,7 @@ jobs:
             rust:
               - 'crates/**'
               - 'adapters/**'
+              - 'bridges/**'
               - 'eval/**'
               - 'ffi/**'
               - 'xtask/**'
@@ -113,6 +116,7 @@ jobs:
               - 'LICENSE*'
               - 'crates/**'
               - 'adapters/**'
+              - 'bridges/**'
               - 'eval/**'
               - 'ffi/**'
               - 'xtask/**'
@@ -155,9 +159,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify Frozen Archive Paths Are Untouched
         env:
@@ -207,7 +212,9 @@ jobs:
           echo "Frozen archive paths (CITATION.cff, docs/paper/, tests/fixtures/) are untouched."
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
@@ -220,20 +227,20 @@ jobs:
             echo "Error: Required deny.toml is missing."
             exit 1
           fi
-          cargo deny check advisories bans licenses sources
-
-      - name: Scan Copyleft & Non-Permissive License Keywords
-        run: |
-          echo "Scanning codebase for strict permissive compliance (blocking Copyleft/Non-Commercial)..."
-          FORBIDDEN_PATTERNS="GPL-1.0|GPL-2.0|GPL-3.0|LGPL-2.1|LGPL-3.0|AGPL-3.0|SSPL-1.0|CC-BY-NC|MPL-1.1|MPL-2.0|EPL-1.0|EPL-2.0|CDDL-1.0|EUPL-1.1|EUPL-1.2|PolyForm|CPAL-1.0|Watcom-1.0"
-          FOUND_VIOLATIONS=$(git ls-files -z -- ':!deny.toml' ':!.github/workflows/ci.yml' ':!*.md' | xargs -0 -r grep -I -E -H -n "$FORBIDDEN_PATTERNS" 2>/dev/null || true)
-
-          if [ -n "$FOUND_VIOLATIONS" ]; then
-            echo "Error: Copyleft or non-permissive license keywords detected in codebase:"
-            echo "$FOUND_VIOLATIONS"
+          cargo deny --locked check advisories bans licenses sources
+          if [ ! -f "eval/candle_eval/deny.toml" ]; then
+            echo "Error: Required eval/candle_eval/deny.toml is missing."
             exit 1
           fi
-          echo "No non-permissive license keywords detected."
+          cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
+          if [ ! -f "bridges/llama/deny.toml" ]; then
+            echo "Error: Required bridges/llama/deny.toml is missing."
+            exit 1
+          fi
+          cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml check advisories bans licenses sources
+
+      - name: Scan Copyleft & Non-Permissive License Keywords (xtask Envelope)
+        run: cargo run --locked -p xtask -- --check-copyleft
 
   # =========================================================================
   # 2B. LAYER 2: HYGIENE, VERSION PARITY & ARCHITECTURE CHECK
@@ -249,10 +256,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Enable Rust caching (xtask)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -304,23 +315,24 @@ jobs:
                   sys.exit(1)
               return m
 
-          ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', read("Cargo.toml"), "Cargo.toml version").group(1)
-          internal_dep_checks = [
-              ("crates/kernel/Cargo.toml", ["liminika-liminal"]),
-              ("crates/core/Cargo.toml", ["liminika-liminal", "liminika-kernel"]),
-              ("crates/host/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
-              ("crates/store/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host"]),
-              ("crates/cli/Cargo.toml", ["liminika-spec", "liminika-host", "liminika-store"]),
-              ("crates/ffi/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core"]),
-              ("adapters/llm/Cargo.toml", ["liminika-liminal", "liminika-kernel", "liminika-core", "liminika-spec", "liminika-host", "liminika-store"]),
-          ]
+          root_toml = read("Cargo.toml")
+          ver = must_match(r'(?m)^version\s*=\s*"([^"]+)"', root_toml, "Cargo.toml version").group(1)
+          members_block = must_match(r'(?s)\[workspace\].*?members\s*=\s*\[(.*?)\]', root_toml, "Cargo.toml members").group(1)
+          members = re.findall(r'"([^"]+)"', members_block)
+          if not members:
+              print("Error: No workspace members discovered in Cargo.toml.")
+              sys.exit(1)
           checks = []
-          for manifest, dep_names in internal_dep_checks:
+          for member in members:
+              manifest = f"{member}/Cargo.toml"
               text = read(manifest)
-              for dep in dep_names:
+              for m in re.finditer(r'(?m)^(liminika-[a-z0-9_-]+)\s*=\s*\{([^}]*)\}', text):
+                  dep, body = m.group(1), m.group(2)
+                  if "path" not in body:
+                      continue
                   dep_ver = must_match(
-                      rf'(?m)^{re.escape(dep)}\s*=\s*\{{[^}}]*version\s*=\s*"([^"]+)"',
-                      text,
+                      r'version\s*=\s*"([^"]+)"',
+                      body,
                       f"{manifest} {dep} version",
                   ).group(1)
                   checks.append((f"{manifest} {dep}", dep_ver == ver))
@@ -329,6 +341,11 @@ jobs:
               r'(?m)^version\s*=\s*"([^"]+)"',
               read("eval/candle_eval/Cargo.toml"),
               "eval/candle_eval/Cargo.toml version",
+          ).group(1)
+          bridge_llama_ver = must_match(
+              r'(?m)^version\s*=\s*"([^"]+)"',
+              read("bridges/llama/Cargo.toml"),
+              "bridges/llama/Cargo.toml version",
           ).group(1)
           fuzz_ver = must_match(
               r'(?m)^version\s*=\s*"([^"]+)"',
@@ -349,6 +366,7 @@ jobs:
 
           checks.extend([
               ("eval/candle_eval/Cargo.toml version", candle_eval_ver == ver),
+              ("bridges/llama/Cargo.toml version", bridge_llama_ver == ver),
               ("fuzz/Cargo.toml version", fuzz_ver == ver),
               ("ffi/CMakeLists.txt == workspace version", ffi_cmake == ver),
               ("ffi/include/liminika/lmnk_types.h == workspace version", c_str == ver),
@@ -361,8 +379,11 @@ jobs:
           print(f"Active workspace manifests match {ver}; CMake & C headers match {c_str}.")
           PY
 
-      - name: Verify Workspace DAG, Purity, Invariants Ledger & Hygiene (xtask)
+      - name: Verify Workspace DAG, Purity, Verification Envelope & Hygiene (xtask)
         run: cargo run --locked -p xtask -- --check
+
+      - name: Run xtask Positive-Control Mutation Self-Tests
+        run: cargo test --locked -p xtask
 
   # =========================================================================
   # 3. C/C++ FFI & CTEST BUILD MATRIX
@@ -382,7 +403,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup MSVC Developer Environment (Windows)
         if: runner.os == 'Windows'
@@ -418,7 +441,7 @@ jobs:
             }
           }
 
-      - name: Install Build Dependencies & Cache Tools (Linux)
+      - name: Install Build Dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           PKGS=()
@@ -426,7 +449,6 @@ jobs:
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja-build)
           command -v clang >/dev/null 2>&1 || PKGS+=(clang)
           command -v clang-format >/dev/null 2>&1 || PKGS+=(clang-format)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             if ! sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 update; then
               if [ -f /etc/apt/apt-mirrors.txt ]; then
@@ -437,26 +459,24 @@ jobs:
             sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y "${PKGS[@]}" || true
           fi
           if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
-            python3 -m pip install --quiet --retries 1 --timeout 10 cmake ninja 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 cmake ninja 2>/dev/null || true
+            python3 -m pip install --quiet --retries 1 --timeout 10 cmake==3.31.6 ninja==1.11.1.4 2>/dev/null || pip3 install --quiet --break-system-packages --retries 1 --timeout 10 cmake==3.31.6 ninja==1.11.1.4 2>/dev/null || true
           fi
 
-      - name: Install Build Dependencies & Cache Tools (macOS)
+      - name: Install Build Dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
           PKGS=()
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
           command -v cmake >/dev/null 2>&1 || PKGS+=(cmake)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install "${PKGS[@]}" || true
           fi
 
-      - name: Install Build Dependencies & Cache Tools (Windows)
+      - name: Install Build Dependencies (Windows)
         if: runner.os == 'Windows'
         run: |
           PKGS=()
           command -v ninja >/dev/null 2>&1 || PKGS+=(ninja)
-          command -v ccache >/dev/null 2>&1 || PKGS+=(ccache)
           if [ "${#PKGS[@]}" -gt 0 ]; then
             choco install "${PKGS[@]}" --no-progress || true
           fi
@@ -472,16 +492,10 @@ jobs:
           echo "Checking C/C++ formatting with $("$CLANG_FORMAT_BIN" --version)..."
           git ls-files -z -- '*.h' '*.hpp' '*.inl' '*.c' '*.cpp' '*.cc' '*.cxx' | xargs -0 -r "$CLANG_FORMAT_BIN" --dry-run --Werror -style=file
 
-      - name: Setup Compiler Cache
-        if: runner.os != 'Linux' || hashFiles('/usr/bin/ccache', '/usr/local/bin/ccache') != ''
-        continue-on-error: true
-        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2
-        with:
-          key: ${{ runner.os }}-cpp-${{ github.sha }}
-          restore-keys: ${{ runner.os }}-cpp-
-
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Enable Rust caching
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -546,7 +560,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Configure CMake (Linux with AVX2 enabled)
+      - name: Configure CMake (Linux)
         if: runner.os == 'Linux'
         run: |
           if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
@@ -554,42 +568,33 @@ jobs:
             if command -v ninja >/dev/null 2>&1; then
               CMAKE_EXTRA_ARGS+=(-GNinja)
             fi
-            if command -v ccache >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-            fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DLIMINIKA_ENABLE_AVX2=ON \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
           else
             echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
           fi
 
-      - name: Configure CMake (Windows with AVX2 enabled)
+      - name: Configure CMake (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           if ((Test-Path "ffi/CMakeLists.txt") -and (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            $cmakeArgs = @()
+            $cmakeArgs = @(
+              "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+              "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
+            )
             if (Get-Command ninja -ErrorAction SilentlyContinue) {
               $cmakeArgs += "-GNinja"
             }
-            if (Get-Command ccache -ErrorAction SilentlyContinue) {
-              $cmakeArgs += @(
-                "-DCMAKE_C_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
-                "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
-                "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW"
-              )
-            }
-            cmake -B build -S ffi @cmakeArgs -DLIMINIKA_ENABLE_AVX2=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            cmake -B build -S ffi @cmakeArgs -DCMAKE_BUILD_TYPE=RelWithDebInfo
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
           }
 
-      - name: Configure CMake (macOS with NEON enabled)
+      - name: Configure CMake (macOS)
         if: runner.os == 'macOS'
         run: |
           if [ -f "ffi/CMakeLists.txt" ] && command -v cmake >/dev/null 2>&1; then
@@ -597,11 +602,7 @@ jobs:
             if command -v ninja >/dev/null 2>&1; then
               CMAKE_EXTRA_ARGS+=(-GNinja)
             fi
-            if command -v ccache >/dev/null 2>&1; then
-              CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-            fi
             cmake -B build -S ffi "${CMAKE_EXTRA_ARGS[@]}" \
-              -DLIMINIKA_ENABLE_NEON=ON \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
           else
             echo "No ffi/CMakeLists.txt or cmake binary found; skipping CMake configure."
@@ -647,12 +648,7 @@ jobs:
       - name: Build & Run C/C++ Smoke Tests with ASan + UBSan (Linux)
         if: runner.os == 'Linux'
         run: |
-          CMAKE_EXTRA_ARGS=()
-          if command -v ccache >/dev/null 2>&1; then
-            CMAKE_EXTRA_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-          fi
-          cmake -B build-asan -S ffi -GNinja "${CMAKE_EXTRA_ARGS[@]}" \
-            -DLIMINIKA_ENABLE_AVX2=ON \
+          cmake -B build-asan -S ffi -GNinja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_FLAGS_DEBUG="-O1 -g" \
             -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g" \
@@ -680,7 +676,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup MSVC Developer Environment (Windows)
         if: runner.os == 'Windows'
@@ -717,8 +715,9 @@ jobs:
           }
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Setup cargo-nextest
@@ -732,6 +731,7 @@ jobs:
           workspaces: |
             . -> target
             eval/candle_eval -> eval/candle_eval/target
+            bridges/llama -> bridges/llama/target
 
       - name: Verify Rust formatting (Linux)
         if: runner.os == 'Linux'
@@ -740,11 +740,14 @@ jobs:
           if [ -f "eval/candle_eval/Cargo.toml" ]; then
             cargo fmt --manifest-path eval/candle_eval/Cargo.toml -- --check
           fi
+          if [ -f "bridges/llama/Cargo.toml" ]; then
+            cargo fmt --manifest-path bridges/llama/Cargo.toml -- --check
+          fi
           if [ -d "fuzz/fuzz_targets" ]; then
             rustfmt --edition 2024 --check fuzz/fuzz_targets/*.rs
           fi
 
-      - name: Verify wasm32-unknown-unknown core runtime build (Linux)
+      - name: Verify wasm32-unknown-unknown 6-crate build (Linux)
         if: runner.os == 'Linux'
         run: |
           rustup target add wasm32-unknown-unknown
@@ -753,6 +756,7 @@ jobs:
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-core --no-default-features --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-spec --lib --crate-type rlib -- -D warnings
           cargo rustc --locked --target wasm32-unknown-unknown -p liminika-host --lib --crate-type rlib -- -D warnings
+          cargo rustc --locked --target wasm32-unknown-unknown -p liminika-projection --lib --crate-type rlib -- -D warnings
 
       - name: Run cargo check/clippy (no_std, liminika-llm minimal, default, and all-features) (Unix)
         if: runner.os != 'Windows'
@@ -793,7 +797,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
 
       - name: Check & test standalone eval/candle_eval workspace (Windows)
         if: runner.os == 'Windows'
@@ -803,7 +807,30 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --locked --manifest-path eval/candle_eval/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --bins
+          cargo test --locked --manifest-path eval/candle_eval/Cargo.toml --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check & test standalone bridges/llama workspace (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked >/dev/null
+          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
+
+      - name: Check & test standalone bridges/llama workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo metadata --manifest-path bridges/llama/Cargo.toml --format-version 1 --locked > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify fuzz target compilation (Linux)
@@ -827,6 +854,7 @@ jobs:
         run: |
           cargo doc --locked --workspace --no-deps --all-features
           cargo doc --locked -p liminika-llm --no-default-features --no-deps
+          cargo doc --locked --manifest-path bridges/llama/Cargo.toml --no-deps
 
       - name: Run Rust workspace unit, integration, & zero-alloc tests via nextest (Unix)
         if: runner.os != 'Windows'
@@ -863,7 +891,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install pinned nightly Rust toolchain with Miri
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -877,7 +907,7 @@ jobs:
           key: miri-linux-nightly-2026-11-20
 
       - name: Cache Miri sysroot
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: miri-sysroot-${{ runner.os }}-nightly-2026-11-20-${{ hashFiles('Cargo.lock') }}
@@ -908,7 +938,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install MSRV Rust toolchain (1.100.0)
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -928,6 +960,7 @@ jobs:
           cargo check --locked -p liminika-llm --no-default-features --all-targets
           cargo check --locked --workspace --all-targets
           cargo check --locked --workspace --all-targets --all-features
+          cargo check --locked --manifest-path bridges/llama/Cargo.toml --all-targets
 
   # =========================================================================
   # 5. SPEC, EXAMPLES & PACKAGE E2E VALIDATION
@@ -943,10 +976,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Enable Rust caching
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -1007,10 +1044,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
@@ -1046,16 +1085,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
       - name: Install cffconvert & Validate CITATION.cff Schema
         run: |
-          python -m pip install --quiet --retries 1 --timeout 10 cffconvert
+          python -m pip install --quiet --retries 1 --timeout 10 cffconvert==2.0.0
           cffconvert --validate
 
   # =========================================================================
@@ -1072,11 +1113,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check markdown broken links
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
         with:
           args: --verbose --no-progress --offline --exclude ".*target/criterion.*" '**/*.md' '.github/SECURITY.md'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

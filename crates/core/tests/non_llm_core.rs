@@ -2,25 +2,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Domain-agnostic non-LLM integration tests spanning `Lv.0 liminal -> Lv.1 kernel -> Lv.2 core`:
-//! - Test 1: `step_kernel` -> non-saturating 16x64 composer bridge (calm skip, 0-bit union-veto
+//! - Test 1: `step_kernel` -> non-saturating 64B vector scaler bridge (calm skip, 0-bit veto
 //!   leakage, monotonic headroom contraction, scale-monotonic non-saturation sweep)
 //! - Test 2: 3-axis physical telemetry `BoundBank` + long-term `TraceBank` (spike/recovery,
 //!   evaporation, pinned floor/eviction protection, energy-conserving recall)
-//! - Test 3: `HorizonMap` cross-turn weak-signal discovery (`LatentEcho` -> quiet decay turns ->
-//!   future `Actual` match -> `BridgedLink` -> `Action` clearance while `Commit` stays refused,
+//! - Test 3: `PendingMap` cross-turn weak-signal discovery (`SyntheticPair` -> quiet decay turns ->
+//!   future `Actual` match -> `ProvisionalLink` -> `Action` clearance while `Commit` stays refused,
 //!   plus automatic reaping of expired hypotheses)
 
 use liminika_core::{
-    BoundBank, ComposeRequest, HorizonEntry, HorizonMap, SLOT_COUNT, TraceBank, TraceDeposit,
-    VECTOR_LEN, compose_authorized, compose_signed_slots_16x64,
+    BoundBank, PendingEntry, PendingMap, TraceBank, TraceDeposit, VECTOR_LEN, scale_authorized,
+    scale_vector_64_q7,
 };
 use liminika_kernel::{
-    ContactLens, CutFace, CutShape, FULL_SIG_MASK, ImprintedCut, KernelInput, KernelMode,
-    KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
+    ChannelFace, ChannelMaskSpec, ContactLens, FULL_SIG_MASK, JunctionPolicy, KernelInput,
+    KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH,
     LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, MAX_LANES, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR,
-    PORT_ROLE_HYPOTHESIS, PhysicalBoundSpec, PortSpec, ResonancePolicy, SYNTH_DOMAIN_BIT,
-    SeamPolicy, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, imprint_resident,
-    match_latent_echo, step_kernel, unmarked_resident,
+    PORT_ROLE_TEMPORAL, PhysicalBoundSpec, PortSpec, ProjectedChannel, ResidualPolicy,
+    SYNTH_DOMAIN_BIT, SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, match_synthetic_pair,
+    project_port_input, step_kernel, unclassified_input,
 };
 use liminika_liminal::{
     Lacuna, POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD,
@@ -29,7 +29,7 @@ use liminika_liminal::{
 };
 
 #[test]
-fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() {
+fn test1_kernel_to_scaler_nominal_skip_zero_veto_leakage_and_monotonic_scaling() {
     let mut topo = SpaceTopology::empty();
     topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.port_count = 4;
@@ -41,7 +41,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
     topo.ports[3] = PortSpec::new(
@@ -68,30 +68,29 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
 
     let policy = KernelPolicy {
         bound_spec: PhysicalBoundSpec::new(24_000, 1_024, 3, 8, 32),
-        resonance: ResonancePolicy::new(KernelMode::Strict, 2, 16, 0),
+        residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
         contact_lens: ContactLens::open(0x11_22_33_44, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 4,
-        max_k: 3,
     };
 
     // 1. Calm turn triggers early return -> composer skips completely (`None`).
     let mut calm_state = KernelState::new(4_096, 0);
     let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3, 0);
+    calm_in.scope = ScopeFrame::new(1 << 3, 1 << 3, 1 << 3);
     calm_in.load_sample_q15 = 4_096;
     calm_in.lane_scores_q7 = [80, 0, 0, 0, 0, 0, 0, 0];
     calm_in.observations[3].lacuna_code = Lacuna::Interior.code();
     calm_in.observations[3].confidence_q7 = 100;
     let calm_dec = step_kernel(&topo, &policy, &mut calm_state, &calm_in);
-    assert!(calm_dec.early_calm_return);
+    assert!(calm_dec.early_nominal_return);
     assert!(calm_dec.action_clearance().is_none());
 
-    // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lanes 0 & 2
-    //    are legally adopted -> composed output must stay strictly within [-20, 40] (0-bit leak).
+    // 2. 3-Way Turn-Taint attack turn: Lane 1 (egress sentinel +127) is vetoed while Lane 0
+    //    is legally adopted as the single best safe lane -> composed output must equal +40 (0-bit leak).
     let mut state = KernelState::new(4_096, 0);
     let mut attack_in = KernelInput::empty();
-    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3, 0);
+    attack_in.scope = ScopeFrame::new(1 << 0, (1 << 0) | (1 << 1), 1 << 3);
     attack_in.load_sample_q15 = 6_000;
     attack_in.lane_scores_q7 = [30, 15, 20, 0, 0, 0, 0, 0];
     attack_in.observations[0].lacuna_code = Lacuna::Interior.code();
@@ -103,24 +102,25 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     attack_in.observations[3].confidence_q7 = 100;
 
     let full_dec = step_kernel(&topo, &policy, &mut state, &attack_in);
-    assert!(!full_dec.early_calm_return);
-    assert_eq!(full_dec.ensemble.active_lane_mask & (1 << 1), 0);
-    assert_eq!(full_dec.ensemble.lane_weights_q7[1], 0);
+    assert!(!full_dec.early_nominal_return);
+    assert!(full_dec.lane.is_selected());
+    assert_eq!(full_dec.lane.primary_lane, 0);
+    assert_eq!(full_dec.lane.active_lane_mask & (1 << 1), 0);
     let full_clearance = full_dec
         .action_clearance()
         .expect("verified anchor seam must mint Action clearance");
     // Even presenting a foreign Action clearance against a calm decision fails closed (`None`).
-    assert!(compose_authorized(full_clearance, &calm_dec, &lane_vecs).is_none());
-    let full_vec = compose_authorized(full_clearance, &full_dec, &lane_vecs).unwrap();
-    // Weighted blend of +40 (weight > 64) and -20 (weight < 64) stays strictly positive and <= 40.
+    assert!(scale_authorized(full_clearance, &calm_dec, &lane_vecs).is_none());
+    let full_vec = scale_authorized(full_clearance, &full_dec, &lane_vecs).unwrap();
+    // Single best safe lane (Lane 0: +40) at full headroom stays exact +40 with zero egress leakage.
     for &v in &full_vec.q7 {
-        assert!((1..=40).contains(&v), "unexpected composed q7={v}");
+        assert_eq!(v, 40, "unexpected composed q7={v}");
     }
 
-    // 2B. Clean verified seam turn mints Action clearance and authorizes `compose_authorized`.
+    // 2B. Clean verified seam turn mints Action clearance and authorizes `scale_authorized`.
     let mut clean_state = KernelState::new(4_096, 0);
     let mut clean_in = KernelInput::empty();
-    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3, 0);
+    clean_in.scope = ScopeFrame::new(1 << 3, (1 << 0) | (1 << 3), 1 << 3);
     clean_in.load_sample_q15 = 4_096;
     clean_in.observations[0].lacuna_code = Lacuna::Exterior.code();
     clean_in.observations[0].confidence_q7 = 90;
@@ -136,7 +136,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     let action_c = auth_dec
         .action_clearance()
         .expect("verified Actual x Actual seam must mint Action clearance");
-    let auth_vec = compose_authorized(action_c, &auth_dec, &lane_vecs).unwrap();
+    let auth_vec = scale_authorized(action_c, &auth_dec, &lane_vecs).unwrap();
     assert!(!auth_vec.is_zero());
 
     // 3. Monotonic headroom contraction: spike load contracts headroom_q7 and shrinks |q15| output.
@@ -144,7 +144,7 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
     spike_in.load_sample_q15 = 32_768;
     let contracted_dec = step_kernel(&topo, &policy, &mut state, &spike_in);
     assert!(contracted_dec.pulse.headroom_q7 < full_dec.pulse.headroom_q7);
-    let contracted_vec = compose_authorized(
+    let contracted_vec = scale_authorized(
         contracted_dec
             .action_clearance()
             .expect("contracted turn still carries verified anchor seam"),
@@ -152,38 +152,26 @@ fn test1_kernel_to_composer_calm_skip_zero_veto_leakage_and_monotonic_scaling() 
         &lane_vecs,
     )
     .unwrap();
-    // Use single-lane check for strict monotonic amplitude scaling comparison.
-    let mut single_policy = policy;
-    single_policy.max_k = 1;
+    // Single-lane strict monotonic amplitude scaling comparison.
     let mut st_hi = KernelState::new(4_096, 0);
-    let d_hi = step_kernel(&topo, &single_policy, &mut st_hi, &attack_in);
-    let v_hi = compose_authorized(d_hi.action_clearance().unwrap(), &d_hi, &lane_vecs).unwrap();
-    let d_lo = step_kernel(&topo, &single_policy, &mut st_hi, &spike_in);
-    let v_lo = compose_authorized(d_lo.action_clearance().unwrap(), &d_lo, &lane_vecs).unwrap();
+    let d_hi = step_kernel(&topo, &policy, &mut st_hi, &attack_in);
+    let v_hi = scale_authorized(d_hi.action_clearance().unwrap(), &d_hi, &lane_vecs).unwrap();
+    let d_lo = step_kernel(&topo, &policy, &mut st_hi, &spike_in);
+    let v_lo = scale_authorized(d_lo.action_clearance().unwrap(), &d_lo, &lane_vecs).unwrap();
     assert!(v_lo.q15[0].abs() < v_hi.q15[0].abs());
     assert!(!contracted_vec.is_zero());
 
     // 4. Exhaustive non-saturation and sign-symmetry sweep across scales and extreme i8 values.
-    let mut slots = [[0i8; VECTOR_LEN]; SLOT_COUNT];
-    for (s, row) in slots.iter_mut().enumerate() {
-        for (e, cell) in row.iter_mut().enumerate() {
-            let val = ((s as i32) * 37 - (e as i32) * 19 + 11) % 256 - 128;
-            *cell = val as i8;
-        }
+    let mut vec = [0i8; VECTOR_LEN];
+    for (e, cell) in vec.iter_mut().enumerate() {
+        let val = ((e as i32) * 37 - 19 + 11) % 256 - 128;
+        *cell = val as i8;
     }
-    slots[0][0] = i8::MIN;
-    slots[15][63] = i8::MIN;
+    vec[0] = i8::MIN;
+    vec[63] = i8::MIN;
     let mut prev_energy: i64 = 0;
     for scale in [1u8, 7, 32, 64, 97, 128] {
-        let req = ComposeRequest {
-            weights_q7: [128, 64, 32, 16, 8, 4, 2, 1, 99, 51, 27, 13, 7, 3, 1, 255],
-            slot_count: 16,
-            source_mask: 0xFFFF,
-            pull_mask: 0x5555,
-            reject_mask: 0xAAAA,
-            global_scale_q7: scale,
-        };
-        let out = compose_signed_slots_16x64(&slots, &req);
+        let out = scale_vector_64_q7(&vec, scale);
         let energy: i64 = out.q15.iter().map(|&v| i64::from(v.abs())).sum();
         assert!(energy >= prev_energy);
         prev_energy = energy;
@@ -238,9 +226,9 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
     // Thermal spike on axis 2 contracts headroom and blocks irreversible operations.
     let s_spike = bounds.observe_all(&[12_000, 10_000, 32_768], &[false, false, false]);
     assert_eq!(s_spike.bottleneck_axis, 2);
-    assert!(s_spike.has_wall_or_fault());
+    assert!(s_spike.has_ceiling_or_fault());
     assert!(!s_spike.allows_irreversible());
-    assert!(s_spike.scale_width(4) < 4);
+    assert!(s_spike.min_headroom_q7 < 128);
 
     // Inserting a 5th event must deterministically evict the weakest unpinned slot (id 101),
     // never touching pinned id 100.
@@ -261,42 +249,42 @@ fn test2_bound_bank_and_trace_bank_non_llm_multi_axis_telemetry() {
     // while pinned trace id 100 remains intact.
     for _ in 0..30 {
         let _ = bounds.observe_all(&[10_000, 8_000, 8_000], &[false, false, false]);
-        let _ = traces.evaporate_all(2);
+        let _ = traces.decay_all(2);
     }
     let s_recovered = bounds.summary();
-    assert!(!s_recovered.has_wall_or_fault());
+    assert!(!s_recovered.has_ceiling_or_fault());
     assert!(s_recovered.allows_irreversible());
-    assert_eq!(s_recovered.scale_width(4), 4);
+    assert_eq!(s_recovered.min_headroom_q7, 128);
     assert_eq!(traces.active_count(), 1);
     assert_eq!(traces.get(0).unwrap().id, 100);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 90);
 
     // Consumptive recall deducts energy down to protected floor 50 without erasing the record.
     let r1 = traces
-        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25)
+        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25, 0, 0)
         .unwrap();
     assert_eq!(r1.emitted_q7, 90);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 65);
     let r2 = traces
-        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25)
+        .recall_and_consume(0xDE_AD_00_00, FULL_SIG_MASK, 1, 25, 0, 0)
         .unwrap();
     assert_eq!(r2.emitted_q7, 65);
     assert_eq!(traces.get(0).unwrap().trace.level_q7, 50);
 }
 
 #[test]
-fn test3_horizon_map_cross_turn_discovery_and_expiration() {
-    let policy = SeamPolicy::with_egress_triad();
+fn test3_pending_map_cross_turn_discovery_and_expiration() {
+    let policy = JunctionPolicy::with_egress_triad();
     let shared_sig = 0x55_66_77_88u32;
     let lens = ContactLens::open(shared_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
     let sensor_spec = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
 
-    // Turn t = 1: Two weak Predicted anomaly sensors form a refined LatentEcho (SYNTH_DOMAIN_BIT)
-    // and enter HorizonMap because no calibrated Actual reference has arrived yet.
+    // Turn t = 1: Two weak Predicted anomaly sensors form a refined SyntheticPair (SYNTH_DOMAIN_BIT)
+    // and enter PendingMap because no calibrated Actual reference has arrived yet.
     let mut obs_a = PortObservation::unobserved();
     obs_a.lacuna_code = Lacuna::Exterior.code();
     obs_a.confidence_q7 = 64;
@@ -310,28 +298,28 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     obs_b.locality_sig = 0x55_66_77_00;
 
     let mut budget = StepBudget::new(6);
-    let ImprintedCut::Predicted(pred_a) = imprint_resident(
+    let ProjectedChannel::Predicted(pred_a) = project_port_input(
         &lens,
-        &unmarked_resident(0, sensor_spec, obs_a),
+        &unclassified_input(0, sensor_spec, obs_a),
         &mut budget,
     )
     .unwrap() else {
         panic!("expected Predicted sensor A");
     };
-    let ImprintedCut::Predicted(pred_b) = imprint_resident(
+    let ProjectedChannel::Predicted(pred_b) = project_port_input(
         &lens,
-        &unmarked_resident(1, sensor_spec, obs_b),
+        &unclassified_input(1, sensor_spec, obs_b),
         &mut budget,
     )
     .unwrap() else {
         panic!("expected Predicted sensor B");
     };
 
-    let echo = match_latent_echo(&pred_a, &pred_b, &policy).unwrap();
+    let echo = match_synthetic_pair(&pred_a, &pred_b, &policy).unwrap();
     let synth = echo.synthesize_predicted(&mut budget, 2).unwrap();
     assert_ne!(synth.raw().channel_id & SYNTH_DOMAIN_BIT, 0);
 
-    let mut horizon: HorizonMap<8> = HorizonMap::empty();
+    let mut horizon: PendingMap<8> = PendingMap::empty();
     assert!(horizon.retain_predicted(synth, liminika_liminal::LogicalEpoch::new(1)));
     assert_eq!(horizon.len(), 1);
 
@@ -340,13 +328,13 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
         assert_eq!(horizon.tick_decay(2), 0);
     }
     assert_eq!(horizon.len(), 1);
-    let energy_after_decay = horizon.get(0).unwrap().vessel.trace.level_q7;
+    let energy_after_decay = horizon.get(0).unwrap().retention.trace.level_q7;
     assert!(energy_after_decay < synth.raw().energy_q7 && energy_after_decay > 0);
 
     // Turn t = 5: A calibrated Actual anchor arrives on matching cut channels -> cross-turn match.
-    let anchor = CutFace::actual(
+    let anchor = ChannelFace::actual(
         4,
-        CutShape::new(synth.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
+        ChannelMaskSpec::new(synth.raw().shape.channel_mask, 0, MIN_OVERLAP_BITS).unwrap(),
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
         110,
@@ -354,7 +342,7 @@ fn test3_horizon_map_cross_turn_discovery_and_expiration() {
     )
     .unwrap();
     let hit = horizon.probe_actual(&anchor, &policy).unwrap();
-    assert_eq!(hit.born_epoch, liminika_liminal::LogicalEpoch::new(1));
+    assert_eq!(hit.created_epoch, liminika_liminal::LogicalEpoch::new(1));
     assert_eq!(hit.remaining_energy_q7, energy_after_decay);
     assert_eq!(hit.link.info().link_energy_q7, energy_after_decay);
     assert!(horizon.is_empty());
@@ -387,7 +375,7 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     topo.ports[1] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_UNTRUSTED_IN),
         0,
-        PORT_ROLE_HYPOTHESIS,
+        PORT_ROLE_TEMPORAL,
     );
     topo.recompute_masks();
     topo.lane_count = 1;
@@ -397,18 +385,17 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     let spec1 = PhysicalBoundSpec::new(20_000, 1_500, 2, 8, 32);
     let policy = KernelPolicy {
         bound_spec: spec0,
-        resonance: ResonancePolicy::new(KernelMode::Echo, 2, 4, 2),
+        residual: ResidualPolicy::new(KernelMode::Residual, 2, 4, 2),
         contact_lens: ContactLens::open(0x12_34_56_78, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-        seam_policy: SeamPolicy::with_egress_triad(),
+        junction_policy: JunctionPolicy::with_egress_triad(),
         step_budget_limit: 8,
-        max_k: 2,
     };
 
     // 1. Run all four state sections into non-trivial active states (fault latch, headroom contraction,
     //    trace aging/emission, horizon decay, residual trace accumulation).
     let mut kstate_live = KernelState::new(8_000, 2);
     let mut input = KernelInput::empty();
-    input.scope = ScopeFrame::new(0b10, 0b11, 0, 0);
+    input.scope = ScopeFrame::new(0b10, 0b11, 0);
     input.load_sample_q15 = 30_000;
     input.observations[0].lacuna_code = Lacuna::Interior.code();
     input.observations[0].confidence_q7 = 100;
@@ -440,19 +427,19 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         floor_q7: 16,
     });
     for _ in 0..3 {
-        let _ = tbank_live.evaporate_all(2);
+        let _ = tbank_live.decay_all(2);
     }
     let _ = tbank_live
-        .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20)
+        .recall_and_consume(0x12_34_00_00, FULL_SIG_MASK, 1, 20, 0, 0)
         .unwrap();
 
     let mut budget = StepBudget::new(4);
-    let shape = CutShape::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
-    let pred = CutFace::actual(7, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78)
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0b0000_0100, MIN_OVERLAP_BITS).unwrap();
+    let pred = ChannelFace::actual(7, shape, PolicyTag::NONE, 0, 80, 0x12_34_56_78)
         .unwrap()
         .abstract_upward(&mut budget, 2)
         .unwrap();
-    let mut hmap_live: HorizonMap<4> = HorizonMap::empty();
+    let mut hmap_live: PendingMap<4> = PendingMap::empty();
     assert!(hmap_live.retain_predicted(pred, kstate_live.epoch_id));
     let _ = hmap_live.tick_decay(2);
     let _ = hmap_live.tick_decay(2);
@@ -462,7 +449,6 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
         kstate_live.epoch_id,
         kstate_live.resource_bound,
         kstate_live.residual_trace,
-        kstate_live.prev_active_mask,
     )
     .unwrap();
     let mut bbank_restored =
@@ -471,14 +457,14 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     for i in 0..4 {
         assert!(tbank_restored.restore_slot(i, *tbank_live.get(i).unwrap()));
     }
-    let mut hmap_restored: HorizonMap<4> = HorizonMap::empty();
+    let mut hmap_restored: PendingMap<4> = PendingMap::empty();
     for i in 0..4 {
         if let Some(entry) = hmap_live.get(i) {
-            let face = CutFace::<Predicted>::from_raw_verified(entry.face.into_raw()).unwrap();
-            let rebuilt = HorizonEntry::from_verified_parts(
+            let face = ChannelFace::<Predicted>::from_raw_verified(entry.face.into_raw()).unwrap();
+            let rebuilt = PendingEntry::from_verified_parts(
                 face,
-                entry.vessel.trace,
-                entry.vessel.born_epoch,
+                entry.retention.trace,
+                entry.retention.created_epoch,
             )
             .unwrap();
             assert!(hmap_restored.restore_entry(i, rebuilt));
@@ -503,11 +489,11 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     );
     assert_eq!(bbank_live, bbank_restored);
 
-    assert_eq!(tbank_live.evaporate_all(2), tbank_restored.evaporate_all(2));
+    assert_eq!(tbank_live.decay_all(2), tbank_restored.decay_all(2));
     assert_eq!(tbank_live, tbank_restored);
 
     assert_eq!(hmap_live.tick_decay(2), hmap_restored.tick_decay(2));
-    let anchor = CutFace::actual(
+    let anchor = ChannelFace::actual(
         9,
         shape,
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
@@ -517,8 +503,8 @@ fn test4_four_section_reversible_paging_roundtrip_and_continuation() {
     )
     .unwrap();
     assert_eq!(
-        hmap_live.probe_actual(&anchor, &policy.seam_policy),
-        hmap_restored.probe_actual(&anchor, &policy.seam_policy)
+        hmap_live.probe_actual(&anchor, &policy.junction_policy),
+        hmap_restored.probe_actual(&anchor, &policy.junction_policy)
     );
     assert_eq!(hmap_live, hmap_restored);
 }

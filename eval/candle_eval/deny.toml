@@ -1,0 +1,50 @@
+# name: eval/candle_eval/deny.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+# Isolated supply-chain policy for the standalone `eval/candle_eval` benchmark workspace.
+# Root `deny.toml` strictly governs the main root workspace.
+
+[licenses]
+private = { ignore = true }
+unused-allowed-license = "allow"
+
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "ISC",
+    "CC0-1.0",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "BSL-1.0",
+]
+
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # `paste 1.0.15` is an archived proc-macro crate pulled transitively by `gemm 0.19.0`,
+    # `pulp 0.22.3`, and `tokenizers 0.23.2` under `candle-core 0.11.1` with no upstream fix yet.
+    { id = "RUSTSEC-2024-0436", reason = "Transitive unmaintained proc-macro via candle-core/gemm/tokenizers; no upstream replacement yet" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = [
+    "https://github.com/rust-lang/crates.io-index",
+]
+allow-git = []

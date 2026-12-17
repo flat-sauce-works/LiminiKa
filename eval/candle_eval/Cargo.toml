@@ -3,7 +3,7 @@
 
 [package]
 name = "liminika-candle-eval"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -46,6 +46,14 @@ path = "src/bin/ministral_bench.rs"
 [[bin]]
 name = "full_stack_e2e"
 path = "src/bin/full_stack_e2e.rs"
+
+[[bin]]
+name = "long_context_eval"
+path = "src/bin/long_context_eval.rs"
+
+[[bin]]
+name = "contour_transfer"
+path = "src/bin/contour_transfer.rs"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,454 @@
+// name: adapters/llm/src/confinement.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Type-level secret text confinement (`0` external deps, `0` `unsafe`, `0 std::fs`,
+//! `--no-default-features` compatible).
+//!
+//! Enforces strict 0-bit non-interference between public and confined (`local_only` / `SECRET` /
+//! `RESTRICT_NO_EGRESS`) text at compile time:
+//! - [`ConfinedText`] intentionally omits `Deref<Target = str>`, `AsRef<str>`, and `Into<String>`.
+//! - Both [`core::fmt::Debug`] and [`core::fmt::Display`] on [`ConfinedText`] emit the constant literal
+//!   `"[REDACTED]"` with zero payload text, zero byte length, and zero hash digest (preventing
+//!   length side-channels and dictionary hash probes).
+//! - [`PackScope`] separates public-only projections from local-inclusive diagnostics without
+//!   requiring `liminika-host` under `--no-default-features`.
+
+use core::fmt;
+
+use liminika_liminal::{
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PolicyTag, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    restrict_blocks_egress, scrub_bytes_in_place,
+};
+
+/// Constant redaction marker emitted for all confined text formatting (zero length/hash leakage).
+pub const REDACTED_LABEL: &str = "[REDACTED]";
+
+/// Overwrites every allocated byte of `buf` up to `buf.capacity()` (`0 unsafe`), clears its
+/// length, and prevents dead-store elimination via `liminika_liminal::scrub_bytes_in_place`.
+///
+/// ```
+/// use liminika_llm::confinement::scrub_vec_capacity;
+///
+/// let mut v = Vec::with_capacity(32);
+/// v.extend_from_slice(b"secret-payload");
+/// scrub_vec_capacity(&mut v);
+/// assert!(v.is_empty());
+/// ```
+pub fn scrub_vec_capacity(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        buf.resize(cap, 0);
+        scrub_bytes_in_place(buf.as_mut_slice());
+    }
+    buf.clear();
+}
+
+/// Overwrites every allocated byte of `s` up to `s.capacity()` (`0 unsafe`), clears its length,
+/// and prevents dead-store elimination via `liminika_liminal::scrub_bytes_in_place`.
+///
+/// ```
+/// use liminika_llm::confinement::scrub_string_capacity;
+///
+/// let mut s = String::with_capacity(32);
+/// s.push_str("secret-token");
+/// scrub_string_capacity(&mut s);
+/// assert!(s.is_empty());
+/// ```
+pub fn scrub_string_capacity(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    scrub_vec_capacity(&mut bytes);
+}
+
+/// Classification separating public text from confined (`local_only` / `SECRET` / `NO_EGRESS`) text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TextSensitivity {
+    /// Text permitted in public prompt packing, public calibration, and public diagnostics.
+    Public,
+    /// Text bound to a `local_only`, `SECRET`, or `RESTRICT_NO_EGRESS` boundary.
+    Confined,
+}
+
+impl TextSensitivity {
+    /// Classifies sensitivity fail-closed from `Lv.0` policy tags, restriction mask, and static
+    /// `local_only` confinement.
+    #[inline]
+    #[must_use]
+    pub const fn from_policy(policy_tag: PolicyTag, restrict_mask: u8, local_only: bool) -> Self {
+        if local_only
+            || policy_tag.has_any(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY)
+            || restrict_blocks_egress(restrict_mask)
+            || (restrict_mask & (RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS)) != 0
+        {
+            Self::Confined
+        } else {
+            Self::Public
+        }
+    }
+
+    /// Returns `true` when this classification is [`Self::Confined`].
+    #[inline]
+    #[must_use]
+    pub const fn is_confined(self) -> bool {
+        matches!(self, Self::Confined)
+    }
+
+    /// Returns `true` when this classification is [`Self::Public`].
+    #[inline]
+    #[must_use]
+    pub const fn is_public(self) -> bool {
+        matches!(self, Self::Public)
+    }
+}
+
+/// Visibility scope governing pure-adapter text sketching and budget packing.
+///
+/// Mirrors `liminika_host::TelemetryScope` without depending on `liminika-host` under
+/// `--no-default-features`. When the `runtime` feature is active, `From<TelemetryScope>` bridges
+/// the two cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackScope {
+    /// Strictly excludes all confined (`local_only` / `SECRET` / `RESTRICT_NO_EGRESS`) items with
+    /// 0-bit non-interference across output payloads, counters, and calibration statistics.
+    PublicOnly,
+    /// Local-only diagnostic/assembly scope permitting explicitly audited access to confined items
+    /// strictly inside local boundaries (never for external egress).
+    LocalInclusive,
+}
+
+impl PackScope {
+    /// Returns `true` when this scope allows only public items.
+    #[inline]
+    #[must_use]
+    pub const fn is_public_only(self) -> bool {
+        matches!(self, Self::PublicOnly)
+    }
+}
+
+/// Explicitly public text permitted to flow into public sketchers, public prompt packers, and logs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublicText(String);
+
+impl PublicText {
+    /// Wraps explicitly public text.
+    #[inline]
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// Borrows the underlying public string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner public [`String`].
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Returns the UTF-8 byte length of this public text.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` when this public text is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl AsRef<str> for PublicText {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PublicText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicText({:?})", self.0)
+    }
+}
+
+impl fmt::Display for PublicText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Type-level confined text wrapper for `local_only`, `SECRET`, and `RESTRICT_NO_EGRESS` payloads.
+///
+/// Intentionally omits `Deref<Target = str>`, `AsRef<str>`, and `Into<String>` so confined text
+/// cannot accidentally flow into public APIs or implicit string coercions. Both [`core::fmt::Debug`]
+/// and [`core::fmt::Display`] always emit the constant literal `"[REDACTED]"` with zero payload
+/// length or hash disclosure.
+///
+/// # Compile-Time Confinement Proofs
+///
+/// A [`ConfinedText`] cannot be passed where [`PublicText`] is required:
+///
+/// ```compile_fail,E0308
+/// use liminika_llm::confinement::{ConfinedText, PublicText};
+///
+/// fn send_public(_msg: PublicText) {}
+///
+/// let secret = ConfinedText::new("vault-token");
+/// send_public(secret);
+/// ```
+///
+/// A [`ConfinedText`] cannot implicitly coerce or borrow as `&str` (`Deref`/`AsRef<str>` omitted):
+///
+/// ```compile_fail,E0308
+/// use liminika_llm::confinement::ConfinedText;
+///
+/// fn log_slice(_s: &str) {}
+///
+/// let secret = ConfinedText::new("vault-token");
+/// log_slice(&secret);
+/// ```
+///
+/// [`ConfinedText`] is strictly Move-only (`Clone` is intentionally omitted so confined payloads
+/// cannot be silently duplicated across heap buffers):
+///
+/// ```compile_fail,E0599
+/// use liminika_llm::confinement::ConfinedText;
+///
+/// let secret = ConfinedText::new("vault-token");
+/// let _dup = secret.clone();
+/// ```
+///
+/// Constant-output redaction hides both content and length:
+///
+/// ```
+/// use liminika_llm::confinement::{ConfinedText, REDACTED_LABEL};
+///
+/// let short = ConfinedText::new("a");
+/// let long = ConfinedText::new("very-long-confidential-payload-1234567890");
+/// assert_eq!(format!("{short:?}"), REDACTED_LABEL);
+/// assert_eq!(format!("{long:?}"), REDACTED_LABEL);
+/// assert_eq!(format!("{short}"), REDACTED_LABEL);
+/// assert_eq!(format!("{long}"), REDACTED_LABEL);
+/// ```
+pub struct ConfinedText(String);
+
+impl Drop for ConfinedText {
+    fn drop(&mut self) {
+        scrub_string_capacity(&mut self.0);
+    }
+}
+
+impl ConfinedText {
+    /// Wraps confidential or `local_only` text inside the confined boundary type.
+    #[inline]
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// Explicitly audited local-only read accessor for confined text.
+    ///
+    /// Callers must guarantee the returned slice never leaves local boundaries, never enters
+    /// public calibration statistics, and never reaches external egress sinks.
+    #[inline]
+    #[must_use]
+    pub fn expose_confined_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ConfinedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
+}
+
+impl fmt::Display for ConfinedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
+}
+
+/// Tagged text item preserving compile-time separation between [`PublicText`] and [`ConfinedText`].
+///
+/// Move-only because the [`Self::Confined`] variant holds a Move-only [`ConfinedText`].
+pub enum BoundaryTextItem {
+    /// Publicly shareable text.
+    Public(PublicText),
+    /// Confined (`local_only` / `SECRET` / `RESTRICT_NO_EGRESS`) text.
+    Confined(ConfinedText),
+}
+
+impl BoundaryTextItem {
+    /// Constructs a [`Self::Public`] item.
+    #[inline]
+    #[must_use]
+    pub fn public(text: impl Into<String>) -> Self {
+        Self::Public(PublicText::new(text))
+    }
+
+    /// Constructs a [`Self::Confined`] item.
+    #[inline]
+    #[must_use]
+    pub fn confined(text: impl Into<String>) -> Self {
+        Self::Confined(ConfinedText::new(text))
+    }
+
+    /// Classifies `text` fail-closed into [`Self::Public`] or [`Self::Confined`] using `Lv.0`
+    /// policy metadata.
+    #[inline]
+    #[must_use]
+    pub fn classify(
+        text: impl Into<String>,
+        policy_tag: PolicyTag,
+        restrict_mask: u8,
+        local_only: bool,
+    ) -> Self {
+        match TextSensitivity::from_policy(policy_tag, restrict_mask, local_only) {
+            TextSensitivity::Public => Self::public(text),
+            TextSensitivity::Confined => Self::confined(text),
+        }
+    }
+
+    /// Returns the sensitivity classification of this item.
+    #[inline]
+    #[must_use]
+    pub const fn sensitivity(&self) -> TextSensitivity {
+        match self {
+            Self::Public(_) => TextSensitivity::Public,
+            Self::Confined(_) => TextSensitivity::Confined,
+        }
+    }
+
+    /// Returns `true` when this item is confined.
+    #[inline]
+    #[must_use]
+    pub const fn is_confined(&self) -> bool {
+        matches!(self, Self::Confined(_))
+    }
+
+    /// Returns `Some(&str)` strictly for [`Self::Public`] items; always returns `None` for
+    /// [`Self::Confined`] items.
+    #[inline]
+    #[must_use]
+    pub fn as_public_str(&self) -> Option<&str> {
+        match self {
+            Self::Public(p) => Some(p.as_str()),
+            Self::Confined(_) => None,
+        }
+    }
+
+    /// Returns `Some(&PublicText)` strictly for [`Self::Public`] items.
+    #[inline]
+    #[must_use]
+    pub fn as_public(&self) -> Option<&PublicText> {
+        match self {
+            Self::Public(p) => Some(p),
+            Self::Confined(_) => None,
+        }
+    }
+
+    /// Audited local-scope accessor returning the underlying slice for both variants strictly
+    /// inside [`PackScope::LocalInclusive`] operations.
+    #[inline]
+    #[must_use]
+    pub fn expose_for_local_scope(&self) -> &str {
+        match self {
+            Self::Public(p) => p.as_str(),
+            // CONFINEMENT: Local-scope forwarding strictly gated for `PackScope::LocalInclusive`.
+            Self::Confined(c) => c.expose_confined_str(),
+        }
+    }
+}
+
+impl fmt::Debug for BoundaryTextItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Public(p) => write!(f, "Public({p:?})"),
+            Self::Confined(_) => write!(f, "Confined({REDACTED_LABEL:?})"),
+        }
+    }
+}
+
+impl fmt::Display for BoundaryTextItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Public(p) => f.write_str(p.as_str()),
+            Self::Confined(_) => f.write_str(REDACTED_LABEL),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANARY: &str = "LMNK_CANARY_SECRET_7F4C9A";
+
+    #[test]
+    fn confined_text_debug_and_display_are_constant_length_and_redacted() {
+        let short = ConfinedText::new("x");
+        let canary = ConfinedText::new(format!("master key = {CANARY} padding padding padding"));
+        assert_eq!(format!("{short:?}"), REDACTED_LABEL);
+        assert_eq!(format!("{canary:?}"), REDACTED_LABEL);
+        assert_eq!(format!("{short}"), REDACTED_LABEL);
+        assert_eq!(format!("{canary}"), REDACTED_LABEL);
+        assert_eq!(format!("{short:?}").len(), format!("{canary:?}").len());
+        assert!(!format!("{canary:?}").contains(CANARY));
+        assert!(canary.expose_confined_str().contains(CANARY));
+    }
+
+    #[test]
+    fn boundary_text_item_policy_classification_and_positive_control() {
+        let pub_item = BoundaryTextItem::classify(
+            format!("positive control {CANARY}"),
+            PolicyTag::NONE,
+            0,
+            false,
+        );
+        assert!(!pub_item.is_confined());
+        assert!(pub_item.sensitivity().is_public());
+        // Positive control: explicitly public item surfaces the canary so leak detectors prove live.
+        assert!(pub_item.as_public_str().is_some_and(|s| s.contains(CANARY)));
+        assert!(format!("{pub_item:?}").contains(CANARY));
+        assert!(format!("{pub_item}").contains(CANARY));
+
+        let confined_cases = [
+            BoundaryTextItem::classify(CANARY, PolicyTag::new(POLICY_TAG_SECRET), 0, false),
+            BoundaryTextItem::classify(CANARY, PolicyTag::new(POLICY_TAG_LOCAL_ONLY), 0, false),
+            BoundaryTextItem::classify(CANARY, PolicyTag::NONE, RESTRICT_LOCAL_ONLY, false),
+            BoundaryTextItem::classify(CANARY, PolicyTag::NONE, RESTRICT_NO_EGRESS, false),
+            BoundaryTextItem::classify(CANARY, PolicyTag::NONE, 0, true),
+        ];
+        for item in &confined_cases {
+            assert!(item.is_confined());
+            assert!(item.sensitivity().is_confined());
+            assert!(item.as_public_str().is_none());
+            assert!(item.as_public().is_none());
+            assert!(!format!("{item:?}").contains(CANARY));
+            assert!(!format!("{item}").contains(CANARY));
+            assert_eq!(format!("{item}"), REDACTED_LABEL);
+            assert!(item.expose_for_local_scope().contains(CANARY));
+        }
+    }
+
+    #[test]
+    fn public_text_roundtrip_and_pack_scope() {
+        let pt = PublicText::new("alpha");
+        assert_eq!(pt.as_str(), "alpha");
+        assert_eq!(pt.as_ref(), "alpha");
+        assert_eq!(pt.len(), 5);
+        assert!(!pt.is_empty());
+        assert_eq!(format!("{pt}"), "alpha");
+        assert_eq!(pt.into_inner(), "alpha");
+        assert!(PackScope::PublicOnly.is_public_only());
+        assert!(!PackScope::LocalInclusive.is_public_only());
+    }
+}

@@ -145,7 +145,7 @@ datasets/*
 # Tracked: *.lmnk (portable declarative boundary blueprint, UTF-8 text)
 # Ignored: *.lmnkl (local-only runtime state), *.lmnkc (disposable cache), *.lmnkp (package)
 *.lmnkl
-*.lmnkl.corrupt
+*.lmnkl.*
 *.lmnkc
 *.lmnkp
 
@@ -167,6 +167,7 @@ datasets/*
 # -----------------------------------------------------------------------------
 *.log
 *.tmp
+*.tmp.*
 *.bak
 nul
 /logs/
@@ -190,11 +191,8 @@ Desktop.ini
 desktop.ini
 
 # IDEs & Editors
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
+.vscode/
+*.code-workspace
 .idea/
 .clangd/
 .cache/

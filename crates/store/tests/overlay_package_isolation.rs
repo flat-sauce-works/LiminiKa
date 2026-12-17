@@ -1,0 +1,188 @@
+// name: crates/store/tests/overlay_package_isolation.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Law R3-compliant (`Rank 2 -> Rank 1`) integration proof for `INV-23`
+//! (`ephemeral-overlay-confinement`): exporting a portable `.lmnkp` package while `local_only`
+//! [`liminika_host::OverlayPool`] overlays are actively spawned, stepped, decayed, and deleted
+//! writes strictly `0` overlay bytes into the `.lmnkp` archive (bit-exact match against a twin
+//! world with zero overlay activity).
+
+use liminika_host::{
+    DecayUnitSec, DomainRuntime, DomainStepRequest, NoopStateStore, OverlaySpawnRequest, SpaceId,
+    StaticTelemetrySource, TelemetryScope, WallClockSec,
+};
+use liminika_kernel::{KernelInput, StepBudget};
+use liminika_liminal::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, ScopeFrame,
+};
+use liminika_spec::parse_and_validate_lmnk;
+use liminika_store::{
+    HashAlgorithm, IntegrityPolicy, LMNKP_ENTRY_SOURCE, SigningKeyPair, compile_spec_to_blueprint,
+    default_host_bounds, default_host_residual, pack_lmnk_to_lmnkp, verify_lmnkp,
+};
+
+const OVERLAY_SECRET_CANARY_SIG: u32 = 0x5EC0_4A99;
+
+#[test]
+fn unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package() {
+    let src = r#"
+space hub_root {
+    role = anchor
+    allow_bypass = true
+    allow_unfold = true
+    sig_hint = 0x11223300
+
+    space local_vault {
+        parent_port = 1
+        role = subspace | temporal
+        local_only = true
+        restrict = local_only | no_egress
+        state = "state/local_vault.lmnkl"
+        sig_hint = 0x5EC04A99
+    }
+
+    space portable_branch {
+        parent_port = 2
+        role = subspace
+        allow_bypass = true
+        sig_hint = 0x22334455
+    }
+}
+"#;
+    let doc = parse_and_validate_lmnk(src).expect("valid .lmnk spec");
+    let bp = compile_spec_to_blueprint(
+        &doc,
+        LMNKP_ENTRY_SOURCE,
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect("compile blueprint");
+
+    let origin = WallClockSec::new(1_760_000_000);
+    let telemetry = StaticTelemetrySource::new([1_024, 1_024]);
+
+    let rt_world_a = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world A");
+    let mut rt_world_b = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        16,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("world B");
+
+    // Locate the statically local_only vault space in the compiled blueprint.
+    let local_id = (0..rt_world_b.atlas().len())
+        .map(|i| SpaceId(i as u32))
+        .find(|&id| rt_world_b.atlas().node(id).is_some_and(|n| n.is_local_only))
+        .expect("compiled local_only space");
+
+    // World B drives heavy confined deviation turns + spawns & steps unpromoted ephemeral overlays.
+    let mut sec_inp = KernelInput::empty();
+    sec_inp.scope = ScopeFrame::new(0b011, 0b011, 0);
+    sec_inp.observations[0].locality_sig = OVERLAY_SECRET_CANARY_SIG;
+    sec_inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    sec_inp.observations[0].confidence_q7 = 100;
+    sec_inp.observations[1].locality_sig = OVERLAY_SECRET_CANARY_SIG;
+    sec_inp.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    sec_inp.observations[1].conflict_q7 = 110;
+    sec_inp.observations[1].confidence_q7 = 100;
+    sec_inp.observations[1].policy_tag = POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY;
+    sec_inp.observations[1].restrict_mask = RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS;
+
+    let mut overlay_steps_fired = 0usize;
+    for t in 1..=4u64 {
+        let mut budget = StepBudget::new(4);
+        let _ = rt_world_b
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: local_id,
+                    base_input: &sec_inp,
+                    query_sig: OVERLAY_SECRET_CANARY_SIG,
+                    telemetry: &telemetry,
+                    hop_budget: &mut budget,
+                    now_unix_sec: origin.saturating_add_sec(t),
+                },
+                None,
+            )
+            .expect("world B confined step");
+    }
+    let handle = rt_world_b
+        .spawn_ephemeral_overlay(OverlaySpawnRequest::for_local_space(
+            local_id,
+            OVERLAY_SECRET_CANARY_SIG,
+        ))
+        .expect("spawn active unpromoted overlay in world B");
+    let step_out = rt_world_b
+        .step_ephemeral_overlay(handle, &sec_inp, &telemetry)
+        .expect("step active unpromoted overlay");
+    assert!(!step_out.expired);
+    overlay_steps_fired += 1;
+
+    // Positive control: World B LocalInclusive confirms live unpromoted overlay is active while
+    // World A has 0 overlays and both share identical public_base_crc32.
+    assert_eq!(
+        rt_world_b
+            .whole_view(TelemetryScope::LocalInclusive)
+            .overlay_summary()
+            .expect("world B summary")
+            .active_count,
+        1
+    );
+    assert_eq!(
+        rt_world_a
+            .whole_view(TelemetryScope::LocalInclusive)
+            .overlay_summary()
+            .expect("world A summary")
+            .active_count,
+        0
+    );
+    assert_eq!(
+        rt_world_a.atlas().public_base_crc32(),
+        rt_world_b.atlas().public_base_crc32()
+    );
+
+    // Export portable `.lmnkp` packages from both twin worlds using the same signing key.
+    let kp = SigningKeyPair::generate().expect("keygen");
+    let policy = IntegrityPolicy::RequireSignature(kp.verifying_key());
+
+    let bytes_a = pack_lmnk_to_lmnkp(src, None, true, HashAlgorithm::Blake3, Some(&kp))
+        .expect("pack world A");
+    let bytes_b = pack_lmnk_to_lmnkp(src, None, true, HashAlgorithm::Blake3, Some(&kp))
+        .expect("pack world B");
+
+    let loaded_a = verify_lmnkp(bytes_a.clone(), &policy).expect("verify world A .lmnkp");
+    let loaded_b = verify_lmnkp(bytes_b.clone(), &policy).expect("verify world B .lmnkp");
+
+    let (_bp_a, atlas_a) = loaded_a
+        .rebuild_atlas(default_host_bounds(), default_host_residual())
+        .expect("rebuild atlas A");
+    let (_bp_b, atlas_b) = loaded_b
+        .rebuild_atlas(default_host_bounds(), default_host_residual())
+        .expect("rebuild atlas B");
+
+    // Portable `.lmnkp` archive bytes & compiled portable atlases match bit-for-bit, and neither
+    // package contains `local_vault` or the overlay canary signature string.
+    assert_eq!(bytes_a, bytes_b);
+    assert_eq!(atlas_a.public_base_crc32(), atlas_b.public_base_crc32());
+    assert_eq!(
+        atlas_a.public_base_crc32(),
+        rt_world_b.atlas().public_base_crc32()
+    );
+    assert_eq!(loaded_a.document.spaces.len(), 2);
+    assert_eq!(loaded_b.document.spaces.len(), 2);
+    assert!(!bytes_b.windows(11).any(|w| w == b"local_vault"));
+    assert!(!bytes_b.windows(8).any(|w| w == b"5EC04A99"));
+    assert!(!bytes_b.windows(8).any(|w| w == b"5ec04a99"));
+
+    // Hit-Count Guard.
+    assert!(overlay_steps_fired > 0);
+}

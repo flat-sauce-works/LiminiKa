@@ -1,0 +1,892 @@
+// name: bridges/llama/src/client.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Transport-agnostic sidecar client (`0 std::net`, `0 unsafe`, `0` external deps) orchestrating:
+//! - KV cache taint latching (`kv_tainted_by_confined`) with post-confined `/slots/{id}?action=erase`
+//!   and fail-closed `cache_prompt: false` fallback on `404` / `405` or transport failure,
+//! - Bounded retries (`<= 2`) on transient `429` / `503` responses (including post-abort `503`),
+//! - Pure `LatencyPressureFilter` telemetry conversion into `BoundBank`-compatible `AxisReading`,
+//! - Bounded closed-loop streaming control with [`crate::stream_arbiter::StreamArbiter`] and
+//!   `EventSink` integration.
+
+use core::fmt;
+
+use liminika_host::{AxisId, AxisReading};
+use liminika_liminal::{Lacuna, LogicalEpoch, TensionKind};
+use liminika_llm::confinement::{
+    ConfinedText, PackScope, PublicText, REDACTED_LABEL, scrub_string_capacity,
+};
+use liminika_llm::diagnostics::{
+    DiagnosticEventCode, EventSink, LatencyPressureConfig, LatencyPressureFilter,
+    LatencyPressureSample, SanitizedEvent,
+};
+use liminika_llm::packer::{PackCandidate, ScopedPackOutcome};
+
+use crate::endpoint::LoopbackEndpoint;
+use crate::error::{BridgeError, HttpError};
+use crate::host_bridge::latency_sample_to_axis_reading;
+use crate::http::{DEFAULT_MAX_RESPONSE_BYTES, StreamCompletionSummary, StreamControl};
+use crate::json_stream::TokenEvent;
+use crate::stream_arbiter::{ArbiterAction, StreamArbiter};
+use crate::wire::{
+    ConfinedAuthToken, ConfinedWireBody, InferenceDialect, LoopbackConfinedRequest,
+    PublicCompletionRequest,
+};
+
+/// Hard ceiling on transient HTTP `429` / `503` retries per turn.
+pub const MAX_TRANSIENT_RETRIES: u8 = 2;
+
+/// Strategy used after a bounded stream-arbiter early abort when regenerating the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionResumeMode {
+    /// Restart generation cleanly from scratch with the guard-prioritized repacked context
+    /// (mandatory default for chat dialects and recommended baseline).
+    RestartFromScratch,
+    /// Explicit opt-in for `/completion` dialect only: append safe partial prefix before continuing.
+    AppendPartialPrefix,
+}
+
+/// Measured timing metadata returned by a [`StreamTransport`] execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportTurnTiming {
+    /// Stream completion summary from HTTP/SSE decoding.
+    pub stream: StreamCompletionSummary,
+    /// Time-to-first-token in milliseconds (`None` if zero tokens arrived before close).
+    pub ttft_ms: Option<u32>,
+    /// Mean inter-token latency in milliseconds (`None` if `< 2` tokens arrived).
+    pub mean_itl_ms: Option<u32>,
+}
+
+/// Borrowed parameters for a single loopback HTTP/SSE `POST` attempt.
+pub struct SsePostParams<'a> {
+    /// Validated numeric loopback endpoint.
+    pub endpoint: LoopbackEndpoint,
+    /// HTTP request target path (e.g., `/completion` or `/v1/chat/completions`).
+    pub path: &'a str,
+    /// Serialized JSON request payload bytes.
+    pub body: &'a [u8],
+    /// Optional validated Move-only bearer authentication token.
+    pub auth: Option<&'a ConfinedAuthToken>,
+    /// Target inference streaming dialect.
+    pub dialect: InferenceDialect,
+    /// Hard cumulative response byte ceiling.
+    pub max_response_bytes: usize,
+}
+
+/// Abstract stream transport separating pure client logic (`0 std::net`) from physical loopback
+/// TCP sockets ([`crate::transport::TcpLoopbackTransport`]).
+pub trait StreamTransport {
+    /// Sends a `POST` request with `body` to `endpoint` + `path` and streams decoded [`TokenEvent`]
+    /// chunks to `on_event`.
+    fn execute_sse_post(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        path: &str,
+        body: &[u8],
+        dialect: InferenceDialect,
+        max_response_bytes: usize,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError>;
+
+    /// Sends a `POST` request with optional [`ConfinedAuthToken`] bearer header and streams decoded
+    /// [`TokenEvent`] chunks to `on_event` (defaults to [`Self::execute_sse_post`]).
+    fn execute_sse_post_with_auth(
+        &mut self,
+        params: SsePostParams<'_>,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        self.execute_sse_post(
+            params.endpoint,
+            params.path,
+            params.body,
+            params.dialect,
+            params.max_response_bytes,
+            on_event,
+        )
+    }
+
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call, returning the raw HTTP status.
+    fn post_slot_erase(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+    ) -> Result<u16, BridgeError>;
+
+    /// Sends a `POST /slots/{slot_id}?action=erase` control call with optional
+    /// [`ConfinedAuthToken`] bearer header (defaults to [`Self::post_slot_erase`]).
+    fn post_slot_erase_with_auth(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        auth: Option<&ConfinedAuthToken>,
+    ) -> Result<u16, BridgeError> {
+        let _ = auth;
+        self.post_slot_erase(endpoint, slot_id)
+    }
+}
+
+/// Outcome returned by [`LlamaSidecarClient`] after completing a strictly public turn
+/// (`run_public_turn` or `run_public_arbitrated_turn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicTurnResult {
+    /// Final accumulated public response text from the completing attempt.
+    pub text: String,
+    /// Number of HTTP attempts executed (including transient retries and stream-arbiter rewinds).
+    pub attempts: u8,
+    /// Number of stream-arbiter rewinds performed (`<= 2`).
+    pub rewinds_performed: u8,
+    /// Latest normalized latency pressure sample derived from transport timings.
+    pub latency_sample: LatencyPressureSample,
+    /// Current state of the KV cache taint latch after this turn.
+    pub kv_tainted_by_confined: bool,
+    /// `true` when `cache_prompt: false` was enforced on the outgoing request.
+    pub cache_prompt_forced_off: bool,
+}
+
+/// Move-only outcome returned by [`LlamaSidecarClient::run_confined_turn`].
+///
+/// Seals the response payload inside [`ConfinedText`] (`0` `Clone`, `0` `PartialEq`/`Eq`/`Hash`,
+/// constant `"[REDACTED]"` `Debug`/`Display`) so confined model responses cannot accidentally flow
+/// into public result handlers, logs, or equality checks:
+///
+/// ```compile_fail,E0308
+/// use liminika_bridge_llama::client::{ConfinedTurnResult, PublicTurnResult};
+///
+/// fn publish(_res: PublicTurnResult) {}
+/// fn reject_confined(res: ConfinedTurnResult) {
+///     publish(res);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use liminika_bridge_llama::client::ConfinedTurnResult;
+///
+/// fn assert_clone<T: Clone>() {}
+/// fn reject_clone() {
+///     assert_clone::<ConfinedTurnResult>();
+/// }
+/// ```
+pub struct ConfinedTurnResult {
+    text: ConfinedText,
+    /// Number of HTTP attempts executed (including transient retries).
+    pub attempts: u8,
+    /// Number of stream-arbiter rewinds performed (`0` for non-arbitrated confined turns).
+    pub rewinds_performed: u8,
+    /// Latest confined-partition normalized latency pressure sample.
+    pub latency_sample: LatencyPressureSample,
+    /// Current state of the KV cache taint latch after this turn.
+    pub kv_tainted_by_confined: bool,
+    /// Always `true` (`cache_prompt: false` is locked at the type level for confined turns).
+    pub cache_prompt_forced_off: bool,
+}
+
+impl ConfinedTurnResult {
+    /// Borrows the sealed [`ConfinedText`] response payload.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &ConfinedText {
+        &self.text
+    }
+
+    /// Consumes this turn result and returns the sealed [`ConfinedText`] response payload.
+    #[inline]
+    #[must_use]
+    pub fn into_text(self) -> ConfinedText {
+        self.text
+    }
+}
+
+impl fmt::Debug for ConfinedTurnResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ConfinedTurnResult {{ text: {:?}, attempts: {}, rewinds_performed: {}, \
+             latency_sample: {:?}, kv_tainted_by_confined: {}, cache_prompt_forced_off: {} }}",
+            REDACTED_LABEL,
+            self.attempts,
+            self.rewinds_performed,
+            self.latency_sample,
+            self.kv_tainted_by_confined,
+            self.cache_prompt_forced_off,
+        )
+    }
+}
+
+impl fmt::Display for ConfinedTurnResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_LABEL)
+    }
+}
+
+/// Configuration for [`LlamaSidecarClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarClientConfig {
+    /// Maximum response body byte ceiling enforced per HTTP attempt.
+    pub max_response_bytes: usize,
+    /// Maximum retries on transient HTTP `429` / `503` (clamped `<= MAX_TRANSIENT_RETRIES`).
+    pub max_transient_retries: u8,
+    /// Latency-to-pressure hysteresis filter configuration.
+    pub latency_config: LatencyPressureConfig,
+    /// Anonymous physical axis index (`0..8`) used when exporting [`AxisReading`].
+    pub latency_axis: AxisId,
+    /// Resume strategy on arbiter rewind (defaults to [`CompletionResumeMode::RestartFromScratch`]).
+    pub resume_mode: CompletionResumeMode,
+    /// Space identifier stamped into client-level [`SanitizedEvent`] records.
+    pub space_id_raw: u32,
+}
+
+impl SidecarClientConfig {
+    /// Constructs a conservative default configuration bound to `latency_axis`.
+    #[inline]
+    #[must_use]
+    pub const fn new(latency_axis: AxisId) -> Self {
+        Self {
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_transient_retries: MAX_TRANSIENT_RETRIES,
+            latency_config: LatencyPressureConfig::consumer_floor(),
+            latency_axis,
+            resume_mode: CompletionResumeMode::RestartFromScratch,
+            space_id_raw: 1,
+        }
+    }
+}
+
+/// Transport-agnostic sidecar client managing KV taint latching, retries, partitioned latency
+/// telemetry, and bounded closed-loop stream arbitration.
+///
+/// Confined (`LoopbackConfinedRequest`) turns use physically partitioned epoch counters and
+/// latency-pressure filters so confined latency, retries, or faults achieve 0-bit non-interference
+/// with public `EventSink` records, `latest_latency_sample()`, and `latest_axis_reading()`.
+pub struct LlamaSidecarClient<T: StreamTransport> {
+    transport: T,
+    config: SidecarClientConfig,
+    auth_token: Option<ConfinedAuthToken>,
+    public_latency_filter: LatencyPressureFilter,
+    confined_latency_filter: LatencyPressureFilter,
+    kv_tainted_by_confined: bool,
+    kv_taint_permanent: bool,
+    public_turn_epoch: u32,
+    confined_turn_epoch: u32,
+}
+
+impl<T: StreamTransport> LlamaSidecarClient<T> {
+    /// Constructs a new sidecar client wrapping `transport` with clean KV latch state.
+    #[must_use]
+    pub const fn new(transport: T, config: SidecarClientConfig) -> Self {
+        Self {
+            transport,
+            config,
+            auth_token: None,
+            public_latency_filter: LatencyPressureFilter::new(config.latency_config),
+            confined_latency_filter: LatencyPressureFilter::new(config.latency_config),
+            kv_tainted_by_confined: false,
+            kv_taint_permanent: false,
+            public_turn_epoch: 0,
+            confined_turn_epoch: 0,
+        }
+    }
+
+    /// Attaches a validated, Move-only [`ConfinedAuthToken`] used to emit
+    /// `Authorization: Bearer <token>` inside drop-scrubbed [`ConfinedWireBody`] frames.
+    #[must_use]
+    pub fn with_auth_token(mut self, token: ConfinedAuthToken) -> Self {
+        self.auth_token = Some(token);
+        self
+    }
+
+    /// Replaces or clears the client's [`ConfinedAuthToken`] (immediately drop-scrubbing any prior
+    /// token).
+    pub fn set_auth_token(&mut self, token: Option<ConfinedAuthToken>) {
+        self.auth_token = token;
+    }
+
+    /// Returns `true` when an authenticated bearer token is configured on this client.
+    #[inline]
+    #[must_use]
+    pub const fn has_auth_token(&self) -> bool {
+        self.auth_token.is_some()
+    }
+
+    /// Returns `true` while a prior confined turn keeps the fail-closed KV taint latch active.
+    #[inline]
+    #[must_use]
+    pub const fn is_kv_tainted(&self) -> bool {
+        self.kv_tainted_by_confined
+    }
+
+    /// Returns `true` when an explicit OpenAI-dialect confined turn permanently locked the KV
+    /// taint latch so `/slots/{id}?action=erase` can no longer clear it.
+    #[inline]
+    #[must_use]
+    pub const fn is_kv_taint_permanent(&self) -> bool {
+        self.kv_taint_permanent
+    }
+
+    /// Returns the latest strictly public-partition normalized latency pressure sample (0-bit
+    /// non-interference with confined turns).
+    #[inline]
+    #[must_use]
+    pub const fn latest_latency_sample(&self) -> LatencyPressureSample {
+        self.public_latency_filter.current_sample()
+    }
+
+    /// Returns the latest confined-partition normalized latency pressure sample for local-only
+    /// diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn confined_latency_sample(&self) -> LatencyPressureSample {
+        self.confined_latency_filter.current_sample()
+    }
+
+    /// Exports the latest strictly public-partition latency pressure sample as an anonymous
+    /// `BoundBank`-compatible [`AxisReading`].
+    #[inline]
+    #[must_use]
+    pub const fn latest_axis_reading(&self) -> AxisReading {
+        latency_sample_to_axis_reading(
+            self.config.latency_axis,
+            self.public_latency_filter.current_sample(),
+        )
+    }
+
+    /// Borrows the underlying transport (useful for mock inspection in deterministic tests).
+    #[inline]
+    #[must_use]
+    pub const fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Executes a strictly public streaming turn (`PublicCompletionRequest`), enforcing
+    /// `cache_prompt: false` automatically whenever `kv_tainted_by_confined` is active.
+    pub fn run_public_turn<S: EventSink>(
+        &mut self,
+        request: &PublicCompletionRequest,
+        sink: &mut S,
+    ) -> Result<PublicTurnResult, BridgeError> {
+        let force_no_cache = self.kv_tainted_by_confined;
+        let (text, attempts, timing) = if self.auth_token.is_some() {
+            let wire_body = request.encode_confined_wire_body(force_no_cache)?;
+            let outcome = self.execute_with_bounded_retry(
+                request.endpoint,
+                request.dialect.endpoint_path(),
+                OutboundPayload::Confined(&wire_body),
+                request.dialect,
+                PackScope::PublicOnly,
+                sink,
+            );
+            drop(wire_body);
+            outcome?
+        } else {
+            let body = request.encode_json_body(force_no_cache)?;
+            self.execute_with_bounded_retry(
+                request.endpoint,
+                request.dialect.endpoint_path(),
+                OutboundPayload::Plain(&body),
+                request.dialect,
+                PackScope::PublicOnly,
+                sink,
+            )?
+        };
+        let sample = self.record_latency(
+            timing.ttft_ms,
+            timing.mean_itl_ms,
+            false,
+            PackScope::PublicOnly,
+            sink,
+        );
+        Ok(PublicTurnResult {
+            text,
+            attempts,
+            rewinds_performed: 0,
+            latency_sample: sample,
+            kv_tainted_by_confined: self.kv_tainted_by_confined,
+            cache_prompt_forced_off: force_no_cache || !request.cache_prompt,
+        })
+    }
+
+    /// Executes a strictly loopback-only confined turn (`LoopbackConfinedRequest`):
+    /// - Rejects OpenAI `/v1/chat/completions` dialect fail-closed unless explicit permanent-taint
+    ///   opt-in is enabled (`allow_unverified_openai_dialect == true`),
+    /// - Latches `kv_tainted_by_confined = true` before transmission (and `kv_taint_permanent =
+    ///   true` on OpenAI opt-in),
+    /// - Encodes into a redacted, zero-realloc, drop-scrubbed [`crate::wire::ConfinedWireBody`]
+    ///   with `"cache_prompt": false` forced at the type level,
+    /// - Clears `kv_tainted_by_confined` strictly when all four fail-closed conditions hold:
+    ///   (1) native `/completion` dialect and `!kv_taint_permanent`, (2) explicit `dedicated_slot_id`
+    ///   was pinned, (3) the stream succeeded with a consistent server-reported `id_slot` matching
+    ///   `dedicated_slot_id`, and (4) `POST /slots/{id}?action=erase` returned HTTP `2xx`.
+    pub fn run_confined_turn<S: EventSink>(
+        &mut self,
+        request: &LoopbackConfinedRequest,
+        sink: &mut S,
+    ) -> Result<ConfinedTurnResult, BridgeError> {
+        if request.dialect == InferenceDialect::OpenAiChatCompletions
+            && !request.allow_unverified_openai_dialect
+        {
+            return Err(BridgeError::ConfinedDialectUnsupported);
+        }
+        let body = request.encode_confined_body()?;
+
+        self.kv_tainted_by_confined = true;
+        if request.dialect == InferenceDialect::OpenAiChatCompletions {
+            self.kv_taint_permanent = true;
+        }
+        let latch_epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
+        sink.record(SanitizedEvent::new(
+            self.config.space_id_raw,
+            latch_epoch,
+            Lacuna::Interior,
+            TensionKind::None,
+            PackScope::LocalInclusive,
+            DiagnosticEventCode::KvTaintLatched,
+        ));
+
+        let outcome = self.execute_with_bounded_retry(
+            request.endpoint,
+            request.dialect.endpoint_path(),
+            OutboundPayload::Confined(&body),
+            request.dialect,
+            PackScope::LocalInclusive,
+            sink,
+        );
+        drop(body);
+
+        let observed_slot = match &outcome {
+            Ok((_, _, timing)) if timing.stream.id_slot_consistent => {
+                timing.stream.observed_id_slot
+            }
+            _ => None,
+        };
+        let slot_verified = request.dedicated_slot_id.is_some()
+            && observed_slot == request.dedicated_slot_id
+            && matches!(
+                &outcome,
+                Ok((_, _, timing)) if timing.stream.id_slot_consistent
+            );
+        let allow_clear = !self.kv_taint_permanent
+            && request.dialect == InferenceDialect::LlamaCompletion
+            && slot_verified;
+
+        if let Some(slot_id) = request.dedicated_slot_id {
+            self.try_erase_kv_slot(request.endpoint, slot_id, allow_clear, sink);
+            if let Some(actual_slot) = observed_slot
+                && actual_slot != slot_id
+            {
+                // Best-effort cleanup of the unexpected slot the server actually used, while
+                // preserving the fail-closed KV taint latch (`allow_clear = false`).
+                self.try_erase_kv_slot(request.endpoint, actual_slot, false, sink);
+            }
+        }
+
+        let (text, attempts, timing) = outcome?;
+        let sample = self.record_latency(
+            timing.ttft_ms,
+            timing.mean_itl_ms,
+            false,
+            PackScope::LocalInclusive,
+            sink,
+        );
+        Ok(ConfinedTurnResult {
+            text: ConfinedText::new(text),
+            attempts,
+            rewinds_performed: 0,
+            latency_sample: sample,
+            kv_tainted_by_confined: self.kv_tainted_by_confined,
+            cache_prompt_forced_off: true,
+        })
+    }
+
+    /// Executes a public turn under the full 3-stage [`StreamArbiter`]:
+    /// if the downward interpreter emits [`ArbiterAction::EarlyAbortAndRepack`], the active socket
+    /// is cut immediately (`StreamControl::AbortEarly`), candidates are repacked with
+    /// `PackPriority::GuardRequired` strictly under `PackScope::PublicOnly`, and generation retries
+    /// within the bounded rewind budget (`<= 2`).
+    pub fn run_public_arbitrated_turn<F, S>(
+        &mut self,
+        base_request: &PublicCompletionRequest,
+        candidates: &[PackCandidate],
+        arbiter: &mut StreamArbiter,
+        token_counter: F,
+        sink: &mut S,
+    ) -> Result<PublicTurnResult, BridgeError>
+    where
+        F: Fn(&str) -> usize,
+        S: EventSink,
+    {
+        if !arbiter.downward().scope().is_public_only()
+            || arbiter.upward().is_confined_source_active()
+        {
+            return Err(BridgeError::InvalidRequest);
+        }
+        arbiter.reset_for_new_turn();
+        let mut active_req = base_request.clone();
+        let mut total_attempts = 0u8;
+        let mut rewinds_performed = 0u8;
+
+        loop {
+            let force_no_cache = self.kv_tainted_by_confined;
+            let plain_body = if self.auth_token.is_some() {
+                None
+            } else {
+                Some(active_req.encode_json_body(force_no_cache)?)
+            };
+            let confined_body = if self.auth_token.is_some() {
+                Some(active_req.encode_confined_wire_body(force_no_cache)?)
+            } else {
+                None
+            };
+            let payload = match (&plain_body, &confined_body) {
+                (Some(b), _) => OutboundPayload::Plain(b),
+                (_, Some(c)) => OutboundPayload::Confined(c),
+                (None, None) => return Err(BridgeError::InvalidRequest),
+            };
+            let mut retry_idx = 0u8;
+            let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
+            let (accumulated, pending_repack, fail_closed, timing) = loop {
+                total_attempts = total_attempts.saturating_add(1);
+                let mut accumulated = String::new();
+                let mut pending_repack = None;
+                let mut fail_closed = false;
+
+                let res = self.send_sse_attempt(
+                    active_req.endpoint,
+                    active_req.dialect.endpoint_path(),
+                    payload,
+                    active_req.dialect,
+                    &mut |ev| {
+                        if ev.is_done_marker {
+                            return Ok(StreamControl::Continue);
+                        }
+                        let step = arbiter.step_token(&ev, false, sink);
+                        match step.action {
+                            ArbiterAction::Continue => {
+                                accumulated.push_str(&ev.text);
+                                Ok(StreamControl::Continue)
+                            }
+                            ArbiterAction::EarlyAbortAndRepack(hint) => {
+                                pending_repack = Some(hint);
+                                Ok(StreamControl::AbortEarly)
+                            }
+                            ArbiterAction::FailClosedAbort => {
+                                fail_closed = true;
+                                Ok(StreamControl::AbortEarly)
+                            }
+                        }
+                    },
+                );
+                match res {
+                    Ok(t) => break (accumulated, pending_repack, fail_closed, t),
+                    Err(BridgeError::Http(HttpError::HttpStatus { status }))
+                        if matches!(status, 429 | 503) =>
+                    {
+                        if retry_idx >= max_retries {
+                            let _ =
+                                self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                            return Err(BridgeError::RetryBudgetExhausted {
+                                last_status: status,
+                            });
+                        }
+                        retry_idx = retry_idx.saturating_add(1);
+                    }
+                    Err(err) => {
+                        let _ = self.record_latency(None, None, true, PackScope::PublicOnly, sink);
+                        return Err(err);
+                    }
+                }
+            };
+            drop(confined_body);
+
+            let sample = self.record_latency(
+                timing.ttft_ms,
+                timing.mean_itl_ms,
+                fail_closed,
+                PackScope::PublicOnly,
+                sink,
+            );
+
+            if fail_closed {
+                return Err(BridgeError::FailClosedAborted);
+            }
+            if let Some(repack_hint) = pending_repack {
+                rewinds_performed = rewinds_performed.saturating_add(1);
+                let partial_prefix = arbiter.upward().generated_text().to_string();
+                let repacked = arbiter.repack_for_guard_recovery(
+                    repack_hint,
+                    candidates,
+                    &token_counter,
+                    sink,
+                );
+                let ScopedPackOutcome::Public { context, .. } = repacked else {
+                    return Err(BridgeError::InvalidRequest);
+                };
+                active_req.packed_context = Some(context);
+                if self.config.resume_mode == CompletionResumeMode::AppendPartialPrefix
+                    && active_req.dialect == InferenceDialect::LlamaCompletion
+                    && !partial_prefix.is_empty()
+                {
+                    let combined =
+                        format!("{}\n{}", base_request.user_prompt.as_str(), partial_prefix);
+                    active_req.user_prompt = PublicText::new(combined);
+                }
+                continue;
+            }
+
+            return Ok(PublicTurnResult {
+                text: accumulated,
+                attempts: total_attempts,
+                rewinds_performed,
+                latency_sample: sample,
+                kv_tainted_by_confined: self.kv_tainted_by_confined,
+                cache_prompt_forced_off: force_no_cache || !active_req.cache_prompt,
+            });
+        }
+    }
+
+    fn send_sse_attempt(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        path: &str,
+        payload: OutboundPayload<'_>,
+        dialect: InferenceDialect,
+        on_event: &mut dyn FnMut(TokenEvent) -> Result<StreamControl, BridgeError>,
+    ) -> Result<TransportTurnTiming, BridgeError> {
+        let bytes = match payload {
+            OutboundPayload::Plain(b) => b,
+            // CONFINEMENT: Sole wire-bytes declassification gateway in `client.rs`; transmitted
+            // strictly over validated numeric loopback and immediately drop-scrubbed by caller.
+            OutboundPayload::Confined(body) => body.as_wire_bytes(),
+        };
+        if self.auth_token.is_some() {
+            self.transport.execute_sse_post_with_auth(
+                SsePostParams {
+                    endpoint,
+                    path,
+                    body: bytes,
+                    auth: self.auth_token.as_ref(),
+                    dialect,
+                    max_response_bytes: self.config.max_response_bytes,
+                },
+                on_event,
+            )
+        } else {
+            self.transport.execute_sse_post(
+                endpoint,
+                path,
+                bytes,
+                dialect,
+                self.config.max_response_bytes,
+                on_event,
+            )
+        }
+    }
+
+    fn execute_with_bounded_retry<S: EventSink>(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        path: &str,
+        payload: OutboundPayload<'_>,
+        dialect: InferenceDialect,
+        scope: PackScope,
+        sink: &mut S,
+    ) -> Result<(String, u8, TransportTurnTiming), BridgeError> {
+        let max_retries = self.config.max_transient_retries.min(MAX_TRANSIENT_RETRIES);
+        let scrub_on_err = scope == PackScope::LocalInclusive;
+        let mut attempt = 0u8;
+        loop {
+            attempt = attempt.saturating_add(1);
+            let mut text = PartialTextGuard::new(scrub_on_err);
+            let res = self.send_sse_attempt(endpoint, path, payload, dialect, &mut |ev| {
+                if !ev.is_done_marker {
+                    text.0.push_str(&ev.text);
+                }
+                Ok(StreamControl::Continue)
+            });
+            match res {
+                Ok(timing) => return Ok((text.into_string(), attempt, timing)),
+                Err(BridgeError::Http(HttpError::HttpStatus { status }))
+                    if matches!(status, 429 | 503) =>
+                {
+                    if attempt > max_retries {
+                        let _ = self.record_latency(None, None, true, scope, sink);
+                        return Err(BridgeError::RetryBudgetExhausted {
+                            last_status: status,
+                        });
+                    }
+                }
+                Err(err) => {
+                    let _ = self.record_latency(None, None, true, scope, sink);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn next_epoch_for_scope(&mut self, scope: PackScope) -> LogicalEpoch {
+        let counter = match scope {
+            PackScope::PublicOnly => &mut self.public_turn_epoch,
+            PackScope::LocalInclusive => &mut self.confined_turn_epoch,
+        };
+        *counter = counter.saturating_add(1);
+        LogicalEpoch::new(*counter)
+    }
+
+    fn try_erase_kv_slot<S: EventSink>(
+        &mut self,
+        endpoint: LoopbackEndpoint,
+        slot_id: u32,
+        allow_clear: bool,
+        sink: &mut S,
+    ) {
+        let epoch = self.next_epoch_for_scope(PackScope::LocalInclusive);
+        let erase_res = if self.auth_token.is_some() {
+            self.transport
+                .post_slot_erase_with_auth(endpoint, slot_id, self.auth_token.as_ref())
+        } else {
+            self.transport.post_slot_erase(endpoint, slot_id)
+        };
+        match erase_res {
+            Ok(status) if (200..=299).contains(&status) => {
+                if allow_clear {
+                    self.kv_tainted_by_confined = false;
+                }
+                sink.record(
+                    SanitizedEvent::new(
+                        self.config.space_id_raw,
+                        epoch,
+                        if allow_clear {
+                            Lacuna::Interior
+                        } else {
+                            Lacuna::Exterior
+                        },
+                        TensionKind::None,
+                        PackScope::LocalInclusive,
+                        if allow_clear {
+                            DiagnosticEventCode::KvSlotErased
+                        } else {
+                            DiagnosticEventCode::KvSlotEraseUnavailable
+                        },
+                    )
+                    .with_metrics(
+                        if allow_clear { 128 } else { 0 },
+                        status,
+                        slot_id,
+                    ),
+                );
+            }
+            Ok(status) => {
+                // `404` / `405` or non-2xx: preserve fail-closed taint latch without failing turn.
+                self.kv_tainted_by_confined = true;
+                sink.record(
+                    SanitizedEvent::new(
+                        self.config.space_id_raw,
+                        epoch,
+                        Lacuna::Exterior,
+                        TensionKind::None,
+                        PackScope::LocalInclusive,
+                        DiagnosticEventCode::KvSlotEraseUnavailable,
+                    )
+                    .with_metrics(0, status, slot_id),
+                );
+            }
+            Err(_) => {
+                self.kv_tainted_by_confined = true;
+                sink.record(
+                    SanitizedEvent::new(
+                        self.config.space_id_raw,
+                        epoch,
+                        Lacuna::Undefined,
+                        TensionKind::None,
+                        PackScope::LocalInclusive,
+                        DiagnosticEventCode::KvSlotEraseUnavailable,
+                    )
+                    .with_metrics(0, 0, slot_id),
+                );
+            }
+        }
+    }
+
+    fn record_latency<S: EventSink>(
+        &mut self,
+        ttft_ms: Option<u32>,
+        itl_ms: Option<u32>,
+        faulted: bool,
+        scope: PackScope,
+        sink: &mut S,
+    ) -> LatencyPressureSample {
+        let filter = match scope {
+            PackScope::PublicOnly => &mut self.public_latency_filter,
+            PackScope::LocalInclusive => &mut self.confined_latency_filter,
+        };
+        let was_pressured = filter.current_sample().pressured;
+        let sample = filter.observe_ms(ttft_ms, itl_ms, faulted);
+        let epoch = self.next_epoch_for_scope(scope);
+        if faulted {
+            sink.record(
+                SanitizedEvent::new(
+                    self.config.space_id_raw,
+                    epoch,
+                    Lacuna::Undefined,
+                    TensionKind::None,
+                    scope,
+                    DiagnosticEventCode::ExternalFaultLatched,
+                )
+                .with_metrics(0, 0, ttft_ms.unwrap_or(0)),
+            );
+        } else if !was_pressured && sample.pressured {
+            sink.record(
+                SanitizedEvent::new(
+                    self.config.space_id_raw,
+                    epoch,
+                    Lacuna::Exterior,
+                    TensionKind::None,
+                    scope,
+                    DiagnosticEventCode::LatencyPressureElevated,
+                )
+                .with_metrics(sample.headroom_q7, 0, ttft_ms.unwrap_or(0)),
+            );
+        } else if was_pressured && !sample.pressured {
+            sink.record(
+                SanitizedEvent::new(
+                    self.config.space_id_raw,
+                    epoch,
+                    Lacuna::Interior,
+                    TensionKind::None,
+                    scope,
+                    DiagnosticEventCode::LatencyPressureRecovered,
+                )
+                .with_metrics(sample.headroom_q7, 0, ttft_ms.unwrap_or(0)),
+            );
+        }
+        sample
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutboundPayload<'a> {
+    Plain(&'a [u8]),
+    Confined(&'a ConfinedWireBody),
+}
+
+struct PartialTextGuard(String, bool);
+
+impl PartialTextGuard {
+    #[inline]
+    fn new(scrub_on_drop: bool) -> Self {
+        Self(String::new(), scrub_on_drop)
+    }
+
+    #[inline]
+    fn into_string(mut self) -> String {
+        self.1 = false;
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for PartialTextGuard {
+    fn drop(&mut self) {
+        if self.1 {
+            scrub_string_capacity(&mut self.0);
+        }
+    }
+}

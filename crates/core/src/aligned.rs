@@ -24,13 +24,6 @@ impl<T> Aligned64<T> {
         Self(value)
     }
 
-    /// Borrows the inner value immutably.
-    #[inline(always)]
-    #[must_use]
-    pub const fn get(&self) -> &T {
-        &self.0
-    }
-
     /// Borrows the inner value mutably.
     #[inline(always)]
     #[must_use]
