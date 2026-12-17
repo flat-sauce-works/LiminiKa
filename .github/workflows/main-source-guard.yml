@@ -1,0 +1,41 @@
+# name: .github/workflows/main-source-guard.yml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+name: Main Source Guard
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, reopened, synchronize, edited ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  allow-develop-only:
+    name: Allow merge from develop only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify pull request source branch
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$BASE_REPO" ] && [ "$HEAD_REPO" = "$BASE_REPO" ] && [ "$HEAD_REF" = "develop" ]; then
+            echo "Verified: pull request into main originates from ${BASE_REPO}:develop."
+            exit 0
+          fi
+          msg="Pull requests into main must originate from ${BASE_REPO}:develop"
+          msg="${msg} (got head_repo='${HEAD_REPO}', head_ref='${HEAD_REF}')."
+          msg="${msg} Change the pull request base branch to develop."
+          echo "::error::${msg}"
+          exit 1
