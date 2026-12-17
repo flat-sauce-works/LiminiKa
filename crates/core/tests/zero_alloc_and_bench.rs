@@ -180,9 +180,9 @@ fn test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations
         let dec = step_kernel(&topo, &policy, &mut kstate, &input);
         let clearance = dec
             .action_clearance()
-            .expect("verified anchor seam must mint Action clearance");
-        let composed = scale_authorized(clearance, &dec, &lane_vecs).unwrap();
-        assert!(!composed.is_zero());
+            .expect("verified anchor junction must mint Action clearance");
+        let scaled = scale_authorized(clearance, &dec, &lane_vecs).unwrap();
+        assert!(!scaled.is_zero());
 
         let summary = bbank.observe_all(&[10_000, 9_000, 8_000], &[false, false, false]);
         assert!(summary.allows_irreversible());
@@ -347,8 +347,8 @@ fn release_lv2_core_latency_probe() {
     std::hint::black_box(sink);
     println!(
         "LV2_RELEASE_LATENCY ({target_tag}): scale_vector_64_q7={scale_ns:.2} ns, \
-         compose_authorized_64={auth_ns:.2} ns, kernel_to_compose={e2e_ns:.2} ns, \
-         validated_kernel_to_compose={ve2e_ns:.2} ns, \
+         scale_authorized_64={auth_ns:.2} ns, kernel_to_scale={e2e_ns:.2} ns, \
+         validated_kernel_to_scale={ve2e_ns:.2} ns, \
          three_state_banks_step={org_ns:.2} ns (iters={iters})"
     );
 }

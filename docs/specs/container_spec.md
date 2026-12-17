@@ -86,7 +86,7 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
 
 ## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
 
-Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-party archive dependencies):
+Implemented in `crates/store/src/{zip_codec,package,fs_io}.rs` using pure Rust `std` (zero third-party archive dependencies):
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
 - **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
@@ -101,11 +101,12 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 
 ## 5. Local `.lmnkl` Dormant State & Two-Track Path Guard
 
-Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.rs`:
+Implemented in `crates/store/src/{state_io,path_guard,fs_io}.rs`:
 
-- **`.lmnkl` v2 Codec & `LocalStateStore`**:
-  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 2`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
-  - Section `0x0100` (`SECTION_HOST_META`, `96 B`) persists `schema_version` (`2`), `logical_epoch_id`, `last_active_unix_sec`, `decay_unit_sec`, `topology_crc32`, two-axis space-epoch clock fields (`last_seen_parent_epoch`, `phase_window_bits`), and the `64 B` `last_pulse` snapshot. Legacy schema v1 containers are rejected fail-closed (`UnsupportedSchema(1)`).
+- **`.lmnkl` v3 Codec & `LocalStateStore`**:
+  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 3`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
+  - Section `0x0100` (`SECTION_HOST_META`, `112 B`) persists `schema_version` (`3`, `@0..4`), `logical_epoch_id` (`@4..8`), `last_active_unix_sec` (`@8..16`), `decay_unit_sec` (`@16..20`), `topology_crc32` (`@20..24`), two-axis space-epoch clock fields (`last_seen_parent_epoch` `@24..28`, `phase_window_bits` `@28..32`), `origin_flags` (`@32..36`, monotonically latching `HOST_META_FLAG_EVER_CONFIDENTIAL` / `HOST_META_FLAG_LOCAL_ONLY`), `space_binding_crc32` (`@36..40`), `8 B` zero-enforced `reserved` (`@40..48`), and the `64 B` `last_pulse` snapshot (`@48..112`).
+  - Entry points `decode_lmnkl_for_space` and `LocalStateStore::load_state_file_for_space` verify against `StateLoadExpectation`, rejecting legacy schema v1/v2 containers (`UnsupportedSchema(1|2)`), unknown `origin_flags` or non-zero `reserved` bytes (`ReservedBitsNonZero`), cross-space swaps (`SpaceBindingCrcMismatch`), and confidential-to-public downgrades (`ConfidentialDowngradeDenied`, without quarantining valid confined files).
   - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) on load and applies unified RAM-hit / reload **absence decay** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::decay_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
   - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:

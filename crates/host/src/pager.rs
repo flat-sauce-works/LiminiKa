@@ -4,8 +4,8 @@
 //! Virtual-memory on-demand [`PageManager`] scaling from `16 -> 256 -> 4,096` spaces within a
 //! fixed LRU working set (`0` CPU and `0` state-bank residency for dormant spaces).
 //!
-//! Only resonant subspace ports unfold within a bounded [`liminika_kernel::StepBudget`] (`2..=3`
-//! hops max), run `Lv.1 step_kernel`, update the separated [`DynamicSpaceTable`]
+//! Only locality-matched subspace ports unfold within a bounded [`liminika_kernel::StepBudget`]
+//! (`2..=3` hops max), run `Lv.1 step_kernel`, update the separated [`DynamicSpaceTable`]
 //! `64 B BoundaryPulse` in O(1), and fold back into their parent strictly through `Lv.0`
 //! [`liminika_liminal::PortObservation::from_cross_space_pulse`] (enforcing `Lacuna::Exterior`
 //! demotion and privilege stripping across space boundaries).
@@ -33,7 +33,7 @@ use crate::telemetry::HOST_BOUND_AXES;
 /// Default maximum number of active unfolded spaces kept resident in the LRU working set (`8`).
 pub const DEFAULT_LRU_CAPACITY: usize = 8;
 
-/// Default maximum resonant child subspaces unfolded per parent step (`2`).
+/// Default maximum locality-matched child subspaces unfolded per parent step (`2`).
 pub const DEFAULT_MAX_UNFOLDS_PER_PARENT: usize = 2;
 
 /// Minimum matching 8-bit `locality_sig` bands required to trigger an on-demand subspace unfold.
@@ -581,7 +581,7 @@ impl PageManager {
             .collect()
     }
 
-    /// Configures maximum resonant children unfolded per parent turn (`>= 1`).
+    /// Configures maximum locality-matched children unfolded per parent turn (`>= 1`).
     pub fn set_max_unfolds_per_parent(&mut self, max_unfolds: usize) {
         self.max_unfolds_per_parent = max_unfolds.max(1);
     }

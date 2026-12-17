@@ -1043,7 +1043,7 @@ pub struct RelativeTopologyNode<'a> {
 
 /// Pure verifier checking Relative Topology Laws R1 and R3 across an arbitrary crate graph:
 /// - **Law R1**: `Rank 0 -> Rank 0` edges are allowed strictly within the same `AbstractionDomain`
-///   (cross-domain abstraction resonance must pass through a `Rank 1` Interpretation gateway).
+///   (cross-domain abstraction coupling must pass through a `Rank 1` Interpretation gateway).
 /// - **Law R3**: `Rank(u) < Rank(v)` upward rank inversions are forbidden unless explicitly
 ///   ratcheted in `legacy_r3_exceptions`.
 pub fn validate_relative_topology_edges(

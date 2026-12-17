@@ -327,7 +327,7 @@ impl fmt::Display for StateVerificationFailure {
 
 /// Structured fail-closed error returned across the [`SpaceStateStore`] boundary.
 ///
-/// Strictly `Copy` and free of raw strings (`NoRawStringInSecurityError` / `Envelope Axiom M3b`).
+/// Strictly `Copy` and free of raw strings (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateStoreError {
     /// Attempted to persist state while configured in [`PersistenceMode::Ephemeral`].

@@ -61,7 +61,7 @@ impl fmt::Display for PathSyntaxReason {
 /// Structured rejection reasons emitted by path policy and filesystem path guard validators.
 ///
 /// Strictly `Copy` and free of raw path/segment strings to prevent accidental host-path or secret
-/// disclosure across security boundaries (`NoRawStringInSecurityError` / `Envelope Axiom M3b`).
+/// disclosure across security boundaries (`NoRawStringInSecurityError` / `Envelope Axiom EA-04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathGuardError {
     /// Path string or OS path is empty.

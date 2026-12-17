@@ -9,7 +9,7 @@
 [![Archive Paper: GCSO](https://img.shields.io/badge/Archive%20Paper-GCSO-blue.svg)](./docs/paper/ja/GCSO.md)
 [![License: MIT / Apache-2.0](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue.svg)](./LICENSE.md)
 
-**LiminiKa** は、ドメイン非依存の境界制御コア基盤（`crates/`）と最小限の公式 LLM ステアリングアダプタ（`adapters/llm`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、機密データの外部送出遮断、および無関係な入力には介入しない RoPE ステアリングを制御します。設計の優先順位は精度最優先（**精度・忠実度 > GPU VRAM 節約 > CPU キャッシュ > RAM / NVMe**）で、休眠状態や索引をシステム RAM・NVMe へ逃がすことで精度を保ちます。
+**LiminiKa** は、ドメイン非依存の境界制御コア基盤（`crates/`）、純粋な公式アダプタ（`adapters/`）、および独立ループバックブリッジ（`bridges/`）を明確に分離した実験的ランタイムです。ベースモデルの重みを書き換えずに、ゼロアロケーション整数カーネルと宣言的 `.lmnk` ブループリントによって、複数空間の調停、時間減衰、2 ゾーン秘密隔離、および無関係な入力には介入しないステアリングを制御します。唯一ハードコードされた最優先不変量は **精度・忠実度**（一致保証・秘密隔離・フェイルクローズ整合性）であり、VRAM・CPU キャッシュ・RAM・NVMe などの物理優先度は実行時テレメトリ（`BoundBank` / `ResourceBroker`）から動的に導出することで、空間あたりの GPU VRAM 増分を `0 B` に保ちます。
 
 > [!WARNING]
 > **Pre-1.0 の実験的プロトタイプです。** 以下の API・ワイヤ形式（`0x0000_0900`）および評価ハイライトは検証済み `v0.9.0` リリースベースラインのものであり、`v1.0.0` までは予告なく変更される場合があります。継続的な保守を約束するものではなく、個人の実験的基盤としてご覧ください。
@@ -29,9 +29,9 @@
 | **多空間スケーリング（`1 -> 16 -> 256` 空間）** | ボード全体 VRAM `4,948 -> 4,948 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`532.2 KiB`）、コールド読込中央値 `1.005 ms` | ボード全体 VRAM `4,530 -> 4,530 MiB`（空間増分 `0 B`）、共有 RAM `3.94x` 削減（`945.2 KiB`）、コールド読込中央値 `1.354 ms` | フルスタック E2E（`full_stack_e2e`） |
 
 - **GPU VRAM 値の補足**：`4,948 MiB` / `4,530 MiB` は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・CUDA コンテキスト・OS/WDDM オーバーヘッド込み）であり、LiminiKa の空間スロット追加による VRAM 増分は **`0 B`** です。
-- **純粋 CPU カーネル（`+avx2,+fma`、`0 unsafe`、`0 alloc`）**：`step_kernel` 平常時（早期リターン） **`83.60 ns/step`**（`v0.9.0` `step_kernel_validated` **`68.38 ns/step`**）、動的フル経路 **`279.90 ns/step`**、`16x64` ベクトル合成 **`81.65 ns`**、`step_kernel -> scale_authorized` **`396.13 ns`**、`three_state_banks_step` **`59.74 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
+- **純粋 CPU カーネル（`v0.9.0`、`+avx2,+fma`、`0 unsafe`、`0 alloc`、3 回中央値）**：`step_kernel_validated` 平常時（早期リターン） **`65.67 ns/step`**、動的フル経路 **`249.24 ns/step`**、`scale_vector_64_q7` **`0.67 ns`**、`scale_authorized` **`9.53 ns`**、検証済みカーネル〜スケーリング一貫経路 **`258.59 ns`**、`three_state_banks_step` **`52.94 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
 
-詳細な数値表・観測上の注記・指標定義・再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
+アーカイブ済み `v0.8.0` GPU＋CPU ベンチマーク表・観測上の注記・指標定義・再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
 
 ---
 
@@ -195,10 +195,10 @@ LiminiKa はドメイン非依存コア基盤（`Abstraction`）・純粋アダ�
                                                                                               +-> Lv.3 CLI liminika-cli（0 LLM）
 ```
 
-- **安全性・移植性・検証**：12 クレート中 **11** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（`ffi_ptr.rs`・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**9/12** クレートが外部依存ゼロ、**6/12** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`UB = 0`**、ネイティブ C11/C++20 CTest が静的（`2/2`）＋共有 `cdylib`（`3/3`）とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0 で自動検証し、CI の全 **31** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
+- **安全性・移植性・検証**：12 クレート中 **11** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**9/12** クレートが外部依存ゼロ、**6/12** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`94/94` `UB = 0`**、ネイティブ C11/C++20 CTest が静的（`2/2`）＋共有 `cdylib`（`3/3`）とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ `EXC-01..32` 切除墓標 ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0・**496** テスト全緑で自動検証し、CI の全 **31** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
 - **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
 - **インメモリ処理とディスク I/O の分離・2 ゾーン秘密隔離**：`crates/host` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool` を含む）の下に `TopologyAtlas`・`ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` `HostMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
-- **純粋アダプタ ＆ 完全 0 外部依存ループバックブリッジ**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学を分離し、`adapters/llm`（`0 std::fs`）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PagedLlmRuntime` を提供し、独立 `bridges/llama`（外部依存 0）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
+- **純粋アダプタ ＆ 完全 0 外部依存ループバックブリッジ**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学を分離し、`adapters/llm`（`0 std::fs`）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、独立 `bridges/llama`（外部依存 0・`0 std::fs`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **13 関数** C-ABI（`0x0000_0900`）を提供します。
 
 ### ドキュメント一覧

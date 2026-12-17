@@ -44,7 +44,7 @@ impl BoundaryRole {
 }
 
 /// Orthogonal pure-abstraction domain governing Relative Topology Law R1 (`Rank 0 -> Rank 0`
-/// dependencies are allowed strictly within the same domain; cross-domain resonance must pass
+/// dependencies are allowed strictly within the same domain; cross-domain coupling must pass
 /// through a `Rank 1` Interpretation gateway).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbstractionDomain {

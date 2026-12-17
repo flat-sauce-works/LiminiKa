@@ -122,14 +122,14 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
     let (topo, policy) = build_fixture();
     let mut state = KernelState::new(8_192, 0);
 
-    let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
-    calm_in.load_sample_q15 = 8_192;
-    calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
-    calm_in.observations[0].confidence_q7 = 100;
-    calm_in.observations[0].locality_sig = 0x12_34_56_78;
+    let mut nominal_in = KernelInput::empty();
+    nominal_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
+    nominal_in.load_sample_q15 = 8_192;
+    nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
+    nominal_in.observations[0].confidence_q7 = 100;
+    nominal_in.observations[0].locality_sig = 0x12_34_56_78;
 
-    let mut dynamic_in = calm_in;
+    let mut dynamic_in = nominal_in;
     dynamic_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
     dynamic_in.observations[1].lacuna_code = Lacuna::Interior.code();
     dynamic_in.observations[1].confidence_q7 = 96;
@@ -148,13 +148,13 @@ fn scenario_d_step_kernel_performs_strictly_zero_heap_allocations() {
     {
         let guard = AllocGuard::start();
         for _ in 0..iters {
-            let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
-            assert!(d_calm.pulse.validate_invariants());
+            let d_nom = step_kernel(&topo, &policy, &mut state, &nominal_in);
+            assert!(d_nom.pulse.validate_invariants());
         }
         assert_eq!(
             guard.snapshot(),
             (0, 0),
-            "calm step_kernel allocated on heap"
+            "nominal step_kernel allocated on heap"
         );
     }
 
@@ -196,17 +196,17 @@ fn release_single_path_latency_probe() {
         residual: ResidualPolicy::new(KernelMode::Strict, 2, 16, 0),
         ..policy
     };
-    let mut calm_state = KernelState::new(8_192, 0);
+    let mut nominal_state = KernelState::new(8_192, 0);
     let mut dyn_state = KernelState::new(8_192, 0);
 
-    let mut calm_in = KernelInput::empty();
-    calm_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
-    calm_in.load_sample_q15 = 8_192;
-    calm_in.observations[0].lacuna_code = Lacuna::Interior.code();
-    calm_in.observations[0].confidence_q7 = 100;
-    calm_in.observations[0].locality_sig = 0x12_34_56_78;
+    let mut nominal_in = KernelInput::empty();
+    nominal_in.scope = ScopeFrame::new(1, 0b0011, 0b0011);
+    nominal_in.load_sample_q15 = 8_192;
+    nominal_in.observations[0].lacuna_code = Lacuna::Interior.code();
+    nominal_in.observations[0].confidence_q7 = 100;
+    nominal_in.observations[0].locality_sig = 0x12_34_56_78;
 
-    let mut dyn_in = calm_in;
+    let mut dyn_in = nominal_in;
     dyn_in.scope = ScopeFrame::new(1, 0b1111, 0b1111);
     dyn_in.observations[1].lacuna_code = Lacuna::Interior.code();
     dyn_in.observations[1].confidence_q7 = 96;
@@ -228,12 +228,12 @@ fn release_single_path_latency_probe() {
         let d = step_kernel(
             std::hint::black_box(&topo),
             std::hint::black_box(&strict_policy),
-            &mut calm_state,
-            std::hint::black_box(&calm_in),
+            &mut nominal_state,
+            std::hint::black_box(&nominal_in),
         );
         sink = sink.wrapping_add(u64::from(d.pulse.selected_port_mask));
     }
-    let calm_ns = (t0.elapsed().as_nanos() as f64) / (iters as f64);
+    let nominal_ns = (t0.elapsed().as_nanos() as f64) / (iters as f64);
 
     let t1 = Instant::now();
     for _ in 0..iters {
@@ -248,7 +248,7 @@ fn release_single_path_latency_probe() {
     let dyn_ns = (t1.elapsed().as_nanos() as f64) / (iters as f64);
 
     let vtopo = ValidatedTopology::try_new(topo).expect("fixture topology must be valid");
-    let mut vcalm_state = KernelState::new(8_192, 0);
+    let mut vnominal_state = KernelState::new(8_192, 0);
     let mut vdyn_state = KernelState::new(8_192, 0);
 
     let t2 = Instant::now();
@@ -256,12 +256,12 @@ fn release_single_path_latency_probe() {
         let d = step_kernel_validated(
             std::hint::black_box(vtopo.as_ref()),
             std::hint::black_box(&strict_policy),
-            &mut vcalm_state,
-            std::hint::black_box(&calm_in),
+            &mut vnominal_state,
+            std::hint::black_box(&nominal_in),
         );
         sink = sink.wrapping_add(u64::from(d.pulse.selected_port_mask));
     }
-    let vcalm_ns = (t2.elapsed().as_nanos() as f64) / (iters as f64);
+    let vnominal_ns = (t2.elapsed().as_nanos() as f64) / (iters as f64);
 
     let t3 = Instant::now();
     for _ in 0..iters {
@@ -277,8 +277,8 @@ fn release_single_path_latency_probe() {
 
     std::hint::black_box(sink);
     println!(
-        "RELEASE_LATENCY_PROBE: calm_early_return={calm_ns:.2} ns/step, \
-         dynamic_step={dyn_ns:.2} ns/step, validated_calm={vcalm_ns:.2} ns/step, \
+        "RELEASE_LATENCY_PROBE: nominal_early_return={nominal_ns:.2} ns/step, \
+         dynamic_step={dyn_ns:.2} ns/step, validated_nominal={vnominal_ns:.2} ns/step, \
          validated_dynamic={vdyn_ns:.2} ns/step (iters={iters})"
     );
 }

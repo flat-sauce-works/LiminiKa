@@ -1089,7 +1089,7 @@ fn public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_hea
             && !peer_line.contains("spr=")
             && !peer_line.contains("e=")
             && !peer_line.contains("w=0x"),
-        "PublicOnly live Mermaid must redact tension/spread/worldline badges from dynamic secret pulse: {peer_line}"
+        "PublicOnly live Mermaid must redact tension/spread/epoch badges from dynamic secret pulse: {peer_line}"
     );
 }
 

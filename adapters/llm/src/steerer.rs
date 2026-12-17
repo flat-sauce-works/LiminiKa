@@ -38,13 +38,13 @@ use crate::prebake::PrebakeArtifact;
 /// witness and an attached [`PrebakeArtifact`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SteeredPhaseOutcome {
-    /// Non-saturating `Lv.2` dual-precision composed vector (`q7` + `q15`).
+    /// Non-saturating `Lv.2` dual-precision scaled vector (`q7` + `q15`).
     pub composed: ScaledVector64,
     /// Per-head norm-preserving RoPE phase deltas in radians (`len == num_q_heads`).
     pub phase_deltas_rad: Vec<f32>,
     /// Bitmask of CKA-selected transformer layers from [`PrebakeArtifact::layer_mask`].
     pub layer_mask: u64,
-    /// Verified seam energy carried by the authorizing [`Clearance<Action, JunctionMatchInfo>`].
+    /// Verified junction energy carried by the authorizing [`Clearance<Action, JunctionMatchInfo>`].
     pub link_energy_q7: u8,
     /// Adopted safe lane bitmask from [`KernelDecision::lane`].
     pub active_lane_mask: u8,
@@ -56,7 +56,7 @@ pub struct SteeredPhaseOutcome {
 pub struct DeepRopeSteerer;
 
 impl DeepRopeSteerer {
-    /// Composes a `Lv.2` [`ScaledVector64`] strictly under a live
+    /// Scales a `Lv.2` [`ScaledVector64`] strictly under a live
     /// [`Clearance<Action, JunctionMatchInfo>`] witness via [`scale_authorized`].
     ///
     /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is nominal,

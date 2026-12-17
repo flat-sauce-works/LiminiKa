@@ -29,8 +29,8 @@ The repository contains **12 crates** across the 11-crate root workspace and the
   - `adapters/projection` (`liminika-projection`): `0` internal/external deps, `0 std::fs`, WASM domain-agnostic continuous math (PCA, null calibration, SimHash, 2D Procrustes, Gram alignment).
   - `adapters/llm` (`liminika-llm`): official LLM adapter (`default = ["runtime"]` + `prelude`; `--no-default-features` builds pure zero-host/store/spec core; includes `.lmnkc`-free `process_sidecar_turn`, `ConfinedText`, `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink`).
 - **Isolated Runtime Bridges (`bridges/`, `Realization`)**:
-  - `bridges/llama` (`liminika-bridge-llama`, isolated Cargo workspace): `#![forbid(unsafe_code)]`, `0` external crates, sole `std::net` boundary (`transport.rs`), HTTP/1.1 + SSE + JSON streaming client, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
-- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`INV-01..23`, `EXC-01..30`), hygiene fixer, copyleft & C/C++ checks, `--ci-local`, `--audit-dead`, `--why-locus`, and `ARCHITECTURE_MAP.md` / `VERIFICATION_MAP.md` / `EXCISION_MAP.md` renderers.
+  - `bridges/llama` (`liminika-bridge-llama`, isolated Cargo workspace): `#![forbid(unsafe_code)]`, `0` external crates, `0 std::fs`, sole `std::net` boundary (`transport.rs`), HTTP/1.1 + SSE + JSON streaming client, Move-only drop-scrubbed `ConfinedAuthToken`, `PublicTurnResult`/`ConfinedTurnResult` separation, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
+- **Verification Envelope (`xtask/`)**: zero-dep Static Verification Envelope (`EA-01..EA-05` `5/5 ACTIVE` `Envelope Axioms` over cached `RustIr`, `INV-01..23`, `EXC-01..32`), hygiene fixer, copyleft & C/C++ checks, `--ci-local`, `--audit-dead`, `--why-locus`, and `ARCHITECTURE_MAP.md` / `VERIFICATION_MAP.md` / `EXCISION_MAP.md` renderers.
 
 ```bash
 # Run all root workspace and isolated bridges/llama unit, integration, and doc tests
@@ -57,7 +57,7 @@ cargo xtask --fix
 
 ## 3. Using `liminika-cli`
 
-The `liminika` binary (`crates/cli`) scaffolds starter blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyAtlas` (`inspect`), packs `.lmnkp` archives (`pack`, BLAKE3 default or `--hash sha256`), generates Ed25519 keys (`keygen`), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`):
+The `liminika` binary (`crates/cli`) scaffolds starter blueprints (`init`), validates `.lmnk` blueprints (`check`), renders write-only Mermaid graphs from `TopologyAtlas` (`inspect`), packs `.lmnkp` archives (`pack`, BLAKE3 default or `--hash sha256`), generates Ed25519 keys atomically without silent overwrite (`keygen`, requiring `--force` to overwrite existing files), and verifies packages and blueprints fail-closed (`verify`, including deterministic dry-run boundary simulation via `--simulate`). Every subcommand supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse error, `2` CLI usage error, `3` policy/confinement/integrity/simulation violation):
 
 ```bash
 # Scaffold a starter public + local_only blueprint and validate it with deterministic simulation

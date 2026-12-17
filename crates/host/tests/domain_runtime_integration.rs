@@ -411,7 +411,7 @@ fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
     assert_eq!(hdr.last_seen_parent_epoch, LogicalEpoch::new(500));
     assert_eq!(hdr.phase_window_bits, 1);
 
-    // 2. RAM LRU hit vs store reload bit-exact parity (eliminates M4 LRU skip bug).
+    // 2. RAM LRU hit vs store reload bit-exact parity (eliminates LRU-resident absence-decay skip bug).
     let mut root = make_space(
         "root",
         None,

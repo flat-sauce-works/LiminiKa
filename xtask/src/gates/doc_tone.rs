@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Public Markdown terminology, companion-app vocabulary isolation, internal step-label
-//! prohibition, and calm technical prose tone gate driven by [`crate::scanner::RepoTree`].
+//! prohibition, and neutral technical prose tone gate driven by [`crate::scanner::RepoTree`].
 
 use std::fs;
 use std::path::Path;
@@ -148,7 +148,7 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
         if cleaned.contains('!') {
             violations.push(format!(
                 "Public doc tone gate: {rel_path}:{lineno}: exclamation mark `!` is forbidden in \
-                 calm technical prose"
+                 neutral technical prose"
             ));
         }
     }
@@ -157,7 +157,7 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
 }
 
 /// Checks every non-frozen `.md` file discovered in `tree` (excluding `docs/paper/`) for
-/// terminology and calm technical tone.
+/// terminology and neutral technical tone.
 pub fn check_public_docs_terminology_and_tone(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for file in &tree.files {

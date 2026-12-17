@@ -121,13 +121,13 @@ pub struct DomainStepRequest<'a> {
     pub focus_id: SpaceId,
     /// Base `Lv.1` kernel observation packet.
     ///
-    /// Fail-closed scope contract: `base_input.scope` is forwarded verbatim to resonant `Temporal`
-    /// children during recursive unfolding so upper-port taint and `RESTRICT_*` assertions are
-    /// never silently truncated. If `base_input.scope.active_mask()` sets any port bit
-    /// `>= child.port_count`, `step_kernel` rejects the child fail-closed with `PULSE_FLAG_FAULT`
-    /// and zero clearances. `Timeless` children never unfold and are unaffected.
+    /// Fail-closed scope contract: `base_input.scope` is forwarded verbatim to locality-matched
+    /// `Temporal` children during recursive unfolding so upper-port taint and `RESTRICT_*`
+    /// assertions are never silently truncated. If `base_input.scope.active_mask()` sets any port
+    /// bit `>= child.port_count`, `step_kernel` rejects the child fail-closed with
+    /// `PULSE_FLAG_FAULT` and zero clearances. `Timeless` children never unfold and are unaffected.
     pub base_input: &'a KernelInput,
-    /// Query 4x8-bit locality signature for zero-unfold child resonance discovery.
+    /// Query 4x8-bit locality signature for zero-unfold child locality discovery.
     pub query_sig: u32,
     /// Live host telemetry source feeding `BoundBank`.
     pub telemetry: &'a dyn HostTelemetrySource,
@@ -149,7 +149,7 @@ pub struct DomainStepOutcome {
     pub pulse: BoundaryPulse,
     /// Resolved non-veto boundary tension for `focus_id`.
     pub tension: CrossKindTension,
-    /// Macro spread in Q0.7 folded across competing resonant child subspaces (`0..=127`).
+    /// Macro spread in Q0.7 folded across competing locality-matched child subspaces (`0..=127`).
     pub macro_spread_q7: u8,
     /// Number of absence decay ticks applied to `focus_id` before stepping (`0..=255`).
     pub absence_ticks: u32,
@@ -311,7 +311,7 @@ impl DomainRuntime {
         Ok(self)
     }
 
-    /// Configures maximum resonant children unfolded per parent turn (`>= 1`).
+    /// Configures maximum locality-matched children unfolded per parent turn (`>= 1`).
     pub fn set_max_unfolds_per_parent(&mut self, max_unfolds: usize) {
         self.pager.set_max_unfolds_per_parent(max_unfolds);
     }
@@ -707,7 +707,7 @@ impl DomainRuntime {
     }
 
     /// Projects a zero-copy, visibility-scoped read-only [`DomainWholeView`] unifying structural
-    /// topology, temporal/tension telemetry, worldline headers, residency state, and physical axis
+    /// topology, temporal/tension telemetry, epoch headers, residency state, and physical axis
     /// headroom.
     #[inline(always)]
     #[must_use]
@@ -798,8 +798,8 @@ impl DomainRuntime {
         let mut unfolded_count = 0usize;
 
         // Publish this parent's in-flight target epoch (`current + 1`) and protect it from LRU
-        // eviction while unfolding resonant children so children synchronize to the parent's current
-        // turn rather than lagging 1 turn behind.
+        // eviction while unfolding locality-matched children so children synchronize to the
+        // parent's current turn rather than lagging 1 turn behind.
         let pushed_parent_epoch = if self_is_temporal && !resonant_candidates.is_empty() {
             let cur_parent_ep = self.resolve_temporal_local_epoch(space_id, ctx)?;
             ctx.pending_parent_epochs

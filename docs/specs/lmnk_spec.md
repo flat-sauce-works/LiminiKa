@@ -118,21 +118,25 @@ Three canonical specifications live in [`examples/spec/`](../../examples/spec/):
 
 ### CLI Workflow (`liminika-cli`)
 
-`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control:
+`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `keygen`, `pack`, `verify`) supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse, `2` usage, `3` policy/confinement/integrity/simulation):
 
 ```bash
-# 1. Validate and statically audit a .lmnk specification through TopologyAtlas
+# 0. Scaffold a starter public + local_only blueprint (requires --force to overwrite)
+cargo run --locked -p liminika-cli -- init my_domain.lmnk
+
+# 1. Validate and statically audit a .lmnk specification through TopologyAtlas (or dry-run --simulate)
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk --detach-local
+cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk --simulate --steps 16
 
 # 2. Emit write-only Mermaid diagram from TopologyAtlas or space summary
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
-# 3. Generate Ed25519 keys, pack (BLAKE3 default, or --hash sha256), and verify
+# 3. Generate Ed25519 keys (--force required to overwrite), pack (BLAKE3 default, or --hash sha256), and verify
 cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
   --out composite_demo.lmnkp --detach-local --sign-key dev.key
-cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
+cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub --simulate
 
 # 4. Pack a 100% portable blueprint with explicit SHA-256 compatibility option
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \

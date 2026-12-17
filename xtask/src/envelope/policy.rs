@@ -602,7 +602,7 @@ pub const ADAPTER_FORBIDDEN_MODEL_TOKENS: &[&str] = &[
     "theta_max",
 ];
 
-/// Public Markdown roots scanned for prohibited terminology and calm technical prose tone
+/// Public Markdown roots scanned for prohibited terminology and neutral technical prose tone
 /// (frozen `docs/paper/` is excluded automatically).
 pub const PUBLIC_DOC_ROOT_FILES: &[&str] = &[
     "README.md",

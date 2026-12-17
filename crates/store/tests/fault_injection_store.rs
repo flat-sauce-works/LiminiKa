@@ -428,7 +428,7 @@ fn store_error_boundary_matrix_covers_all_variants() {
         default_host_bounds(),
         bad_res,
     )
-    .expect_err("invalid resonance maps to SpecCompileError::Atlas");
+    .expect_err("invalid residual policy maps to SpecCompileError::Atlas");
     assert!(matches!(atlas_err, SpecCompileError::Atlas(_)));
 
     let mut bad_parent_doc = parse_and_validate_lmnk(

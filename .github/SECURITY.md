@@ -6,8 +6,8 @@ LiminiKa is a pre-1.0 experimental prototype. Security fixes are provided on a b
 
 | Version | Supported |
 | :--- | :--- |
-| `0.8.x` | Best-effort |
-| `< 0.8.0` | Unsupported |
+| `0.9.x` | Best-effort |
+| `< 0.9.0` | Unsupported |
 
 ## Reporting a Vulnerability
 
@@ -25,10 +25,10 @@ Reports are welcome in either **English** or **Japanese (日本語)**.
 
 LiminiKa's security-critical boundaries include:
 
-- **C-ABI FFI boundary (`crates/ffi`, `ffi/include/liminika/`)**: raw pointer validation, alignment, overlap rejection, zero-allocation guarantees, and `catch_unwind` isolation.
-- **Persistence & cryptography (`crates/store`)**: `.lmnkl` / `.lmnkp` / `LMNK` container verification, BLAKE3/SHA-256/Ed25519 integrity checks, key-file permissions, and atomic write safety.
-- **Path confinement (`crates/host/src/path_policy.rs`, `crates/store/src/path_guard.rs`)**: archive traversal, symlink/NTFS reparse-point rejection, and Windows reserved device name guards.
-- **Policy & taint confinement (`crates/liminal`, `crates/kernel`, `crates/host`, `adapters/llm`)**: `TAINTED_EGRESS_TRIAD`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`, affine `Clearance` enforcement, `DomainWholeView` `PublicOnly` side-channel non-interference (visibility-partitioned `MapTelemetryIndex` and `ObserverIndex` warm pool), redacted secret `Debug` formatting, and `--detach-local` package boundary validation.
+- **C-ABI FFI boundary (`crates/ffi`, `ffi/include/liminika/`)**: consolidated raw-pointer validation (`ffi_ptr.rs`, `EA-03`), alignment, overlap rejection, strict `reserved == 0`, zero-allocation guarantees, and root `ffi_guard`/`catch_unwind` isolation.
+- **Persistence & cryptography (`crates/store`)**: `.lmnkl` v3 (`112 B` `HostMeta` + `origin_flags` + `space_binding_crc32` confidential downgrade barrier), `.lmnkp` Store-ZIP, and `LMNK` Container v3 (`0x0000_0900`) verification, BLAKE3/SHA-256/Ed25519 integrity checks, atomic no-overwrite key creation (`--force`), key-file permissions, and atomic write safety.
+- **Path confinement (`crates/host/src/path_policy.rs`, `crates/store/src/path_guard.rs`, `crates/store/src/fs_io.rs`)**: archive traversal, BiDi/control-char filtering, symlink/NTFS reparse-point rejection, and Windows reserved device name guards.
+- **Two-zone policy & secret confinement (`crates/liminal`, `crates/kernel`, `crates/host`, `adapters/llm`, `bridges/llama`)**: `TAINTED_EGRESS_TRIAD`, `RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS`, affine `Clearance` enforcement, two-zone confinement (`PublicTurnResult`/`ConfinedTurnResult`, 2-partition `PageManager`, `ConfinedText`, `ConfinedAuthToken`, `local_only` `OverlayPool`), `DomainWholeView` `PublicOnly` 0-bit non-interference (visibility-partitioned `MapTelemetryIndex`, `ObserverIndex`, and `BoundaryStrain`), unified `0-unsafe` `Drop` scrubbing (`scrub_bytes_in_place`), `bridges/llama` loopback-only HTTP/SSE/JSON transport and fail-closed KV taint latch, and `--detach-local` package boundary validation.
 
 ## Response Expectations
 
