@@ -6,12 +6,12 @@ name: On-Demand Hygiene Autofix
 # Security invariants:
 # - Uses only `workflow_dispatch` and `pull_request` (no elevated fork-PR triggers).
 # - Default permissions are strictly `contents: read`.
+# - Every `actions/checkout` step sets `persist-credentials: false` (zero exceptions); write jobs
+#   inject a transient `http.extraheader` strictly on the `git push` invocation.
 # - Direct commit & push is restricted exclusively to maintainer `workflow_dispatch` runs and
 #   same-repository PRs explicitly labeled `autofix`.
 # - External fork PRs labeled `autofix` run strictly read-only (`contents: read`) and upload an
 #   `autofix.patch` artifact that contributors or maintainers can apply with `git apply`.
-# - Pushing with the default `GITHUB_TOKEN` intentionally does not re-trigger `ci.yml` (GitHub
-#   blocks recursive workflow runs); trigger `ci.yml` manually or via a subsequent commit if needed.
 
 on:
   workflow_dispatch:
@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # persist-credentials intentionally stays true so git push succeeds.
+          persist-credentials: false
 
       - name: Install Rust toolchain with rustfmt
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -75,16 +75,15 @@ jobs:
             sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
           fi
 
-      - name: Run cargo xtask --fix and refresh architecture map
+      - name: Run cargo xtask --fix and sync docs/maps
         run: |
           cargo run --locked -p xtask -- --fix
-          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
-            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
-          fi
+          cargo run --locked -p xtask -- --sync-maps
 
       - name: Commit and push hygiene fixes if changed
         env:
           COMMIT_MSG: "${{ inputs.commit_message || 'style(hygiene): apply automated LF, SPDX header, and formatting fixes' }}"
+          GH_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git add --renormalize .
           if git diff --cached --quiet; then
@@ -94,8 +93,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "$COMMIT_MSG"
-          # Note: Pushing with the default GITHUB_TOKEN does not re-trigger ci.yml.
-          git push
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push
 
   # =========================================================================
   # 2. SAME-REPO PR LABELED `autofix` (COMMIT & PUSH TO PR HEAD BRANCH)
@@ -117,7 +116,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.ref }}
           fetch-depth: 0
-          # persist-credentials intentionally stays true so git push succeeds.
+          persist-credentials: false
 
       - name: Install Rust toolchain with rustfmt
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -137,16 +136,15 @@ jobs:
             sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=5 -o Acquire::https::Timeout=5 install -y clang-format || true
           fi
 
-      - name: Run cargo xtask --fix and refresh architecture map
+      - name: Run cargo xtask --fix and sync docs/maps
         run: |
           cargo run --locked -p xtask -- --fix
-          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
-            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
-          fi
+          cargo run --locked -p xtask -- --sync-maps
 
       - name: Commit and push hygiene fixes if changed
         env:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_PUSH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           git add --renormalize .
           if git diff --cached --quiet; then
@@ -156,8 +154,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "style(hygiene): apply automated LF, SPDX header, and formatting fixes"
-          # Note: Pushing with the default GITHUB_TOKEN does not re-trigger ci.yml.
-          git push origin "HEAD:$HEAD_REF"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_PUSH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push origin "HEAD:$HEAD_REF"
 
   # =========================================================================
   # 3. EXTERNAL FORK PR LABELED `autofix` (READ-ONLY PATCH ARTIFACT)
@@ -201,9 +199,7 @@ jobs:
         id: patch
         run: |
           cargo run --locked -p xtask -- --fix
-          if [ -f "docs/architecture/ARCHITECTURE_MAP.md" ]; then
-            cargo run --locked -p xtask -- --mermaid-workspace --output docs/architecture/ARCHITECTURE_MAP.md
-          fi
+          cargo run --locked -p xtask -- --sync-maps
           if git diff --quiet; then
             echo "has_patch=false" >> "$GITHUB_OUTPUT"
             echo "No hygiene changes needed."

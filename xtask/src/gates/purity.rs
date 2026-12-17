@@ -1021,7 +1021,7 @@ pub fn check_active_sources(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
 
     // Enforce zero `#[allow(clippy::...)]` in isolated `eval/candle_eval/src/` without applying
     // core-only zero-float, vocabulary, or DAG gates.
-    let eval_src_dir = repo_root.join("eval/candle_eval/src");
+    let eval_src_dir = repo_root.join("archive/eval/candle_eval/src");
     if eval_src_dir.is_dir() {
         for rs_file in walk_rs_files(&eval_src_dir) {
             if is_test_path(repo_root, &rs_file) {

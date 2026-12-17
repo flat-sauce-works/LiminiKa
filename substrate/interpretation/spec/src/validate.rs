@@ -1,0 +1,519 @@
+// name: substrate/interpretation/spec/src/validate.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Structural semantic validation for parsed `.lmnk` documents (`0` dependencies, fail-closed).
+//!
+//! Enforces:
+//! - Non-empty space list, unique resource/space/port/lane names, valid hex digest format (`64`
+//!   ASCII hex chars for SHA-256 or BLAKE3), valid port slot bounds (`0..16`), and valid lane
+//!   port references.
+//! - **Critical tree integrity invariant**: a portable (`!local_only`) space can NEVER be nested
+//!   under a `local_only` parent (`SpecErrorKind::PortableUnderLocalParent`), ensuring
+//!   `--detach-local` never orphans portable subtrees or alters `public_base_crc32`.
+//!
+//! Full DAG acyclicity and transitive egress taint auditing are delegated without duplication to
+//! `liminika_host::TopologyGraph::from_blueprint`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::ast::{
+    ParentPortRef, Span, SpecDocument, SpecPolicyTag, SpecPortRole, SpecRestrict, SpecTemporalKind,
+};
+use crate::parser::{
+    LMNK_SPEC_MAX_LANES_PER_SPACE, LMNK_SPEC_MAX_PORTS_PER_SPACE, LMNK_SPEC_MAX_SPACES, SpecError,
+    SpecErrorKind,
+};
+
+/// Non-fatal advisory diagnostic category emitted by [`lint_document`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecDiagnosticKind {
+    /// An `egress_path = true` lane does not require any `egress_sink` port in `required`, which
+    /// can trigger false egress confinement blocks if a `residual` or confined port is added later.
+    EgressLaneMissingRequiredSink,
+}
+
+/// Non-fatal advisory `.lmnk` lint diagnostic with source span and English explanation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDiagnostic {
+    /// Diagnostic category.
+    pub kind: SpecDiagnosticKind,
+    /// Source line/column span.
+    pub span: Span,
+    /// Human-readable English advisory message.
+    pub message: String,
+}
+
+impl fmt::Display for SpecDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}: {}", self.span, self.kind, self.message)
+    }
+}
+
+/// Runs non-breaking structural lints over a validated [`SpecDocument`].
+///
+/// Surfaces advisory warnings (such as `egress_path = true` lanes that omit an `egress_sink` port
+/// from `required`) without rejecting existing blueprints.
+#[must_use]
+pub fn lint_document(doc: &SpecDocument) -> Vec<SpecDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for sp in &doc.spaces {
+        let egress_ports: BTreeSet<&str> = sp
+            .ports
+            .iter()
+            .filter(|p| p.tags.contains(&SpecPolicyTag::EgressSink))
+            .map(|p| p.name.as_str())
+            .collect();
+        for lane in &sp.lanes {
+            if lane.egress_path
+                && !lane
+                    .required
+                    .iter()
+                    .any(|rp| egress_ports.contains(rp.as_str()))
+            {
+                diagnostics.push(SpecDiagnostic {
+                    kind: SpecDiagnosticKind::EgressLaneMissingRequiredSink,
+                    span: lane.span,
+                    message: format!(
+                        "lane `{}` in space `{}` sets `egress_path = true` without requiring an \
+                         `egress_sink` port in `required`",
+                        lane.name, sp.name
+                    ),
+                });
+            }
+        }
+    }
+    diagnostics
+}
+
+/// Validates structural, naming, digest, and `local_only` hierarchy invariants of `doc`.
+///
+/// # Errors
+/// Returns [`SpecError`] fail-closed on any structural or semantic violation.
+pub fn validate_document(doc: &SpecDocument) -> Result<(), SpecError> {
+    if doc.spaces.is_empty() {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            Span { line: 1, col: 1 },
+            ".lmnk document must declare at least one `space`",
+        ));
+    }
+    if doc.spaces.len() > LMNK_SPEC_MAX_SPACES {
+        return Err(SpecError::new(
+            SpecErrorKind::LimitExceeded,
+            Span { line: 1, col: 1 },
+            format!("space count exceeds maximum {LMNK_SPEC_MAX_SPACES}"),
+        ));
+    }
+
+    // 1. Validate top-level content-addressed immutable resources.
+    let mut resource_names = BTreeSet::new();
+    for res in &doc.resources {
+        if !resource_names.insert(res.name.as_str()) {
+            return Err(SpecError::new(
+                SpecErrorKind::DuplicateName,
+                res.span,
+                format!("duplicate resource `{}`", res.name),
+            ));
+        }
+        if res.path.is_empty() {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                res.span,
+                format!("resource `{}` path must not be empty", res.name),
+            ));
+        }
+        let hex = res.digest.hex();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidDigest,
+                res.span,
+                format!(
+                    "resource `{}` {} digest must be exactly 64 hex chars",
+                    res.name,
+                    res.digest.keyword()
+                ),
+            ));
+        }
+    }
+
+    // 2. Index space names and validate per-space ports, lanes, and resource references.
+    let mut space_index: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut port_names_by_space: Vec<BTreeMap<&str, u8>> = Vec::with_capacity(doc.spaces.len());
+
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        if space_index.insert(sp.name.as_str(), idx).is_some() {
+            return Err(SpecError::new(
+                SpecErrorKind::DuplicateName,
+                sp.span,
+                format!("duplicate space `{}`", sp.name),
+            ));
+        }
+        if sp.ports.len() > LMNK_SPEC_MAX_PORTS_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                sp.span,
+                format!(
+                    "space `{}` exceeds maximum {LMNK_SPEC_MAX_PORTS_PER_SPACE} ports",
+                    sp.name
+                ),
+            ));
+        }
+        if sp.lanes.len() > LMNK_SPEC_MAX_LANES_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                sp.span,
+                format!(
+                    "space `{}` exceeds maximum {LMNK_SPEC_MAX_LANES_PER_SPACE} lanes",
+                    sp.name
+                ),
+            ));
+        }
+
+        for u in &sp.uses {
+            if !resource_names.contains(u.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::UnknownReference,
+                    sp.span,
+                    format!("space `{}` references undeclared resource `{u}`", sp.name),
+                ));
+            }
+        }
+
+        let mut p_names: BTreeMap<&str, u8> = BTreeMap::new();
+        let mut used_slots = BTreeSet::new();
+        for (port_idx, p) in sp.ports.iter().enumerate() {
+            if p_names.insert(p.name.as_str(), port_idx as u8).is_some() {
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
+                    p.span,
+                    format!("duplicate port `{}` in space `{}`", p.name, sp.name),
+                ));
+            }
+            if let Some(slot) = p.slot {
+                if (slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        p.span,
+                        format!(
+                            "port `{}` slot {slot} exceeds max {}",
+                            p.name,
+                            LMNK_SPEC_MAX_PORTS_PER_SPACE - 1
+                        ),
+                    ));
+                }
+                if !used_slots.insert(slot) {
+                    return Err(SpecError::new(
+                        SpecErrorKind::DuplicateName,
+                        p.span,
+                        format!("duplicate port slot {slot} in space `{}`", sp.name),
+                    ));
+                }
+            }
+        }
+        let mut next_auto: u8 = 0;
+        for p in &sp.ports {
+            if p.slot.is_none() {
+                while (next_auto as usize) < LMNK_SPEC_MAX_PORTS_PER_SPACE
+                    && used_slots.contains(&next_auto)
+                {
+                    next_auto += 1;
+                }
+                if (next_auto as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        p.span,
+                        format!(
+                            "port `{}` exceeds max {} slots in space `{}`",
+                            p.name, LMNK_SPEC_MAX_PORTS_PER_SPACE, sp.name
+                        ),
+                    ));
+                }
+                used_slots.insert(next_auto);
+                next_auto += 1;
+            }
+        }
+
+        let mut lane_names = BTreeSet::new();
+        let egress_port_names: BTreeSet<&str> = sp
+            .ports
+            .iter()
+            .filter(|p| p.tags.contains(&SpecPolicyTag::EgressSink))
+            .map(|p| p.name.as_str())
+            .collect();
+        let space_has_residual_or_confined_port = sp.ports.iter().any(|p| {
+            p.roles.contains(&SpecPortRole::Residual)
+                || p.tags.contains(&SpecPolicyTag::Secret)
+                || p.tags.contains(&SpecPolicyTag::LocalOnly)
+                || p.restricts.contains(&SpecRestrict::LocalOnly)
+                || p.restricts.contains(&SpecRestrict::NoEgress)
+        });
+        for lane in &sp.lanes {
+            if !lane_names.insert(lane.name.as_str()) {
+                return Err(SpecError::new(
+                    SpecErrorKind::DuplicateName,
+                    lane.span,
+                    format!("duplicate lane `{}` in space `{}`", lane.name, sp.name),
+                ));
+            }
+            if lane.ports.is_empty() {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    lane.span,
+                    format!("lane `{}` must include at least one port", lane.name),
+                ));
+            }
+            let mut lane_port_mask: u16 = 0;
+            let mut lane_has_egress_sink = false;
+            for lp in &lane.ports {
+                let Some(&bit_idx) = p_names.get(lp.as_str()) else {
+                    return Err(SpecError::new(
+                        SpecErrorKind::UnknownReference,
+                        lane.span,
+                        format!(
+                            "lane `{}` references undeclared port `{lp}` in space `{}`",
+                            lane.name, sp.name
+                        ),
+                    ));
+                };
+                lane_port_mask |= 1u16 << bit_idx;
+                if egress_port_names.contains(lp.as_str()) {
+                    lane_has_egress_sink = true;
+                }
+            }
+            let mut required_has_egress_sink = false;
+            for rp in &lane.required {
+                let in_lane = p_names
+                    .get(rp.as_str())
+                    .is_some_and(|&bit_idx| (lane_port_mask & (1u16 << bit_idx)) != 0);
+                if !in_lane {
+                    return Err(SpecError::new(
+                        SpecErrorKind::InvalidStructure,
+                        lane.span,
+                        format!(
+                            "lane `{}` required port `{rp}` is not in lane `ports`",
+                            lane.name
+                        ),
+                    ));
+                }
+                if egress_port_names.contains(rp.as_str()) {
+                    required_has_egress_sink = true;
+                }
+            }
+            if lane.egress_path && !lane_has_egress_sink {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    lane.span,
+                    format!(
+                        "lane `{}` in space `{}` sets `egress_path = true` without including an \
+                         `egress_sink` port in `ports`",
+                        lane.name, sp.name
+                    ),
+                ));
+            }
+            if (lane.egress_path || lane_has_egress_sink)
+                && space_has_residual_or_confined_port
+                && !required_has_egress_sink
+            {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    lane.span,
+                    format!(
+                        "egress lane `{}` in space `{}` coexists with a `residual` or confined \
+                         port and must require an `egress_sink` port in `required`",
+                        lane.name, sp.name
+                    ),
+                ));
+            }
+        }
+
+        port_names_by_space.push(p_names);
+    }
+
+    // 3. Validate parent references, parent_port bindings, and forbid portable under local_only.
+    let mut parent_indices: Vec<Option<usize>> = vec![None; doc.spaces.len()];
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        if let Some(ref parent_name) = sp.parent {
+            let Some(&p_idx) = space_index.get(parent_name.as_str()) else {
+                return Err(SpecError::new(
+                    SpecErrorKind::UnknownReference,
+                    sp.span,
+                    format!(
+                        "space `{}` references undeclared parent `{parent_name}`",
+                        sp.name
+                    ),
+                ));
+            };
+            parent_indices[idx] = Some(p_idx);
+            let parent_sp = &doc.spaces[p_idx];
+            if parent_sp.is_local_only_effective() && !sp.is_local_only_effective() {
+                return Err(SpecError::new(
+                    SpecErrorKind::PortableUnderLocalParent,
+                    sp.span,
+                    format!(
+                        "portable space `{}` cannot reside under local_only parent `{parent_name}`",
+                        sp.name
+                    ),
+                ));
+            }
+            if let Some(ref pp) = sp.parent_port {
+                match pp {
+                    ParentPortRef::Named(pname) => {
+                        if !port_names_by_space[p_idx].contains_key(pname.as_str()) {
+                            return Err(SpecError::new(
+                                SpecErrorKind::UnknownReference,
+                                sp.span,
+                                format!(
+                                    "space `{}` references unknown parent port `{pname}` on `{parent_name}`",
+                                    sp.name
+                                ),
+                            ));
+                        }
+                    }
+                    ParentPortRef::Slot(slot) => {
+                        if (*slot as usize) >= LMNK_SPEC_MAX_PORTS_PER_SPACE {
+                            return Err(SpecError::new(
+                                SpecErrorKind::InvalidStructure,
+                                sp.span,
+                                format!("parent_port slot {slot} out of bounds"),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if sp.parent_port.is_some() {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "root space `{}` cannot declare `parent_port` without a parent",
+                    sp.name
+                ),
+            ));
+        }
+    }
+
+    // 4. Validate temporal kind, depth-bounded absence clocks (depth <= 1 for physical seconds,
+    //    depth >= 2 uses parent_decay_epochs only), and non-unfolding `observes` links.
+    let space_count = doc.spaces.len();
+    for (idx, sp) in doc.spaces.iter().enumerate() {
+        let mut depth: usize = 0;
+        let mut cur = idx;
+        let mut steps = 0usize;
+        while let Some(p_idx) = parent_indices[cur] {
+            if p_idx == cur {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!("space `{}` cannot declare itself as parent", sp.name),
+                ));
+            }
+            steps += 1;
+            if steps > space_count {
+                return Err(SpecError::new(
+                    SpecErrorKind::InvalidStructure,
+                    sp.span,
+                    format!("cyclic parent chain detected involving space `{}`", sp.name),
+                ));
+            }
+            cur = p_idx;
+            depth = steps;
+        }
+
+        let has_phys_decay = sp.decay_unit_sec.is_some_and(|v| v > 0);
+        let has_parent_decay = sp.parent_decay_epochs.is_some_and(|v| v > 0);
+
+        if sp.kind == SpecTemporalKind::Timeless && (has_phys_decay || has_parent_decay) {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "timeless space `{}` cannot declare non-zero absence decay",
+                    sp.name
+                ),
+            ));
+        }
+        if has_phys_decay && has_parent_decay {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "space `{}` cannot declare both non-zero `decay_unit_sec` and `parent_decay_epochs`",
+                    sp.name
+                ),
+            ));
+        }
+        if depth >= 2 && has_phys_decay {
+            return Err(SpecError::new(
+                SpecErrorKind::InvalidStructure,
+                sp.span,
+                format!(
+                    "space `{}` at depth >= 2 cannot declare non-zero `decay_unit_sec`; use `parent_decay_epochs`",
+                    sp.name
+                ),
+            ));
+        }
+
+        let mut total_observes = 0usize;
+        for target_name in &sp.observes {
+            validate_observe_target(doc, &space_index, sp, target_name, sp.span)?;
+            total_observes += 1;
+        }
+        for p in &sp.ports {
+            if let Some(ref target_name) = p.observes {
+                validate_observe_target(doc, &space_index, sp, target_name, p.span)?;
+                total_observes += 1;
+            }
+        }
+        if total_observes > LMNK_SPEC_MAX_PORTS_PER_SPACE {
+            return Err(SpecError::new(
+                SpecErrorKind::LimitExceeded,
+                sp.span,
+                format!(
+                    "space `{}` declares {total_observes} `observes` links (max {LMNK_SPEC_MAX_PORTS_PER_SPACE})",
+                    sp.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_observe_target(
+    doc: &SpecDocument,
+    space_index: &BTreeMap<&str, usize>,
+    observer: &crate::ast::SpaceDecl,
+    target_name: &str,
+    span: Span,
+) -> Result<(), SpecError> {
+    if target_name == observer.name {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            span,
+            format!("space `{}` cannot observe itself", observer.name),
+        ));
+    }
+    let Some(&t_idx) = space_index.get(target_name) else {
+        return Err(SpecError::new(
+            SpecErrorKind::UnknownReference,
+            span,
+            format!(
+                "space `{}` observes undeclared space `{target_name}`",
+                observer.name
+            ),
+        ));
+    };
+    let target = &doc.spaces[t_idx];
+    if !observer.is_local_only_effective() && target.is_local_only_effective() {
+        return Err(SpecError::new(
+            SpecErrorKind::InvalidStructure,
+            span,
+            format!(
+                "portable space `{}` cannot observe local_only space `{target_name}`",
+                observer.name
+            ),
+        ));
+    }
+    Ok(())
+}

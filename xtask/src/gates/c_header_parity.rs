@@ -17,10 +17,10 @@ use crate::scanner::{
 
 /// Rust constant source files forming the wire-constant SSOT chain.
 const RUST_WIRE_CONST_FILES: &[&str] = &[
-    "crates/liminal/src/invariants.rs",
-    "crates/kernel/src/invariants.rs",
-    "crates/core/src/invariants.rs",
-    "crates/ffi/src/types.rs",
+    "substrate/abstraction/liminal/src/invariants.rs",
+    "substrate/abstraction/kernel/src/invariants.rs",
+    "substrate/abstraction/core/src/invariants.rs",
+    "substrate/interpretation/ffi/src/types.rs",
 ];
 
 /// Relative path to the public C-ABI types header.
@@ -646,17 +646,17 @@ pub fn check_c_header_constant_parity(repo_root: &Path) -> Vec<String> {
         rust_consts.get("LMNK_ABI_VERSION_PATCH"),
     ) {
         let expected_cstr = format!("c\"{maj}.{min}.{pat}\"");
-        match fs::read_to_string(repo_root.join("crates/ffi/src/lib.rs")) {
+        match fs::read_to_string(repo_root.join("substrate/interpretation/ffi/src/lib.rs")) {
             Ok(lib_src) => {
                 if !lib_src.contains(&expected_cstr) {
                     violations.push(format!(
-                        "C-header parity gate: `crates/ffi/src/lib.rs` missing `{expected_cstr}` \
-                         matching LMNK_ABI_VERSION_MAJOR/MINOR/PATCH"
+                        "C-header parity gate: `substrate/interpretation/ffi/src/lib.rs` missing \
+                         `{expected_cstr}` matching LMNK_ABI_VERSION_MAJOR/MINOR/PATCH"
                     ));
                 }
             }
             Err(e) => violations.push(format!(
-                "C-header parity gate: failed to read `crates/ffi/src/lib.rs`: {e}"
+                "C-header parity gate: failed to read `substrate/interpretation/ffi/src/lib.rs`: {e}"
             )),
         }
     }

@@ -99,7 +99,7 @@ pub fn render_verification_map_md(repo_root: &Path) -> String {
            subgraph ExternalTools[\"Complementary External Tools (CI Defense in Depth)\"]\n\
              Ext[\"cargo-deny, Miri, CMake/CTest, cargo-fuzz, lychee\"]\n\
            end\n\
-           System[\"System Runtime<br/>(crates/ + adapters/ + bridges/ — 0 xtask deps)\"]\n\
+           System[\"System Runtime<br/>(substrate/ + adapters/ + platform/ + apps/ — 0 xtask deps)\"]\n\
            Human --> EnvData\n\
            EnvData --> Gates\n\
            Scanner --> Gates\n\

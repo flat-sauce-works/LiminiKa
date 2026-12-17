@@ -4,7 +4,8 @@
 /**
  * @file lmnk_types.h
  * @brief LiminiKa v0.9.0 (`0x00000900`) minimal zero-alloc C-ABI types, constants, status codes,
- *        and zero-padding POD layouts matching `liminika-ffi` (`crates/ffi/src/types.rs`) 1:1.
+ *        and zero-padding POD layouts matching `liminika-ffi`
+ *        (`substrate/interpretation/ffi/src/types.rs`) 1:1.
  *
  * Portable Wire & Caller-Owned Storage Contract:
  * - Canonical byte order across the C-ABI and `LMNK` Container v3 surface is Little-Endian.

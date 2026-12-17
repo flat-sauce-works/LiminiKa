@@ -25,8 +25,8 @@ use crate::scanner::{
 const TOMBSTONE_SELF_OR_FROZEN_PREFIXES: &[&str] = &[
     "CITATION.cff",
     "docs/paper/",
-    "tests/fixtures/",
-    "docs/architecture/benchmarks.md",
+    "archive/fixtures/",
+    "archive/eval/benchmarks.md",
     EXCISION_MAP_REL_PATH,
     "xtask/src/envelope/excisions.rs",
     "xtask/src/gates/excisions.rs",
@@ -287,11 +287,12 @@ pub fn check_excision_tombstones(repo_root: &Path, tree: &RepoTree) -> Vec<Strin
         if is_tombstone_exempt(rel) {
             continue;
         }
-        let is_active_rs = (rel.starts_with("crates/")
+        let is_active_rs = (rel.starts_with("substrate/")
             || rel.starts_with("adapters/")
-            || rel.starts_with("bridges/")
+            || rel.starts_with("platform/")
+            || rel.starts_with("apps/")
             || rel.starts_with("xtask/")
-            || rel.starts_with("eval/")
+            || rel.starts_with("archive/eval/")
             || rel.starts_with("fuzz/"))
             && rel.ends_with(".rs");
         let is_c_surface = (rel.starts_with("ffi/include/")
@@ -492,7 +493,7 @@ mod tests {
 
         // Frozen benchmarks.md and EXCISION_MAP.md are exempt from Layer C.
         assert!(
-            scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "docs/architecture/benchmarks.md")
+            scan_doc_tombstones_in_lines(EXCISIONS, &doc_lines, "archive/eval/benchmarks.md")
                 .is_empty()
         );
         assert!(

@@ -15,7 +15,7 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ## 2. `LMNK` Container v3 (`0x0000_0900`) Binary Format
 
-Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
+Implemented in `substrate/abstraction/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
@@ -65,9 +65,9 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 
 ---
 
-## 3. Cryptographic Integrity (`crates/store/src/integrity.rs`)
+## 3. Cryptographic Integrity (`platform/fs/src/integrity.rs`)
 
-All cryptographic operations are isolated inside `crates/store` using 5 audited Ed2024 crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Weak algorithms (MD5, SHA-1) do not exist at the type level.
+All cryptographic operations are isolated inside `platform/fs` using 5 audited Ed2024 crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`). Weak algorithms (MD5, SHA-1) do not exist at the type level.
 
 - **Algorithm Selection (`HashAlgorithm`)**:
   - **Default**: `HashAlgorithm::Blake3` (`0xFF03` / `integrity.blake3`).
@@ -80,13 +80,13 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
   - `AllowUnsigned`: Accepts unsigned artifacts, but fails closed if any present digest or signature is malformed or tampered.
   - `RequireContentHash`: Requires a verified BLAKE3 or SHA-256 digest (`IntegrityTrustLevel::ContentHashVerified`).
   - `RequireSignature(VerifyingPublicKey)`: Requires both a verified content digest and a strict Ed25519 signature bound to the exact hash algorithm (`IntegrityTrustLevel::SignatureVerified`).
-- **Key Hygiene**: Secret 32-byte Ed25519 signing seeds are wrapped in `Zeroizing` buffers, never leave `crates/store` unzeroized, and are written via `SigningKeyPair::save_raw_file` with symlink/reparse rejection and atomic same-directory rename from a pre-restricted temporary file (Unix `0o600`; Windows owner-only `*<SID>:(F)` ACL via `whoami.exe` / `icacls.exe` and exclusive `share_mode(0)`).
+- **Key Hygiene**: Secret 32-byte Ed25519 signing seeds are wrapped in `Zeroizing` buffers, never leave `platform/fs` unzeroized, and are written via `SigningKeyPair::save_raw_file` with symlink/reparse rejection and atomic same-directory rename from a pre-restricted temporary file (Unix `0o600`; Windows owner-only `*<SID>:(F)` ACL via `whoami.exe` / `icacls.exe` and exclusive `share_mode(0)`).
 
 ---
 
 ## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
 
-Implemented in `crates/store/src/{zip_codec,package,fs_io}.rs` using pure Rust `std` (zero third-party archive dependencies):
+Implemented in `platform/fs/src/{zip_codec,package,fs_io}.rs` using pure Rust `std` (zero third-party archive dependencies):
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
 - **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
@@ -95,13 +95,13 @@ Implemented in `crates/store/src/{zip_codec,package,fs_io}.rs` using pure Rust `
   1. **Extension check**: Rejects any `.lmnkl` entry name (case-insensitive).
   2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
   3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `local_only` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
-- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyAtlas::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
+- **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyGraph::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
 
 ---
 
 ## 5. Local `.lmnkl` Dormant State & Two-Track Path Guard
 
-Implemented in `crates/store/src/{state_io,path_guard,fs_io}.rs`:
+Implemented in `platform/fs/src/{state_io,path_guard,fs_io}.rs`:
 
 - **`.lmnkl` v3 Codec & `LocalStateStore`**:
   - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 3`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
@@ -110,5 +110,5 @@ Implemented in `crates/store/src/{state_io,path_guard,fs_io}.rs`:
   - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) on load and applies unified RAM-hit / reload **absence decay** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::decay_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
   - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
-  - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).
-  - **Track B (`liminika-store::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`, verifying that `root` itself and every walked path segment are free of symlinks/reparse points) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).
+  - **Track A (`liminika-runtime::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).
+  - **Track B (`liminika-platform-fs::path_guard`, filesystem)**: Confines local I/O under a designated root directory (`validate_confined_relative_path`, verifying that `root` itself and every walked path segment are free of symlinks/reparse points) and rejects symlink escapes, Win32 device namespaces (`\\.\`), and non-disk verbatim namespaces (`\\?\GLOBALROOT\...`).

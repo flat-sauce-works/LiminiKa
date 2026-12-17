@@ -10,10 +10,11 @@ use liminika_core::{
     CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, SECTION_KIND_BOUND_BANK,
     SECTION_KIND_KERNEL_STATE, SECTION_KIND_PENDING_MAP, SECTION_KIND_TRACE_BANK, SectionInput,
 };
-use liminika_host::{LMNKL_SCHEMA_VERSION, SECTION_HOST_META, StateLoadExpectation, WallClockSec};
-use liminika_store::{
-    IntegrityPolicy, SigningKeyPair, VerifyingPublicKey, decode_lmnkl_for_space,
-    seal_container_sections,
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair};
+use liminika_runtime::{
+    HashAlgorithm, IntegrityPolicy, KeyProvider, LMNKL_SCHEMA_VERSION, SECTION_HOST_META,
+    StateLoadExpectation, VerifyingPublicKey, WallClockSec, decode_lmnkl_for_space_with_port,
+    seal_container_sections_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -58,12 +59,27 @@ fuzz_target!(|data: &[u8]| {
         space_binding_crc32: expected_binding_crc,
         is_local_only: false,
     };
-    let _ = decode_lmnkl_for_space(payload, expect_local, &IntegrityPolicy::AllowUnsigned);
-    let _ = decode_lmnkl_for_space(payload, expect_public, &IntegrityPolicy::RequireContentHash);
-    let _ = decode_lmnkl_for_space(
+    let crypto = AuditedCryptoProvider::new();
+    let _ = decode_lmnkl_for_space_with_port(
+        payload,
+        expect_local,
+        &IntegrityPolicy::AllowUnsigned,
+        &crypto,
+        &crypto,
+    );
+    let _ = decode_lmnkl_for_space_with_port(
+        payload,
+        expect_public,
+        &IntegrityPolicy::RequireContentHash,
+        &crypto,
+        &crypto,
+    );
+    let _ = decode_lmnkl_for_space_with_port(
         payload,
         expect_local,
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &crypto,
+        &crypto,
     );
 
     // 2. Structure-aware CRC32 + BLAKE3 + Ed25519 re-sealing path targeting all 5 inner `.lmnkl` v3
@@ -132,16 +148,18 @@ fuzz_target!(|data: &[u8]| {
         },
     ];
 
-    let signer = if (mode & 0x04) != 0 {
+    let signer: Option<&dyn KeyProvider> = if (mode & 0x04) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None
     };
-    if let Ok(sealed) = seal_container_sections(
+    if let Ok(sealed) = seal_container_sections_with_port(
+        HashAlgorithm::default(),
         CONTAINER_FLAG_SNAPSHOT | CONTAINER_FLAG_LOCAL,
         expected_crc,
         WallClockSec::ZERO,
         &sections,
+        &crypto,
         signer,
     ) {
         let policy = if signer.is_some() {
@@ -154,6 +172,6 @@ fuzz_target!(|data: &[u8]| {
         } else {
             expect_local
         };
-        let _ = decode_lmnkl_for_space(&sealed, expect, &policy);
+        let _ = decode_lmnkl_for_space_with_port(&sealed, expect, &policy, &crypto, &crypto);
     }
 });

@@ -8,9 +8,9 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    COMPANION_FORBIDDEN_EXACT_WORDS, NORMALIZED_FORBIDDEN_COMPOUNDS, NORMALIZED_FORBIDDEN_DOT_EXTS,
-    NORMALIZED_FORBIDDEN_WORDS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST, PUBLIC_DOC_FORBIDDEN_TOKENS,
-    PUBLIC_DOC_HYPE_WORDS,
+    COMPANION_FORBIDDEN_EXACT_WORDS, EXCISION_MAP_REL_PATH, NORMALIZED_FORBIDDEN_COMPOUNDS,
+    NORMALIZED_FORBIDDEN_DOT_EXTS, NORMALIZED_FORBIDDEN_WORDS, PUBLIC_DOC_EXCLAMATION_ALLOWLIST,
+    PUBLIC_DOC_FORBIDDEN_TOKENS, PUBLIC_DOC_HYPE_WORDS,
 };
 use crate::scanner::{RepoTree, contains_ascii_word_or_token, scan_two_stage_forbidden_line};
 
@@ -161,7 +161,10 @@ pub fn scan_public_doc_prose(raw_md: &str, rel_path: &str) -> Vec<String> {
 pub fn check_public_docs_terminology_and_tone(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
     let mut violations = Vec::new();
     for file in &tree.files {
-        if file.rel.starts_with("docs/paper/") {
+        if file.rel.starts_with("docs/paper/")
+            || file.rel.starts_with("archive/")
+            || file.rel == EXCISION_MAP_REL_PATH
+        {
             continue;
         }
         if !file.rel.ends_with(".md") && !file.rel.ends_with(".MD") {

@@ -1,0 +1,35 @@
+# name: apps/liminika/llama/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-llama"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Official LiminiKa loopback HTTP/1.1 + SSE + StreamArbiter Llama sidecar client over platform/{net,process}"
+
+[lib]
+name = "liminika_llama"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-core = { version = "0.9.0", path = "../../../substrate/abstraction/core" }
+liminika-kernel = { version = "0.9.0", path = "../../../substrate/abstraction/kernel" }
+liminika-liminal = { version = "0.9.0", path = "../../../substrate/abstraction/liminal" }
+liminika-llm = { version = "0.9.0", path = "../../../adapters/llm", default-features = false }
+liminika-platform-net = { version = "0.9.0", path = "../../../platform/net" }
+liminika-platform-process = { version = "0.9.0", path = "../../../platform/process" }
+liminika-projection = { version = "0.9.0", path = "../../../adapters/projection" }
+liminika-runtime = { version = "0.9.0", path = "../../../substrate/interpretation/runtime" }
+
+[package.metadata.liminika]
+role = "app_shell"
+envelope_profile = "app_shell"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

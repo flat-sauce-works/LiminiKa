@@ -294,10 +294,11 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
             if rel.contains("/tests/") || rel.contains("/benches/") || rel.starts_with("fuzz/") {
                 test_corpus.push_str(&strip_comments_and_literals_preserve_tests(&raw));
                 test_corpus.push('\n');
-            } else if rel.starts_with("crates/")
+            } else if rel.starts_with("substrate/")
                 || rel.starts_with("adapters/")
-                || rel.starts_with("bridges/")
-                || rel.starts_with("eval/candle_eval/src/")
+                || rel.starts_with("platform/")
+                || rel.starts_with("apps/")
+                || rel.starts_with("archive/eval/candle_eval/src/")
             {
                 if let Some(&cdir) = lib_crate_dirs
                     .iter()
@@ -428,7 +429,7 @@ pub fn run_dead_audit(repo_root: &Path, with_rustc: bool) -> Result<String, Stri
             .collect();
 
         for sub in SUB_MANIFESTS {
-            if sub.kind != SubManifestKind::IsolatedWorkspace || !sub.dir.starts_with("bridges/") {
+            if sub.kind != SubManifestKind::IsolatedWorkspace || sub.decoupled_eval {
                 continue;
             }
             let target_dir = format!("target/dead-audit-{}", sub.dir.replace('/', "-"));

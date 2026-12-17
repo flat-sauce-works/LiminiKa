@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Top-level architectural invariant ledger (`INVARIANT_OBLIGATIONS`) driving `xtask` anchor
-//! verification and `docs/architecture/VERIFICATION_MAP.md` generation.
+//! verification and `docs/maps/VERIFICATION_MAP.md` generation.
 //!
 //! Tracks the 23 load-bearing system invariants (not every individual unit test), pairing each
 //! obligation with a one-line `failure_symptom` for rapid fault triage, typed verification anchors,
@@ -225,9 +225,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
     InvariantObligation {
         id: "INV-03",
         slug: "frozen-archives",
-        title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, tests/fixtures/)",
+        title: "Frozen Archive Immutability (CITATION.cff, docs/paper/, archive/fixtures/, benchmarks.md)",
         scope: "Repository",
-        failure_symptom: "Any byte changes inside CITATION.cff, docs/paper/, or tests/fixtures/.",
+        failure_symptom: concat!(
+            "Any byte changes inside CITATION.cff, docs/paper/, archive/fixtures/, or ",
+            "archive/eval/benchmarks.md."
+        ),
         cadence: ExecutionCadence::EveryCi,
         coverage: CoverageMatrix {
             unit_integ: CoverageState::Covered,
@@ -310,7 +313,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         title: "11/12 `#![forbid(unsafe_code)]` & Audited FFI Pointer Provenance",
         scope: "Workspace + FFI",
         failure_symptom: concat!(
-            "Unapproved unsafe block appears outside crates/ffi or FFI exhibits UB/aliasing ",
+            "Unapproved unsafe block appears outside substrate/interpretation/ffi or FFI exhibits UB/aliasing ",
             "under Miri."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -337,7 +340,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
+                file: "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs",
                 fn_name: "uninit_outputs_and_overlapping_pointers_are_sound_under_miri",
                 allow_ignored: false,
             },
@@ -364,27 +367,27 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/liminal/src/pulse.rs",
+                file: "substrate/abstraction/liminal/src/pulse.rs",
                 fn_name: "boundary_pulse_layout_has_zero_implicit_padding_and_tail_reserve",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/kernel/tests/zero_alloc.rs",
+                file: "substrate/abstraction/kernel/tests/zero_alloc.rs",
                 fn_name: "scenario_d_step_kernel_performs_strictly_zero_heap_allocations",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/core/tests/zero_alloc_and_bench.rs",
+                file: "substrate/abstraction/core/tests/zero_alloc_and_bench.rs",
                 fn_name: "test4_lv1_to_lv2_pipeline_and_three_state_banks_perform_zero_heap_allocations",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/ffi/tests/zero_alloc.rs",
+                file: "substrate/interpretation/ffi/tests/zero_alloc.rs",
                 fn_name: "all_13_c_abi_exports_allocate_zero_bytes_on_happy_and_error_paths",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/resource_budget_checks.rs",
+                file: "substrate/interpretation/runtime/tests/resource_budget_checks.rs",
                 fn_name: "pod_wire_and_telemetry_size_budgets",
                 allow_ignored: false,
             },
@@ -414,12 +417,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 file: "xtask/src/gates/purity.rs",
             },
             VerificationAnchor::RustTest {
-                file: "crates/liminal/src/axiom.rs",
+                file: "substrate/abstraction/liminal/src/axiom.rs",
                 fn_name: "lacuna_fold_lossless_satisfies_bounded_join_semilattice_laws",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/liminal/src/axiom.rs",
+                file: "substrate/abstraction/liminal/src/axiom.rs",
                 fn_name: "contact_proof_gating_and_downward_relaxation_preserve_invariants",
                 allow_ignored: false,
             },
@@ -445,22 +448,22 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/kernel/tests/non_llm_domains.rs",
+                file: "substrate/abstraction/kernel/tests/non_llm_domains.rs",
                 fn_name: "scenario_a_system_control_secret_isolation_and_egress_guard",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/kernel/tests/kernel_taint_diff.rs",
+                file: "substrate/abstraction/kernel/tests/kernel_taint_diff.rs",
                 fn_name: "inv08_kernel_taint_independent_reference_differential_sweep",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_taint_confinement_check",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/ffi/tests/ffi_error_matrix.rs",
+                file: "substrate/interpretation/ffi/tests/ffi_error_matrix.rs",
                 fn_name: "category7_egress_blocked_clearance_counts_stay_zero_in_ffi_decision",
                 allow_ignored: false,
             },
@@ -499,22 +502,22 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/side_channel_non_interference.rs",
+                file: "substrate/interpretation/runtime/tests/side_channel_non_interference.rs",
                 fn_name: "static_secret_and_local_only_space_must_not_leak_to_portable_topology_view",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/side_channel_non_interference.rs",
+                file: "substrate/interpretation/runtime/tests/side_channel_non_interference.rs",
                 fn_name: "public_whole_view_blocks_secret_space_inspection_and_shares_physical_axis_headroom",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_non_interference_check",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_non_interference_positive_control_canary",
                 allow_ignored: false,
             },
@@ -529,7 +532,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/side_channel_non_interference.rs",
+                file: "substrate/interpretation/runtime/tests/side_channel_non_interference.rs",
                 fn_name: "public_path_zero_touch_deterministic_iteration_invariance_0_vs_256_local_only",
                 allow_ignored: false,
             },
@@ -569,27 +572,27 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
                 fn_name: "flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_parity_verifier",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_fault_injection_lru_metamorphic_cold_restart_and_hit_count_guard",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/spec_and_package.rs",
+                file: "apps/liminika/cli/tests/spec_and_package.rs",
                 fn_name: "real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact",
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {
-                file: "eval/candle_eval/src/bin/full_stack_e2e.rs",
+                file: "archive/eval/candle_eval/src/bin/full_stack_e2e.rs",
                 proof_label: "Proof 1 Paged vs Unpaged 0.000000 parity",
             },
         ],
@@ -614,17 +617,17 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
                 fn_name: "partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/host_integration.rs",
                 fn_name: "pager_slot_hook_failure_rolls_back_cold_miss_and_preserves_dirty_cache_hit",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_rollback_invariant_check",
                 allow_ignored: false,
             },
@@ -650,17 +653,17 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
                 fn_name: "two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/domain_runtime_integration.rs",
+                file: "substrate/interpretation/runtime/tests/domain_runtime_integration.rs",
                 fn_name: "domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/host_integration.rs",
                 fn_name: "test6_time_axis_boundary_conditions_rollback_huge_sleep_and_disabled",
                 allow_ignored: false,
             },
@@ -686,12 +689,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/src/broker.rs",
+                file: "substrate/interpretation/runtime/src/broker.rs",
                 fn_name: "unfocused_must_suspend_takes_priority_over_focused_elastic_eviction",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_broker_protection_check",
                 allow_ignored: false,
             },
@@ -727,12 +730,12 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/spec_and_package.rs",
+                file: "apps/liminika/cli/tests/spec_and_package.rs",
                 fn_name: "test_lmnkp_detach_local_preserves_public_base_crc32_and_seals_immutable_resources",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/spec_and_package.rs",
+                file: "apps/liminika/cli/tests/spec_and_package.rs",
                 fn_name: "lmnk_metamorphic_canonical_and_local_order_invariance",
                 allow_ignored: false,
             },
@@ -764,27 +767,27 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/store_integration.rs",
                 fn_name: "local_state_store_cleans_stale_tmp_and_preserves_target_on_rename_error",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/store_integration.rs",
                 fn_name: "corrupt_quarantine_refuses_symlink_reparse_or_directory_destination",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/core/tests/container_fault_injection.rs",
+                file: "substrate/abstraction/core/tests/container_fault_injection.rs",
                 fn_name: "lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/fault_injection_store.rs",
+                file: "apps/liminika/cli/tests/fault_injection_store.rs",
                 fn_name: "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/store_integration.rs",
+                file: "apps/liminika/cli/tests/store_integration.rs",
                 fn_name: "confidential_lmnkl_downgrade_barrier_integration_roundtrip",
                 allow_ignored: false,
             },
@@ -816,32 +819,32 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/spec_and_package.rs",
+                file: "apps/liminika/cli/tests/spec_and_package.rs",
                 fn_name: "test_lmnkp_three_stage_hard_reject_and_path_guard",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/fault_injection_store.rs",
+                file: "apps/liminika/cli/tests/fault_injection_store.rs",
                 fn_name: "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/cli/tests/cli_e2e.rs",
+                file: "apps/liminika/cli/tests/cli_e2e.rs",
                 fn_name: "cli_check_inspect_pack_verify_across_all_example_blueprints",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/cli/tests/simulate_and_init.rs",
+                file: "apps/liminika/cli/tests/simulate_and_init.rs",
                 fn_name: "cli_init_pack_and_verify_simulate_e2e_text_and_json",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/cli/tests/simulate_and_init.rs",
+                file: "apps/liminika/cli/tests/simulate_and_init.rs",
                 fn_name: "cli_verify_simulate_ddmin_shrinks_real_unfold_fault_to_minimal_counterexample",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/cli/tests/simulate_and_init.rs",
+                file: "apps/liminika/cli/tests/simulate_and_init.rs",
                 fn_name: "lmnkp_public_seal_rejects_host_path_fragment_and_passes_clean_package",
                 allow_ignored: false,
             },
@@ -882,7 +885,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/ffi/tests/ffi_parity_and_adversarial.rs",
+                file: "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs",
                 fn_name: "kernel_exports_match_rust_bit_exact_and_reject_adversarial_inputs",
                 allow_ignored: false,
             },
@@ -896,7 +899,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/ffi/tests/ffi_abi_diff.rs",
+                file: "substrate/interpretation/ffi/tests/ffi_abi_diff.rs",
                 fn_name: "inv17_ffi_c_abi_13_export_differential_and_adversarial_sweep",
                 allow_ignored: false,
             },
@@ -984,7 +987,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/host_integration.rs",
+                file: "substrate/interpretation/runtime/tests/host_integration.rs",
                 fn_name: "test1_4096_space_on_demand_paging_budget_and_trust_boundary",
                 allow_ignored: false,
             },
@@ -994,8 +997,8 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/resource_budget_checks.rs",
-                fn_name: "scale_4096_spaces_atlas_and_observer_index_ram_budgets",
+                file: "substrate/interpretation/runtime/tests/resource_budget_checks.rs",
+                fn_name: "scale_4096_spaces_graph_and_observer_index_ram_budgets",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
@@ -1004,7 +1007,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::LocalHardwareE2E {
-                file: "eval/candle_eval/src/bin/full_stack_e2e.rs",
+                file: "archive/eval/candle_eval/src/bin/full_stack_e2e.rs",
                 proof_label: "Proof 2 flat +0 MiB GPU memory delta and 3.94x RAM dedup",
             },
         ],
@@ -1084,7 +1087,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_shrinker_positive_control_reduces_synthetic_failure",
                 allow_ignored: false,
             },
@@ -1134,22 +1137,22 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/src/endpoint.rs",
+                file: "platform/net/src/endpoint.rs",
                 fn_name: "accepts_strict_numeric_loopback_and_rejects_dns_lan_public_and_port_zero",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                file: "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
                 fn_name: "secret_canary_zero_leak_across_wire_errors_eventsink_and_kv_taint_latch",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                file: "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
                 fn_name: "vectors_3_4_5_6_7_slot_pinning_openai_permanent_taint_error_hygiene_and_cross_turn_isolation",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/e2e_secret_confinement_redteam.rs",
+                file: "apps/liminika/llama/tests/e2e_secret_confinement_redteam.rs",
                 fn_name: "vector9_full_stack_twin_world_canary_torture_zero_bit_non_interference",
                 allow_ignored: false,
             },
@@ -1191,22 +1194,22 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/fault_injection_and_confinement.rs",
+                file: "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
                 fn_name: "ten_fault_injection_scenarios_and_hit_count_guards_fail_closed",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/stream_arbiter_pipeline.rs",
+                file: "apps/liminika/llama/tests/stream_arbiter_pipeline.rs",
                 fn_name: "three_stage_stream_arbiter_elevates_buried_guards_over_43_competing_facts",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/stream_arbiter_pipeline.rs",
+                file: "apps/liminika/llama/tests/stream_arbiter_pipeline.rs",
                 fn_name: "core_non_bypass_control_proves_validated_topology_and_bound_drive_arbiter_action",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "bridges/llama/tests/loopback_socket.rs",
+                file: "apps/liminika/llama/tests/loopback_socket.rs",
                 fn_name: "real_loopback_socket_enforces_connection_close_utf8_redirect_erase_abort_and_deadline",
                 allow_ignored: false,
             },
@@ -1225,7 +1228,7 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         scope: "Lv.3 Host + Store",
         failure_symptom: concat!(
             "Unpromoted EphemeralOverlay leaks into PublicOnly DomainWholeView / public_macro_epoch / ",
-            "TopologyAtlas hashes / .lmnkp, stale generational OverlayHandle aliases a reused slot, ",
+            "TopologyGraph hashes / .lmnkp, stale generational OverlayHandle aliases a reused slot, ",
             "delete_state leaves residue, or promotion bypasses Clearance<Commit>."
         ),
         cadence: ExecutionCadence::EveryCi,
@@ -1239,32 +1242,32 @@ pub const INVARIANT_OBLIGATIONS: &[InvariantObligation] = &[
         },
         anchors: &[
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/ephemeral_overlay.rs",
+                file: "substrate/interpretation/runtime/tests/ephemeral_overlay.rs",
                 fn_name: "deviation_window_survives_100_nominal_heartbeats_and_isolates_confined_turns",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/ephemeral_overlay.rs",
+                file: "substrate/interpretation/runtime/tests/ephemeral_overlay.rs",
                 fn_name: "boundary_strain_two_plane_saturation_decay_and_zero_nominal_drift",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/ephemeral_overlay.rs",
+                file: "substrate/interpretation/runtime/tests/ephemeral_overlay.rs",
                 fn_name: "ephemeral_overlay_lifecycle_non_interference_delete_state_and_commit_promotion",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/ephemeral_overlay.rs",
+                file: "substrate/interpretation/runtime/tests/ephemeral_overlay.rs",
                 fn_name: "ephemeral_overlay_paged_vs_unpaged_deterministic_parity",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/host/tests/whole_view_dst.rs",
+                file: "substrate/interpretation/runtime/tests/whole_view_dst.rs",
                 fn_name: "dst_non_interference_check",
                 allow_ignored: false,
             },
             VerificationAnchor::RustTest {
-                file: "crates/store/tests/overlay_package_isolation.rs",
+                file: "apps/liminika/cli/tests/overlay_package_isolation.rs",
                 fn_name: "unpromoted_ephemeral_overlay_writes_zero_bytes_into_lmnkp_package",
                 allow_ignored: false,
             },

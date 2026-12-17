@@ -11,8 +11,8 @@ use std::process::Command;
 
 use crate::envelope::{
     ARCHITECTURE_MAP_REL_PATH, AbstractionDomain, BoundaryRole,
-    LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy,
-    WIRE_SSOT_REL_PATH, WORKSPACE_CRATES, WorkspaceTier,
+    LEGACY_R3_RANK_INVERSION_EXCEPTIONS, UnsafePolicy, WIRE_SSOT_REL_PATH, WORKSPACE_CRATES,
+    WorkspaceTier,
 };
 use crate::scanner::{
     extract_non_test_code, is_test_path, parse_manifest_deps, read_abi_version_hex,
@@ -244,7 +244,7 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         .collect();
 
     let mut out = String::from("flowchart TD\n");
-    out.push_str("  subgraph CoreRuntime[\"crates/ (Core Runtime — 100% Domain-Agnostic)\"]\n");
+    out.push_str("  subgraph Substrate[\"substrate/ (Pure Domain-Agnostic Substrate)\"]\n");
     for s in summaries
         .iter()
         .filter(|s| s.tier == WorkspaceTier::CoreRuntime)
@@ -252,7 +252,7 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         out.push_str(&format!("    {}\n", format_mermaid_node(s)));
     }
     out.push_str("  end\n");
-    out.push_str("  subgraph Adapters[\"adapters/ (Official Minimal Adapters)\"]\n");
+    out.push_str("  subgraph Adapters[\"adapters/ (Pure Domain-Translation Adapters)\"]\n");
     for s in summaries
         .iter()
         .filter(|s| s.tier == WorkspaceTier::Adapter)
@@ -260,13 +260,24 @@ fn render_mermaid_from_summaries(summaries: &[CrateSummary]) -> String {
         out.push_str(&format!("    {}\n", format_mermaid_node(s)));
     }
     out.push_str("  end\n");
-    let bridges: Vec<&CrateSummary> = summaries
+    let platforms: Vec<&CrateSummary> = summaries
         .iter()
-        .filter(|s| s.tier == WorkspaceTier::RuntimeBridge)
+        .filter(|s| s.tier == WorkspaceTier::Platform)
         .collect();
-    if !bridges.is_empty() {
-        out.push_str("  subgraph Bridges[\"bridges/ (Environment-Dependent Runtime Bridges)\"]\n");
-        for s in bridges {
+    if !platforms.is_empty() {
+        out.push_str("  subgraph Platform[\"platform/ (Frozen Single-Capability Realization)\"]\n");
+        for s in platforms {
+            out.push_str(&format!("    {}\n", format_mermaid_node(s)));
+        }
+        out.push_str("  end\n");
+    }
+    let apps: Vec<&CrateSummary> = summaries
+        .iter()
+        .filter(|s| s.tier == WorkspaceTier::App)
+        .collect();
+    if !apps.is_empty() {
+        out.push_str("  subgraph Apps[\"apps/liminika/ (Official Application Shells)\"]\n");
+        for s in apps {
             out.push_str(&format!("    {}\n", format_mermaid_node(s)));
         }
         out.push_str("  end\n");
@@ -361,13 +372,12 @@ pub fn render_architecture_map_md(repo_root: &Path) -> String {
          reference `Rank 0` crates (legacy ratchet: `",
     );
     out.push_str(&format!(
-        "{}` files in `crates/store`).\n\
+        "0` exceptions across the workspace).\n\
          - **Law R3** (Monotonic Rank Direction): `Rank(u) >= Rank(v)` across `System` crates \
-         (legacy ratchet: `{}` edge).\n\n\
+         (legacy ratchet: `{}` edges).\n\n\
          | Crate | Rank | Domain | Thin-Shell | `unsafe` | `std::net` | `std::fs` \
          | `std::time` (clock) | `std::process` |\n\
          | :--- | :---: | :--- | ---: | :--- | ---: | ---: | ---: | ---: |\n",
-        LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.len(),
         LEGACY_R3_RANK_INVERSION_EXCEPTIONS.len()
     ));
     for s in &summaries {

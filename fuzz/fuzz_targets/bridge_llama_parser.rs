@@ -7,12 +7,12 @@
 use std::io::Cursor;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_bridge_llama::http::write_http_post_request;
-use liminika_bridge_llama::json_stream::TokenEvent;
-use liminika_bridge_llama::stream_arbiter::{
+use liminika_llama::http::write_http_post_request;
+use liminika_llama::json_stream::TokenEvent;
+use liminika_llama::stream_arbiter::{
     ArbiterConfig, UpwardInterpreter, compute_entropy_and_margin,
 };
-use liminika_bridge_llama::{
+use liminika_llama::{
     InferenceDialect, LoopbackEndpoint, StreamControl, parse_sse_json_event, stream_http_sse,
 };
 

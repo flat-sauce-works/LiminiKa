@@ -2,12 +2,12 @@
 
 ## 1. Overview & Binary Contract
 
-`liminika-ffi` (`crates/ffi`, built as `cdylib` + `staticlib` + `rlib`) exposes a minimal, zero-allocation, zero-external-dependency C11/C++20 ABI strictly over the pure LiminiKa kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
+`liminika-ffi` (`substrate/interpretation/ffi`, built as `cdylib` + `staticlib` + `rlib`) exposes a minimal, zero-allocation, zero-external-dependency C11/C++20 ABI strictly over the pure LiminiKa kernel stack (`liminika-liminal` -> `liminika-kernel` -> `liminika-core`).
 
 Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/include/liminika/):
 
 - [`lmnk_config.h`](../../ffi/include/liminika/lmnk_config.h): Portability, alignment (`LMNK_ALIGN_PREFIX` / `LMNK_ALIGN_SUFFIX` / `LMNK_ALIGN_MEMBER` / `LMNK_ALIGNOF`), visibility (`LMNK_API` / `LMNK_CALL`), `LMNK_NODISCARD`, `LMNK_RESTRICT`, `LMNK_NOEXCEPT`, and `LMNK_STATIC_ASSERT`.
-- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes, structural capacities, flags, 37 zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `crates/ffi/src/types.rs` 1:1.
+- [`lmnk_types.h`](../../ffi/include/liminika/lmnk_types.h): Version and capability constants, 14 status codes, structural capacities, flags, 37 zero-padding `#[repr(C)]` POD layouts, and compile-time `sizeof`/`alignof` assertions matching `substrate/interpretation/ffi/src/types.rs` 1:1.
 - [`lmnk_abi.h`](../../ffi/include/liminika/lmnk_abi.h): Exactly **13** exported `lmnk_*` C-ABI functions.
 
 ### 1.1 ABI Invariants
@@ -16,9 +16,9 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
   - `LMNK_ABI_VERSION_MAJOR = 0`, `LMNK_ABI_VERSION_MINOR = 9`, `LMNK_ABI_VERSION_PATCH = 0`.
   - `LMNK_ABI_VERSION_HEX = 0x0000_0900`, `LMNK_ABI_COMPAT_MASK = 0xFFFF_0000` (major-level bitmask), `LMNK_ABI_VERSION_STRING = "0.9.0"`.
   - SemVer handshake helper `LMNK_ABI_IS_COMPATIBLE(runtime_ver, compiled_ver)` enforces exact minor equality while `major == 0`, and same-major with `runtime_minor >= compiled_minor` for `major >= 1`.
-- **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, state banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs operated directly in place (`0` full-bank copies on state-bank calls). There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `crates/ffi/tests/zero_alloc.rs`.
+- **Zero Heap Allocation & Zero Opaque Handles**: All kernel state, state banks, observations, pulses, and buffers are caller-owned fixed-capacity PODs operated directly in place (`0` full-bank copies on state-bank calls). There are no `create`/`destroy` handle functions, eliminating cross-boundary ownership leaks and double-frees by construction. Verified at `0 calls / 0 B` by `substrate/interpretation/ffi/tests/zero_alloc.rs`.
 - **Zero `void*` & Zero Floating-Point**: Every pointer parameter is strongly typed (`const uint8_t*`, `uint8_t*`, or concrete POD struct pointers), and zero `f32`/`f64` values cross the ABI.
-- **Strict `reserved == 0`, Zero-UB POD Validation & Error Atomicity**: Every C-readable struct uses fixed-width integer primitives only with zero implicit padding. All pointer inputs route through `crates/ffi/src/ffi_ptr.rs` (capped at `19` audited `unsafe` blocks under `EA-03`) and check `is_null()`, Strict Provenance `ptr.is_aligned()`, byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs (including nested specs and shapes), Q15/Q7 numeric ranges, and execute inside root `ffi_guard`/`std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). Every error return — including `LMNK_ERR_NOT_FOUND` — preserves caller output/inout buffers byte-for-byte unchanged (except documented size-query `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
+- **Strict `reserved == 0`, Zero-UB POD Validation & Error Atomicity**: Every C-readable struct uses fixed-width integer primitives only with zero implicit padding. All pointer inputs route through `substrate/interpretation/ffi/src/ffi_ptr.rs` (capped at `19` audited `unsafe` blocks under `EA-03`) and check `is_null()`, Strict Provenance `ptr.is_aligned()`, byte-range disjointness, leading `uint32_t struct_size`, strict `reserved == 0` across all input PODs (including nested specs and shapes), Q15/Q7 numeric ranges, and execute inside root `ffi_guard`/`std::panic::catch_unwind` (converting any panic into `LMNK_ERR_PANIC_CAUGHT`). Every error return — including `LMNK_ERR_NOT_FOUND` — preserves caller output/inout buffers byte-for-byte unchanged (except documented size-query `*out_written` on `LMNK_ERR_BUFFER_TOO_SMALL`). All 4 low-level crates (`liminal`, `kernel`, `core`, `ffi`) pass Strict Provenance Miri with `UB = 0`.
 - **Mandatory Result Checking**: Every export carries `LMNK_NODISCARD`. Canonical byte order is Little-Endian.
 
 ### 1.2 Capability Flags (`lmnk_abi_info_t.capability_flags`)
@@ -37,7 +37,7 @@ Three self-contained headers live under [`ffi/include/liminika/`](../../ffi/incl
 
 ## 2. Exported Function Surface (13 Functions)
 
-Rust exports (`crates/ffi/src/{lib,kernel,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
+Rust exports (`substrate/interpretation/ffi/src/{lib,kernel,state_banks,container}.rs`) and C declarations (`ffi/include/liminika/lmnk_abi.h`) are verified together alongside C11/C++20 tests.
 
 ### 2.1 Version Handshake & Diagnostics (4 Functions)
 
@@ -76,7 +76,7 @@ Rust exports (`crates/ffi/src/{lib,kernel,state_banks,container}.rs`) and C decl
 
 ## 3. Verified Zero-Padding POD Layouts (37 Structs)
 
-All sizes, alignments, and field offsets below are enforced at compile time on both sides (`LMNK_STATIC_ASSERT` in `lmnk_types.h`, 100% `offsetof` checks in `ffi/tests/test_c_abi_smoke.cpp`, and `const _` assertions in `crates/ffi/src/types.rs`):
+All sizes, alignments, and field offsets below are enforced at compile time on both sides (`LMNK_STATIC_ASSERT` in `lmnk_types.h`, 100% `offsetof` checks in `ffi/tests/test_c_abi_smoke.cpp`, and `const _` assertions in `substrate/interpretation/ffi/src/types.rs`):
 
 | C Type (`lmnk_types.h`) | Rust Counterpart | Size (B) | Align (B) | Leading `struct_size` |
 | :--- | :--- | ---: | ---: | :---: |

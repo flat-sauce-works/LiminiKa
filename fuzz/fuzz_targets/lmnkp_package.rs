@@ -7,11 +7,11 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use liminika_core::{CONTAINER_FLAG_IMMUTABLE, CONTAINER_FLAG_PORTABLE_PACKAGE, SectionInput};
-use liminika_host::{WallClockSec, validate_archive_relative_path};
-use liminika_store::{
+use liminika_platform_crypto::{AuditedCryptoProvider, SigningKeyPair, compute_digest_bytes};
+use liminika_runtime::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageBuilder, SECTION_KIND_IMMUTABLE_ASSET,
-    SigningKeyPair, VerifyingPublicKey, compute_digest_bytes, digest_to_hex, pack_lmnk_to_lmnkp,
-    seal_container_sections_with_hash, verify_lmnkp,
+    VerifyingPublicKey, WallClockSec, digest_to_hex, pack_lmnk_bytes_to_lmnkp_with_port,
+    seal_container_sections_with_port, validate_archive_relative_path, verify_lmnkp_with_port,
 };
 
 static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
@@ -23,12 +23,25 @@ const MINIMAL_PORTABLE_SPEC: &str =
     "space root {\n    port p0 {\n        role = anchor\n    }\n}\n";
 
 fuzz_target!(|data: &[u8]| {
+    let crypto = AuditedCryptoProvider::new();
     // 1. Raw archive and path-sanitizer paths.
-    let _ = verify_lmnkp(data.to_vec(), &IntegrityPolicy::AllowUnsigned);
-    let _ = verify_lmnkp(data.to_vec(), &IntegrityPolicy::RequireContentHash);
-    let _ = verify_lmnkp(
+    let _ = verify_lmnkp_with_port(
+        data.to_vec(),
+        &IntegrityPolicy::AllowUnsigned,
+        &crypto,
+        &crypto,
+    );
+    let _ = verify_lmnkp_with_port(
+        data.to_vec(),
+        &IntegrityPolicy::RequireContentHash,
+        &crypto,
+        &crypto,
+    );
+    let _ = verify_lmnkp_with_port(
         data.to_vec(),
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        &crypto,
+        &crypto,
     );
     if let Ok(path) = core::str::from_utf8(data) {
         let _ = validate_archive_relative_path(path);
@@ -40,10 +53,20 @@ fuzz_target!(|data: &[u8]| {
             HashAlgorithm::Blake3
         };
         let detach_local = data.first().is_some_and(|b| (b & 0x02) != 0);
-        if let Ok(pkg) =
-            pack_lmnk_to_lmnkp(path, None, detach_local, algo, Some(&*TEST_SIGNING_KEY))
-        {
-            let _ = verify_lmnkp(pkg, &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY));
+        if let Ok(pkg) = pack_lmnk_bytes_to_lmnkp_with_port(
+            path,
+            &[],
+            detach_local,
+            algo,
+            &crypto,
+            Some(&*TEST_SIGNING_KEY),
+        ) {
+            let _ = verify_lmnkp_with_port(
+                pkg,
+                &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+                &crypto,
+                &crypto,
+            );
         }
     }
 
@@ -61,7 +84,7 @@ fuzz_target!(|data: &[u8]| {
     } else {
         HashAlgorithm::Blake3
     };
-    let signer = if (mode & 0x02) != 0 {
+    let signer: Option<&dyn liminika_runtime::KeyProvider> = if (mode & 0x02) != 0 {
         Some(&*TEST_SIGNING_KEY)
     } else {
         None
@@ -102,24 +125,37 @@ fuzz_target!(|data: &[u8]| {
             flags: 0,
             payload: body,
         };
-        if let Ok(res_container) = seal_container_sections_with_hash(
+        if let Ok(res_container) = seal_container_sections_with_port(
             algo,
             CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
             0,
             WallClockSec::ZERO,
             &[sec],
+            &crypto,
             signer,
         ) {
             let _ = builder.add_immutable_resource_container("fuzz_res", res_container);
         }
     }
 
-    if let Ok(sealed) = builder.build_sealed(algo, signer) {
-        let _ = verify_lmnkp(sealed.clone(), &IntegrityPolicy::AllowUnsigned);
-        let _ = verify_lmnkp(sealed.clone(), &IntegrityPolicy::RequireContentHash);
-        let _ = verify_lmnkp(
+    if let Ok(sealed) = builder.build_sealed_with_port(algo, &crypto, signer) {
+        let _ = verify_lmnkp_with_port(
+            sealed.clone(),
+            &IntegrityPolicy::AllowUnsigned,
+            &crypto,
+            &crypto,
+        );
+        let _ = verify_lmnkp_with_port(
+            sealed.clone(),
+            &IntegrityPolicy::RequireContentHash,
+            &crypto,
+            &crypto,
+        );
+        let _ = verify_lmnkp_with_port(
             sealed.clone(),
             &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+            &crypto,
+            &crypto,
         );
 
         // Single-byte deterministic mutation tests LFH/CD mismatch, CRC32, and digest fail-closed.
@@ -127,7 +163,8 @@ fuzz_target!(|data: &[u8]| {
             let mut mutated = sealed;
             let idx = usize::from(body[0]) % mutated.len();
             mutated[idx] ^= 0x01;
-            let _ = verify_lmnkp(mutated, &IntegrityPolicy::AllowUnsigned);
+            let _ =
+                verify_lmnkp_with_port(mutated, &IntegrityPolicy::AllowUnsigned, &crypto, &crypto);
         }
     }
 });

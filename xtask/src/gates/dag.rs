@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::envelope::{
-    AbstractionDomain, BoundaryRole, CrateSpec, LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS,
-    LEGACY_R3_RANK_INVERSION_EXCEPTIONS, RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
+    AbstractionDomain, BoundaryRole, CrateSpec, LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+    RuntimeFeatureIsolation, WORKSPACE_CRATES, WorkspaceTier,
 };
 #[cfg(test)]
 use crate::scanner::strip_comments_and_literals_preserve_tests;
@@ -954,10 +954,12 @@ pub fn check_single_crate_default_deny_capabilities(
     }
     let mut violations = Vec::new();
 
-    // Enforce thin-shell discipline: non-legacy Realization bridges cap thin_shell at <= 2 files.
-    if spec.tier == WorkspaceTier::RuntimeBridge && spec.thin_shell_src_files.len() > 2 {
+    // Enforce thin-shell discipline: Platform & App crates cap thin_shell at <= 2 files.
+    if matches!(spec.tier, WorkspaceTier::Platform | WorkspaceTier::App)
+        && spec.thin_shell_src_files.len() > 2
+    {
         violations.push(format!(
-            "Default-Deny thin-shell gate ({}): RuntimeBridge thin_shell_src_files ({}) exceeds \
+            "Default-Deny thin-shell gate ({}): Realization thin_shell_src_files ({}) exceeds \
              the 2-file fractal cutting ceiling",
             spec.dir,
             spec.thin_shell_src_files.len()
@@ -1166,12 +1168,11 @@ pub fn check_single_crate_relative_topology(
     let mut violations =
         validate_relative_topology_edges(&nodes, &edges, LEGACY_R3_RANK_INVERSION_EXCEPTIONS);
 
-    // Law R2: Rank 2 thin-shell files must not cut directly into Rank 0 abstraction crates.
+    // Law R2: Rank 2 thin-shell files must not cut directly into Rank 0 abstraction crates
+    // (0 exceptions across the entire workspace).
     if u_rank == 2 {
         for &shell_rel in spec.thin_shell_src_files {
-            if spec.module_rank(shell_rel) != Some(2)
-                || LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.contains(&shell_rel)
-            {
+            if spec.module_rank(shell_rel) != Some(2) {
                 continue;
             }
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, shell_rel) {

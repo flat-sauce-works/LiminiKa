@@ -1,0 +1,120 @@
+# LiminiKa Architecture Overview
+
+For the live auto-generated Mermaid dependency graph, crate inventory, and per-crate line counts, see [`ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md) (`cargo xtask --sync-maps`). For the Static & Dynamic Verification Envelope invariant and axiom coverage matrix, see [`VERIFICATION_MAP.md`](../maps/VERIFICATION_MAP.md). For the topological excision ledger, see [`EXCISION_MAP.md`](../maps/EXCISION_MAP.md). All three maps are checked for staleness by `cargo xtask --check`.
+
+---
+
+## 1. Three-Role Topology & Non-Definition of Realization
+
+LiminiKa is a domain-agnostic control runtime with OS-inspired primitives (paging, resource brokerage, and capability gates), organized under **Non-Definition of Realization** and governed externally by `xtask/` (`Envelope`):
+
+```text
+[External App Repos]          Companion apps, game AI, embedded controllers
+          |
+[LiminiKa / apps/liminika/]   Official app shells (`cli`, `llama`)
+          |
+[LiminiKa / platform/]        Four permanently frozen single-capability layers (`fs`, `crypto`, `net`, `process`)
+          |
+[LiminiKa / adapters/]        Pure domain-translation adapters (`projection`, `llm`; 0 ext deps, 0 OS I/O, WASM)
+          |
+[LiminiKa / substrate/]       Pure domain-agnostic substrate (`abstraction/*`, `interpretation/*`; 0 ext deps, 0 OS I/O)
+```
+
+- **Accuracy-First Philosophy & Dynamic Telemetry Priority**:
+  > **Sole Hardcoded Invariant (`#1`): Accuracy & Fidelity (bit-exact parity, two-zone secret confinement, fail-closed integrity).**
+  Physical headroom ordering (GPU VRAM, CPU cache, system RAM, NVMe, I/O) is never hardcoded inside `substrate/`; it is derived dynamically from observed physical telemetry (`BoundBank`, anonymous `AxisId(0..8)`, `ResourceBroker`, `AxisTelemetrySnapshot`). Multi-space indices, dormant states, and calibration caches live in system RAM and NVMe SSD (`0 B` GPU VRAM delta across space scaling).
+- **Non-Definition of Realization**: Only `R0` Abstraction laws and `R1` Interpretation contracts/codecs live in `substrate/` and `adapters/`. The four frozen `platform/{fs,crypto,net,process}` layers project `R1` ports onto OS and cryptographic primitives without custom binary formats, domain semantics, raw string errors, cross-platform dependencies, or `adapters/` dependencies (`Law R2 = 0`, `Law R3 = 0`).
+- **Live Crate Inventory & Purity Matrix**: Do not duplicate per-crate tables here; consult the auto-generated SSOT in [`docs/maps/ARCHITECTURE_MAP.md`](../maps/ARCHITECTURE_MAP.md).
+
+---
+
+## 2. Core Subsystems & Design Invariants
+
+### 2.1 Boundary Axioms & Wire-Layout Hierarchy (`Lv.0 liminika-liminal`)
+
+- **Four-State `Lacuna` Join-Semilattice**: `Unobserved (0) < Interior (1) < Exterior (2) < Undefined (3)` (1 B, `const fn fold_lossless`). Unobserved regions stay non-interfering; `Undefined` forces immediate fail-closed isolation.
+- **Affine Graded `Clearance<Observed | Action | Commit, T>`**: Non-`Copy` / non-`Clone` capability witness supporting downward-only `.relax()`. Minting verified clearance (`mint_verified`) requires an unforgeable `PolicyEvalReport::is_clear()`, statically confined to `substrate/abstraction/liminal/src/axiom.rs` and `substrate/abstraction/kernel/src/junction.rs` by `xtask`.
+- **Orthogonal `Polarity` x `TemporalKind` & `TensionKind`**: Epistemic provenance (`Actual` / `Predicted`) is orthogonal to temporal ontology (`Temporal` / `Timeless`). Non-veto boundary tension (`InterTimeless > TemporalTimeless > ClockDrift > UnobservedGap > BranchDivergence > None`) stays orthogonal to hard policy vetoes.
+- **Power-of-Four Wire-Layout Hierarchy (`0 B` growth)**: `PortObservation` (`16 B`, `align(4)`) -> `BoundaryPulse` (`64 B`, `align(64)`, descending alignment, `14 B` zeroed tail) -> `256 B` (`TraceBank<16>`) -> `512 B` (`PendingMap<16>`). `PortObservation::from_cross_space_pulse` demotes cross-space inputs to `Exterior` and strips privileges.
+- **Monotonic Policy & Taint**: 8-bit `PolicyTag` (`0xCF` known mask; bits `4..=5` reserved) including `TAINTED_EGRESS_TRIAD = SECRET | UNTRUSTED_IN | EGRESS_SINK`, paired with 4-bit active `RESTRICT_*` (`0x17` known mask: `LOCAL_ONLY`, `NO_EGRESS`, `EPHEMERAL`, `PINNED`; bit `3` reserved) propagated monotonically upward.
+
+### 2.2 Two-Layer `#[repr(transparent)]` Time Separation
+
+Time is split cleanly into two zero-overhead `#[repr(transparent)]` layers so `Lv.0..=Lv.2` remain clockless and deterministic:
+
+- **Layer 1 (`substrate/abstraction/liminal/src/epoch.rs`, clockless)**:
+  - `LogicalEpoch(u32)` (`4 B`, saturating `.next()`): monotonic turn counter.
+  - `AgeEpochs(u8)` (`1 B`): saturating logical age.
+- **Layer 2 (`substrate/interpretation/runtime/src/clock.rs`, runtime wall-clock & broker duration)**:
+  - `WallClockSec(u64)` (`8 B`): UNIX wall-clock seconds with `.high_water()` protection against NTP backward jumps and `.decay_ticks_since()` for absence decay.
+  - `DecayUnitSec(u32)` (`4 B`, `DISABLED = 0`): per-space discrete decay granularity.
+  - `HoldTicks(u32)` (`4 B`): contention broker hysteresis window.
+
+### 2.3 Single-Path Kernel & Fixed-Capacity State Banks (`Lv.1` & `Lv.2`)
+
+- **One Execution Path (`step_kernel` / `step_kernel_validated`)**: Unifies fail-closed prechecks (`ValidatedTopology` skips redundant per-turn topology re-validation in `TopologyGraph` and `DomainRuntime`), sparse port scanning, 3-Way Turn-Taint TCAM, two-clock finiteness (`ResourceBound` turn-cadence EMA + per-turn `StepBudget` chain cap), consumptive `EnergyTrace`, O(1) nominal stationary early return, `ContactLens` ephemeral channel projection, 3-mode junction resolution (`VerifiedLink` / `ProvisionalLink` / `SyntheticPair`), and single best-lane selection (`lane_select.rs`, `k <= 1`) in one `#![no_std]` zero-alloc function.
+- **Safe Auto-Vectorized Vector Scaler (`vector_scale.rs`: `scale_vector_64_q7` / `scale_authorized`)**: Scales the winning single 64-element signed Q0.7 lane vector by physical headroom into dual-precision `ScaledVector64` (`192 B`, `align(64)`, Q0.7 + sub-LSB Q0.15) with `0 unsafe` and `0 float`. Rust `KernelDecision` scaling is strictly gated behind a borrowed `&Clearance<Action, JunctionMatchInfo>` via `scale_authorized`.
+- **Three Fixed-Capacity State Banks**: `TraceBank<N>` (locality-addressed consumptive traces), `BoundBank<K>` (multi-axis physical viability bounds), and `PendingMap<N>` (cross-turn unresolved predicted junctions backed by `8 B` `RetentionState` decay state).
+
+### 2.4 Pure `R1` Runtime vs. Frozen `R2` Platform Layers
+
+To keep `substrate/interpretation/runtime` and `adapters/llm` at `0` external dependencies, `0 std::fs`, and `wasm32-unknown-unknown` portable:
+
+- **`substrate/interpretation/runtime` (Pure `R1` Interpretation Substrate)**:
+  - **`DomainRuntime` & `DomainWholeView<'a>`**: Single execution and observation gateway integrating `PageManager`, visibility-partitioned `ObserverIndex`, `ResourceBroker`, depth-0 `HostPhysicalClock`, and visibility-partitioned `MapTelemetryIndex` (`public_plane` + `public_macro_epoch` vs `local_plane`). All external observation routes strictly through `whole_view(scope)` / `public_whole_view()`.
+  - **`Arc<TopologyGraph>` & `DynamicSpaceTable`**: Immutable structural topology compiled via Kahn DAG ordering with CSR `CrossBoundaryLink` edges, fixed-point indirect egress taint audit, `parents()`/`layer_depth()` structural accessors, `O(K)` `DomainMapFilter`, and sibling-order-invariant `public_base_crc32`. Template interning deduplicates identical `216 B` topologies across `4,096` spaces (`884,736 B -> 8,624 B`, `102.6x`). Mutable runtime state lives separately in `DynamicSpaceTable`, gated by `Clearance<Commit>`.
+  - **`PageManager`, `ObserverIndex`, `OverlayPool` & `ResourceBroker`**: Disjoint `public_resident` and `confined_resident` LRU pools (`lru_capacity.max(1)` each), `DormantSpaceState` with deterministic `Drop` memory scrubbing, `ObserverIndex` warm partitioning (`<= 128 KiB` at `4,096` spaces), `OverlayPool` bounded `local_only` scratchpads, and anonymous `AxisId(0..8)` `ResourceBroker`.
+  - **Pure `R1` Codecs & `Copy` 0-`String` Ports (`ports.rs`, `zip_codec.rs`, `state_io.rs`, `package.rs`, `spec_bridge.rs`)**: All `.lmnkl` v3, `.lmnkp` Store-ZIP, integrity transcript framing, and `.lmnk -> TopologyGraph` compilation live in pure `R1` over `RawSlotStore`, `StateSealCipher`, `PackageSignaturePort`, `KeyProvider`, `TempNonceSource`, `FileAclEnforcer`, and `LocalBlobStore`.
+- **`platform/{fs,crypto,net,process}` (Four Permanently Frozen Physical Layers)**:
+  - `platform/fs` (`liminika-platform-fs`): `FsSlotStore`, atomic direct-rename I/O, and symlink/reparse `path_guard` (`0` ext deps, `0 std::net/process/env`, mandatory Windows `FileAclEnforcer`).
+  - `platform/crypto` (`liminika-platform-crypto`): sole host of the 5 audited Ed2024 crypto crates (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`) implementing `StateSealCipher` / `PackageSignaturePort` / `KeyProvider` / `TempNonceSource` (`0 std::fs/net/process`).
+  - `platform/net` (`liminika-platform-net`): numeric loopback `127.x.y.z` / `[::1]` TCP transport and monotonic stopwatch (`0` ext deps, `0 std::fs/process`).
+  - `platform/process` (`liminika-platform-process`): `WindowsSystem32AclEnforcer` and non-shell `VerifiedProcessLauncher` consuming affine `VerifiedLaunchPermit` (`0` ext deps, `0 std::net`).
+
+### 2.5 Pure LLM Adapter (`adapters/llm`) & Official Apps (`apps/liminika/{cli,llama}`)
+
+- **`adapters/llm` (`0` ext deps, `0 std::fs/net/time/process`, WASM)**: Separates `.lmnkc`-free `LlmContourProjector`, `ConfinedText`, calibrated `StreamSketcher`, `BoundaryBudgetPacker`, and `EventSink` from clearance-gated `DeepRopeSteerer` and two-zone `PagedLlmRuntime` (`LlmSlotCache` backed by `Box<dyn RawSlotStore>`). Building with `--no-default-features` compiles the pure core with zero `runtime`/`spec` dependencies.
+- **`apps/liminika/llama` (`liminika-llama`)**: Official loopback HTTP/1.1 + SSE + JSON sidecar client wired over `adapters/llm` + `platform/{net,process}` (`0 platform/fs`, `0 platform/crypto`, `0` external deps), with Move-only drop-scrubbed `ConfinedAuthToken`, 3-stage `StreamArbiter`, and fail-closed KV taint latch.
+- **`apps/liminika/cli` (`liminika-cli`)**: Official `liminika` CLI (`check`, `pack`, `verify [--simulate]`, `inspect`, `keygen [--force]`, `init`) wiring `substrate/interpretation/{spec,runtime}` + `platform/{fs,crypto,process}`.
+
+---
+
+## 3. Three-Granularity Model & Terminology Glossary
+
+### 3.1 Three-Granularity Access & Round-Trip Matrix
+
+LiminiKa organizes boundary control across three explicit structural granularities without collapsing them behind a single generic trait:
+
+| Granularity & Owner | `Temporal` (Dynamic / Decaying) | Interpretation / Routing Boundary | `Timeless` (Invariant Reference) | Round-Trip / Cross-Boundary Contract |
+| :--- | :--- | :--- | :--- | :--- |
+| **Macro (`Domain`)**<br>`substrate/interpretation/runtime`: `DomainRuntime`, `DomainWholeView`, `BrokerRecencyView`, `TopologyGraph`, `MapTelemetryIndex`, `ResourceBroker` | Depth-0 `HostPhysicalClock` (`WallClockSec`), `MapTelemetryIndex` visibility-partitioned rolling tension/freeze telemetry, `ResourceBroker` hysteresis & tier demotion | `DomainRuntime::step_domain` + `whole_view`/`public_whole_view` single gateway, `DomainMapFilter` subtree views, prior-epoch (`t - 1`) self-excluded `PORT_ROLE_TOPOLOGY_VIEW` injection | Immutable `Arc<TopologyGraph>` (Kahn DAG, indirect egress audit, `public_base_crc32`), initial `Timeless` anchor pulses | `DomainStepOutcome` + optional `LlmContourDirective` / `commit_topology_mutation(&mut self, Clearance<Commit, ...>)`; outbound telemetry and Mermaid views stay strictly read-only/write-only |
+| **Meso (`Space`)**<br>`substrate/interpretation/runtime`: `PageManager`, `ObserverIndex`, `SpaceStateStore`, `SealedStateStore` over `platform/{fs,crypto}` | Per-space `SpaceEpochHeader` (`16 B`), flagless freeze (`ParentTurns` at depth `>= 2` or `HostPhysicalSec` at depth `<= 1`), unified RAM-hit / reload absence decay | 2-partition `PageManager` resident eviction/activation behind `DomainRuntime`, `ExecutorSlotHook`, CSR `CrossBoundaryLink` (`observes`) on-demand consultation | `TemporalKind::Timeless` spaces (`TOPOLOGY_FLAG_TIMELESS`, zero decay, frozen epoch/residual) consulted on demand with `20 B` `KernelState` rollback | `.lmnkl` v3 (`112 B` `HostMeta` + `origin_flags` + `space_binding_crc32` + 4-section epoch parity) round-trip via `SpaceStateStore`; `CrossBoundaryLink` demotes cross-space pulses to `Exterior` with stripped privileges |
+| **Micro (`Junction`)**<br>`substrate/abstraction/{liminal,kernel,core}` (`step_kernel` / `step_kernel_validated`, `ContactLens`, `ChannelFace`, `JunctionMatchInfo`, `TraceBank`/`BoundBank`/`PendingMap`, `scale_authorized`) | `LogicalEpoch`, `KernelState` (`20 B`), consumptive `EnergyTrace`, decaying `TraceBank<16>` & `PendingMap<16>` (`RetentionState`) | Single-path `step_kernel()`, `ContactLens` projection into `ChannelFaceRaw::channel_id`, 3-mode junction resolution (`left_channel`/`right_channel`), strict `required_mask` single-lane selection (`k <= 1`) | `TOPOLOGY_FLAG_TIMELESS` / `PORT_ROLE_TIMELESS` invariant anchors, `SpaceTopology` (`216 B`) / `ValidatedTopology`, `PolicyTag` / `RESTRICT_*` monotonic rules | `BoundaryPulse` (`64 B`) + non-`Copy` `KernelDecision` owning affine `Clearance<Action\|Commit>`; `scale_authorized` strictly requires `&Clearance<Action, JunctionMatchInfo>` |
+
+> [!NOTE]
+> **`substrate/interpretation/ffi` (`liminika-ffi`) is an independent C11/C++20 language window strictly over Micro granularity (`Lv.0..=Lv.2`)**, statically prevented from depending on `liminika-runtime`. It carries zero opaque handles, zero `void*`, zero floats, and zero heap allocations, exposing 13 caller-owned POD functions (`0x0000_0900`) directly to C, C++, or embedded hosts.
+
+### 3.2 Terminology & Mental Model Glossary
+
+| Identifier | Layer | Plain Engineering Definition |
+| :--- | :--- | :--- |
+| **`Lacuna`** | `Lv.0 liminal` | 4-state observation classification (`Unobserved < Interior < Exterior < Undefined`) separating no-input, in-band agreement, out-of-band divergence, and fault. |
+| **`Unclassified<T>`** | `Lv.0 liminal` | Unvalidated raw input carrier that forbids direct borrowing or unwrapping; values can only exit via `Lacuna` classification (`classify` / `classify_with`). |
+| **`Polarity` (`Actual` / `Predicted`)** | `Lv.0 liminal` | Epistemic provenance tag distinguishing live physical observations (`Actual`) from derived hypotheses or residual projections (`Predicted`). |
+| **`TemporalKind` (`Temporal` / `Timeless`)** | `Lv.0 liminal` | Orthogonal time-ontology tag distinguishing clock-advancing decaying spaces (`Temporal`) from zero-decay invariant reference spaces (`Timeless`). |
+| **`Clearance<Observed\|Action\|Commit, T>`** | `Lv.0 liminal` | Affine (non-`Copy`, non-`Clone`) zero-overhead type-level capability witness that can only be relaxed downward (`Commit -> Action -> Observed`); higher levels require a verified clear `PolicyEvalReport`. |
+| **`LogicalEpoch` vs. `WallClockSec`** | `epoch.rs` / `clock.rs` | Two-layer time split: clockless monotonic step counter in `Lv.0` vs. runtime UNIX seconds with rollback protection in `Lv.3`. |
+| **`BoundaryPulse`** | `Lv.0 liminal` | Fixed 64-byte (`align(64)`) summary frame emitted at the end of every `step_kernel()` call for parent folding or telemetry. |
+| **`ContactLens`** | `Lv.1 kernel` | Parameter-free 16-byte bitmask selector projecting observed port signals and `locality_sig` bands into ephemeral 16-bit channel descriptors. |
+| **`ChannelFace` / `junction`** | `Lv.1 kernel` | Polarity-typed channel descriptor (`ChannelFace<Actual\|Predicted>`) and pairwise overlap-resolution contract (`VerifiedLink`, `ProvisionalLink`, `SyntheticPair`) governing clearance minting. |
+| **`TraceBank` / `BoundBank` / `PendingMap`** | `Lv.2 core` | Three fixed-capacity, `#![no_std]`, zero-alloc state banks for decaying memory traces, multi-axis physical load bounds, and unresolved cross-turn `Predicted` hypotheses. |
+| **`Prebake` (`.lmnkc`)** | `adapters/llm` | Disposable compiled model calibration cache storing base-prior PCA, OOD null envelopes, neutral references, and SimHash hyperplanes keyed by model fingerprint. |
+| **`decay_unit_sec`** | `.lmnk` / `runtime` | Per-space discrete wall-clock interval (in seconds; `0` disables) converting dormant absence time into integer decay ticks for `TraceBank` and `PendingMap`. |
+
+---
+
+## 4. Related Specifications & Guides
+
+- **Maps & Archives**: [Live Workspace Map (`ARCHITECTURE_MAP.md`)](../maps/ARCHITECTURE_MAP.md) | [Verification Envelope Map (`VERIFICATION_MAP.md`)](../maps/VERIFICATION_MAP.md) | [Topological Excision Map (`EXCISION_MAP.md`)](../maps/EXCISION_MAP.md) | [Archived Benchmarks (`benchmarks.md`)](../../archive/eval/benchmarks.md)
+- **Specifications**: [Declarative `.lmnk` Specification](../specs/lmnk_spec.md) | [Container & Package Specification](../specs/container_spec.md) | [Minimal C-ABI Specification (`0x0000_0900`)](../specs/c_abi_spec.md)
+- **Guides**: [Getting Started](./getting_started.md) | [Adapters & External Apps](./adapters_and_apps.md) | [Testing & Verification](./testing.md)

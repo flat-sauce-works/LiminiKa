@@ -221,7 +221,7 @@ pub fn check_single_crate_unsafe_constitution(
                     scan_ffi_unsafe_constitution_ir(&parsed.source, &parsed.ir, &rel);
                 violations.extend(file_v);
                 total_blocks += count;
-                if spec.dir == "crates/ffi"
+                if spec.dir == "substrate/interpretation/ffi"
                     && count > 0
                     && !ALLOWED_FFI_UNSAFE_FILES.contains(&rel.as_str())
                 {
@@ -231,10 +231,11 @@ pub fn check_single_crate_unsafe_constitution(
                     ));
                 }
             }
-            if spec.dir == "crates/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
+            if spec.dir == "substrate/interpretation/ffi" && total_blocks > MAX_FFI_UNSAFE_BLOCKS {
                 violations.push(format!(
-                    "FFI unsafe constitution: total `unsafe` blocks in crates/ffi/src/ is \
-                     {total_blocks}, exceeding MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
+                    "FFI unsafe constitution: total `unsafe` blocks in \
+                     substrate/interpretation/ffi/src/ is {total_blocks}, exceeding \
+                     MAX_FFI_UNSAFE_BLOCKS ({MAX_FFI_UNSAFE_BLOCKS})"
                 ));
             }
         }

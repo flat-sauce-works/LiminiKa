@@ -17,8 +17,16 @@ pub const UNIX_CHECK_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// Canonical two-line SPDX header identifier for source and configuration files.
 pub const CANONICAL_SPDX_TOKEN: &str = "SPDX-License-Identifier: MIT OR Apache-2.0";
 
+/// Maximum immediate subdirectories permitted in non-exempt repository directories (`<= 4`).
+pub const MAX_IMMEDIATE_SUBDIRS: usize = 4;
+
 /// Frozen archive paths that must remain untouched (`0 B` diff).
-pub const FROZEN_ARCHIVE_PATHS: &[&str] = &["CITATION.cff", "docs/paper/", "tests/fixtures/"];
+pub const FROZEN_ARCHIVE_PATHS: &[&str] = &[
+    "CITATION.cff",
+    "docs/paper/",
+    "archive/fixtures/",
+    "archive/eval/benchmarks.md",
+];
 
 /// Directory names skipped during repository-wide hygiene and copyleft scans.
 pub const FIX_EXCLUDED_DIRS: &[&str] = &[
@@ -102,13 +110,13 @@ pub const CPP_FORMAT_EXTS: &[&str] = &["h", "hpp", "inl", "c", "cpp", "cc", "cxx
 /// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
 /// definition and `Lv.1` junction resolution gate only).
 pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] = &[
-    "crates/liminal/src/axiom.rs",
-    "crates/kernel/src/junction.rs",
+    "substrate/abstraction/liminal/src/axiom.rs",
+    "substrate/abstraction/kernel/src/junction.rs",
 ];
 
 /// Pure mathematical lookup-table files allowed to construct numeric tables while strictly
 /// forbidding any `fn` definitions, floats, or `unsafe` blocks.
-pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["crates/core/src/crc32_lut.rs"];
+pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["substrate/abstraction/core/src/crc32_lut.rs"];
 
 /// Globally prohibited vocabulary across all non-tooling workspace crates.
 pub const GLOBAL_BANNED_WORDS: &[&str] = &[
@@ -119,6 +127,8 @@ pub const GLOBAL_BANNED_WORDS: &[&str] = &[
     "paranoia",
     "pheromone",
     "pheromones",
+    "atlas",
+    "seam",
 ];
 
 /// Globally prohibited compound tokens across all non-tooling workspace crates.
@@ -350,20 +360,20 @@ pub const COPYLEFT_FORBIDDEN_TOKENS: &[&str] = &[
 /// Repository-relative paths excluded from the copyleft keyword scanner (policy/deny SSOTs only).
 pub const COPYLEFT_SCAN_EXCLUDED_PATHS: &[&str] = &[
     "deny.toml",
-    "eval/candle_eval/deny.toml",
-    "bridges/llama/deny.toml",
+    "archive/eval/candle_eval/deny.toml",
     ".github/workflows/ci.yml",
     "xtask/src/envelope/policy.rs",
 ];
 
 /// Directory roots scanned for unauthorized `#[ignore]` / `#[cfg_attr(..., ignore)]` test attributes.
 pub const IGNORE_SCAN_ROOTS: &[&str] = &[
-    "crates",
+    "substrate",
     "adapters",
-    "bridges",
+    "platform",
+    "apps",
     "xtask",
-    "eval/candle_eval/src",
-    "eval/candle_eval/tests",
+    "archive/eval/candle_eval/src",
+    "archive/eval/candle_eval/tests",
     "fuzz",
 ];
 
@@ -384,12 +394,12 @@ pub struct IgnoredTestAllowEntry {
 /// `cargo xtask --check`, and stale entries whose test is removed or un-ignored also fail closed.
 pub const GLOBAL_IGNORE_ALLOWLIST: &[IgnoredTestAllowEntry] = &[
     IgnoredTestAllowEntry {
-        file: "crates/kernel/tests/zero_alloc.rs",
+        file: "substrate/abstraction/kernel/tests/zero_alloc.rs",
         fn_name: "release_single_path_latency_probe",
         reason: "Manual release-mode CPU nanosecond probe (not a CI pass/fail check).",
     },
     IgnoredTestAllowEntry {
-        file: "crates/core/tests/zero_alloc_and_bench.rs",
+        file: "substrate/abstraction/core/tests/zero_alloc_and_bench.rs",
         fn_name: "release_lv2_core_latency_probe",
         reason: "Manual release-mode CPU nanosecond probe (not a CI pass/fail check).",
     },
@@ -412,14 +422,16 @@ pub struct ExternalToolContract {
 /// Complementary external tools monitored by `xtask` in `.github/workflows/ci.yml`.
 pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
     ExternalToolContract {
-        name: "cargo-deny (root + candle_eval + bridges/llama)",
+        name: "cargo-deny (root workspace)",
         ci_job: "license-ip-gate",
-        required_tokens: &[
-            "cargo deny --locked check advisories bans licenses sources",
-            "eval/candle_eval/deny.toml",
-            "bridges/llama/deny.toml",
-        ],
-        role: "Advisory, license, ban, and registry audit across all Cargo.lock files.",
+        required_tokens: &["cargo deny --locked check advisories bans licenses sources"],
+        role: "Advisory, license, ban, and registry audit for the unified root workspace.",
+    },
+    ExternalToolContract {
+        name: "cargo-deny (decoupled eval workspace)",
+        ci_job: "eval-supply-chain-gate",
+        required_tokens: &["archive/eval/candle_eval/deny.toml"],
+        role: "Isolated supply-chain audit for archive/eval/candle_eval decoupled from main PR gates.",
     },
     ExternalToolContract {
         name: "xtask copyleft scan",
@@ -440,8 +452,14 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
     ExternalToolContract {
         name: "CMake + CTest C11/C++20",
         ci_job: "cpp-build-matrix",
-        required_tokens: &["cmake", "ctest"],
-        role: "Native C11/C++20 ABI compilation, sanitizers, and smoke tests across 3 OSes.",
+        required_tokens: &["cmake", "ctest", "LMNK_TEST_SHARED"],
+        role: "Native C11/C++20 static and shared ABI compilation, sanitizers, and smoke tests.",
+    },
+    ExternalToolContract {
+        name: "macOS unified Rust + C/C++ check",
+        ci_job: "macos-unified-check",
+        required_tokens: &["cmake", "ctest", "wasm32-unknown-unknown"],
+        role: "Single serialized macOS job preventing dual-runner contention and timeout hangs.",
     },
     ExternalToolContract {
         name: "Miri Strict Provenance",
@@ -450,15 +468,10 @@ pub const EXTERNAL_TOOL_CONTRACTS: &[ExternalToolContract] = &[
         role: "Undefined-behavior and strict-provenance verification for Lv.0..Lv.2 and FFI.",
     },
     ExternalToolContract {
-        name: "Rustdoc + WASM + Bridges + Fuzz compile",
+        name: "Rustdoc + WASM + Fuzz compile",
         ci_job: "rust-check-matrix",
-        required_tokens: &[
-            "wasm32-unknown-unknown",
-            "cargo doc --locked",
-            "bridges/llama/Cargo.toml",
-            "fuzz",
-        ],
-        role: "WASM portability, clean rustdoc, isolated bridge tests, and fuzz compilation.",
+        required_tokens: &["wasm32-unknown-unknown", "cargo doc --locked", "fuzz"],
+        role: "WASM portability across 7 pure crates, clean rustdoc, and fuzz compilation.",
     },
     ExternalToolContract {
         name: "lychee offline link check",
@@ -488,44 +501,48 @@ pub const FROZEN_ARCHIVE_SHA256_MANIFEST: &[(&str, &str)] = &[
         "a2b4c0c13aea14608ea85aa6da5d912ab2eb4b92d447bfa9087964952a327817",
     ),
     (
-        "tests/fixtures/extended_boundary_probes.txt",
+        "archive/eval/benchmarks.md",
+        "3be58eccabbdf326774cc761f88bccb38194a22a5541fbb4fd0b7f66b05462f5",
+    ),
+    (
+        "archive/fixtures/extended_boundary_probes.txt",
         "43df612749871aab9058e216b603918e3da779dd76a2356b60cd6891f41c3351",
     ),
     (
-        "tests/fixtures/gcso_eval_samples.txt",
+        "archive/fixtures/gcso_eval_samples.txt",
         "73380cc5fe10c398c7df7e64d3cb8a6c39f5f407110aa620d294f3942d594782",
     ),
     (
-        "tests/fixtures/ja_multilingual_probes.txt",
+        "archive/fixtures/ja_multilingual_probes.txt",
         "64d2099ea381cb0db22b846a23396c3b98ff73db4f761c3794fd988c87dc9644",
     ),
     (
-        "tests/fixtures/ood_selectivity_probes.txt",
+        "archive/fixtures/ood_selectivity_probes.txt",
         "10f44575d95d420bec5cce5884d5314408fe11d57a14894779e0363a9a579d32",
     ),
     (
-        "tests/fixtures/steering_physics_probes.txt",
+        "archive/fixtures/steering_physics_probes.txt",
         "3b31c0eac036a4eb9861dc383d596796caea9fe30eee96de4d4d73336ceb20db",
     ),
 ];
 
-/// Audited source files inside `crates/ffi/src/` permitted to contain `unsafe` blocks or
-/// item-scoped `#[allow(unsafe_code)]`.
+/// Audited source files inside `substrate/interpretation/ffi/src/` permitted to contain `unsafe`
+/// blocks or item-scoped `#[allow(unsafe_code)]`.
 pub const ALLOWED_FFI_UNSAFE_FILES: &[&str] = &[
-    "crates/ffi/src/ffi_ptr.rs",
-    "crates/ffi/src/lib.rs",
-    "crates/ffi/src/kernel.rs",
-    "crates/ffi/src/state_banks.rs",
-    "crates/ffi/src/container.rs",
+    "substrate/interpretation/ffi/src/ffi_ptr.rs",
+    "substrate/interpretation/ffi/src/lib.rs",
+    "substrate/interpretation/ffi/src/kernel.rs",
+    "substrate/interpretation/ffi/src/state_banks.rs",
+    "substrate/interpretation/ffi/src/container.rs",
 ];
 
-/// Strict upper ceiling on audited `unsafe { ... }` blocks across `crates/ffi/src/`.
+/// Strict upper ceiling on audited `unsafe { ... }` blocks across `substrate/interpretation/ffi/src/`.
 pub const MAX_FFI_UNSAFE_BLOCKS: usize = 19;
 
 /// Minimum non-whitespace character count required after `SAFETY:` in `// SAFETY:` comments.
 pub const MIN_SAFETY_COMMENT_BODY_CHARS: usize = 12;
 
-/// Primitives strictly forbidden inside `crates/ffi/src/` production code.
+/// Primitives strictly forbidden inside `substrate/interpretation/ffi/src/` production code.
 pub const FFI_FORBIDDEN_PRIMITIVES: &[&str] = &[
     "c_void",
     "transmute",
@@ -537,12 +554,12 @@ pub const FFI_FORBIDDEN_PRIMITIVES: &[&str] = &[
 /// Integration test files authorized to use `unsafe` strictly for `GlobalAlloc` zero-alloc
 /// instrumentation or calling `extern "C"` C-ABI exports.
 pub const ALLOWED_TEST_UNSAFE_FILES: &[&str] = &[
-    "crates/kernel/tests/zero_alloc.rs",
-    "crates/core/tests/zero_alloc_and_bench.rs",
-    "crates/ffi/tests/ffi_abi_diff.rs",
-    "crates/ffi/tests/ffi_error_matrix.rs",
-    "crates/ffi/tests/ffi_parity_and_adversarial.rs",
-    "crates/ffi/tests/zero_alloc.rs",
+    "substrate/abstraction/kernel/tests/zero_alloc.rs",
+    "substrate/abstraction/core/tests/zero_alloc_and_bench.rs",
+    "substrate/interpretation/ffi/tests/ffi_abi_diff.rs",
+    "substrate/interpretation/ffi/tests/ffi_error_matrix.rs",
+    "substrate/interpretation/ffi/tests/ffi_parity_and_adversarial.rs",
+    "substrate/interpretation/ffi/tests/zero_alloc.rs",
 ];
 
 /// Fuzz targets explicitly authorized to invoke `extern "C"` C-ABI exports via audited `unsafe`
@@ -552,25 +569,25 @@ pub const ALLOWED_FUZZ_UNSAFE_FILES: &[&str] = &["fuzz/fuzz_targets/ffi_abi_diff
 /// Isolated non-workspace Rust source directories subject to LF, two-line SPDX, `<= 120` cols,
 /// `< 2,000` prod LOC, zero raw CJK, zero `unsafe`, and zero `#[allow(...)]` checks.
 pub const ISOLATED_HYGIENE_DIRS: &[&str] = &[
-    "eval/candle_eval/src",
-    "eval/candle_eval/tests",
+    "archive/eval/candle_eval/src",
+    "archive/eval/candle_eval/tests",
     "fuzz/fuzz_targets",
 ];
 
 /// Isolated crate/binary root files required to carry unconditional `#![forbid(unsafe_code)]`.
 pub const ISOLATED_FORBID_UNSAFE_ENTRIES: &[&str] = &[
-    "eval/candle_eval/src/lib.rs",
-    "eval/candle_eval/src/bin/contour_transfer.rs",
-    "eval/candle_eval/src/bin/full_stack_e2e.rs",
-    "eval/candle_eval/src/bin/gpu_smoke.rs",
-    "eval/candle_eval/src/bin/long_context_eval.rs",
-    "eval/candle_eval/src/bin/ministral_bench.rs",
-    "eval/candle_eval/src/bin/phi4_bench.rs",
+    "archive/eval/candle_eval/src/lib.rs",
+    "archive/eval/candle_eval/src/bin/contour_transfer.rs",
+    "archive/eval/candle_eval/src/bin/full_stack_e2e.rs",
+    "archive/eval/candle_eval/src/bin/gpu_smoke.rs",
+    "archive/eval/candle_eval/src/bin/long_context_eval.rs",
+    "archive/eval/candle_eval/src/bin/ministral_bench.rs",
+    "archive/eval/candle_eval/src/bin/phi4_bench.rs",
 ];
 
-/// Non-frozen `.txt` fixture files under `eval/` required to carry `# name:` + `# SPDX` headers.
+/// Non-frozen `.txt` fixture files under `archive/eval/` required to carry `# name:` + `# SPDX` headers.
 pub const HASH_HEADER_EXTRA_REL_PATHS: &[&str] =
-    &["eval/candle_eval/fixtures/gcso_long_context_ruler.txt"];
+    &["archive/eval/candle_eval/fixtures/gcso_long_context_ruler.txt"];
 
 /// Non-deterministic stdlib API identifiers forbidden in production code of all pure `Rank 0` and
 /// `Rank 1` `System` modules (`HashMap`/`HashSet` forbidden across all Rank 0/1 production files;
@@ -669,6 +686,8 @@ pub const NORMALIZED_FORBIDDEN_WORDS: &[&str] = &[
     "steam",
     "workshop",
     "oracle",
+    "atlas",
+    "seam",
 ];
 
 /// Dotted file-extension tokens prohibited across public docs and non-tooling crates, matched
@@ -699,11 +718,8 @@ pub const REQUIRED_WORKSPACE_LICENSE: &str = "MIT OR Apache-2.0";
 /// Canonical Cargo resolver version enforced across root, `eval/candle_eval`, and `fuzz`.
 pub const REQUIRED_WORKSPACE_RESOLVER: &str = "3";
 /// Isolated standalone manifests checked for toolchain and version parity with root `Cargo.toml`.
-pub const ISOLATED_MANIFEST_PATHS: &[&str] = &[
-    "eval/candle_eval/Cargo.toml",
-    "bridges/llama/Cargo.toml",
-    "fuzz/Cargo.toml",
-];
+pub const ISOLATED_MANIFEST_PATHS: &[&str] =
+    &["archive/eval/candle_eval/Cargo.toml", "fuzz/Cargo.toml"];
 
 /// Maximum permitted total byte size across all non-ignored repository files (`16 MiB`; baseline
 /// is ~3.6 MiB — catches accidental `target/`, dataset, or model weight `.gitignore` leaks).
@@ -805,26 +821,21 @@ pub const ALLOWED_REPO_ROOT_ENTRIES: &[&str] = &[
     "README.md",
     "README_ja.md",
     "adapters",
-    "bridges",
-    "crates",
+    "apps",
+    "archive",
     "deny.toml",
     "docs",
-    "eval",
     "examples",
     "ffi",
     "fuzz",
-    "models",
-    "tests",
+    "platform",
+    "substrate",
     "xtask",
 ];
 
 /// Exact set of `Cargo.lock` files permitted in the non-ignored repository tree (prevents
 /// accidental creation of `fuzz/Cargo.lock` or stray lockfiles).
-pub const ALLOWED_REPO_LOCKFILES: &[&str] = &[
-    "Cargo.lock",
-    "eval/candle_eval/Cargo.lock",
-    "bridges/llama/Cargo.lock",
-];
+pub const ALLOWED_REPO_LOCKFILES: &[&str] = &["Cargo.lock", "archive/eval/candle_eval/Cargo.lock"];
 
 /// Audited `(file_rel, method_name)` definitions permitted to declassify confined text or wire
 /// buffers in production code (adding any new declassification method outside this table fails
@@ -832,7 +843,7 @@ pub const ALLOWED_REPO_LOCKFILES: &[&str] = &[
 pub const ALLOWED_DECLASSIFY_DEFINITIONS: &[(&str, &str)] = &[
     ("adapters/llm/src/confinement.rs", "expose_confined_str"),
     ("adapters/llm/src/confinement.rs", "expose_for_local_scope"),
-    ("bridges/llama/src/wire.rs", "as_wire_bytes"),
+    ("apps/liminika/llama/src/wire.rs", "as_wire_bytes"),
 ];
 
 /// Audited production `src/` files permitted to invoke declassification methods listed in
@@ -840,8 +851,8 @@ pub const ALLOWED_DECLASSIFY_DEFINITIONS: &[(&str, &str)] = &[
 pub const ALLOWED_DECLASSIFY_CALL_FILES: &[&str] = &[
     "adapters/llm/src/confinement.rs",
     "adapters/llm/src/packer.rs",
-    "bridges/llama/src/wire.rs",
-    "bridges/llama/src/client.rs",
+    "apps/liminika/llama/src/wire.rs",
+    "apps/liminika/llama/src/client.rs",
 ];
 
 /// Strict upper ceiling on production declassification call sites across the entire repository.
@@ -852,29 +863,10 @@ pub const MAX_DECLASSIFY_CALLS: usize = 5;
 pub const MIN_CONFINEMENT_COMMENT_BODY_CHARS: usize = 12;
 
 /// Trait names prohibited inside `#[derive(...)]` on any `Confined*` type or entry in
-/// [`CONFINED_SECRET_TYPE_NAMES`] (prevents raw debug dumping, serialization, short-circuit
-/// equality timing side-channels, and accidental hash-key leakage).
+/// [`crate::envelope::CONFINED_SECRET_TYPE_SPECS`] (prevents raw debug dumping, serialization,
+/// short-circuit equality timing side-channels, and accidental hash-key leakage).
 pub const CONFINED_FORBIDDEN_DERIVES: &[&str] =
     &["Debug", "Display", "Serialize", "PartialEq", "Eq", "Hash"];
-
-/// Explicitly registered secret-bearing type identifiers subject to [`CONFINED_FORBIDDEN_DERIVES`]
-/// alongside every `Confined*`-prefixed struct or enum.
-pub const CONFINED_SECRET_TYPE_NAMES: &[&str] = &[
-    "ConfinedText",
-    "ConfinedAuthToken",
-    "ConfinedWireBody",
-    "ConfinedTurnResult",
-    "BoundaryTextItem",
-    "LoopbackConfinedRequest",
-    "SigningKeyPair",
-    "ShortTextEntry",
-    "LlmTurnInput",
-    "SidecarTurnInput",
-    "OverlayTransientState",
-    "OverlayPool",
-    "UpwardInterpreter",
-    "StreamArbiter",
-];
 
 /// Raw heap string/path/byte-buffer type names forbidden inside `forbid_raw_string` security
 /// boundary error enums (`NoRawStringInSecurityError`).
@@ -897,87 +889,112 @@ pub struct MonitoredErrorEnum {
 /// against test-only code across the workspace.
 pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
     MonitoredErrorEnum {
-        file: "crates/kernel/src/topology.rs",
+        file: "substrate/abstraction/kernel/src/topology.rs",
         enum_name: "TopologyError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/core/src/container.rs",
+        file: "substrate/abstraction/core/src/container.rs",
         enum_name: "ContainerError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/spec/src/parser.rs",
+        file: "substrate/interpretation/spec/src/parser.rs",
         enum_name: "SpecErrorKind",
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "crates/spec/src/validate.rs",
+        file: "substrate/interpretation/spec/src/validate.rs",
         enum_name: "SpecDiagnosticKind",
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/path_policy.rs",
+        file: "substrate/interpretation/runtime/src/path_policy.rs",
         enum_name: "PathGuardError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/state_store.rs",
+        file: "substrate/interpretation/runtime/src/state_store.rs",
         enum_name: "StateStoreError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/atlas.rs",
-        enum_name: "AtlasError",
+        file: "substrate/interpretation/runtime/src/topology_graph.rs",
+        enum_name: "GraphError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/pager.rs",
+        file: "substrate/interpretation/runtime/src/pager.rs",
         enum_name: "PagerError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/pager.rs",
+        file: "substrate/interpretation/runtime/src/pager.rs",
         enum_name: "SlotHookErrorKind",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/runtime.rs",
+        file: "substrate/interpretation/runtime/src/runtime.rs",
         enum_name: "DomainRuntimeError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/host/src/overlay.rs",
+        file: "substrate/interpretation/runtime/src/overlay.rs",
         enum_name: "OverlayError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/store/src/fs_io.rs",
-        enum_name: "LocalFileIoError",
+        file: "substrate/interpretation/runtime/src/ports.rs",
+        enum_name: "StorageError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/store/src/integrity.rs",
-        enum_name: "IntegrityError",
-        forbid_raw_string: false,
+        file: "substrate/interpretation/runtime/src/ports.rs",
+        enum_name: "CryptoPortError",
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/store/src/package.rs",
+        file: "substrate/interpretation/runtime/src/ports.rs",
+        enum_name: "AclEnforceError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/ports.rs",
+        enum_name: "ProcessError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/ports.rs",
+        enum_name: "NetPortError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/integrity_codec.rs",
+        enum_name: "IntegrityError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "substrate/interpretation/runtime/src/package.rs",
         enum_name: "LmnkPackageError",
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "crates/store/src/spec_bridge.rs",
+        file: "substrate/interpretation/runtime/src/spec_bridge.rs",
         enum_name: "SpecCompileError",
         forbid_raw_string: false,
     },
     MonitoredErrorEnum {
-        file: "crates/store/src/state_io.rs",
+        file: "substrate/interpretation/runtime/src/state_io.rs",
         enum_name: "StateIoError",
-        forbid_raw_string: false,
+        forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "crates/cli/src/commands.rs",
+        file: "platform/fs/src/fs_io.rs",
+        enum_name: "LocalFileIoError",
+        forbid_raw_string: true,
+    },
+    MonitoredErrorEnum {
+        file: "apps/liminika/cli/src/commands.rs",
         enum_name: "CliError",
         forbid_raw_string: false,
     },
@@ -992,17 +1009,17 @@ pub const MONITORED_ERROR_ENUMS: &[MonitoredErrorEnum] = &[
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "bridges/llama/src/error.rs",
+        file: "apps/liminika/llama/src/error.rs",
         enum_name: "BridgeError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "bridges/llama/src/error.rs",
+        file: "apps/liminika/llama/src/error.rs",
         enum_name: "HttpError",
         forbid_raw_string: true,
     },
     MonitoredErrorEnum {
-        file: "bridges/llama/src/error.rs",
+        file: "apps/liminika/llama/src/error.rs",
         enum_name: "JsonError",
         forbid_raw_string: true,
     },
@@ -1023,17 +1040,12 @@ pub struct MonitoredErrorExclusion {
 /// Strictly bounded exclusions for monitored public Rust error variants.
 pub const MONITORED_ERROR_EXCLUSIONS: &[MonitoredErrorExclusion] = &[
     MonitoredErrorExclusion {
-        enum_name: "IntegrityError",
-        variant_name: "Rng",
-        reason: "OS CSPRNG entropy failure cannot be injected deterministically without OS mocks.",
-    },
-    MonitoredErrorExclusion {
-        enum_name: "AtlasError",
+        enum_name: "GraphError",
         variant_name: "TopologyTemplateOverflow",
-        reason: "Requires > 65,535 distinct validated SpaceTopology templates in one atlas.",
+        reason: "Requires > 65,535 distinct validated SpaceTopology templates in one graph.",
     },
     MonitoredErrorExclusion {
-        enum_name: "AtlasError",
+        enum_name: "GraphError",
         variant_name: "UntrustedMutationClearance",
         reason: "Defense-in-depth Lv.3 guard; Lv.1 JunctionLink::mint_commit_with_report already \
                  forbids UNTRUSTED_IN and RESTRICT_EPHEMERAL before minting Commit clearance.",
@@ -1041,7 +1053,7 @@ pub const MONITORED_ERROR_EXCLUSIONS: &[MonitoredErrorExclusion] = &[
     MonitoredErrorExclusion {
         enum_name: "PagerError",
         variant_name: "InvalidBoundSpec",
-        reason: "Defensive post-atlas guard unreachable once AtlasError::InvalidPolicy passes.",
+        reason: "Defensive post-graph guard unreachable once GraphError::InvalidPolicy passes.",
     },
 ];
 
@@ -1076,7 +1088,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnk",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnk_spec.rs",
         corruption_tests: &[(
-            "crates/store/tests/spec_and_package.rs",
+            "apps/liminika/cli/tests/spec_and_package.rs",
             "lmnk_metamorphic_canonical_and_local_order_invariance",
         )],
     },
@@ -1084,7 +1096,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkp",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkp_package.rs",
         corruption_tests: &[(
-            "crates/store/tests/fault_injection_store.rs",
+            "apps/liminika/cli/tests/fault_injection_store.rs",
             "lmnkp_package_torn_write_bitrot_and_truncation_fail_closed",
         )],
     },
@@ -1092,7 +1104,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkc",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkc_container.rs",
         corruption_tests: &[(
-            "crates/core/tests/container_fault_injection.rs",
+            "substrate/abstraction/core/tests/container_fault_injection.rs",
             "lmnkc_container_torn_write_bitrot_and_zero_truncation_fail_closed",
         )],
     },
@@ -1100,7 +1112,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: ".lmnkl",
         fuzz_target_rel: "fuzz/fuzz_targets/lmnkl_state.rs",
         corruption_tests: &[(
-            "crates/store/tests/fault_injection_store.rs",
+            "apps/liminika/cli/tests/fault_injection_store.rs",
             "lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery",
         )],
     },
@@ -1108,7 +1120,7 @@ pub const EXTERNAL_FORMAT_COVERAGE: &[ExternalFormatCoverage] = &[
         format_name: "http+sse+json",
         fuzz_target_rel: "fuzz/fuzz_targets/bridge_llama_parser.rs",
         corruption_tests: &[(
-            "bridges/llama/tests/fault_injection_and_confinement.rs",
+            "apps/liminika/llama/tests/fault_injection_and_confinement.rs",
             "ten_fault_injection_scenarios_and_hit_count_guards_fail_closed",
         )],
     },

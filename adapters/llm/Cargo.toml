@@ -10,7 +10,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "Official LLM domain adapter over LiminiKa (math, null calibration, SimHash, RoPE steering, and optional runtime bridge)"
+description = "Pure domain-translation LLM adapter over LiminiKa (math, null calibration, SimHash, RoPE steering, WASM-capable runtime bridge)"
 
 [lib]
 name = "liminika_llm"
@@ -18,16 +18,15 @@ crate-type = ["rlib"]
 
 [features]
 default = ["runtime"]
-runtime = ["dep:liminika-host", "dep:liminika-store", "dep:liminika-spec"]
+runtime = ["dep:liminika-runtime", "dep:liminika-spec"]
 
 [dependencies]
-liminika-core = { version = "0.9.0", path = "../../crates/core" }
-liminika-host = { version = "0.9.0", path = "../../crates/host", optional = true }
-liminika-kernel = { version = "0.9.0", path = "../../crates/kernel" }
-liminika-liminal = { version = "0.9.0", path = "../../crates/liminal" }
+liminika-core = { version = "0.9.0", path = "../../substrate/abstraction/core" }
+liminika-kernel = { version = "0.9.0", path = "../../substrate/abstraction/kernel" }
+liminika-liminal = { version = "0.9.0", path = "../../substrate/abstraction/liminal" }
 liminika-projection = { version = "0.9.0", path = "../projection" }
-liminika-spec = { version = "0.9.0", path = "../../crates/spec", optional = true }
-liminika-store = { version = "0.9.0", path = "../../crates/store", optional = true }
+liminika-runtime = { version = "0.9.0", path = "../../substrate/interpretation/runtime", optional = true }
+liminika-spec = { version = "0.9.0", path = "../../substrate/interpretation/spec", optional = true }
 
 [[test]]
 name = "runtime_bridge_e2e"

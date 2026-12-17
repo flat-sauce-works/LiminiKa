@@ -2,7 +2,7 @@
 
 LiminiKa is a personal, experimental playground exploring domain-agnostic boundary control runtimes and local LLM steering. Code is dual-licensed under **[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)** and documentation under **[CC BY 4.0](LICENSE-CC-BY-4.0)** so that anyone can freely explore, reuse, or take the ideas in their own direction.
 
-For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md), [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md), and [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md).
+For a concise summary of crate boundaries, hard invariants, and verification commands, see [`AGENTS.md`](./AGENTS.md), [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md), and [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md).
 
 ## Fork-First Approach
 
@@ -26,7 +26,7 @@ Keeping the repository permanently open and legally clear is the one non-negotia
   - **Non-commercial or restrictive terms** (e.g., CC-BY-NC, proprietary code, reverse-engineered binaries)
   - **Ambiguous origins** (code with unclear or missing license terms)
 - **Original or permissive only**: All submitted code must be original or sourced strictly from permissively licensed projects (MIT, Apache-2.0, BSD, ISC, Zlib).
-- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across root `deny.toml`, `bridges/llama/deny.toml`, and `eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
+- **Dependencies**: Any new dependencies in `Cargo.toml` or `ffi/CMakeLists.txt` must use permissive licenses. Rust dependencies and source files are checked automatically by `license-ip-gate` (`cargo-deny` across root `deny.toml`, `apps/liminika/llama/deny.toml`, and `archive/eval/candle_eval/deny.toml`, plus `cargo xtask --check-copyleft`) in CI.
 
 ---
 
@@ -34,14 +34,14 @@ Keeping the repository permanently open and legally clear is the one non-negotia
 
 - **Target branch**: Open Pull Requests against the **`develop`** branch (`main` holds release snapshots).
 - **Toolchain baseline**: Rust **Edition 2024**, MSRV **`1.100.0`**, **`resolver = "3"`**.
-- **3-role, 12-crate boundary** (11 root workspace crates + isolated `bridges/llama`, governed by `xtask/` `Envelope`):
+- **3-role, 12-crate boundary** (11 root workspace crates + isolated `apps/liminika/llama`, governed by `xtask/` `Envelope`):
   - `crates/` (`Abstraction`: `liminal`, `kernel`, `core`, `spec`, `host`, `store`, `cli`, `ffi`) stays 100% domain-agnostic with zero LLM code and must never depend on `adapters/`, `bridges/`, or `xtask`.
-  - `crates/spec`, `crates/host`, and `adapters/projection` remain zero external dependencies and zero `std::fs` (WASM-compatible); `adapters/llm` also keeps zero `std::fs`; isolated `bridges/llama` (`Realization`) keeps zero external crates, zero `std::fs`, and isolates `std::net` strictly to `transport.rs`.
-  - `crates/store` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto.
-  - `crates/ffi` depends strictly on `crates/{liminal,kernel,core}` (`0` external deps, `0` alloc, `0` float, `0 void*`).
-- **Unsafe code policy**: All 11 non-FFI crates (10 root crates + isolated `bridges/llama`) enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `crates/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
-- **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `crates/liminal/src/invariants.rs` and each crate's `invariants.rs`.
-- **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `tests/fixtures/`, `docs/architecture/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
+  - `substrate/interpretation/spec`, `substrate/interpretation/runtime`, and `adapters/projection` remain zero external dependencies and zero `std::fs` (WASM-compatible); `adapters/llm` also keeps zero `std::fs`; isolated `apps/liminika/llama` (`Realization`) keeps zero external crates, zero `std::fs`, and isolates `std::net` strictly to `transport.rs`.
+  - `platform/fs` is the sole crate permitted external cryptographic dependencies (`blake3`, `ed25519-dalek`, `getrandom`, `sha2`, `zeroize`); never add custom crypto.
+  - `substrate/interpretation/ffi` depends strictly on `crates/{liminal,kernel,core}` (`0` external deps, `0` alloc, `0` float, `0 void*`).
+- **Unsafe code policy**: All 11 non-FFI crates (10 root crates + isolated `apps/liminika/llama`) enforce `#![forbid(unsafe_code)]`. Minimal audited `unsafe` is confined strictly to `substrate/interpretation/ffi` (`ffi_ptr.rs`, capped at `19` blocks under `EA-03`) with `#![deny(unsafe_code)]`, `#![deny(unsafe_op_in_unsafe_fn)]`, `// SAFETY:` comments, and root `ffi_guard`/`catch_unwind`.
+- **Single-ledger constants**: Structural, fixed-point, and container framing constants belong in `substrate/abstraction/liminal/src/invariants.rs` and each crate's `invariants.rs`.
+- **Frozen archives**: Do not modify `CITATION.cff`, `docs/paper/`, `archive/fixtures/`, `archive/eval/benchmarks.md`, or `adapters/llm/src/pooling/startup_prior_probes.txt`.
 - **Formatting & language**: Pure LF (`\n`), `<= 120` columns (`.rs`/`.lmnk`), `<= 100` columns (C/C++), `< 2,000` prod LOC/file, two-line file + SPDX headers on source/config files (not on Markdown), and English comments/identifiers in source files (Issues, PRs, and Discussions are welcome in **English or Japanese**).
 - **Low-pressure & automated hygiene**: Outside `license-ip-gate`, failing formatting or build checks are never treated as rejections. Routine formatting and header normalization can be applied locally via `cargo xtask --fix` or on demand via the standalone `autofix` workflow.
 
@@ -63,21 +63,21 @@ Normalizes text files to LF, repairs two-line file + SPDX headers on non-frozen 
 
 ```bash
 cargo fmt --all -- --check
-cargo fmt --manifest-path bridges/llama/Cargo.toml -- --check
+cargo fmt --manifest-path apps/liminika/llama/Cargo.toml -- --check
 cargo deny --locked check advisories bans licenses sources
-cargo deny --locked --manifest-path bridges/llama/Cargo.toml --config bridges/llama/deny.toml check advisories bans licenses sources
-cargo deny --locked --manifest-path eval/candle_eval/Cargo.toml --config eval/candle_eval/deny.toml check advisories bans licenses sources
+cargo deny --locked --manifest-path apps/liminika/llama/Cargo.toml --config apps/liminika/llama/deny.toml check advisories bans licenses sources
+cargo deny --locked --manifest-path archive/eval/candle_eval/Cargo.toml --config archive/eval/candle_eval/deny.toml check advisories bans licenses sources
 cargo xtask --ci-local --skip-deny
 cargo xtask --check --hotspots
 cargo xtask --check-copyleft
 cargo xtask --check-cpp
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p liminika-llm --no-default-features --all-targets -- -D warnings
-cargo clippy --locked --manifest-path bridges/llama/Cargo.toml --all-targets -- -D warnings
+cargo clippy --locked --manifest-path apps/liminika/llama/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --workspace --all-targets --all-features
 cargo test --locked --workspace --doc --all-features
-cargo test --locked --manifest-path bridges/llama/Cargo.toml --all-targets
-cargo test --locked --manifest-path bridges/llama/Cargo.toml --doc
+cargo test --locked --manifest-path apps/liminika/llama/Cargo.toml --all-targets
+cargo test --locked --manifest-path apps/liminika/llama/Cargo.toml --doc
 ```
 
 ### Native C11 / C++20 C-ABI Checks (`ffi/`)

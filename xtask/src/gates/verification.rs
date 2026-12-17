@@ -553,7 +553,7 @@ pub fn check_invariant_obligations(
                     allow_ignored,
                 } => {
                     has_rust_test_anchor = true;
-                    if file.contains("crates/ffi/") {
+                    if file.contains("substrate/interpretation/ffi/") {
                         has_ctest_or_ffi_anchor = true;
                     }
                     let Ok(parsed) = tree.get_or_parse_rs(repo_root, file) else {

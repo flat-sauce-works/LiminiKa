@@ -1,0 +1,586 @@
+// name: apps/liminika/cli/tests/fault_injection_store.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! SQLite-style real-byte fault injection (Torn-Write, Silent Bitrot, 0-Byte Truncation, and
+//! orphaned atomic-save `.tmp` power-loss recovery) for `.lmnkl` v3 (`LocalStateStore`) and
+//! `.lmnkp` (`pack_lmnk_to_lmnkp` / `verify_lmnkp`), plus full error-variant boundary matrices for
+//! `IntegrityError`, `LmnkPackageError`, `SpecCompileError`, `StateIoError`, and
+//! `PathGuardError::InvalidUtf8`.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use liminika_core::{
+    BoundBank, CONTAINER_FLAG_LOCAL, CONTAINER_FLAG_SNAPSHOT, ContainerError, PendingMap,
+    SECTION_KIND_KERNEL_STATE, SectionInput, TraceBank, encode_container, required_container_len,
+};
+use liminika_kernel::{
+    KernelMode, KernelState, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL,
+    PhysicalBoundSpec, PortSpec, ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
+};
+use liminika_liminal::{
+    BoundaryPulse, LogicalEpoch, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, TagClause,
+};
+use liminika_platform_crypto::{
+    AuditedCryptoProvider, SigningKeyPair, compute_blake3_bytes, decode_lmnkl_for_space,
+    encode_lmnkl, verify_container_integrity, verify_lmnkp,
+};
+use liminika_platform_fs::validate_local_output_path;
+use liminika_runtime::{
+    DecayUnitSec, DormantSpaceState, HOST_BOUND_AXES, HOST_META_FLAG_LOCAL_ONLY, HOST_PENDING_CAP,
+    HOST_TRACE_CAP, HashAlgorithm, HostMeta, IntegrityError, IntegrityPolicy, LMNKL_SCHEMA_VERSION,
+    LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, PathGuardError, PersistenceMode,
+    SpaceStateStore, SpecCompileError, StateIoError, StateLoadExpectation, StateStoreError,
+    WallClockSec, compile_lmnk_source_to_graph, compile_spec_to_blueprint, compute_topology_crc32,
+    default_host_bounds, default_host_residual, digest_to_hex,
+};
+use liminika_spec::parse_and_validate_lmnk;
+
+use common::{
+    LocalStateStore, load_lmnkp_from_path, load_verifying_key_raw_file, pack_lmnk_to_lmnkp,
+    seal_container_sections_with_hash,
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "liminika_fault_{label}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn sample_topology() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 2;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_TEMPORAL,
+    );
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn sample_dormant_state(topo_crc: u32, epoch: u32) -> DormantSpaceState {
+    let mut kernel_state = KernelState::new(8_000, 0);
+    kernel_state.epoch_id = LogicalEpoch::new(epoch);
+    let bounds: [PhysicalBoundSpec; HOST_BOUND_AXES] = default_host_bounds();
+    let bound_bank = BoundBank::new(bounds, [8_000, 8_000]).unwrap();
+    let mut pulse = BoundaryPulse::zeroed();
+    pulse.epoch_id = LogicalEpoch::new(epoch);
+    DormantSpaceState {
+        meta: HostMeta {
+            schema_version: LMNKL_SCHEMA_VERSION,
+            origin_flags: HOST_META_FLAG_LOCAL_ONLY,
+            logical_epoch_id: LogicalEpoch::new(epoch),
+            last_active_unix_sec: WallClockSec::new(1_760_000_000 + u64::from(epoch)),
+            decay_unit_sec: DecayUnitSec::new(60),
+            topology_crc32: topo_crc,
+            space_binding_crc32: 0x1020_3040,
+            last_seen_parent_epoch: LogicalEpoch::new(epoch),
+            phase_window_bits: 0,
+            last_pulse: pulse,
+        },
+        kernel_state,
+        trace_bank: TraceBank::<HOST_TRACE_CAP>::empty(),
+        bound_bank,
+        pending_map: PendingMap::<HOST_PENDING_CAP>::empty(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct StoreFaultHits {
+    lmnkl_zero_trunc: usize,
+    lmnkl_torn_write: usize,
+    lmnkl_bitrot_all_bytes: usize,
+    lmnkl_atomic_tmp_recovery: usize,
+    lmnkp_zero_trunc: usize,
+    lmnkp_torn_write: usize,
+    lmnkp_bitrot_all_regions: usize,
+}
+
+impl StoreFaultHits {
+    fn assert_lmnkl_all_hit(&self) -> Result<(), String> {
+        for (name, count) in [
+            ("lmnkl_zero_trunc", self.lmnkl_zero_trunc),
+            ("lmnkl_torn_write", self.lmnkl_torn_write),
+            ("lmnkl_bitrot_all_bytes", self.lmnkl_bitrot_all_bytes),
+            ("lmnkl_atomic_tmp_recovery", self.lmnkl_atomic_tmp_recovery),
+        ] {
+            if count == 0 {
+                return Err(format!("lmnkl Hit-Count Guard failed: `{name}` == 0"));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_lmnkp_all_hit(&self) -> Result<(), String> {
+        for (name, count) in [
+            ("lmnkp_zero_trunc", self.lmnkp_zero_trunc),
+            ("lmnkp_torn_write", self.lmnkp_torn_write),
+            ("lmnkp_bitrot_all_regions", self.lmnkp_bitrot_all_regions),
+        ] {
+            if count == 0 {
+                return Err(format!("lmnkp Hit-Count Guard failed: `{name}` == 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn lmnkl_state_store_torn_write_bitrot_and_atomic_rollback_recovery() {
+    let dir = fresh_temp_dir("lmnkl");
+    let kp = SigningKeyPair::from_seed([0x31u8; 32]);
+    let vk = kp.verifying_key();
+    let policy = IntegrityPolicy::RequireSignature(vk);
+    let topo = sample_topology();
+    let topo_crc = compute_topology_crc32(&topo);
+    let state = sample_dormant_state(topo_crc, 42);
+
+    let expect = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x1020_3040,
+        is_local_only: true,
+    };
+    let store =
+        LocalStateStore::new(dir.clone(), PersistenceMode::Persistent, policy).with_signing_key(kp);
+    let rel = "state/space_a.lmnkl";
+    store
+        .save_state(rel, &state)
+        .expect("save healthy epoch 42");
+    let loaded = store
+        .load_state(rel, expect)
+        .expect("reload healthy epoch 42")
+        .expect("state present");
+    assert_eq!(loaded.meta.logical_epoch_id, LogicalEpoch::new(42));
+
+    let mut hits = StoreFaultHits::default();
+
+    // 1. Simulated power loss mid-atomic-save: orphaned partial `.tmp.*` sibling must NOT corrupt
+    //    the already-committed healthy `.lmnkl` state.
+    let target_file = dir.join("state").join("space_a.lmnkl");
+    let orphan_tmp = dir.join("state").join("space_a.lmnkl.tmp.99999");
+    fs::write(&orphan_tmp, b"PARTIAL_TORN_WRITE_BYTES").expect("write orphan tmp");
+    let recovered = store
+        .load_state(rel, expect)
+        .expect("healthy target must survive sibling orphan tmp")
+        .expect("state present");
+    assert_eq!(recovered.meta.logical_epoch_id, LogicalEpoch::new(42));
+    hits.lmnkl_atomic_tmp_recovery += 1;
+
+    // Read raw sealed `.lmnkl` bytes for exhaustive byte-level fault injection.
+    let valid_bytes = fs::read(&target_file).expect("read committed .lmnkl");
+    assert!(decode_lmnkl_for_space(&valid_bytes, expect, &policy).is_ok());
+
+    // 2. 0-byte truncation.
+    assert!(matches!(
+        decode_lmnkl_for_space(&[], expect, &policy),
+        Err(StateIoError::Integrity(IntegrityError::Container(
+            ContainerError::BufferTooSmall
+        )))
+    ));
+    assert!(matches!(
+        StateIoError::from(ContainerError::BufferTooSmall),
+        StateIoError::Container(ContainerError::BufferTooSmall)
+    ));
+    hits.lmnkl_zero_trunc += 1;
+
+    // 3. Torn-Write (sampled prefix cuts across every region 1..len-1).
+    let step = (valid_bytes.len() / 64).max(1);
+    let mut cut = 1usize;
+    while cut < valid_bytes.len() {
+        assert!(
+            decode_lmnkl_for_space(&valid_bytes[..cut], expect, &policy).is_err(),
+            "torn-write cut at {cut}/{} must fail closed",
+            valid_bytes.len()
+        );
+        hits.lmnkl_torn_write += 1;
+        cut += step;
+    }
+
+    // 4. Silent Bitrot across EVERY byte position (including SectionEntry::{kind, flags} at
+    //    bytes 64..64+16*N — sealed by BLAKE3 + Ed25519!).
+    for off in 0..valid_bytes.len() {
+        let mut flipped = valid_bytes.clone();
+        flipped[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            decode_lmnkl_for_space(&flipped, expect, &policy).is_err(),
+            "1-bit bitrot at offset {off}/{} must be rejected by sealed .lmnkl v3",
+            valid_bytes.len()
+        );
+        hits.lmnkl_bitrot_all_bytes += 1;
+    }
+
+    // 5. Disk-level corrupt write into target file fails closed through `LocalStateStore::load_state`.
+    let mut disk_corrupt = valid_bytes;
+    disk_corrupt[66] ^= 0x01; // SectionEntry::flags bit
+    fs::write(&target_file, &disk_corrupt).expect("write corrupt disk state");
+    let err = store
+        .load_state(rel, expect)
+        .expect_err("corrupt .lmnkl on disk must fail closed");
+    assert!(matches!(err, StateStoreError::VerificationFailed(_)));
+
+    hits.assert_lmnkl_all_hit()
+        .expect("lmnkl fault Hit-Count Guard");
+    assert!(StoreFaultHits::default().assert_lmnkl_all_hit().is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lmnkp_package_torn_write_bitrot_and_truncation_fail_closed() {
+    let dir = fresh_temp_dir("lmnkp");
+    let res_payload = b"immutable-calibration-blob-v1";
+    let res_path = dir.join("calib.bin");
+    fs::write(&res_path, res_payload).expect("write resource");
+    let res_hex = digest_to_hex(&compute_blake3_bytes(res_payload));
+
+    let spec_src = format!(
+        "resource calib {{\n    path = \"calib.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
+         space root {{\n    role = anchor\n    allow_bypass = true\n    sig_hint = 0x10203040\n}}\n"
+    );
+    let kp = SigningKeyPair::from_seed([0x55u8; 32]);
+    let vk = kp.verifying_key();
+    let policy = IntegrityPolicy::RequireSignature(vk);
+
+    let pkg = pack_lmnk_to_lmnkp(
+        &spec_src,
+        Some(&dir),
+        true,
+        HashAlgorithm::Blake3,
+        Some(&kp),
+    )
+    .expect("pack signed .lmnkp");
+    assert!(verify_lmnkp(pkg.clone(), &policy).is_ok());
+
+    let mut hits = StoreFaultHits::default();
+
+    // 1. 0-byte truncation.
+    assert!(verify_lmnkp(Vec::new(), &policy).is_err());
+    hits.lmnkp_zero_trunc += 1;
+
+    // 2. Torn-Write across LFH, payloads, CDH, and EOCD.
+    let step = (pkg.len() / 64).max(1);
+    let mut cut = 1usize;
+    while cut < pkg.len() {
+        assert!(
+            verify_lmnkp(pkg[..cut].to_vec(), &policy).is_err(),
+            ".lmnkp torn-write cut at {cut}/{} must fail closed",
+            pkg.len()
+        );
+        hits.lmnkp_torn_write += 1;
+        cut += step;
+    }
+
+    // 3. Silent Bitrot across EVERY SINGLE BYTE of the signed `.lmnkp` package (LFH, extra TLV,
+    //    payloads, CDH including `version_made_by`, EOCD, and Ed25519 signature).
+    for off in 0..pkg.len() {
+        let mut flipped = pkg.clone();
+        flipped[off] ^= 1u8 << ((off % 8) as u8);
+        assert!(
+            verify_lmnkp(flipped, &policy).is_err(),
+            ".lmnkp 1-bit flip at offset {off}/{} must fail closed",
+            pkg.len()
+        );
+        hits.lmnkp_bitrot_all_regions += 1;
+    }
+
+    hits.assert_lmnkp_all_hit()
+        .expect("lmnkp fault Hit-Count Guard");
+    assert!(StoreFaultHits::default().assert_lmnkp_all_hit().is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_error_boundary_matrix_covers_all_variants() {
+    let dir = fresh_temp_dir("err_matrix");
+    let kp = SigningKeyPair::from_seed([0x77u8; 32]);
+    let vk = kp.verifying_key();
+
+    // 1. PathGuardError::InvalidUtf8 (portable unpaired UTF-16 surrogate on Windows / 0xFF on Unix).
+    #[cfg(windows)]
+    let bad_os: OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0x0061, 0xD800, 0x0062])
+    };
+    #[cfg(unix)]
+    let bad_os: OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'a', 0xFF, b'b'])
+    };
+    let bad_utf8_path = PathBuf::from(bad_os);
+    assert_eq!(
+        validate_local_output_path(&bad_utf8_path),
+        Err(PathGuardError::InvalidUtf8)
+    );
+
+    // 2. IntegrityError::{Io, PolicyRequirementUnmet}
+    let missing_key = dir.join("does_not_exist.pub");
+    assert!(matches!(
+        load_verifying_key_raw_file(&missing_key),
+        Err(IntegrityError::Io(_))
+    ));
+    let unsigned_sec = [SectionInput {
+        kind: SECTION_KIND_KERNEL_STATE,
+        flags: 0,
+        payload: &[1u8; 20],
+    }];
+    let unsigned_hash = seal_container_sections_with_hash(
+        HashAlgorithm::Blake3,
+        CONTAINER_FLAG_LOCAL | CONTAINER_FLAG_SNAPSHOT,
+        0,
+        WallClockSec::ZERO,
+        &unsigned_sec,
+        None,
+    )
+    .expect("seal hash-only container");
+    assert!(matches!(
+        verify_container_integrity(&unsigned_hash, &IntegrityPolicy::RequireSignature(vk)),
+        Err(IntegrityError::PolicyRequirementUnmet)
+    ));
+
+    // 3. StateIoError::{MissingLocalSnapshotFlags, Integrity, Io}
+    let missing_flags_len = required_container_len(&unsigned_sec).unwrap();
+    let mut missing_flags_buf = vec![0u8; missing_flags_len];
+    let n = encode_container(
+        CONTAINER_FLAG_SNAPSHOT, // missing CONTAINER_FLAG_LOCAL
+        0,
+        0,
+        &unsigned_sec,
+        &mut missing_flags_buf,
+    )
+    .unwrap();
+    missing_flags_buf.truncate(n);
+    assert_eq!(
+        decode_lmnkl_for_space(
+            &missing_flags_buf,
+            StateLoadExpectation {
+                topology_crc32: 0,
+                space_binding_crc32: 0,
+                is_local_only: true,
+            },
+            &IntegrityPolicy::AllowUnsigned
+        ),
+        Err(StateIoError::MissingLocalSnapshotFlags)
+    );
+    let topo = sample_topology();
+    let topo_crc = compute_topology_crc32(&topo);
+    let state = sample_dormant_state(topo_crc, 7);
+    let expect_local = StateLoadExpectation {
+        topology_crc32: topo_crc,
+        space_binding_crc32: 0x1020_3040,
+        is_local_only: true,
+    };
+    let unsigned_lmnkl = encode_lmnkl(&state, None).expect("encode unsigned lmnkl");
+    assert!(matches!(
+        decode_lmnkl_for_space(
+            &unsigned_lmnkl,
+            expect_local,
+            &IntegrityPolicy::RequireSignature(vk)
+        ),
+        Err(StateIoError::Integrity(
+            IntegrityError::PolicyRequirementUnmet
+        ))
+    ));
+    let dir_as_state = dir.join("dir_as_state.lmnkl");
+    fs::create_dir_all(&dir_as_state).expect("create directory at state path");
+    let state_store = LocalStateStore::new(
+        dir.clone(),
+        PersistenceMode::Persistent,
+        IntegrityPolicy::AllowUnsigned,
+    );
+    let io_err_check = state_store
+        .load_state_file_for_space("dir_as_state.lmnkl", expect_local)
+        .expect_err("loading a directory as a .lmnkl state file must return StateIoError::Io");
+    assert!(matches!(io_err_check, StateIoError::Io(_)));
+
+    // 4. SpecCompileError::{Spec, Graph, InvalidParentPortBinding, TopologyLimit}
+    let bad_spec_err = compile_lmnk_source_to_graph(
+        "space bad { role = anchor",
+        "bad.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect_err("syntax error maps to SpecCompileError::Spec");
+    assert!(matches!(bad_spec_err, SpecCompileError::Spec(_)));
+
+    let valid_doc = parse_and_validate_lmnk("space root { role = anchor }\n").unwrap();
+    let bad_res = ResidualPolicy::new(KernelMode::Strict, 0, 8, 0);
+    let graph_err = compile_lmnk_source_to_graph(
+        "space root { role = anchor }\n",
+        "bad_pol.lmnk",
+        default_host_bounds(),
+        bad_res,
+    )
+    .expect_err("invalid residual policy maps to SpecCompileError::Graph");
+    assert!(matches!(graph_err, SpecCompileError::Graph(_)));
+
+    let mut bad_parent_doc = parse_and_validate_lmnk(
+        "space root {\n    role = anchor\n    port p0 { slot = 0 role = anchor }\n\
+         space child { parent_port = p0 role = subspace }\n}\n",
+    )
+    .unwrap();
+    bad_parent_doc.spaces[1].parent = Some("ghost_parent".to_string());
+    let pp_err = compile_spec_to_blueprint(
+        &bad_parent_doc,
+        "pp.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect_err("unknown parent maps to InvalidParentPortBinding");
+    assert!(matches!(
+        pp_err,
+        SpecCompileError::InvalidParentPortBinding { .. }
+    ));
+
+    // Trigger SpecCompileError::TopologyLimit when compiled space exceeds `MAX_PORTS` (16).
+    let mut full_ports_src = String::from("space root {\n    role = anchor\n");
+    for i in 0..16 {
+        full_ports_src.push_str(&format!("    port p{i} {{ slot = {i} role = temporal }}\n"));
+    }
+    full_ports_src.push_str("}\n");
+    let mut full_doc = parse_and_validate_lmnk(&full_ports_src).expect("parse 16-port doc");
+    let extra_port = full_doc.spaces[0].ports[0].clone();
+    full_doc.spaces[0].ports.push(extra_port);
+    let lim_err = compile_spec_to_blueprint(
+        &full_doc,
+        "limit.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect_err("17 ports must trigger SpecCompileError::TopologyLimit");
+    assert!(matches!(lim_err, SpecCompileError::TopologyLimit { .. }));
+    let _ = valid_doc;
+
+    // 5. LmnkPackageError::{ChecksumMismatch, SpanViolation, AlignmentViolation, Compile, Io}
+    let mut b = LmnkPackageBuilder::new();
+    b.add_entry("hello.txt", b"payload-bytes".to_vec(), false)
+        .unwrap();
+    let good_zip = b.build().unwrap();
+
+    // ChecksumMismatch: flip 1 byte inside entry payload without touching CRC32 in headers.
+    let mut bad_crc = good_zip.clone();
+    let payload_off = bad_crc
+        .windows(b"payload-bytes".len())
+        .position(|w| w == b"payload-bytes")
+        .expect("find payload");
+    bad_crc[payload_off] ^= 0xFF;
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_crc),
+        Err(LmnkPackageError::ChecksumMismatch { .. })
+    ));
+
+    // SpanViolation: corrupt CD local_header_offset so entry span collides / leaves gap.
+    let cd_sig = 0x0201_4B50u32.to_le_bytes();
+    let cd_pos = good_zip.windows(4).position(|w| w == cd_sig).expect("cd");
+    let mut bad_span = good_zip;
+    bad_span[cd_pos + 42..cd_pos + 46].copy_from_slice(&4u32.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_span),
+        Err(LmnkPackageError::SpanViolation(_)) | Err(LmnkPackageError::MalformedArchive(_))
+    ));
+    let mut b2 = LmnkPackageBuilder::new();
+    b2.add_entry("a.bin", vec![1u8; 8], false).unwrap();
+    b2.add_entry("b.bin", vec![2u8; 8], false).unwrap();
+    let mut two_zip = b2.build().unwrap();
+    // Make second entry's CD local_header_offset point to entry 0's offset (0) -> exact overlap SpanViolation!
+    let first_cd = two_zip.windows(4).position(|w| w == cd_sig).unwrap();
+    let second_cd = first_cd + 46 + "a.bin".len();
+    assert_eq!(&two_zip[second_cd..second_cd + 4], &cd_sig);
+    two_zip[second_cd + 42..second_cd + 46].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(two_zip),
+        Err(LmnkPackageError::SpanViolation(_)) | Err(LmnkPackageError::HeaderMismatch(_))
+    ));
+
+    // AlignmentViolation: sealed archive whose declared immutable resource is NOT 64B-aligned.
+    let res_bytes = b"align-check-payload";
+    let res_hex = digest_to_hex(&compute_blake3_bytes(res_bytes));
+    let res_spec = format!(
+        "resource bad_align {{\n    path = \"bad_align.bin\"\n    blake3 = \"{res_hex}\"\n}}\n\
+         space root {{ role = anchor }}\n"
+    );
+    let (_, _, res_graph) = compile_lmnk_source_to_graph(
+        &res_spec,
+        "source.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect("compile res_spec");
+    let pub_crc = res_graph.public_base_crc32();
+    let canonical_manifest = format!(
+        "{{\n  \"format\": \"lmnkp\",\n  \"format_version\": 2,\n  \
+         \"public_base_crc32\": \"0x{pub_crc:08x}\",\n  \"space_count\": 1,\n  \
+         \"resource_count\": 1,\n  \"hash_algorithm\": \"blake3\",\n  \
+         \"source_entry\": \"source.lmnk\"\n}}\n"
+    );
+    let res_container = seal_container_sections_with_hash(
+        HashAlgorithm::Blake3,
+        liminika_core::CONTAINER_FLAG_PORTABLE_PACKAGE | liminika_core::CONTAINER_FLAG_IMMUTABLE,
+        pub_crc,
+        WallClockSec::ZERO,
+        &[SectionInput {
+            kind: liminika_core::SECTION_KIND_TRACE_BANK,
+            flags: 0,
+            payload: res_bytes,
+        }],
+        None,
+    )
+    .expect("seal valid immutable resource container");
+    let mut unaligned_b = LmnkPackageBuilder::new();
+    unaligned_b
+        .add_entry("manifest.json", canonical_manifest.into_bytes(), false)
+        .unwrap();
+    unaligned_b
+        .add_entry("source.lmnk", res_spec.into_bytes(), false)
+        .unwrap();
+    unaligned_b
+        .add_entry("resources/bad_align.bin", res_container, false)
+        .unwrap();
+    let unaligned_zip = unaligned_b
+        .build_sealed_with_port(HashAlgorithm::Blake3, &AuditedCryptoProvider, None)
+        .unwrap();
+    let align_err = verify_lmnkp(unaligned_zip, &IntegrityPolicy::RequireContentHash)
+        .expect_err("unaligned immutable resource must fail");
+    assert!(
+        matches!(align_err, LmnkPackageError::AlignmentViolation(_)),
+        "expected AlignmentViolation, got {align_err:?}"
+    );
+
+    // Compile: invalid `.lmnk` passed to `pack_lmnk_to_lmnkp`.
+    assert!(matches!(
+        pack_lmnk_to_lmnkp("space broken {", None, true, HashAlgorithm::Blake3, None),
+        Err(LmnkPackageError::Compile(_))
+    ));
+
+    // Io: loading a non-existent `.lmnkp` path.
+    assert!(matches!(
+        load_lmnkp_from_path(Path::new(&dir.join("missing.lmnkp"))),
+        Err(LmnkPackageError::Io(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

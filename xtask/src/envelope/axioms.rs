@@ -3,38 +3,20 @@
 
 //! Declarative `Envelope Axioms` constitution (`Human > Envelope > System`).
 //!
-//! Symmetric counterpart to `crates/liminal/src/axiom.rs` (`System` Lv.0): pure `const`
-//! definitions with zero filesystem I/O and zero dependencies on `scanner/` or `gates/`.
+//! Symmetric counterpart to `substrate/abstraction/liminal/src/axiom.rs` (`System` Lv.0): pure
+//! `const` definitions with zero filesystem I/O and zero dependencies on `scanner/` or `gates/`.
 //!
 //! Closed five-axiom kernel (`EA-01`..`EA-05`) governing static verification over shared
-//! [`crate::scanner::RustIr`]:
-//! - **EA-01 (`CapabilityMonotonicity`)**: `ObservedCaps(file) ⊆ AllowedCaps(file)` with
-//!   exact-span `#[cfg(test)]` removal, fail-closed syntax/delimiter balance, and banned
-//!   `std`/`core` aliases or wildcards.
-//! - **EA-02 (`RelativeTopology`)**: Auto-computed `Rank 0 / 1 / 2` x `AbstractionDomain` (Laws
-//!   R1–R3) connected to `RustIr` token extraction.
-//! - **EA-03 (`FfiPointerFlow`)**: Isolates all raw-pointer primitives in `crates/ffi` strictly
-//!   to `crates/ffi/src/ffi_ptr.rs`, enforces token-based `*const -> *mut` prohibition, crate-top
-//!   `#![forbid(unsafe_code)]`, and `ffi_guard`/`catch_unwind` wrapping on every
-//!   `pub [unsafe] extern "C" fn` export.
-//! - **EA-04 (`TransitiveTypeClosure`)**: Enforces (1) transitive `struct`+`enum` payload closure
-//!   over `forbid_raw_string` security errors + `SlotHookError`, (2) secret-bearing type derive
-//!   bans, Move-only `Clone` prohibition, and raw-return declassification bans on `impl Confined*`,
-//!   (3) non-vacuous `impl Drop` full-capacity scrub duty on raw secret buffers and verified-wrapper
-//!   discipline on composite secret types, and (4) `TelemetryScope::PublicOnly` /
-//!   `PackScope::PublicOnly` and `public_*` isolation.
-//! - **EA-05 (`NonVacuousProofWitness`)**: Bans bare ```` ```compile_fail ```` doctests lacking an
-//!   explicit rustc error code (e.g., `,E0277`), extends excision tombstones to `eval/`/`fuzz/`
-//!   and `//` comments, and enforces `src/bin/*.rs` coverage.
+//! [`crate::scanner::RustIr`].
 
 /// Closed identifier for the five `Envelope Axioms` (`EA-01`..`EA-05`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeAxiomId {
     /// EA-01: `ObservedCaps(file) ⊆ AllowedCaps(file)` with fail-closed `RustIr` parsing.
     Ea01CapabilityMonotonicity,
-    /// EA-02: Relative Topology Laws R1–R3 (`Rank 0 / 1 / 2` x `AbstractionDomain`).
+    /// EA-02: Relative Topology Laws R1-R3 (`Rank 0 / 1 / 2` x `AbstractionDomain`).
     Ea02RelativeTopology,
-    /// EA-03: FFI pointer flow confinement (`crates/ffi/src/ffi_ptr.rs`) and `extern "C"` guards.
+    /// EA-03: FFI pointer flow confinement (`substrate/interpretation/ffi/src/ffi_ptr.rs`).
     Ea03FfiPointerFlow,
     /// EA-04: Transitive security error & secret type closure across `struct` + `enum` graphs.
     Ea04TransitiveTypeClosure,
@@ -47,7 +29,7 @@ pub enum EnvelopeAxiomId {
 pub struct EnvelopeAxiomSpec {
     /// Stable axiom identifier.
     pub id: EnvelopeAxiomId,
-    /// Short code (`"EA-01"`, `"EA-02"`, `"EA-03"`, `"EA-04"`, `"EA-05"`).
+    /// Short code (`"EA-01"`..`"EA-05"`).
     pub code: &'static str,
     /// Concise title.
     pub title: &'static str,
@@ -93,12 +75,12 @@ pub const ENVELOPE_AXIOMS: &[EnvelopeAxiomSpec] = &[
 /// (`use <root>::*;`) inside all `System` crate production `src/` files (Axiom EA-01).
 pub const BANNED_STD_ALIAS_OR_WILDCARD_ROOTS: &[&str] = &["std", "core"];
 
-/// Sole file inside `crates/ffi/src/` permitted to perform raw pointer dereferencing, offset
-/// arithmetic, `ptr::write*`, or `slice::from_raw_parts*` inside `unsafe` blocks (Axiom EA-03).
-pub const FFI_PTR_THIN_SHELL_FILE: &str = "crates/ffi/src/ffi_ptr.rs";
+/// Sole file inside `substrate/interpretation/ffi/src/` permitted to perform raw pointer
+/// dereferencing, offset arithmetic, `ptr::write*`, or `slice::from_raw_parts*` (Axiom EA-03).
+pub const FFI_PTR_THIN_SHELL_FILE: &str = "substrate/interpretation/ffi/src/ffi_ptr.rs";
 
 /// Raw-pointer operations strictly forbidden inside any `unsafe { ... }` block outside
-/// [`FFI_PTR_THIN_SHELL_FILE`] in `crates/ffi/src/` (Axiom EA-03).
+/// [`FFI_PTR_THIN_SHELL_FILE`] in `substrate/interpretation/ffi/src/` (Axiom EA-03).
 pub const FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL: &[&str] = &[
     "from_raw_parts",
     "from_raw_parts_mut",
@@ -133,40 +115,42 @@ pub const FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL: &[&str] = &[
 ];
 
 /// Free-function / enum-variant calls permitted alongside `ffi_ptr::*` inside `unsafe { ... }`
-/// blocks outside [`FFI_PTR_THIN_SHELL_FILE`] in `crates/ffi/src/` (Axiom EA-03).
+/// blocks outside [`FFI_PTR_THIN_SHELL_FILE`] (Axiom EA-03).
 pub const FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS: &[&str] = &["Ok", "Err", "Some"];
 
-/// Method calls permitted inside `unsafe { ... }` blocks outside [`FFI_PTR_THIN_SHELL_FILE`] in
-/// `crates/ffi/src/` (Axiom EA-03).
+/// Method calls permitted inside `unsafe { ... }` blocks outside [`FFI_PTR_THIN_SHELL_FILE`]
+/// (Axiom EA-03).
 pub const FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS: &[&str] = &["get", "is_null"];
 
 /// Explicitly locked `Rank 2` thin-shell files permitted to reference `std::os` in `System`
 /// production `src/` (Axiom EA-01 Default-Deny otherwise).
 pub const EA01_ALLOWED_STD_OS_SRC_FILES: &[&str] = &[
-    "crates/store/src/fs_io.rs",
-    "crates/store/src/path_guard.rs",
+    "platform/fs/src/fs_io.rs",
+    "platform/fs/src/path_guard.rs",
+    "platform/process/src/acl.rs",
 ];
 
 /// Explicitly locked `Rank 2` thin-shell files permitted to reference `std::env` in `System`
 /// production `src/` (Axiom EA-01 Default-Deny otherwise).
 pub const EA01_ALLOWED_STD_ENV_SRC_FILES: &[&str] = &[
-    "crates/cli/src/main.rs",
-    "crates/cli/src/commands.rs",
-    "crates/store/src/fs_io.rs",
+    "platform/process/src/acl.rs",
+    "apps/liminika/cli/src/main.rs",
+    "apps/liminika/cli/src/commands.rs",
 ];
 
 /// Approved panic-boundary wrapper function identifiers required at the root of every
-/// `pub [unsafe] extern "C" fn` body in `crates/ffi/src/` (Axiom EA-03).
+/// `pub [unsafe] extern "C" fn` body in `substrate/interpretation/ffi/src/` (Axiom EA-03).
 pub const FFI_REQUIRED_GUARD_CALLEES: &[&str] = &["ffi_guard", "ffi_guard_val", "catch_unwind"];
 
 /// Repository directory prefixes scanned by Axiom EA-05 for bare ```` ```compile_fail ```` and
 /// disallowed ```` ```ignore ```` / ```` ```no_run ```` doctests.
 pub const EA05_COMPILE_FAIL_SCAN_PREFIXES: &[&str] = &[
-    "crates/",
+    "substrate/",
     "adapters/",
-    "bridges/",
+    "platform/",
+    "apps/",
     "xtask/",
-    "eval/candle_eval/",
+    "archive/eval/candle_eval/",
     "fuzz/",
 ];
 
@@ -180,8 +164,10 @@ pub const EA05_ALLOWED_IGNORED_DOCTEST_FILES: &[&str] = &[];
 
 /// Non-enum security boundary error structs audited alongside `forbid_raw_string: true` entries
 /// in [`crate::envelope::MONITORED_ERROR_ENUMS`] under Axiom EA-04-1.
-pub const EA04_MONITORED_ERROR_STRUCTS: &[(&str, &str)] =
-    &[("crates/host/src/pager.rs", "SlotHookError")];
+pub const EA04_MONITORED_ERROR_STRUCTS: &[(&str, &str)] = &[(
+    "substrate/interpretation/runtime/src/pager.rs",
+    "SlotHookError",
+)];
 
 /// Raw string, path, character, and heap byte-buffer type names forbidden anywhere in the
 /// transitive field/variant closure of security boundary error types (Axiom EA-04-1).
@@ -218,53 +204,144 @@ pub const EA04_ALLOWED_SCALAR_LEAF_TYPES: &[&str] = &[
     "PhantomData",
 ];
 
-/// Secret-bearing types strictly enforced as Move-only (forbidding both `#[derive(Clone)]` and
-/// manual `impl Clone`) under Axiom EA-04-2.
-pub const EA04_MOVE_ONLY_SECRET_TYPES: &[&str] = &[
-    "ConfinedText",
-    "ConfinedAuthToken",
-    "ConfinedWireBody",
-    "ConfinedTurnResult",
-    "BoundaryTextItem",
-    "PackCandidate",
-    "ScopedPackOutcome",
-    "LoopbackConfinedRequest",
-    "SigningKeyPair",
-    "OverlayTransientState",
-    "OverlayPool",
-    "UpwardInterpreter",
-    "StreamArbiter",
-];
+/// Memory zeroization duty enforced by Axiom EA-04-3 on a confined or secret-bearing type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretScrubDuty {
+    /// No direct raw buffer owned by this type.
+    None,
+    /// Must implement a non-vacuous production `impl Drop` invoking [`EA04_SCRUB_CALLEE_NAMES`].
+    DropScrub(&'static str),
+    /// Composite wrapper delegating scrub duty to owned zeroized / `DropScrub` fields (`0` bare
+    /// `String`/`Vec` fields).
+    VerifiedWrapper(&'static str),
+}
 
-/// Raw-buffer secret-bearing types required to define a non-vacuous production `impl Drop` calling
-/// a recognized scrub primitive in [`EA04_SCRUB_CALLEE_NAMES`] (Axiom EA-04-3).
-pub const EA04_SCRUB_DROP_TYPES: &[(&str, &str)] = &[
-    ("crates/host/src/overlay.rs", "OverlayTransientState"),
-    ("crates/host/src/overlay.rs", "OverlayPool"),
-    ("adapters/llm/src/confinement.rs", "ConfinedText"),
-    ("adapters/llm/src/bridge.rs", "ShortTextEntry"),
-    ("adapters/llm/src/bridge.rs", "LlmTurnInput"),
-    ("adapters/llm/src/runtime_bridge/mod.rs", "SidecarTurnInput"),
-    ("bridges/llama/src/wire.rs", "ConfinedAuthToken"),
-    ("bridges/llama/src/wire.rs", "ConfinedWireBody"),
-    ("bridges/llama/src/stream_arbiter.rs", "UpwardInterpreter"),
-];
+/// Unified single-source-of-truth specification for secret-bearing and confined types
+/// (replacing duplicated derive, move-only, drop-scrub, and wrapper tables).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfinedSecretTypeSpec {
+    /// Exact Rust struct/enum identifier.
+    pub type_name: &'static str,
+    /// When `true`, forbids `CONFINED_FORBIDDEN_DERIVES` (`Debug`/`Display`/`Serialize`/etc.).
+    pub forbid_derives: bool,
+    /// When `true`, strictly Move-only (forbids `#[derive(Clone)]` and manual `impl Clone`).
+    pub move_only: bool,
+    /// Required deterministic memory-scrubbing discipline on `Drop`.
+    pub scrub: SecretScrubDuty,
+}
 
-/// Composite secret wrapper types whose drop-scrubbing is delegated structurally to zeroized or
-/// [`EA04_SCRUB_DROP_TYPES`] fields (verified to contain zero bare `String`/`Vec` fields,
-/// Axiom EA-04-3).
-pub const EA04_VERIFIED_SCRUB_WRAPPER_TYPES: &[(&str, &str)] = &[
-    ("adapters/llm/src/confinement.rs", "BoundaryTextItem"),
-    ("bridges/llama/src/wire.rs", "LoopbackConfinedRequest"),
-    ("bridges/llama/src/client.rs", "ConfinedTurnResult"),
-    ("crates/store/src/integrity.rs", "SigningKeyPair"),
-    ("bridges/llama/src/stream_arbiter.rs", "StreamArbiter"),
+/// Canonical unified table of secret-bearing types governed by Axiom EA-04 and
+/// `declassify_constitution`.
+pub const CONFINED_SECRET_TYPE_SPECS: &[ConfinedSecretTypeSpec] = &[
+    ConfinedSecretTypeSpec {
+        type_name: "DormantSpaceState",
+        forbid_derives: false,
+        move_only: false,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/state_store.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "OverlayTransientState",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/overlay.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "OverlayPool",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("substrate/interpretation/runtime/src/overlay.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedText",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/confinement.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "BoundaryTextItem",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("adapters/llm/src/confinement.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "PackCandidate",
+        forbid_derives: false,
+        move_only: true,
+        scrub: SecretScrubDuty::None,
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ScopedPackOutcome",
+        forbid_derives: false,
+        move_only: true,
+        scrub: SecretScrubDuty::None,
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ShortTextEntry",
+        forbid_derives: true,
+        move_only: false,
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/bridge.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "LlmTurnInput",
+        forbid_derives: true,
+        move_only: false,
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/bridge.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "SidecarTurnInput",
+        forbid_derives: true,
+        move_only: false,
+        scrub: SecretScrubDuty::DropScrub("adapters/llm/src/runtime_bridge/mod.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "SigningKeyPair",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("platform/crypto/src/lib.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedAuthToken",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/wire.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedWireBody",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/wire.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "LoopbackConfinedRequest",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/wire.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "ConfinedTurnResult",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/client.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "UpwardInterpreter",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::DropScrub("apps/liminika/llama/src/stream_arbiter.rs"),
+    },
+    ConfinedSecretTypeSpec {
+        type_name: "StreamArbiter",
+        forbid_derives: true,
+        move_only: true,
+        scrub: SecretScrubDuty::VerifiedWrapper("apps/liminika/llama/src/stream_arbiter.rs"),
+    },
 ];
 
 /// Recognized deterministic scrubbing callee identifiers satisfying non-vacuous `impl Drop` duty
 /// (empty `Drop` or `.clear()`-only fails closed under Axiom EA-04-3).
 pub const EA04_SCRUB_CALLEE_NAMES: &[&str] = &[
     "scrub_bytes_in_place",
+    "scrub_bytes",
     "scrub_vec_capacity",
     "scrub_string_capacity",
     "zero_scrub",
@@ -274,9 +351,9 @@ pub const EA04_SCRUB_CALLEE_NAMES: &[&str] = &[
 /// Source directory prefixes scanned by Axiom EA-04-4 for `PublicOnly` match-arm and `public_*`
 /// function body isolation.
 pub const EA04_PUBLIC_ISOLATION_SRC_PREFIXES: &[&str] = &[
-    "crates/host/src/",
+    "substrate/interpretation/runtime/src/",
     "adapters/llm/src/",
-    "bridges/llama/src/",
+    "apps/liminika/llama/src/",
 ];
 
 /// Function name prefixes audited for strict `PublicOnly` isolation under Axiom EA-04-4.

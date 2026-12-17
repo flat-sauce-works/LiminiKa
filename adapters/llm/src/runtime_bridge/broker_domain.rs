@@ -1,10 +1,10 @@
 // name: adapters/llm/src/runtime_bridge/broker_domain.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! [`BrokerDomain`] adapter binding [`LlmSlotCache`] to `liminika-host`'s single
-//! [`liminika_host::ResourceBroker`].
+//! [`BrokerDomain`] adapter binding [`LlmSlotCache`] to `liminika-runtime`'s single
+//! [`liminika_runtime::ResourceBroker`].
 
-use liminika_host::{
+use liminika_runtime::{
     AxisId, BrokerDomain, BrokerRecencyView, DomainId, ExecutorSlotId, OffloadTier, ReclaimResult,
     SpaceId,
 };
@@ -21,8 +21,8 @@ pub const DEFAULT_MAX_QUARANTINED_RESTORE_SLOTS: usize = 64;
 /// Hard upper bound for configurable quarantine table capacity (`256`).
 pub const MAX_QUARANTINED_RESTORE_SLOTS: usize = 256;
 
-/// [`BrokerDomain`] adapter binding an [`LlmSlotCache`] directly to `liminika-host`'s single
-/// [`liminika_host::ResourceBroker`] while keeping `crates/` (`0` LLM deps) strictly orthogonal.
+/// [`BrokerDomain`] adapter binding an [`LlmSlotCache`] directly to `liminika-runtime`'s single
+/// [`liminika_runtime::ResourceBroker`] while keeping `substrate/` (`0` LLM deps) strictly orthogonal.
 #[derive(Debug)]
 pub struct LlmBrokerDomain<'a> {
     domain_id: DomainId,
@@ -40,7 +40,7 @@ pub struct LlmBrokerDomain<'a> {
 }
 
 impl<'a> LlmBrokerDomain<'a> {
-    /// Creates a new [`LlmBrokerDomain`] exposing `cache` to [`liminika_host::ResourceBroker`].
+    /// Creates a new [`LlmBrokerDomain`] exposing `cache` to [`liminika_runtime::ResourceBroker`].
     #[must_use]
     pub fn new(
         domain_id: DomainId,

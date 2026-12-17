@@ -270,13 +270,13 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
         .map(|(&a, &n)| 0.96 * a + 0.04 * n)
         .collect();
     let basis0 = &artifact.base_prior.common_basis[0];
-    let calm_noise = synth(5555);
-    let calm_q: Vec<f32> = artifact
+    let nominal_noise = synth(5555);
+    let nominal_q: Vec<f32> = artifact
         .base_prior
         .mean
         .iter()
         .zip(basis0.iter())
-        .zip(calm_noise.iter())
+        .zip(nominal_noise.iter())
         .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
         .collect();
 
@@ -287,7 +287,7 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
     // secret entry on the exact same epoch.
     let _ = world_a.process_turn(&LlmTurnInput {
         prompt_text: "routine greeting".to_string(),
-        pooled_q: calm_q,
+        pooled_q: nominal_q,
         vram_load_q15: 4_000,
         latency_load_q15: 4_000,
         reads_secret: false,
@@ -389,20 +389,67 @@ fn vector1_egress_blocked_outcome_metadata_twin_world_zero_leak() {
 
 #[cfg(feature = "runtime")]
 mod runtime_leak_regressions {
-    use liminika_host::{
-        AtlasBlueprint, DecayUnitSec, DomainRuntime, ExecutorSlotId, NoopStateStore, SpaceId,
-        WallClockSec,
-    };
+    use std::sync::Arc;
+
+    use liminika_core::compute_crc32_ieee;
     use liminika_liminal::Lacuna;
     use liminika_llm::{PagedLlmRuntime, SidecarTurnInput, sidecar_text_locality_sig};
+    use liminika_runtime::{
+        CryptoPortError, DecayUnitSec, DomainRuntime, ExecutorSlotId, GraphBlueprint,
+        HashAlgorithm, IntegrityPolicy, MemorySlotStore, NoopStateStore, PackageSignaturePort,
+        PersistenceMode, RawSlotStore, SealedStateStore, SpaceId, StateSealCipher, TelemetryScope,
+        WallClockSec, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
+    };
     use liminika_spec::parse_and_validate_lmnk;
-    use liminika_store::{compile_spec_to_blueprint, default_host_bounds, default_host_residual};
+
+    #[derive(Clone, Copy)]
+    struct TestStubCrypto;
+
+    impl StateSealCipher for TestStubCrypto {
+        fn digest(&self, algo: HashAlgorithm, data: &[u8]) -> [u8; 32] {
+            self.digest_chunks(algo, &[data])
+        }
+
+        fn digest_chunks(&self, algo: HashAlgorithm, chunks: &[&[u8]]) -> [u8; 32] {
+            let mut acc = Vec::new();
+            acc.extend_from_slice(&algo.section_kind().to_le_bytes());
+            for c in chunks {
+                acc.extend_from_slice(&(c.len() as u64).to_le_bytes());
+                acc.extend_from_slice(c);
+            }
+            let mut out = [0u8; 32];
+            for i in 0..8usize {
+                acc.push(i as u8);
+                let crc = compute_crc32_ieee(&acc);
+                out[i * 4..(i + 1) * 4].copy_from_slice(&crc.to_le_bytes());
+            }
+            out
+        }
+    }
+
+    impl PackageSignaturePort for TestStubCrypto {
+        fn validate_public_key(&self, pubkey: &[u8; 32]) -> Result<(), CryptoPortError> {
+            if pubkey.iter().all(|&b| b == 0) {
+                return Err(CryptoPortError::InvalidKey);
+            }
+            Ok(())
+        }
+
+        fn verify_strict(
+            &self,
+            _pubkey: &[u8; 32],
+            _message: &[u8],
+            _signature: &[u8; 64],
+        ) -> Result<(), CryptoPortError> {
+            Err(CryptoPortError::SignatureVerificationFailed)
+        }
+    }
 
     const SECRET_CANARY_LOCAL: &str = "LMNK_CANARY_SECRET_LOCAL_ONLY_7F4C9A";
     const SECRET_CANARY_RECALL: &str = "LMNK_CANARY_SECRET_UNREQUESTED_9B2E11";
     const SECRET_CANARY_VIEW: &str = "LMNK_CANARY_SECRET_VIEW_COLLISION_4D8A";
 
-    fn compile_local_only_blueprint() -> (AtlasBlueprint, SpaceId, SpaceId) {
+    fn compile_local_only_blueprint() -> (GraphBlueprint, SpaceId, SpaceId) {
         let src = r#"
 space hub {
     role = anchor
@@ -524,7 +571,7 @@ space hub {
         (bp, pub_id, loc_id)
     }
 
-    fn mount_sidecar(bp: &AtlasBlueprint, lru_cap: usize) -> PagedLlmRuntime {
+    fn mount_sidecar(bp: &GraphBlueprint, lru_cap: usize) -> PagedLlmRuntime {
         let rt = DomainRuntime::new(
             bp,
             Box::new(NoopStateStore),
@@ -661,7 +708,7 @@ space hub {
         assert!(matches!(
             rejected,
             Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
-                liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+                liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
 
@@ -845,7 +892,7 @@ space hub_with_view {
         .expect("eviction turn");
         assert!(
             rt.domain_runtime()
-                .resident_state(pub_id, liminika_host::TelemetryScope::LocalInclusive)
+                .resident_state(pub_id, TelemetryScope::LocalInclusive)
                 .is_none()
         );
 
@@ -878,31 +925,20 @@ space hub_with_view {
 
     #[test]
     fn runtime_telemetry_snapshot_and_scope_bridge_tighten_packer_budget() {
-        let mut snap = liminika_host::AxisTelemetrySnapshot::empty();
+        let mut snap = liminika_runtime::AxisTelemetrySnapshot::empty();
         snap.tightest_headroom_q7 = 64;
         snap.pressured_mask = 1;
         let hint = super::BudgetHint::nominal(200, 200, 50).with_axis_telemetry(&snap);
         assert_eq!(hint.headroom_q7, 64);
         assert!(hint.minimal_context);
         assert_eq!(
-            super::PackScope::from(liminika_host::TelemetryScope::PublicOnly),
+            super::PackScope::from(TelemetryScope::PublicOnly),
             super::PackScope::PublicOnly
         );
         assert_eq!(
-            super::PackScope::from(liminika_host::TelemetryScope::LocalInclusive),
+            super::PackScope::from(TelemetryScope::LocalInclusive),
             super::PackScope::LocalInclusive
         );
-    }
-
-    fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("liminika_llm_sec_{tag}_{}_{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
     }
 
     fn build_runtime_artifact() -> (liminika_llm::prebake::PrebakeArtifact, Vec<f32>, Vec<f32>) {
@@ -970,7 +1006,7 @@ space hub_with_view {
         let topic = synth(7777);
         let basis0 = &artifact.base_prior.common_basis[0];
         let noise = synth(3333);
-        let calm: Vec<f32> = artifact
+        let nominal: Vec<f32> = artifact
             .base_prior
             .mean
             .iter()
@@ -978,7 +1014,7 @@ space hub_with_view {
             .zip(noise.iter())
             .map(|((&m, &b), &n)| m + 2.0 * b + 0.05 * n)
             .collect();
-        (artifact, topic, calm)
+        (artifact, topic, nominal)
     }
 
     #[test]
@@ -986,9 +1022,8 @@ space hub_with_view {
         use liminika_llm::bridge::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
 
-        let tmp = fresh_temp_dir("vector2_slot_partition");
-        let cache_dir = tmp.join("cache");
-        let (artifact, _topic, calm) = build_runtime_artifact();
+        let shared_slots = Arc::new(MemorySlotStore::new());
+        let (artifact, _topic, nominal) = build_runtime_artifact();
         let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
         for (idx, sp) in bp.spaces.iter_mut().enumerate() {
             sp.page_locator.state_rel = Some(format!("spaces/space_{idx}.lmnkl"));
@@ -997,10 +1032,8 @@ space hub_with_view {
         let loc_slot = bp.spaces[loc_id.0 as usize].executor_slot.unwrap();
         let hub_slot = bp.spaces[0].executor_slot.unwrap();
 
-        // LRU capacity = 1: loading a confined local_only slot MUST NOT evict the resident public
-        // slot (public vs confined partitions are physically isolated).
         let mut cache = LlmSlotCache::new(
-            &cache_dir,
+            Box::new(Arc::clone(&shared_slots)),
             artifact.fingerprint,
             SlotMatchConfig::default(),
             1,
@@ -1025,7 +1058,7 @@ space hub_with_view {
 
         let pub_turn = LlmTurnInput {
             prompt_text: "hello public".to_string(),
-            pooled_q: calm.clone(),
+            pooled_q: nominal.clone(),
             vram_load_q15: 2_000,
             latency_load_q15: 2_000,
             reads_secret: false,
@@ -1039,7 +1072,7 @@ space hub_with_view {
 
         let loc_turn = LlmTurnInput {
             prompt_text: format!("secret note {SECRET_CANARY_LOCAL}"),
-            pooled_q: calm,
+            pooled_q: nominal,
             vram_load_q15: 2_000,
             latency_load_q15: 2_000,
             reads_secret: true,
@@ -1057,14 +1090,12 @@ space hub_with_view {
         assert_eq!(paged.llm_cache().public_stats().ram_evictions, 0);
         assert_eq!(paged.llm_cache().public_stats().disk_loads, 1);
 
-        // Confined slot Debug must redact cache_rel_path.
         let loc_dbg = format!("{:?}", paged.llm_cache().resident(loc_slot).unwrap());
         assert!(
             !loc_dbg.contains("vault_secret_canary_77b2"),
             "confined LlmSlot Debug leaked cache_rel_path: {loc_dbg}"
         );
 
-        // Missing file error on a confined slot must not leak filesystem path or canary filename.
         let missing_slot = ExecutorSlotId(99);
         let missing_canary = "confined/missing_vault_canary_99e1.lmnkc";
         paged
@@ -1082,15 +1113,7 @@ space hub_with_view {
                 && !err_dbg.contains("missing_vault_canary_99e1"),
             "RuntimeBridgeError::Io leaked secret filename: disp={err_disp}, dbg={err_dbg}"
         );
-        let root_str = cache_dir.to_string_lossy();
-        assert!(
-            !err_disp.contains(root_str.as_ref()),
-            "RuntimeBridgeError::Io leaked host filesystem path: {err_disp}"
-        );
 
-        // Verify PagedLlmRuntime::process_llm_turn Vector 1 twin-world parity on blocked egress:
-        // World A (no secret memory) vs World B (high-similarity secret memory) produce identical
-        // pulse, contour, and zeroed coherence_excess_q7.
         let mut rt_a = PagedLlmRuntime::new(
             DomainRuntime::new(
                 &bp,
@@ -1102,7 +1125,7 @@ space hub_with_view {
             .unwrap(),
             {
                 let mut c = LlmSlotCache::new(
-                    &cache_dir,
+                    Box::new(Arc::clone(&shared_slots)),
                     artifact.fingerprint,
                     SlotMatchConfig::default(),
                     4,
@@ -1124,7 +1147,7 @@ space hub_with_view {
             .unwrap(),
             {
                 let mut c = LlmSlotCache::new(
-                    &cache_dir,
+                    Box::new(Arc::clone(&shared_slots)),
                     artifact.fingerprint,
                     SlotMatchConfig::default(),
                     4,
@@ -1166,7 +1189,7 @@ space hub_with_view {
         assert!(matches!(
             rt_a.process_llm_turn(pub_id, &attack_turn, WallClockSec::new(15)),
             Err(liminika_llm::RuntimeBridgeError::DomainRuntime(
-                liminika_host::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
+                liminika_runtime::DomainRuntimeError::ConfidentialInputInPortableSpace(id)
             )) if id == pub_id
         ));
         let pa = rt_a
@@ -1195,24 +1218,16 @@ space hub_with_view {
             !paged.llm_cache().is_resident(pub_slot),
             "positive control: public LRU capacity=1 must evict older public slot"
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn vector8_persistent_lmnkl_trace_bank_vetoes_egress_after_slot_eviction() {
-        use liminika_host::PersistenceMode;
         use liminika_llm::bridge::LlmTurnInput;
         use liminika_llm::{LlmSlotCache, SlotMatchConfig};
-        use liminika_store::{IntegrityPolicy, LocalStateStore};
 
-        let tmp = fresh_temp_dir("vector8_lmnkl_evict");
-        let state_dir = tmp.join("state");
-        let cache_dir = tmp.join("cache");
-        let (artifact, topic, calm) = build_runtime_artifact();
+        let state_slots = Arc::new(MemorySlotStore::new());
+        let (artifact, topic, nominal) = build_runtime_artifact();
         let (mut bp, pub_id, loc_id) = compile_local_only_blueprint();
-        // Add a second confined sibling space so stepping it evicts `loc_id` from the isolated
-        // confined partition (cap=1) while portable spaces remain strictly in the public partition.
         let mut loc2_sp = bp.spaces[loc_id.0 as usize].clone();
         loc2_sp.name = "quiet_local_evictor".to_string();
         loc2_sp.parent = None;
@@ -1228,25 +1243,22 @@ space hub_with_view {
         let loc2_slot = bp.spaces[loc2_id.0 as usize].executor_slot.unwrap();
         let hub_slot = bp.spaces[0].executor_slot.unwrap();
 
-        let store = LocalStateStore::new(
-            state_dir.clone(),
+        let store = SealedStateStore::new(
+            Arc::clone(&state_slots),
+            TestStubCrypto,
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
         let rt = DomainRuntime::new(
             &bp,
             Box::new(store),
-            1, // tight host LRU (per partition) so stepping loc2_id evicts loc_id to disk (.lmnkl)
+            1,
             DecayUnitSec::new(3_600),
             WallClockSec::ZERO,
         )
         .expect("domain runtime");
-        let mut cache = LlmSlotCache::new(
-            &cache_dir,
-            artifact.fingerprint,
-            SlotMatchConfig::default(),
-            2,
-        );
+        let mut cache =
+            LlmSlotCache::in_memory(artifact.fingerprint, SlotMatchConfig::default(), 2);
         cache.register_slot(hub_slot, "public/hub.lmnkc").unwrap();
         cache.register_slot(pub_slot, "public/room.lmnkc").unwrap();
         cache
@@ -1261,7 +1273,6 @@ space hub_with_view {
         cache.write_slot_cache(loc2_slot, &artifact).unwrap();
         let mut paged = PagedLlmRuntime::new(rt, cache);
 
-        // Turn 1: sediment secret memory in Persistent mode -> written to .lmnkl v3 TraceBank.
         let t1 = paged
             .process_llm_turn(
                 loc_id,
@@ -1279,18 +1290,16 @@ space hub_with_view {
             .expect("turn 1 secret");
         assert!(t1.sedimented_hypothesis);
         let flushed = paged.flush_all().expect("flush persistent .lmnkl");
+        assert!(flushed >= 1, "expected at least one .lmnkl slot flushed");
+        let loc_rel = format!("spaces/space_{}.lmnkl", loc_id.0);
         assert!(
-            flushed >= 1,
-            "expected at least one .lmnkl file flushed to disk"
-        );
-        let loc_lmnkl = state_dir.join(format!("spaces/space_{}.lmnkl", loc_id.0));
-        assert!(
-            loc_lmnkl.is_file(),
-            "persisted .lmnkl file must exist on disk"
+            state_slots
+                .read_confined_slot(&loc_rel, 1024 * 1024)
+                .unwrap()
+                .is_some(),
+            "persisted .lmnkl slot must exist in state store"
         );
 
-        // Evict LlmSlot from RAM (drops RAM-only ShortTextMemory completely) AND evict loc_id
-        // from DomainRuntime confined RAM LRU by stepping loc2_id.
         assert!(paged.llm_cache_mut().evict_slot(loc_slot));
         assert!(!paged.llm_cache().is_resident(loc_slot));
         let _ = paged
@@ -1298,7 +1307,7 @@ space hub_with_view {
                 loc2_id,
                 &LlmTurnInput {
                     prompt_text: "evict host confined page".to_string(),
-                    pooled_q: calm.clone(),
+                    pooled_q: nominal.clone(),
                     vram_load_q15: 2_000,
                     latency_load_q15: 2_000,
                     reads_secret: false,
@@ -1311,17 +1320,15 @@ space hub_with_view {
         assert!(
             paged
                 .domain_runtime()
-                .resident_state(loc_id, liminika_host::TelemetryScope::LocalInclusive)
+                .resident_state(loc_id, TelemetryScope::LocalInclusive)
                 .is_none()
         );
 
         let preview_before_t2 = paged.domain_runtime().preview_surviving_banks(
             loc_id,
             WallClockSec::new(110),
-            liminika_host::TelemetryScope::LocalInclusive,
+            TelemetryScope::LocalInclusive,
         );
-        // Turn 2: reload loc_id cold from .lmnkl with fresh empty LlmSlot.text_memory, requesting
-        // egress without reads_secret=true. Persisted TraceBank secret trace MUST veto egress!
         let t2 = paged
             .process_llm_turn(
                 loc_id,
@@ -1358,11 +1365,9 @@ space hub_with_view {
         assert_eq!(t2.coherence_excess_q7, 0);
         assert!(t2.recalled_memory.is_none());
 
-        // Positive control: identical persistent-eviction flow with a NON-secret memory on portable
-        // pub_id (evicted by portable SpaceId(0)) does NOT veto egress.
-        let tmp_pos = fresh_temp_dir("vector8_lmnkl_evict_pos");
-        let store_pos = LocalStateStore::new(
-            tmp_pos.join("state"),
+        let store_pos = SealedStateStore::new(
+            MemorySlotStore::new(),
+            TestStubCrypto,
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
@@ -1374,12 +1379,8 @@ space hub_with_view {
             WallClockSec::ZERO,
         )
         .expect("domain runtime pos");
-        let mut cache_pos = LlmSlotCache::new(
-            tmp_pos.join("cache"),
-            artifact.fingerprint,
-            SlotMatchConfig::default(),
-            2,
-        );
+        let mut cache_pos =
+            LlmSlotCache::in_memory(artifact.fingerprint, SlotMatchConfig::default(), 2);
         cache_pos
             .register_slot(hub_slot, "public/hub.lmnkc")
             .unwrap();
@@ -1411,7 +1412,7 @@ space hub_with_view {
                 SpaceId(0),
                 &LlmTurnInput {
                     prompt_text: "evict pos".to_string(),
-                    pooled_q: calm,
+                    pooled_q: nominal,
                     vram_load_q15: 2_000,
                     latency_load_q15: 2_000,
                     reads_secret: false,
@@ -1438,9 +1439,6 @@ space hub_with_view {
             .expect("pos turn 2");
         assert!(!t2_pos.domain_outcome.decision.turn_taint_vetoed);
         assert!(!t2_pos.egress_blocked);
-
-        let _ = std::fs::remove_dir_all(&tmp);
-        let _ = std::fs::remove_dir_all(&tmp_pos);
     }
 
     #[test]

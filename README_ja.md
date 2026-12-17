@@ -31,7 +31,7 @@
 - **GPU VRAM 値の補足**：`4,948 MiB` / `4,530 MiB` は `nvidia-smi` によるボード全体の使用量（ベースモデル重み・KV キャッシュ・CUDA コンテキスト・OS/WDDM オーバーヘッド込み）であり、LiminiKa の空間スロット追加による VRAM 増分は **`0 B`** です。
 - **純粋 CPU カーネル（`v0.9.0`、`+avx2,+fma`、`0 unsafe`、`0 alloc`、3 回中央値）**：`step_kernel_validated` 平常時（早期リターン） **`65.67 ns/step`**、動的フル経路 **`249.24 ns/step`**、`scale_vector_64_q7` **`0.67 ns`**、`scale_authorized` **`9.53 ns`**、検証済みカーネル〜スケーリング一貫経路 **`258.59 ns`**、`three_state_banks_step` **`52.94 ns`**、`4,096` 空間トポロジ共有で `884.7 KiB -> 8.6 KiB`（`102.6x` 圧縮）。
 
-アーカイブ済み `v0.8.0` GPU＋CPU ベンチマーク表・観測上の注記・指標定義・再現コマンドは [`docs/architecture/benchmarks.md`](./docs/architecture/benchmarks.md) にまとめています。
+アーカイブ済み `v0.8.0` GPU＋CPU ベンチマーク表・観測上の注記・指標定義・再現コマンドは [`archive/eval/benchmarks.md`](./archive/eval/benchmarks.md) にまとめています。
 
 ---
 
@@ -176,34 +176,34 @@ space composite_hub {
 
 ## アーキテクチャとドキュメント (Architecture & Documentation)
 
-LiminiKa はドメイン非依存コア基盤（`Abstraction`）・純粋アダプタ（`Interpretation`）・独立ループバックブリッジ（`Realization`）を分離する **3 役割・12 クレート構成**（ルート 11 クレート＋完全 0 外部依存 `bridges/llama`）です（最新の自動生成 Mermaid DAG と行数表は [`docs/architecture/ARCHITECTURE_MAP.md`](./docs/architecture/ARCHITECTURE_MAP.md)、不変量・公理カバレッジマップは [`docs/architecture/VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md) を参照）：
+LiminiKa はドメイン非依存コア基盤（`Abstraction`）・純粋アダプタ（`Interpretation`）・独立ループバックブリッジ（`Realization`）を分離する **3 役割・12 クレート構成**（ルート 11 クレート＋完全 0 外部依存 `apps/liminika/llama`）です（最新の自動生成 Mermaid DAG と行数表は [`docs/maps/ARCHITECTURE_MAP.md`](./docs/maps/ARCHITECTURE_MAP.md)、不変量・公理カバレッジマップは [`docs/maps/VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md) を参照）：
 
 ```text
 [外部アプリケーション群]   （常駐コンパニオン、ゲーム AI、組込み制御器など）
           |
-[bridges/]               独立実装層（`bridges/llama` -> `liminika-bridge-llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
+[bridges/]               独立実装層（`apps/liminika/llama` -> `liminika-llama`［外部依存 0・StreamArbiter・ConfinedAuthToken］）
           |
 [adapters/]              純粋アダプタ群（`adapters/projection` -> `liminika-projection`［依存 0・WASM］、`adapters/llm` -> `liminika-llm`［`0 std::fs`］）
           |
 [crates/]                100% ドメイン非依存のコア基盤（LLM / DB / ネットワークコード 0 行）
   Lv.0  liminika-liminal -> Lv.1  liminika-kernel -> Lv.2  liminika-core
                                                         |-> Lv.3 FFI    liminika-ffi   （13 関数 0x0000_0900 C-ABI）
-                                                        |-> Lv.3 Host   liminika-host  （インメモリ・WASM）
+                                                        |-> Lv.3 Host   liminika-runtime  （インメモリ・WASM）
                                                                             |
-  Lv.3 Spec  liminika-spec（内部・外部依存 0・WASM） -----------------------+-> Lv.3 Store liminika-store（I/O ＋ 5 暗号）
+  Lv.3 Spec  liminika-spec（内部・外部依存 0・WASM） -----------------------+-> Lv.3 Store liminika-platform-fs（I/O ＋ 5 暗号）
                                                                                               |
                                                                                               +-> Lv.3 CLI liminika-cli（0 LLM）
 ```
 
-- **安全性・移植性・検証**：12 クレート中 **11** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `crates/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**9/12** クレートが外部依存ゼロ、**6/12** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`94/94` `UB = 0`**、ネイティブ C11/C++20 CTest が静的（`2/2`）＋共有 `cdylib`（`3/3`）とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ `EXC-01..32` 切除墓標 ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/architecture/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0・**496** テスト全緑で自動検証し、CI の全 **31** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
-- **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`crates/host`）も明確に分けて管理しています。
-- **インメモリ処理とディスク I/O の分離・2 ゾーン秘密隔離**：`crates/host` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool` を含む）の下に `TopologyAtlas`・`ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`crates/store` がディスク I/O（`.lmnkl` `HostMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
-- **純粋アダプタ ＆ 完全 0 外部依存ループバックブリッジ**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学を分離し、`adapters/llm`（`0 std::fs`）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、独立 `bridges/llama`（外部依存 0・`0 std::fs`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
+- **安全性・移植性・検証**：12 クレート中 **11** クレートで `#![forbid(unsafe_code)]` を有効化し、`unsafe` は監査対象の `substrate/interpretation/ffi`（`ffi_ptr.rs`・`EA-03` により上限 `19` ブロック・外部依存 0・ヒープ確保 0・浮動小数点 0・`0 void*`・ルート `ffi_guard`/`catch_unwind`）のみに限定しています。**9/12** クレートが外部依存ゼロ、**6/12** クレートが `wasm32-unknown-unknown` ビルド通過、低層 **4** クレートが Strict Provenance Miri で **`94/94` `UB = 0`**、ネイティブ C11/C++20 CTest が静的（`2/2`）＋共有 `cdylib`（`3/3`）とも通過、静的・動的検証エンベロープ（`xtask/src/envelope/` ＋ `EA-01..EA-05` `Envelope Axioms` ＋ `EXC-01..32` 切除墓標 ＋ `whole_view_dst.rs` -> [`VERIFICATION_MAP.md`](./docs/maps/VERIFICATION_MAP.md)）で **23** 件の主要不変量をギャップ 0・**496** テスト全緑で自動検証し、CI の全 **31** GitHub Actions 参照を 40 文字コミット SHA で固定しています。
+- **単一経路カーネル・直交時間軸・アフィン権限**：`step_kernel()` / `step_kernel_validated()` 1 本で入力検証、汚染データ送出を防ぐ 3 条件判定（Turn-Taint TCAM）、負荷とステップ数の上限管理、時間減衰する履歴トレース、平常時の O(1) 早期リターン、および直交する `Polarity`（`Actual`/`Predicted`）と `TemporalKind`（`Temporal`/`Timeless`）に基づく 3 モード境界照合を実行し、非 `Copy` のアフィン権限（`Clearance<Action|Commit>`）を発行します。論理エポック（`LogicalEpoch`、`Lv.0`）と実時刻（`WallClockSec`、`substrate/interpretation/runtime`）も明確に分けて管理しています。
+- **インメモリ処理とディスク I/O の分離・2 ゾーン秘密隔離**：`substrate/interpretation/runtime` は単一ゲートウェイ `DomainRuntime`（唯一の可視性強制・読み取り専用観測窓口 `DomainWholeView`、調停用 `BrokerRecencyView`、2 パーティション `PageManager`、`local_only` `OverlayPool` を含む）の下に `TopologyGraph`・`ObserverIndex`・`MapTelemetryIndex`・`ResourceBroker` を `Box<dyn SpaceStateStore>` 経由でインメモリのみで完結させ、`platform/fs` がディスク I/O（`.lmnkl` `HostMeta` v3 ＋ `space_binding_crc32` ダウングレード防波堤）と監査済み 5 暗号クレート（BLAKE3 既定・SHA-256 互換・Ed25519 署名検証）を担います。
+- **純粋アダプタ ＆ 完全 0 外部依存ループバックブリッジ**：`adapters/projection`（依存 0・`0 std::fs`・WASM）へ純粋連続数学を分離し、`adapters/llm`（`0 std::fs`）が `ConfinedText`・較正済み `StreamSketcher`・`BoundaryBudgetPacker`・`PublicTurnResult`/`ConfinedTurnResult`・`PagedLlmRuntime` を提供し、独立 `apps/liminika/llama`（外部依存 0・`0 std::fs`）がループバック HTTP/1.1＋SSE＋JSON・`ConfinedAuthToken`・`StreamArbiter`・KV 汚染ラッチを実装します。
 - **用途別の 4 ファイル形式と最小 C-ABI**：`.lmnk`（設計図）、`.lmnkp`（配布用パッケージ）、`.lmnkc`（ローカルキャッシュ）、`.lmnkl`（ローカル休眠状態 v3）に加え、[`ffi/include/liminika/`](./ffi/include/liminika/) で呼び出し側がバッファを所有する最小 **13 関数** C-ABI（`0x0000_0900`）を提供します。
 
 ### ドキュメント一覧
 
-- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/architecture/overview.md) | [自動生成ワークスペースマップ](./docs/architecture/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/architecture/VERIFICATION_MAP.md) | [切除履歴マップ](./docs/architecture/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./docs/architecture/benchmarks.md)
+- **アーキテクチャ ＆ ベンチマーク**：[全体概要](./docs/guides/architecture.md) | [自動生成ワークスペースマップ](./docs/maps/ARCHITECTURE_MAP.md) | [検証エンベロープマップ](./docs/maps/VERIFICATION_MAP.md) | [切除履歴マップ](./docs/maps/EXCISION_MAP.md) | [CPU ＆ RTX 4070 実測結果](./archive/eval/benchmarks.md)
 - **仕様書**：[`.lmnk` 仕様](./docs/specs/lmnk_spec.md) | [コンテナ・パッケージ仕様](./docs/specs/container_spec.md) | [最小 C-ABI 仕様 (`0x0000_0900`)](./docs/specs/c_abi_spec.md)
 - **ガイド**：[Getting Started](./docs/guides/getting_started.md) | [アダプタ ＆ 外部アプリ連携](./docs/guides/adapters_and_apps.md) | [Testing & Verification](./docs/guides/testing.md) | [Contributing](./CONTRIBUTING.md) | [エージェント・開発規約 (`AGENTS.md`)](./AGENTS.md)
 - **アーカイブ論文**：[GCSO 論文 (EN)](./docs/paper/en/GCSO.md) | [GCSO 論文 (JA)](./docs/paper/ja/GCSO.md)

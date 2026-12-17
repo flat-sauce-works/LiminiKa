@@ -62,10 +62,10 @@ pub const CALLER_OR_SPEC_ONLY_FLAGS: &[(&str, &str)] = &[];
 
 /// Rust source files whose `pub const` bit-flag definitions are audited by Static Bulwark 1a.
 pub const WIRE_FLAG_LEDGER_FILES: &[&str] = &[
-    "crates/liminal/src/invariants.rs",
-    "crates/kernel/src/invariants.rs",
-    "crates/core/src/invariants.rs",
-    "crates/ffi/src/types.rs",
+    "substrate/abstraction/liminal/src/invariants.rs",
+    "substrate/abstraction/kernel/src/invariants.rs",
+    "substrate/abstraction/core/src/invariants.rs",
+    "substrate/interpretation/ffi/src/types.rs",
 ];
 
 /// Public C-ABI header and C++20 smoke-test paths audited by Static Bulwark 2.
@@ -80,7 +80,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "PolicyClause",
         c_typedef: Some("lmnk_policy_clause_t"),
-        defining_file: "crates/liminal/src/policy.rs",
+        defining_file: "substrate/abstraction/liminal/src/policy.rs",
         direction: PodDirection::Input,
         fields: &["watch_mask", "bad_pattern"],
         reserved_fields: &[],
@@ -88,7 +88,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "TagClause",
         c_typedef: Some("lmnk_tag_clause_t"),
-        defining_file: "crates/liminal/src/policy.rs",
+        defining_file: "substrate/abstraction/liminal/src/policy.rs",
         direction: PodDirection::Input,
         fields: &["watch_mask", "bad_pattern"],
         reserved_fields: &[],
@@ -96,7 +96,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ScopeFrame",
         c_typedef: Some("lmnk_scope_frame_t"),
-        defining_file: "crates/liminal/src/scope.rs",
+        defining_file: "substrate/abstraction/liminal/src/scope.rs",
         direction: PodDirection::Input,
         fields: &["focal_mask", "read_mask", "write_mask"],
         reserved_fields: &["reserved"],
@@ -104,7 +104,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "PortObservation",
         c_typedef: Some("lmnk_port_observation_t"),
-        defining_file: "crates/liminal/src/scope.rs",
+        defining_file: "substrate/abstraction/liminal/src/scope.rs",
         direction: PodDirection::Input,
         fields: &[
             "locality_sig",
@@ -123,7 +123,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "BoundaryPulse",
         c_typedef: Some("lmnk_boundary_pulse_t"),
-        defining_file: "crates/liminal/src/pulse.rs",
+        defining_file: "substrate/abstraction/liminal/src/pulse.rs",
         direction: PodDirection::Output,
         fields: &[
             "epoch_id",
@@ -164,7 +164,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "PortSpec",
         c_typedef: Some("lmnk_port_spec_t"),
-        defining_file: "crates/kernel/src/topology.rs",
+        defining_file: "substrate/abstraction/kernel/src/topology.rs",
         direction: PodDirection::Input,
         fields: &["policy_tag", "restrict_mask", "role_flags"],
         reserved_fields: &["reserved"],
@@ -172,7 +172,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LaneSpec",
         c_typedef: Some("lmnk_lane_spec_t"),
-        defining_file: "crates/kernel/src/topology.rs",
+        defining_file: "substrate/abstraction/kernel/src/topology.rs",
         direction: PodDirection::Input,
         fields: &[
             "port_mask",
@@ -185,7 +185,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "SpaceTopology",
         c_typedef: Some("lmnk_space_topology_t"),
-        defining_file: "crates/kernel/src/topology.rs",
+        defining_file: "substrate/abstraction/kernel/src/topology.rs",
         direction: PodDirection::Input,
         fields: &[
             "valid_port_mask",
@@ -203,7 +203,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "PhysicalBoundSpec",
         c_typedef: Some("lmnk_physical_bound_spec_t"),
-        defining_file: "crates/kernel/src/bound.rs",
+        defining_file: "substrate/abstraction/kernel/src/bound.rs",
         direction: PodDirection::Input,
         fields: &[
             "ceiling_q15",
@@ -217,7 +217,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ResourceBound",
         c_typedef: Some("lmnk_resource_bound_t"),
-        defining_file: "crates/kernel/src/bound.rs",
+        defining_file: "substrate/abstraction/kernel/src/bound.rs",
         direction: PodDirection::Bidirectional,
         fields: &["baseline_q15", "headroom_q7", "deficit_q7", "status_flags"],
         reserved_fields: &["reserved"],
@@ -225,7 +225,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "EnergyTrace",
         c_typedef: Some("lmnk_energy_trace_t"),
-        defining_file: "crates/kernel/src/trace.rs",
+        defining_file: "substrate/abstraction/kernel/src/trace.rs",
         direction: PodDirection::Bidirectional,
         fields: &["level_q7", "floor_q7", "deposit_count", "emit_count"],
         reserved_fields: &[],
@@ -233,7 +233,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "KernelState",
         c_typedef: Some("lmnk_kernel_state_t"),
-        defining_file: "crates/kernel/src/step.rs",
+        defining_file: "substrate/abstraction/kernel/src/step.rs",
         direction: PodDirection::Bidirectional,
         fields: &["epoch_id", "resource_bound", "residual_trace"],
         reserved_fields: &["reserved"],
@@ -241,7 +241,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ResidualPolicy",
         c_typedef: Some("lmnk_residual_policy_t"),
-        defining_file: "crates/kernel/src/topology.rs",
+        defining_file: "substrate/abstraction/kernel/src/topology.rs",
         direction: PodDirection::Input,
         fields: &["mode", "decay_shift", "emit_cost_q7", "floor_q7"],
         reserved_fields: &[],
@@ -249,7 +249,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ContactLens",
         c_typedef: Some("lmnk_contact_lens_t"),
-        defining_file: "crates/kernel/src/contact.rs",
+        defining_file: "substrate/abstraction/kernel/src/contact.rs",
         direction: PodDirection::Input,
         fields: &[
             "reference_sig",
@@ -266,7 +266,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "JunctionPolicy",
         c_typedef: Some("lmnk_junction_policy_t"),
-        defining_file: "crates/kernel/src/junction.rs",
+        defining_file: "substrate/abstraction/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &["tag_clauses"],
         reserved_fields: &[],
@@ -274,7 +274,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ChannelMaskSpec",
         c_typedef: Some("lmnk_channel_mask_spec_t"),
-        defining_file: "crates/kernel/src/junction.rs",
+        defining_file: "substrate/abstraction/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &["channel_mask", "required_mask", "min_overlap_bits"],
         reserved_fields: &["reserved"],
@@ -282,7 +282,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ChannelFaceRaw",
         c_typedef: Some("lmnk_channel_face_raw_t"),
-        defining_file: "crates/kernel/src/junction.rs",
+        defining_file: "substrate/abstraction/kernel/src/junction.rs",
         direction: PodDirection::Input,
         fields: &[
             "channel_id",
@@ -300,7 +300,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "JunctionMatchInfo",
         c_typedef: Some("lmnk_junction_match_info_t"),
-        defining_file: "crates/kernel/src/junction.rs",
+        defining_file: "substrate/abstraction/kernel/src/junction.rs",
         direction: PodDirection::Output,
         fields: &[
             "left_channel",
@@ -320,7 +320,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "TraceSlot",
         c_typedef: Some("lmnk_trace_slot_t"),
-        defining_file: "crates/core/src/trace_bank.rs",
+        defining_file: "substrate/abstraction/core/src/trace_bank.rs",
         direction: PodDirection::Bidirectional,
         fields: &[
             "id",
@@ -336,7 +336,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "BoundSummary",
         c_typedef: Some("lmnk_bound_summary_t"),
-        defining_file: "crates/core/src/bound_bank.rs",
+        defining_file: "substrate/abstraction/core/src/bound_bank.rs",
         direction: PodDirection::Output,
         fields: &[
             "min_headroom_q7",
@@ -350,7 +350,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "PendingSlot",
         c_typedef: Some("lmnk_pending_slot_t"),
-        defining_file: "crates/core/src/pending_map.rs",
+        defining_file: "substrate/abstraction/core/src/pending_map.rs",
         direction: PodDirection::Bidirectional,
         fields: &["face", "trace", "created_epoch", "occupied"],
         reserved_fields: &["reserved"],
@@ -358,7 +358,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "ContainerHeader",
         c_typedef: None,
-        defining_file: "crates/core/src/container.rs",
+        defining_file: "substrate/abstraction/core/src/container.rs",
         direction: PodDirection::Output,
         fields: &[
             "signature",
@@ -378,7 +378,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "SectionEntry",
         c_typedef: None,
-        defining_file: "crates/core/src/container.rs",
+        defining_file: "substrate/abstraction/core/src/container.rs",
         direction: PodDirection::Output,
         fields: &["kind", "flags", "offset", "length", "payload_crc32"],
         reserved_fields: &[],
@@ -387,7 +387,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkAbiInfo",
         c_typedef: Some("lmnk_abi_info_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "abi_version_hex",
@@ -408,7 +408,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkKernelPolicy",
         c_typedef: Some("lmnk_kernel_policy_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &[
             "bound_spec",
@@ -422,7 +422,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkKernelStepParams",
         c_typedef: Some("lmnk_kernel_step_params_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &[
             "scope",
@@ -436,7 +436,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkKernelStepDecision",
         c_typedef: Some("lmnk_kernel_step_decision_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "resolved_port_mask",
@@ -458,7 +458,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkTraceBankStepParams",
         c_typedef: Some("lmnk_trace_bank_step_params_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &[
             "op",
@@ -480,7 +480,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkTraceBankStepResult",
         c_typedef: Some("lmnk_trace_bank_step_result_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "id",
@@ -499,7 +499,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkBoundBank",
         c_typedef: Some("lmnk_bound_bank_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Bidirectional,
         fields: &["axis_count", "specs", "bounds"],
         reserved_fields: &["reserved"],
@@ -507,7 +507,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkBoundBankObserveParams",
         c_typedef: Some("lmnk_bound_bank_observe_params_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &["op", "axis_count", "specs", "samples_q15", "fault_mask"],
         reserved_fields: &["reserved", "reserved_tail"],
@@ -515,7 +515,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkPendingMapStepParams",
         c_typedef: Some("lmnk_pending_map_step_params_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &["op", "epoch_id", "face", "junction_policy", "decay_shift"],
         reserved_fields: &["reserved"],
@@ -523,7 +523,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkPendingMapStepResult",
         c_typedef: Some("lmnk_pending_map_step_result_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "match_info",
@@ -539,7 +539,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkSectionInput",
         c_typedef: Some("lmnk_section_input_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &["payload", "payload_len", "kind", "flags"],
         reserved_fields: &["reserved"],
@@ -547,7 +547,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkContainerWriteParams",
         c_typedef: Some("lmnk_container_write_params_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Input,
         fields: &["container_flags", "topology_crc32", "timestamp_epoch_sec"],
         reserved_fields: &["reserved"],
@@ -555,7 +555,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkContainerVerifyReport",
         c_typedef: Some("lmnk_container_verify_report_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "signature",
@@ -577,7 +577,7 @@ pub const MONITORED_WIRE_PODS: &[MonitoredWirePod] = &[
     MonitoredWirePod {
         rust_name: "LmnkContainerSectionView",
         c_typedef: Some("lmnk_container_section_view_t"),
-        defining_file: "crates/ffi/src/types.rs",
+        defining_file: "substrate/interpretation/ffi/src/types.rs",
         direction: PodDirection::Output,
         fields: &[
             "kind",

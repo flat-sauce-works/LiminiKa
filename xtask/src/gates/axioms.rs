@@ -10,8 +10,8 @@
 //!   `use core as ...`, `use core::*` in `System` `src/` and checks brace-expanded `use std::{...}`
 //!   paths against each crate's Default-Deny capability set (`fs`, `net`, `time`, `process`, `env`).
 //! - **Axiom EA-03 (FFI Pointer Flow)**: isolates raw pointer dereferencing, offset arithmetic,
-//!   and `slice::from_raw_parts*` strictly to `crates/ffi/src/ffi_ptr.rs`; requires every
-//!   `unsafe { ... }` block outside `ffi_ptr.rs` inside `crates/ffi/src/` to delegate exclusively
+//!   and `slice::from_raw_parts*` strictly to `substrate/interpretation/ffi/src/ffi_ptr.rs`; requires every
+//!   `unsafe { ... }` block outside `ffi_ptr.rs` inside `substrate/interpretation/ffi/src/` to delegate exclusively
 //!   to `ffi_ptr::*`; enforces token-based `*const -> *mut` prohibition and `ffi_guard` wrapping
 //!   on all `pub [unsafe] extern "C" fn` exports.
 //! - **Axiom EA-04 (Transitive Security Type Closure)**: enforces transitive `struct`+`enum` payload
@@ -26,16 +26,15 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_DECLASSIFY_DEFINITIONS, ALLOWED_FFI_UNSAFE_FILES, BANNED_STD_ALIAS_OR_WILDCARD_ROOTS,
-    BoundaryRole, CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_NAMES, CrateSpec,
+    BoundaryRole, CONFINED_FORBIDDEN_DERIVES, CONFINED_SECRET_TYPE_SPECS, CrateSpec,
     EA01_ALLOWED_STD_ENV_SRC_FILES, EA01_ALLOWED_STD_OS_SRC_FILES, EA04_ALLOWED_SCALAR_LEAF_TYPES,
-    EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES, EA04_MONITORED_ERROR_STRUCTS, EA04_MOVE_ONLY_SECRET_TYPES,
-    EA04_PUBLIC_FN_PREFIXES, EA04_PUBLIC_ISOLATION_SRC_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS,
-    EA04_SCRUB_CALLEE_NAMES, EA04_SCRUB_DROP_TYPES, EA04_VERIFIED_SCRUB_WRAPPER_TYPES,
+    EA04_FORBIDDEN_ERROR_PAYLOAD_TYPES, EA04_MONITORED_ERROR_STRUCTS, EA04_PUBLIC_FN_PREFIXES,
+    EA04_PUBLIC_ISOLATION_SRC_PREFIXES, EA04_PUBLIC_ONLY_FORBIDDEN_IDENTS, EA04_SCRUB_CALLEE_NAMES,
     EA05_ALLOWED_IGNORED_DOCTEST_FILES, EA05_COMPILE_FAIL_SCAN_PREFIXES, ENVELOPE_AXIOMS,
     EnvelopeAxiomId, FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_FREE_CALLS,
     FFI_ALLOWED_UNSAFE_OUTSIDE_SHELL_METHODS, FFI_PTR_THIN_SHELL_FILE,
     FFI_RAW_PTR_OPS_FORBIDDEN_OUTSIDE_SHELL, FFI_REQUIRED_GUARD_CALLEES, MONITORED_ERROR_ENUMS,
-    WORKSPACE_CRATES,
+    SecretScrubDuty, WORKSPACE_CRATES,
 };
 use crate::scanner::rust_ir::TypeDefSpan;
 use crate::scanner::{RepoTree, RustIr, TokKind};
@@ -315,7 +314,7 @@ pub fn extern_c_body_has_root_guard(
 }
 
 /// Checks Axiom EA-03 (FFI pointer flow isolation & token-based `extern "C"` panic-guard) on one
-/// `crates/ffi/src/*.rs` file using its pre-parsed [`RustIr`].
+/// `substrate/interpretation/ffi/src/*.rs` file using its pre-parsed [`RustIr`].
 pub fn audit_axiom_ea03_ffi_source(source: &str, ir: &RustIr, rel_path: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let is_ptr_shell = rel_path == FFI_PTR_THIN_SHELL_FILE;
@@ -858,7 +857,9 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
     let mut violations = Vec::new();
     for def in ir.extract_prod_type_defs(source) {
         let is_secret = def.name.starts_with("Confined")
-            || CONFINED_SECRET_TYPE_NAMES.contains(&def.name.as_str());
+            || CONFINED_SECRET_TYPE_SPECS
+                .iter()
+                .any(|s| s.forbid_derives && s.type_name == def.name);
         if is_secret {
             for tr in &def.derives {
                 if CONFINED_FORBIDDEN_DERIVES.contains(&tr.as_str()) {
@@ -870,7 +871,9 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
                 }
             }
         }
-        if EA04_MOVE_ONLY_SECRET_TYPES.contains(&def.name.as_str())
+        if CONFINED_SECRET_TYPE_SPECS
+            .iter()
+            .any(|s| s.move_only && s.type_name == def.name)
             && def.derives.iter().any(|t| t == "Clone")
         {
             violations.push(format!(
@@ -883,7 +886,9 @@ pub fn audit_axiom_ea04_2_secret_types(source: &str, ir: &RustIr, rel_path: &str
 
     for imp in extract_prod_impl_blocks(ir, source) {
         if imp.trait_name.as_deref() == Some("Clone")
-            && EA04_MOVE_ONLY_SECRET_TYPES.contains(&imp.target_type.as_str())
+            && CONFINED_SECRET_TYPE_SPECS
+                .iter()
+                .any(|s| s.move_only && s.type_name == imp.target_type)
         {
             violations.push(format!(
                 "Envelope Axiom EA-04-2 (Move-only secret type): {rel_path}:{}: manual `impl \
@@ -1305,14 +1310,19 @@ fn run_ea04_for_scope(
     // EA-04-3: Non-vacuous `impl Drop` scrub duty & verified scrub wrappers.
     let mut by_file: BTreeMap<&'static str, (Vec<&'static str>, Vec<&'static str>)> =
         BTreeMap::new();
-    for &(f, ty) in EA04_SCRUB_DROP_TYPES {
-        if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
-            by_file.entry(f).or_default().0.push(ty);
-        }
-    }
-    for &(f, ty) in EA04_VERIFIED_SCRUB_WRAPPER_TYPES {
-        if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
-            by_file.entry(f).or_default().1.push(ty);
+    for spec in CONFINED_SECRET_TYPE_SPECS {
+        match spec.scrub {
+            SecretScrubDuty::None => {}
+            SecretScrubDuty::DropScrub(f) => {
+                if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
+                    by_file.entry(f).or_default().0.push(spec.type_name);
+                }
+            }
+            SecretScrubDuty::VerifiedWrapper(f) => {
+                if filter_src_prefix.is_none_or(|p| f.starts_with(p)) {
+                    by_file.entry(f).or_default().1.push(spec.type_name);
+                }
+            }
         }
     }
     for (rel, (drops, wrappers)) in by_file {
@@ -1368,7 +1378,7 @@ pub fn check_single_crate_envelope_axioms(
                 spec,
             ));
         }
-        if spec.dir == "crates/ffi" && rel.starts_with(&src_prefix) {
+        if spec.dir == "substrate/interpretation/ffi" && rel.starts_with(&src_prefix) {
             violations.extend(audit_axiom_ea03_ffi_source(&parsed.source, &parsed.ir, rel));
         }
     }
@@ -1454,11 +1464,11 @@ pub fn check_envelope_axioms(repo_root: &Path, tree: &RepoTree) -> Vec<String> {
         }
     }
 
-    // 3. Axiom EA-03 across all `crates/ffi/src/**/*.rs` files (cached hits).
+    // 3. Axiom EA-03 across all `substrate/interpretation/ffi/src/**/*.rs` files (cached hits).
     if run_ea03 {
         for file in &tree.files {
             let rel = file.rel.as_str();
-            if !rel.starts_with("crates/ffi/src/") || !rel.ends_with(".rs") {
+            if !rel.starts_with("substrate/interpretation/ffi/src/") || !rel.ends_with(".rs") {
                 continue;
             }
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
@@ -1525,9 +1535,13 @@ mod tests {
             !ir_bad.parse_errors.is_empty(),
             "expected fail-closed IrError on unbalanced brace"
         );
-        let host_spec = spec_for("crates/host");
-        let unbal_hits =
-            audit_axiom_ea01_source(unbalanced, &ir_bad, "crates/host/src/x.rs", host_spec);
+        let host_spec = spec_for("substrate/interpretation/runtime");
+        let unbal_hits = audit_axiom_ea01_source(
+            unbalanced,
+            &ir_bad,
+            "substrate/interpretation/runtime/src/x.rs",
+            host_spec,
+        );
         assert!(
             unbal_hits.iter().any(|h| h.contains("RustIr fail-closed")),
             "expected EA-01 fail-closed error, got: {unbal_hits:?}"
@@ -1547,7 +1561,12 @@ mod tests {
                 ir.parse_errors.is_empty(),
                 "valid syntax should parse cleanly"
             );
-            let hits = audit_axiom_ea01_source(bad_use, &ir, "crates/host/src/bad.rs", host_spec);
+            let hits = audit_axiom_ea01_source(
+                bad_use,
+                &ir,
+                "substrate/interpretation/runtime/src/bad.rs",
+                host_spec,
+            );
             assert!(
                 !hits.is_empty(),
                 "expected Axiom EA-01 violation for `{bad_use}`, got none"
@@ -1561,7 +1580,13 @@ mod tests {
         );
         let ir_ok = RustIr::parse(ok_use);
         assert!(
-            audit_axiom_ea01_source(ok_use, &ir_ok, "crates/host/src/ok.rs", host_spec).is_empty()
+            audit_axiom_ea01_source(
+                ok_use,
+                &ir_ok,
+                "substrate/interpretation/runtime/src/ok.rs",
+                host_spec
+            )
+            .is_empty()
         );
 
         // 4. Multi-line `p\n as *mut u8`, `*const u8\n as *mut u8`, and nested
@@ -1577,8 +1602,11 @@ mod tests {
             "}\n",
         );
         let ir_cast = RustIr::parse(multiline_cast);
-        let ea03_cast =
-            audit_axiom_ea03_ffi_source(multiline_cast, &ir_cast, "crates/ffi/src/kernel.rs");
+        let ea03_cast = audit_axiom_ea03_ffi_source(
+            multiline_cast,
+            &ir_cast,
+            "substrate/interpretation/ffi/src/kernel.rs",
+        );
         assert!(
             ea03_cast.iter().any(|h| h.contains("as *mut")),
             "expected multi-line `as *mut` violation, got: {ea03_cast:?}"
@@ -1597,8 +1625,11 @@ mod tests {
         let unguarded_safe_c =
             "pub extern \"C\" fn raw_c() -> u32 { let ffi_guard = 1; ffi_guard }\n";
         let ir_safe_c = RustIr::parse(unguarded_safe_c);
-        let ea03_safe_c =
-            audit_axiom_ea03_ffi_source(unguarded_safe_c, &ir_safe_c, "crates/ffi/src/lib.rs");
+        let ea03_safe_c = audit_axiom_ea03_ffi_source(
+            unguarded_safe_c,
+            &ir_safe_c,
+            "substrate/interpretation/ffi/src/lib.rs",
+        );
         assert!(
             ea03_safe_c
                 .iter()
@@ -1609,12 +1640,15 @@ mod tests {
         // 5. Bare `compile_fail`, `ignore`, and `no_run` doctests MUST FAIL EA-05; pinned PASSES.
         let bare_cf = "/// ```compile_fail\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
         assert_eq!(
-            audit_axiom_ea05_doctests(bare_cf, "crates/liminal/src/bad.rs").len(),
+            audit_axiom_ea05_doctests(bare_cf, "substrate/abstraction/liminal/src/bad.rs").len(),
             1
         );
         let pinned_cf =
             "/// ```compile_fail,E0277\n/// let x: u8 = \"bad\";\n/// ```\npub fn f() {}\n";
-        assert!(audit_axiom_ea05_doctests(pinned_cf, "crates/liminal/src/ok.rs").is_empty());
+        assert!(
+            audit_axiom_ea05_doctests(pinned_cf, "substrate/abstraction/liminal/src/ok.rs")
+                .is_empty()
+        );
         for bad_doc in [
             "/// ```ignore\n/// fn skipped() {}\n/// ```\npub fn a() {}\n",
             "/// ```rust,no_run\n/// fn unrun() {}\n/// ```\npub fn b() {}\n",
@@ -1622,12 +1656,13 @@ mod tests {
             "/**\n * ```ignore\n * fn block_skip() {}\n * ```\n */\npub fn d() {}\n",
         ] {
             assert!(
-                !audit_axiom_ea05_doctests(bad_doc, "crates/liminal/src/bad.rs").is_empty(),
+                !audit_axiom_ea05_doctests(bad_doc, "substrate/abstraction/liminal/src/bad.rs")
+                    .is_empty(),
                 "expected EA-05 doctest violation for `{bad_doc}`"
             );
         }
 
-        // 6. Raw `unsafe { *p }` outside `crates/ffi/src/ffi_ptr.rs` MUST FAIL EA-03; delegating
+        // 6. Raw `unsafe { *p }` outside `substrate/interpretation/ffi/src/ffi_ptr.rs` MUST FAIL EA-03; delegating
         //    strictly to `ffi_ptr::InRef::from_raw(p)` MUST PASS.
         let raw_outside = concat!(
             "#[allow(unsafe_code)]\n",
@@ -1640,8 +1675,11 @@ mod tests {
             "}\n",
         );
         let ir_raw = RustIr::parse(raw_outside);
-        let ea03_raw =
-            audit_axiom_ea03_ffi_source(raw_outside, &ir_raw, "crates/ffi/src/kernel.rs");
+        let ea03_raw = audit_axiom_ea03_ffi_source(
+            raw_outside,
+            &ir_raw,
+            "substrate/interpretation/ffi/src/kernel.rs",
+        );
         assert!(
             ea03_raw.iter().any(|h| h.contains("ffi_ptr.rs")),
             "expected raw unsafe block outside ffi_ptr.rs violation, got: {ea03_raw:?}"
@@ -1658,8 +1696,11 @@ mod tests {
             "}\n",
         );
         let ir_del = RustIr::parse(clean_delegated);
-        let ea03_del =
-            audit_axiom_ea03_ffi_source(clean_delegated, &ir_del, "crates/ffi/src/kernel.rs");
+        let ea03_del = audit_axiom_ea03_ffi_source(
+            clean_delegated,
+            &ir_del,
+            "substrate/interpretation/ffi/src/kernel.rs",
+        );
         assert!(
             ea03_del.is_empty(),
             "clean ffi_ptr::* delegation should pass EA-03, got: {ea03_del:?}"
@@ -1672,10 +1713,10 @@ mod tests {
         let tree = RepoTree::scan(root).expect("scan repo");
         assert_eq!(tree.cached_rs_count(), 0);
         let p1 = tree
-            .get_or_parse_rs(root, "crates/liminal/src/lib.rs")
+            .get_or_parse_rs(root, "substrate/abstraction/liminal/src/lib.rs")
             .expect("parse lib.rs");
         let p2 = tree
-            .get_or_parse_rs(root, "crates/liminal/src/lib.rs")
+            .get_or_parse_rs(root, "substrate/abstraction/liminal/src/lib.rs")
             .expect("cache hit lib.rs");
         assert_eq!(tree.cached_rs_count(), 1);
         assert!(std::sync::Arc::ptr_eq(&p1, &p2));
@@ -1683,7 +1724,7 @@ mod tests {
 
     #[test]
     fn adversarial_controls_for_track_e_rust_ir_and_ea01_ea03_bypasses() {
-        let host_spec = spec_for("crates/host");
+        let host_spec = spec_for("substrate/interpretation/runtime");
 
         // E1-1: Escaped backslash `'\\'` and quote `'\''` MUST NOT blind subsequent code.
         let char_blind = concat!(
@@ -1703,8 +1744,13 @@ mod tests {
         let ir_cb = RustIr::parse(char_blind);
         assert!(ir_cb.parse_errors.is_empty());
         assert!(
-            !audit_axiom_ea01_source(char_blind, &ir_cb, "crates/host/src/x.rs", host_spec)
-                .is_empty()
+            !audit_axiom_ea01_source(
+                char_blind,
+                &ir_cb,
+                "substrate/interpretation/runtime/src/x.rs",
+                host_spec
+            )
+            .is_empty()
         );
 
         // E1-2: `#[cfg(test)] const fn` MUST NOT swallow following production items.
@@ -1743,8 +1789,13 @@ mod tests {
         let raw_ident_bypass = "use r#std::r#net::TcpStream;\npub fn f() {}\n";
         let ir_ri = RustIr::parse(raw_ident_bypass);
         assert!(
-            !audit_axiom_ea01_source(raw_ident_bypass, &ir_ri, "crates/host/src/x.rs", host_spec)
-                .is_empty()
+            !audit_axiom_ea01_source(
+                raw_ident_bypass,
+                &ir_ri,
+                "substrate/interpretation/runtime/src/x.rs",
+                host_spec
+            )
+            .is_empty()
         );
 
         // E1-5: Rust 2024 `impl Trait + use<'a>` MUST NOT misparse as `use` item.
@@ -1768,7 +1819,12 @@ mod tests {
             "include!(\"evil.rs\");\n",
         ] {
             let ir = RustIr::parse(bad_ea01);
-            let hits = audit_axiom_ea01_source(bad_ea01, &ir, "crates/host/src/bad.rs", host_spec);
+            let hits = audit_axiom_ea01_source(
+                bad_ea01,
+                &ir,
+                "substrate/interpretation/runtime/src/bad.rs",
+                host_spec,
+            );
             assert!(
                 !hits.is_empty(),
                 "expected Axiom EA-01 violation for `{bad_ea01}`, got none"
@@ -1817,7 +1873,11 @@ mod tests {
             ),
         ] {
             let ir = RustIr::parse(bad_ea03);
-            let hits = audit_axiom_ea03_ffi_source(bad_ea03, &ir, "crates/ffi/src/kernel.rs");
+            let hits = audit_axiom_ea03_ffi_source(
+                bad_ea03,
+                &ir,
+                "substrate/interpretation/ffi/src/kernel.rs",
+            );
             assert!(
                 !hits.is_empty(),
                 "expected Axiom EA-03 violation for `{bad_ea03}`, got none"
@@ -1868,17 +1928,20 @@ mod tests {
             }
             idx
         };
-        let good_idx = build_idx("crates/host/src/good.rs", good_src);
+        let good_idx = build_idx("substrate/interpretation/runtime/src/good.rs", good_src);
         assert!(
-            audit_axiom_ea04_1_error_closure(&good_idx, &[("crates/host/src/good.rs", "GoodErr")])
-                .is_empty()
+            audit_axiom_ea04_1_error_closure(
+                &good_idx,
+                &[("substrate/interpretation/runtime/src/good.rs", "GoodErr")]
+            )
+            .is_empty()
         );
-        let bad_idx = build_idx("crates/host/src/bad.rs", bad_src);
+        let bad_idx = build_idx("substrate/interpretation/runtime/src/bad.rs", bad_src);
         let bad_hits = audit_axiom_ea04_1_error_closure(
             &bad_idx,
             &[
-                ("crates/host/src/bad.rs", "BadErr"),
-                ("crates/host/src/bad.rs", "CharLeakErr"),
+                ("substrate/interpretation/runtime/src/bad.rs", "BadErr"),
+                ("substrate/interpretation/runtime/src/bad.rs", "CharLeakErr"),
             ],
         );
         assert!(
@@ -1942,7 +2005,7 @@ mod tests {
             audit_axiom_ea04_3_drop_scrub(
                 good_drop,
                 &ir_gd,
-                "bridges/llama/src/ok.rs",
+                "apps/liminika/llama/src/ok.rs",
                 &["ConfinedText"],
                 &["ConfinedTurnResult"],
             )
@@ -1958,7 +2021,7 @@ mod tests {
         let drop_hits = audit_axiom_ea04_3_drop_scrub(
             bad_drop,
             &ir_bd,
-            "bridges/llama/src/bad.rs",
+            "apps/liminika/llama/src/bad.rs",
             &["ConfinedText", "MissingDrop"],
             &["BadWrapper"],
         );
@@ -1991,8 +2054,12 @@ mod tests {
         );
         let ir_gp = RustIr::parse(good_pub);
         assert!(
-            audit_axiom_ea04_4_public_isolation(good_pub, &ir_gp, "crates/host/src/ok.rs")
-                .is_empty()
+            audit_axiom_ea04_4_public_isolation(
+                good_pub,
+                &ir_gp,
+                "substrate/interpretation/runtime/src/ok.rs"
+            )
+            .is_empty()
         );
         let bad_pub = concat!(
             "fn read_bad(s: TelemetryScope) -> usize {\n",
@@ -2004,8 +2071,11 @@ mod tests {
             "pub fn public_leak(&self) -> usize { self.confined_resident.len() }\n",
         );
         let ir_bp = RustIr::parse(bad_pub);
-        let pub_hits =
-            audit_axiom_ea04_4_public_isolation(bad_pub, &ir_bp, "crates/host/src/bad.rs");
+        let pub_hits = audit_axiom_ea04_4_public_isolation(
+            bad_pub,
+            &ir_bp,
+            "substrate/interpretation/runtime/src/bad.rs",
+        );
         assert!(pub_hits.iter().any(|h| h.contains("local_plane")));
         assert!(pub_hits.iter().any(|h| h.contains("confined_resident")));
     }

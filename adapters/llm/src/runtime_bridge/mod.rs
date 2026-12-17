@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Upper-layer `ExecutorSlotId <-> LlmSlot` lifecycle bridge synchronizing
-//! `liminika-host` [`liminika_host::DomainRuntime`] (single state SSOT) and
-//! [`liminika_host::ResourceBroker`] contention arbitration with a shared-model, byte-budgeted
-//! CPU-RAM LRU <-> SSD `.lmnkc` [`LlmSlotCache`].
+//! `liminika-runtime` [`liminika_runtime::DomainRuntime`] (single state SSOT) and
+//! [`liminika_runtime::ResourceBroker`] contention arbitration with a shared-model, byte-budgeted
+//! CPU-RAM LRU <-> `.lmnkc` [`LlmSlotCache`].
 //!
 //! # Single State SSOT & Hybrid Two-Layer Boundary
 //! - `DomainRuntime` is the **sole authoritative owner** of per-space kernel state (`KernelState`,
@@ -27,14 +27,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use liminika_host::{
-    AtlasBlueprint, AxisTelemetrySnapshot, DecayUnitSec, DomainRuntime, DomainRuntimeError,
-    DomainStepOutcome, DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, PagerError,
-    PathGuardError, SpaceId, TelemetryScope, TopologyAtlas, WallClockSec,
-};
 use liminika_kernel::{JunctionMatchInfo, StepBudget};
 use liminika_liminal::{
     Clearance, Commit, Lacuna, POLICY_TAG_SECRET, PolicyTag, Q7_UNIT, Q15_UNIT, RESTRICT_NO_EGRESS,
+};
+use liminika_runtime::{
+    AxisTelemetrySnapshot, DecayUnitSec, DomainRuntime, DomainRuntimeError, DomainStepOutcome,
+    DomainStepRequest, DomainWholeView, EXT_CACHE, ExecutorSlotId, GraphBlueprint, PagerError,
+    PathGuardError, SpaceId, TelemetryScope, TopologyGraph, WallClockSec,
 };
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmTurnInput, ShortTextEntry, ShortTextMemory};
@@ -133,7 +133,7 @@ pub const MAX_FOCUS_FLOOR_SLOTS: usize = 2;
 /// Structured fail-closed error returned by [`LlmSlotCache`] and [`PagedLlmRuntime`].
 #[derive(Debug)]
 pub enum RuntimeBridgeError {
-    /// Underlying `liminika-host` [`DomainRuntime`] failure.
+    /// Underlying `liminika-runtime` [`DomainRuntime`] failure.
     DomainRuntime(DomainRuntimeError),
     /// Confined SSD path guard rejection.
     PathGuard(PathGuardError),
@@ -232,7 +232,7 @@ impl From<PathGuardError> for RuntimeBridgeError {
 /// Combined outcome emitted by [`PagedLlmRuntime::step_domain`].
 #[derive(Debug)]
 pub struct PagedLlmStepOutcome {
-    /// Underlying `liminika-host` single-SSOT [`DomainStepOutcome`].
+    /// Underlying `liminika-runtime` single-SSOT [`DomainStepOutcome`].
     pub domain_outcome: DomainStepOutcome,
     /// `.lmnkc`-free structured contour directive projected from `domain_outcome`.
     pub contour: LlmContourDirective,
@@ -407,7 +407,7 @@ pub struct PagedLlmSidecarOutcome {
     pub gpu_vram_delta_bytes: usize,
 }
 
-/// Synchronized single-SSOT runtime composing `liminika-host` [`DomainRuntime`] and `liminika-llm`
+/// Synchronized single-SSOT runtime composing `liminika-runtime` [`DomainRuntime`] and `liminika-llm`
 /// [`LlmSlotCache`] strictly through opaque [`ExecutorSlotId`] lifecycle callbacks.
 ///
 /// Supports both `.lmnkc`-free sidecar spaces (emitting [`LlmContourDirective`] only) and
@@ -475,11 +475,11 @@ impl PagedLlmRuntime {
         (&mut self.runtime, &mut self.llm_cache)
     }
 
-    /// Borrows the immutable structural [`TopologyAtlas`] owned by [`DomainRuntime`].
+    /// Borrows the immutable structural [`TopologyGraph`] owned by [`DomainRuntime`].
     #[inline]
     #[must_use]
-    pub fn atlas(&self) -> &Arc<TopologyAtlas> {
-        self.runtime.atlas()
+    pub fn graph(&self) -> &Arc<TopologyGraph> {
+        self.runtime.graph()
     }
 
     /// Flushes all dirty persistent spaces in [`DomainRuntime`] to the backing state store.
@@ -505,20 +505,20 @@ impl PagedLlmRuntime {
         self.runtime.public_whole_view()
     }
 
-    /// Atomically replaces the active [`TopologyAtlas`] inside [`DomainRuntime`] strictly after
+    /// Atomically replaces the active [`TopologyGraph`] inside [`DomainRuntime`] strictly after
     /// consuming an affine `Lv.1` [`Clearance<Commit, JunctionMatchInfo>`], synchronizing slot
     /// evictions into [`LlmSlotCache`].
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if clearance validation, atlas auditing, or flush fails.
+    /// Returns [`RuntimeBridgeError`] if clearance validation, graph auditing, or flush fails.
     pub fn commit_topology_mutation(
         &mut self,
         clearance: Clearance<Commit, JunctionMatchInfo>,
-        next_blueprint: &AtlasBlueprint,
+        next_blueprint: &GraphBlueprint,
         default_decay: DecayUnitSec,
     ) -> Result<(), RuntimeBridgeError> {
         let mut sync = SlotSyncHook {
-            atlas: Arc::clone(self.runtime.atlas()),
+            graph: Arc::clone(self.runtime.graph()),
             cache: &mut self.llm_cache,
             preloaded_slot: None,
             first_error: None,
@@ -533,9 +533,9 @@ impl PagedLlmRuntime {
             return Err(err);
         }
         res?;
-        let next_atlas = self.runtime.atlas();
+        let next_graph = self.runtime.graph();
         self.sidecar_memories
-            .retain(|&id, _| next_atlas.node(id).is_some());
+            .retain(|&id, _| next_graph.node(id).is_some());
         Ok(())
     }
 
@@ -571,8 +571,8 @@ impl PagedLlmRuntime {
         self.step_domain_inner(req, None)
     }
 
-    fn space_is_confined(atlas: &TopologyAtlas, space_id: SpaceId) -> bool {
-        atlas.node(space_id).is_some_and(|node| {
+    fn space_is_confined(graph: &TopologyGraph, space_id: SpaceId) -> bool {
+        graph.node(space_id).is_some_and(|node| {
             TextSensitivity::from_policy(
                 node.transitive_tags,
                 node.transitive_restrict,
@@ -589,9 +589,9 @@ impl PagedLlmRuntime {
     }
 
     fn public_slot_metrics(&self) -> (usize, usize, usize) {
-        let atlas = self.runtime.atlas();
+        let graph = self.runtime.graph();
         self.llm_cache
-            .public_resident_metrics(|sid| Self::space_is_confined(atlas, sid))
+            .public_resident_metrics(|sid| Self::space_is_confined(graph, sid))
     }
 
     fn step_domain_inner(
@@ -602,20 +602,21 @@ impl PagedLlmRuntime {
         let prev_focus_floor = self.llm_cache.focus_floor();
         let primary_slot = self
             .runtime
-            .atlas()
+            .graph()
             .node(req.focus_id)
             .and_then(|n| n.executor_slot);
         let parent_slot = self
             .runtime
-            .atlas()
-            .node(req.focus_id)
-            .and_then(|n| n.parent)
-            .and_then(|pid| self.runtime.atlas().node(pid))
+            .graph()
+            .parents(req.focus_id)
+            .first()
+            .copied()
+            .and_then(|pid| self.runtime.graph().node(pid))
             .and_then(|n| n.executor_slot);
         self.llm_cache.set_focus_floor(primary_slot, parent_slot);
 
         let mut sync = SlotSyncHook {
-            atlas: Arc::clone(self.runtime.atlas()),
+            graph: Arc::clone(self.runtime.graph()),
             cache: &mut self.llm_cache,
             preloaded_slot,
             first_error: None,
@@ -673,7 +674,7 @@ impl PagedLlmRuntime {
     ) -> Result<PagedLlmTurnOutcome, RuntimeBridgeError> {
         let node = *self
             .runtime
-            .atlas()
+            .graph()
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         if input.reads_secret && !node.is_local_only {
@@ -681,7 +682,7 @@ impl PagedLlmRuntime {
         }
         let topology = *self
             .runtime
-            .atlas()
+            .graph()
             .topology(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         let slot_id = node
@@ -692,9 +693,13 @@ impl PagedLlmRuntime {
             })?;
 
         let prev_focus_floor = self.llm_cache.focus_floor();
-        let parent_slot = node
-            .parent
-            .and_then(|pid| self.runtime.atlas().node(pid))
+        let parent_slot = self
+            .runtime
+            .graph()
+            .parents(space_id)
+            .first()
+            .copied()
+            .and_then(|pid| self.runtime.graph().node(pid))
             .and_then(|n| n.executor_slot);
         self.llm_cache.set_focus_floor(Some(slot_id), parent_slot);
 
@@ -888,7 +893,7 @@ impl PagedLlmRuntime {
     ) -> Result<PagedLlmSidecarOutcome, RuntimeBridgeError> {
         let node = *self
             .runtime
-            .atlas()
+            .graph()
             .node(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
         if input.reads_secret && !node.is_local_only {
@@ -896,7 +901,7 @@ impl PagedLlmRuntime {
         }
         let topology = *self
             .runtime
-            .atlas()
+            .graph()
             .topology(space_id)
             .ok_or(PagerError::UnknownSpace(space_id))?;
 

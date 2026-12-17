@@ -22,7 +22,9 @@ use std::process::{Command, ExitCode};
 
 use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
-use crate::envelope::UNIX_CHECK_TARGET;
+use crate::envelope::{
+    ARCHITECTURE_MAP_REL_PATH, EXCISION_MAP_REL_PATH, UNIX_CHECK_TARGET, VERIFICATION_MAP_REL_PATH,
+};
 use crate::fix::FixMode;
 
 #[derive(Default)]
@@ -33,10 +35,13 @@ struct CliArgs {
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
     ci_local: bool,
+    fast: bool,
+    sync_maps: bool,
     verify_diff: bool,
     verify_diff_base: Option<String>,
     full: bool,
     skip_deny: bool,
+    eval: bool,
     cuda: bool,
     dry_run: bool,
     fix: bool,
@@ -75,11 +80,14 @@ fn print_help() {
            --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
            --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
-           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--cuda`).\n\
+           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--eval`, `--cuda`).\n\
+           --fast               Run `< 10 s` Fast Inner Loop (envelope + fmt + workspace check).\n\
+           --sync-maps          Regenerate all 3 auto-generated maps under `docs/maps/`.\n\
            --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
            --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
            --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
-           --cuda               Include CUDA Clippy on `eval/candle_eval` inside `--ci-local`.\n\
+           --eval               Include decoupled `archive/eval/candle_eval` checks in `--ci-local`.\n\
+           --cuda               Include CUDA Clippy on `archive/eval/candle_eval` inside `--ci-local`.\n\
            --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
@@ -125,6 +133,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--check-unix" => args.check_unix = true,
             "--ci-local" => args.ci_local = true,
+            "--fast" => args.fast = true,
+            "--sync-maps" => args.sync_maps = true,
             "--verify-diff" => {
                 args.verify_diff = true;
                 if it.peek().is_some_and(|next| !next.starts_with('-')) {
@@ -133,6 +143,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             }
             "--full" => args.full = true,
             "--skip-deny" => args.skip_deny = true,
+            "--eval" => args.eval = true,
             "--cuda" => args.cuda = true,
             "--dry-run" => args.dry_run = true,
             "--hotspots" => args.hotspots = true,
@@ -189,6 +200,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
             || args.check_cpp.is_some()
             || args.check_unix
             || args.ci_local
+            || args.fast
+            || args.sync_maps
             || args.verify_diff
             || args.hotspots
             || args.mermaid_workspace
@@ -300,10 +313,47 @@ fn main() -> ExitCode {
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
 
+    if args.fast {
+        if let Err(err) = ci_local::run_fast_inner_loop(&root) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.sync_maps {
+        let targets = [
+            (
+                ARCHITECTURE_MAP_REL_PATH,
+                render::render_architecture_map_md(&root),
+                "architecture map",
+            ),
+            (
+                VERIFICATION_MAP_REL_PATH,
+                render::render_verification_map_md(&root),
+                "verification map",
+            ),
+            (
+                EXCISION_MAP_REL_PATH,
+                render::render_excision_map_md(&root),
+                "excision map",
+            ),
+        ];
+        for (rel, content, label) in targets {
+            let out_path = root.join(rel);
+            if let Err(e) = emit_diagram(&content, Some(&out_path), label, printed_any) {
+                eprintln!("Error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
     if args.ci_local {
         let opts = CiLocalOptions {
             full: args.full,
             skip_deny: args.skip_deny,
+            eval: args.eval,
             cuda: args.cuda,
         };
         if let Err(err) = ci_local::run_ci_local(&root, opts) {
@@ -320,6 +370,7 @@ fn main() -> ExitCode {
         let opts = CiLocalOptions {
             full: args.full,
             skip_deny: args.skip_deny,
+            eval: args.eval,
             cuda: args.cuda,
         };
         if let Err(err) =

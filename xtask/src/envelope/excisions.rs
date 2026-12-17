@@ -3,7 +3,7 @@
 
 //! Declarative Topological Excision Ledger (`EXCISIONS`) driving:
 //! 1. The 3-layer Tombstone Gate (`path_tombstones`, `ident_tombstones`, `doc_tombstones`),
-//! 2. The write-only `docs/architecture/EXCISION_MAP.md` renderer (`--excision-map`), and
+//! 2. The write-only `docs/maps/EXCISION_MAP.md` renderer (`--excision-map`), and
 //! 3. The reverse-lookup CLI (`cargo xtask --why-locus <query>`).
 //!
 //! Pure `const` data only (`0` I/O, `0` internal dependencies). Public milestone strings never
@@ -1133,5 +1133,48 @@ pub const EXCISIONS: &[ExcisionRecord] = &[
         ),
         guarding_anchor: "xtask:excisions + xtask:envelope_axioms (EA-04)",
         reconstruction_trigger: "None; scoped APIs and two-zone topologies are canonical for v0.9/v1.0.",
+    },
+    ExcisionRecord {
+        id: "EXC-33",
+        locus: "Workspace / TopologyGraph & Non-Definition of Realization (v0.10 Phase 1A)",
+        offset_or_scope: concat!(
+            "crates/ -> substrate/, bridges/ -> platform/ + apps/liminika/, ",
+            "TopologyAtlas -> TopologyGraph"
+        ),
+        excised_in: "v0.10.0-dev (Phase 1A Structural Purification)",
+        disposition: ExcisionDisposition::Renamed,
+        path_tombstones: &[
+            "crates/store",
+            "bridges/llama/Cargo.lock",
+            "docs/architecture",
+            "tests/fixtures",
+        ],
+        ident_tombstones: &[
+            "TopologyAtlas",
+            "AtlasBlueprint",
+            "AtlasError",
+            "liminika_host",
+            "liminika_store",
+            "liminika_bridge_llama",
+        ],
+        doc_tombstones: &[
+            "TopologyAtlas",
+            "AtlasBlueprint",
+            "AtlasError",
+            "liminika-host",
+            "liminika-store",
+            "liminika-bridge-llama",
+        ],
+        replacement: concat!(
+            "TopologyGraph / GraphBlueprint / GraphError in substrate/interpretation/runtime, ",
+            "platform/{fs,crypto,net,process}, apps/liminika/{cli,llama}, docs/maps/"
+        ),
+        rationale: concat!(
+            "Separated pure R0/R1 substrate and adapters (0 external deps, 0 OS I/O, WASM) from ",
+            "four frozen single-capability platform layers and apps under Non-Definition of ",
+            "Realization, eliminating the last Law R3 exception and retiring atlas/seam terminology."
+        ),
+        guarding_anchor: "xtask:excisions + xtask:dag + xtask:tree_audit",
+        reconstruction_trigger: "None; unified workspace and TopologyGraph naming are canonical for v0.10/v1.0.",
     },
 ];

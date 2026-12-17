@@ -1,0 +1,279 @@
+// name: platform/net/src/transport.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Physical loopback TCP transport primitives (`std::net` and `std::time::Instant` confined).
+//!
+//! Connects strictly to verified [`LoopbackEndpoint`] addresses, enforces both per-read socket
+//! timeouts and cumulative deadlines (`turn_deadline_ms`), and physically tears down the socket
+//! (`Shutdown::Both`) on drop.
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use liminika_runtime::{EgressPermit, NetPortError};
+
+use crate::endpoint::{LoopbackEndpoint, LoopbackHost};
+
+/// Configuration for [`TcpLoopbackConnector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopbackTransportConfig {
+    /// TCP connection handshake timeout in milliseconds.
+    pub connect_timeout_ms: u64,
+    /// Per-read / per-write socket timeout in milliseconds.
+    pub read_timeout_ms: u64,
+    /// Hard cumulative turn deadline in milliseconds (slow-drip hang protection).
+    pub turn_deadline_ms: u64,
+}
+
+impl Default for LoopbackTransportConfig {
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+impl LoopbackTransportConfig {
+    /// Conservative local loopback timeouts for local inference or service servers.
+    #[inline]
+    #[must_use]
+    pub const fn conservative() -> Self {
+        Self {
+            connect_timeout_ms: 2_000,
+            read_timeout_ms: 5_000,
+            turn_deadline_ms: 30_000,
+        }
+    }
+}
+
+/// Physical loopback TCP stream that guarantees `Shutdown::Both` on drop.
+#[derive(Debug)]
+pub struct TcpLoopbackStream {
+    stream: TcpStream,
+}
+
+impl TcpLoopbackStream {
+    /// Sets the per-read socket timeout.
+    ///
+    /// # Errors
+    /// Propagates OS socket option errors.
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
+    /// Explicitly shuts down both halves of the TCP socket.
+    pub fn shutdown_both(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+impl Read for TcpLoopbackStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for TcpLoopbackStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl Drop for TcpLoopbackStream {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+/// Monotonic stopwatch encapsulating `std::time::Instant` for deadline and latency telemetry.
+#[derive(Debug, Clone, Copy)]
+pub struct MonotonicStopwatch {
+    start: Instant,
+    deadline: Instant,
+    last_mark: Option<Instant>,
+}
+
+impl MonotonicStopwatch {
+    /// Starts a stopwatch with a cumulative deadline of `deadline_ms` milliseconds.
+    #[must_use]
+    pub fn start_with_deadline_ms(deadline_ms: u64) -> Self {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(deadline_ms.max(1));
+        Self {
+            start,
+            deadline,
+            last_mark: None,
+        }
+    }
+
+    /// Returns `true` when the cumulative deadline has elapsed.
+    #[inline]
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Returns total elapsed milliseconds since start (saturating at `u32::MAX`).
+    #[inline]
+    #[must_use]
+    pub fn elapsed_ms(&self) -> u32 {
+        Instant::now()
+            .saturating_duration_since(self.start)
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32
+    }
+
+    /// Records a token-arrival tick, returning `(elapsed_since_start_ms, delta_since_prev_mark_ms)`.
+    pub fn mark_tick_ms(&mut self) -> (u32, Option<u64>) {
+        let now = Instant::now();
+        let total = now
+            .saturating_duration_since(self.start)
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+        let delta = self.last_mark.map(|prev| {
+            now.saturating_duration_since(prev)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        });
+        self.last_mark = Some(now);
+        (total, delta)
+    }
+}
+
+/// [`Read`] adapter clamping every socket read against both `per_read_timeout` and a cumulative
+/// [`MonotonicStopwatch`] deadline.
+pub struct LoopbackDeadlineReader<'a> {
+    stream: &'a mut TcpLoopbackStream,
+    deadline: Instant,
+    per_read_timeout: Duration,
+}
+
+impl<'a> LoopbackDeadlineReader<'a> {
+    /// Wraps `stream` with cumulative `stopwatch` deadline and `read_timeout_ms` per-read timeout.
+    pub fn new(
+        stream: &'a mut TcpLoopbackStream,
+        stopwatch: MonotonicStopwatch,
+        read_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            stream,
+            deadline: stopwatch.deadline,
+            per_read_timeout: Duration::from_millis(read_timeout_ms.max(1)),
+        }
+    }
+}
+
+impl Read for LoopbackDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::other("turn deadline exceeded"));
+        }
+        let remaining = self.deadline.saturating_duration_since(now);
+        let effective = remaining
+            .min(self.per_read_timeout)
+            .max(Duration::from_millis(1));
+        self.stream.set_read_timeout(Some(effective))?;
+        match self.stream.read(buf) {
+            Ok(n) => Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if Instant::now() >= self.deadline {
+                    Err(io::Error::other("turn deadline exceeded"))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Physical loopback TCP connector enforcing [`LoopbackEndpoint`] and [`LoopbackTransportConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpLoopbackConnector {
+    config: LoopbackTransportConfig,
+}
+
+impl TcpLoopbackConnector {
+    /// Constructs a loopback TCP connector with explicit timeout and deadline limits.
+    #[inline]
+    #[must_use]
+    pub const fn new(config: LoopbackTransportConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the configured [`LoopbackTransportConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn config(self) -> LoopbackTransportConfig {
+        self.config
+    }
+
+    /// Opens a configured TCP connection strictly to a validated [`LoopbackEndpoint`].
+    ///
+    /// # Errors
+    /// Returns [`NetPortError::ConnectFailed`] or [`NetPortError::Io`] on socket failure.
+    pub fn connect(&self, endpoint: LoopbackEndpoint) -> Result<TcpLoopbackStream, NetPortError> {
+        let addr = endpoint_to_socket_addr(endpoint);
+        let connect_to = Duration::from_millis(self.config.connect_timeout_ms.max(1));
+        let stream = TcpStream::connect_timeout(&addr, connect_to)
+            .map_err(|e| NetPortError::ConnectFailed(e.kind()))?;
+        let io_to = Some(Duration::from_millis(self.config.read_timeout_ms.max(1)));
+        stream
+            .set_read_timeout(io_to)
+            .map_err(|e| NetPortError::Io(e.kind()))?;
+        stream
+            .set_write_timeout(io_to)
+            .map_err(|e| NetPortError::Io(e.kind()))?;
+        let _ = stream.set_nodelay(true);
+        Ok(TcpLoopbackStream { stream })
+    }
+
+    /// Opens a configured loopback TCP connection after consuming an affine [`EgressPermit`].
+    ///
+    /// # Errors
+    /// Returns [`NetPortError::EgressDenied`] if the permit carries a zero `topology_crc32`, or
+    /// socket errors on connect failure.
+    pub fn connect_with_permit(
+        &self,
+        endpoint: LoopbackEndpoint,
+        permit: EgressPermit,
+    ) -> Result<TcpLoopbackStream, NetPortError> {
+        if permit.topology_crc32() == 0 {
+            return Err(NetPortError::EgressDenied);
+        }
+        self.connect(endpoint)
+    }
+}
+
+fn endpoint_to_socket_addr(endpoint: LoopbackEndpoint) -> SocketAddr {
+    let ip = match endpoint.host() {
+        LoopbackHost::V4([a, b, c, d]) => IpAddr::V4(Ipv4Addr::new(a, b, c, d)),
+        LoopbackHost::V6(octets) => IpAddr::V6(Ipv6Addr::from(octets)),
+    };
+    SocketAddr::new(ip, endpoint.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_rejects_zero_crc_egress_permit_fail_closed() {
+        let conn = TcpLoopbackConnector::new(LoopbackTransportConfig::conservative());
+        let ep = LoopbackEndpoint::ipv4_loopback(65_500).expect("valid loopback");
+        assert_eq!(
+            conn.connect_with_permit(ep, EgressPermit::new(0, true))
+                .unwrap_err(),
+            NetPortError::EgressDenied
+        );
+    }
+}

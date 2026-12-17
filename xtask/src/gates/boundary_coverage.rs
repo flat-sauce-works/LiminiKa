@@ -522,7 +522,7 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
 
     // 1. Orphaned / unregistered integration test files across workspace + eval.
     let mut crate_dirs: Vec<&str> = WORKSPACE_CRATES.iter().map(|c| c.dir).collect();
-    crate_dirs.push("eval/candle_eval");
+    crate_dirs.push("archive/eval/candle_eval");
     let mut test_sources: BTreeMap<String, String> = BTreeMap::new();
     for file in &tree.files {
         if file.rel.ends_with(".rs") && file.rel.contains("/tests/") {
@@ -548,7 +548,7 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
 
     for file in &tree.files {
         let rel = file.rel.as_str();
-        if rel.starts_with("crates/ffi/src/") && rel.ends_with(".rs") {
+        if rel.starts_with("substrate/interpretation/ffi/src/") && rel.ends_with(".rs") {
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
                 let unit_tests = parsed.ir.render_test_only_code(&parsed.source);
                 ffi_test_only_code.push_str(&unit_tests);
@@ -557,7 +557,7 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
                 all_test_only_code.push('\n');
                 ffi_src_owned.push(parsed.source.clone());
             }
-        } else if rel.starts_with("crates/ffi/tests/") && rel.ends_with(".rs") {
+        } else if rel.starts_with("substrate/interpretation/ffi/tests/") && rel.ends_with(".rs") {
             if let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel) {
                 let code = parsed
                     .ir
@@ -580,9 +580,10 @@ pub fn check_external_boundary_coverage(repo_root: &Path, tree: &RepoTree) -> Ve
                 cpp_ffi_test_code.push_str(&code);
                 cpp_ffi_test_code.push('\n');
             }
-        } else if (rel.starts_with("crates/")
+        } else if (rel.starts_with("substrate/")
             || rel.starts_with("adapters/")
-            || rel.starts_with("bridges/"))
+            || rel.starts_with("platform/")
+            || rel.starts_with("apps/"))
             && rel.ends_with(".rs")
             && let Ok(parsed) = tree.get_or_parse_rs(repo_root, rel)
         {
@@ -850,7 +851,7 @@ mod tests {
             format_name: ".fake",
             fuzz_target_rel: "fuzz/fuzz_targets/missing_target.rs",
             corruption_tests: &[(
-                "crates/core/tests/non_llm_core.rs",
+                "substrate/abstraction/core/tests/non_llm_core.rs",
                 "nonexistent_corruption_test_fn",
             )],
         }];

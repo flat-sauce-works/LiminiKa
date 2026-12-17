@@ -1,0 +1,28 @@
+# name: platform/net/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-platform-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Loopback TCP transport realization for LiminiKa (127.x.y.z / [::1] only, deadlines, zero external dependencies)"
+
+[lib]
+name = "liminika_platform_net"
+crate-type = ["rlib"]
+
+[dependencies]
+liminika-runtime = { version = "0.9.0", path = "../../substrate/interpretation/runtime" }
+
+[package.metadata.liminika]
+role = "platform_bridge"
+envelope_profile = "platform_bridge"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

@@ -1,19 +1,19 @@
 // name: adapters/llm/src/runtime_bridge/slot_cache.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Bounded CPU-RAM LRU cache ([`LlmSlotCache`]) of [`LlmSlot`] handles backed by confined SSD
-//! `.lmnkc` calibration caches (`0 B` GPU VRAM delta across space scaling).
+//! Bounded CPU-RAM LRU cache ([`LlmSlotCache`]) of [`LlmSlot`] handles backed by an abstract
+//! [`liminika_runtime::RawSlotStore`] (`.lmnkc` calibration caches, `0 B` GPU VRAM delta across
+//! space scaling, `0 std::fs`, WASM-compatible).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use liminika_core::compute_crc32_ieee;
-use liminika_host::{
-    BrokerRecencyView, EXT_CACHE, ExecutorSlotId, SpaceId, validate_archive_relative_path,
+use liminika_runtime::{
+    BrokerRecencyView, EXT_CACHE, ExecutorSlotId, MemorySlotStore, RawSlotStore, SpaceId,
+    StorageError, validate_archive_relative_path,
 };
-use liminika_store::{LocalFileIoError, read_confined_regular_file, write_atomic_confined_file};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, ShortTextMemory};
 use crate::confinement::REDACTED_LABEL;
@@ -69,7 +69,7 @@ struct SharedModelEntry {
 /// Shares immutable model calibration data ([`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`])
 /// across sibling spaces running on the same model and retains strictly presentation-layer
 /// [`ShortTextMemory`]. All authoritative kernel state banks (`KernelState`, `BoundBank`,
-/// `TraceBank`, `PendingMap`) live exclusively inside [`liminika_host::DomainRuntime`].
+/// `TraceBank`, `PendingMap`) live exclusively inside [`liminika_runtime::DomainRuntime`].
 ///
 /// Custom [`fmt::Debug`] formatting replaces `cache_rel_path` with `"[REDACTED]"` whenever
 /// [`Self::is_confined`] is `true` so debug output never exposes confidential cache paths.
@@ -287,7 +287,7 @@ pub struct LlmSlotStats {
 /// capacity (`lru_capacity`) and soft byte budgets (`ram_byte_budget`) so confidential space
 /// activity can never evict public slots or perturb public LRU ordering.
 pub struct LlmSlotCache {
-    cache_root: PathBuf,
+    slot_store: Box<dyn RawSlotStore>,
     expected_fingerprint: PrebakeFingerprint,
     match_config: SlotMatchConfig,
     lru_capacity: usize,
@@ -323,18 +323,18 @@ impl fmt::Debug for LlmSlotCache {
 }
 
 impl LlmSlotCache {
-    /// Creates an empty [`LlmSlotCache`] confined under `cache_root` with bounded per-partition
-    /// RAM `lru_capacity` (and unlimited soft byte budget until [`Self::with_ram_byte_budget`] is
-    /// applied).
+    /// Creates an empty [`LlmSlotCache`] backed by an injected [`RawSlotStore`] with bounded
+    /// per-partition RAM `lru_capacity` (and unlimited soft byte budget until
+    /// [`Self::with_ram_byte_budget`] is applied).
     #[must_use]
     pub fn new(
-        cache_root: impl Into<PathBuf>,
+        slot_store: Box<dyn RawSlotStore>,
         expected_fingerprint: PrebakeFingerprint,
         match_config: SlotMatchConfig,
         lru_capacity: usize,
     ) -> Self {
         Self {
-            cache_root: cache_root.into(),
+            slot_store,
             expected_fingerprint,
             match_config,
             lru_capacity: lru_capacity.max(1),
@@ -351,11 +351,26 @@ impl LlmSlotCache {
         }
     }
 
+    /// Creates a pure in-memory [`LlmSlotCache`] backed by [`MemorySlotStore`] (`0 std::fs`,
+    /// WASM-compatible).
+    #[must_use]
+    pub fn in_memory(
+        expected_fingerprint: PrebakeFingerprint,
+        match_config: SlotMatchConfig,
+        lru_capacity: usize,
+    ) -> Self {
+        Self::new(
+            Box::new(MemorySlotStore::new()),
+            expected_fingerprint,
+            match_config,
+            lru_capacity,
+        )
+    }
+
     /// Creates an empty `.lmnkc`-free sidecar cache with zero registered slots and zero disk I/O.
     #[must_use]
     pub fn empty_sidecar() -> Self {
-        Self::new(
-            PathBuf::new(),
+        Self::in_memory(
             PrebakeFingerprint {
                 model_hash: 0,
                 probe_set_hash: 0,
@@ -413,11 +428,11 @@ impl LlmSlotCache {
         self.focus_floor_slots.contains(&Some(slot))
     }
 
-    /// Borrows the confined SSD cache root directory.
+    /// Borrows the underlying [`RawSlotStore`] backing this cache.
     #[inline]
     #[must_use]
-    pub fn cache_root(&self) -> &Path {
-        &self.cache_root
+    pub fn slot_store(&self) -> &dyn RawSlotStore {
+        self.slot_store.as_ref()
     }
 
     /// Returns the expected model [`PrebakeFingerprint`] enforced fail-closed on every load.
@@ -643,17 +658,17 @@ impl LlmSlotCache {
         Ok(())
     }
 
-    /// Encodes `artifact` and writes it once to a confined shared `.lmnkc` path under
-    /// `cache_root` so any number of slots may reference it without SSD duplication.
+    /// Encodes `artifact` and writes it once to a confined shared `.lmnkc` slot so any number of
+    /// slots may reference it without backing-store duplication.
     ///
     /// # Errors
     /// Returns [`RuntimeBridgeError`] if `cache_rel_path` fails `path_guard`, lacks `.lmnkc`,
-    /// encoding fails, or disk I/O fails.
+    /// encoding fails, or slot-store I/O fails.
     pub fn write_shared_cache(
         &self,
         cache_rel_path: &str,
         artifact: &PrebakeArtifact,
-    ) -> Result<PathBuf, RuntimeBridgeError> {
+    ) -> Result<(), RuntimeBridgeError> {
         validate_archive_relative_path(cache_rel_path)?;
         let expected_ext = format!(".{EXT_CACHE}");
         if !cache_rel_path.to_ascii_lowercase().ends_with(&expected_ext) {
@@ -662,19 +677,20 @@ impl LlmSlotCache {
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::SharedPrebake { error })?;
-        write_atomic_confined_file(&self.cache_root, cache_rel_path, &encoded)
-            .map_err(|e| map_local_file_err(e, None))
+        self.slot_store
+            .write_confined_slot_atomic(cache_rel_path, &encoded, false)
+            .map_err(|e| map_storage_err(e, None))
     }
 
-    /// Encodes `artifact` and writes it to the confined SSD `.lmnkc` path registered for `slot`.
+    /// Encodes `artifact` and writes it to the confined `.lmnkc` slot registered for `slot`.
     ///
     /// # Errors
-    /// Returns [`RuntimeBridgeError`] if `slot` is unregistered, encoding fails, or disk I/O fails.
+    /// Returns [`RuntimeBridgeError`] if `slot` is unregistered, encoding fails, or I/O fails.
     pub fn write_slot_cache(
         &self,
         slot: ExecutorSlotId,
         artifact: &PrebakeArtifact,
-    ) -> Result<PathBuf, RuntimeBridgeError> {
+    ) -> Result<(), RuntimeBridgeError> {
         let rel = self
             .slot_paths
             .get(&slot)
@@ -685,8 +701,9 @@ impl LlmSlotCache {
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::Prebake { slot, error })?;
-        write_atomic_confined_file(&self.cache_root, rel, &encoded)
-            .map_err(|e| map_local_file_err(e, Some(slot)))
+        self.slot_store
+            .write_confined_slot_atomic(rel, &encoded, false)
+            .map_err(|e| map_storage_err(e, Some(slot)))
     }
 
     fn intern_shared_model(
@@ -791,8 +808,14 @@ impl LlmSlotCache {
                     slot: Some(slot),
                 })?;
 
-        let raw = read_confined_regular_file(&self.cache_root, &rel, MAX_LMNKC_BYTES as u64)
-            .map_err(|e| map_local_file_err(e, Some(slot)))?;
+        let raw = self
+            .slot_store
+            .read_confined_slot(&rel, MAX_LMNKC_BYTES as u64)
+            .map_err(|e| map_storage_err(e, Some(slot)))?
+            .ok_or(RuntimeBridgeError::Io {
+                kind: std::io::ErrorKind::NotFound,
+                slot: Some(slot),
+            })?;
 
         let payload_crc32 = compute_crc32_ieee(&raw);
         let decoded = match PrebakeArtifact::decode(&raw, &self.expected_fingerprint) {
@@ -984,17 +1007,27 @@ impl LlmSlotCache {
     }
 }
 
-fn map_local_file_err(err: LocalFileIoError, slot: Option<ExecutorSlotId>) -> RuntimeBridgeError {
+fn map_storage_err(err: StorageError, slot: Option<ExecutorSlotId>) -> RuntimeBridgeError {
     match err {
-        LocalFileIoError::PathGuard(pg) => RuntimeBridgeError::PathGuard(pg),
-        LocalFileIoError::AlreadyExists => RuntimeBridgeError::Io {
+        StorageError::PathGuard(pg) => RuntimeBridgeError::PathGuard(pg),
+        StorageError::AlreadyExists => RuntimeBridgeError::Io {
             kind: std::io::ErrorKind::AlreadyExists,
             slot,
         },
-        LocalFileIoError::LimitExceeded => RuntimeBridgeError::Io {
-            kind: std::io::ErrorKind::InvalidData,
+        StorageError::LimitExceeded | StorageError::IntegrityUndefined(_) => {
+            RuntimeBridgeError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+                slot,
+            }
+        }
+        StorageError::EphemeralPersistDenied | StorageError::Acl(_) => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::PermissionDenied,
             slot,
         },
-        LocalFileIoError::Io { kind, .. } => RuntimeBridgeError::Io { kind, slot },
+        StorageError::TransientIo(kind) => RuntimeBridgeError::Io { kind, slot },
+        _ => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::Other,
+            slot,
+        },
     }
 }

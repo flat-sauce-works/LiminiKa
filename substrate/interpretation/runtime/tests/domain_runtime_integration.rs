@@ -1,0 +1,2831 @@
+// name: substrate/interpretation/runtime/tests/domain_runtime_integration.rs
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Pure in-memory `DomainRuntime` integration proofs for `liminika-runtime`:
+//! 1. Two-axis epoch clock counterexamples (same-frequency opposite-phase co-activity == 0,
+//!    past-burst vs active regular separation, >= 35 s wall-clock invariance, NTP rollback safety,
+//!    3-week sleep saturated decay + `ClockDrift` with `RESTRICT_PINNED` intact).
+//! 2. Flagless freeze 4-guard invariants and bit-exact RAM LRU hit vs store reload parity.
+//! 3. `TopologyGraph` CSR extensions: depth >= 2 physical-clock rejection, `Timeless` decay
+//!    rejection, indirect egress taint audit across `CrossBoundaryLink` chains, and `O(K)`
+//!    `DomainMapFilter` subtree extraction.
+//! 4. `DomainRuntime` single gateway: nominal skip vs problem-triggered on-demand `Timeless`
+//!    consultation with strict `local_epoch += 1` (zero double-step) and `Timeless` `+0`, initial
+//!    anchor pulse, live `TraceBank`/`PendingMap` driving, prior-epoch (`t - 1`) self-excluded
+//!    `PORT_ROLE_TOPOLOGY_VIEW`, affine `Clearance<Commit>` mutation, and 2-mode escaped Mermaid.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use liminika_core::TraceDeposit;
+use liminika_kernel::{
+    ChannelFace, ChannelMaskSpec, JunctionPolicy, KernelInput, KernelMode, LANE_FLAG_BYPASS_OK,
+    LaneSpec, MIN_OVERLAP_BITS, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
+    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, PhysicalBoundSpec, PortSpec, ResidualPolicy,
+    SpaceTopology, StepBudget, TOPOLOGY_FLAG_ALLOW_BYPASS, TOPOLOGY_FLAG_TIMELESS, match_verified,
+};
+use liminika_liminal::{
+    LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, POLICY_TAG_EGRESS_SINK,
+    POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_UNTRUSTED_IN,
+    PULSE_FLAG_CLOCK_DRIFT, PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_TOPOLOGY_VIEW, PolicyTag,
+    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause, TemporalKind,
+    TensionKind,
+};
+use liminika_runtime::{
+    AbsenceClockMode, CrossBoundaryLinkBlueprint, DecayUnitSec, DomainMapFilter, DomainRuntime,
+    DomainStepRequest, DormantSpaceState, ExecutorSlotHook, ExecutorSlotId, GraphBlueprint,
+    GraphError, HOST_BOUND_AXES, HostPhysicalClock, NoopStateStore, ObserverIndex, PageLocator,
+    PersistenceMode, SlotHookError, SpaceBlueprint, SpaceId, SpaceStateStore, StateLoadExpectation,
+    StateStoreError, StateVerificationFailure, StaticTelemetrySource, TelemetryScope,
+    TopologyGraph, WallClockSec, validate_archive_relative_path,
+};
+
+fn default_bounds() -> [PhysicalBoundSpec; HOST_BOUND_AXES] {
+    [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(22_000, 2_000, 2, 16, 40),
+    ]
+}
+
+fn default_residual() -> ResidualPolicy {
+    ResidualPolicy::new(KernelMode::Strict, 2, 8, 0)
+}
+
+fn make_temporal_topo(port_count: u8, with_view_port: bool) -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = port_count;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TEMPORAL,
+    );
+    for (p, slot) in topo
+        .ports
+        .iter_mut()
+        .enumerate()
+        .take(port_count as usize)
+        .skip(1)
+    {
+        let role = if with_view_port && p + 1 == port_count as usize {
+            PORT_ROLE_TOPOLOGY_VIEW
+        } else {
+            PORT_ROLE_SUBSPACE
+        };
+        *slot = PortSpec::new(PolicyTag::NONE, 0, role);
+    }
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 0b01, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_timeless_topo() -> SpaceTopology {
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 2;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_TIMELESS;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 0b01, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+    topo
+}
+
+fn make_space(
+    name: &str,
+    parent: Option<usize>,
+    parent_port: u8,
+    temporal_kind: TemporalKind,
+    topology: SpaceTopology,
+    absence_mode: Option<AbsenceClockMode>,
+) -> SpaceBlueprint {
+    SpaceBlueprint {
+        name: name.to_string(),
+        parent,
+        parent_port,
+        role_flags: if temporal_kind == TemporalKind::Timeless {
+            PORT_ROLE_TIMELESS
+        } else if parent.is_none() {
+            PORT_ROLE_ANCHOR
+        } else {
+            PORT_ROLE_SUBSPACE
+        },
+        temporal_kind,
+        is_local_only: false,
+        locality_sig_hint: 0x1122_3344,
+        domain_tag: 0,
+        topology,
+        bound_specs: default_bounds(),
+        residual: default_residual(),
+        page_locator: PageLocator {
+            blueprint_rel: "test.lmnk".to_string(),
+            state_rel: None,
+        },
+        executor_slot: None,
+        absence_mode,
+    }
+}
+
+#[derive(Clone, Default)]
+struct MemStateStore {
+    files: Rc<RefCell<BTreeMap<String, DormantSpaceState>>>,
+}
+
+impl SpaceStateStore for MemStateStore {
+    fn mode(&self) -> PersistenceMode {
+        PersistenceMode::Persistent
+    }
+
+    fn load_state(
+        &self,
+        rel_path: &str,
+        expect: StateLoadExpectation,
+    ) -> Result<Option<DormantSpaceState>, StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        let guard = self.files.borrow();
+        let Some(st) = guard.get(rel_path) else {
+            return Ok(None);
+        };
+        if st.meta.topology_crc32 != expect.topology_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::TopologyCrcMismatch,
+            ));
+        }
+        if st.meta.space_binding_crc32 != expect.space_binding_crc32 {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::SpaceBindingCrcMismatch,
+            ));
+        }
+        if !expect.is_local_only && st.has_confidential_markers() {
+            return Err(StateStoreError::VerificationFailed(
+                StateVerificationFailure::ConfidentialDowngradeDenied,
+            ));
+        }
+        Ok(Some(st.clone()))
+    }
+
+    fn save_state(&self, rel_path: &str, state: &DormantSpaceState) -> Result<(), StateStoreError> {
+        validate_archive_relative_path(rel_path)?;
+        self.files
+            .borrow_mut()
+            .insert(rel_path.to_string(), state.clone());
+        Ok(())
+    }
+}
+
+fn calm_input(sig: u32) -> KernelInput {
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b01, 0b01, 0);
+    input.observations[0].locality_sig = sig;
+    input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    input.observations[0].confidence_q7 = 100;
+    input
+}
+
+fn exterior_problem_input(sig: u32) -> KernelInput {
+    let mut input = KernelInput::empty();
+    input.scope = ScopeFrame::new(0b11, 0b11, 0);
+    input.observations[0].locality_sig = sig;
+    input.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    input.observations[0].confidence_q7 = 100;
+    input.observations[1].locality_sig = sig;
+    input.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    input.observations[1].conflict_q7 = 64;
+    input.observations[1].confidence_q7 = 96;
+    input
+}
+
+#[test]
+fn two_axis_clock_phase_counterexamples_and_ntp_rollback_3week_sleep() {
+    let mut idx = ObserverIndex::new(8, 8);
+    let morning = SpaceId(1);
+    let evening = SpaceId(2);
+    let burst_old = SpaceId(3);
+    let steady = SpaceId(4);
+
+    // 1. Same frequency (every 2 parent turns), strictly opposite phase -> co-activity == 0.
+    for turn in [10u32, 12, 14, 16] {
+        let _ = idx.record_step(morning, Some(LogicalEpoch::new(turn)));
+    }
+    for turn in [11u32, 13, 15, 17] {
+        let _ = idx.record_step(evening, Some(LogicalEpoch::new(turn)));
+    }
+    let now_pe = LogicalEpoch::new(17);
+    let (both, either) =
+        idx.phase_coactivity(morning, evening, now_pe, TelemetryScope::LocalInclusive);
+    assert_eq!(both, 0, "opposite-phase siblings must have 0 co-activity");
+    assert_eq!(either, 8, "union must retain all 8 active turns");
+
+    // 2. Past burst (turns 1..=4) vs active steady space (turns 40, 44, 48) -> clean separation
+    //    without mutating the dormant burst header.
+    for turn in 1..=4u32 {
+        let _ = idx.record_step(burst_old, Some(LogicalEpoch::new(turn)));
+    }
+    let burst_header_before = *idx
+        .header(burst_old, TelemetryScope::LocalInclusive)
+        .unwrap();
+    for turn in [40u32, 44, 48] {
+        let _ = idx.record_step(steady, Some(LogicalEpoch::new(turn)));
+    }
+    assert_eq!(
+        idx.effective_phase_window(
+            burst_old,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        ),
+        0
+    );
+    assert_eq!(
+        *idx.header(burst_old, TelemetryScope::LocalInclusive)
+            .unwrap(),
+        burst_header_before,
+        "effective_phase_window must never mutate dormant header"
+    );
+    assert_eq!(
+        idx.effective_phase_window(
+            steady,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        )
+        .count_ones(),
+        3
+    );
+
+    // 3. >= 35 physical seconds elapsing without parent cut turns must NOT exhaust phase window.
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut phys = HostPhysicalClock::new(origin);
+    let (ep1, d1) = phys.observe(origin.saturating_add_sec(45));
+    assert_eq!(ep1, 45);
+    assert_eq!(d1, 45);
+    // Parent still at epoch 48 -> steady's phase window stays completely intact.
+    assert_eq!(
+        idx.effective_phase_window(
+            steady,
+            LogicalEpoch::new(48),
+            TelemetryScope::LocalInclusive
+        )
+        .count_ones(),
+        3
+    );
+
+    // 4. NTP rollback yields delta_physical_sec == 0 and preserves high_water.
+    let (ep_rb, d_rb) = phys.observe(origin.saturating_sub_sec(500));
+    assert_eq!(ep_rb, 45);
+    assert_eq!(d_rb, 0);
+    assert_eq!(phys.high_water(), origin.saturating_add_sec(45));
+
+    // 5. 3-week sleep saturates absence decay (255 ticks) + fires ClockDrift while
+    //    keeping RESTRICT_PINNED TraceBank slots completely untouched.
+    let mut root = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+    );
+    root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
+    let bp = GraphBlueprint {
+        spaces: vec![root],
+        cross_links: Vec::new(),
+    };
+    let store = MemStateStore::default();
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(store.clone()),
+        4,
+        DecayUnitSec::new(60),
+        origin,
+    )
+    .expect("runtime");
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut b1 = StepBudget::new(4);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("step 1");
+    assert_eq!(out1.absence_ticks, 0);
+    assert_eq!(out1.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+
+    // Flush, inject a pinned slot + unpinned slot into persisted state, and wake after 3 weeks.
+    assert_eq!(rt.flush_all().expect("flush"), 1);
+    {
+        let mut guard = store.files.borrow_mut();
+        let saved = guard.get_mut("local/root.lmnkl").unwrap();
+        let _ = saved.trace_bank.deposit(TraceDeposit {
+            id: 777,
+            locality_sig: 0xAABB_CCDD,
+            policy_tag: PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            restrict_mask: RESTRICT_PINNED,
+            amount_q7: 90,
+            floor_q7: 90,
+        });
+        let _ = saved.trace_bank.deposit(TraceDeposit {
+            id: 888,
+            locality_sig: 0x5566_7788,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+            amount_q7: 80,
+            floor_q7: 0,
+        });
+    }
+
+    let three_weeks_later = origin.saturating_add_sec(21 * 86_400);
+    let mut rt_reload = DomainRuntime::new(&bp, Box::new(store), 4, DecayUnitSec::new(60), origin)
+        .expect("reloaded runtime");
+    let mut b2 = StepBudget::new(4);
+    let out2 = rt_reload
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: three_weeks_later,
+            },
+            None,
+        )
+        .expect("step after 3 weeks");
+    assert_eq!(out2.absence_ticks, 255);
+    assert_ne!(out2.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+    assert_eq!(out2.tension.kind, TensionKind::ClockDrift);
+
+    let st = rt_reload
+        .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+        .unwrap();
+    let pinned_still_intact = (0..16)
+        .filter_map(|i| st.trace_bank.get(i))
+        .any(|s| s.is_occupied() && s.id == 777 && s.trace.level_q7 == 90);
+    let unpinned_decayed = !(0..16)
+        .filter_map(|i| st.trace_bank.get(i))
+        .any(|s| s.is_occupied() && s.id == 888);
+    assert!(
+        pinned_still_intact,
+        "RESTRICT_PINNED slot must survive 3-week sleep"
+    );
+    assert!(unpinned_decayed, "unpinned slot must decay completely");
+}
+
+#[test]
+fn flagless_freeze_unstepped_guard_and_ram_vs_store_reload_bit_exact_parity() {
+    // 1. Cold birth at parent_epoch = 500 must NOT emit false ClockDrift.
+    let mut idx = ObserverIndex::new(4, 4);
+    for _ in 0..500 {
+        let _ = idx.record_step(SpaceId(0), None);
+    }
+    assert_eq!(
+        idx.local_epoch(SpaceId(0), TelemetryScope::LocalInclusive),
+        LogicalEpoch::new(500)
+    );
+    assert_eq!(
+        idx.parent_delta_preview(SpaceId(1), Some(LogicalEpoch::new(500))),
+        0
+    );
+    let cold_delta = idx.record_step(SpaceId(1), Some(LogicalEpoch::new(500)));
+    assert_eq!(cold_delta, 0);
+    let hdr = idx
+        .header(SpaceId(1), TelemetryScope::LocalInclusive)
+        .unwrap();
+    assert_eq!(hdr.local_epoch, LogicalEpoch::new(1));
+    assert_eq!(hdr.last_seen_parent_epoch, LogicalEpoch::new(500));
+    assert_eq!(hdr.phase_window_bits, 1);
+
+    // 2. RAM LRU hit vs store reload bit-exact parity (eliminates LRU-resident absence-decay skip bug).
+    let mut root = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+    );
+    root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
+    let mut child = make_space(
+        "child",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+    );
+    child.page_locator.state_rel = Some("local/child.lmnkl".to_string());
+    let bp = GraphBlueprint {
+        spaces: vec![root, child],
+        cross_links: Vec::new(),
+    };
+
+    let t0 = WallClockSec::new(1_700_000_000);
+    let telemetry = StaticTelemetrySource::new([3_000, 3_000]);
+
+    // Runtime A: large LRU (2) -> child stays resident in RAM.
+    let mut rt_ram = DomainRuntime::new(
+        &bp,
+        Box::new(MemStateStore::default()),
+        4,
+        DecayUnitSec::new(60),
+        t0,
+    )
+    .expect("rt_ram");
+
+    // Runtime B: LRU = 1 -> stepping root evicts child to store, forcing reload on next step.
+    let mut rt_disk = DomainRuntime::new(
+        &bp,
+        Box::new(MemStateStore::default()),
+        1,
+        DecayUnitSec::new(60),
+        t0,
+    )
+    .expect("rt_disk");
+
+    let run_seq = |rt: &mut DomainRuntime| {
+        let mut b1 = StepBudget::new(4);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &calm_input(0x2233_4455),
+                    query_sig: 0x2233_4455,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b1,
+                    now_unix_sec: t0,
+                },
+                None,
+            )
+            .unwrap();
+        // Step root at t0 + 30 (evicts child in rt_disk with LRU=1; child stays in RAM in rt_ram).
+        let mut b2 = StepBudget::new(4);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &calm_input(0x9988_7766),
+                    query_sig: 0x9988_7766,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b2,
+                    now_unix_sec: t0.saturating_add_sec(30),
+                },
+                None,
+            )
+            .unwrap();
+        // Step child at t0 + 600 (10 decay ticks elapsed since t0!).
+        let mut b3 = StepBudget::new(4);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &calm_input(0x2233_4455),
+                    query_sig: 0x2233_4455,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b3,
+                    now_unix_sec: t0.saturating_add_sec(600),
+                },
+                None,
+            )
+            .unwrap();
+        let state = rt
+            .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .clone();
+        let hdr = rt
+            .whole_view(TelemetryScope::LocalInclusive)
+            .space_epoch_header(SpaceId(1))
+            .unwrap();
+        (out, state, hdr)
+    };
+
+    let (out_ram, state_ram, hdr_ram) = run_seq(&mut rt_ram);
+    let (out_disk, state_disk, hdr_disk) = run_seq(&mut rt_disk);
+
+    assert_eq!(out_ram.evictions, 0);
+    assert_eq!(out_disk.evictions, 1);
+    assert_eq!(out_ram.absence_ticks, 10);
+    assert_eq!(out_disk.absence_ticks, 10);
+    assert_eq!(out_ram.pulse, out_disk.pulse);
+    assert_eq!(hdr_ram, hdr_disk);
+    assert_eq!(state_ram, state_disk);
+}
+
+#[test]
+fn graph_rejects_depth2_physical_clock_timeless_decay_and_cross_link_egress_taint() {
+    // 1. Depth >= 2 HostPhysicalSec rejected fail-closed.
+    let d0 = make_space(
+        "d0",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(3600))),
+    );
+    let d1 = make_space(
+        "d1",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(600))),
+    );
+    let bad_d2 = make_space(
+        "d2_bad",
+        Some(1),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+    );
+    let err = TopologyGraph::from_blueprint(&GraphBlueprint {
+        spaces: vec![d0.clone(), d1.clone(), bad_d2],
+        cross_links: Vec::new(),
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        GraphError::InvalidAbsenceClock {
+            space_index: 2,
+            depth: 2,
+        }
+    );
+
+    // 2. Timeless space with non-zero ParentTurns rejected fail-closed.
+    let bad_tl = make_space(
+        "tl_bad",
+        Some(0),
+        2,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        Some(AbsenceClockMode::ParentTurns(4)),
+    );
+    let err_tl = TopologyGraph::from_blueprint(&GraphBlueprint {
+        spaces: vec![d0.clone(), bad_tl],
+        cross_links: Vec::new(),
+    })
+    .unwrap_err();
+    assert_eq!(
+        err_tl,
+        GraphError::InvalidAbsenceClock {
+            space_index: 1,
+            depth: 1,
+        }
+    );
+
+    // 3. CrossBoundaryLink carrying LOCAL_ONLY taint into an EGRESS_SINK lane is rejected statically.
+    let mut egress_topo = SpaceTopology::empty();
+    egress_topo.port_count = 3;
+    egress_topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    egress_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    egress_topo.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_EGRESS_SINK),
+        0,
+        PORT_ROLE_TEMPORAL,
+    );
+    egress_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    egress_topo.recompute_masks();
+    egress_topo.lane_count = 1;
+    egress_topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
+    egress_topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+    let mut observer = make_space(
+        "local_egress_observer",
+        None,
+        0,
+        TemporalKind::Temporal,
+        egress_topo,
+        None,
+    );
+    observer.is_local_only = true;
+
+    let mut secret_target = make_space(
+        "secret_timeless",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    secret_target.is_local_only = true;
+    secret_target.topology.ports[1] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_TIMELESS,
+    );
+
+    let err_leak = TopologyGraph::from_blueprint(&GraphBlueprint {
+        spaces: vec![observer, secret_target],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 0,
+            local_port: 2,
+            target: 1,
+        }],
+    })
+    .unwrap_err();
+    assert_eq!(
+        err_leak,
+        GraphError::IndirectEgressHazard {
+            parent_index: 0,
+            port: 2,
+        }
+    );
+
+    // 4. O(K) DomainMapFilter extraction exact match on a 3-level tree.
+    let d2_ok = make_space(
+        "d2_ok",
+        Some(1),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(4)),
+    );
+    let sibling = make_space(
+        "sibling",
+        Some(0),
+        2,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    let valid_bp = GraphBlueprint {
+        spaces: vec![d0, d1, d2_ok, sibling],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 2,
+            local_port: 1,
+            target: 3,
+        }],
+    };
+    let graph = TopologyGraph::from_blueprint(&valid_bp).expect("valid graph");
+    assert_eq!(graph.node(SpaceId(2)).unwrap().subtree_root, SpaceId(1));
+    assert_eq!(graph.node(SpaceId(2)).unwrap().depth, 2);
+    let rt_filter = DomainRuntime::new(
+        &valid_bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        WallClockSec::new(1_700_000_000),
+    )
+    .expect("filter runtime");
+    let view_filter = rt_filter.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(
+        view_filter.filter_spaces(DomainMapFilter::Subtree(SpaceId(1))),
+        vec![SpaceId(1), SpaceId(2)]
+    );
+    assert_eq!(
+        view_filter.filter_spaces(DomainMapFilter::BoundedSubtree {
+            root: SpaceId(0),
+            max_depth: 1,
+        }),
+        vec![SpaceId(0), SpaceId(1), SpaceId(3)]
+    );
+    assert_eq!(
+        view_filter.filter_spaces(DomainMapFilter::All),
+        vec![SpaceId(0), SpaceId(1), SpaceId(2), SpaceId(3)]
+    );
+}
+
+#[test]
+fn domain_runtime_nominal_skips_timeless_problem_recuts_once_and_drives_banks_and_self_view() {
+    // Layout:
+    //   0: root (Temporal, depth 0)
+    //   1: peer_a (Temporal, depth 1, observes timeless_ref on port 2, has topology_view on port 3)
+    //   2: peer_b (Temporal, depth 1, has topology_view on port 3)
+    //   3: timeless_ref (Timeless, depth 1, never stepped directly)
+    let mut root = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(6, false),
+        None,
+    );
+    root.domain_tag = 10;
+
+    let mut topo_a = make_temporal_topo(4, true);
+    topo_a.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    topo_a.recompute_masks();
+    topo_a.lanes[0] = LaneSpec::new(topo_a.valid_port_mask, 0b01, 64, LANE_FLAG_BYPASS_OK);
+
+    let mut peer_a = make_space("peer_a", Some(0), 1, TemporalKind::Temporal, topo_a, None);
+    peer_a.domain_tag = 21;
+
+    let topo_b = make_temporal_topo(4, true);
+    let mut peer_b = make_space("peer_b", Some(0), 2, TemporalKind::Temporal, topo_b, None);
+    peer_b.domain_tag = 22;
+
+    let mut tl_ref = make_space(
+        "timeless_ref[inject]<script>;\"",
+        Some(0),
+        3,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    tl_ref.locality_sig_hint = 0x5566_7788;
+    tl_ref.domain_tag = 99;
+
+    let bp = GraphBlueprint {
+        spaces: vec![root, peer_a, peer_b, tl_ref],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 1,
+            local_port: 2,
+            target: 3,
+        }],
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    // Verify Timeless initial anchor pulse was seeded at construction with epoch 0.
+    let anchor = *rt
+        .whole_view(TelemetryScope::LocalInclusive)
+        .space_pulse(SpaceId(3))
+        .unwrap();
+    assert_eq!(anchor.epoch_id, LogicalEpoch::ZERO);
+    assert_eq!(anchor.locality_sig, 0x5566_7788);
+    assert_ne!(
+        anchor.pulse_flags & liminika_liminal::PULSE_FLAG_TIMELESS_DOMAIN,
+        0
+    );
+
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    // 1. Nominal turn on peer_a: Timeless CrossBoundaryLink must NOT fire, topology_view must NOT
+    //    block nominal fast path, and TraceBank records the observation.
+    let mut b1 = StepBudget::new(4);
+    let calm_out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &calm_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("nominal turn");
+    assert_ne!(calm_out.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
+    assert_eq!(calm_out.timeless_links_consulted, 0);
+    assert_eq!(calm_out.pulse.epoch_id, LogicalEpoch::new(1));
+    assert_eq!(calm_out.pulse.domain_tag, 21);
+    assert!(calm_out.trace_deposited);
+    assert!(
+        rt.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .trace_bank
+            .active_count()
+            >= 1
+    );
+
+    // 2. Problem turn (Exterior + Conflict) on peer_a: consults Timeless CrossBoundaryLink once,
+    //    re-cuts cleanly from 20 B snapshot so local_epoch advances strictly +1 (1 -> 2, NOT 3!),
+    //    and Timeless target's local_epoch stays strictly 0!
+    let mut b2 = StepBudget::new(4);
+    let prob_out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &exterior_problem_input(0x5566_7788),
+                query_sig: 0x5566_7788,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("problem turn");
+    assert_eq!(prob_out.timeless_links_consulted, 1);
+    assert_eq!(
+        prob_out.pulse.epoch_id,
+        LogicalEpoch::new(2),
+        "re-cut must roll back KernelState so local_epoch advances by strictly +1"
+    );
+    assert_eq!(
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .space_epoch_header(SpaceId(3))
+            .unwrap()
+            .local_epoch,
+        LogicalEpoch::ZERO,
+        "Timeless target local_epoch must never advance"
+    );
+    assert!(
+        prob_out.tension.kind != TensionKind::None,
+        "Timeless consultation against concrete Exterior must emit non-veto tension"
+    );
+
+    // 3. Self-exclusion & prior-epoch (t - 1) barrier on PORT_ROLE_TOPOLOGY_VIEW:
+    //    - peer_a stepping nominally next turn does NOT see its own prior tension -> stays Nominal!
+    let mut b3 = StepBudget::new(4);
+    let self_calm = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &calm_input(0x1122_3344),
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b3,
+                now_unix_sec: origin.saturating_add_sec(2),
+            },
+            None,
+        )
+        .expect("peer_a self-excluded nominal");
+    assert_ne!(
+        self_calm.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN,
+        0,
+        "peer_a must exclude its own prior tension and remain nominal"
+    );
+
+    // Re-trigger tension on peer_a so turn t latches peer_a tension, then step peer_b on t + 1.
+    let mut b4 = StepBudget::new(4);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &exterior_problem_input(0x5566_7788),
+                query_sig: 0x5566_7788,
+                telemetry: &telemetry,
+                hop_budget: &mut b4,
+                now_unix_sec: origin.saturating_add_sec(3),
+            },
+            None,
+        )
+        .unwrap();
+
+    // peer_b reads t - 1 latch containing peer_a's tension -> PULSE_FLAG_TOPOLOGY_VIEW fires!
+    let mut b5 = StepBudget::new(4);
+    let peer_b_out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &calm_input(0x9999_AAAA),
+                query_sig: 0x9999_AAAA,
+                telemetry: &telemetry,
+                hop_budget: &mut b5,
+                now_unix_sec: origin.saturating_add_sec(4),
+            },
+            None,
+        )
+        .expect("peer_b observes prior-epoch peer tension");
+    assert_ne!(
+        peer_b_out.pulse.pulse_flags & PULSE_FLAG_TOPOLOGY_VIEW,
+        0,
+        "peer_b must receive peer_a's t - 1 tension via PORT_ROLE_TOPOLOGY_VIEW"
+    );
+
+    // 4. Mode 1 & Mode 2 Mermaid outputs escape malicious characters, separate Temporal vs
+    //    Timeless, draw solid ownership arrows and dashed cross-links, and show live badges.
+    let local_view = rt.whole_view(TelemetryScope::LocalInclusive);
+    let m1 = local_view.render_static_mermaid(DomainMapFilter::All);
+    let m2 = local_view.render_live_mermaid(DomainMapFilter::All);
+    for mmd in [&m1, &m2] {
+        assert!(mmd.starts_with("flowchart TD\n"));
+        assert!(mmd.contains("subgraph Temporal"));
+        assert!(mmd.contains("subgraph Timeless"));
+        assert!(mmd.contains("-->"));
+        assert!(mmd.contains("-.->"));
+        assert!(!mmd.contains("<script>"));
+        assert!(mmd.contains("&lt;script&gt;"));
+    }
+    assert!(m2.contains("TIMELESS"));
+    assert!(m2.contains("ACTIVE") || m2.contains("FROZEN"));
+
+    // 5. Affine Clearance<Commit, JunctionMatchInfo> mutation consumes the witness by value.
+    let policy = JunctionPolicy::with_egress_triad();
+    let shape = ChannelMaskSpec::new(0b0011_1100, 0, MIN_OVERLAP_BITS).unwrap();
+    let fa = ChannelFace::actual(0, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    let fb = ChannelFace::actual(1, shape, PolicyTag::NONE, 0, 100, 0x1122_3344).unwrap();
+    let link = match_verified(&fa, &fb, &policy).unwrap();
+    let commit_clearance = link.mint_commit_clearance(&policy).unwrap();
+
+    // Untrusted clearance cannot commit (verified via compile/runtime policy): move commit witness.
+    let next_bp = GraphBlueprint {
+        spaces: vec![
+            make_space(
+                "root_v2",
+                None,
+                0,
+                TemporalKind::Temporal,
+                make_temporal_topo(2, false),
+                None,
+            ),
+            make_space(
+                "tl_v2",
+                Some(0),
+                1,
+                TemporalKind::Timeless,
+                make_timeless_topo(),
+                None,
+            ),
+        ],
+        cross_links: Vec::new(),
+    };
+    rt.commit_topology_mutation(commit_clearance, &next_bp, DecayUnitSec::DISABLED, None)
+        .expect("valid commit clearance must mutate graph");
+    assert_eq!(rt.graph().len(), 2);
+    assert_eq!(rt.graph().name(SpaceId(0)), Some("root_v2"));
+    // Verify untrusted/ephemeral junction cannot mint commit clearance in the first place.
+    let untrusted =
+        ChannelFace::actual(2, shape, PolicyTag::new(POLICY_TAG_UNTRUSTED_IN), 0, 100, 0).unwrap();
+    let link_u = match_verified(&fa, &untrusted, &policy).unwrap();
+    assert!(link_u.mint_commit_clearance(&policy).is_none());
+}
+
+#[test]
+fn domain_runtime_drives_pending_map_synthesis_retention_decay_and_probe_actual() {
+    // Space with 3 ports: slot 0 anchor, slots 1 & 2 hypothesis (Exterior -> Predicted -> SyntheticPair
+    // synthesizes `top_synthesized` on turn 1, then turn 2 delivers Actual Interior -> probe_actual!).
+    let mut topo = SpaceTopology::empty();
+    topo.port_count = 3;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+    topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+    let bp = GraphBlueprint {
+        spaces: vec![make_space(
+            "synth_space",
+            None,
+            0,
+            TemporalKind::Temporal,
+            topo,
+            None,
+        )],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+
+    // Turn 1: two Exterior observations with matching signature -> SyntheticPair synthesizes a
+    // Predicted ChannelFace (`top_synthesized`), which DomainRuntime retains in PendingMap!
+    let mut input1 = KernelInput::empty();
+    input1.scope = ScopeFrame::new(0b110, 0b110, 0);
+    for p in [1usize, 2usize] {
+        input1.observations[p].locality_sig = 0xAA_BB_CC_DD;
+        input1.observations[p].lacuna_code = LACUNA_CODE_EXTERIOR;
+        input1.observations[p].conflict_q7 = 48;
+        input1.observations[p].confidence_q7 = 96;
+    }
+    let mut b1 = StepBudget::new(4);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input1,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("turn 1 synthesis");
+    assert!(
+        out1.decision.junctions.top_synthesized.is_some(),
+        "two Exterior observations must synthesize a Predicted hypothesis"
+    );
+    assert_eq!(
+        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .pending_map
+            .len(),
+        1,
+        "DomainRuntime must retain top_synthesized in PendingMap"
+    );
+
+    // Turn 2: concrete Interior observation with matching signature triggers PendingMap::probe_actual!
+    let mut input2 = KernelInput::empty();
+    input2.scope = ScopeFrame::new(0b011, 0b011, 0);
+    input2.observations[0].locality_sig = 0xAA_BB_CC_DD;
+    input2.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    input2.observations[0].confidence_q7 = 100;
+    input2.observations[1].locality_sig = 0xAA_BB_CC_DD;
+    input2.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+    input2.observations[1].confidence_q7 = 100;
+    let mut b2 = StepBudget::new(4);
+    let out2 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &input2,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .expect("turn 2 probe");
+    assert_eq!(
+        out2.pending_matches, 1,
+        "DomainRuntime must probe and consume retained Predicted hypothesis against Actual Interior"
+    );
+    assert_eq!(
+        rt.resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .pending_map
+            .len(),
+        0,
+        "matched hypothesis must be consumed from PendingMap"
+    );
+}
+
+#[derive(Default)]
+struct CountingSlotHook {
+    activations: usize,
+    evictions: usize,
+}
+
+impl ExecutorSlotHook for CountingSlotHook {
+    fn on_slot_activated(
+        &mut self,
+        _space_id: SpaceId,
+        _slot: ExecutorSlotId,
+    ) -> Result<(), SlotHookError> {
+        self.activations += 1;
+        Ok(())
+    }
+
+    fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {
+        self.evictions += 1;
+    }
+}
+
+#[test]
+fn rollback_recut_invokes_hook_once_and_clock_drift_syncs_pulse_tension_port_mask() {
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(3, false),
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(60))),
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(7));
+    let ethics_sp = make_space(
+        "timeless_ethics",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, ethics_sp],
+        cross_links: vec![CrossBoundaryLinkBlueprint {
+            observer: 0,
+            local_port: 2,
+            target: 1,
+        }],
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::new(60),
+        origin,
+    )
+    .expect("runtime");
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut hook = CountingSlotHook::default();
+
+    // Turn 1: unstepped nominal step establishes logical_epoch == 1.
+    let mut nominal = KernelInput::empty();
+    nominal.scope = ScopeFrame::new(0b01, 0b01, 0);
+    nominal.observations[0].locality_sig = 0x1122_3344;
+    nominal.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    nominal.observations[0].confidence_q7 = 100;
+    let mut b1 = StepBudget::new(4);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &nominal,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            Some(&mut hook),
+        )
+        .expect("turn 1");
+    assert_eq!(out1.pulse.epoch_id, LogicalEpoch::new(1));
+    assert_eq!(hook.activations, 1);
+
+    // Turn 2: long physical absence triggers host_clock_drift + on-demand Timeless rollback re-cut.
+    // Hook activation must happen strictly once for turn 2 (total == 2), local_epoch must advance
+    // strictly once (== 2), and pulse.tension_port_mask must match tension.port_mask.
+    let after_long_gap = origin.saturating_add_sec(60 * 300);
+    let mut b2 = StepBudget::new(4);
+    let out2 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &nominal,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: after_long_gap,
+            },
+            Some(&mut hook),
+        )
+        .expect("turn 2 drift + rollback");
+    assert_eq!(out2.timeless_links_consulted, 1);
+    assert_eq!(out2.pulse.epoch_id, LogicalEpoch::new(2));
+    assert_eq!(
+        hook.activations, 2,
+        "rollback re-cut must never double-invoke ExecutorSlotHook::on_slot_activated"
+    );
+    assert_eq!(out2.absence_ticks, 255);
+    assert_ne!(out2.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+    assert_eq!(
+        out2.pulse.tension_port_mask, out2.tension.port_mask,
+        "BoundaryPulse::tension_port_mask must remain synchronized with CrossKindTension::port_mask"
+    );
+    assert_ne!(out2.pulse.tension_port_mask, 0);
+}
+
+#[test]
+fn map_telemetry_index_resets_subtree_peaks_on_clear_and_updates_longest_frozen_on_resume() {
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_runtime::{
+        MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
+    };
+
+    let mut idx = MapTelemetryIndex::new(4);
+    let root = SpaceId(0);
+    let child_a = SpaceId(1);
+    let child_b = SpaceId(2);
+
+    // 1. child_a spikes tension=80, spread=40 and wakes after parent_delta=20.
+    let mut p_a = BoundaryPulse::zeroed();
+    p_a.epoch_id = LogicalEpoch::new(1);
+    p_a.tension_q7 = 80;
+    p_a.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    p_a.parent_delta_epochs = 20;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_a,
+        macro_spread_q7: 40,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    // 2. child_b spikes lower tension=30, spread=10 and wakes after parent_delta=10.
+    let mut p_b = BoundaryPulse::zeroed();
+    p_b.epoch_id = LogicalEpoch::new(1);
+    p_b.tension_q7 = 30;
+    p_b.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    p_b.parent_delta_epochs = 10;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_b,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_b,
+        macro_spread_q7: 10,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    let snap1 = idx.live_snapshot(TelemetryScope::PublicOnly);
+    assert_eq!(snap1.longest_frozen_space, Some(child_a));
+    assert_eq!(snap1.longest_frozen_delta, 20);
+    assert_eq!(snap1.active_subtrees()[0].tension_count, 2);
+    assert_eq!(snap1.active_subtrees()[0].max_tension_q7, 80);
+    assert_eq!(snap1.active_subtrees()[0].max_spread_q7, 40);
+
+    // 3. child_a clears tension & resumes stepping (parent_delta=1): peaks drop to child_b's values.
+    let mut p_a_nominal = BoundaryPulse::zeroed();
+    p_a_nominal.epoch_id = LogicalEpoch::new(2);
+    p_a_nominal.parent_delta_epochs = 1;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_a_nominal,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    let snap2 = idx.live_snapshot(TelemetryScope::PublicOnly);
+    assert_eq!(snap2.longest_frozen_space, Some(child_b));
+    assert_eq!(snap2.longest_frozen_delta, 10);
+    assert_eq!(snap2.active_subtrees()[0].tension_count, 1);
+    assert_eq!(snap2.active_subtrees()[0].max_tension_q7, 30);
+    assert_eq!(snap2.active_subtrees()[0].max_spread_q7, 10);
+
+    // 4. Both spaces clear tension & parent_delta=0: peaks and longest_frozen reset cleanly to 0/None.
+    let mut p_zero = BoundaryPulse::zeroed();
+    p_zero.epoch_id = LogicalEpoch::new(3);
+    p_zero.parent_delta_epochs = 0;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_a,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_zero,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: child_b,
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_zero,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    let snap3 = idx.live_snapshot(TelemetryScope::PublicOnly);
+    assert_eq!(snap3.longest_frozen_space, None);
+    assert_eq!(snap3.longest_frozen_delta, 0);
+    assert_eq!(snap3.active_subtrees()[0].tension_count, 0);
+    assert_eq!(snap3.active_subtrees()[0].max_tension_q7, 0);
+    assert_eq!(snap3.active_subtrees()[0].max_spread_q7, 0);
+}
+
+#[test]
+fn map_telemetry_index_handles_more_than_16_frozen_and_tense_spaces_across_subtrees() {
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_runtime::{
+        MapTelemetryIndex, PulseVisibility, TelemetryPulseUpdate, TelemetryScope,
+    };
+
+    let mut idx = MapTelemetryIndex::new(32);
+    let sub_a = SpaceId(0);
+    let sub_b = SpaceId(1);
+
+    // Populate 20 spaces (0..10 in sub_a, 10..20 in sub_b) with tension and frozen_delta.
+    for i in 0..20u32 {
+        let sid = SpaceId(i + 2);
+        let sub = if i < 10 { sub_a } else { sub_b };
+        let mut p = BoundaryPulse::zeroed();
+        p.epoch_id = LogicalEpoch::new(1);
+        p.tension_q7 = 10 + (i as u8) * 2;
+        p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+        p.parent_delta_epochs = 5 + i * 2;
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: sid,
+            subtree_root: sub,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &p,
+            macro_spread_q7: 5 + (i as u8),
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
+    }
+    idx.commit_epoch(LogicalEpoch::new(1));
+
+    // Self-exclusion on longest frozen peer (SpaceId(21), delta=43) falls back to runner-up (41).
+    let view_from_top =
+        idx.project_topology_view_observation(SpaceId(21), TelemetryScope::PublicOnly);
+    assert_eq!(view_from_top.pressure_q15, 41u16 * 512);
+
+    // Clear the top 16 spaces (indices 4..20 -> SpaceId(6..22)): spaces 0..4 (SpaceId(2..6)) remain.
+    let mut nominal = BoundaryPulse::zeroed();
+    nominal.epoch_id = LogicalEpoch::new(2);
+    for i in 4..20u32 {
+        let sid = SpaceId(i + 2);
+        let sub = if i < 10 { sub_a } else { sub_b };
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: sid,
+            subtree_root: sub,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &nominal,
+            macro_spread_q7: 0,
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
+    }
+
+    let snap = idx.live_snapshot(TelemetryScope::PublicOnly);
+    // SpaceId(5) (i=3) has frozen_delta = 5 + 3*2 = 11 and tension = 16, spread = 8.
+    assert_eq!(snap.longest_frozen_space, Some(SpaceId(5)));
+    assert_eq!(snap.longest_frozen_delta, 11);
+    assert_eq!(snap.active_tension_count, 4);
+    assert_eq!(snap.active_tensions()[0].space_id, SpaceId(5));
+    assert_eq!(snap.active_tensions()[0].tension_q7, 16);
+
+    let sub_a_sum = snap
+        .active_subtrees()
+        .iter()
+        .find(|s| s.subtree_root == sub_a)
+        .expect("sub_a summary");
+    assert_eq!(sub_a_sum.tension_count, 4);
+    assert_eq!(sub_a_sum.max_tension_q7, 16);
+    assert_eq!(sub_a_sum.max_spread_q7, 8);
+}
+
+#[test]
+fn domain_runtime_broker_evicts_long_idle_high_epoch_space_before_recent_low_epoch_space() {
+    use liminika_runtime::{
+        AxisId, AxisReading, BrokerAction, BrokerDomain, BrokerPolicy, DomainId, HoldTicks,
+        OffloadTier, ReclaimResult,
+    };
+
+    struct SimpleDomain {
+        id: DomainId,
+        space: SpaceId,
+        slots: usize,
+    }
+
+    impl BrokerDomain for SimpleDomain {
+        fn domain_id(&self) -> DomainId {
+            self.id
+        }
+        fn space_id(&self) -> SpaceId {
+            self.space
+        }
+        fn axis_mask(&self) -> u8 {
+            1
+        }
+        fn current_tier(&self) -> OffloadTier {
+            OffloadTier::Tier0
+        }
+        fn is_focused(&self) -> bool {
+            false
+        }
+        fn is_suspended(&self) -> bool {
+            false
+        }
+        fn reclaim_one(
+            &mut self,
+            _axis: AxisId,
+            _recency: liminika_runtime::BrokerRecencyView<'_>,
+        ) -> ReclaimResult {
+            if self.slots > 0 {
+                self.slots -= 1;
+                ReclaimResult::Freed
+            } else {
+                ReclaimResult::AlreadyAtFloor
+            }
+        }
+        fn suspend_domain(&mut self) -> bool {
+            false
+        }
+        fn restore_one(&mut self, _axis: AxisId) -> bool {
+            false
+        }
+    }
+
+    let root = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(3, false),
+        None,
+    );
+    let mut s_idle = make_space(
+        "idle",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    s_idle.locality_sig_hint = 0xAA_00_00_00;
+    let mut s_fresh = make_space(
+        "fresh",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    s_fresh.locality_sig_hint = 0xBB_00_00_00;
+    let bp = GraphBlueprint {
+        spaces: vec![root, s_idle, s_fresh],
+        cross_links: Vec::new(),
+    };
+    let policy = BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        suspend_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(1),
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .unwrap()
+    .with_broker_policy(policy)
+    .unwrap();
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    // Step s_idle 100 times (local_epoch=100, last_active_macro_epoch=100).
+    for _ in 0..100 {
+        let mut b = StepBudget::new(2);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &calm_input(0x11_22_33_44),
+                    query_sig: 0x11_22_33_44,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    // Advance root 99 turns without touching s_idle (macro_epoch -> 199).
+    for _ in 0..99 {
+        let mut b = StepBudget::new(2);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &calm_input(0x55_66_77_88),
+                    query_sig: 0x55_66_77_88,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    // Step s_fresh once at macro_epoch = 200 (local_epoch = 1, last_active_macro_epoch = 200).
+    let mut b = StepBudget::new(2);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &calm_input(0x99_AA_BB_CC),
+                query_sig: 0x99_AA_BB_CC,
+                telemetry: &telemetry,
+                hop_budget: &mut b,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .unwrap();
+
+    let view = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view.effective_macro_epoch(), LogicalEpoch::new(200));
+    assert_eq!(
+        view.space_epoch_header(SpaceId(1)).unwrap().local_epoch,
+        LogicalEpoch::new(100)
+    );
+    assert_eq!(
+        view.space_epoch_header(SpaceId(2)).unwrap().local_epoch,
+        LogicalEpoch::new(1)
+    );
+
+    let mut domains = [
+        SimpleDomain {
+            id: DomainId(1),
+            space: SpaceId(1),
+            slots: 1,
+        },
+        SimpleDomain {
+            id: DomainId(2),
+            space: SpaceId(2),
+            slots: 1,
+        },
+    ];
+    let dec = rt.arbitrate_resources(
+        &[AxisReading::new(AxisId::new(0).unwrap(), 10, true)],
+        &mut domains,
+    );
+    assert_eq!(dec.actions.len(), 1);
+    assert!(matches!(
+        dec.actions[0],
+        BrokerAction::EvictedElasticSlot {
+            axis,
+            domain_id: DomainId(1),
+            reason,
+        } if axis == AxisId::new(0).unwrap() && reason.is_ceiling_or_fault()
+    ));
+}
+
+#[test]
+fn signal_propagation_matrix_axis0_axis1_secret_timeless_egress_and_forbid_tags() {
+    use liminika_core::{TraceBank, TraceDeposit};
+    use liminika_kernel::{
+        FULL_SIG_MASK, LANE_FLAG_EGRESS_PATH, PORT_ROLE_TIMELESS, TOPOLOGY_FLAG_TIMELESS,
+    };
+    use liminika_liminal::{
+        POLICY_TAG_EGRESS_SINK, POLICY_TAG_LOCAL_ONLY, POLICY_TAG_SECRET, PULSE_FLAG_BOUND_CEILING,
+        PULSE_FLAG_POLICY_VETO, PULSE_FLAG_TIMELESS_DOMAIN, RESTRICT_LOCAL_ONLY,
+        RESTRICT_NO_EGRESS,
+    };
+    use liminika_runtime::{
+        AxisId, AxisReading, BrokerActionPhase, BrokerDomain, BrokerPolicy, BrokerRecencyView,
+        DomainId, HoldTicks, HostTelemetrySource, OffloadTier, ReclaimResult,
+    };
+
+    struct FixedTelemetry([u16; 2], [bool; 2]);
+    impl HostTelemetrySource for FixedTelemetry {
+        fn sample_q15(&self) -> [u16; 2] {
+            self.0
+        }
+        fn faults(&self) -> [bool; 2] {
+            self.1
+        }
+    }
+
+    // 1. Axis 0 (ceiling 24_000) vs Axis 1 (ceiling 20_000) standalone BOUND_FLAG_CEILING propagation:
+    //    Neither axis may be masked by the other across DomainRuntime -> step_kernel -> DomainWholeView.
+    let origin = WallClockSec::new(1_700_050_000);
+    let mut sp_axis = make_space(
+        "axis_probe",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    sp_axis.bound_specs = [
+        PhysicalBoundSpec::new(24_000, 2_000, 2, 16, 40),
+        PhysicalBoundSpec::new(20_000, 1_500, 2, 16, 40),
+    ];
+    let mut tl_topo = SpaceTopology::empty();
+    tl_topo.flags = TOPOLOGY_FLAG_TIMELESS;
+    tl_topo.port_count = 1;
+    tl_topo.ports[0] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_ANCHOR | PORT_ROLE_TIMELESS);
+    tl_topo.recompute_masks();
+    tl_topo.lane_count = 1;
+    tl_topo.lanes[0] = LaneSpec::new(0b1, 0b1, 64, 0);
+    let sp_timeless = make_space(
+        "timeless_probe",
+        None,
+        0,
+        TemporalKind::Timeless,
+        tl_topo,
+        None,
+    );
+
+    let mut eg_topo = SpaceTopology::empty();
+    eg_topo.port_count = 2;
+    eg_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_LOCAL_ONLY),
+        RESTRICT_LOCAL_ONLY | RESTRICT_NO_EGRESS,
+        PORT_ROLE_ANCHOR,
+    );
+    eg_topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    eg_topo.recompute_masks();
+    eg_topo.lane_count = 1;
+    eg_topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_EGRESS_PATH);
+    let mut sp_egress = make_space(
+        "egress_probe",
+        None,
+        0,
+        TemporalKind::Temporal,
+        eg_topo,
+        None,
+    );
+    sp_egress.is_local_only = true;
+
+    let bp = GraphBlueprint {
+        spaces: vec![sp_axis, sp_timeless, sp_egress],
+        cross_links: Vec::new(),
+    };
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        8,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .unwrap()
+    .with_broker_policy(BrokerPolicy {
+        pressure_enter_headroom_q7: 40,
+        pressure_exit_headroom_q7: 80,
+        evict_hold: HoldTicks::new(1),
+        suspend_hold: HoldTicks::new(2),
+        restore_hold: HoldTicks::new(1),
+    })
+    .unwrap();
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+
+    // Axis 1 alone breaches 20_000 (21_500 <= Axis 0's 24_000): MUST set PULSE_FLAG_BOUND_CEILING!
+    let mut b1 = StepBudget::new(4);
+    let out_a1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([8_000, 21_500], [false, false]),
+                hop_budget: &mut b1,
+                now_unix_sec: origin.saturating_add_sec(1),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(
+        out_a1.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
+        0,
+        "Axis 1 standalone BOUND_FLAG_CEILING must reach BoundaryPulse"
+    );
+    assert!(out_a1.pulse.headroom_q7 < 128);
+    assert_ne!(
+        rt.public_whole_view()
+            .space_pulse(SpaceId(0))
+            .unwrap()
+            .pulse_flags
+            & PULSE_FLAG_BOUND_CEILING,
+        0
+    );
+
+    // Axis 0 alone breaches 24_000 (26_000, Axis 1 nominal at 6_000): MUST set PULSE_FLAG_BOUND_CEILING!
+    let mut b0 = StepBudget::new(4);
+    let out_a0 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([26_000, 6_000], [false, false]),
+                hop_budget: &mut b0,
+                now_unix_sec: origin.saturating_add_sec(2),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(
+        out_a0.pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING,
+        0,
+        "Axis 0 standalone BOUND_FLAG_CEILING must reach BoundaryPulse"
+    );
+
+    // Timeless space freezes epoch even under load spike and emits PULSE_FLAG_TIMELESS_DOMAIN.
+    let mut b_tl = StepBudget::new(4);
+    let out_tl = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &FixedTelemetry([30_000, 30_000], [false, false]),
+                hop_budget: &mut b_tl,
+                now_unix_sec: origin.saturating_add_sec(3),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_tl.pulse.epoch_id, LogicalEpoch::ZERO);
+    assert_ne!(out_tl.pulse.pulse_flags & PULSE_FLAG_TIMELESS_DOMAIN, 0);
+
+    // Secret + egress_blocked propagates to LocalInclusive view while PublicOnly redacts it.
+    let mut eg_in = KernelInput::empty();
+    eg_in.scope = ScopeFrame::new(0b01, 0b01, 0b10);
+    eg_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    eg_in.observations[0].confidence_q7 = 100;
+    eg_in.observations[1].lacuna_code = LACUNA_CODE_INTERIOR;
+    eg_in.observations[1].confidence_q7 = 100;
+    let mut b_eg = StepBudget::new(4);
+    let out_eg = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &eg_in,
+                query_sig: 0x5566_7788,
+                telemetry: &FixedTelemetry([4_000, 4_000], [false, false]),
+                hop_budget: &mut b_eg,
+                now_unix_sec: origin.saturating_add_sec(4),
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(out_eg.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+    assert_ne!(out_eg.pulse.egress_blocked_mask & (1 << 1), 0);
+    assert!(rt.public_whole_view().space_pulse(SpaceId(2)).is_none());
+    assert_ne!(
+        rt.whole_view(TelemetryScope::LocalInclusive)
+            .space_pulse(SpaceId(2))
+            .unwrap()
+            .egress_blocked_mask
+            & (1 << 1),
+        0
+    );
+
+    // TraceBank forbid_tags blocks SECRET recall while allowing clean peer recall.
+    let mut tb: TraceBank<2> = TraceBank::empty();
+    let _ = tb.deposit(TraceDeposit {
+        id: 1,
+        locality_sig: 0xAA_BB_CC_DD,
+        policy_tag: PolicyTag::new(POLICY_TAG_SECRET),
+        restrict_mask: RESTRICT_LOCAL_ONLY,
+        amount_q7: 100,
+        floor_q7: 0,
+    });
+    let _ = tb.deposit(TraceDeposit {
+        id: 2,
+        locality_sig: 0xAA_BB_00_00,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+        amount_q7: 40,
+        floor_q7: 0,
+    });
+    let rec = tb
+        .recall_and_consume(
+            0xAA_BB_CC_DD,
+            FULL_SIG_MASK,
+            1,
+            10,
+            POLICY_TAG_SECRET,
+            RESTRICT_LOCAL_ONLY,
+        )
+        .unwrap();
+    assert_eq!(rec.id, 2);
+
+    // BrokerActionReason propagates Axis 1 wall attribution ahead of Axis 0 mild pressure.
+    struct MatrixDom {
+        id: DomainId,
+        slots: usize,
+    }
+    impl BrokerDomain for MatrixDom {
+        fn domain_id(&self) -> DomainId {
+            self.id
+        }
+        fn space_id(&self) -> SpaceId {
+            SpaceId(0)
+        }
+        fn axis_mask(&self) -> u8 {
+            0b11
+        }
+        fn current_tier(&self) -> OffloadTier {
+            OffloadTier::Tier0
+        }
+        fn is_focused(&self) -> bool {
+            false
+        }
+        fn is_suspended(&self) -> bool {
+            false
+        }
+        fn reclaim_one(&mut self, _axis: AxisId, _recency: BrokerRecencyView<'_>) -> ReclaimResult {
+            if self.slots > 0 {
+                self.slots -= 1;
+                ReclaimResult::Freed
+            } else {
+                ReclaimResult::AlreadyAtFloor
+            }
+        }
+        fn suspend_domain(&mut self) -> bool {
+            false
+        }
+        fn restore_one(&mut self, _axis: AxisId) -> bool {
+            false
+        }
+    }
+    let axis0 = AxisId::new(0).unwrap();
+    let axis1 = AxisId::new(1).unwrap();
+    let mut doms = [MatrixDom {
+        id: DomainId(9),
+        slots: 1,
+    }];
+    let bdec = rt.arbitrate_resources(
+        &[
+            AxisReading::new(axis0, 32, false),
+            AxisReading::new(axis1, 16, true),
+        ],
+        &mut doms,
+    );
+    assert_eq!(bdec.actions.len(), 1);
+    assert_eq!(bdec.actions[0].axis(), axis1);
+    assert!(bdec.actions[0].reason().is_ceiling_or_fault());
+    assert_eq!(
+        bdec.actions[0].reason().phase,
+        BrokerActionPhase::UnfocusedElastic
+    );
+}
+
+#[test]
+fn consecutive_parent_child_unfold_has_zero_lag_and_restart_restores_unloaded_parent_clock() {
+    use liminika_runtime::DomainMapFilter;
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(3, false),
+        None,
+    );
+    root.page_locator.state_rel = Some("local/root.lmnkl".to_string());
+    let mut mid = make_space(
+        "mid",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(3, false),
+        None,
+    );
+    mid.locality_sig_hint = 0x11_22_33_44;
+    mid.page_locator.state_rel = Some("local/mid.lmnkl".to_string());
+    let mut leaf = make_space(
+        "leaf",
+        Some(1),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    leaf.locality_sig_hint = 0x11_22_33_44;
+    leaf.page_locator.state_rel = Some("local/leaf.lmnkl".to_string());
+    let bp = GraphBlueprint {
+        spaces: vec![root, mid, leaf],
+        cross_links: Vec::new(),
+    };
+    let store = MemStateStore::default();
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(store.clone()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+
+    // Two consecutive unfolds of root -> mid -> leaf: live map must show ACTIVE (never FROZEN dt_p=1)
+    // and consecutive active unfold must not apply spurious absence ticks.
+    for _ in 0..2 {
+        let mut b = StepBudget::new(8);
+        let out = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &calm_input(0x11_22_33_44),
+                    query_sig: 0x11_22_33_44,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("unfold");
+        assert_eq!(out.unfolded_children.len(), 2);
+        let live_map = rt
+            .whole_view(TelemetryScope::LocalInclusive)
+            .render_live_mermaid(DomainMapFilter::All);
+        assert!(
+            !live_map.contains("FROZEN"),
+            "active unfolded children must not show spurious FROZEN lag:\n{live_map}"
+        );
+    }
+
+    // Advance mid alone by 40 turns while leaf stays dormant, then flush all to store.
+    for _ in 0..40 {
+        let mut b = StepBudget::new(2);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(1),
+                    base_input: &calm_input(0x99_88_77_66),
+                    query_sig: 0x99_88_77_66,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("mid step");
+    }
+    assert!(rt.flush_all().expect("flush") >= 2);
+
+    // Cold restart with lru_capacity = 1: step leaf directly while mid is UNLOADED.
+    // DomainRuntime must peek mid's persisted epoch from store without evicting leaf,
+    // applying ParentTurns absence decay and ClockDrift accurately.
+    let mut rt_restart =
+        DomainRuntime::new(&bp, Box::new(store), 1, DecayUnitSec::DISABLED, origin)
+            .expect("restart");
+    let mut b_leaf = StepBudget::new(4);
+    let out_leaf = rt_restart
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(2),
+                base_input: &calm_input(0x11_22_33_44),
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b_leaf,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("leaf post-restart");
+    assert_eq!(out_leaf.absence_ticks, 40);
+    assert_eq!(out_leaf.tension.kind, TensionKind::ClockDrift);
+    assert_eq!(out_leaf.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
+    assert!(!out_leaf.decision.early_nominal_return);
+    assert_eq!(
+        rt_restart
+            .whole_view(TelemetryScope::LocalInclusive)
+            .resident_space_count(),
+        Some(1)
+    );
+}
+
+#[test]
+fn host_clock_drift_respects_fault_and_policy_veto_and_clears_nominal_flag() {
+    use liminika_liminal::{
+        POLICY_TAG_EGRESS_SINK, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, PULSE_FLAG_POLICY_VETO,
+    };
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut topo = SpaceTopology::empty();
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
+    topo.port_count = 3;
+    topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    topo.ports[1] = PortSpec::new(PolicyTag::new(POLICY_TAG_SECRET), 0, PORT_ROLE_TEMPORAL);
+    topo.ports[2] = PortSpec::new(PolicyTag::new(POLICY_TAG_EGRESS_SINK), 0, 0);
+    topo.recompute_masks();
+    topo.lane_count = 1;
+    topo.lanes[0] = LaneSpec::new(0b111, 0b001, 64, LANE_FLAG_BYPASS_OK);
+    topo.tag_clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
+
+    let mut space = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        topo,
+        Some(AbsenceClockMode::HostPhysicalSec(DecayUnitSec::new(10))),
+    );
+    space.is_local_only = true;
+    let bp = GraphBlueprint {
+        spaces: vec![space],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        2,
+        DecayUnitSec::new(10),
+        origin,
+    )
+    .expect("rt");
+
+    // Step 1: birth at origin.
+    let mut b1 = StepBudget::new(4);
+    let _ = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &calm_input(0x11_22_33_44),
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("birth");
+
+    // Step 2: huge wall-clock jump (+100_000s) + external_fault -> Fault must NOT get ClockDrift.
+    let mut fault_in = calm_input(0x11_22_33_44);
+    fault_in.external_fault = true;
+    let mut b2 = StepBudget::new(4);
+    let out_fault = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &fault_in,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(100_000),
+            },
+            None,
+        )
+        .expect("fault");
+    assert!(out_fault.pulse.is_fault());
+    assert_eq!(out_fault.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+    assert_eq!(out_fault.tension.kind, TensionKind::None);
+
+    // Step 3: huge jump (+200_000s) + TAINTED_EGRESS_TRIAD veto -> PolicyVeto must NOT get ClockDrift.
+    let mut veto_in = KernelInput::empty();
+    veto_in.scope = ScopeFrame::new(0b010, 0b111, 0b100);
+    veto_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    veto_in.observations[0].confidence_q7 = 100;
+    veto_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    veto_in.observations[1].confidence_q7 = 100;
+    veto_in.observations[1].policy_tag = POLICY_TAG_UNTRUSTED_IN;
+    veto_in.observations[2].lacuna_code = LACUNA_CODE_INTERIOR;
+    veto_in.observations[2].confidence_q7 = 100;
+    let mut b3 = StepBudget::new(4);
+    let out_veto = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &veto_in,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b3,
+                now_unix_sec: origin.saturating_add_sec(300_000),
+            },
+            None,
+        )
+        .expect("veto");
+    assert_ne!(out_veto.pulse.pulse_flags & PULSE_FLAG_POLICY_VETO, 0);
+    assert_eq!(out_veto.pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT, 0);
+    assert_eq!(out_veto.tension.kind, TensionKind::None);
+}
+
+#[test]
+fn timeless_cross_link_preserves_focal_sig_and_cold_temporal_link_skips_zero_pulse() {
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root_topo = SpaceTopology::empty();
+    root_topo.port_count = 4;
+    root_topo.ports[0] = PortSpec::new(
+        PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+        RESTRICT_PINNED,
+        PORT_ROLE_ANCHOR,
+    );
+    root_topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+    root_topo.ports[2] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TIMELESS);
+    root_topo.ports[3] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
+    root_topo.recompute_masks();
+    root_topo.lane_count = 1;
+    root_topo.lanes[0] = LaneSpec::new(0b1111, 0b0001, 64, 0);
+
+    let root = make_space("root", None, 0, TemporalKind::Temporal, root_topo, None);
+    let mut tl = make_space(
+        "canon",
+        None,
+        0,
+        TemporalKind::Timeless,
+        make_timeless_topo(),
+        None,
+    );
+    tl.locality_sig_hint = 0xEE_FF_EE_FF;
+    let cold_peer = make_space(
+        "cold_peer",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+
+    let bp = GraphBlueprint {
+        spaces: vec![root, tl, cold_peer],
+        cross_links: vec![
+            CrossBoundaryLinkBlueprint {
+                observer: 0,
+                target: 1,
+                local_port: 2,
+            },
+            CrossBoundaryLinkBlueprint {
+                observer: 0,
+                target: 2,
+                local_port: 3,
+            },
+        ],
+    };
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 127;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+    inp.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
+    inp.observations[1].confidence_q7 = 24;
+    inp.observations[1].conflict_q7 = 32;
+    inp.observations[1].locality_sig = 0x12_34_56_78;
+
+    let mut b = StepBudget::new(8);
+    let out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x12_34_56_78,
+                telemetry: &telemetry,
+                hop_budget: &mut b,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("step");
+
+    // Only the Timeless link was injected; the cold dormant Temporal peer was safely skipped.
+    assert_eq!(out.timeless_links_consulted, 1);
+    assert_eq!(out.pulse.locality_sig, 0x12_34_56_78);
+    assert_ne!(out.tension.kind, TensionKind::UnobservedGap);
+    let st = rt
+        .resident_state(SpaceId(0), TelemetryScope::LocalInclusive)
+        .expect("resident");
+    let deposited_focal = (0..16)
+        .filter_map(|i| st.trace_bank.get(i))
+        .any(|s| s.is_occupied() && s.id == 0x12_34_56_78);
+    assert!(
+        deposited_focal,
+        "TraceBank must deposit focal dynamic sig, not Timeless sig"
+    );
+}
+
+#[test]
+fn partial_sibling_failure_rolls_back_earlier_child_epochs_and_telemetry() {
+    use liminika_runtime::{SlotHookError, SlotHookErrorKind};
+
+    struct FailOnSlotHook {
+        fail_slot: ExecutorSlotId,
+    }
+    impl ExecutorSlotHook for FailOnSlotHook {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if slot == self.fail_slot {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Io,
+                    space_id,
+                    slot,
+                    None,
+                ));
+            }
+            Ok(())
+        }
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        None,
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(1));
+
+    let mut child_a = make_space(
+        "child_a",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_a.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_a.executor_slot = Some(ExecutorSlotId(2));
+
+    let mut child_b = make_space(
+        "child_b",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_b.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_b.executor_slot = Some(ExecutorSlotId(3));
+
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, child_a, child_b],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+
+    // Turn 1 succeeds: root=1, child_a=1 (seen parent=1), child_b=1 (seen parent=1), macro=1.
+    let mut b1 = StepBudget::new(8);
+    let out1 = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b1,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("turn 1");
+    assert_eq!(out1.unfolded_children.len(), 2);
+    let view_before = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view_before.effective_macro_epoch(), LogicalEpoch::new(1));
+    let a_hdr_before = view_before.space_epoch_header(SpaceId(1)).unwrap();
+    let a_macro_before = view_before
+        .space_last_active_macro_epoch(SpaceId(1))
+        .unwrap();
+    let a_step_before = view_before.space_step_count(SpaceId(1)).unwrap();
+    let live_before = *view_before.live_telemetry();
+
+    // Turn 2 fails when activating child_b (slot 3) AFTER child_a has already stepped.
+    let mut fail_hook = FailOnSlotHook {
+        fail_slot: ExecutorSlotId(3),
+    };
+    let mut b2 = StepBudget::new(8);
+    let err = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b2,
+                now_unix_sec: origin.saturating_add_sec(60),
+            },
+            Some(&mut fail_hook),
+        )
+        .expect_err("sibling failure must fail the turn");
+    assert!(matches!(
+        err,
+        liminika_runtime::DomainRuntimeError::Pager(_)
+    ));
+
+    // Macro epoch, physical clock, child_a worldline/macro/dynamic state, and live telemetry
+    // must all be rolled back cleanly to turn 1 state.
+    let view_after = rt.whole_view(TelemetryScope::LocalInclusive);
+    assert_eq!(view_after.effective_macro_epoch(), LogicalEpoch::new(1));
+    assert_eq!(view_after.physical_clock().unwrap().high_water(), origin);
+    assert_eq!(
+        view_after.space_epoch_header(SpaceId(1)).unwrap(),
+        a_hdr_before
+    );
+    assert_eq!(
+        view_after
+            .space_last_active_macro_epoch(SpaceId(1))
+            .unwrap(),
+        a_macro_before
+    );
+    assert_eq!(
+        view_after.space_step_count(SpaceId(1)).unwrap(),
+        a_step_before
+    );
+    assert_eq!(
+        rt.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .unwrap()
+            .meta
+            .logical_epoch_id,
+        LogicalEpoch::new(1)
+    );
+    assert_eq!(*view_after.live_telemetry(), live_before);
+}
+
+#[test]
+fn preview_surviving_banks_hydrates_unloaded_parent_epoch_from_persisted_store() {
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        None,
+    );
+    root_sp.page_locator.state_rel = Some("root.lmnkl".to_string());
+
+    let mut child_sp = make_space(
+        "child",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_sp.page_locator.state_rel = Some("child.lmnkl".to_string());
+    child_sp.locality_sig_hint = 0x11_22_33_44;
+
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, child_sp],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    let shared_store = MemStateStore::default();
+
+    // Session 1: step child once at parent=1, then advance parent alone 40 more turns so child's
+    // TraceBank will fully decay on next ParentTurns wake, then flush.
+    {
+        let mut rt = DomainRuntime::new(
+            &bp,
+            Box::new(shared_store.clone()),
+            4,
+            DecayUnitSec::DISABLED,
+            origin,
+        )
+        .expect("rt1");
+        let mut inp = KernelInput::empty();
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+        inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+        inp.observations[0].confidence_q7 = 100;
+        inp.observations[0].locality_sig = 0x11_22_33_44;
+        let mut b = StepBudget::new(8);
+        let _ = rt
+            .step_domain(
+                DomainStepRequest {
+                    focus_id: SpaceId(0),
+                    base_input: &inp,
+                    query_sig: 0x11_22_33_44,
+                    telemetry: &telemetry,
+                    hop_budget: &mut b,
+                    now_unix_sec: origin,
+                },
+                None,
+            )
+            .expect("initial unfold");
+        // Advance parent alone with non-resonant sig so child stays at last_seen_parent=1.
+        inp.observations[0].locality_sig = 0x99_88_77_66;
+        for _ in 0..40 {
+            let mut bp_step = StepBudget::new(8);
+            let _ = rt
+                .step_domain(
+                    DomainStepRequest {
+                        focus_id: SpaceId(0),
+                        base_input: &inp,
+                        query_sig: 0x99_88_77_66,
+                        telemetry: &telemetry,
+                        hop_budget: &mut bp_step,
+                        now_unix_sec: origin,
+                    },
+                    None,
+                )
+                .expect("parent step");
+        }
+        let _ = rt.flush_all().expect("flush");
+    }
+
+    // Session 2 (cold restart): inject a single transient load error on `root.lmnkl` while loading
+    // `child` into RAM. `child` becomes resident with its persisted pre-evap trace, while `root`
+    // remains unloaded (`observer_index.local_epoch(root) == 0`). Once the transient error clears,
+    // `preview_surviving_banks(child)` must peek persisted `root` (epoch 41) and report zero
+    // surviving traces, matching `step_domain` identically.
+    struct FailRootOnceStore {
+        inner: MemStateStore,
+        fail_root: std::sync::atomic::AtomicBool,
+    }
+    impl SpaceStateStore for FailRootOnceStore {
+        fn mode(&self) -> liminika_runtime::PersistenceMode {
+            self.inner.mode()
+        }
+        fn load_state(
+            &self,
+            state_rel: &str,
+            expect: StateLoadExpectation,
+        ) -> Result<Option<liminika_runtime::DormantSpaceState>, liminika_runtime::StateStoreError>
+        {
+            if state_rel == "root.lmnkl"
+                && self
+                    .fail_root
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(liminika_runtime::StateStoreError::Io(
+                    std::io::ErrorKind::Interrupted,
+                ));
+            }
+            self.inner.load_state(state_rel, expect)
+        }
+        fn save_state(
+            &self,
+            state_rel: &str,
+            state: &liminika_runtime::DormantSpaceState,
+        ) -> Result<(), liminika_runtime::StateStoreError> {
+            self.inner.save_state(state_rel, state)
+        }
+    }
+
+    let mut rt2 = DomainRuntime::new(
+        &bp,
+        Box::new(FailRootOnceStore {
+            inner: shared_store,
+            fail_root: std::sync::atomic::AtomicBool::new(true),
+        }),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("rt2");
+    let mut inp_child = KernelInput::empty();
+    inp_child.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp_child.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp_child.observations[0].confidence_q7 = 100;
+    inp_child.observations[0].locality_sig = 0x11_22_33_44;
+
+    let mut b_fail = StepBudget::new(8);
+    let err = rt2
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(1),
+                base_input: &inp_child,
+                query_sig: 0x11_22_33_44,
+                telemetry: &telemetry,
+                hop_budget: &mut b_fail,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect_err("transient parent load failure must error");
+    assert!(matches!(
+        err,
+        liminika_runtime::DomainRuntimeError::Pager(_)
+    ));
+    assert_eq!(
+        rt2.whole_view(TelemetryScope::LocalInclusive)
+            .space_epoch_header(SpaceId(0))
+            .unwrap()
+            .local_epoch,
+        LogicalEpoch::ZERO,
+        "parent must remain unloaded in ObserverIndex"
+    );
+    assert!(
+        rt2.resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+            .expect("child must be resident")
+            .trace_bank
+            .active_count()
+            > 0
+    );
+
+    let (preview_tb, _preview_hm) = rt2
+        .preview_surviving_banks(SpaceId(1), origin, TelemetryScope::LocalInclusive)
+        .expect("resident child preview");
+    assert_eq!(
+        preview_tb.active_count(),
+        0,
+        "preview_surviving_banks must peek persisted parent epoch (41) and fully decay stale trace"
+    );
+}
+
+#[test]
+fn map_telemetry_top_tensions_tie_break_matches_rebuild_on_full_ring_eviction() {
+    use liminika_liminal::{BoundaryPulse, PolicyTag, TENSION_KIND_TEMPORAL_TIMELESS};
+    use liminika_runtime::{
+        MapTelemetryIndex, PulseVisibility, TELEMETRY_TOP_TENSION_CAP, TelemetryPulseUpdate,
+        TelemetryScope,
+    };
+
+    let mut idx = MapTelemetryIndex::new(20);
+    let root = SpaceId(0);
+
+    // Fill all 16 slots with tension=40 for SpaceId(1..=16) in ascending order.
+    for raw in 1..=(TELEMETRY_TOP_TENSION_CAP as u32) {
+        let mut p = BoundaryPulse::zeroed();
+        p.epoch_id = LogicalEpoch::new(1);
+        p.tension_q7 = 40;
+        p.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+        idx.record_pulse(TelemetryPulseUpdate {
+            space_id: SpaceId(raw),
+            subtree_root: root,
+            temporal_kind: TemporalKind::Temporal,
+            pulse: &p,
+            macro_spread_q7: 0,
+            visibility: PulseVisibility::Public,
+            policy_tag: PolicyTag::NONE,
+            restrict_mask: 0,
+        });
+    }
+
+    // Insert SpaceId(17) with higher tension=80 -> must evict the highest tied SpaceId(16), NOT
+    // the lowest SpaceId(1).
+    let mut p_hi = BoundaryPulse::zeroed();
+    p_hi.epoch_id = LogicalEpoch::new(1);
+    p_hi.tension_q7 = 80;
+    p_hi.tension_kind = TENSION_KIND_TEMPORAL_TIMELESS;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: SpaceId(17),
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_hi,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+
+    let after_insert: Vec<SpaceId> = idx
+        .live_snapshot(TelemetryScope::PublicOnly)
+        .active_tensions()
+        .iter()
+        .map(|e| e.space_id)
+        .collect();
+    assert!(
+        after_insert.contains(&SpaceId(1)),
+        "lowest tied SpaceId(1) must survive full-ring eviction"
+    );
+    assert!(
+        !after_insert.contains(&SpaceId(16)),
+        "highest tied SpaceId(16) must be evicted first to match rebuild_top_tensions"
+    );
+
+    // Lower SpaceId(17) to 50 (still > 40) to trigger rebuild_top_tensions and verify 100% parity.
+    p_hi.tension_q7 = 50;
+    idx.record_pulse(TelemetryPulseUpdate {
+        space_id: SpaceId(17),
+        subtree_root: root,
+        temporal_kind: TemporalKind::Temporal,
+        pulse: &p_hi,
+        macro_spread_q7: 0,
+        visibility: PulseVisibility::Public,
+        policy_tag: PolicyTag::NONE,
+        restrict_mask: 0,
+    });
+    let after_rebuild: Vec<SpaceId> = idx
+        .live_snapshot(TelemetryScope::PublicOnly)
+        .active_tensions()
+        .iter()
+        .map(|e| e.space_id)
+        .collect();
+    assert_eq!(after_insert, after_rebuild);
+}
+
+#[test]
+fn parent_upper_port_scope_bits_fail_closed_in_narrower_resonant_child_without_taint_bypass() {
+    // Parent has 6 ports (`0..=5`); resonant Temporal child has 4 ports (`0..=3`, with egress on
+    // port 3). Setting bit 4 in `base_input.scope` (carrying secret taint on port 4) must fail
+    // closed inside the narrower child (`PULSE_FLAG_FAULT`, zero clearances) rather than silently
+    // truncating upper-port taint.
+    let parent_topo = make_temporal_topo(6, false);
+    let child_topo = make_temporal_topo(4, false);
+
+    let mut parent = make_space(
+        "wide_parent",
+        None,
+        0,
+        TemporalKind::Temporal,
+        parent_topo,
+        None,
+    );
+    parent.is_local_only = true;
+    parent.locality_sig_hint = 0x1122_3344;
+    let mut child = make_space(
+        "narrow_child",
+        Some(0),
+        5,
+        TemporalKind::Temporal,
+        child_topo,
+        None,
+    );
+    child.is_local_only = true;
+    child.locality_sig_hint = 0x1122_3344;
+
+    let bp = GraphBlueprint {
+        spaces: vec![parent, child],
+        cross_links: Vec::new(),
+    };
+    let origin = WallClockSec::new(1_700_000_000);
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        4,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b00_0001, 0b01_0001, 0b00_1000);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0x1122_3344;
+    inp.observations[4].lacuna_code = LACUNA_CODE_EXTERIOR;
+    inp.observations[4].confidence_q7 = 100;
+    inp.observations[4].policy_tag = liminika_liminal::POLICY_TAG_SECRET;
+    inp.observations[4].restrict_mask = RESTRICT_NO_EGRESS;
+
+    let telemetry = StaticTelemetrySource::new([2_000, 2_000]);
+    let mut budget = StepBudget::new(4);
+    let out = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0x1122_3344,
+                telemetry: &telemetry,
+                hop_budget: &mut budget,
+                now_unix_sec: origin,
+            },
+            None,
+        )
+        .expect("step domain");
+
+    assert_eq!(out.unfolded_children.len(), 1);
+    let child_out = &out.unfolded_children[0];
+    assert!(
+        child_out.child_pulse.is_fault(),
+        "narrower resonant child must fail closed with PULSE_FLAG_FAULT when upper parent scope bits are set"
+    );
+    assert!(
+        out.decision.action_clearance().is_none() && out.decision.commit_clearance().is_none(),
+        "faulted child cascade + secret upper port must grant zero clearances"
+    );
+}
+
+#[test]
+fn tight_lru_mid_turn_sibling_failure_preserves_ephemeral_dormant_state_and_overlay_probe_clean() {
+    use liminika_runtime::{SlotHookError, SlotHookErrorKind};
+
+    struct FailSlot3 {
+        armed: bool,
+    }
+    impl ExecutorSlotHook for FailSlot3 {
+        fn on_slot_activated(
+            &mut self,
+            space_id: SpaceId,
+            slot: ExecutorSlotId,
+        ) -> Result<(), SlotHookError> {
+            if self.armed && slot == ExecutorSlotId(3) {
+                return Err(SlotHookError::new(
+                    SlotHookErrorKind::Io,
+                    space_id,
+                    slot,
+                    None,
+                ));
+            }
+            Ok(())
+        }
+        fn on_slot_evicted(&mut self, _space_id: SpaceId, _slot: ExecutorSlotId) {}
+    }
+
+    let origin = WallClockSec::new(1_770_000_000);
+    let mut root_sp = make_space(
+        "root",
+        None,
+        0,
+        TemporalKind::Temporal,
+        make_temporal_topo(4, false),
+        None,
+    );
+    root_sp.executor_slot = Some(ExecutorSlotId(1));
+
+    let mut child_a = make_space(
+        "child_a",
+        Some(0),
+        1,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_a.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_a.executor_slot = Some(ExecutorSlotId(2));
+
+    let mut child_b = make_space(
+        "child_b",
+        Some(0),
+        2,
+        TemporalKind::Temporal,
+        make_temporal_topo(2, false),
+        Some(AbsenceClockMode::ParentTurns(1)),
+    );
+    child_b.locality_sig_hint = 0xAA_BB_CC_DD;
+    child_b.executor_slot = Some(ExecutorSlotId(3));
+
+    let bp = GraphBlueprint {
+        spaces: vec![root_sp, child_a, child_b],
+        cross_links: Vec::new(),
+    };
+    let telemetry = StaticTelemetrySource::new([1_000, 1_000]);
+    // Tight LRU capacity = 2 with 3 active spaces (root + child_a + child_b) in Ephemeral mode.
+    let mut rt = DomainRuntime::new(
+        &bp,
+        Box::new(NoopStateStore::new()),
+        2,
+        DecayUnitSec::DISABLED,
+        origin,
+    )
+    .expect("runtime");
+
+    let mut inp = KernelInput::empty();
+    inp.scope = ScopeFrame::new(0b01, 0b01, 0);
+    inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
+    inp.observations[0].confidence_q7 = 100;
+    inp.observations[0].locality_sig = 0xAA_BB_CC_DD;
+
+    // Warm child_a directly so it has pre-turn resident Ephemeral DormantSpaceState at epoch 1.
+    let mut b_warm = StepBudget::new(4);
+    rt.step_domain(
+        DomainStepRequest {
+            focus_id: SpaceId(1),
+            base_input: &inp,
+            query_sig: 0xAA_BB_CC_DD,
+            telemetry: &telemetry,
+            hop_budget: &mut b_warm,
+            now_unix_sec: origin,
+        },
+        None,
+    )
+    .expect("warm child_a");
+    let pre_state = rt
+        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+        .expect("child_a resident before turn")
+        .clone();
+    assert_eq!(pre_state.kernel_state.epoch_id, LogicalEpoch::new(1));
+
+    // Now step root with FailSlot3 armed: child_a succeeds, then child_b fails under tight LRU=2.
+    let mut hook = FailSlot3 { armed: true };
+    let mut b_fail = StepBudget::new(8);
+    let err = rt
+        .step_domain(
+            DomainStepRequest {
+                focus_id: SpaceId(0),
+                base_input: &inp,
+                query_sig: 0xAA_BB_CC_DD,
+                telemetry: &telemetry,
+                hop_budget: &mut b_fail,
+                now_unix_sec: WallClockSec::new(origin.raw() + 10),
+            },
+            Some(&mut hook),
+        )
+        .expect_err("sibling failure must roll back cleanly");
+    assert!(matches!(
+        err,
+        liminika_runtime::DomainRuntimeError::Pager(_)
+    ));
+
+    // INV-11: child_a's pre-turn Ephemeral DormantSpaceState MUST still be resident & exact!
+    let post_state = rt
+        .resident_state(SpaceId(1), TelemetryScope::LocalInclusive)
+        .expect("child_a pre-turn Ephemeral state must not be dropped on tight-LRU rollback");
+    assert_eq!(
+        post_state.kernel_state.epoch_id,
+        pre_state.kernel_state.epoch_id
+    );
+    assert_eq!(post_state.meta.last_pulse, pre_state.meta.last_pulse);
+}

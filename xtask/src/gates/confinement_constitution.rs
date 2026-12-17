@@ -20,7 +20,7 @@ use std::path::Path;
 
 use crate::envelope::{
     ALLOWED_DECLASSIFY_CALL_FILES, ALLOWED_DECLASSIFY_DEFINITIONS, CONFINED_FORBIDDEN_DERIVES,
-    CONFINED_SECRET_TYPE_NAMES, MAX_DECLASSIFY_CALLS, MIN_CONFINEMENT_COMMENT_BODY_CHARS,
+    CONFINED_SECRET_TYPE_SPECS, MAX_DECLASSIFY_CALLS, MIN_CONFINEMENT_COMMENT_BODY_CHARS,
     MONITORED_ERROR_ENUMS, SECURITY_ERROR_FORBIDDEN_FIELD_TYPES, WORKSPACE_CRATES, WorkspaceTier,
 };
 use crate::scanner::{RepoTree, RustIr, iter_idents, line_number_at, rel_posix, walk_rs_files};
@@ -35,7 +35,10 @@ fn is_declassify_method_name(ident: &str) -> bool {
 }
 
 fn is_confined_secret_type(name: &str) -> bool {
-    name.starts_with("Confined") || CONFINED_SECRET_TYPE_NAMES.contains(&name)
+    name.starts_with("Confined")
+        || CONFINED_SECRET_TYPE_SPECS
+            .iter()
+            .any(|s| s.forbid_derives && s.type_name == name)
 }
 
 fn has_substantive_confinement_comment(
@@ -300,7 +303,7 @@ pub fn check_confinement_constitution(repo_root: &Path, tree: &RepoTree) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS;
+    use crate::envelope::LEGACY_R3_RANK_INVERSION_EXCEPTIONS;
 
     #[test]
     fn positive_and_negative_controls_for_declassify_constitution_and_security_errors() {
@@ -323,7 +326,7 @@ mod tests {
         // 2. Authorized file missing `// CONFINEMENT:` MUST FAIL; with rationale PASSES.
         let missing_comment = "pub fn f(c: &ConfinedText) -> &str { c.expose_confined_str() }\n";
         let (mc_hits, mc_count) =
-            scan_declassify_constitution_source(missing_comment, "bridges/llama/src/wire.rs");
+            scan_declassify_constitution_source(missing_comment, "apps/liminika/llama/src/wire.rs");
         assert_eq!(mc_count, 1);
         assert!(
             mc_hits.iter().any(|v| v.contains("// CONFINEMENT:")),
@@ -337,7 +340,7 @@ mod tests {
             "}\n",
         );
         let (ok_hits, ok_count) =
-            scan_declassify_constitution_source(good_call, "bridges/llama/src/wire.rs");
+            scan_declassify_constitution_source(good_call, "apps/liminika/llama/src/wire.rs");
         assert_eq!(ok_count, 1);
         assert!(ok_hits.is_empty(), "unexpected hits: {ok_hits:?}");
 
@@ -387,7 +390,7 @@ mod tests {
         );
         let err_hits = scan_no_raw_string_in_security_error(
             bad_err,
-            "bridges/llama/src/error.rs",
+            "apps/liminika/llama/src/error.rs",
             "FakeSecError",
         );
         assert!(err_hits.iter().any(|v| v.contains("`String`")));
@@ -403,16 +406,16 @@ mod tests {
         assert!(
             scan_no_raw_string_in_security_error(
                 clean_err,
-                "bridges/llama/src/error.rs",
+                "apps/liminika/llama/src/error.rs",
                 "CleanSecError",
             )
             .is_empty()
         );
 
-        // 6. Confirm Law R2 thin-shell legacy ratchet is retired at 0 exceptions.
+        // 6. Confirm Law R3 rank-inversion legacy ratchet is retired at 0 exceptions.
         assert!(
-            LEGACY_R2_THIN_SHELL_RANK0_EXCEPTIONS.is_empty(),
-            "Law R2 thin-shell legacy ratchet must stay retired at 0 exceptions"
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS.is_empty(),
+            "Law R3 rank-inversion legacy ratchet must stay retired at 0 exceptions"
         );
     }
 }

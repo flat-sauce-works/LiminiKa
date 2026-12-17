@@ -6,7 +6,8 @@
  * @brief LiminiKa Minimal Pure-Kernel C-ABI v0.9.0 (`0x00000900`) Public Interface (13 exports).
  *
  * Exposes a zero-allocation, zero-external-dependency, zero-`void*` C11/C++20 surface over
- * `liminika-ffi` (`crates/ffi`, depending strictly on `liminika-liminal`, `liminika-kernel`, and
+ * `liminika-ffi` (`substrate/interpretation/ffi`, depending strictly on `liminika-liminal`,
+ * `liminika-kernel`, and
  * `liminika-core`):
  * 1. Version handshake & diagnostics (4 functions)
  * 2. Single-path spatial kernel arbitration (3 functions)

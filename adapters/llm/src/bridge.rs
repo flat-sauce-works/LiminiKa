@@ -1235,7 +1235,7 @@ mod tests {
         // Nominal chat lies inside the neutral common-mode basis (tiny residual ratio).
         let noise2 = synth_vec(DIM, 5555);
         let basis0 = &artifact.base_prior.common_basis[0];
-        let calm: Vec<f32> = artifact
+        let nominal: Vec<f32> = artifact
             .base_prior
             .mean
             .iter()
@@ -1260,7 +1260,7 @@ mod tests {
         assert!(t1_peak > 0);
 
         // Turn 2: nominal chat -> O(1) early return, nothing recalled, -1 LSB decay.
-        let t2 = bridge.process_turn(&turn("miso soup", calm, false, false));
+        let t2 = bridge.process_turn(&turn("miso soup", nominal, false, false));
         assert_eq!(t2.input_lacuna, Lacuna::Interior);
         assert!(t2.decision.early_nominal_return);
         assert!(t2.matched_memory_id.is_none());
@@ -1383,28 +1383,28 @@ mod tests {
         };
 
         // 1. Nominal turn -> early return on LANE_NOMINAL_PASS.
-        let mut calm_in = KernelInput::empty();
-        calm_in.scope = ScopeFrame::new(
+        let mut nominal_in = KernelInput::empty();
+        nominal_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT),
             0,
         );
-        calm_in.observations[PORT_ANCHOR] = anchor_obs;
-        calm_in.observations[PORT_USER_INPUT] = PortObservation {
+        nominal_in.observations[PORT_ANCHOR] = anchor_obs;
+        nominal_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig: 0x12_34_56_78,
             lacuna_code: LACUNA_CODE_INTERIOR,
             policy_tag: POLICY_TAG_UNTRUSTED_IN,
             confidence_q7: 0,
             ..PortObservation::unobserved()
         };
-        let d_calm = step_kernel(&topo, &policy, &mut state, &calm_in);
-        assert!(d_calm.early_nominal_return);
-        assert_eq!(d_calm.lane.primary_lane, LANE_NOMINAL_PASS as u8);
-        assert_eq!(d_calm.lane.active_lane_mask, 1 << LANE_NOMINAL_PASS);
+        let d_nominal = step_kernel(&topo, &policy, &mut state, &nominal_in);
+        assert!(d_nominal.early_nominal_return);
+        assert_eq!(d_nominal.lane.primary_lane, LANE_NOMINAL_PASS as u8);
+        assert_eq!(d_nominal.lane.active_lane_mask, 1 << LANE_NOMINAL_PASS);
 
         // 2. MemorySteer turn (reads_secret = false) -> LANE_MEMORY_STEER primary,
         //    LANE_GUARD_CONTAIN strictly excluded.
-        let mut mem_in = calm_in;
+        let mut mem_in = nominal_in;
         mem_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_RESIDUAL),
@@ -1435,7 +1435,7 @@ mod tests {
 
         // 3. GuardTrap turn (PORT_SECRET active + conflict) -> LANE_GUARD_CONTAIN primary,
         //    single lane (LANE_NOMINAL_PASS excluded), Action OK, Commit strictly None.
-        let mut guard_in = calm_in;
+        let mut guard_in = nominal_in;
         guard_in.scope = ScopeFrame::new(
             1 << PORT_USER_INPUT,
             (1 << PORT_ANCHOR) | (1 << PORT_USER_INPUT) | (1 << PORT_SECRET),

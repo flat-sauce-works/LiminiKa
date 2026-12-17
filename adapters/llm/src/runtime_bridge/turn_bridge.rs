@@ -8,10 +8,6 @@
 use std::sync::Arc;
 
 use liminika_core::{PendingMap, TraceBank};
-use liminika_host::{
-    ExecutorSlotHook, ExecutorSlotId, HOST_PENDING_CAP, HOST_TRACE_CAP, HostTelemetrySource,
-    SlotHookError, SlotHookErrorKind, SpaceId, TopologyAtlas,
-};
 use liminika_kernel::{KernelInput, SpaceTopology};
 use liminika_liminal::{
     AgeEpochs, CROSS_SPACE_PROPAGATED_TAG_MASK, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR,
@@ -19,6 +15,10 @@ use liminika_liminal::{
     POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
     PolicyTag, PortObservation, Q7_MAX, Q15_UNIT, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY,
     RESTRICT_NO_EGRESS, ScopeFrame, propagate_upward,
+};
+use liminika_runtime::{
+    ExecutorSlotHook, ExecutorSlotId, HOST_PENDING_CAP, HOST_TRACE_CAP, HostTelemetrySource,
+    SlotHookError, SlotHookErrorKind, SpaceId, TopologyGraph,
 };
 
 use crate::bridge::{
@@ -635,7 +635,7 @@ impl HostTelemetrySource for TurnTelemetrySource {
 }
 
 pub(super) struct SlotSyncHook<'a> {
-    pub(super) atlas: Arc<TopologyAtlas>,
+    pub(super) graph: Arc<TopologyGraph>,
     pub(super) cache: &'a mut LlmSlotCache,
     pub(super) preloaded_slot: Option<ExecutorSlotId>,
     pub(super) first_error: Option<RuntimeBridgeError>,
@@ -675,7 +675,7 @@ impl ExecutorSlotHook for SlotSyncHook<'_> {
         space_id: SpaceId,
         slot: ExecutorSlotId,
     ) -> Result<(), SlotHookError> {
-        let is_confined = self.atlas.node(space_id).is_some_and(|node| {
+        let is_confined = self.graph.node(space_id).is_some_and(|node| {
             TextSensitivity::from_policy(
                 node.transitive_tags,
                 node.transitive_restrict,

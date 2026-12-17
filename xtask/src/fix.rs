@@ -17,7 +17,7 @@ use crate::cpp_check;
 use crate::envelope::{
     BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, EXCLUDED_DIR_PREFIXES,
     FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTRA_REL_PATHS, HASH_HEADER_EXTS,
-    HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
+    HASH_HEADER_NAMES, SLASH_HEADER_EXTS, SUB_MANIFESTS, SubManifestKind,
 };
 use crate::scanner::{RepoTree, is_excluded_dir_name};
 
@@ -263,6 +263,38 @@ fn enumerate_repo_files(root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn audit_git_index_lf_eol(root: &Path) -> Vec<String> {
+    if !root.join(".git").exists() {
+        return Vec::new();
+    }
+    let Ok(output) = Command::new("git")
+        .args(["ls-files", "--eol"])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if should_skip_rel_path(path) {
+            continue;
+        }
+        let index_eol = meta.split_whitespace().next().unwrap_or("");
+        if matches!(index_eol, "i/crlf" | "i/mixed") {
+            violations.push(format!(
+                "{path}: git index carries non-LF line endings (`{index_eol}`)"
+            ));
+        }
+    }
+    violations
+}
+
 /// Runs the pure-Rust LF + two-line file/SPDX hygiene pass in either apply or read-only check mode.
 pub fn run_hygiene_pass(root: &Path, mode: FixMode) -> Result<FixSummary, String> {
     let mut summary = FixSummary::default();
@@ -300,6 +332,10 @@ pub fn run_hygiene_pass(root: &Path, mode: FixMode) -> Result<FixSummary, String
                 }
             }
         }
+    }
+
+    if mode == FixMode::Check {
+        summary.violations.extend(audit_git_index_lf_eol(root));
     }
 
     Ok(summary)
@@ -341,30 +377,29 @@ fn run_rust_formatters(root: &Path) -> Result<usize, String> {
         ran += 1;
     }
 
-    if root.join("eval/candle_eval/Cargo.toml").is_file() {
-        let candle_check = Command::new("cargo")
-            .args([
-                "fmt",
-                "--manifest-path",
-                "eval/candle_eval/Cargo.toml",
-                "--",
-                "--check",
-            ])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("cargo fmt (candle_eval) check failed to launch: {e}"))?;
-        if !candle_check.status.success() {
-            run_formatter_cmd(
-                "cargo",
-                &[
-                    "fmt".into(),
-                    "--manifest-path".into(),
-                    "eval/candle_eval/Cargo.toml".into(),
-                ],
-                root,
-                "cargo fmt (candle_eval)",
-            )?;
-            ran += 1;
+    for sub in SUB_MANIFESTS {
+        if sub.kind != SubManifestKind::IsolatedWorkspace {
+            continue;
+        }
+        if root.join(sub.manifest_rel).is_file() {
+            let sub_check = Command::new("cargo")
+                .args(["fmt", "--manifest-path", sub.manifest_rel, "--", "--check"])
+                .current_dir(root)
+                .output()
+                .map_err(|e| format!("cargo fmt ({}) check failed to launch: {e}", sub.dir))?;
+            if !sub_check.status.success() {
+                run_formatter_cmd(
+                    "cargo",
+                    &[
+                        "fmt".into(),
+                        "--manifest-path".into(),
+                        sub.manifest_rel.into(),
+                    ],
+                    root,
+                    &format!("cargo fmt ({})", sub.dir),
+                )?;
+                ran += 1;
+            }
         }
     }
 
@@ -567,7 +602,10 @@ mod tests {
     fn skips_protected_paths_and_binaries() {
         assert!(should_skip_rel_path("deny.toml"));
         assert!(should_skip_rel_path("docs/paper/en/paper.tex"));
-        assert!(should_skip_rel_path("tests/fixtures/gcso_eval_samples.txt"));
+        assert!(should_skip_rel_path(
+            "archive/fixtures/gcso_eval_samples.txt"
+        ));
+        assert!(should_skip_rel_path("archive/eval/benchmarks.md"));
         assert!(!should_skip_rel_path("ffi/include/liminika/lmnk_abi.h"));
         assert!(should_skip_rel_path("CITATION.cff"));
         assert!(should_skip_rel_path("LICENSE-MIT"));
