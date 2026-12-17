@@ -9,12 +9,17 @@
 //! unchanged), preserving shebangs, never overwriting non-standard SPDX identifiers, and
 //! invoking `cargo fmt`, `rustfmt`, and `clang-format` in apply mode.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use crate::cpp_check;
+use crate::envelope::{
+    BINARY_OR_NON_LF_EXTS, CANONICAL_SPDX_TOKEN, CPP_FORMAT_EXTS, EXCLUDED_DIR_PREFIXES,
+    FIX_EXCLUDED_DIRS, FROZEN_ARCHIVE_PATHS, HASH_HEADER_EXTRA_REL_PATHS, HASH_HEADER_EXTS,
+    HASH_HEADER_NAMES, SLASH_HEADER_EXTS,
+};
+use crate::scanner::{RepoTree, is_excluded_dir_name};
 
 /// Execution mode for repository hygiene fixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,83 +58,8 @@ pub enum FileHygieneOutcome {
     SkippedBinaryOrNonUtf8,
 }
 
-const CANONICAL_SPDX_TOKEN: &str = "SPDX-License-Identifier: MIT OR Apache-2.0";
-
-const EXCLUDED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "build",
-    "_build",
-    ".cargo",
-    ".venv",
-    ".scratch",
-    "node_modules",
-    "vendor",
-    "third_party",
-    "3rdparty",
-    "__pycache__",
-    ".cache",
-    "models",
-    ".agent",
-    ".agents",
-    ".antigravity",
-    ".gemini",
-    ".idx",
-    ".vscode",
-    ".idea",
-];
-
-const BINARY_OR_NON_LF_EXTS: &[&str] = &[
-    "lmnkc",
-    "lmnkl",
-    "lmnkp",
-    "safetensors",
-    "gguf",
-    "bin",
-    "spv",
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "ico",
-    "pdf",
-    "zip",
-    "tar",
-    "gz",
-    "wasm",
-    "a",
-    "lib",
-    "so",
-    "dll",
-    "dylib",
-    "exe",
-    "o",
-    "obj",
-    "pdb",
-    "bat",
-    "cmd",
-];
-
-const SLASH_HEADER_EXTS: &[&str] = &[
-    "rs", "c", "cpp", "cc", "cxx", "h", "hpp", "inl", "cu", "cuh", "metal", "mm", "comp", "vert",
-    "frag", "glsl", "hlsl", "wgsl", "slang", "hip", "cl", "lmnk",
-];
-
-const HASH_HEADER_EXTS: &[&str] = &["py", "sh", "cmake", "yml", "yaml"];
-
-const HASH_HEADER_NAMES: &[&str] = &[
-    "Cargo.toml",
-    "CMakeLists.txt",
-    ".clang-format",
-    ".editorconfig",
-    ".gitignore",
-    ".gitattributes",
-];
-
-const CPP_FORMAT_EXTS: &[&str] = &["h", "hpp", "inl", "c", "cpp", "cc", "cxx"];
-
-fn is_excluded_dir_name(name: &str) -> bool {
-    EXCLUDED_DIRS.contains(&name) || name.starts_with("build-") || name.starts_with("cmake-build")
+fn is_fix_excluded_dir(name: &str) -> bool {
+    is_excluded_dir_name(name, FIX_EXCLUDED_DIRS, EXCLUDED_DIR_PREFIXES)
 }
 
 /// Returns `true` when `rel_posix` must never be modified by hygiene normalization.
@@ -139,9 +69,13 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
         return true;
     }
     if trimmed == "deny.toml"
-        || trimmed.starts_with("docs/paper/")
-        || trimmed.starts_with("tests/fixtures/")
-        || trimmed == "CITATION.cff"
+        || FROZEN_ARCHIVE_PATHS.iter().any(|&p| {
+            if p.ends_with('/') {
+                trimmed.starts_with(p)
+            } else {
+                trimmed == p
+            }
+        })
     {
         return true;
     }
@@ -149,7 +83,7 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
     if parts
         .iter()
         .take(parts.len().saturating_sub(1))
-        .any(|part| is_excluded_dir_name(part))
+        .any(|part| is_fix_excluded_dir(part))
     {
         return true;
     }
@@ -172,6 +106,9 @@ pub fn should_skip_rel_path(rel_posix: &str) -> bool {
 /// Returns the mandatory two-line header comment prefix (`"//"` or `"#"`) for `rel_posix`,
 /// or `None` for files that do not carry code/config headers (such as Markdown or `.txt`).
 pub fn header_prefix_for_rel_path(rel_posix: &str) -> Option<&'static str> {
+    if HASH_HEADER_EXTRA_REL_PATHS.contains(&rel_posix) {
+        return Some("#");
+    }
     let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
     if HASH_HEADER_NAMES.contains(&file_name) {
         return Some("#");
@@ -318,59 +255,12 @@ pub fn normalize_file_hygiene(rel_posix: &str, raw: &[u8]) -> FileHygieneOutcome
 }
 
 fn enumerate_repo_files(root: &Path) -> Vec<String> {
-    if let Ok(output) = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .output()
-        && output.status.success()
-    {
-        let mut set = BTreeSet::new();
-        for raw in output.stdout.split(|&b| b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            if let Ok(rel) = std::str::from_utf8(raw) {
-                let norm = rel.replace('\\', "/");
-                if !should_skip_rel_path(&norm) && root.join(&norm).is_file() {
-                    set.insert(norm);
-                }
-            }
-        }
-        return set.into_iter().collect();
-    }
-
-    let mut out = BTreeSet::new();
-    walk_fallback(root, root, &mut out);
-    out.into_iter().collect()
-}
-
-fn walk_fallback(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(is_excluded_dir_name) {
-                continue;
-            }
-            walk_fallback(root, &path, out);
-        } else if path.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let norm = rel.to_string_lossy().replace('\\', "/");
-            if !should_skip_rel_path(&norm) {
-                out.insert(norm);
-            }
-        }
-    }
+    let tree = RepoTree::scan(root).unwrap_or_else(|_| RepoTree::scan_fallback(root));
+    tree.files
+        .into_iter()
+        .map(|f| f.rel)
+        .filter(|norm| !should_skip_rel_path(norm))
+        .collect()
 }
 
 /// Runs the pure-Rust LF + two-line file/SPDX hygiene pass in either apply or read-only check mode.
@@ -687,7 +577,7 @@ mod tests {
         assert!(should_skip_rel_path("pkg/out.lmnkp"));
         assert!(!should_skip_rel_path("examples/spec/demo.lmnk"));
         assert!(should_skip_rel_path("scripts/run.bat"));
-        assert!(should_skip_rel_path(".agent/skills/liminika-dev/SKILL.md"));
+        assert!(should_skip_rel_path(".agent/local_notes.md"));
         assert!(!should_skip_rel_path("xtask/src/fix.rs"));
         assert!(!should_skip_rel_path(".github/workflows/autofix.yml"));
         assert!(!should_skip_rel_path("CONTRIBUTING.md"));

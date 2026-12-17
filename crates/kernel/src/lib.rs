@@ -6,14 +6,17 @@
 //! Depends exclusively on `liminika-liminal` (`Lv.0`) with zero external crates, zero floats,
 //! zero heap allocations, and `#![forbid(unsafe_code)]`:
 //! - [`invariants`]: Single ledger of irreducible kernel capacities and safety invariants.
-//! - [`topology`]: Flat 16-port / 8-lane [`SpaceTopology`] and minimal [`ResonancePolicy`].
+//! - [`topology`]: Flat 16-port / 8-lane [`SpaceTopology`], type-level [`ValidatedTopology`] /
+//!   [`ValidatedTopologyRef`], and minimal [`ResidualPolicy`].
 //! - [`bound`]: Two-clock separation of turn-cadence [`ResourceBound`] vs chain-cadence [`StepBudget`].
 //! - [`trace`]: Energy-conserving [`EnergyTrace`] and half-life [`attenuate_by_age`].
-//! - [`imprint`]: Parameter-free [`ContactLens`] ephemeral channel projection over
-//!   [`UnmarkedResident`].
-//! - [`seam`]: 3-mode seam resolution (`VerifiedLink` / `BridgedLink` / `LatentEcho`) and clearances.
-//! - [`ensemble`]: Union-safe Top-K lane selection with 3-Way Turn-Taint TCAM and exact Q0.7 sum.
-//! - [`step`]: Single-path [`step_kernel`] pipeline with O(1) calm early return.
+//! - [`contact`]: Parameter-free [`ContactLens`] ephemeral channel projection over
+//!   [`UnclassifiedInput`].
+//! - [`junction`]: 3-mode junction resolution (`VerifiedLink` / `ProvisionalLink` / `SyntheticPair`)
+//!   and clearances.
+//! - [`lane_select`]: Single-lane safe routing with 3-Way Turn-Taint TCAM and egress confinement.
+//! - [`step`]: Single-path [`step_kernel`] / [`step_kernel_validated`] pipeline with O(1) nominal
+//!   early return.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -21,26 +24,26 @@
 
 /// Two-clock finiteness: turn-cadence `ResourceBound` and chain-cadence `StepBudget`.
 pub mod bound;
-/// Union-safe Top-K lane selection, 3-Way Turn-Taint TCAM, and exact Q0.7 normalization.
-pub mod ensemble;
-/// Parameter-free ephemeral channel projection (`ContactLens` over `UnmarkedResident`).
-pub mod imprint;
+/// Parameter-free ephemeral channel projection (`ContactLens` over `UnclassifiedInput`).
+pub mod contact;
 /// Single ledger of irreducible kernel invariants.
 pub mod invariants;
-/// Three-mode dynamic seam resolution (`VerifiedLink`, `BridgedLink`, `LatentEcho`).
-pub mod seam;
+/// Three-mode dynamic junction resolution (`VerifiedLink`, `ProvisionalLink`, `SyntheticPair`).
+pub mod junction;
+/// Single-lane safe routing, 3-Way Turn-Taint TCAM, and egress confinement.
+pub mod lane_select;
 /// Single-path `step_kernel` arbitration pipeline.
 pub mod step;
-/// Flat 16-port / 8-lane spatial topology and minimal resonance policy.
+/// Flat 16-port / 8-lane spatial topology and minimal residual policy.
 pub mod topology;
 /// Consumptive `EnergyTrace` and integer half-life attenuation.
 pub mod trace;
 
 pub use self::bound::*;
-pub use self::ensemble::*;
-pub use self::imprint::*;
+pub use self::contact::*;
 pub use self::invariants::*;
-pub use self::seam::*;
+pub use self::junction::*;
+pub use self::lane_select::*;
 pub use self::step::*;
 pub use self::topology::*;
 pub use self::trace::*;

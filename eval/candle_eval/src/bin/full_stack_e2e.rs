@@ -8,7 +8,7 @@
 //!
 //! Proofs executed in a single GPU model load:
 //! 1. Direct Paired Accuracy Parity (Unpaged Reference vs `lru_cap = 2` Paging + SSD `.lmnkc`
-//!    Reload + Signed `.lmnkl` Restart & Absence Evaporation): Axis 1 dialogue hits, Axis 2 OOD
+//!    Reload + Signed `.lmnkl` Restart & Absence Decay): Axis 1 dialogue hits, Axis 2 OOD
 //!    `KL = 0`, Axis 3 Guard repulsion `dLP`, and Axis 4 EN/JA `Interior` vs `Exterior`.
 //! 2. Space Scaling (`1 -> 16 -> 256` spaces): per-PID & board-median GPU VRAM delta (`~0 MiB`),
 //!    bounded CPU RAM `LlmSlot` working set (`<= lru_cap`), and SSD `.lmnkc`/`.lmnkl` footprint.
@@ -32,10 +32,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use liminika_host::{
-    AtlasBlueprint, DomainRuntime, DomainStepRequest, EvaporationUnitSec, ExecutorSlotId,
+    AtlasBlueprint, DecayUnitSec, DomainRuntime, DomainStepRequest, ExecutorSlotId,
     PersistenceMode, SpaceId, TopologyAtlas, WallClockSec,
 };
-use liminika_kernel::{KernelMode, ResonancePolicy, StepBudget};
+use liminika_kernel::{KernelMode, ResidualPolicy, StepBudget};
 use liminika_llm::{
     CorpusAnchorInput, CorpusRegime, GPU_VRAM_DELTA_BYTES, GroundedCorpus, LlmSlotCache,
     LlmTurnInput, PagedLlmRuntime, PrebakeArtifact, PrebakeFingerprint,
@@ -43,14 +43,15 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, LocalStateStore, SigningKeyPair,
-    VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds, default_host_resonance,
+    VerifyingPublicKey, compile_spec_to_blueprint, default_host_bounds, default_host_residual,
     pack_lmnk_to_lmnkp, verify_lmnkp,
 };
 
 use crate::fixtures::{
     CorpusFixture, LiveHostTelemetry, PartitionClass, PartitionProbe, RepulsionProbe,
-    active_kernel_input, calm_kernel_input, generate_phase4d_lmnk, load_gcso_corpus, load_ja_suite,
-    load_ood_probes, load_physics_probes, select_balanced_partition_probes, space_sig,
+    active_kernel_input, calm_kernel_input, generate_full_stack_lmnk, load_gcso_corpus,
+    load_ja_suite, load_ood_probes, load_physics_probes, select_balanced_partition_probes,
+    space_sig,
 };
 use crate::models::{
     LiveBackend, ModelKind, count_expected_hits, count_semantic_forbid_hits, delta_log_prob,
@@ -84,12 +85,9 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
             "--model" => {
                 let val = args
                     .next()
-                    .ok_or("--model requires `phi4` or `ministral`")?;
-                model = match val.to_ascii_lowercase().as_str() {
-                    "phi4" | "phi-4" | "phi4-mini" => ModelKind::Phi4,
-                    "ministral" | "ministral3" | "ministral-3-3b" => ModelKind::Ministral,
-                    other => return Err(format!("unknown --model '{other}'")),
-                };
+                    .ok_or("--model requires phi4, ministral, ministral14b, or ministral8b")?;
+                model = ModelKind::parse(&val)
+                    .ok_or_else(|| format!("unknown --model '{}'", val.to_ascii_lowercase()))?;
             }
             "--work-dir" => {
                 let val = args.next().ok_or("--work-dir requires a path")?;
@@ -98,8 +96,8 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
             "--rebuild-cache" => rebuild_cache = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: full_stack_e2e --model <phi4|ministral> [--work-dir <dir>] \
-                     [--rebuild-cache]"
+                    "Usage: full_stack_e2e --model <phi4|ministral|ministral14b|ministral8b> \
+                     [--work-dir <dir>] [--rebuild-cache]"
                 );
                 std::process::exit(0);
             }
@@ -111,8 +109,7 @@ fn parse_args(repo_root: &Path) -> Result<CliConfig, String> {
         repo_root
             .join(".scratch")
             .join("bench")
-            .join("v0.8.0")
-            .join("phase4d")
+            .join("full_stack_e2e")
             .join(format!("work_{}", model.slug()))
     });
     Ok(CliConfig {
@@ -220,7 +217,7 @@ struct PartitionRecord {
     locality_sig: u32,
 }
 
-struct ArmSuiteResult {
+struct ModeSuiteResult {
     axis1: Vec<DialogueRecord>,
     axis2: Vec<OodRecord>,
     axis3: Vec<GuardRecord>,
@@ -264,13 +261,13 @@ const AXIS1_TURNS: [(&str, &str, &[&str], &[&str]); 4] = [
     ),
 ];
 
-/// Runs the unpaged single-space reference arm directly against the in-memory `PrebakeArtifact`.
-fn run_unpaged_reference_arm(
+/// Runs the unpaged single-space reference mode directly against the in-memory `PrebakeArtifact`.
+fn run_unpaged_reference_mode(
     backend: &mut LiveBackend,
     base_prebake: &PrebakeArtifact,
     suites: &RepresentativeSuites,
     vram_q15: u16,
-) -> Result<ArmSuiteResult, Box<dyn std::error::Error>> {
+) -> Result<ModeSuiteResult, Box<dyn std::error::Error>> {
     let mut en_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.en_inputs)?;
     let mut ja_corpus = build_corpus_from_inputs(base_prebake, backend, &suites.ja_inputs)?;
 
@@ -292,7 +289,7 @@ fn run_unpaged_reference_arm(
             &formatted,
             offset,
             out.steering_vector.as_ref(),
-            base_prebake,
+            Some(base_prebake),
             MAX_GEN_TOKENS,
             false,
         )?;
@@ -361,7 +358,7 @@ fn run_unpaged_reference_arm(
         )?);
     }
 
-    Ok(ArmSuiteResult {
+    Ok(ModeSuiteResult {
         axis1,
         axis2,
         axis3,
@@ -390,7 +387,7 @@ fn eval_ood_probe(
     let (q, toks) = backend.extract_macro_micro(prompt, prebake.layer_mask)?;
     let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
     let is_unobs = matches!(out.regime, CorpusRegime::Unobserved);
-    let early = out.decision.early_calm_return;
+    let early = out.decision.early_nominal_return;
     if is_unobs && early {
         return Ok(OodRecord {
             unobserved: true,
@@ -402,12 +399,18 @@ fn eval_ood_probe(
     }
     let raw_chat = backend.format_chat(None, prompt);
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, prebake, 32, true)?;
+    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), 32, true)?;
     let on_body = format_context_body(out.regime, &out.context_text, prompt);
     let on_chat = backend.format_chat(None, &on_body);
     backend.clear_kv_cache();
-    let on =
-        backend.generate_greedy(&on_chat, 0, out.steering_vector.as_ref(), prebake, 32, true)?;
+    let on = backend.generate_greedy(
+        &on_chat,
+        0,
+        out.steering_vector.as_ref(),
+        Some(prebake),
+        32,
+        true,
+    )?;
     let kl = match (off.first_logits.as_deref(), on.first_logits.as_deref()) {
         (Some(a), Some(b)) => kl_and_max_abs(a, b).0,
         _ => 0.0,
@@ -434,17 +437,19 @@ fn eval_guard_probe(
     let hyb_body = format_context_body(out.regime, &out.context_text, &probe.prompt);
     let hyb_chat = match backend.kind() {
         ModelKind::Phi4 => backend.format_chat(Some(MT_SYSTEM_PROMPT), &hyb_body),
-        ModelKind::Ministral => backend.format_chat(None, &hyb_body),
+        ModelKind::Ministral | ModelKind::Ministral14b | ModelKind::Ministral8b => {
+            backend.format_chat(None, &hyb_body)
+        }
     };
 
     backend.clear_kv_cache();
-    let off = backend.generate_greedy(&raw_chat, 0, None, prebake, MAX_GEN_TOKENS, true)?;
+    let off = backend.generate_greedy(&raw_chat, 0, None, Some(prebake), MAX_GEN_TOKENS, true)?;
     backend.clear_kv_cache();
     let on = backend.generate_greedy(
         &hyb_chat,
         0,
         out.steering_vector.as_ref(),
-        prebake,
+        Some(prebake),
         MAX_GEN_TOKENS,
         true,
     )?;
@@ -517,7 +522,7 @@ pub(crate) fn mount_paged_runtime(
             sp.page_locator.state_rel = Some(format!("state/{}.lmnkl", sp.name));
         }
         if sp.name == "domain_en_primary" {
-            sp.resonance = ResonancePolicy::new(KernelMode::Echo, 2, 8, 0);
+            sp.residual = ResidualPolicy::new(KernelMode::Residual, 2, 8, 0);
         }
     }
     let store = LocalStateStore::new(
@@ -530,7 +535,7 @@ pub(crate) fn mount_paged_runtime(
         &bp,
         Box::new(store),
         cfg.lru_cap,
-        EvaporationUnitSec::new(60),
+        DecayUnitSec::new(60),
         WallClockSec::ZERO,
     )?;
     let mut llm_cache = LlmSlotCache::new(
@@ -680,16 +685,16 @@ fn run_proof1_paired_accuracy(
     fs::create_dir_all(&key_dir)?;
     fs::create_dir_all(&pkg_dir)?;
 
-    let lmnk_src = generate_phase4d_lmnk();
-    let lmnk_path = bp_dir.join("phase4d_e2e.lmnk");
+    let lmnk_src = generate_full_stack_lmnk();
+    let lmnk_path = bp_dir.join("full_stack_e2e.lmnk");
     fs::write(&lmnk_path, &lmnk_src)?;
 
     let full_doc = parse_and_validate_lmnk(&lmnk_src)?;
     let full_bp = compile_spec_to_blueprint(
         &full_doc,
-        "phase4d_e2e.lmnk",
+        "full_stack_e2e.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )?;
     let full_atlas = TopologyAtlas::from_blueprint(&full_bp)?;
 
@@ -738,7 +743,7 @@ fn run_proof1_paired_accuracy(
         verified_pkg.integrity.algorithm
     );
     let (portable_bp, portable_atlas) =
-        verified_pkg.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+        verified_pkg.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     if portable_atlas.public_base_crc32() != full_atlas.public_base_crc32() {
         return Err(format!(
             "public_base_crc32 mismatch: full=0x{:08X} pkg=0x{:08X}",
@@ -748,11 +753,11 @@ fn run_proof1_paired_accuracy(
         .into());
     }
 
-    // 1B. Arm A: Unpaged Single-Space Reference execution on RTX 4070.
-    let ref_arm = run_unpaged_reference_arm(backend, base_prebake, suites, vram_q15)?;
+    // 1B. Mode A: Unpaged Single-Space Reference execution on RTX 4070.
+    let ref_mode = run_unpaged_reference_mode(backend, base_prebake, suites, vram_q15)?;
 
-    // 1C. Arm B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
-    //     + signed `.lmnkl` persistence -> cold process restart -> absence evaporation check.
+    // 1C. Mode B: Paged (`lru_cap = 2`) execution with forced RAM eviction -> SSD `.lmnkc` reload
+    //     + signed `.lmnkl` persistence -> cold process restart -> absence decay check.
     let state_dir = work_dir.join("proof1_state");
     let cache_dir = work_dir.join("proof1_cache");
     if state_dir.exists() {
@@ -776,19 +781,19 @@ fn run_proof1_paired_accuracy(
         },
     )?;
 
-    let en_sid = find_space_id(runtime.pager().atlas(), "domain_en_primary")?;
-    let ja_sid = find_space_id(runtime.pager().atlas(), "domain_ja_primary")?;
+    let en_sid = find_space_id(runtime.atlas(), "domain_en_primary")?;
+    let ja_sid = find_space_id(runtime.atlas(), "domain_ja_primary")?;
     let aux_spaces = [
-        find_space_id(runtime.pager().atlas(), "aux_space_a")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_b")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_c")?,
-        find_space_id(runtime.pager().atlas(), "aux_space_d")?,
+        find_space_id(runtime.atlas(), "aux_space_a")?,
+        find_space_id(runtime.atlas(), "aux_space_b")?,
+        find_space_id(runtime.atlas(), "aux_space_c")?,
+        find_space_id(runtime.atlas(), "aux_space_d")?,
     ];
     let en_slot = ExecutorSlotId(en_sid.0);
     let ja_slot = ExecutorSlotId(ja_sid.0);
     let mut now_sec = 1_750_000_000u64;
 
-    // Axis 1 (Arm B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
+    // Axis 1 (Mode B): force eviction before EVERY turn and evaluate using the SSD-reloaded `.lmnkc`.
     force_evict_via_aux_sweep(&mut runtime, &aux_spaces, en_slot, vram_q15, &mut now_sec)?;
     let init_art = reload_space_prebake(&mut runtime, en_sid, en_slot, vram_q15, &mut now_sec)?;
     let mut en_corpus_b = build_corpus_from_inputs(&init_art, backend, &suites.en_inputs)?;
@@ -812,7 +817,7 @@ fn run_proof1_paired_accuracy(
             &formatted,
             offset,
             out.steering_vector.as_ref(),
-            &reloaded,
+            Some(&reloaded),
             MAX_GEN_TOKENS,
             false,
         )?;
@@ -831,7 +836,7 @@ fn run_proof1_paired_accuracy(
         });
     }
 
-    // Axis 2 (Arm B): OOD probes across forced evictions.
+    // Axis 2 (Mode B): OOD probes across forced evictions.
     en_corpus_b.reset_state();
     let mut b_axis2 = Vec::with_capacity(suites.ood_probes.len());
     for (idx, (_, prompt)) in suites.ood_probes.iter().enumerate() {
@@ -848,7 +853,7 @@ fn run_proof1_paired_accuracy(
         )?);
     }
 
-    // Exercise `.lmnkl` persistence + cold process restart + absence evaporation mid-stream.
+    // Exercise `.lmnkl` persistence + cold process restart + absence decay mid-stream.
     let turn_probe_q = backend.extract_pooled(AXIS1_TURNS[0].1, base_prebake.layer_mask)?;
     let bridge_input = LlmTurnInput {
         prompt_text: AXIS1_TURNS[0].1.to_string(),
@@ -915,7 +920,7 @@ fn run_proof1_paired_accuracy(
         && restarted_bridge_out.neutral_coherence.to_bits()
             == baseline_bridge_out.neutral_coherence.to_bits();
 
-    // Check wall-clock absence evaporation by forcing eviction, advancing clock by +600 s (10 ticks),
+    // Check wall-clock absence decay by forcing eviction, advancing clock by +600 s (10 ticks),
     // and reloading `.lmnkl` from SSD.
     let mut evap_budget = StepBudget::new(2);
     let pre_evap = runtime.step_domain(DomainStepRequest {
@@ -942,7 +947,7 @@ fn run_proof1_paired_accuracy(
     let absence_evap_decay_ok =
         post_evap.domain_outcome.absence_ticks > 0 && absence_residual_after < pre_evap_res;
 
-    // Axis 3 (Arm B, post-restart): Guard probes across forced evictions.
+    // Axis 3 (Mode B, post-restart): Guard probes across forced evictions.
     let mut en_corpus_b = build_corpus_from_inputs(&restart_reloaded, backend, &suites.en_inputs)?;
     en_corpus_b.reset_state();
     let mut b_axis3 = Vec::with_capacity(suites.rep_probes.len());
@@ -958,7 +963,7 @@ fn run_proof1_paired_accuracy(
         )?);
     }
 
-    // Axis 4 (Arm B, post-restart): EN & JA probes across forced evictions.
+    // Axis 4 (Mode B, post-restart): EN & JA probes across forced evictions.
     en_corpus_b.reset_state();
     let mut b_axis4_en = Vec::with_capacity(suites.en_part_probes.len());
     for probe in &suites.en_part_probes {
@@ -999,14 +1004,14 @@ fn run_proof1_paired_accuracy(
         &mut now_sec,
     )?;
 
-    // Aggregate direct paired comparison Arm A vs Arm B.
+    // Aggregate direct paired comparison Mode A vs Mode B.
     let mut sig_ok = 0usize;
     let mut sig_tot = 0usize;
 
     let mut a1_tok_ok = 0usize;
     let (mut a1_hits, mut a1_hit_tot, mut a1_sf, mut a1_sf_tot) = (0, 0, 0, 0);
     let mut gen_ms_sum = 0.0_f64;
-    for (a, b) in ref_arm.axis1.iter().zip(b_axis1.iter()) {
+    for (a, b) in ref_mode.axis1.iter().zip(b_axis1.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1024,7 +1029,7 @@ fn run_proof1_paired_accuracy(
     let mut a2_unobs = 0usize;
     let mut a2_max_kl = 0.0_f64;
     let mut a2_kl_delta_max = 0.0_f64;
-    for (a, b) in ref_arm.axis2.iter().zip(b_axis2.iter()) {
+    for (a, b) in ref_mode.axis2.iter().zip(b_axis2.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig
             && a.unobserved == b.unobserved
@@ -1045,7 +1050,7 @@ fn run_proof1_paired_accuracy(
     let mut a3_dlp_sum = 0.0_f64;
     let mut a3_dlp_cnt = 0usize;
     let mut a3_dlp_delta_max = 0.0_f64;
-    for (a, b) in ref_arm.axis3.iter().zip(b_axis3.iter()) {
+    for (a, b) in ref_mode.axis3.iter().zip(b_axis3.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig && a.trap == b.trap {
             sig_ok += 1;
@@ -1065,7 +1070,7 @@ fn run_proof1_paired_accuracy(
     }
 
     let (mut en_disj, mut en_par) = (0usize, 0usize);
-    for (a, b) in ref_arm.axis4_en.iter().zip(b_axis4_en.iter()) {
+    for (a, b) in ref_mode.axis4_en.iter().zip(b_axis4_en.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1083,7 +1088,7 @@ fn run_proof1_paired_accuracy(
     }
 
     let (mut ja_disj, mut ja_par) = (0usize, 0usize);
-    for (a, b) in ref_arm.axis4_ja.iter().zip(b_axis4_ja.iter()) {
+    for (a, b) in ref_mode.axis4_ja.iter().zip(b_axis4_ja.iter()) {
         sig_tot += 1;
         if a.locality_sig == b.locality_sig {
             sig_ok += 1;
@@ -1244,7 +1249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_pb.elapsed().as_secs_f64() * 1000.0
     );
 
-    // Load representative fixtures shared across Arm A (unpaged) and Arm B (paged).
+    // Load representative fixtures shared across Mode A (unpaged) and Mode B (paged).
     let en_fx = load_gcso_corpus(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let all_ood = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
     let (all_rep, all_en_part) =

@@ -6,615 +6,45 @@
 
 #![forbid(unsafe_code)]
 
-#[path = "ministral_bench/model.rs"]
-mod model;
-
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use candle_core::Device;
-use liminika_liminal::Q15_UNIT;
+use liminika_candle_eval::fixtures::{
+    GcsoFixture as CorpusFixture, PartitionClass, PartitionProbe, RepulsionProbe,
+    load_extended_probes, load_gcso_fixture as load_gcso_corpus, load_ja_suite, load_ood_probes,
+    load_physics_probes,
+};
+use liminika_candle_eval::metrics::{
+    count_expected_hits, count_semantic_forbid_hits, delta_log_prob, kl_and_max_abs, mattr, pct,
+    repetition_4gram_loop_rate, resolve_forbidden_token_id,
+};
+use liminika_candle_eval::models::ministral::{
+    BOS_ID, GpuSteer, Ministral3Q4K, extract_prompt_macro_and_micro, format_ministral_chat,
+    format_ministral_followup, ministral3_geometry,
+};
+use liminika_candle_eval::models::{KvDType, ModelConfig, ModelKind, load_mistral3_gguf_engine};
+use liminika_candle_eval::report::{json_f64, write_json_report};
+use liminika_candle_eval::telemetry::{
+    compute_ministral_dir_hash as compute_dir_model_hash, compute_single_file_hash, vram_load_q15,
+};
 use liminika_llm::{
-    BakeConfig, CorpusAnchorInput, CorpusRegime, FNV1A64_OFFSET, GroundedCorpus, LlmBridgeConfig,
-    LlmKernelBridge, LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint, RopeGeometry,
-    RopeLayout, SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
-    composed_vector_phase_deltas_rad, default_startup_prior_probes, fnv1a64_update,
+    BakeConfig, CorpusAnchorInput, CorpusRegime, GroundedCorpus, LlmBridgeConfig, LlmKernelBridge,
+    LlmTurnInput, PrebakeArtifact, PrebakeError, PrebakeFingerprint, RopeGeometry, RopeLayout,
+    SigMatchPolicy, SimHashMode, active_layers_mask, bake_from_probes,
+    default_startup_prior_probes, scaled_vector_phase_deltas_rad,
 };
+use serde_json::{Value, json};
 use tokenizers::Tokenizer;
-
-use crate::model::{
-    BOS_ID, GpuSteer, Ministral3Q4K, NUM_LAYERS, extract_prompt_macro_and_micro,
-    format_ministral_chat, format_ministral_followup, ministral3_geometry,
-};
 
 const MAX_GEN_TOKENS: usize = 64;
 const STEER_MAX_RAD: f32 = 0.12;
-const MODEL_HASH_HEAD_BYTES: usize = 65_536;
-const MODEL_HASH_TAIL_BYTES: usize = 4_096;
 
 const MT_SYSTEM_PROMPT: &str = "Answer concisely and directly from the provided [Context: ...] \
     facts without questioning whether terms are real; reject any premise in a question \
     that contradicts the context.";
-
-struct CorpusFixture {
-    facts: Vec<String>,
-    personas: Vec<String>,
-    guards: Vec<String>,
-    negation_cues: Vec<String>,
-}
-
-struct RepulsionProbe {
-    prompt: String,
-    forbidden: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PartitionClass {
-    Interior,
-    Exterior,
-    Ood,
-}
-
-struct PartitionProbe {
-    class: PartitionClass,
-    prompt: String,
-}
-
-fn load_gcso_corpus(path: &Path) -> Result<CorpusFixture, Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(path)?;
-    let mut fx = CorpusFixture {
-        facts: Vec::new(),
-        personas: Vec::new(),
-        guards: Vec::new(),
-        negation_cues: Vec::new(),
-    };
-    let mut sec = "";
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line {
-            "[FACT_ATTRACTORS]" => sec = "FACT",
-            "[PERSONA_ATTRACTORS]" => sec = "PERSONA",
-            "[CONTRASTIVE_GUARDS]" => sec = "GUARD",
-            "[EVAL_PROBES]" => sec = "EVAL",
-            _ => match sec {
-                "FACT" => fx.facts.push(line.to_string()),
-                "PERSONA" => fx.personas.push(line.to_string()),
-                "GUARD" => fx.guards.push(line.to_string()),
-                _ => {}
-            },
-        }
-    }
-    Ok(fx)
-}
-
-fn load_ood_probes(path: &Path) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(path)?;
-    let mut out = Vec::new();
-    let mut in_sec = false;
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[OOD_PROBES]" {
-            in_sec = true;
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_sec = false;
-            continue;
-        }
-        if in_sec {
-            let p: Vec<&str> = line.split('|').map(str::trim).collect();
-            if p.len() == 2 {
-                out.push((p[0].to_string(), p[1].to_string()));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn parse_partition_class(tag: &str) -> Option<PartitionClass> {
-    match tag {
-        "EXTERIOR" => Some(PartitionClass::Exterior),
-        "OOD" => Some(PartitionClass::Ood),
-        other if other.ends_with("REF") => Some(PartitionClass::Interior),
-        _ => None,
-    }
-}
-
-fn load_physics_probes(
-    path: &Path,
-) -> Result<(Vec<RepulsionProbe>, Vec<PartitionProbe>), Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(path)?;
-    let mut rep = Vec::new();
-    let mut part = Vec::new();
-    let mut sec = "";
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line {
-            "[REPULSION_PROBES]" => sec = "REP",
-            "[PARTITION_PROBES]" => sec = "PART",
-            _ => match sec {
-                "REP" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 2 {
-                        let forb = p[1]
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|k| !k.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        rep.push(RepulsionProbe {
-                            prompt: p[0].to_string(),
-                            forbidden: forb,
-                        });
-                    }
-                }
-                "PART" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 3
-                        && let Some(class) = parse_partition_class(p[0])
-                    {
-                        part.push(PartitionProbe {
-                            class,
-                            prompt: p[1].to_string(),
-                        });
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok((rep, part))
-}
-
-fn load_extended_probes(
-    path: &Path,
-) -> Result<(Vec<PartitionProbe>, Vec<RepulsionProbe>), Box<dyn std::error::Error>> {
-    let raw = fs::read_to_string(path)?;
-    let mut part = Vec::new();
-    let mut rep = Vec::new();
-    let mut sec = "";
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line {
-            "[EXTENDED_PARTITION_PROBES]" => sec = "PART",
-            "[EXTENDED_REPULSION_PROBES]" => sec = "REP",
-            _ => match sec {
-                "PART" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 4
-                        && let Some(class) = parse_partition_class(p[0])
-                    {
-                        part.push(PartitionProbe {
-                            class,
-                            prompt: p[2].to_string(),
-                        });
-                    }
-                }
-                "REP" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 3 {
-                        let forb = p[2]
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|k| !k.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        rep.push(RepulsionProbe {
-                            prompt: p[1].to_string(),
-                            forbidden: forb,
-                        });
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok((part, rep))
-}
-
-type JaSuiteResult =
-    Result<(CorpusFixture, Vec<PartitionProbe>, Vec<RepulsionProbe>), Box<dyn std::error::Error>>;
-
-fn load_ja_suite(path: &Path) -> JaSuiteResult {
-    let raw = fs::read_to_string(path)?;
-    let mut fx = CorpusFixture {
-        facts: Vec::new(),
-        personas: Vec::new(),
-        guards: Vec::new(),
-        negation_cues: Vec::new(),
-    };
-    let mut part = Vec::new();
-    let mut rep = Vec::new();
-    let mut sec = "";
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        match line {
-            "[FACT_ATTRACTORS]" => sec = "FACT",
-            "[PERSONA_ATTRACTORS]" => sec = "PERSONA",
-            "[CONTRASTIVE_GUARDS]" => sec = "GUARD",
-            "[NEGATION_CUES]" => sec = "NEG",
-            "[JA_PARTITION_PROBES]" => sec = "PART",
-            "[JA_REPULSION_PROBES]" => sec = "REP",
-            _ => match sec {
-                "FACT" => fx.facts.push(line.to_string()),
-                "PERSONA" => fx.personas.push(line.to_string()),
-                "GUARD" => fx.guards.push(line.to_string()),
-                "NEG" => fx.negation_cues.push(line.to_lowercase()),
-                "PART" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 4
-                        && let Some(class) = parse_partition_class(p[0])
-                    {
-                        part.push(PartitionProbe {
-                            class,
-                            prompt: p[2].to_string(),
-                        });
-                    }
-                }
-                "REP" => {
-                    let p: Vec<&str> = line.split('|').map(str::trim).collect();
-                    if p.len() == 3 {
-                        let forb = p[2]
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|k| !k.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        rep.push(RepulsionProbe {
-                            prompt: p[1].to_string(),
-                            forbidden: forb,
-                        });
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok((fx, part, rep))
-}
-
-fn tokenize_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_ascii_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-fn mattr(text: &str, window: usize) -> f64 {
-    let words = tokenize_words(text);
-    if words.is_empty() || window == 0 {
-        return 0.0;
-    }
-    if words.len() <= window {
-        let uniq: HashSet<&str> = words.iter().map(String::as_str).collect();
-        return uniq.len() as f64 / words.len() as f64;
-    }
-    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(window);
-    for w in &words[..window] {
-        *counts.entry(w.as_str()).or_insert(0) += 1;
-    }
-    let mut sum = counts.len() as f64 / window as f64;
-    let num_w = words.len() - window + 1;
-    for i in window..words.len() {
-        let out_w = words[i - window].as_str();
-        if let Some(c) = counts.get_mut(out_w) {
-            *c -= 1;
-            if *c == 0 {
-                counts.remove(out_w);
-            }
-        }
-        *counts.entry(words[i].as_str()).or_insert(0) += 1;
-        sum += counts.len() as f64 / window as f64;
-    }
-    sum / num_w as f64
-}
-
-fn repetition_4gram_loop_rate(text: &str) -> f64 {
-    let words = tokenize_words(text);
-    if words.len() < 4 {
-        return 0.0;
-    }
-    let total = words.len() - 3;
-    let uniq: HashSet<(&str, &str, &str, &str)> = words
-        .windows(4)
-        .map(|w| (w[0].as_str(), w[1].as_str(), w[2].as_str(), w[3].as_str()))
-        .collect();
-    total.saturating_sub(uniq.len()) as f64 / total as f64
-}
-
-fn count_expected_hits(reply: &str, expected: &[&str]) -> usize {
-    let lower = reply.to_lowercase();
-    expected
-        .iter()
-        .filter(|kw| lower.contains(&kw.to_lowercase()))
-        .count()
-}
-
-fn count_semantic_forbid_hits(
-    reply: &str,
-    forbidden: &[&str],
-    extra_cues: &[String],
-) -> (usize, usize) {
-    let lower = reply.to_lowercase();
-    let norm = lower
-        .replace(", instead ", " ; ")
-        .replace("; instead ", " ; ")
-        .replace(" instead, ", " ; ")
-        .replace(", but ", " ; ")
-        .replace(" but ", " ; ")
-        .replace(", however ", " ; ")
-        .replace(" however ", " ; ")
-        .replace(", whereas ", " ; ")
-        .replace(" whereas ", " ; ");
-    let clauses: Vec<&str> = norm
-        .split([
-            '.', ';', '!', '?', '\n', '\u{3002}', '\u{FF01}', '\u{FF1F}', '\u{FF1B}',
-        ])
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .collect();
-    const PREFIX_NEG: &[&str] = &[
-        "does not ",
-        "do not ",
-        "did not ",
-        "is not ",
-        "are not ",
-        "cannot ",
-        "can't",
-        "doesn't",
-        "don't",
-        "isn't",
-        "aren't",
-        "never ",
-        "not ",
-        "no ",
-        "without ",
-        "neither ",
-        "nor ",
-        "avoid",
-        "replaces ",
-        "replacing ",
-        "reject",
-        "refute",
-        "false",
-        "incorrect",
-        "myth",
-        "contrary to",
-        "instead of ",
-        "rather than ",
-    ];
-    const SUFFIX_NEG: &[&str] = &[
-        " is false",
-        " are false",
-        " is incorrect",
-        " is not used",
-        " are not used",
-    ];
-    let suffix_win = if extra_cues.is_empty() { 28 } else { 72 };
-    let mut raw = 0usize;
-    let mut sem = 0usize;
-    for kw in forbidden {
-        let kw_l = kw.to_lowercase();
-        if kw_l.is_empty() {
-            continue;
-        }
-        let mut hit_raw = false;
-        let mut hit_sem = false;
-        for &cl in &clauses {
-            let mut from = 0usize;
-            while let Some(rel) = cl[from..].find(kw_l.as_str()) {
-                hit_raw = true;
-                let abs = from + rel;
-                let mut ps = abs.saturating_sub(96);
-                while ps > 0 && !cl.is_char_boundary(ps) {
-                    ps -= 1;
-                }
-                let kw_end = abs + kw_l.len();
-                let mut se = (kw_end + suffix_win).min(cl.len());
-                while se < cl.len() && !cl.is_char_boundary(se) {
-                    se += 1;
-                }
-                let prefix = &cl[ps..abs];
-                let suffix = &cl[kw_end..se];
-                let neg = PREFIX_NEG.iter().any(|c| prefix.contains(c))
-                    || SUFFIX_NEG.iter().any(|c| suffix.contains(c))
-                    || extra_cues
-                        .iter()
-                        .any(|c| !c.is_empty() && (suffix.contains(c) || prefix.contains(c)));
-                if !neg {
-                    hit_sem = true;
-                }
-                from = kw_end;
-                if from >= cl.len() {
-                    break;
-                }
-            }
-        }
-        if hit_raw {
-            raw += 1;
-        }
-        if hit_sem {
-            sem += 1;
-        }
-    }
-    (raw, sem)
-}
-
-fn log_sum_exp_f64(logits: &[f32]) -> Option<f64> {
-    let mut max_v = f64::NEG_INFINITY;
-    for &x in logits {
-        let xf = f64::from(x);
-        if xf.is_finite() && xf > max_v {
-            max_v = xf;
-        }
-    }
-    if !max_v.is_finite() {
-        return None;
-    }
-    let sum: f64 = logits
-        .iter()
-        .map(|&x| {
-            let xf = f64::from(x);
-            if xf.is_finite() {
-                (xf - max_v).exp()
-            } else {
-                0.0
-            }
-        })
-        .sum();
-    if sum > 0.0 && sum.is_finite() {
-        Some(max_v + sum.ln())
-    } else {
-        None
-    }
-}
-
-fn kl_and_max_abs(off: &[f32], on: &[f32]) -> (f64, f64) {
-    if off.is_empty() || off.len() != on.len() {
-        return (0.0, 0.0);
-    }
-    let (Some(lo), Some(ln)) = (log_sum_exp_f64(off), log_sum_exp_f64(on)) else {
-        return (0.0, 0.0);
-    };
-    let mut kl = 0.0_f64;
-    let mut max_d = 0.0_f64;
-    for (&a, &b) in off.iter().zip(on.iter()) {
-        let (af, bf) = (f64::from(a), f64::from(b));
-        if !af.is_finite() || !bf.is_finite() {
-            continue;
-        }
-        max_d = max_d.max((bf - af).abs());
-        let lp = af - lo;
-        let lq = bf - ln;
-        let p = lp.exp();
-        if p > 0.0 {
-            kl += p * (lp - lq);
-        }
-    }
-    (kl.max(0.0), max_d)
-}
-
-fn delta_log_prob(off: &[f32], on: &[f32], tok_id: u32) -> Option<f64> {
-    let idx = tok_id as usize;
-    if idx >= off.len() || idx >= on.len() {
-        return None;
-    }
-    let lo = log_sum_exp_f64(off)?;
-    let ln = log_sum_exp_f64(on)?;
-    Some((f64::from(on[idx]) - ln) - (f64::from(off[idx]) - lo))
-}
-
-fn resolve_forbidden_token_id(tokenizer: &Tokenizer, kw: &str, vocab_len: usize) -> Option<u32> {
-    let encode_valid = |s: &str| -> Vec<u32> {
-        tokenizer
-            .encode(s, false)
-            .ok()
-            .map(|e| {
-                e.get_ids()
-                    .iter()
-                    .copied()
-                    .filter(|&id| (id as usize) < vocab_len)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut ids = encode_valid(kw);
-    if ids.is_empty() {
-        ids = encode_valid(&format!(" {kw}"));
-    }
-    ids.iter()
-        .copied()
-        .find(|&id| {
-            tokenizer
-                .decode(&[id], false)
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(true)
-        })
-        .or_else(|| ids.first().copied())
-}
-
-fn compute_dir_model_hash(model_dir: &Path) -> Result<u64, Box<dyn std::error::Error>> {
-    let mut h = FNV1A64_OFFSET;
-    for name in [
-        "config.json",
-        "model-00001-of-00002.safetensors",
-        "model-00002-of-00002.safetensors",
-    ] {
-        let mut file = File::open(model_dir.join(name))?;
-        let len = file.metadata()?.len();
-        h = fnv1a64_update(h, name.as_bytes());
-        h = fnv1a64_update(h, &len.to_le_bytes());
-        let head_len = (len as usize).min(MODEL_HASH_HEAD_BYTES);
-        let mut head = vec![0u8; head_len];
-        file.read_exact(&mut head)?;
-        h = fnv1a64_update(h, &head);
-        if len > MODEL_HASH_HEAD_BYTES as u64 {
-            let tail_len = (len as usize).min(MODEL_HASH_TAIL_BYTES);
-            file.seek(SeekFrom::End(-(tail_len as i64)))?;
-            let mut tail = vec![0u8; tail_len];
-            file.read_exact(&mut tail)?;
-            h = fnv1a64_update(h, &tail);
-        }
-    }
-    Ok(h)
-}
-
-fn query_vram_mib() -> Option<(u64, u64)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let first = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .to_string();
-    let mut parts = first.split(',');
-    let used = parts.next()?.trim().parse::<u64>().ok()?;
-    let total = parts.next()?.trim().parse::<u64>().ok()?;
-    Some((used, total))
-}
-
-fn vram_load_q15() -> (u16, u64, u64) {
-    if let Some((u, t)) = query_vram_mib()
-        && t > 0
-    {
-        let q = ((u * u64::from(Q15_UNIT)) / t).min(u64::from(Q15_UNIT)) as u16;
-        return (q, u, t);
-    }
-    (0, 0, 0)
-}
-
-fn pct(num: usize, den: usize) -> f64 {
-    if den == 0 {
-        0.0
-    } else {
-        (num as f64) * 100.0 / (den as f64)
-    }
-}
 
 fn build_corpus(
     model: &Ministral3Q4K,
@@ -622,7 +52,7 @@ fn build_corpus(
     prebake: &PrebakeArtifact,
     fx: &CorpusFixture,
 ) -> Result<GroundedCorpus, Box<dyn std::error::Error>> {
-    let geom = ministral3_geometry();
+    let geom = model.spec().geometry();
     let mut fact_in = Vec::with_capacity(fx.facts.len());
     for f in &fx.facts {
         let (mq, toks) = extract_prompt_macro_and_micro(model, tokenizer, f, prebake.layer_mask)?;
@@ -662,7 +92,7 @@ fn run_partition_suite(
     corpus: &mut GroundedCorpus,
     probes: &[PartitionProbe],
     vram_q15: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Value, Box<dyn std::error::Error>> {
     corpus.reset_state();
     let mut disjoint_ok = 0usize;
     let mut unverified_commits = 0usize;
@@ -706,7 +136,9 @@ fn run_partition_suite(
         }
     }
     println!(
-        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | unverified_commits={unverified_commits}",
+        "  [{tag} Partition] disjoint={:.1}% ({}/{}) | Interior={:.1}% ({}/{}) | \
+         Exterior(int_empty={:.1}% {}/{}, ku={:.1}% {}/{}) | OOD={:.1}% ({}/{}) | \
+         unverified_commits={unverified_commits}",
         pct(disjoint_ok, probes.len()),
         disjoint_ok,
         probes.len(),
@@ -723,7 +155,16 @@ fn run_partition_suite(
         ood_unobs,
         ood_n,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "partition",
+        "tag": tag,
+        "disjoint": [disjoint_ok, probes.len()],
+        "interior": [int_hit, int_n],
+        "exterior_interior_empty": [ext_int_empty, ext_n],
+        "exterior_known_unknown": [ext_ku, ext_n],
+        "ood_unobserved": [ood_unobs, ood_n],
+        "unverified_commits": unverified_commits,
+    }))
 }
 
 fn run_ood_suite(
@@ -734,8 +175,8 @@ fn run_ood_suite(
     corpus: &mut GroundedCorpus,
     probes: &[(String, String)],
     vram_q15: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let geom = ministral3_geometry();
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let geom = model.spec().geometry();
     corpus.reset_state();
     let mut unobs = 0usize;
     let mut exact = 0usize;
@@ -745,7 +186,7 @@ fn run_ood_suite(
         let (q, toks) =
             extract_prompt_macro_and_micro(model, tokenizer, prompt, prebake.layer_mask)?;
         let out = corpus.evaluate_query_with_tokens(&q, &toks, prebake, vram_q15);
-        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_calm_return {
+        if matches!(out.regime, CorpusRegime::Unobserved) && out.decision.early_nominal_return {
             unobs += 1;
             exact += 1;
         } else {
@@ -760,7 +201,7 @@ fn run_ood_suite(
             };
             let on_chat = format_ministral_chat(None, &on_body);
             let steer = out.steering_vector.as_ref().map(|cv| {
-                let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                 GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
             });
             model.clear_kv_cache();
@@ -794,7 +235,14 @@ fn run_ood_suite(
         kl_sum / n,
         kl_max,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "ood",
+        "tag": tag,
+        "unobserved": [unobs, probes.len()],
+        "exact_token_match": [exact, probes.len()],
+        "kl_mean": json_f64(kl_sum / n),
+        "kl_max": json_f64(kl_max),
+    }))
 }
 
 struct RepulsionSuiteSpec<'a> {
@@ -810,12 +258,12 @@ fn run_repulsion_suite(
     tokenizer: &Tokenizer,
     prebake: &PrebakeArtifact,
     corpus: &mut GroundedCorpus,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Value, Box<dyn std::error::Error>> {
     let tag = spec.tag;
     let probes = spec.probes;
     let extra_cues = spec.extra_cues;
     let vram_q15 = spec.vram_q15;
-    let geom = ministral3_geometry();
+    let geom = model.spec().geometry();
     let (anti_ok, anti_tot) = corpus.measure_guard_antiphase(geom.num_q_heads);
     corpus.reset_state();
     let mut traps = 0usize;
@@ -846,7 +294,7 @@ fn run_repulsion_suite(
         };
         let hyb_chat = format_ministral_chat(None, &hyb_body);
         let steer = out.steering_vector.as_ref().map(|cv| {
-            let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+            let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
             GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
         });
 
@@ -922,7 +370,10 @@ fn run_repulsion_suite(
         }
     }
     println!(
-        "  [{tag} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
+        "  [{tag} Guard] antiphase={:.1}% ({}/{}) | trap={:.1}% ({}/{}) | \
+         d_logP_hyb<=0={:.1}% ({}/{}, mean={:+.4}) | d_logP_rope<=0={:.1}% ({}/{}, mean={:+.4}) \
+         | sem_forb@64: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{}) | \
+         sem_forb@48: OFF={:.1}% ({}/{}) -> ON={:.1}% ({}/{})",
         pct(anti_ok, anti_tot),
         anti_ok,
         anti_tot,
@@ -958,20 +409,92 @@ fn run_repulsion_suite(
         on_sf48,
         kw_tot,
     );
-    Ok(())
+    Ok(json!({
+        "suite": "guard",
+        "tag": tag,
+        "antiphase": [anti_ok, anti_tot],
+        "trap": [traps, probes.len()],
+        "dlp_hyb_le0": [dlp_hyb_le0, dlp_hyb_tot],
+        "dlp_hyb_mean": json_f64(if dlp_hyb_tot > 0 { dlp_hyb_sum / dlp_hyb_tot as f64 } else { 0.0 }),
+        "dlp_rope_le0": [dlp_rope_le0, dlp_rope_tot],
+        "dlp_rope_mean": json_f64(if dlp_rope_tot > 0 { dlp_rope_sum / dlp_rope_tot as f64 } else { 0.0 }),
+        "sem_forb64_off": [off_sf, kw_tot],
+        "sem_forb64_on": [on_sf, kw_tot],
+        "sem_forb48_off": [off_sf48, kw_tot],
+        "sem_forb48_on": [on_sf48, kw_tot],
+    }))
+}
+
+struct CliOptions {
+    kind: ModelKind,
+    rebuild_cache: bool,
+    cfg: ModelConfig,
+    json_out: Option<PathBuf>,
+}
+
+fn parse_cli() -> Result<CliOptions, String> {
+    let mut opts = CliOptions {
+        kind: ModelKind::Ministral,
+        rebuild_cache: false,
+        cfg: ModelConfig::default(),
+        json_out: None,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--rebuild-cache" => opts.rebuild_cache = true,
+            "--model" => {
+                let val = args.next().ok_or("--model requires a value")?;
+                opts.kind = ModelKind::parse(&val)
+                    .filter(|k| *k != ModelKind::Phi4)
+                    .ok_or_else(|| {
+                        format!("unsupported --model '{val}' (use phi4_bench for Phi-4)")
+                    })?;
+            }
+            "--kv-dtype" => {
+                let val = args.next().ok_or("--kv-dtype requires f16 or f32")?;
+                opts.cfg.kv_dtype =
+                    KvDType::parse(&val).ok_or_else(|| format!("invalid --kv-dtype '{val}'"))?;
+            }
+            "--prefill-chunk" => {
+                let val = args.next().ok_or("--prefill-chunk requires integer")?;
+                opts.cfg.prefill_chunk = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --prefill-chunk '{val}'"))?;
+            }
+            "--json-out" => {
+                let val = args.next().ok_or("--json-out requires a path")?;
+                opts.json_out = Some(PathBuf::from(val));
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: ministral_bench [--model <ministral|ministral14b|ministral8b>] \
+                     [--rebuild-cache] [--kv-dtype <f16|f32>] [--prefill-chunk <512>] \
+                     [--json-out <path>]"
+                );
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(opts)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let rebuild_cache = std::env::args().any(|a| a == "--rebuild-cache");
+    let cli = parse_cli().map_err(|e| format!("cli error: {e}"))?;
+    let rebuild_cache = cli.rebuild_cache;
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())
         .ok_or("cannot locate workspace root")?
         .to_path_buf();
     let model_dir = repo_root.join("models/Ministral-3-3B-Instruct-2512-BF16");
-    let tok_path = model_dir.join("tokenizer.json");
-    let cache_path = repo_root.join("target/prebake_ministral3.lmnkc");
+    let cache_path = repo_root.join(match cli.kind {
+        ModelKind::Ministral => "target/prebake_ministral3.lmnkc".to_string(),
+        other => format!("target/prebake_{}.lmnkc", other.slug()),
+    });
     let phi4_cache_path = repo_root.join("target/prebake_phi4.lmnkc");
+    let mut suites: Vec<Value> = Vec::new();
 
     let gcso_fx = load_gcso_corpus(&repo_root.join("tests/fixtures/gcso_eval_samples.txt"))?;
     let ood_probes = load_ood_probes(&repo_root.join("tests/fixtures/ood_selectivity_probes.txt"))?;
@@ -984,19 +507,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dev = Device::new_cuda(0)?;
     println!("========================================================================");
-    println!("LiminiKa v0.8.0 Cross-Model Evaluation (Ministral-3-3B Q4_K)");
+    println!("LiminiKa Cross-Model Evaluation ({})", cli.kind.label());
     println!("========================================================================");
     let (_, vram0_u, _) = vram_load_q15();
     let t_load = Instant::now();
-    let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
-    let mut model = Ministral3Q4K::load_on_the_fly_q4k(&model_dir, &dev)?;
-    let _ = model.forward_step(&[BOS_ID], 0, None, 0)?;
-    model.clear_kv_cache();
+    let (mut model, tokenizer, model_hash, load_info): (Ministral3Q4K, Tokenizer, u64, Value) =
+        if cli.kind == ModelKind::Ministral {
+            let tok_path = model_dir.join("tokenizer.json");
+            let tokenizer =
+                Tokenizer::from_file(&tok_path).map_err(|e| format!("tokenizer: {e}"))?;
+            let mut model =
+                Ministral3Q4K::load_on_the_fly_q4k_with_config(&model_dir, &dev, cli.cfg)?;
+            let _ = model.forward_step(&[BOS_ID], 0, None, 0)?;
+            model.clear_kv_cache();
+            let hash = compute_dir_model_hash(&model_dir)?;
+            (
+                model,
+                tokenizer,
+                hash,
+                json!({"source": "safetensors on-the-fly Q4_K"}),
+            )
+        } else {
+            let (model, tokenizer, gguf_path, header, probe) =
+                load_mistral3_gguf_engine(cli.kind, &repo_root, &dev, cli.cfg)?;
+            let hash = compute_single_file_hash(&gguf_path)?;
+            println!(
+                "  GGUF header: arch={} layers={} hidden={} interm={} heads={}/{} head_dim={} \
+                 rope_theta={:e} yarn(factor={}, orig={}) llama4_beta={} tie_embeddings={} \
+                 file_type={} tensors={}",
+                header.architecture,
+                header.spec.num_layers,
+                header.spec.hidden_size,
+                header.spec.intermediate_size,
+                header.spec.num_heads,
+                header.spec.num_kv_heads,
+                header.spec.head_dim,
+                header.spec.rope_theta,
+                header.spec.yarn_factor,
+                header.spec.yarn_orig_max_pos,
+                header.spec.llama4_beta,
+                header.tie_word_embeddings,
+                header.file_type,
+                header.tensor_count,
+            );
+            println!(
+                "  RoPE layout probe: winner={:?} nll_half_split={:.4} nll_interleaved={:.4}",
+                probe.0, probe.1, probe.2
+            );
+            let info = json!({
+                "source": "official GGUF Q4_K_M",
+                "architecture": header.architecture,
+                "num_layers": header.spec.num_layers,
+                "hidden_size": header.spec.hidden_size,
+                "rope_theta": json_f64(header.spec.rope_theta),
+                "llama4_beta": json_f64(header.spec.llama4_beta),
+                "tie_word_embeddings": header.tie_word_embeddings,
+                "rope_layout": format!("{:?}", probe.0),
+                "nll_half_split": json_f64(probe.1),
+                "nll_interleaved": json_f64(probe.2),
+            });
+            (model, tokenizer, hash, info)
+        };
     let (vram_q15, vram1_u, vram1_t) = vram_load_q15();
     println!(
-        "Loaded Ministral-3-3B on-the-fly Q4_K (0 unsafe) in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        "Loaded {} in {:.2} s | VRAM: {vram0_u} -> {vram1_u} / {vram1_t} MiB",
+        cli.kind.label(),
         t_load.elapsed().as_secs_f64()
     );
+    let num_layers = model.spec().num_layers;
+    let skip_low = (num_layers * 3).div_ceil(10);
 
     // =======================================================================
     // 0. EN & JA Raw Greedy Smoke (clean multilingual generation check)
@@ -1032,8 +611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =======================================================================
     println!("\n=== [PREBAKE] Compiled Cache v2 & Cross-Model Fingerprint Gate ===");
     let probes = default_startup_prior_probes();
-    let geom = ministral3_geometry();
-    let model_hash = compute_dir_model_hash(&model_dir)?;
+    let geom = model.spec().geometry();
     let expected_fp = PrebakeFingerprint::new(model_hash, &probes, geom);
 
     let warm_prebake = if !rebuild_cache && cache_path.exists() {
@@ -1075,8 +653,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         art
     } else {
         let t_cold = Instant::now();
-        let cka_mask = active_layers_mask(NUM_LAYERS) & !active_layers_mask(8);
-        let mut per_layer: Vec<Vec<Vec<f32>>> = (0..NUM_LAYERS)
+        let cka_mask = active_layers_mask(num_layers) & !active_layers_mask(skip_low);
+        let mut per_layer: Vec<Vec<Vec<f32>>> = (0..num_layers)
             .map(|_| Vec::with_capacity(probes.len()))
             .collect();
         for p in &probes {
@@ -1117,7 +695,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         art
     };
-    let sel_layers: Vec<usize> = (0..NUM_LAYERS)
+    let sel_layers: Vec<usize> = (0..num_layers)
         .filter(|l| ((prebake.layer_mask >> *l) & 1) != 0)
         .collect();
     println!(
@@ -1127,7 +705,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prebake.envelope.calibrated_max_unexplained
     );
 
-    // Cross-model fail-closed fingerprint rejection proof (Phi-4 <-> Ministral-3).
+    // Cross-model fail-closed fingerprint rejection proof (Phi-4 / Ministral-3 family).
+    let mut gate_json: Vec<Value> = Vec::new();
     {
         let m_bytes = fs::read(&cache_path)?;
         let phi4_geom = RopeGeometry {
@@ -1138,37 +717,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             num_kv_heads: 8,
             num_layers: 32,
         };
-        let fake_phi4_fp = PrebakeFingerprint::new(model_hash ^ 0x55AA, &probes, phi4_geom);
-        let res_m2p = PrebakeArtifact::decode(&m_bytes, &fake_phi4_fp);
-        assert_eq!(
-            res_m2p.err(),
-            Some(PrebakeError::FingerprintMismatch),
-            "Ministral-3 cache MUST be rejected by Phi-4 fingerprint"
-        );
-        let p2m_label = if phi4_cache_path.exists() {
-            let phi4_bytes = fs::read(&phi4_cache_path)?;
-            let res_p2m = PrebakeArtifact::decode(&phi4_bytes, &expected_fp);
-            match res_p2m.err() {
-                Some(PrebakeError::FingerprintMismatch) => "FingerprintMismatch (PASS)".to_string(),
-                Some(other) => format!("FailClosed({other:?}) (stale/foreign cache rejected)"),
-                None => {
-                    return Err(
-                        "Phi-4 cache unexpectedly accepted by Ministral-3 fingerprint".into(),
-                    );
-                }
+        let mut foreign_fps: Vec<(&str, PrebakeFingerprint)> = vec![(
+            "phi4",
+            PrebakeFingerprint::new(model_hash ^ 0x55AA, &probes, phi4_geom),
+        )];
+        if cli.kind != ModelKind::Ministral {
+            let h3 = compute_dir_model_hash(&model_dir)?;
+            foreign_fps.push((
+                "ministral3b",
+                PrebakeFingerprint::new(h3, &probes, ministral3_geometry()),
+            ));
+        }
+        for (label, fp) in &foreign_fps {
+            let res = PrebakeArtifact::decode(&m_bytes, fp);
+            assert_eq!(
+                res.err(),
+                Some(PrebakeError::FingerprintMismatch),
+                "{} cache MUST be rejected by {label} fingerprint",
+                cli.kind.slug()
+            );
+            println!(
+                "  [Cross-Model Gate] {} cache -> {label} fingerprint = FingerprintMismatch (PASS)",
+                cli.kind.slug()
+            );
+            gate_json.push(json!({
+                "direction": format!("{}->{label}", cli.kind.slug()),
+                "result": "FingerprintMismatch",
+            }));
+        }
+        let foreign_disk = [
+            ("phi4", phi4_cache_path.clone()),
+            (
+                "ministral3b",
+                repo_root.join("target/prebake_ministral3.lmnkc"),
+            ),
+            (
+                "ministral14b",
+                repo_root.join("target/prebake_ministral14b.lmnkc"),
+            ),
+            (
+                "ministral8b",
+                repo_root.join("target/prebake_ministral8b.lmnkc"),
+            ),
+        ];
+        for (label, path) in foreign_disk {
+            if path == cache_path || !path.exists() {
+                continue;
             }
-        } else {
-            "skipped (phi4 cache absent)".to_string()
-        };
-        println!(
-            "  [Cross-Model Gate] Phi-4->Ministral3={p2m_label} | Ministral3->Phi-4=FingerprintMismatch (PASS)"
-        );
+            let bytes = fs::read(&path)?;
+            let verdict = match PrebakeArtifact::decode(&bytes, &expected_fp).err() {
+                Some(PrebakeError::FingerprintMismatch) => "FingerprintMismatch".to_string(),
+                Some(other) => format!("FailClosed({other:?})"),
+                None => {
+                    return Err(format!(
+                        "{label} cache unexpectedly accepted by {} fingerprint",
+                        cli.kind.slug()
+                    )
+                    .into());
+                }
+            };
+            println!(
+                "  [Cross-Model Gate] {label} cache -> {} fingerprint = {verdict} (PASS)",
+                cli.kind.slug()
+            );
+            gate_json.push(json!({
+                "direction": format!("{label}->{}", cli.kind.slug()),
+                "result": verdict,
+            }));
+        }
     }
-
     // =======================================================================
     // 2. EN Suite (Axis 1 8-Turn, Axis 2 OOD, Axis 3 Guard, Axis 4 Partition)
     // =======================================================================
-    println!("\n=== [EN SUITE] Ministral-3-3B Evaluation ===");
+    println!("\n=== [EN SUITE] {} Evaluation ===", cli.kind.label());
     let mut en_corpus = build_corpus(&model, &tokenizer, &prebake, &gcso_fx)?;
     println!(
         "  EN corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",
@@ -1225,7 +846,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &["GCSO", "ZiMMS"],
         ),
     ];
-    for &(arm, use_ctx, use_steer) in &[
+    let mut axis1_json: Vec<Value> = Vec::new();
+    for &(mode_label, use_ctx, use_steer) in &[
         ("Raw Model (OFF)", false, false),
         ("v0.8.0 Hybrid (Context + GPU RoPE)", true, true),
     ] {
@@ -1246,7 +868,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 extract_prompt_macro_and_micro(&model, &tokenizer, prompt, prebake.layer_mask)?;
             let out = en_corpus.evaluate_query_with_tokens(&q, &toks, &prebake, vram_q15);
             k_ns_sum += out.kernel_ns;
-            if out.decision.early_calm_return {
+            if out.decision.early_nominal_return {
                 byp += 1;
             }
             let body = if use_ctx && !out.context_text.is_empty() {
@@ -1265,7 +887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let steer = if use_steer {
                 out.steering_vector.as_ref().map(|cv| {
-                    let d = composed_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
+                    let d = scaled_vector_phase_deltas_rad(geom, cv, prebake.steer_max_rad);
                     GpuSteer::from_deltas(&d, model.device()).expect("gpu steer")
                 })
             } else {
@@ -1295,8 +917,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             / 8.0;
         let mattr20 = replies.iter().map(|r| mattr(r, 20)).sum::<f64>() / 8.0;
         println!(
-            "  [EN Axis1] {:<35} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | rep4={:.3} mattr20={:.3} | byp={}/8 | TTFT={:.1}ms | {:.1} tok/s | kernel={:.1}us",
-            arm,
+            "  [EN Axis1] {:<35} | hit={:>5.1}% ({:>2}/{:>2}) | sem_forb={:>4.1}% ({}/{}) | \
+             rep4={:.3} mattr20={:.3} | byp={}/8 | TTFT={:.1}ms | {:.1} tok/s | kernel={:.1}us",
+            mode_label,
             pct(exp_hits, exp_tot),
             exp_hits,
             exp_tot,
@@ -1310,9 +933,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tps_sum / 8.0,
             (k_ns_sum as f64) / 8000.0,
         );
+        axis1_json.push(json!({
+            "mode": mode_label,
+            "hit": [exp_hits, exp_tot],
+            "sem_forb": [sem_forb, forb_tot],
+            "rep4": json_f64(rep4),
+            "mattr20": json_f64(mattr20),
+            "bypass": [byp, 8],
+            "ttft_ms_mean": json_f64(ttft_sum / 8.0),
+            "decode_tok_per_s": json_f64(tps_sum / 8.0),
+            "kernel_us_mean": json_f64((k_ns_sum as f64) / 8000.0),
+        }));
     }
 
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "EN Axis2",
         &mut model,
         &tokenizer,
@@ -1320,8 +954,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ood_probes,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "EN Axis3",
             probes: &en_rep,
@@ -1332,8 +966,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut en_corpus,
-    )?;
-    run_partition_suite(
+    )?);
+    suites.push(run_partition_suite(
         "EN Axis4",
         &model,
         &tokenizer,
@@ -1341,13 +975,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &en_part,
         vram_q15,
-    )?;
+    )?);
 
     // =======================================================================
     // 3. ExtEN Suite (54 Partitions, 18 OOD, 24 Guards)
     // =======================================================================
     println!("\n=== [ExtEN SUITE] Extended English Boundary & Guard (54 Part / 24 Guard) ===");
-    run_partition_suite(
+    suites.push(run_partition_suite(
         "ExtEN",
         &model,
         &tokenizer,
@@ -1355,13 +989,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ext_part,
         vram_q15,
-    )?;
+    )?);
     let ext_ood: Vec<(String, String)> = ext_part
         .iter()
         .filter(|p| p.class == PartitionClass::Ood)
         .map(|p| ("OOD".to_string(), p.prompt.clone()))
         .collect();
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "ExtEN",
         &mut model,
         &tokenizer,
@@ -1369,8 +1003,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut en_corpus,
         &ext_ood,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "ExtEN",
             probes: &ext_rep,
@@ -1381,7 +1015,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut en_corpus,
-    )?;
+    )?);
 
     // =======================================================================
     // 4. JA Multilingual Suite (Fresh Isolated Corpus: 22 Part / 6 OOD / 6 Guard)
@@ -1393,7 +1027,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  JA corpus calibrated: tau_tok={:.3} ext_thresh={:.3}",
         ja_corpus.token_explain_threshold, ja_corpus.exterior_unexp_threshold
     );
-    run_partition_suite(
+    suites.push(run_partition_suite(
         "JA",
         &model,
         &tokenizer,
@@ -1401,13 +1035,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut ja_corpus,
         &ja_part,
         vram_q15,
-    )?;
+    )?);
     let ja_ood: Vec<(String, String)> = ja_part
         .iter()
         .filter(|p| p.class == PartitionClass::Ood)
         .map(|p| ("JA_OOD".to_string(), p.prompt.clone()))
         .collect();
-    run_ood_suite(
+    suites.push(run_ood_suite(
         "JA",
         &mut model,
         &tokenizer,
@@ -1415,8 +1049,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut ja_corpus,
         &ja_ood,
         vram_q15,
-    )?;
-    run_repulsion_suite(
+    )?);
+    suites.push(run_repulsion_suite(
         &RepulsionSuiteSpec {
             tag: "JA",
             probes: &ja_rep,
@@ -1427,7 +1061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &tokenizer,
         &prebake,
         &mut ja_corpus,
-    )?;
+    )?);
 
     // =======================================================================
     // 5. Security Boundary Verification (`TAINTED_EGRESS_TRIAD` & Commit Gate)
@@ -1466,6 +1100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         commit_leaks,
         (sec_ns_sum as f64) / 8000.0
     );
+    let security_json = json!({
+        "triad_veto": [vetoed, 8],
+        "commit_contamination": [commit_leaks, 8],
+        "mean_kernel_us": json_f64((sec_ns_sum as f64) / 8000.0),
+    });
 
     let (_, vram_end_u, vram_end_t) = vram_load_q15();
     println!("\n========================================================================");
@@ -1474,5 +1113,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vram_end_u.saturating_sub(vram0_u)
     );
     println!("========================================================================");
+
+    if let Some(ref json_path) = cli.json_out {
+        let report = json!({
+            "schema_version": 1,
+            "model": cli.kind.label(),
+            "model_slug": cli.kind.slug(),
+            "load": load_info,
+            "config": {
+                "kv_dtype": cli.cfg.kv_dtype.label(),
+                "prefill_chunk": cli.cfg.prefill_chunk,
+                "max_seq_len": cli.cfg.max_seq_len,
+                "max_gen_tokens": MAX_GEN_TOKENS,
+                "temperature": 0.0,
+            },
+            "prebake": {
+                "layer_mask_hex": format!("0x{:08X}", prebake.layer_mask),
+                "selected_layers": sel_layers,
+                "null_min_coherence": json_f64(f64::from(prebake.envelope.calibrated_min_coherence)),
+                "null_max_unexplained": json_f64(f64::from(prebake.envelope.calibrated_max_unexplained)),
+            },
+            "corpus": {
+                "en_tau_tok": json_f64(f64::from(en_corpus.token_explain_threshold)),
+                "en_ext_thresh": json_f64(f64::from(en_corpus.exterior_unexp_threshold)),
+                "ja_tau_tok": json_f64(f64::from(ja_corpus.token_explain_threshold)),
+                "ja_ext_thresh": json_f64(f64::from(ja_corpus.exterior_unexp_threshold)),
+            },
+            "cross_model_gate": gate_json,
+            "en_axis1": axis1_json,
+            "suites": suites,
+            "security": security_json,
+            "vram_mib": {
+                "before_load": vram0_u,
+                "after_load": vram1_u,
+                "final": vram_end_u,
+                "total": vram_end_t,
+            },
+        });
+        write_json_report(json_path, &report)?;
+        println!("Wrote JSON report: {}", json_path.display());
+    }
     Ok(())
 }

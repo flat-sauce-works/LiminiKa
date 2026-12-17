@@ -15,12 +15,12 @@
 
 use core::mem::size_of;
 
-use liminika_liminal::{Q7_SHIFT, Q7_UNIT, Q15_UNIT};
+use liminika_liminal::{Q7_UNIT, Q15_UNIT};
 
 use crate::invariants::{
-    BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_FLAG_WALL, BOUND_KNOWN_FLAGS, BUDGET_FLAG_EXHAUSTED,
-    EMA_SHIFT_MAX, MAX_ENSEMBLE_K, POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND,
-    POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT, RESOURCE_BOUND_RESERVED_LEN,
+    BOUND_FLAG_CEILING, BOUND_FLAG_FAULT, BOUND_FLAG_FLOOR, BOUND_KNOWN_FLAGS, EMA_SHIFT_MAX,
+    POD_SIZE_PHYSICAL_BOUND_SPEC, POD_SIZE_RESOURCE_BOUND, POD_SIZE_STEP_BUDGET, Q15_TO_Q7_SHIFT,
+    RESOURCE_BOUND_RESERVED_LEN, STEP_BUDGET_RESERVED_LEN,
 };
 
 // ===================================================================
@@ -88,17 +88,15 @@ impl PhysicalBoundSpec {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceBound {
-    /// Integer EMA baseline of observed load in Q0.15 (`0..=32768`).
+    /// Integer EMA baseline of observed load in Q0.15 (`0..=32768`, offset `0`).
     pub baseline_q15: u16,
-    /// Current physical headroom in Q0.7 (`0..=128`; `128` = full capacity, `0` = exhausted).
+    /// Current physical headroom in Q0.7 (`0..=128`; `128` = full capacity, `0` = exhausted, offset `2`).
     pub headroom_q7: u8,
-    /// Current scarcity/deficit magnitude in Q0.7 (`0..=128`).
+    /// Current scarcity/deficit magnitude in Q0.7 (`0..=128`, offset `3`).
     pub deficit_q7: u8,
-    /// Consecutive turns breaching the upper ceiling (`0..=255`).
-    pub breach_streak: u8,
-    /// Bitwise OR of `BOUND_FLAG_*` status bits.
+    /// Bitwise OR of `BOUND_FLAG_*` status bits (offset `4`).
     pub status_flags: u8,
-    /// Explicit zero-initialized reserved bytes.
+    /// Explicit zero-initialized reserved bytes (must be zero, offset `5..8`).
     pub reserved: [u8; RESOURCE_BOUND_RESERVED_LEN],
 }
 
@@ -123,7 +121,6 @@ impl ResourceBound {
             baseline_q15: clamped,
             headroom_q7: Q7_UNIT,
             deficit_q7: 0,
-            breach_streak: 0,
             status_flags: 0,
             reserved: [0; RESOURCE_BOUND_RESERVED_LEN],
         }
@@ -136,12 +133,12 @@ impl ResourceBound {
     #[must_use]
     pub const fn is_valid(self) -> bool {
         let fault_ok = (self.status_flags & BOUND_FLAG_FAULT) == 0 || self.headroom_q7 == 0;
+        let [r0, r1, r2] = self.reserved;
         (self.baseline_q15 <= Q15_UNIT)
             & (self.headroom_q7 <= Q7_UNIT)
             & (self.deficit_q7 <= Q7_UNIT)
             & ((self.status_flags & !BOUND_KNOWN_FLAGS) == 0)
-            & (self.reserved[0] == 0)
-            & (self.reserved[1] == 0)
+            & ((r0 | r1 | r2) == 0)
             & fault_ok
     }
 
@@ -155,7 +152,7 @@ impl ResourceBound {
             self.status_flags |= BOUND_FLAG_FAULT;
             return;
         }
-        self.status_flags &= !(BOUND_FLAG_WALL | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT);
+        self.status_flags &= !(BOUND_FLAG_CEILING | BOUND_FLAG_FLOOR | BOUND_FLAG_FAULT);
 
         let sample = if sample_q15 > Q15_UNIT {
             Q15_UNIT
@@ -182,9 +179,14 @@ impl ResourceBound {
             let drop = if raw_drop == 0 { 1 } else { raw_drop };
             self.headroom_q7 = self.headroom_q7.saturating_sub(drop);
             self.deficit_q7 = 0;
-            self.breach_streak = self.breach_streak.saturating_add(1);
-            self.status_flags |= BOUND_FLAG_WALL;
+            self.status_flags |= BOUND_FLAG_CEILING;
         } else if sample < spec.floor_q15 {
+            let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
+            self.headroom_q7 = if recovered > Q7_UNIT {
+                Q7_UNIT
+            } else {
+                recovered
+            };
             let under = spec.floor_q15 - sample;
             let raw_def = (under >> Q15_TO_Q7_SHIFT) as u8;
             let def = if raw_def == 0 { 1 } else { raw_def };
@@ -194,7 +196,6 @@ impl ResourceBound {
             } else {
                 next_def
             };
-            self.breach_streak = 0;
             self.status_flags |= BOUND_FLAG_FLOOR;
         } else {
             let recovered = self.headroom_q7.saturating_add(spec.recovery_q7);
@@ -204,7 +205,6 @@ impl ResourceBound {
                 recovered
             };
             self.deficit_q7 = self.deficit_q7.saturating_sub(spec.recovery_q7);
-            self.breach_streak = 0;
         }
     }
 
@@ -214,65 +214,18 @@ impl ResourceBound {
     #[must_use]
     pub const fn permit_irreversible(self, spec: PhysicalBoundSpec) -> bool {
         spec.is_valid()
-            && (self.status_flags & (BOUND_FLAG_WALL | BOUND_FLAG_FAULT)) == 0
+            && (self.status_flags & (BOUND_FLAG_CEILING | BOUND_FLAG_FAULT)) == 0
             && self.headroom_q7 >= spec.min_headroom_q7
     }
 
     /// Returns `true` when an upper ceiling breach or fault is active.
     #[inline(always)]
     #[must_use]
-    pub const fn is_wall_or_fault(self) -> bool {
-        (self.status_flags & (BOUND_FLAG_WALL | BOUND_FLAG_FAULT)) != 0
+    pub const fn is_ceiling_or_fault(self) -> bool {
+        (self.status_flags & (BOUND_FLAG_CEILING | BOUND_FLAG_FAULT)) != 0
     }
 
-    /// Proportionally scales ensemble width `max_k` (`1..=MAX_ENSEMBLE_K`) strictly from linear
-    /// Q0.7 headroom (`(headroom_q7 * cap) >> Q7_SHIFT`, clamped to `1..=cap`; zero magic ladders).
-    #[inline(always)]
-    #[must_use]
-    pub const fn scale_width(self, max_k: u8) -> u8 {
-        let cap = if max_k == 0 {
-            1
-        } else if max_k > MAX_ENSEMBLE_K {
-            MAX_ENSEMBLE_K
-        } else {
-            max_k
-        };
-        if (self.status_flags & BOUND_FLAG_FAULT) != 0 || self.headroom_q7 == 0 {
-            return 1;
-        }
-        let scaled = (((self.headroom_q7 as u16) * (cap as u16)) >> Q7_SHIFT) as u8;
-        if scaled == 0 {
-            1
-        } else if scaled > cap {
-            cap
-        } else {
-            scaled
-        }
-    }
-
-    /// Conservative fractal headroom composition across two bounds (`min`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn merge_headroom(a: Self, b: Self) -> u8 {
-        if a.headroom_q7 < b.headroom_q7 {
-            a.headroom_q7
-        } else {
-            b.headroom_q7
-        }
-    }
-
-    /// Conservative fractal deficit composition across two bounds (`max`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn merge_deficit(a: Self, b: Self) -> u8 {
-        if a.deficit_q7 > b.deficit_q7 {
-            a.deficit_q7
-        } else {
-            b.deficit_q7
-        }
-    }
-
-    /// Folds `(min_headroom_q7, max_deficit_q7, any_wall_or_fault)` across any slice of bounds.
+    /// Folds `(min_headroom_q7, max_deficit_q7, any_ceiling_or_fault)` across any slice of bounds.
     #[inline]
     #[must_use]
     pub const fn fold_bank(bounds: &[Self]) -> (u8, u8, bool) {
@@ -288,7 +241,7 @@ impl ResourceBound {
             if b.deficit_q7 > max_def {
                 max_def = b.deficit_q7;
             }
-            if b.is_wall_or_fault() {
+            if b.is_ceiling_or_fault() {
                 breached = true;
             }
             i += 1;
@@ -313,10 +266,8 @@ pub struct StepBudget {
     pub limit: u8,
     /// Discrete units consumed so far in this chain (`0..=limit`).
     pub used: u8,
-    /// Bitwise OR of `BUDGET_FLAG_*` indicators.
-    pub status_flags: u8,
-    /// Explicit zero-initialized reserved byte.
-    pub reserved: u8,
+    /// Explicit zero-initialized reserved bytes (must be zero).
+    pub reserved: [u8; STEP_BUDGET_RESERVED_LEN],
 }
 
 impl StepBudget {
@@ -327,8 +278,7 @@ impl StepBudget {
         Self {
             limit,
             used: 0,
-            status_flags: if limit == 0 { BUDGET_FLAG_EXHAUSTED } else { 0 },
-            reserved: 0,
+            reserved: [0; STEP_BUDGET_RESERVED_LEN],
         }
     }
 
@@ -337,13 +287,9 @@ impl StepBudget {
     #[must_use]
     pub const fn try_consume(&mut self) -> bool {
         if self.used >= self.limit {
-            self.status_flags |= BUDGET_FLAG_EXHAUSTED;
             return false;
         }
         self.used += 1;
-        if self.used >= self.limit {
-            self.status_flags |= BUDGET_FLAG_EXHAUSTED;
-        }
         true
     }
 
@@ -365,11 +311,6 @@ impl StepBudget {
     #[inline(always)]
     pub const fn reset(&mut self) {
         self.used = 0;
-        self.status_flags = if self.limit == 0 {
-            BUDGET_FLAG_EXHAUSTED
-        } else {
-            0
-        };
     }
 }
 
@@ -386,7 +327,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_clock_layouts_and_linear_width_scaling() {
+    fn two_clock_layouts_and_idle_headroom_recovery() {
         assert_eq!(offset_of!(PhysicalBoundSpec, ceiling_q15), 0);
         assert_eq!(offset_of!(PhysicalBoundSpec, min_headroom_q7), 6);
         assert_eq!(offset_of!(ResourceBound, baseline_q15), 0);
@@ -398,15 +339,23 @@ mod tests {
         assert!(spec.is_valid());
 
         let mut bound = ResourceBound::new(8_192);
-        assert_eq!(bound.scale_width(4), 4);
         assert!(bound.permit_irreversible(spec));
 
         // Spike above ceiling contracts headroom and blocks irreversible action.
         bound.observe_load(spec, 32_768, false);
-        assert!(bound.is_wall_or_fault());
+        assert!(bound.is_ceiling_or_fault());
         assert!(!bound.permit_irreversible(spec));
         assert!(bound.headroom_q7 < Q7_UNIT);
-        assert_eq!(bound.scale_width(4), 3);
+
+        // Fault drops headroom to 0; idle load below `floor_q15` must recover headroom back to
+        // `Q7_UNIT` rather than starving permanently.
+        bound.observe_load(spec, 0, true);
+        assert_eq!(bound.headroom_q7, 0);
+        for _ in 0..16 {
+            bound.observe_load(spec, 0, false);
+        }
+        assert_eq!(bound.headroom_q7, Q7_UNIT);
+        assert!(bound.permit_irreversible(spec));
 
         // Chain-scoped StepBudget is independently consumed and bounded.
         let mut budget = StepBudget::new(2);

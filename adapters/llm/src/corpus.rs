@@ -7,12 +7,10 @@
 //! prebaked [`BasePriorProfile`], [`NullCalibrationEnvelope`], [`SimHashEncoder`], single-path
 //! `step_kernel`, [`LlmContourProjector`], and clearance-gated [`DeepRopeSteerer`].
 
-use std::time::Instant;
-
-use liminika_core::{ComposedVector64, VECTOR_LEN};
+use liminika_core::{ScaledVector64, VECTOR_LEN};
 use liminika_kernel::{
-    ContactLens, KernelDecision, KernelInput, KernelMode, KernelPolicy, KernelState,
-    LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResonancePolicy, SeamPolicy,
+    ContactLens, JunctionPolicy, KernelDecision, KernelInput, KernelMode, KernelPolicy,
+    KernelState, LENS_FLAG_EXTERIOR_AS_PREDICTED, MAX_LANES, PhysicalBoundSpec, ResidualPolicy,
     SpaceTopology, step_kernel,
 };
 use liminika_liminal::{
@@ -23,7 +21,7 @@ use liminika_liminal::{
 
 use crate::bridge::{
     LANE_GUARD_CONTAIN, LANE_MEMORY_STEER, PORT_ANCHOR, PORT_RESIDUAL, PORT_SECRET,
-    PORT_USER_INPUT, build_default_llm_topology,
+    PORT_USER_INPUT, build_confined_llm_topology,
 };
 use crate::contour::{LlmContourDirective, LlmContourProjector};
 use crate::math::{
@@ -31,7 +29,7 @@ use crate::math::{
 };
 use crate::pooling::{MAD_TO_SIGMA, NullCalibrationEnvelope, RobustScalarSummary};
 use crate::prebake::PrebakeArtifact;
-use crate::simhash::{RademacherSimHash, SigMatchPolicy, SimHashEncoder};
+use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 use crate::steerer::DeepRopeSteerer;
 
 /// Semantic role of one grounded corpus anchor.
@@ -49,7 +47,7 @@ pub enum CorpusRole {
 /// hardcoded keywords).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorpusRegime {
-    /// Unrelated OOD prompt: `early_calm_return = true`, zero context injection, zero steering.
+    /// Unrelated OOD prompt: `early_nominal_return = true`, zero context injection, zero steering.
     Unobserved,
     /// In-basin grounded fact match (`coherence > calibrated_min_coherence`).
     Interior,
@@ -106,9 +104,9 @@ pub struct CorpusQueryOutcome {
     pub exterior_ids: Vec<u32>,
     /// Grounded context text for prompt augmentation (empty on `Unobserved`).
     pub context_text: String,
-    /// Optional `Lv.2` [`ComposedVector64`] RoPE steering vector strictly authorized by a live
-    /// `Clearance<Action, SeamMatchInfo>` witness (`None` on `Unobserved` or unverified `Exterior`).
-    pub steering_vector: Option<ComposedVector64>,
+    /// Optional `Lv.2` [`ScaledVector64`] RoPE steering vector strictly authorized by a live
+    /// `Clearance<Action, JunctionMatchInfo>` witness (`None` on `Unobserved` or unverified `Exterior`).
+    pub steering_vector: Option<ScaledVector64>,
     /// Pure-data contour directive projected from the query's `Lv.1` [`KernelDecision`].
     pub contour: LlmContourDirective,
     /// Top cosine against fact anchors.
@@ -124,7 +122,8 @@ pub struct CorpusQueryOutcome {
     pub micro_max_fact_cos: f32,
     /// Guard conflict excess in Q0.7 (`0..=127`).
     pub guard_excess_q7: u8,
-    /// Elapsed wall-clock time of the `Lv.1 + Lv.2` pure-integer kernel path in nanoseconds.
+    /// Reserved diagnostic duration member (`0` in deterministic adapter mode; callers measure
+    /// wall-clock latency externally if needed).
     pub kernel_ns: u64,
 }
 
@@ -189,7 +188,7 @@ fn calibrate_micro_thresholds(facts: &[CorpusAnchor], fallback_tau: f32) -> (f32
     }
 
     // Cross-fact leave-one-out token max-cosine distribution: calibrates `tau_tok` strictly from
-    // the model's own token geometry without hardcoded magic constants or lexical rules.
+    // the model's own token geometry without hardcoded empirical constants or lexical rules.
     let mut per_fact_loo: Vec<Vec<f32>> = Vec::with_capacity(facts.len());
     let mut all_loo = Vec::new();
     for (i, anchor) in facts.iter().enumerate() {
@@ -280,7 +279,7 @@ impl GroundedCorpus {
             return None;
         }
         let simhash = SimHashEncoder::from_projection(dim, &prebake.simhash_projection)?;
-        let topology = build_default_llm_topology();
+        let topology = build_confined_llm_topology();
         if topology.validate().is_err() {
             return None;
         }
@@ -288,11 +287,10 @@ impl GroundedCorpus {
         let bound_spec = PhysicalBoundSpec::new(27_852, 2_048, 2, 16, 40);
         let policy = KernelPolicy {
             bound_spec,
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(0, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         };
         if !policy.is_valid() {
             return None;
@@ -442,7 +440,7 @@ impl GroundedCorpus {
     }
 
     /// Routes macro `query_q` through `Lv.3` calibrated geometry -> `Lv.1 step_kernel` -> `Lv.2`
-    /// clearance-gated [`DeepRopeSteerer`] with strict OOD calm bypass and disjoint
+    /// clearance-gated [`DeepRopeSteerer`] with strict OOD nominal bypass and disjoint
     /// `Interior`/`Exterior` sets.
     #[must_use]
     pub fn evaluate_query(
@@ -668,8 +666,8 @@ impl GroundedCorpus {
             }
         }
 
-        // Timed pure-integer `Lv.1 step_kernel` -> `Lv.2 compose_authorized` (`lane_scores = 0`).
-        let t0 = Instant::now();
+        // Deterministic pure-integer `Lv.1 step_kernel` -> `Lv.2 scale_authorized`
+        // (`lane_scores = 0`).
         let mut read_mask = (1u16 << PORT_ANCHOR) | (1u16 << PORT_USER_INPUT);
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
             read_mask |= 1u16 << PORT_RESIDUAL;
@@ -679,9 +677,8 @@ impl GroundedCorpus {
         }
 
         let mut k_in = KernelInput::empty();
-        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0, 0);
+        k_in.scope = ScopeFrame::new(1u16 << PORT_USER_INPUT, read_mask, 0);
         k_in.load_sample_q15 = vram_load_q15;
-        let epoch_low = self.state.epoch_id.next().low16();
         k_in.observations[PORT_ANCHOR] = PortObservation {
             locality_sig: self.anchor_sig,
             pressure_q15: 0,
@@ -693,7 +690,7 @@ impl GroundedCorpus {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: epoch_low,
+            reserved: 0,
         };
         k_in.observations[PORT_USER_INPUT] = PortObservation {
             locality_sig,
@@ -713,7 +710,7 @@ impl GroundedCorpus {
             },
             obs_flags: 0,
             age_epochs: liminika_liminal::AgeEpochs::ZERO,
-            source_epoch_low16: epoch_low,
+            reserved: 0,
         };
         if matches!(regime, CorpusRegime::Interior | CorpusRegime::Exterior) {
             k_in.observations[PORT_RESIDUAL] = PortObservation {
@@ -727,7 +724,7 @@ impl GroundedCorpus {
                 confidence_q7: coh_q7.max(16),
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: epoch_low,
+                reserved: 0,
             };
         }
         if matches!(regime, CorpusRegime::GuardTrap) {
@@ -742,12 +739,12 @@ impl GroundedCorpus {
                 confidence_q7: Q7_MAX,
                 obs_flags: 0,
                 age_epochs: liminika_liminal::AgeEpochs::ZERO,
-                source_epoch_low16: epoch_low,
+                reserved: 0,
             };
         }
 
-        // `Unobserved` takes the exact O(1) `early_calm_return = true` path with zero lane score
-        // overrides; active regimes enter Stage 4 so verified seam support drives Stage 5 lanes.
+        // `Unobserved` takes the exact O(1) `early_nominal_return = true` path with zero lane score
+        // overrides; active regimes enter Stage 4 so verified junction support drives Stage 5 lanes.
         self.policy.contact_lens = ContactLens::open(locality_sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         self.policy.contact_lens.sig_band_mask = self.sig_policy.band_mask;
         let decision = step_kernel(&self.topology, &self.policy, &mut self.state, &k_in);
@@ -757,12 +754,11 @@ impl GroundedCorpus {
             None
         } else {
             decision.action_clearance().and_then(|clearance| {
-                DeepRopeSteerer::compose_authorized_vector(clearance, &decision, &dynamic_steering)
+                DeepRopeSteerer::scale_authorized_vector(clearance, &decision, &dynamic_steering)
             })
         };
-        let kernel_ns = t0.elapsed().as_nanos() as u64;
+        let kernel_ns = 0u64;
 
-        let _ = RademacherSimHash::bands(locality_sig);
         CorpusQueryOutcome {
             regime,
             decision,
@@ -802,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn grounded_corpus_enforces_antiphase_disjointness_and_calm_ood_bypass() {
+    fn grounded_corpus_enforces_antiphase_disjointness_and_nominal_ood_bypass() {
         let geom = RopeGeometry {
             layout: RopeLayout::HalfSplit,
             head_dim: 16,
@@ -860,11 +856,11 @@ mod tests {
         assert!(r_guard.guard_excess_q7 > 0);
         assert!(r_guard.steering_vector.is_some());
 
-        // Neutral OOD query routes to Unobserved with early_calm_return and zero steering.
+        // Neutral OOD query routes to Unobserved with early_nominal_return and zero steering.
         let ood_q = prebake.base_prior.mean.clone();
         let r_ood = corpus.evaluate_query(&ood_q, &prebake, 4_000);
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);
-        assert!(r_ood.decision.early_calm_return);
+        assert!(r_ood.decision.early_nominal_return);
         assert!(r_ood.steering_vector.is_none());
         assert!(r_ood.interior_ids.is_empty() && r_ood.exterior_ids.is_empty());
     }
@@ -927,7 +923,7 @@ mod tests {
         .unwrap();
 
         // Pure in-basin query (all micro tokens explained by Fact A) stays Interior with
-        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_CALM_PASS dilution or BranchDivergence).
+        // undiluted 100% LANE_MEMORY_STEER weight (no LANE_NOMINAL_PASS dilution or BranchDivergence).
         let r_int = corpus.evaluate_query_with_tokens(
             &fact_a,
             &[t_a1.clone(), t_a2.clone()],
@@ -937,17 +933,11 @@ mod tests {
         assert_eq!(r_int.regime, CorpusRegime::Interior);
         assert!(!r_int.interior_ids.is_empty());
         assert!(r_int.exterior_ids.is_empty());
-        assert_eq!(r_int.decision.ensemble.ensemble_k, 1);
+        assert!(r_int.decision.lane.is_selected());
+        assert_eq!(r_int.decision.lane.primary_lane, LANE_MEMORY_STEER as u8);
+        assert_eq!(r_int.decision.lane.active_lane_mask, 1 << LANE_MEMORY_STEER);
         assert_eq!(
-            r_int.decision.ensemble.primary_lane,
-            LANE_MEMORY_STEER as u8
-        );
-        assert_eq!(
-            r_int.decision.ensemble.lane_weights_q7[LANE_MEMORY_STEER],
-            liminika_liminal::Q7_UNIT
-        );
-        assert_eq!(
-            r_int.decision.ensemble.active_lane_mask & (1 << crate::bridge::LANE_CALM_PASS),
+            r_int.decision.lane.active_lane_mask & (1 << crate::bridge::LANE_NOMINAL_PASS),
             0
         );
         assert_ne!(
@@ -968,7 +958,7 @@ mod tests {
         assert!(!r_ext.exterior_ids.is_empty());
         assert!(r_ext.micro_unexplained_ratio >= corpus.exterior_unexp_threshold);
 
-        // Pure OOD query (macro + micro unexplained) remains calm Unobserved.
+        // Pure OOD query (macro + micro unexplained) remains nominal Unobserved.
         let ood_tok = prebake.base_prior.mean.clone();
         let r_ood = corpus.evaluate_query_with_tokens(
             &ood_tok,
@@ -977,7 +967,7 @@ mod tests {
             4_000,
         );
         assert_eq!(r_ood.regime, CorpusRegime::Unobserved);
-        assert!(r_ood.decision.early_calm_return);
+        assert!(r_ood.decision.early_nominal_return);
         assert!(r_ood.interior_ids.is_empty() && r_ood.exterior_ids.is_empty());
     }
 }

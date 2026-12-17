@@ -46,8 +46,8 @@ highlight = "all"
 # Scope for unmaintained dependency warnings ("all", "workspace", "transitive", or "none")
 unmaintained = "all"
 
-# Warn if a crate version has been yanked from crates.io
-yanked = "warn"
+# Deny if a crate version has been yanked from crates.io
+yanked = "deny"
 
 [sources]
 # Deny dependencies from unknown third-party registries

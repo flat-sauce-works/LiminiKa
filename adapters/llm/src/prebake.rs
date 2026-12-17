@@ -27,6 +27,7 @@ use crate::math::{
 use crate::model_adapter::select_layers_by_cka;
 use crate::pooling::{
     BasePriorProfile, NullCalibrationEnvelope, NullProbeSample, classify_script_group,
+    fit_null_envelope_from_probes,
 };
 use crate::simhash::{
     DEFAULT_SIMHASH_SEED, SIMHASH_BITS, SigMatchPolicy, SimHashMode, SimHashProjection,
@@ -659,19 +660,6 @@ fn pool_layers(per_layer: &[Vec<Vec<f32>>], mask: u64, probe_idx: usize, dim: us
     acc.into_iter().map(|s| (s * inv) as f32).collect()
 }
 
-/// Mean-pools the activations of the layers selected by `mask` for probe `probe_idx`.
-///
-/// Returns a zero vector when no selected layer carries a matching vector.
-#[must_use]
-pub fn pool_selected_layers(
-    per_layer: &[Vec<Vec<f32>>],
-    mask: u64,
-    probe_idx: usize,
-    dim: usize,
-) -> Vec<f32> {
-    pool_layers(per_layer, mask, probe_idx, dim)
-}
-
 /// Deterministically bakes a [`PrebakeArtifact`] from per-layer pooled neutral probe activations
 /// (`per_layer_probes[layer][probe]`): CKA layer selection, 2-fold cross-fitted null calibration,
 /// anisotropy prior, residualized neutral references, and a Procrustes steering basis.
@@ -685,13 +673,46 @@ pub fn bake_from_probes(
     geom: RopeGeometry,
     cfg: BakeConfig,
 ) -> Option<PrebakeArtifact> {
+    bake_from_probes_with_layer_mask(per_layer_probes, probe_texts, fingerprint, geom, cfg, None)
+}
+
+/// Same as [`bake_from_probes`] but lets the caller supply an externally chosen steering layer
+/// bitmask (`Some(mask)`) instead of the self-selected CKA layers. All scalar calibration
+/// (null envelope, anisotropy prior, neutral references, Procrustes basis) is still fitted on the
+/// activations of the *mask's own layers*, never copied from another model.
+///
+/// Returns `None` fail-closed when `layer_mask` is zero or selects no layer present in
+/// `per_layer_probes`, in addition to the [`bake_from_probes`] failure conditions.
+#[must_use]
+pub fn bake_from_probes_with_layer_mask(
+    per_layer_probes: &[Vec<Vec<f32>>],
+    probe_texts: &[&str],
+    fingerprint: PrebakeFingerprint,
+    geom: RopeGeometry,
+    cfg: BakeConfig,
+    layer_mask_override: Option<u64>,
+) -> Option<PrebakeArtifact> {
     let n = probe_texts.len();
     let dim = geom.q_rot_len();
     if n < 8 || dim == 0 || fingerprint.activation_dim as usize != dim {
         return None;
     }
 
-    let layer_mask = select_layers_by_cka(per_layer_probes, cfg.cka_target_layers).layer_mask;
+    let layer_mask = match layer_mask_override {
+        Some(mask) => {
+            let populated = per_layer_probes
+                .iter()
+                .enumerate()
+                .take(64)
+                .filter(|(l, probes)| ((mask >> l) & 1) != 0 && !probes.is_empty())
+                .count();
+            if populated == 0 {
+                return None;
+            }
+            mask
+        }
+        None => select_layers_by_cka(per_layer_probes, cfg.cka_target_layers).layer_mask,
+    };
     let pooled: Vec<Vec<f32>> = (0..n)
         .map(|i| pool_layers(per_layer_probes, layer_mask, i, dim))
         .collect();
@@ -729,7 +750,7 @@ pub fn bake_from_probes(
             guard_margin: -max_coh,
         });
     }
-    let envelope = NullCalibrationEnvelope::fit_from_samples(&samples)?;
+    let envelope = fit_null_envelope_from_probes(&samples)?;
     let base_prior = BasePriorProfile::fit(&pooled, cfg.prior_rank);
     if base_prior.sample_count == 0 {
         return None;
@@ -836,6 +857,49 @@ mod tests {
 
     fn sample_artifact() -> (PrebakeArtifact, PrebakeFingerprint) {
         sample_artifact_with_mode(SimHashMode::AlignedRademacher)
+    }
+
+    #[test]
+    fn layer_mask_override_is_honored_deterministic_and_fail_closed_when_empty() {
+        let texts: Vec<String> = (0..12).map(|i| format!("neutral probe {i}")).collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let dim = geom().q_rot_len();
+        let per_layer: Vec<Vec<Vec<f32>>> = (0..4)
+            .map(|l| {
+                (0..12)
+                    .map(|i| synth(dim, 10 * l as u64 + i as u64 + 1))
+                    .collect()
+            })
+            .collect();
+        let fp = PrebakeFingerprint::new(0xABCD, &refs, geom());
+        let cfg = BakeConfig {
+            cka_target_layers: 2,
+            prior_rank: 2,
+            ..BakeConfig::default()
+        };
+        let forced =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced bake");
+        assert_eq!(forced.layer_mask, 0b0110);
+        let again =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b0110))
+                .expect("forced bake again");
+        assert_eq!(forced, again);
+        let other =
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0b1001))
+                .expect("other mask");
+        assert_ne!(forced.base_prior, other.base_prior);
+        assert!(
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(0)).is_none()
+        );
+        assert!(
+            bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, Some(1 << 40))
+                .is_none()
+        );
+        let selected = bake_from_probes(&per_layer, &refs, fp, geom(), cfg).expect("auto bake");
+        let via_none = bake_from_probes_with_layer_mask(&per_layer, &refs, fp, geom(), cfg, None)
+            .expect("none");
+        assert_eq!(selected, via_none);
     }
 
     #[test]
@@ -1079,5 +1143,26 @@ mod tests {
                 "expected container flags 0x{bad_flags:x} to be rejected"
             );
         }
+
+        // Cover PrebakeError::Container (truncated/malformed wire container) and
+        // PrebakeError::MissingSection (missing SECTION_PREBAKE_SIMHASH).
+        assert!(matches!(
+            PrebakeArtifact::decode(&[0u8; 8], &fp),
+            Err(PrebakeError::Container(_))
+        ));
+        let partial_inputs = &inputs[..5];
+        let mut partial_out = vec![0u8; required_container_len(partial_inputs).unwrap()];
+        let pn = encode_container(
+            CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL,
+            fp.crc32(),
+            0,
+            partial_inputs,
+            &mut partial_out,
+        )
+        .unwrap();
+        assert_eq!(
+            PrebakeArtifact::decode(&partial_out[..pn], &fp),
+            Err(PrebakeError::MissingSection)
+        );
     }
 }

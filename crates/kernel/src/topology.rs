@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Flat 16-port / 8-lane immutable spatial topology ([`SpaceTopology`]), port/lane descriptors,
-//! and minimal [`ResonancePolicy`] (`0 alloc`, `0 float`, zero parent index).
+//! and minimal [`ResidualPolicy`] (`0 alloc`, `0 float`, zero parent index).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -10,48 +10,47 @@
 use core::mem::{align_of, size_of};
 
 use liminika_liminal::{
-    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, PolicyClause, PolicyTag, Q7_MAX,
-    RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause,
+    MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POLICY_TAG_KNOWN_MASK, PolicyClause, PolicyTag,
+    Q7_MAX, RESTRICT_KNOWN_MASK, RESTRICT_PINNED, TagClause,
 };
 
 use crate::invariants::{
-    DECAY_SHIFT_MAX, KERNEL_MODE_ECHO, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
+    DECAY_SHIFT_MAX, KERNEL_MODE_RESIDUAL, KERNEL_MODE_STRICT, LANE_KNOWN_FLAGS, LANE_RESERVED_LEN,
     MAX_LANES, POD_SIZE_KERNEL_MODE, POD_SIZE_LANE_SPEC, POD_SIZE_PORT_SPEC,
-    POD_SIZE_RESONANCE_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
-    PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
-    PORT_ROLE_TIMELESS, PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE,
-    TOPOLOGY_ERR_INVALID_LANE_MASK, TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH,
-    TOPOLOGY_ERR_PORT_COUNT, TOPOLOGY_ERR_UNKNOWN_FLAGS, TOPOLOGY_FLAG_TIMELESS,
-    TOPOLOGY_KNOWN_FLAGS,
+    POD_SIZE_RESIDUAL_POLICY, POD_SIZE_SPACE_TOPOLOGY, POD_SIZE_TOPOLOGY_ERROR, PORT_ROLE_ANCHOR,
+    PORT_ROLE_KNOWN_MASK, PORT_ROLE_RESIDUAL, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS,
+    PORT_ROLE_TOPOLOGY_VIEW, TOPOLOGY_ERR_INVALID_CLAUSE, TOPOLOGY_ERR_INVALID_LANE_MASK,
+    TOPOLOGY_ERR_LANE_COUNT, TOPOLOGY_ERR_PINNED_MISMATCH, TOPOLOGY_ERR_PORT_COUNT,
+    TOPOLOGY_ERR_UNKNOWN_FLAGS, TOPOLOGY_FLAG_TIMELESS, TOPOLOGY_KNOWN_FLAGS,
 };
 
 /// Operating mode governing residual trace emission across turns.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum KernelMode {
-    /// Strict isolation mode: residual energy trace evaporates silently without echo emission.
+    /// Strict isolation mode: residual energy trace decays silently without residual emission.
     #[default]
     Strict = KERNEL_MODE_STRICT,
-    /// Continuous echo mode: consumptive residual energy may emit when above floor and budget allows.
-    Echo = KERNEL_MODE_ECHO,
+    /// Continuous residual mode: consumptive residual energy may emit when above floor and budget allows.
+    Residual = KERNEL_MODE_RESIDUAL,
 }
 
-/// Minimal 4-byte (`#[repr(C)]`, zero implicit padding) resonance policy governing [`crate::trace::EnergyTrace`].
+/// Minimal 4-byte (`#[repr(C)]`, zero implicit padding) residual policy governing [`crate::trace::EnergyTrace`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResonancePolicy {
-    /// Operating mode (`Strict` vs `Echo`).
+pub struct ResidualPolicy {
+    /// Operating mode (`Strict` vs `Residual`).
     pub mode: KernelMode,
-    /// Integer evaporation right-shift (`1..=7`; guaranteed `-1 LSB` step).
+    /// Integer decay right-shift (`1..=7`; guaranteed `-1 LSB` step).
     pub decay_shift: u8,
-    /// Minimum Q0.7 energy consumed on each echo emission (`1..=127`).
+    /// Minimum Q0.7 energy consumed on each residual emission (`1..=127`).
     pub emit_cost_q7: u8,
     /// Protected lower energy floor in Q0.7 (`0..=127`).
     pub floor_q7: u8,
 }
 
-impl ResonancePolicy {
-    /// Constructs a validated [`ResonancePolicy`].
+impl ResidualPolicy {
+    /// Constructs a validated [`ResidualPolicy`].
     #[inline(always)]
     #[must_use]
     pub const fn new(mode: KernelMode, decay_shift: u8, emit_cost_q7: u8, floor_q7: u8) -> Self {
@@ -144,13 +143,6 @@ impl PortSpec {
     #[must_use]
     pub const fn is_anchor(self) -> bool {
         (self.role_flags & PORT_ROLE_ANCHOR) != 0
-    }
-
-    /// Returns `true` when this port represents a folded child space.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_subspace(self) -> bool {
-        (self.role_flags & PORT_ROLE_SUBSPACE) != 0
     }
 
     /// Returns `true` when this port carries externalized residual energy (`PORT_ROLE_RESIDUAL`).
@@ -331,7 +323,12 @@ impl SpaceTopology {
         let mut i = 0usize;
         while i < p_cnt {
             let p = self.ports[i];
-            if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0 || p.reserved != 0 {
+            if (p.policy_tag.raw() & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || (p.role_flags & !PORT_ROLE_KNOWN_MASK) != 0
+                || p.reserved != 0
+                || (p.is_temporal() && p.is_timeless())
+            {
                 return Err(TopologyError::UnknownFlags);
             }
             let bit = 1u16 << i;
@@ -340,6 +337,15 @@ impl SpaceTopology {
                 expected_pinned |= bit;
             }
             i += 1;
+        }
+        let mut dirty_ports = 0u8;
+        while i < MAX_PORTS {
+            let p = self.ports[i];
+            dirty_ports |= p.policy_tag.raw() | p.restrict_mask | p.role_flags | p.reserved;
+            i += 1;
+        }
+        if dirty_ports != 0 {
+            return Err(TopologyError::UnknownFlags);
         }
         if self.valid_port_mask != expected_valid {
             return Err(TopologyError::InvalidPortCount);
@@ -365,10 +371,23 @@ impl SpaceTopology {
             }
             l += 1;
         }
+        let mut dirty_lanes = 0u16;
+        while l < MAX_LANES {
+            let lane = self.lanes[l];
+            dirty_lanes |= lane.port_mask
+                | lane.required_mask
+                | ((lane.base_priority_q7 | lane.lane_flags | lane.reserved[0] | lane.reserved[1])
+                    as u16);
+            l += 1;
+        }
+        if dirty_lanes != 0 {
+            return Err(TopologyError::UnknownFlags);
+        }
 
         let mut c = 0usize;
         while c < MAX_POLICY_CLAUSES {
-            if !self.policy_clauses[c].is_valid() {
+            let clause = self.policy_clauses[c];
+            if !clause.is_valid() || (clause.watch_mask & !self.valid_port_mask) != 0 {
                 return Err(TopologyError::InvalidClause);
             }
             c += 1;
@@ -384,6 +403,76 @@ impl SpaceTopology {
     }
 }
 
+/// Owned type-level proof that a [`SpaceTopology`] passed [`SpaceTopology::validate`].
+///
+/// Immutable after construction so long-lived hosts (`TopologyAtlas` / `DomainRuntime`) can
+/// validate each topology once at load time and call [`crate::step_kernel_validated`] without
+/// repeating per-step validation.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedTopology(SpaceTopology);
+
+/// Zero-copy borrowed type-level proof that a `&'a SpaceTopology` passed
+/// [`SpaceTopology::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedTopologyRef<'a>(&'a SpaceTopology);
+
+impl ValidatedTopology {
+    /// Validates `topology` fail-closed and wraps it in a [`ValidatedTopology`] proof handle.
+    ///
+    /// # Errors
+    /// Returns [`TopologyError`] when `topology` fails [`SpaceTopology::validate`].
+    #[inline]
+    pub const fn try_new(topology: SpaceTopology) -> Result<Self, TopologyError> {
+        match topology.validate() {
+            Ok(()) => Ok(Self(topology)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borrows this owned proof as a zero-copy [`ValidatedTopologyRef`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> ValidatedTopologyRef<'_> {
+        ValidatedTopologyRef(&self.0)
+    }
+
+    /// Borrows the underlying validated [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn inner(&self) -> &SpaceTopology {
+        &self.0
+    }
+
+    /// Consumes the proof wrapper and returns the inner [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn into_inner(self) -> SpaceTopology {
+        self.0
+    }
+}
+
+impl<'a> ValidatedTopologyRef<'a> {
+    /// Validates a borrowed [`SpaceTopology`] fail-closed and returns a zero-copy proof handle.
+    ///
+    /// # Errors
+    /// Returns [`TopologyError`] when `topology` fails [`SpaceTopology::validate`].
+    #[inline]
+    pub const fn try_from_ref(topology: &'a SpaceTopology) -> Result<Self, TopologyError> {
+        match topology.validate() {
+            Ok(()) => Ok(Self(topology)),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Borrows the underlying validated [`SpaceTopology`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn inner(self) -> &'a SpaceTopology {
+        self.0
+    }
+}
+
 const _: () = {
     assert!(size_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
     assert!(align_of::<KernelMode>() == POD_SIZE_KERNEL_MODE);
@@ -391,9 +480,9 @@ const _: () = {
     assert!(align_of::<TopologyError>() == POD_SIZE_TOPOLOGY_ERROR);
     assert!(size_of::<PortSpec>() == POD_SIZE_PORT_SPEC);
     assert!(size_of::<LaneSpec>() == POD_SIZE_LANE_SPEC);
-    assert!(size_of::<ResonancePolicy>() == POD_SIZE_RESONANCE_POLICY);
+    assert!(size_of::<ResidualPolicy>() == POD_SIZE_RESIDUAL_POLICY);
     assert!(size_of::<SpaceTopology>() == POD_SIZE_SPACE_TOPOLOGY);
-    assert!(PORT_ROLE_KNOWN_MASK == u8::MAX);
+    assert!(size_of::<ValidatedTopology>() == POD_SIZE_SPACE_TOPOLOGY);
 };
 
 #[cfg(test)]
@@ -432,5 +521,97 @@ mod tests {
         assert_eq!(offset_of!(SpaceTopology, lanes), 72);
         assert_eq!(offset_of!(SpaceTopology, policy_clauses), 136);
         assert_eq!(offset_of!(SpaceTopology, tag_clauses), 200);
+    }
+
+    #[test]
+    fn validated_topology_all_six_errors_and_all_reserved_bytes_fail_closed() {
+        let mut base = SpaceTopology::empty();
+        base.port_count = 2;
+        base.ports[0] = PortSpec::new(
+            PolicyTag::new(POLICY_TAG_PINNED_GUARD),
+            RESTRICT_PINNED,
+            PORT_ROLE_ANCHOR,
+        );
+        base.ports[1] = PortSpec::empty();
+        base.recompute_masks();
+        base.lane_count = 1;
+        base.lanes[0] = LaneSpec::new(0b11, 0b01, 64, 0);
+
+        let vt = ValidatedTopology::try_new(base).expect("valid topology");
+        assert_eq!(*vt.inner(), base);
+        assert_eq!(*vt.as_ref().inner(), base);
+        assert_eq!(vt.into_inner(), base);
+        let vref = ValidatedTopologyRef::try_from_ref(&base).expect("valid topology ref");
+        assert_eq!(*vref.inner(), base);
+
+        // 1. InvalidPortCount (overflow count and valid_port_mask mismatch)
+        let mut bad_pc = base;
+        bad_pc.port_count = (MAX_PORTS as u8) + 1;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_pc),
+            Err(TopologyError::InvalidPortCount)
+        );
+        let mut bad_mask = base;
+        bad_mask.valid_port_mask = 0b111;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_mask),
+            Err(TopologyError::InvalidPortCount)
+        );
+        // 2. InvalidLaneCount
+        let mut bad_lc = base;
+        bad_lc.lane_count = (MAX_LANES as u8) + 1;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_lc),
+            Err(TopologyError::InvalidLaneCount)
+        );
+        // 3. UnknownFlags (SpaceTopology::reserved, active & tail PortSpec/LaneSpec reserved)
+        let mut bad_top_res = base;
+        bad_top_res.reserved = 1;
+        assert_eq!(
+            ValidatedTopologyRef::try_from_ref(&bad_top_res),
+            Err(TopologyError::UnknownFlags)
+        );
+        for port_idx in [0usize, 1, MAX_PORTS - 1] {
+            let mut bad_port_res = base;
+            bad_port_res.ports[port_idx].reserved = 1;
+            assert_eq!(
+                ValidatedTopology::try_new(bad_port_res),
+                Err(TopologyError::UnknownFlags)
+            );
+        }
+        for lane_idx in [0usize, MAX_LANES - 1] {
+            for byte_idx in 0..LANE_RESERVED_LEN {
+                let mut bad_lane_res = base;
+                bad_lane_res.lanes[lane_idx].reserved[byte_idx] = 1;
+                assert_eq!(
+                    ValidatedTopology::try_new(bad_lane_res),
+                    Err(TopologyError::UnknownFlags)
+                );
+            }
+        }
+        // 4. InvalidClause
+        let mut bad_clause = base;
+        bad_clause.policy_clauses[0] = PolicyClause {
+            watch_mask: 0,
+            bad_pattern: 1,
+        };
+        assert_eq!(
+            ValidatedTopology::try_new(bad_clause),
+            Err(TopologyError::InvalidClause)
+        );
+        // 5. InvalidLaneMask
+        let mut bad_lane = base;
+        bad_lane.lanes[0].required_mask = 0b100;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_lane),
+            Err(TopologyError::InvalidLaneMask)
+        );
+        // 6. PinnedMaskMismatch
+        let mut bad_pin = base;
+        bad_pin.pinned_port_mask = 0;
+        assert_eq!(
+            ValidatedTopology::try_new(bad_pin),
+            Err(TopologyError::PinnedMaskMismatch)
+        );
     }
 }

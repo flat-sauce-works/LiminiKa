@@ -3,8 +3,8 @@
 
 //! Clearance-gated deep RoPE phase steering ([`DeepRopeSteerer`], [`SteeredPhaseOutcome`]).
 //!
-//! Strictly enforces `Lv.2` [`liminika_core::compose_authorized`] by requiring a borrowed
-//! `Lv.1`-minted [`liminika_liminal::Clearance<Action, SeamMatchInfo>`] witness before any
+//! Strictly enforces `Lv.2` [`liminika_core::scale_authorized`] by requiring a borrowed
+//! `Lv.1`-minted [`liminika_liminal::Clearance<Action, JunctionMatchInfo>`] witness before any
 //! per-head RoPE phase delta can be computed from a [`crate::prebake::PrebakeArtifact`].
 //!
 //! # Compile-Time Clearance Enforcement
@@ -13,13 +13,13 @@
 //! is rejected at compile time (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_kernel::{KernelDecision, SeamMatchInfo};
+//! use liminika_kernel::{KernelDecision, JunctionMatchInfo};
 //! use liminika_liminal::{Clearance, Observed};
 //! use liminika_llm::prebake::PrebakeArtifact;
 //! use liminika_llm::steerer::DeepRopeSteerer;
 //!
 //! fn deny_observed_steering(
-//!     obs: &Clearance<Observed, SeamMatchInfo>,
+//!     obs: &Clearance<Observed, JunctionMatchInfo>,
 //!     decision: &KernelDecision,
 //!     artifact: &PrebakeArtifact,
 //! ) {
@@ -27,55 +27,55 @@
 //! }
 //! ```
 
-use liminika_core::{ComposedVector64, VECTOR_LEN, compose_authorized};
-use liminika_kernel::{KernelDecision, MAX_LANES, SeamMatchInfo};
+use liminika_core::{ScaledVector64, VECTOR_LEN, scale_authorized};
+use liminika_kernel::{JunctionMatchInfo, KernelDecision, MAX_LANES};
 use liminika_liminal::{Action, Clearance};
 
-use crate::math::{RopeGeometry, RopeLayout, composed_vector_phase_deltas_rad};
+use crate::math::{RopeGeometry, RopeLayout, scaled_vector_phase_deltas_rad};
 use crate::prebake::PrebakeArtifact;
 
 /// Verified deep-steering output produced strictly under an active [`Clearance<Action, _>`]
 /// witness and an attached [`PrebakeArtifact`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SteeredPhaseOutcome {
-    /// Non-saturating `Lv.2` dual-precision composed vector (`q7` + `q15`).
-    pub composed: ComposedVector64,
+    /// Non-saturating `Lv.2` dual-precision scaled vector (`q7` + `q15`).
+    pub composed: ScaledVector64,
     /// Per-head norm-preserving RoPE phase deltas in radians (`len == num_q_heads`).
     pub phase_deltas_rad: Vec<f32>,
     /// Bitmask of CKA-selected transformer layers from [`PrebakeArtifact::layer_mask`].
     pub layer_mask: u64,
-    /// Verified seam energy carried by the authorizing [`Clearance<Action, SeamMatchInfo>`].
+    /// Verified junction energy carried by the authorizing [`Clearance<Action, JunctionMatchInfo>`].
     pub link_energy_q7: u8,
-    /// Adopted safe lane bitmask from [`KernelDecision::ensemble`].
+    /// Adopted safe lane bitmask from [`KernelDecision::lane`].
     pub active_lane_mask: u8,
 }
 
-/// Stateless deep RoPE steering gate enforcing [`compose_authorized`] over live `Lv.1`
-/// [`Clearance<Action, SeamMatchInfo>`] witnesses.
+/// Stateless deep RoPE steering gate enforcing [`scale_authorized`] over live `Lv.1`
+/// [`Clearance<Action, JunctionMatchInfo>`] witnesses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DeepRopeSteerer;
 
 impl DeepRopeSteerer {
-    /// Composes a `Lv.2` [`ComposedVector64`] strictly under a live
-    /// [`Clearance<Action, SeamMatchInfo>`] witness via [`compose_authorized`].
+    /// Scales a `Lv.2` [`ScaledVector64`] strictly under a live
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness via [`scale_authorized`].
     ///
-    /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is calm,
+    /// Returns `None` fail-closed if the clearance carries zero energy or `decision` is nominal,
     /// faulted, vetoed, or has zero active lanes.
     #[inline]
     #[must_use]
-    pub const fn compose_authorized_vector(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+    pub const fn scale_authorized_vector(
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
-    ) -> Option<ComposedVector64> {
-        compose_authorized(clearance, decision, lane_vectors)
+    ) -> Option<ScaledVector64> {
+        scale_authorized(clearance, decision, lane_vectors)
     }
 
     /// Computes norm-preserving per-head RoPE phase deltas strictly under a borrowed
-    /// [`Clearance<Action, SeamMatchInfo>`] witness using `artifact.lane_steering`.
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness using `artifact.lane_steering`.
     #[must_use]
     pub fn steer_authorized(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         artifact: &PrebakeArtifact,
     ) -> Option<SteeredPhaseOutcome> {
@@ -99,31 +99,31 @@ impl DeepRopeSteerer {
     }
 
     /// Computes norm-preserving per-head RoPE phase deltas strictly under a borrowed
-    /// [`Clearance<Action, SeamMatchInfo>`] witness with caller-supplied per-lane Q0.7 steering
+    /// [`Clearance<Action, JunctionMatchInfo>`] witness with caller-supplied per-lane Q0.7 steering
     /// vectors (e.g., per-anchor dynamic corpus vectors).
     #[must_use]
     pub fn steer_authorized_with_lanes(
-        clearance: &Clearance<Action, SeamMatchInfo>,
+        clearance: &Clearance<Action, JunctionMatchInfo>,
         decision: &KernelDecision,
         lane_vectors: &[[i8; VECTOR_LEN]; MAX_LANES],
         geom: RopeGeometry,
         steer_max_rad: f32,
         layer_mask: u64,
     ) -> Option<SteeredPhaseOutcome> {
-        let composed = Self::compose_authorized_vector(clearance, decision, lane_vectors)?;
-        let phase_deltas_rad = composed_vector_phase_deltas_rad(geom, &composed, steer_max_rad);
+        let composed = Self::scale_authorized_vector(clearance, decision, lane_vectors)?;
+        let phase_deltas_rad = scaled_vector_phase_deltas_rad(geom, &composed, steer_max_rad);
         Some(SteeredPhaseOutcome {
             composed,
             phase_deltas_rad,
             layer_mask,
             link_energy_q7: clearance.as_ref().link_energy_q7,
-            active_lane_mask: decision.ensemble.active_lane_mask,
+            active_lane_mask: decision.lane.active_lane_mask,
         })
     }
 
     /// Convenience entrypoint borrowing [`KernelDecision::action_clearance`] directly.
     ///
-    /// Returns `None` fail-closed whenever `decision` carries no live `Action` clearance (calm
+    /// Returns `None` fail-closed whenever `decision` carries no live `Action` clearance (nominal
     /// early return, policy veto, fault, or unverified hypothesis).
     #[must_use]
     pub fn steer_decision(
@@ -138,17 +138,19 @@ impl DeepRopeSteerer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{LANE_MEMORY_STEER, build_default_llm_topology};
+    use crate::bridge::{LANE_MEMORY_STEER, build_confined_llm_topology};
     use crate::math::{RopeGeometry, RopeLayout};
-    use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope, NullProbeSample, ScriptGroup};
+    use crate::pooling::{
+        BasePriorProfile, NullProbeSample, ScriptGroup, fit_null_envelope_from_probes,
+    };
     use crate::prebake::PrebakeFingerprint;
     use crate::simhash::{DEFAULT_SIMHASH_SEED, SigMatchPolicy, SimHashProjection};
     use liminika_kernel::{
-        ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, PhysicalBoundSpec,
-        ResonancePolicy, SeamPolicy, step_kernel,
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        PhysicalBoundSpec, ResidualPolicy, step_kernel,
     };
     use liminika_liminal::{
-        AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+        AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PortObservation, Q7_MAX, RESTRICT_EPHEMERAL, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
         ScopeFrame,
@@ -180,7 +182,7 @@ mod tests {
                 guard_margin: -0.4 + (k as f32) * 0.01,
             })
             .collect();
-        let envelope = NullCalibrationEnvelope::fit_from_samples(&samples).unwrap();
+        let envelope = fit_null_envelope_from_probes(&samples).unwrap();
         let mut lane_steering = [[0i8; VECTOR_LEN]; MAX_LANES];
         for (i, slot) in lane_steering[LANE_MEMORY_STEER].iter_mut().enumerate() {
             *slot = if i % 2 == 0 { 64 } else { -48 };
@@ -202,23 +204,22 @@ mod tests {
     }
 
     #[test]
-    fn steers_strictly_with_action_clearance_and_returns_none_on_veto_or_calm() {
-        let topo = build_default_llm_topology();
+    fn steers_strictly_with_action_clearance_and_returns_none_on_veto_or_nominal() {
+        let topo = build_confined_llm_topology();
         let artifact = test_artifact();
         let sig = 0x2468_ACE0;
         let policy = KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(sig, 0),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         };
 
-        // 1. Authorized non-calm turn with verified Actual x Actual seam -> produces phase deltas.
+        // 1. Authorized non-nominal turn with verified Actual x Actual seam -> phase deltas.
         let mut st_auth = KernelState::new(4_000, 0);
         let mut in_auth = KernelInput::empty();
-        in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+        in_auth.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
         in_auth.observations[0] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,
@@ -230,7 +231,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_auth.observations[1] = PortObservation {
             locality_sig: sig,
@@ -243,7 +244,7 @@ mod tests {
             confidence_q7: 96,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_auth.observations[4] = PortObservation {
             locality_sig: sig,
@@ -256,7 +257,7 @@ mod tests {
             confidence_q7: 80,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         let dec_auth = step_kernel(&topo, &policy, &mut st_auth, &in_auth);
         let clearance = dec_auth
@@ -269,23 +270,23 @@ mod tests {
         assert_eq!(steered.layer_mask, artifact.layer_mask);
         assert!(steered.phase_deltas_rad.iter().any(|&r| r.abs() > 1e-6));
 
-        // 2. Calm turn -> zero clearance -> steer_decision returns None.
+        // 2. Nominal turn -> zero clearance -> steer_decision returns None.
         let mut st_calm = KernelState::new(4_000, 0);
         let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_calm.observations[0] = in_auth.observations[0];
         in_calm.observations[1] = in_auth.observations[1];
         let dec_calm = step_kernel(&topo, &policy, &mut st_calm, &in_calm);
-        assert!(dec_calm.early_calm_return);
+        assert!(dec_calm.early_nominal_return);
         assert!(dec_calm.action_clearance().is_none());
         assert!(DeepRopeSteerer::steer_decision(&dec_calm, &artifact).is_none());
-        // Even presenting a foreign Action clearance against a calm decision fails closed (`None`).
+        // Even presenting a foreign Action clearance against a nominal decision fails closed.
         assert!(DeepRopeSteerer::steer_authorized(clearance, &dec_calm, &artifact).is_none());
 
         // 3. PolicyVeto (TAINTED_EGRESS_TRIAD) -> zero clearance -> steer_decision returns None.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = in_auth;
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3, 0);
+        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
         in_veto.observations[2] = PortObservation {
             locality_sig: sig,
             pressure_q15: 0,
@@ -297,7 +298,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         in_veto.observations[3] = PortObservation {
             locality_sig: sig,
@@ -310,7 +311,7 @@ mod tests {
             confidence_q7: Q7_MAX,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         };
         let dec_veto = step_kernel(&topo, &policy, &mut st_veto, &in_veto);
         assert!(dec_veto.turn_taint_vetoed);

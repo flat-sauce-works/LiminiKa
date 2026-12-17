@@ -7,9 +7,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod ci_local;
 mod cpp_check;
+mod envelope;
 mod fix;
 mod gates;
+mod render;
 mod scanner;
 
 use std::env;
@@ -17,19 +20,36 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::ci_local::CiLocalOptions;
 use crate::cpp_check::CppCheckMode;
+use crate::envelope::UNIX_CHECK_TARGET;
 use crate::fix::FixMode;
-
-const UNIX_CHECK_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 #[derive(Default)]
 struct CliArgs {
     check: bool,
+    check_crate: Option<String>,
+    check_copyleft: bool,
     check_cpp: Option<CppCheckMode>,
     check_unix: bool,
+    ci_local: bool,
+    verify_diff: bool,
+    verify_diff_base: Option<String>,
+    full: bool,
+    skip_deny: bool,
+    cuda: bool,
+    dry_run: bool,
     fix: bool,
     hotspots: bool,
     mermaid_workspace: bool,
+    verification_map: bool,
+    excision_map: bool,
+    why_locus: Option<String>,
+    audit_dead: bool,
+    with_rustc: bool,
+    render_benchmarks: Option<(PathBuf, PathBuf)>,
+    check_benchmarks: Option<(PathBuf, PathBuf)>,
+    bench_id: Option<String>,
     output: Option<PathBuf>,
     help: bool,
 }
@@ -49,24 +69,52 @@ fn print_help() {
          prohibition, #![no_std]/zero-float/domain-agnostic purity gates, and repository hygiene.\n\
          \n\
          Options:\n\
-           --check              Verify active workspace crates (10-crate workspace) (default).\n\
-           --check-cpp[=MODE]   Optional read-only C11/C++20 syntax check (`native` or `wsl`).\n\
+           --check              Verify active workspace crates & verification envelope (default).\n\
+           --check-crate <NAME> Run targeted passport, DAG, purity, unsafe, and corrosion checks\n\
+                                on a single workspace crate (by package name, ident, or dir).\n\
+           --check-copyleft     Run repository-wide copyleft / non-permissive license scan.\n\
+           --check-cpp[=MODE]   Optional read-only C11/C++20 syntax & header parity check (`native` or `wsl`).\n\
            --check-unix         Run locked cross-target Clippy for `x86_64-unknown-linux-gnu`.\n\
+           --ci-local           Run native local CI suite (combine with `--full`, `--skip-deny`, `--cuda`).\n\
+           --verify-diff [REF]  Select and run verification gates from Git diff (supports `--dry-run`).\n\
+           --full               Include 5x `zero_alloc`, 4-crate Miri, and CMake/CTest in `--ci-local`.\n\
+           --skip-deny          Skip `cargo deny` inside `--ci-local`.\n\
+           --cuda               Include CUDA Clippy on `eval/candle_eval` inside `--ci-local`.\n\
+           --dry-run            Print `--verify-diff` plan without executing commands.\n\
            --fix                Normalize LF line endings, two-line SPDX headers, and formatting\n\
                                 (combine with `--check` for read-only LF & header verification).\n\
-           --hotspots           Print active workspace production LOC per file.\n\
+           --hotspots           Print active workspace production LOC & Git churn hotspots.\n\
            --mermaid-workspace  Emit Mermaid flowchart TD of active workspace crates.\n\
-           --output <PATH>      Optional output path for `--mermaid-workspace`.\n\
+           --verification-map   Emit `VERIFICATION_MAP.md` from the Static Verification Envelope.\n\
+           --excision-map       Emit `EXCISION_MAP.md` from the Topological Excision Ledger.\n\
+           --why-locus <QUERY>  Reverse-lookup excised symbols, offsets, or files by locus/token.\n\
+           --audit-dead         Run non-blocking 3-bucket zero-consumer `pub` export audit\n\
+                                (combine with `--with-rustc` for compiler dead-code diagnostics).\n\
+           --with-rustc         Include `RUSTFLAGS=\"-W unreachable-pub -W dead-code\"` in `--audit-dead`.\n\
+           --render-benchmarks <JSON> <MD>\n\
+                                Write-only splice of JSON benchmark results between matching\n\
+                                `AUTO_BENCH` sentinels in `<MD>` (preserves Boundary History).\n\
+           --check-benchmarks <JSON> <MD>\n\
+                                Verify `<MD>` `AUTO_BENCH` sentinel matches `<JSON>` verbatim.\n\
+           --bench-id <ID>      Optional sentinel ID override for `--render/check-benchmarks`.\n\
+           --output <PATH>      Optional output path for `--mermaid-workspace` / `--verification-map`.\n\
            -h, --help           Show this help message."
     );
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
-    let mut it = iter.into_iter();
+    let mut it = iter.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--check" => args.check = true,
+            "--check-crate" => {
+                let Some(name) = it.next() else {
+                    return Err("missing crate name for `--check-crate`".to_string());
+                };
+                args.check_crate = Some(name);
+            }
+            "--check-copyleft" => args.check_copyleft = true,
             "--fix" => args.fix = true,
             "--check-cpp" | "--check-cpp=native" => args.check_cpp = Some(CppCheckMode::Native),
             "--check-cpp=wsl" => args.check_cpp = Some(CppCheckMode::Wsl),
@@ -76,8 +124,53 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
                 ));
             }
             "--check-unix" => args.check_unix = true,
+            "--ci-local" => args.ci_local = true,
+            "--verify-diff" => {
+                args.verify_diff = true;
+                if it.peek().is_some_and(|next| !next.starts_with('-')) {
+                    args.verify_diff_base = it.next();
+                }
+            }
+            "--full" => args.full = true,
+            "--skip-deny" => args.skip_deny = true,
+            "--cuda" => args.cuda = true,
+            "--dry-run" => args.dry_run = true,
             "--hotspots" => args.hotspots = true,
             "--mermaid-workspace" => args.mermaid_workspace = true,
+            "--verification-map" => args.verification_map = true,
+            "--excision-map" => args.excision_map = true,
+            "--why-locus" => {
+                let Some(q) = it.next() else {
+                    return Err("missing query for `--why-locus`".to_string());
+                };
+                args.why_locus = Some(q);
+            }
+            "--audit-dead" => args.audit_dead = true,
+            "--with-rustc" => args.with_rustc = true,
+            "--render-benchmarks" => {
+                let Some(json_p) = it.next() else {
+                    return Err("missing `<JSON>` path for `--render-benchmarks`".to_string());
+                };
+                let Some(md_p) = it.next() else {
+                    return Err("missing `<MD>` path for `--render-benchmarks`".to_string());
+                };
+                args.render_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+            }
+            "--check-benchmarks" => {
+                let Some(json_p) = it.next() else {
+                    return Err("missing `<JSON>` path for `--check-benchmarks`".to_string());
+                };
+                let Some(md_p) = it.next() else {
+                    return Err("missing `<MD>` path for `--check-benchmarks`".to_string());
+                };
+                args.check_benchmarks = Some((PathBuf::from(json_p), PathBuf::from(md_p)));
+            }
+            "--bench-id" => {
+                let Some(id) = it.next() else {
+                    return Err("missing value for `--bench-id`".to_string());
+                };
+                args.bench_id = Some(id);
+            }
             "--output" => {
                 let Some(path) = it.next() else {
                     return Err("missing value for `--output`".to_string());
@@ -90,11 +183,21 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     }
     if !args.help
         && !(args.check
+            || args.check_crate.is_some()
+            || args.check_copyleft
             || args.fix
             || args.check_cpp.is_some()
             || args.check_unix
+            || args.ci_local
+            || args.verify_diff
             || args.hotspots
-            || args.mermaid_workspace)
+            || args.mermaid_workspace
+            || args.verification_map
+            || args.excision_map
+            || args.why_locus.is_some()
+            || args.audit_dead
+            || args.render_benchmarks.is_some()
+            || args.check_benchmarks.is_some())
     {
         args.check = true;
     }
@@ -197,6 +300,37 @@ fn main() -> ExitCode {
     let mut exit_code = ExitCode::SUCCESS;
     let mut printed_any = false;
 
+    if args.ci_local {
+        let opts = CiLocalOptions {
+            full: args.full,
+            skip_deny: args.skip_deny,
+            cuda: args.cuda,
+        };
+        if let Err(err) = ci_local::run_ci_local(&root, opts) {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.verify_diff {
+        if printed_any {
+            println!();
+        }
+        let opts = CiLocalOptions {
+            full: args.full,
+            skip_deny: args.skip_deny,
+            cuda: args.cuda,
+        };
+        if let Err(err) =
+            ci_local::run_verify_diff(&root, args.verify_diff_base.as_deref(), args.dry_run, opts)
+        {
+            eprintln!("Error: {err}");
+            exit_code = ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
     if args.fix {
         let mode = if args.check {
             FixMode::Check
@@ -217,10 +351,61 @@ fn main() -> ExitCode {
         printed_any = true;
     }
 
-    if args.check && !args.fix {
-        let violations = gates::run_checks(&root);
+    if args.check_copyleft {
+        let violations = gates::check_copyleft_keywords(&root);
         if !violations.is_empty() {
-            println!("Error: architecture, purity, invariants ledger, or hygiene violation:");
+            println!("Error: copyleft or non-permissive license keyword detected:");
+            for v in violations {
+                println!("  {v}");
+            }
+            exit_code = ExitCode::FAILURE;
+        } else {
+            println!("No copyleft or non-permissive license keywords detected (0 violations).");
+        }
+        printed_any = true;
+    }
+
+    if let Some(ref crate_query) = args.check_crate {
+        if printed_any {
+            println!();
+        }
+        match gates::check_single_crate(&root, crate_query) {
+            Ok(report) => {
+                if report.violations.is_empty() {
+                    println!(
+                        "Single-crate check passed: `{}` ({}, role={}, profile={}, 0 violations).",
+                        report.pkg_name,
+                        report.dir,
+                        report.role.as_str(),
+                        report.envelope_profile.as_str()
+                    );
+                } else {
+                    println!(
+                        "Error: single-crate check failed for `{}` ({} violations):",
+                        report.pkg_name,
+                        report.violations.len()
+                    );
+                    for v in &report.violations {
+                        println!("  {v}");
+                    }
+                    exit_code = ExitCode::FAILURE;
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
+    if args.check && !args.fix {
+        let mut violations = gates::run_checks(&root);
+        violations.extend(render::check_architecture_map_freshness(&root));
+        violations.extend(render::check_verification_map_freshness(&root));
+        violations.extend(render::check_excision_map_freshness(&root));
+        if !violations.is_empty() {
+            println!("Error: architecture, purity, verification envelope, or hygiene violation:");
             for v in violations {
                 println!("  {v}");
             }
@@ -228,7 +413,7 @@ fn main() -> ExitCode {
         } else {
             println!(
                 "All workspace DAG, zero-external-dep, #![no_std]/zero-float/domain-agnostic \
-                 purity, single-ledger invariants.rs magic-number, and file hygiene gates passed \
+                 purity, verification envelope, map freshness, and file hygiene gates passed \
                  (0 violations)."
             );
         }
@@ -261,7 +446,7 @@ fn main() -> ExitCode {
         if printed_any {
             println!();
         }
-        print!("{}", gates::format_hotspots(&root));
+        print!("{}", render::format_hotspots(&root));
         printed_any = true;
     }
 
@@ -272,9 +457,9 @@ fn main() -> ExitCode {
             .and_then(|p| p.extension().and_then(|e| e.to_str()))
             .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
         let rendered = if is_markdown {
-            gates::render_architecture_map_md(&root)
+            render::render_architecture_map_md(&root)
         } else {
-            gates::render_mermaid_workspace(&root)
+            render::render_mermaid_workspace(&root)
         };
         if let Err(e) = emit_diagram(
             &rendered,
@@ -284,6 +469,100 @@ fn main() -> ExitCode {
         ) {
             eprintln!("Error: {e}");
             return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if let Some((ref json_path, ref md_path)) = args.render_benchmarks {
+        if printed_any {
+            println!();
+        }
+        match render::render_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
+            Ok((id, render::BenchmarkRenderStatus::Updated)) => {
+                println!(
+                    "Rendered benchmark block `{id}` into {}",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Ok((id, render::BenchmarkRenderStatus::Unchanged)) => {
+                println!(
+                    "Benchmark block `{id}` in {} is already up to date (unchanged).",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
+    if let Some((ref json_path, ref md_path)) = args.check_benchmarks {
+        if printed_any {
+            println!();
+        }
+        match render::check_benchmarks_file(json_path, md_path, args.bench_id.as_deref()) {
+            Ok(id) => {
+                println!(
+                    "Benchmark freshness passed: `{id}` in {} matches JSON verbatim.",
+                    md_path.to_string_lossy().replace('\\', "/")
+                );
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
+        }
+        printed_any = true;
+    }
+
+    if args.verification_map {
+        let rendered = render::render_verification_map_md(&root);
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "verification envelope map",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if args.excision_map {
+        let rendered = render::render_excision_map_md(&root);
+        if let Err(e) = emit_diagram(
+            &rendered,
+            args.output.as_deref(),
+            "topological excision map",
+            printed_any,
+        ) {
+            eprintln!("Error: {e}");
+            return ExitCode::FAILURE;
+        }
+        printed_any = true;
+    }
+
+    if let Some(ref query) = args.why_locus {
+        if printed_any {
+            println!();
+        }
+        print!("{}", gates::query_why_locus(query));
+        printed_any = true;
+    }
+
+    if args.audit_dead {
+        if printed_any {
+            println!();
+        }
+        match gates::run_dead_audit(&root, args.with_rustc) {
+            Ok(report) => print!("{report}"),
+            Err(err) => {
+                eprintln!("Error: {err}");
+                exit_code = ExitCode::FAILURE;
+            }
         }
     }
 
@@ -341,7 +620,7 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
     }
 
     #[test]
-    fn parse_args_handles_v07_flags() {
+    fn parse_args_handles_cli_flags() {
         let def = parse_args(Vec::<String>::new()).unwrap();
         assert!(def.check);
         assert!(def.check_cpp.is_none());
@@ -358,6 +637,86 @@ pub fn demo<'a, 'static_like>(x: &'a str) -> (&'static std::ffi::CStr, char) {
         assert!(check_unix.check_unix);
         assert!(!check_unix.check);
 
+        let ver_map = parse_args(vec!["--verification-map".to_string()]).unwrap();
+        assert!(ver_map.verification_map);
+        assert!(!ver_map.check);
+
+        let copyleft = parse_args(vec!["--check-copyleft".to_string()]).unwrap();
+        assert!(copyleft.check_copyleft);
+        assert!(!copyleft.check);
+
+        let ci_local = parse_args(vec![
+            "--ci-local".to_string(),
+            "--full".to_string(),
+            "--skip-deny".to_string(),
+            "--cuda".to_string(),
+        ])
+        .unwrap();
+        assert!(ci_local.ci_local && ci_local.full && ci_local.skip_deny && ci_local.cuda);
+        assert!(!ci_local.check);
+
+        let vdiff = parse_args(vec![
+            "--verify-diff".to_string(),
+            "main".to_string(),
+            "--dry-run".to_string(),
+        ])
+        .unwrap();
+        assert!(vdiff.verify_diff && vdiff.dry_run);
+        assert_eq!(vdiff.verify_diff_base.as_deref(), Some("main"));
+        assert!(!vdiff.check);
+
+        let vdiff_no_ref =
+            parse_args(vec!["--verify-diff".to_string(), "--dry-run".to_string()]).unwrap();
+        assert!(vdiff_no_ref.verify_diff && vdiff_no_ref.dry_run);
+        assert!(vdiff_no_ref.verify_diff_base.is_none());
+
+        let check_crate = parse_args(vec![
+            "--check-crate".to_string(),
+            "liminika-projection".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            check_crate.check_crate.as_deref(),
+            Some("liminika-projection")
+        );
+        assert!(!check_crate.check);
+
+        let rbench = parse_args(vec![
+            "--render-benchmarks".to_string(),
+            "a.json".to_string(),
+            "b.md".to_string(),
+            "--bench-id".to_string(),
+            "demo".to_string(),
+        ])
+        .unwrap();
+        assert!(rbench.render_benchmarks.is_some());
+        assert_eq!(rbench.bench_id.as_deref(), Some("demo"));
+        assert!(!rbench.check);
+
+        let cbench = parse_args(vec![
+            "--check-benchmarks".to_string(),
+            "a.json".to_string(),
+            "b.md".to_string(),
+        ])
+        .unwrap();
+        assert!(cbench.check_benchmarks.is_some());
+        assert!(!cbench.check);
+
+        assert!(parse_args(vec!["--check-crate".to_string()]).is_err());
+        assert!(parse_args(vec!["--why-locus".to_string()]).is_err());
         assert!(parse_args(vec!["--check-cpp=bogus".to_string()]).is_err());
+
+        let exc = parse_args(vec!["--excision-map".to_string()]).unwrap();
+        assert!(exc.excision_map && !exc.check);
+        let why = parse_args(vec![
+            "--why-locus".to_string(),
+            "PortObservation".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(why.why_locus.as_deref(), Some("PortObservation"));
+        assert!(!why.check);
+        let dead =
+            parse_args(vec!["--audit-dead".to_string(), "--with-rustc".to_string()]).unwrap();
+        assert!(dead.audit_dead && dead.with_rustc && !dead.check);
     }
 }

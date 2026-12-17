@@ -13,16 +13,16 @@ Strict confinement checks inspect binary `LMNK` headers (`CONTAINER_FLAG_LOCAL`)
 
 ---
 
-## 2. `LMNK` `0x0000_0700` Binary Container Format
+## 2. `LMNK` Container v3 (`0x0000_0900`) Binary Format
 
-Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0700` (`CONTAINER_VERSION_V07`).
+Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsafe`, `0 float`). The `LMNK` binary framing version is `0x0000_0900` (`CONTAINER_VERSION_V09`, unified with C-ABI `0x0000_0900`; older container versions are rejected unconditionally with `ContainerError::VersionMismatch`).
 
 ### 2.1 Header (`ContainerHeader`, 64 B, `align(64)`)
 
 | Offset | Type | Member | Invariant |
 | ---: | :--- | :--- | :--- |
-| `0..4` | `u32` | `magic` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian) |
-| `4..8` | `u32` | `version` | `0x0000_0700` (`CONTAINER_VERSION_V07`) |
+| `0..4` | `u32` | `signature` | `0x4B4E_4D4C` (`"LMNK"` Little-Endian, `CONTAINER_SIGNATURE`) |
+| `4..8` | `u32` | `version` | `0x0000_0900` (`CONTAINER_VERSION_V09`) |
 | `8..12` | `u32` | `topology_crc32` | Bound topology CRC32 (`0` when unbound) |
 | `12..16` | `u32` | `container_flags` | Known mask `0x1F`: `SNAPSHOT (1<<0)`, `COMPILED_CACHE (1<<1)`, `PORTABLE_PACKAGE (1<<2)`, `IMMUTABLE (1<<3)`, `LOCAL (1<<4)` |
 | `16..24` | `u64` | `total_size` | Exact container byte length (`<= 64 MiB`, `MAX_CONTAINER_BYTES`) |
@@ -30,10 +30,11 @@ Implemented in `crates/core/src/container.rs` (`#![no_std]`, `0 alloc`, `0 unsaf
 | `32..36` | `u32` | `section_table_offset` | Fixed at `64` (`CONTAINER_HEADER_BYTES`) |
 | `36..38` | `u16` | `section_count` | `0..=32` (`MAX_CONTAINER_SECTIONS`) |
 | `38..40` | `u16` | `header_size` | Fixed at `64` |
-| `40..60` | `[u8; 20]` | `reserved_future` | Must be all-zero |
+| `40..44` | `u32` | `section_table_crc32` | IEEE 802.3 CRC32 over the raw section directory bytes (`16 * section_count` bytes at offset `64`; `0` when `section_count == 0`) |
+| `44..60` | `[u8; 16]` | `reserved_future` | Must be all-zero (`CONTAINER_RESERVED_LEN = 16`) |
 | `60..64` | `u32` | `header_crc32` | IEEE 802.3 CRC32 over canonical bytes `0..60` |
 
-**Fail-closed header checks**: Any unknown flag bit (`container_flags & !0x1F != 0`), non-zero reserved bytes, or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
+**Fail-closed header checks**: Any unknown flag bit (`container_flags & !0x1F != 0`), non-zero reserved bytes, header or section-table CRC32 mismatch (100% 1-bit flip coverage across header, section directory `kind`/`flags`/`offset`/`length`/`payload_crc32`, alignment padding, and payloads), or simultaneous `PORTABLE_PACKAGE | LOCAL` (`ContainerError::LocalContamination`) is rejected immediately.
 
 ### 2.2 Section Directory (`SectionEntry`, 16 B) & Namespace Policy
 
@@ -42,7 +43,7 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 - Every `offset` is 64-byte aligned (`offset % 64 == 0`), monotonic, contiguous (with 64 B zero padding), and bounded within `total_size` using checked arithmetic.
 - Every payload has `length > 0` and matches its IEEE 802.3 `payload_crc32`. Duplicate `kind` IDs are unconditionally rejected.
 - **Namespace Policy (`is_valid_section_kind`)**:
-  - `0x0000..=0x00FF` (Core registry): IDs `1..=6` only; `0` and unassigned IDs fail closed.
+  - `0x0000..=0x00FF` (Core registry): IDs `1`, `2`, `3`, and `6` only (`0`, `4`, `5`, and unassigned IDs fail closed).
   - `0x0100..=0xFEFF` (Custom extensions): Open namespace for host/store/adapter payloads (e.g., `0x0100..=0x0105` for LLM Prebake v2, `0x0110` for immutable `.lmnkp` resource assets).
   - `0xFF00..=0xFFFF` (Reserved security): `0xFF01`, `0xFF02`, and `0xFF03` only.
 
@@ -52,9 +53,9 @@ Each entry at `64 + 16 * i` holds `(kind: u16, flags: u16, offset: u32, length: 
 | ---: | :--- | :--- | :--- |
 | `1` | `SECTION_KIND_TRACE_BANK` | `Lv.2 core` | Serialized `TraceBank` slots |
 | `2` | `SECTION_KIND_BOUND_BANK` | `Lv.2 core` | Serialized `BoundBank` axes & specs |
-| `3` | `SECTION_KIND_HORIZON_MAP` | `Lv.2 core` | Serialized `HorizonMap` pending seams |
-| `4` | `SECTION_KIND_TOPOLOGY` | `Lv.2 core` | Serialized `SpaceTopology` (`216 B`) |
-| `5` | `SECTION_KIND_VECTOR_BANK` | `Lv.2 core` | Signed Q0.7 vector slot bank |
+| `3` | `SECTION_KIND_PENDING_MAP` | `Lv.2 core` | Serialized `PendingMap` unresolved entries |
+| `4` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
+| `5` | _(reserved)_ | `Lv.2 core` | Reserved core section ID (rejected fail-closed) |
 | `6` | `SECTION_KIND_KERNEL_STATE` | `Lv.2 core` | Serialized `KernelState` (`20 B`) |
 | `0x0100..=0x0105` | `SECTION_PREBAKE_*` | `adapters/llm` | Prebake v2 metadata, `BasePriorProfile`, `NullCalibrationEnvelope`, neutral refs, steering vectors, and `0x0105` SimHash hyperplanes |
 | `0x0110` | `SECTION_KIND_IMMUTABLE_ASSET` | `Lv.3 store` | Sealed immutable resource payload (`PORTABLE_PACKAGE \| IMMUTABLE`) |
@@ -85,14 +86,14 @@ All cryptographic operations are isolated inside `crates/store` using 5 audited 
 
 ## 4. Portable `.lmnkp` Store-ZIP Package & Three-Stage Validation
 
-Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-party archive dependencies):
+Implemented in `crates/store/src/{zip_codec,package,fs_io}.rs` using pure Rust `std` (zero third-party archive dependencies):
 
 - **Archive Rules**: Method 0 (**Store-only**, uncompressed), `LMNKP_MAX_PACKAGE_BYTES = 64 MiB`, `LMNKP_MAX_ENTRIES = 64`, `LMNKP_MAX_NAME_BYTES = 256`. Rejects compression, encryption, data descriptors, multi-disk archives, ZIP64 sentinels, trailing bytes, duplicate or case-colliding names, span overlaps/gaps, LFH-vs-CD mismatches, and CRC32 mismatches.
 - **64-Byte Payload Alignment**: PKZIP extra-header ID `0x4C4D` (`"LM"`) aligns every `LMNK` resource container inside `resources/` to a 64-byte archive offset.
 - **Canonical Entries**: `manifest.json`, `source.lmnk`, `resources/<name>.bin` (64 B-aligned `PORTABLE_PACKAGE | IMMUTABLE` containers), `integrity.blake3` (default) or `integrity.sha256`, and optional `signature.ed25519`.
 - **Three-Stage Validation Check** (enforced on both packing and loading):
   1. **Extension check**: Rejects any `.lmnkl` entry name (case-insensitive).
-  2. **Binary flag check**: Inspects every entry beginning with `"LMNK"` magic regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
+  2. **Binary flag check**: Inspects every entry beginning with the `"LMNK"` format signature regardless of filename, rejecting `CONTAINER_FLAG_LOCAL` and malformed containers fail-closed.
   3. **Source-spec check**: Parses every `.lmnk` entry fail-closed via `liminika-spec`, rejecting `local_only` spaces, `.lmnkl` state bindings, and `ephemeral` restrictions.
 - **`--detach-local` & `public_base_crc32` Parity**: Passing `--detach-local` strips `local_only` subtrees and `.lmnkl` paths via `SpecDocument::detach_local()` before packing, preserving `TopologyAtlas::public_base_crc32()` bit-for-bit between the full local graph and the portable package.
 
@@ -100,12 +101,13 @@ Implemented in `crates/store/src/package.rs` using pure Rust `std` (zero third-p
 
 ## 5. Local `.lmnkl` Dormant State & Two-Track Path Guard
 
-Implemented in `crates/store/src/state_io.rs` and `crates/store/src/path_guard.rs`:
+Implemented in `crates/store/src/{state_io,path_guard,fs_io}.rs`:
 
-- **`.lmnkl` v2 Codec & `LocalStateStore`**:
-  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 2`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
-  - Section `0x0100` (`SECTION_HOST_META`, `96 B`) persists `schema_version` (`2`), `logical_epoch_id`, `last_active_unix_sec`, `evaporation_unit_sec`, `topology_crc32`, two-axis worldline clock fields (`last_seen_parent_epoch`, `phase_window_bits`), and the `64 B` `last_pulse` snapshot. Legacy schema v1 containers are rejected fail-closed (`UnsupportedSchema(1)`).
-  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `HorizonMap`) on load and applies unified RAM-hit / reload **absence evaporation** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::evaporation_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
+- **`.lmnkl` v3 Codec & `LocalStateStore`**:
+  - Stores a space's dormant state (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) in a `SNAPSHOT | LOCAL` container (`LMNKL_SCHEMA_VERSION = 3`) with bounded reads (`<= 64 MiB`), atomic unique-temp `create_new -> sync_all -> rename` writes with symlink/reparse checks, and optional Ed25519 signing.
+  - Section `0x0100` (`SECTION_HOST_META`, `112 B`) persists `schema_version` (`3`, `@0..4`), `logical_epoch_id` (`@4..8`), `last_active_unix_sec` (`@8..16`), `decay_unit_sec` (`@16..20`), `topology_crc32` (`@20..24`), two-axis space-epoch clock fields (`last_seen_parent_epoch` `@24..28`, `phase_window_bits` `@28..32`), `origin_flags` (`@32..36`, monotonically latching `HOST_META_FLAG_EVER_CONFIDENTIAL` / `HOST_META_FLAG_LOCAL_ONLY`), `space_binding_crc32` (`@36..40`), `8 B` zero-enforced `reserved` (`@40..48`), and the `64 B` `last_pulse` snapshot (`@48..112`).
+  - Entry points `decode_lmnkl_for_space` and `LocalStateStore::load_state_file_for_space` verify against `StateLoadExpectation`, rejecting legacy schema v1/v2 containers (`UnsupportedSchema(1|2)`), unknown `origin_flags` or non-zero `reserved` bytes (`ReservedBitsNonZero`), cross-space swaps (`SpaceBindingCrcMismatch`), and confidential-to-public downgrades (`ConfidentialDowngradeDenied`, without quarantining valid confined files).
+  - Enforces **4-section epoch parity** (`HostMeta`, `KernelState`, `TraceBank`, `BoundBank`, `PendingMap`) on load and applies unified RAM-hit / reload **absence decay** according to each space's clock mode (`HostPhysicalSec` at depth `<= 1` via `WallClockSec::decay_ticks_since()` with `.high_water()` NTP rollback protection; `ParentTurns` at depth `>= 2`; zero decay for `Timeless`).
   - **Fail-closed `.corrupt` quarantine**: Corrupted, oversized, or tampered `.lmnkl` files are quarantined to `*.lmnkl.corrupt` (with symlink/reparse rejection on the target path) rather than crashing or loading partial state.
 - **Two-Track Path Sanitizer**:
   - **Track A (`liminika-host::path_policy`, pure string, `0 std::fs`, WASM)**: Validates POSIX relative archive paths; rejects `..`, `\`, `:`, control bytes, Windows forbidden chars, trailing `.`/space, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, superscript variants, `CONIN$`, `CONOUT$`).

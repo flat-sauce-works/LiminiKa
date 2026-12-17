@@ -59,7 +59,7 @@ resource fast_table {{
 space root {{
     role = anchor
     allow_bypass = true
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
 
     port p0 {{
         slot = 0
@@ -93,7 +93,7 @@ space root {{
         role = subspace
         local_only = true
         state = "local/vault.lmnkl"
-        evaporation_unit_sec = 60
+        decay_unit_sec = 60
         restrict = local_only | no_egress
         uses = fast_table
     }}
@@ -124,7 +124,7 @@ space root {{
     }
 
     #[test]
-    fn rejects_portable_child_under_local_only_parent_and_float_knobs() {
+    fn rejects_portable_child_under_local_only_parent_and_float_literals() {
         let bad_tree = r#"
 space root {
     local_only = true
@@ -139,12 +139,12 @@ space root {
         let err = parse_and_validate_lmnk(bad_tree).unwrap_err();
         assert_eq!(err.kind, SpecErrorKind::PortableUnderLocalParent);
 
-        let float_knob = r#"
+        let float_literal = r#"
 space root {
     weight = 0.85
 }
 "#;
-        let err2 = parse_and_validate_lmnk(float_knob).unwrap_err();
+        let err2 = parse_and_validate_lmnk(float_literal).unwrap_err();
         assert_eq!(err2.kind, SpecErrorKind::LexError);
 
         let bad_digest = r#"
@@ -260,7 +260,7 @@ space s {
     fn validates_temporal_kind_depth_clock_rules_and_observes_links() {
         let valid = r#"
 space root {
-    evaporation_unit_sec = 86400
+    decay_unit_sec = 86400
     port p_anchor { slot = 0 role = anchor }
     port p_branch { slot = 1 role = subspace }
     port p_rules { slot = 2 role = timeless observes = shared_rules }
@@ -268,23 +268,23 @@ space root {
 
     space branch {
         parent_port = p_branch
-        evaporation_unit_sec = 3600
+        decay_unit_sec = 3600
 
         space leaf {
-            parent_evap_epochs = 8
+            parent_decay_epochs = 8
             observes = shared_rules
         }
     }
 
     space shared_rules {
         kind = timeless
-        role = timeless | read_only
+        role = timeless
     }
 }
 "#;
-        let doc = parse_and_validate_lmnk(valid).expect("valid v0.8 .lmnk");
+        let doc = parse_and_validate_lmnk(valid).expect("valid canonical .lmnk");
         assert_eq!(doc.spaces[3].kind, SpecTemporalKind::Timeless);
-        assert_eq!(doc.spaces[2].parent_evap_epochs, Some(8));
+        assert_eq!(doc.spaces[2].parent_decay_epochs, Some(8));
         assert_eq!(doc.spaces[2].observes, vec!["shared_rules"]);
         assert_eq!(
             doc.spaces[0].ports[2].observes.as_deref(),
@@ -292,15 +292,15 @@ space root {
         );
         // Canonical render roundtrips idempotently.
         let rendered = doc.render_canonical();
-        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical v0.8");
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical .lmnk");
         assert_eq!(reparsed.render_canonical(), rendered);
 
-        // 1. Reject depth >= 2 with non-zero evaporation_unit_sec.
+        // 1. Reject depth >= 2 with non-zero decay_unit_sec.
         let bad_depth2 = r#"
 space r {
     space b {
         space leaf {
-            evaporation_unit_sec = 60
+            decay_unit_sec = 60
         }
     }
 }
@@ -310,10 +310,10 @@ space r {
             SpecErrorKind::InvalidStructure
         );
 
-        // 2. Reject timeless space with non-zero evaporation or parent_evap_epochs.
+        // 2. Reject timeless space with non-zero evaporation or parent_decay_epochs.
         for bad_tl in [
-            "space t { kind = timeless evaporation_unit_sec = 60 }\n",
-            "space t { kind = timeless parent_evap_epochs = 4 }\n",
+            "space t { kind = timeless decay_unit_sec = 60 }\n",
+            "space t { kind = timeless parent_decay_epochs = 4 }\n",
         ] {
             assert_eq!(
                 parse_and_validate_lmnk(bad_tl).unwrap_err().kind,
@@ -348,5 +348,165 @@ space pub_root {
                 .kind,
             SpecErrorKind::InvalidStructure
         );
+    }
+
+    #[test]
+    fn validates_egress_path_two_tier_rules_parent_cycles_and_uses_dedup() {
+        // 1. Hard error: `egress_path = true` lane with zero `egress_sink` ports in `ports`.
+        let no_sink = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_data { slot = 1 role = subspace }
+    lane bad_egress {
+        ports = p_anchor | p_data
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(no_sink).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 2. Hard error: `egress_path = true` lane omits `egress_sink` from `required` when a
+        //    `residual` or confined port exists in the same space.
+        let missing_req_with_residual = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    port p_res { slot = 2 role = residual }
+    lane leaky_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        assert_eq!(
+            parse_and_validate_lmnk(missing_req_with_residual)
+                .unwrap_err()
+                .kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 3. Valid when `p_egress` is in `required` (0 lint diagnostics).
+        let safe_egress = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    port p_res { slot = 2 role = residual }
+    lane safe_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor | p_egress
+        egress_path = true
+    }
+}
+"#;
+        let safe_doc = parse_and_validate_lmnk(safe_egress).expect("safe egress must pass");
+        assert!(lint_document(&safe_doc).is_empty());
+
+        // 4. Non-breaking advisory lint on space without residual/confined ports.
+        let advisory_egress = r#"
+space s {
+    port p_anchor { slot = 0 role = anchor }
+    port p_egress { slot = 1 role = subspace tags = egress_sink }
+    lane loose_egress {
+        ports = p_anchor | p_egress
+        required = p_anchor
+        egress_path = true
+    }
+}
+"#;
+        let adv_doc = parse_and_validate_lmnk(advisory_egress).expect("advisory spec still valid");
+        let diags = lint_document(&adv_doc);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags[0].kind,
+            SpecDiagnosticKind::EgressLaneMissingRequiredSink
+        );
+
+        // 5. Direct AST self-parent and 2-node parent cycle rejection.
+        let mut self_cycle = parse_and_validate_lmnk("space a {}\n").unwrap();
+        self_cycle.spaces[0].parent = Some("a".to_string());
+        assert_eq!(
+            validate_document(&self_cycle).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+        let mut two_cycle = parse_and_validate_lmnk("space a {}\nspace b {}\n").unwrap();
+        two_cycle.spaces[0].parent = Some("b".to_string());
+        two_cycle.spaces[1].parent = Some("a".to_string());
+        assert_eq!(
+            validate_document(&two_cycle).unwrap_err().kind,
+            SpecErrorKind::InvalidStructure
+        );
+
+        // 6. Repeated `uses` deduplicates onto a single canonical line and round-trips.
+        let dup_uses = r#"
+resource asset_a {
+    path = "assets/a.bin"
+    blake3 = "0000000000000000000000000000000000000000000000000000000000000000"
+}
+resource asset_b {
+    path = "assets/b.bin"
+    blake3 = "1111111111111111111111111111111111111111111111111111111111111111"
+}
+space root {
+    uses = asset_a | asset_a | asset_b | asset_a
+}
+"#;
+        let doc = parse_and_validate_lmnk(dup_uses).expect("dup uses valid");
+        let rendered = doc.render_canonical();
+        assert!(rendered.contains("uses = asset_a | asset_b"));
+        assert_eq!(rendered.matches("uses =").count(), 1);
+        let reparsed = parse_and_validate_lmnk(&rendered).expect("reparse canonical");
+        assert_eq!(reparsed.render_canonical(), rendered);
+    }
+
+    #[test]
+    fn rejects_bom_bidi_zero_width_duplicate_scalar_keys_nested_parent_and_roundtrips_escapes() {
+        // 1. UTF-8 BOM, NUL, C1 control, BiDi overrides, and zero-width characters are rejected
+        //    everywhere (including inside comments and string literals).
+        for bad in [
+            "\u{FEFF}space root { role = anchor }\n",
+            "space root { // \u{202E}hidden\n role = anchor }\n",
+            "space root { // \u{200B}zw\n role = anchor }\n",
+            "space root { state = \"a\u{2066}b.lmnkl\" }\n",
+            "space root { // \u{0085}c1\n role = anchor }\n",
+            "space root { state = \"a\0b.lmnkl\" }\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(bad).unwrap_err().kind,
+                SpecErrorKind::LexError,
+                "expected LexError for {bad:?}"
+            );
+        }
+
+        // 2. Duplicate scalar keys inside space/port/lane and explicit parent inside nested space.
+        for dup in [
+            "space r { local_only = false\n local_only = true }\n",
+            "space r { kind = temporal\n kind = timeless }\n",
+            "space r { allow_bypass = true\n allow_bypass = false }\n",
+            "space r { port p0 { slot = 0\n slot = 1 } }\n",
+            "space r { port p0 { role = anchor }\n lane l { ports = p0\n bypass_ok = true\n bypass_ok = false } }\n",
+            "space r {\n space c { parent = r }\n}\n",
+        ] {
+            assert_eq!(
+                parse_and_validate_lmnk(dup).unwrap_err().kind,
+                SpecErrorKind::SyntaxError,
+                "expected SyntaxError for {dup:?}"
+            );
+        }
+
+        // 3. String escapes in raw parsing + render_canonical round-trip equivalence.
+        let escaped_raw = "space r { state = \"dir/\\\"quoted\\\"\\\\x\\t1.lmnkl\" }\n";
+        let doc = parse_lmnk_raw(escaped_raw).expect("parse escaped string");
+        assert_eq!(
+            doc.spaces[0].state_path.as_deref(),
+            Some("dir/\"quoted\"\\x\t1.lmnkl")
+        );
+        let rendered = doc.render_canonical();
+        let reparsed = parse_lmnk_raw(&rendered).expect("reparse escaped canonical");
+        assert_eq!(reparsed.spaces[0].state_path, doc.spaces[0].state_path);
     }
 }

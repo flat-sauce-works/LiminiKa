@@ -1,68 +1,87 @@
 // name: crates/ffi/src/state_banks.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Category 4: In-place fixed-capacity state-bank C-ABI exports (`lmnk_trace_bank_step`,
-//! `lmnk_bound_bank_observe`, `lmnk_horizon_map_step`).
+//! Category 4: Zero-copy in-place fixed-capacity state-bank C-ABI exports
+//! (`lmnk_trace_bank_step`, `lmnk_bound_bank_observe`, `lmnk_pending_map_step`).
 
 use core::mem::size_of;
 
 use liminika_core::{
-    BoundBank, BoundSummary, HorizonEntry, HorizonMap, TraceBank, TraceDeposit, TraceSlot,
+    BoundSummary, NO_SLOT_INDEX, TraceDeposit, TraceSlot, bound_slice_observe_in_place,
+    bound_slice_summary, pending_slots_len, pending_slots_probe_actual,
+    pending_slots_retain_predicted, pending_slots_tick_decay, pending_slots_validate,
+    trace_slots_counts, trace_slots_decay_all, trace_slots_deposit, trace_slots_recall_and_consume,
+    trace_slots_validate,
 };
 use liminika_kernel::{
-    CutFace, DECAY_SHIFT_MAX, PhysicalBoundSpec, ResourceBound, SEAM_POLARITY_ACTUAL,
-    SEAM_POLARITY_PREDICTED, SeamMatchInfo,
+    ChannelFace, DECAY_SHIFT_MAX, JUNCTION_POLARITY_ACTUAL, JUNCTION_POLARITY_PREDICTED,
+    JunctionMatchInfo, PhysicalBoundSpec, ResourceBound,
 };
 use liminika_liminal::{
-    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, PolicyTag, Predicted, Q7_MAX, Q15_UNIT,
-    RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
+    Actual, LogicalEpoch, POLICY_TAG_EGRESS_SINK, POLICY_TAG_KNOWN_MASK, PolicyTag, Predicted,
+    Q7_MAX, Q15_UNIT, RESTRICT_KNOWN_MASK, RESTRICT_UPWARD_TAINT_MASK, TemporalKind,
 };
 
+use crate::ffi_ptr::BankTarget;
 use crate::types::{
     LMNK_BOUND_BANK_MAX_AXES, LMNK_BOUND_OP_INIT, LMNK_BOUND_OP_OBSERVE,
-    LMNK_ERR_CAPACITY_EXHAUSTED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE,
-    LMNK_HORIZON_MAP_CAPACITY, LMNK_HORIZON_OP_DECAY, LMNK_HORIZON_OP_INIT, LMNK_HORIZON_OP_PROBE,
-    LMNK_HORIZON_OP_RETAIN, LMNK_OK, LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DEPOSIT,
-    LMNK_TRACE_OP_EVAPORATE, LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBank,
-    LmnkBoundBankObserveParams, LmnkHorizonMap, LmnkHorizonMapStepParams, LmnkHorizonMapStepResult,
-    LmnkHorizonSlot, LmnkStatus, LmnkTraceBank, LmnkTraceBankStepParams, LmnkTraceBankStepResult,
+    LMNK_ERR_CAPACITY_EXHAUSTED, LMNK_ERR_INVALID_ARGUMENT, LMNK_ERR_INVALID_STATE, LMNK_OK,
+    LMNK_PENDING_MAP_CAPACITY, LMNK_PENDING_OP_DECAY, LMNK_PENDING_OP_INIT, LMNK_PENDING_OP_PROBE,
+    LMNK_PENDING_OP_RETAIN, LMNK_TRACE_BANK_CAPACITY, LMNK_TRACE_OP_DECAY, LMNK_TRACE_OP_DEPOSIT,
+    LMNK_TRACE_OP_INIT, LMNK_TRACE_OP_RECALL, LmnkBoundBank, LmnkBoundBankObserveParams,
+    LmnkPendingMap, LmnkPendingMapStepParams, LmnkPendingMapStepResult, LmnkPendingSlot,
+    LmnkStatus, LmnkTraceBank, LmnkTraceBankStepParams, LmnkTraceBankStepResult,
 };
-use crate::{ffi_guard, ptr_util, validate_struct_size};
-
-const NO_SLOT_INDEX: u16 = u16::MAX;
+use crate::{ffi_guard, ffi_ptr};
 
 // ===================================================================
 // 1. TraceBank<16> (`lmnk_trace_bank_step`)
 // ===================================================================
 
-fn load_trace_bank(raw: &LmnkTraceBank) -> Result<TraceBank<LMNK_TRACE_BANK_CAPACITY>, LmnkStatus> {
-    let mut bank = TraceBank::<LMNK_TRACE_BANK_CAPACITY>::empty();
-    let mut i = 0usize;
-    while i < LMNK_TRACE_BANK_CAPACITY {
-        if !bank.restore_slot(i, raw.slots[i]) {
-            return Err(LMNK_ERR_INVALID_STATE);
-        }
-        i += 1;
+fn validate_trace_params(p: &LmnkTraceBankStepParams) -> Result<bool, LmnkStatus> {
+    if p.reserved != [0; 3] {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
-    Ok(bank)
+    match p.op {
+        LMNK_TRACE_OP_INIT => Ok(true),
+        LMNK_TRACE_OP_DEPOSIT => {
+            if (p.policy_tag & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
+                || p.amount_q7 > Q7_MAX
+                || p.floor_q7 > Q7_MAX
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
+        }
+        LMNK_TRACE_OP_RECALL => {
+            if p.threshold_q7 > Q7_MAX
+                || p.emit_cost_q7 > Q7_MAX
+                || (p.forbid_tags & !POLICY_TAG_KNOWN_MASK) != 0
+                || (p.forbid_restrict & !RESTRICT_KNOWN_MASK) != 0
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
+        }
+        LMNK_TRACE_OP_DECAY => {
+            if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
+        }
+        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
+    }
 }
 
-fn store_trace_bank(bank: &TraceBank<LMNK_TRACE_BANK_CAPACITY>, dst: &mut LmnkTraceBank) {
-    let mut i = 0usize;
-    while i < LMNK_TRACE_BANK_CAPACITY {
-        if let Some(slot) = bank.get(i) {
-            dst.slots[i] = *slot;
-        }
-        i += 1;
-    }
-}
-
-/// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `EVAPORATE` step on a caller-owned 256-byte
-/// [`LmnkTraceBank`] (`0 alloc`, `0 float`).
+/// Executes one `INIT`, `DEPOSIT`, `RECALL`, or `DECAY` step directly in place on a
+/// caller-owned 256-byte [`LmnkTraceBank`] (`0 alloc`, `0 float`, `0` full-bank copy).
+/// On any error, `*bank_inout` and `*result_out` are left completely unchanged.
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// initialized storage for the duration of the call without mutable aliasing.
+/// storage for the duration of the call without mutable aliasing (`bank_inout` must be
+/// initialized for non-`INIT` operations).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_trace_bank_step(
@@ -71,55 +90,16 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
     result_out: *mut LmnkTraceBankStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        if let Err(code) = ptr_util::check_ptr_align(bank_inout) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(params) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(result_out) {
-            return code;
-        }
-        if ptr_util::ranges_overlap(
-            bank_inout.addr(),
-            size_of::<LmnkTraceBank>(),
-            params.addr(),
-            size_of::<LmnkTraceBankStepParams>(),
-        ) || ptr_util::ranges_overlap(
-            bank_inout.addr(),
-            size_of::<LmnkTraceBank>(),
-            result_out.addr(),
-            size_of::<LmnkTraceBankStepResult>(),
-        ) || ptr_util::ranges_overlap(
-            result_out.addr(),
-            size_of::<LmnkTraceBankStepResult>(),
-            params.addr(),
-            size_of::<LmnkTraceBankStepParams>(),
-        ) {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
-        let p = match unsafe { ptr_util::read_ref(params) } {
+        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
+        // non-null, alignment, disjointness, `struct_size`, and op-specific arguments BEFORE
+        // borrowing `bank_inout` as initialized `MutRef` (or write-only `OutSlot` on `INIT`).
+        let (p_ref, target, out_slot) = match unsafe {
+            ffi_ptr::acquire_bank_io(bank_inout, params, result_out, true, validate_trace_params)
+        } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
-        // `struct_size` initialized by caller.
-        let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-
-        if let Err(code) = validate_struct_size::<LmnkTraceBankStepParams>(p.struct_size) {
-            return code;
-        }
-        if let Err(code) = validate_struct_size::<LmnkTraceBankStepResult>(res_size) {
-            return code;
-        }
-        if p.reserved != [0; 5] {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-
+        let p = p_ref.get();
         let mut out = LmnkTraceBankStepResult {
             struct_size: size_of::<LmnkTraceBankStepResult>() as u32,
             id: 0,
@@ -135,42 +115,23 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
             reserved: [0; 3],
         };
 
-        if p.op == LMNK_TRACE_OP_INIT {
-            let init_bank = LmnkTraceBank {
-                slots: [TraceSlot::empty(); LMNK_TRACE_BANK_CAPACITY],
-            };
-            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
-            // forming `&mut` over uninitialized `bank_inout` during `INIT`.
-            if let Err(code) = unsafe { ptr_util::write_out(bank_inout, init_bank) } {
-                return code;
+        let mut bank_ref = match target {
+            BankTarget::Init(init_slot) => {
+                init_slot.write(LmnkTraceBank {
+                    slots: [TraceSlot::empty(); LMNK_TRACE_BANK_CAPACITY],
+                });
+                out_slot.write(out);
+                return LMNK_OK;
             }
-            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
-            // forming `&mut` over uninitialized tail members of `result_out`.
-            return match unsafe { ptr_util::write_out(result_out, out) } {
-                Ok(()) => LMNK_OK,
-                Err(code) => code,
-            };
-        }
-
-        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
-        // initialized `LmnkTraceBank`.
-        let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
+            BankTarget::Live(live) => live,
         };
+        let bank_pod = bank_ref.get_mut();
+        if !trace_slots_validate(&bank_pod.slots) {
+            return LMNK_ERR_INVALID_STATE;
+        }
 
         match p.op {
             LMNK_TRACE_OP_DEPOSIT => {
-                if (p.restrict_mask & !RESTRICT_KNOWN_MASK) != 0
-                    || p.amount_q7 > Q7_MAX
-                    || p.floor_q7 > Q7_MAX
-                {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let mut bank = match load_trace_bank(bank_pod) {
-                    Ok(b) => b,
-                    Err(code) => return code,
-                };
                 let deposit = TraceDeposit {
                     id: p.id,
                     locality_sig: p.locality_sig,
@@ -179,29 +140,28 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                     amount_q7: p.amount_q7,
                     floor_q7: p.floor_q7,
                 };
-                let Some(idx) = bank.deposit(deposit) else {
+                let Some(idx) = trace_slots_deposit(&mut bank_pod.slots, deposit) else {
+                    if p.amount_q7 == 0 && p.floor_q7 == 0 {
+                        return LMNK_ERR_INVALID_ARGUMENT;
+                    }
                     return LMNK_ERR_CAPACITY_EXHAUSTED;
                 };
-                store_trace_bank(&bank, bank_pod);
+                let (active, pinned) = trace_slots_counts(&bank_pod.slots);
                 out.id = p.id;
                 out.slot_index = idx as u16;
-                out.active_count = bank.active_count() as u16;
-                out.pinned_count = bank.pinned_count() as u16;
+                out.active_count = active as u16;
+                out.pinned_count = pinned as u16;
                 out.found = 1;
             }
             LMNK_TRACE_OP_RECALL => {
-                if p.threshold_q7 > Q7_MAX || p.emit_cost_q7 > Q7_MAX {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let mut bank = match load_trace_bank(bank_pod) {
-                    Ok(b) => b,
-                    Err(code) => return code,
-                };
-                if let Some(hit) = bank.recall_and_consume(
+                if let Some(hit) = trace_slots_recall_and_consume(
+                    &mut bank_pod.slots,
                     p.locality_sig,
                     p.sig_band_mask,
                     p.threshold_q7,
                     p.emit_cost_q7,
+                    p.forbid_tags,
+                    p.forbid_restrict,
                 ) {
                     out.id = hit.id;
                     out.slot_index = hit.slot_index as u16;
@@ -211,32 +171,21 @@ pub unsafe extern "C" fn lmnk_trace_bank_step(
                     out.policy_tag = hit.policy_tag.raw();
                     out.restrict_mask = hit.restrict_mask;
                 }
-                store_trace_bank(&bank, bank_pod);
-                out.active_count = bank.active_count() as u16;
-                out.pinned_count = bank.pinned_count() as u16;
+                let (active, pinned) = trace_slots_counts(&bank_pod.slots);
+                out.active_count = active as u16;
+                out.pinned_count = pinned as u16;
             }
-            LMNK_TRACE_OP_EVAPORATE => {
-                if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let mut bank = match load_trace_bank(bank_pod) {
-                    Ok(b) => b,
-                    Err(code) => return code,
-                };
-                let reclaimed = bank.evaporate_all(p.decay_shift);
-                store_trace_bank(&bank, bank_pod);
-                out.active_count = bank.active_count() as u16;
-                out.pinned_count = bank.pinned_count() as u16;
+            LMNK_TRACE_OP_DECAY => {
+                let reclaimed = trace_slots_decay_all(&mut bank_pod.slots, p.decay_shift);
+                let (active, pinned) = trace_slots_counts(&bank_pod.slots);
+                out.active_count = active as u16;
+                out.pinned_count = pinned as u16;
                 out.reclaimed_count = reclaimed as u16;
             }
             _ => return LMNK_ERR_INVALID_ARGUMENT,
         }
-        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes the
-        // complete result struct without requiring prior tail initialization.
-        match unsafe { ptr_util::write_out(result_out, out) } {
-            Ok(()) => LMNK_OK,
-            Err(code) => code,
-        }
+        out_slot.write(out);
+        LMNK_OK
     })
 }
 
@@ -257,83 +206,55 @@ const ZERO_RESOURCE_BOUND: ResourceBound = ResourceBound {
     baseline_q15: 0,
     headroom_q7: 0,
     deficit_q7: 0,
-    breach_streak: 0,
     status_flags: 0,
-    reserved: [0; 2],
+    reserved: [0; 3],
 };
 
-fn init_bound_bank_n<const N: usize>(
-    bank_pod: &mut LmnkBoundBank,
-    params: &LmnkBoundBankObserveParams,
-) -> Result<BoundSummary, LmnkStatus> {
-    let mut specs = [ZERO_BOUND_SPEC; N];
-    let mut init_base = [0u16; N];
-    let mut i = 0usize;
-    while i < N {
-        if params.samples_q15[i] > Q15_UNIT {
+fn validate_bound_params(p: &LmnkBoundBankObserveParams) -> Result<bool, LmnkStatus> {
+    if p.reserved != [0; 3] || p.reserved_tail != [0; 3] {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
+    }
+    let mut s = 0usize;
+    while s < LMNK_BOUND_BANK_MAX_AXES {
+        if p.specs[s].reserved != 0 {
             return Err(LMNK_ERR_INVALID_ARGUMENT);
         }
-        specs[i] = params.specs[i];
-        init_base[i] = params.samples_q15[i];
-        i += 1;
+        s += 1;
     }
-    let Some(bank) = BoundBank::<N>::new(specs, init_base) else {
-        return Err(LMNK_ERR_INVALID_ARGUMENT);
-    };
-    bank_pod.axis_count = N as u8;
-    bank_pod.reserved = [0; 3];
-    bank_pod.specs = [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES];
-    bank_pod.bounds = [ZERO_RESOURCE_BOUND; LMNK_BOUND_BANK_MAX_AXES];
-    let mut j = 0usize;
-    while j < N {
-        bank_pod.specs[j] = bank.specs()[j];
-        bank_pod.bounds[j] = bank.as_slice()[j];
-        j += 1;
-    }
-    Ok(bank.summary())
-}
-
-fn observe_bound_bank_n<const N: usize>(
-    bank_pod: &mut LmnkBoundBank,
-    params: &LmnkBoundBankObserveParams,
-) -> Result<BoundSummary, LmnkStatus> {
-    let mut specs = [ZERO_BOUND_SPEC; N];
-    let mut bounds = [ZERO_RESOURCE_BOUND; N];
-    let mut samples = [0u16; N];
-    let mut faults = [false; N];
-    let mut i = 0usize;
-    while i < N {
-        specs[i] = bank_pod.specs[i];
-        bounds[i] = bank_pod.bounds[i];
-        samples[i] = params.samples_q15[i];
-        faults[i] = ((params.fault_mask >> i) & 1) != 0;
-        i += 1;
-    }
-    let mut tail = N;
-    while tail < LMNK_BOUND_BANK_MAX_AXES {
-        if bank_pod.specs[tail] != ZERO_BOUND_SPEC || bank_pod.bounds[tail] != ZERO_RESOURCE_BOUND {
-            return Err(LMNK_ERR_INVALID_STATE);
+    match p.op {
+        LMNK_BOUND_OP_INIT => {
+            let n = p.axis_count as usize;
+            if n == 0 || n > LMNK_BOUND_BANK_MAX_AXES || p.fault_mask != 0 {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            let mut i = 0usize;
+            while i < n {
+                if !p.specs[i].is_valid() || p.samples_q15[i] > Q15_UNIT {
+                    return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                i += 1;
+            }
+            while i < LMNK_BOUND_BANK_MAX_AXES {
+                if p.specs[i] != ZERO_BOUND_SPEC || p.samples_q15[i] != 0 {
+                    return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                i += 1;
+            }
+            Ok(true)
         }
-        tail += 1;
+        LMNK_BOUND_OP_OBSERVE => Ok(false),
+        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
     }
-    let Some(mut bank) = BoundBank::<N>::from_parts(specs, bounds) else {
-        return Err(LMNK_ERR_INVALID_STATE);
-    };
-    let summary = bank.observe_all(&samples, &faults);
-    let mut j = 0usize;
-    while j < N {
-        bank_pod.bounds[j] = bank.as_slice()[j];
-        j += 1;
-    }
-    Ok(summary)
 }
 
-/// Executes `INIT` or `OBSERVE` on a caller-owned 132-byte multi-axis [`LmnkBoundBank`] (`1..=8`
-/// axes) and emits the folded 8-byte [`BoundSummary`] (`0 alloc`, `0 float`).
+/// Executes `INIT` or `OBSERVE` directly in place on a caller-owned 132-byte multi-axis
+/// [`LmnkBoundBank`] (`1..=8` axes) and emits the folded 8-byte [`BoundSummary`] (`0 alloc`,
+/// `0 float`, `0` full-bank copy). On any error, `*bank_inout` and `*summary_out` are unchanged.
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// initialized storage for the duration of the call without mutable aliasing.
+/// storage for the duration of the call without mutable aliasing (`bank_inout` must be
+/// initialized for `OBSERVE`).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lmnk_bound_bank_observe(
@@ -342,330 +263,232 @@ pub unsafe extern "C" fn lmnk_bound_bank_observe(
     summary_out: *mut BoundSummary,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        if let Err(code) = ptr_util::check_ptr_align(bank_inout) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(params) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(summary_out) {
-            return code;
-        }
-        if ptr_util::ranges_overlap(
-            bank_inout.addr(),
-            size_of::<LmnkBoundBank>(),
-            params.addr(),
-            size_of::<LmnkBoundBankObserveParams>(),
-        ) || ptr_util::ranges_overlap(
-            bank_inout.addr(),
-            size_of::<LmnkBoundBank>(),
-            summary_out.addr(),
-            size_of::<BoundSummary>(),
-        ) || ptr_util::ranges_overlap(
-            summary_out.addr(),
-            size_of::<BoundSummary>(),
-            params.addr(),
-            size_of::<LmnkBoundBankObserveParams>(),
-        ) {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
-        let p = match unsafe { ptr_util::read_ref(params) } {
+        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
+        // non-null, alignment, disjointness, `struct_size`, and nested `reserved == 0` BEFORE
+        // borrowing `bank_inout`.
+        let (p_ref, target, out_slot) = match unsafe {
+            ffi_ptr::acquire_bank_io(
+                bank_inout,
+                params,
+                summary_out,
+                false,
+                validate_bound_params,
+            )
+        } {
             Ok(v) => v,
             Err(code) => return code,
         };
+        let p = p_ref.get();
 
-        if let Err(code) = validate_struct_size::<LmnkBoundBankObserveParams>(p.struct_size) {
-            return code;
-        }
-        if p.reserved != [0; 3] || p.reserved_tail != [0; 3] {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-
-        let summary_res = match p.op {
-            LMNK_BOUND_OP_INIT => {
+        match target {
+            BankTarget::Init(init_slot) => {
+                let n = p.axis_count as usize;
                 let mut init_pod = LmnkBoundBank {
-                    axis_count: 0,
+                    axis_count: p.axis_count,
                     reserved: [0; 3],
                     specs: [ZERO_BOUND_SPEC; LMNK_BOUND_BANK_MAX_AXES],
                     bounds: [ZERO_RESOURCE_BOUND; LMNK_BOUND_BANK_MAX_AXES],
                 };
-                let res = match p.axis_count {
-                    1 => init_bound_bank_n::<1>(&mut init_pod, p),
-                    2 => init_bound_bank_n::<2>(&mut init_pod, p),
-                    3 => init_bound_bank_n::<3>(&mut init_pod, p),
-                    4 => init_bound_bank_n::<4>(&mut init_pod, p),
-                    5 => init_bound_bank_n::<5>(&mut init_pod, p),
-                    6 => init_bound_bank_n::<6>(&mut init_pod, p),
-                    7 => init_bound_bank_n::<7>(&mut init_pod, p),
-                    8 => init_bound_bank_n::<8>(&mut init_pod, p),
-                    _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-                };
-                match res {
-                    Ok(summary) => {
-                        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out`
-                        // avoids forming `&mut` over uninitialized `bank_inout` during `INIT`.
-                        if let Err(code) = unsafe { ptr_util::write_out(bank_inout, init_pod) } {
-                            return code;
-                        }
-                        Ok(summary)
-                    }
-                    Err(code) => Err(code),
+                let mut i = 0usize;
+                while i < n {
+                    init_pod.specs[i] = p.specs[i];
+                    init_pod.bounds[i] = ResourceBound::new(p.samples_q15[i]);
+                    i += 1;
                 }
+                let summary = bound_slice_summary(&init_pod.specs[..n], &init_pod.bounds[..n]);
+                init_slot.write(init_pod);
+                out_slot.write(summary);
+                LMNK_OK
             }
-            LMNK_BOUND_OP_OBSERVE => {
-                // SAFETY: Non-null, alignment, and disjointness verified above; `OBSERVE` requires
-                // an initialized `LmnkBoundBank`.
-                let bank_pod = match unsafe { ptr_util::read_mut(bank_inout) } {
-                    Ok(v) => v,
-                    Err(code) => return code,
-                };
-                if bank_pod.reserved != [0; 3]
-                    || bank_pod.axis_count == 0
-                    || (bank_pod.axis_count as usize) > LMNK_BOUND_BANK_MAX_AXES
-                {
+            BankTarget::Live(mut bank_ref) => {
+                let bank_pod = bank_ref.get_mut();
+                let n = bank_pod.axis_count as usize;
+                if bank_pod.reserved != [0; 3] || n == 0 || n > LMNK_BOUND_BANK_MAX_AXES {
                     return LMNK_ERR_INVALID_STATE;
                 }
-                if p.axis_count != 0 && p.axis_count != bank_pod.axis_count {
+                if p.axis_count != bank_pod.axis_count {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
-                let valid_fault_mask = if bank_pod.axis_count == 8 {
+                let valid_fault_mask = if n == LMNK_BOUND_BANK_MAX_AXES {
                     u8::MAX
                 } else {
-                    (1u8 << bank_pod.axis_count) - 1
+                    (1u8 << n) - 1
                 };
                 if (p.fault_mask & !valid_fault_mask) != 0 {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 }
-                match bank_pod.axis_count {
-                    1 => observe_bound_bank_n::<1>(bank_pod, p),
-                    2 => observe_bound_bank_n::<2>(bank_pod, p),
-                    3 => observe_bound_bank_n::<3>(bank_pod, p),
-                    4 => observe_bound_bank_n::<4>(bank_pod, p),
-                    5 => observe_bound_bank_n::<5>(bank_pod, p),
-                    6 => observe_bound_bank_n::<6>(bank_pod, p),
-                    7 => observe_bound_bank_n::<7>(bank_pod, p),
-                    8 => observe_bound_bank_n::<8>(bank_pod, p),
-                    _ => Err(LMNK_ERR_INVALID_STATE),
+                let mut i = 0usize;
+                while i < n {
+                    if p.samples_q15[i] > Q15_UNIT {
+                        return LMNK_ERR_INVALID_ARGUMENT;
+                    }
+                    if !bank_pod.specs[i].is_valid() || !bank_pod.bounds[i].is_valid() {
+                        return LMNK_ERR_INVALID_STATE;
+                    }
+                    i += 1;
                 }
-            }
-            _ => Err(LMNK_ERR_INVALID_ARGUMENT),
-        };
-
-        match summary_res {
-            Ok(summary) => {
-                // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
-                // forming `&mut` over uninitialized `summary_out`.
-                match unsafe { ptr_util::write_out(summary_out, summary) } {
-                    Ok(()) => LMNK_OK,
-                    Err(code) => code,
+                while i < LMNK_BOUND_BANK_MAX_AXES {
+                    if p.samples_q15[i] != 0 {
+                        return LMNK_ERR_INVALID_ARGUMENT;
+                    }
+                    if bank_pod.specs[i] != ZERO_BOUND_SPEC
+                        || bank_pod.bounds[i] != ZERO_RESOURCE_BOUND
+                    {
+                        return LMNK_ERR_INVALID_STATE;
+                    }
+                    i += 1;
                 }
+                let Some(summary) = bound_slice_observe_in_place(
+                    &bank_pod.specs[..n],
+                    &mut bank_pod.bounds[..n],
+                    &p.samples_q15[..n],
+                    p.fault_mask,
+                ) else {
+                    return LMNK_ERR_INVALID_ARGUMENT;
+                };
+                out_slot.write(summary);
+                LMNK_OK
             }
-            Err(code) => code,
         }
     })
 }
 
 // ===================================================================
-// 3. HorizonMap<16> (`lmnk_horizon_map_step`)
+// 3. PendingMap<16> (`lmnk_pending_map_step`)
 // ===================================================================
 
-fn load_horizon_map(
-    raw: &LmnkHorizonMap,
-) -> Result<HorizonMap<LMNK_HORIZON_MAP_CAPACITY>, LmnkStatus> {
-    let mut map = HorizonMap::<LMNK_HORIZON_MAP_CAPACITY>::empty();
-    let empty_slot = LmnkHorizonSlot::default();
-    let mut i = 0usize;
-    while i < LMNK_HORIZON_MAP_CAPACITY {
-        let slot = raw.slots[i];
-        if slot.reserved != [0; 3] {
-            return Err(LMNK_ERR_INVALID_STATE);
-        }
-        match slot.occupied {
-            0 => {
-                if slot != empty_slot {
-                    return Err(LMNK_ERR_INVALID_STATE);
-                }
-            }
-            1 => {
-                let Some(face) = CutFace::<Predicted>::from_raw_verified(slot.face) else {
-                    return Err(LMNK_ERR_INVALID_STATE);
-                };
-                let Some(entry) = HorizonEntry::from_verified_parts(
-                    face,
-                    slot.trace,
-                    LogicalEpoch::new(slot.born_epoch),
-                ) else {
-                    return Err(LMNK_ERR_INVALID_STATE);
-                };
-                if !map.restore_entry(i, entry) {
-                    return Err(LMNK_ERR_INVALID_STATE);
-                }
-            }
-            _ => return Err(LMNK_ERR_INVALID_STATE),
-        }
-        i += 1;
+fn validate_pending_params(p: &LmnkPendingMapStepParams) -> Result<bool, LmnkStatus> {
+    if p.reserved != [0; 3] || p.face.shape.reserved != [0; 3] {
+        return Err(LMNK_ERR_INVALID_ARGUMENT);
     }
-    Ok(map)
-}
-
-fn store_horizon_map(map: &HorizonMap<LMNK_HORIZON_MAP_CAPACITY>, dst: &mut LmnkHorizonMap) {
-    let mut i = 0usize;
-    while i < LMNK_HORIZON_MAP_CAPACITY {
-        if let Some(entry) = map.get(i) {
-            dst.slots[i] = LmnkHorizonSlot {
-                face: entry.face.into_raw(),
-                trace: entry.vessel.trace,
-                born_epoch: entry.vessel.born_epoch.raw(),
-                occupied: 1,
-                reserved: [0; 3],
+    match p.op {
+        LMNK_PENDING_OP_INIT => Ok(true),
+        LMNK_PENDING_OP_RETAIN => {
+            if p.face.polarity != JUNCTION_POLARITY_PREDICTED
+                || p.face.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
+                || ChannelFace::<Predicted>::from_raw_verified(p.face).is_none()
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
+        }
+        LMNK_PENDING_OP_PROBE => {
+            let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
             };
-        } else {
-            dst.slots[i] = LmnkHorizonSlot::default();
+            if p.face.polarity != JUNCTION_POLARITY_ACTUAL
+                || p.face.depth != 0
+                || !p.face.shape.is_valid()
+                || (p.face.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
+                || p.face.energy_q7 == 0
+                || p.face.energy_q7 > Q7_MAX
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            let mut c = 0usize;
+            while c < p.junction_policy.tag_clauses.len() {
+                if !p.junction_policy.tag_clauses[c].is_valid() {
+                    return Err(LMNK_ERR_INVALID_ARGUMENT);
+                }
+                c += 1;
+            }
+            if ChannelFace::<Actual>::actual_with_kind(
+                p.face.channel_id,
+                p.face.shape,
+                p.face.policy_tag,
+                p.face.restrict_mask,
+                p.face.energy_q7,
+                temporal_kind,
+                p.face.source_sig,
+            )
+            .is_none()
+            {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
         }
-        i += 1;
+        LMNK_PENDING_OP_DECAY => {
+            if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
+                return Err(LMNK_ERR_INVALID_ARGUMENT);
+            }
+            Ok(false)
+        }
+        _ => Err(LMNK_ERR_INVALID_ARGUMENT),
     }
 }
 
-/// Executes one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step on a caller-owned 512-byte
-/// [`LmnkHorizonMap`] (`0 alloc`, `0 float`).
+/// Executes one `INIT`, `RETAIN`, `PROBE`, or `DECAY` step directly in place on a caller-owned
+/// 512-byte [`LmnkPendingMap`] (`0 alloc`, `0 float`, `0` full-map copy). On any error,
+/// `*map_inout` and `*result_out` are left completely unchanged.
 ///
 /// # Safety
 /// Every pointer must either be `NULL` (rejected fail-closed) or point to valid, aligned
-/// initialized storage for the duration of the call without mutable aliasing.
+/// storage for the duration of the call without mutable aliasing (`map_inout` must be
+/// initialized for non-`INIT` operations).
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lmnk_horizon_map_step(
-    map_inout: *mut LmnkHorizonMap,
-    params: *const LmnkHorizonMapStepParams,
-    result_out: *mut LmnkHorizonMapStepResult,
+pub unsafe extern "C" fn lmnk_pending_map_step(
+    map_inout: *mut LmnkPendingMap,
+    params: *const LmnkPendingMapStepParams,
+    result_out: *mut LmnkPendingMapStepResult,
 ) -> LmnkStatus {
     ffi_guard(|| {
-        if let Err(code) = ptr_util::check_ptr_align(map_inout) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(params) {
-            return code;
-        }
-        if let Err(code) = ptr_util::check_ptr_align(result_out) {
-            return code;
-        }
-        if ptr_util::ranges_overlap(
-            map_inout.addr(),
-            size_of::<LmnkHorizonMap>(),
-            params.addr(),
-            size_of::<LmnkHorizonMapStepParams>(),
-        ) || ptr_util::ranges_overlap(
-            map_inout.addr(),
-            size_of::<LmnkHorizonMap>(),
-            result_out.addr(),
-            size_of::<LmnkHorizonMapStepResult>(),
-        ) || ptr_util::ranges_overlap(
-            result_out.addr(),
-            size_of::<LmnkHorizonMapStepResult>(),
-            params.addr(),
-            size_of::<LmnkHorizonMapStepParams>(),
-        ) {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-        // SAFETY: Non-null, alignment, and disjointness verified above.
-        let p = match unsafe { ptr_util::read_ref(params) } {
+        // SAFETY: Delegates exclusively to audited `ffi_ptr::acquire_bank_io`, which verifies
+        // non-null, alignment, disjointness, `struct_size`, and op-specific arguments BEFORE
+        // borrowing `map_inout` as initialized `MutRef` (or write-only `OutSlot` on `INIT`).
+        let (p_ref, target, out_slot) = match unsafe {
+            ffi_ptr::acquire_bank_io(map_inout, params, result_out, true, validate_pending_params)
+        } {
             Ok(v) => v,
             Err(code) => return code,
         };
-        // SAFETY: Non-null, alignment, and disjointness verified above; reads only leading
-        // `struct_size` initialized by caller.
-        let res_size = match unsafe { ptr_util::read_leading_struct_size(result_out) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepParams>(p.struct_size) {
-            return code;
-        }
-        if let Err(code) = validate_struct_size::<LmnkHorizonMapStepResult>(res_size) {
-            return code;
-        }
-        if p.reserved != [0; 3] {
-            return LMNK_ERR_INVALID_ARGUMENT;
-        }
-
-        let mut out = LmnkHorizonMapStepResult {
-            struct_size: size_of::<LmnkHorizonMapStepResult>() as u32,
-            match_info: SeamMatchInfo::empty(),
-            born_epoch: 0,
+        let p = p_ref.get();
+        let mut out = LmnkPendingMapStepResult {
+            struct_size: size_of::<LmnkPendingMapStepResult>() as u32,
+            match_info: JunctionMatchInfo::empty(),
+            created_epoch: 0,
             active_count: 0,
-            reaped_count: 0,
+            reclaimed_count: 0,
             found: 0,
             retained: 0,
             remaining_energy_q7: 0,
             reserved: 0,
+            reserved_tail: [0; 2],
         };
 
-        if p.op == LMNK_HORIZON_OP_INIT {
-            let init_map = LmnkHorizonMap {
-                slots: [LmnkHorizonSlot::default(); LMNK_HORIZON_MAP_CAPACITY],
-            };
-            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
-            // forming `&mut` over uninitialized `map_inout` during `INIT`.
-            if let Err(code) = unsafe { ptr_util::write_out(map_inout, init_map) } {
-                return code;
+        let mut map_ref = match target {
+            BankTarget::Init(init_slot) => {
+                init_slot.write(LmnkPendingMap {
+                    slots: [LmnkPendingSlot::empty(); LMNK_PENDING_MAP_CAPACITY],
+                });
+                out_slot.write(out);
+                return LMNK_OK;
             }
-            // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` avoids
-            // forming `&mut` over uninitialized tail members of `result_out`.
-            return match unsafe { ptr_util::write_out(result_out, out) } {
-                Ok(()) => LMNK_OK,
-                Err(code) => code,
-            };
+            BankTarget::Live(live) => live,
+        };
+        let map_pod = map_ref.get_mut();
+        if !pending_slots_validate(&map_pod.slots) {
+            return LMNK_ERR_INVALID_STATE;
         }
 
-        // SAFETY: Non-null, alignment, and disjointness verified above; non-INIT ops require an
-        // initialized `LmnkHorizonMap`.
-        let map_pod = match unsafe { ptr_util::read_mut(map_inout) } {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
-
         match p.op {
-            LMNK_HORIZON_OP_RETAIN => {
-                if p.face.polarity != SEAM_POLARITY_PREDICTED
-                    || p.face.policy_tag.has_any(POLICY_TAG_EGRESS_SINK)
-                {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let Some(pred) = CutFace::<Predicted>::from_raw_verified(p.face) else {
+            LMNK_PENDING_OP_RETAIN => {
+                let Some(pred) = ChannelFace::<Predicted>::from_raw_verified(p.face) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
-                let mut map = match load_horizon_map(map_pod) {
-                    Ok(m) => m,
-                    Err(code) => return code,
-                };
-                let retained = map.retain_predicted(pred, LogicalEpoch::new(p.epoch_id));
-                store_horizon_map(&map, map_pod);
-                out.active_count = map.len() as u16;
+                let retained = pending_slots_retain_predicted(
+                    &mut map_pod.slots,
+                    pred,
+                    LogicalEpoch::new(p.epoch_id),
+                );
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
                 out.retained = u8::from(retained);
             }
-            LMNK_HORIZON_OP_PROBE => {
+            LMNK_PENDING_OP_PROBE => {
                 let Some(temporal_kind) = TemporalKind::from_code(p.face.temporal_kind) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
-                if p.face.polarity != SEAM_POLARITY_ACTUAL
-                    || p.face.depth != 0
-                    || !p.face.shape.is_valid()
-                    || (p.face.restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) != 0
-                    || p.face.energy_q7 == 0
-                    || p.face.energy_q7 > Q7_MAX
-                {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let mut c = 0usize;
-                while c < p.seam_policy.tag_clauses.len() {
-                    if !p.seam_policy.tag_clauses[c].is_valid() {
-                        return LMNK_ERR_INVALID_ARGUMENT;
-                    }
-                    c += 1;
-                }
-                let Some(actual) = CutFace::<Actual>::actual_with_kind(
+                let Some(actual) = ChannelFace::<Actual>::actual_with_kind(
                     p.face.channel_id,
                     p.face.shape,
                     p.face.policy_tag,
@@ -676,39 +499,24 @@ pub unsafe extern "C" fn lmnk_horizon_map_step(
                 ) else {
                     return LMNK_ERR_INVALID_ARGUMENT;
                 };
-                let mut map = match load_horizon_map(map_pod) {
-                    Ok(m) => m,
-                    Err(code) => return code,
-                };
-                if let Some(hit) = map.probe_actual(&actual, &p.seam_policy) {
+                if let Some(hit) =
+                    pending_slots_probe_actual(&mut map_pod.slots, &actual, &p.junction_policy)
+                {
                     out.match_info = *hit.link.info();
-                    out.born_epoch = hit.born_epoch.raw();
+                    out.created_epoch = hit.created_epoch.raw();
                     out.found = 1;
                     out.remaining_energy_q7 = hit.remaining_energy_q7;
                 }
-                store_horizon_map(&map, map_pod);
-                out.active_count = map.len() as u16;
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
             }
-            LMNK_HORIZON_OP_DECAY => {
-                if p.decay_shift == 0 || p.decay_shift > DECAY_SHIFT_MAX {
-                    return LMNK_ERR_INVALID_ARGUMENT;
-                }
-                let mut map = match load_horizon_map(map_pod) {
-                    Ok(m) => m,
-                    Err(code) => return code,
-                };
-                let reaped = map.tick_decay(p.decay_shift);
-                store_horizon_map(&map, map_pod);
-                out.active_count = map.len() as u16;
-                out.reaped_count = reaped as u16;
+            LMNK_PENDING_OP_DECAY => {
+                let reclaimed = pending_slots_tick_decay(&mut map_pod.slots, p.decay_shift);
+                out.active_count = pending_slots_len(&map_pod.slots) as u16;
+                out.reclaimed_count = reclaimed as u16;
             }
             _ => return LMNK_ERR_INVALID_ARGUMENT,
         }
-        // SAFETY: Non-null, alignment, and disjointness verified above; `write_out` writes the
-        // complete result struct without requiring prior tail initialization.
-        match unsafe { ptr_util::write_out(result_out, out) } {
-            Ok(()) => LMNK_OK,
-            Err(code) => code,
-        }
+        out_slot.write(out);
+        LMNK_OK
     })
 }

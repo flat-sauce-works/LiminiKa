@@ -3,7 +3,7 @@
 
 //! Host-layer zero-overhead (`#[repr(transparent)]`) wall-clock and broker duration primitives.
 //!
-//! Wall-clock time ([`WallClockSec`], [`EvaporationUnitSec`]) and broker hysteresis duration
+//! Wall-clock time ([`WallClockSec`], [`DecayUnitSec`]) and broker hysteresis duration
 //! ([`HoldTicks`]) are strictly confined to `liminika-host` (`Lv.3`) and cannot be confused at
 //! compile time with clockless `Lv.0` [`liminika_liminal::LogicalEpoch`] or
 //! [`liminika_liminal::AgeEpochs`].
@@ -81,20 +81,15 @@ impl WallClockSec {
         if self.0 >= other.0 { self } else { other }
     }
 
-    /// Computes bounded absence evaporation ticks elapsed since `earlier` under `unit`, capped at
+    /// Computes bounded absence decay ticks elapsed since `earlier` under `unit`, capped at
     /// `max_ticks`.
     ///
     /// - `unit.is_disabled()` (`0`) returns `0` (deterministic test mode).
     /// - Clock rollback (`self < earlier`) returns `0`.
-    /// - Arbitrary multi-year sleep (`u64::MAX` elapsed) saturates cleanly at `max_ticks`.
+    /// - Arbitrary multi-year absence (`u64::MAX` elapsed) saturates cleanly at `max_ticks`.
     #[inline(always)]
     #[must_use]
-    pub const fn evaporation_ticks_since(
-        self,
-        earlier: Self,
-        unit: EvaporationUnitSec,
-        max_ticks: u32,
-    ) -> u32 {
+    pub const fn decay_ticks_since(self, earlier: Self, unit: DecayUnitSec, max_ticks: u32) -> u32 {
         let u = unit.raw() as u64;
         if u == 0 {
             return 0;
@@ -130,33 +125,33 @@ impl fmt::Display for WallClockSec {
     }
 }
 
-/// Host wall-clock evaporation step unit in seconds (`#[repr(transparent)]`, `4` bytes).
+/// Host wall-clock decay step unit in seconds (`#[repr(transparent)]`, `4` bytes).
 ///
-/// `EvaporationUnitSec::DISABLED` (`0`) disables wall-clock absence evaporation for deterministic
+/// `DecayUnitSec::DISABLED` (`0`) disables wall-clock absence decay for deterministic
 /// execution.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct EvaporationUnitSec(u32);
+pub struct DecayUnitSec(u32);
 
-impl EvaporationUnitSec {
-    /// Disables wall-clock absence evaporation (`0` seconds).
+impl DecayUnitSec {
+    /// Disables wall-clock absence decay (`0` seconds).
     pub const DISABLED: Self = Self(0);
 
-    /// Wraps a raw wall-clock evaporation unit in seconds (`0` disables evaporation).
+    /// Wraps a raw wall-clock decay unit in seconds (`0` disables decay).
     #[inline(always)]
     #[must_use]
     pub const fn new(sec: u32) -> Self {
         Self(sec)
     }
 
-    /// Returns the raw 32-bit evaporation unit in seconds.
+    /// Returns the raw 32-bit decay unit in seconds.
     #[inline(always)]
     #[must_use]
     pub const fn raw(self) -> u32 {
         self.0
     }
 
-    /// Returns `true` when wall-clock absence evaporation is disabled (`0`).
+    /// Returns `true` when wall-clock absence decay is disabled (`0`).
     #[inline(always)]
     #[must_use]
     pub const fn is_disabled(self) -> bool {
@@ -178,7 +173,7 @@ impl EvaporationUnitSec {
     }
 }
 
-impl fmt::Display for EvaporationUnitSec {
+impl fmt::Display for DecayUnitSec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}s", self.0)
     }
@@ -231,19 +226,19 @@ impl fmt::Display for HoldTicks {
     }
 }
 
-/// Absence evaporation clock axis governing dormant decay for one space.
+/// Absence decay clock axis governing dormant decay for one space.
 ///
-/// - [`AbsenceClockMode::ParentTurns`]: discrete parent cut-turn interval (`0` disables
-///   evaporation). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
+/// - [`AbsenceClockMode::ParentTurns`]: discrete parent step-turn interval (`0` disables
+///   decay). Permitted at any `Temporal` depth and **mandatory** for `depth >= 2`.
 /// - [`AbsenceClockMode::HostPhysicalSec`]: depth-0 host physical wall-clock interval
-///   (`EvaporationUnitSec::DISABLED` disables evaporation). Strictly restricted to `depth <= 1`
-///   so deeper subspaces never drift out of sync with their parent's discrete worldline clock.
+///   (`DecayUnitSec::DISABLED` disables decay). Strictly restricted to `depth <= 1`
+///   so deeper subspaces never drift out of sync with their parent's discrete epoch clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbsenceClockMode {
-    /// Absence evaporation measured in discrete parent cut turns (`0` disables evaporation).
+    /// Absence decay measured in discrete parent step turns (`0` disables decay).
     ParentTurns(u32),
-    /// Absence evaporation measured in depth-0 host physical seconds (strictly `depth <= 1`).
-    HostPhysicalSec(EvaporationUnitSec),
+    /// Absence decay measured in depth-0 host physical seconds (strictly `depth <= 1`).
+    HostPhysicalSec(DecayUnitSec),
 }
 
 impl Default for AbsenceClockMode {
@@ -254,10 +249,10 @@ impl Default for AbsenceClockMode {
 }
 
 impl AbsenceClockMode {
-    /// Disabled absence evaporation (`ParentTurns(0)`).
+    /// Disabled absence decay (`ParentTurns(0)`).
     pub const DISABLED: Self = Self::ParentTurns(0);
 
-    /// Returns `true` when this clock mode performs zero absence evaporation.
+    /// Returns `true` when this clock mode performs zero absence decay.
     #[inline(always)]
     #[must_use]
     pub const fn is_disabled(self) -> bool {
@@ -299,9 +294,7 @@ impl AbsenceClockMode {
         max_ticks: u32,
     ) -> u32 {
         match self {
-            Self::HostPhysicalSec(unit) => {
-                now.evaporation_ticks_since(last_active, unit, max_ticks)
-            }
+            Self::HostPhysicalSec(unit) => now.decay_ticks_since(last_active, unit, max_ticks),
             Self::ParentTurns(_) => 0,
         }
     }
@@ -374,8 +367,8 @@ impl HostPhysicalClock {
 const _: () = {
     assert!(size_of::<WallClockSec>() == 8);
     assert!(align_of::<WallClockSec>() == 8);
-    assert!(size_of::<EvaporationUnitSec>() == 4);
-    assert!(align_of::<EvaporationUnitSec>() == 4);
+    assert!(size_of::<DecayUnitSec>() == 4);
+    assert!(align_of::<DecayUnitSec>() == 4);
     assert!(size_of::<HoldTicks>() == 4);
     assert!(align_of::<HoldTicks>() == 4);
 };
@@ -388,40 +381,37 @@ mod tests {
     fn wall_clock_rollback_huge_sleep_disabled_and_high_water_are_safe() {
         let t0 = WallClockSec::new(1_700_000_000);
         let rollback = WallClockSec::new(1_699_000_000);
-        let unit60 = EvaporationUnitSec::new(60);
+        let unit60 = DecayUnitSec::new(60);
 
         // NTP rollback yields 0 ticks and high_water preserves t0.
         assert_eq!(rollback.elapsed_since(t0), 0);
-        assert_eq!(rollback.evaporation_ticks_since(t0, unit60, 255), 0);
+        assert_eq!(rollback.decay_ticks_since(t0, unit60, 255), 0);
         assert_eq!(t0.high_water(rollback), t0);
         assert_eq!(rollback.high_water(t0), t0);
 
         // Disabled evaporation unit (0) yields 0 ticks even across huge intervals.
-        assert!(EvaporationUnitSec::DISABLED.is_disabled());
+        assert!(DecayUnitSec::DISABLED.is_disabled());
         assert_eq!(
-            WallClockSec::new(u64::MAX).evaporation_ticks_since(
+            WallClockSec::new(u64::MAX).decay_ticks_since(
                 WallClockSec::ZERO,
-                EvaporationUnitSec::DISABLED,
+                DecayUnitSec::DISABLED,
                 255
             ),
             0
         );
 
-        // Multi-decade sleep saturates cleanly at max_ticks without overflow.
+        // Multi-decade absence saturates cleanly at max_ticks without overflow.
         assert_eq!(
-            WallClockSec::new(u64::MAX).evaporation_ticks_since(t0, unit60, 255),
+            WallClockSec::new(u64::MAX).decay_ticks_since(t0, unit60, 255),
             255
         );
         assert_eq!(
             t0.saturating_add_sec(300)
-                .evaporation_ticks_since(t0, unit60, 255),
+                .decay_ticks_since(t0, unit60, 255),
             5
         );
         assert_eq!(WallClockSec::from_le_bytes(t0.to_le_bytes()), t0);
-        assert_eq!(
-            EvaporationUnitSec::from_le_bytes(unit60.to_le_bytes()),
-            unit60
-        );
+        assert_eq!(DecayUnitSec::from_le_bytes(unit60.to_le_bytes()), unit60);
 
         let h = HoldTicks::ZERO.increment().increment();
         assert!(h.reached(HoldTicks::new(2)));

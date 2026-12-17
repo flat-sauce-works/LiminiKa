@@ -2,34 +2,34 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Core type-level boundary primitives of `Lv.0`: observation [`Polarity`] ([`Actual`] vs
-//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Indivisible`] carrier,
+//! [`Predicted`]), four-state [`Lacuna`] classification, the unvalidated [`Unclassified`] carrier,
 //! and graded [`Clearance`] witnesses.
 //!
-//! An incoming value starts wrapped in [`Indivisible`], which prevents direct borrowing or
+//! An incoming value starts wrapped in [`Unclassified`], which prevents direct borrowing or
 //! unwrapping before classification. Classifying it with an observed [`Lacuna`] reading
 //! ([`Lacuna::Interior`] or [`Lacuna::Exterior`]) yields a [`Clearance`] at level [`Observed`].
 //! Higher authority levels ([`Action`], [`Commit`]) require both an unforgeable clear
-//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict
-//! ([`Clearance::mint_verified`]), and can only ever be relaxed downward
+//! [`crate::policy::PolicyEvalReport`] witness and an open gate verdict (confined to
+//! `liminika-kernel` junction resolution by an `xtask` gate), and can only ever be relaxed downward
 //! (`Commit -> Action -> Observed`); no method promotes a clearance upward.
 //!
 //! ```
 //! use liminika_liminal::{
-//!     Action, Clearance, Commit, Indivisible, Lacuna, MAX_TAG_CLAUSES, Observed, PolicyTag,
-//!     TagClause, eval_tag_clauses,
+//!     Action, Clearance, Commit, Lacuna, MAX_TAG_CLAUSES, Observed, PolicyTag, TagClause,
+//!     Unclassified, eval_tag_clauses,
 //! };
 //!
 //! let lacuna = Lacuna::from_q7(true, 0, 4);
 //! assert_eq!(lacuna, Lacuna::Interior);
-//! let observed: Clearance<Observed, u32> = match Indivisible::new(7u32).imprint(lacuna) {
+//! let observed: Clearance<Observed, u32> = match Unclassified::new(7u32).classify(lacuna) {
 //!     Ok(c) => c,
 //!     Err(_) => unreachable!(),
 //! };
 //! assert_eq!(*observed.as_ref(), 7);
 //!
-//! assert!(Indivisible::new(7u32).imprint_with(|_| Lacuna::Unobserved).is_err());
-//! let classified: Clearance<Observed, u32> = Indivisible::new(7u32)
-//!     .imprint_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
+//! assert!(Unclassified::new(7u32).classify_with(|_| Lacuna::Unobserved).is_err());
+//! let classified: Clearance<Observed, u32> = Unclassified::new(7u32)
+//!     .classify_with(|&v| Lacuna::from_q7(v > 0, 2, 4))
 //!     .unwrap();
 //! assert_eq!(*classified.as_ref(), 7);
 //!
@@ -44,19 +44,19 @@
 //! assert!(Clearance::<Action, u32>::mint_verified(&report, false, 7).is_none());
 //! ```
 //!
-//! 1. An [`Indivisible`] cannot stand in for a [`Clearance`] (`E0308`):
+//! 1. An [`Unclassified`] cannot stand in for a [`Clearance`] (`E0308`):
 //!
 //! ```compile_fail,E0308
-//! use liminika_liminal::{Clearance, Indivisible, Observed};
+//! use liminika_liminal::{Clearance, Observed, Unclassified};
 //! fn needs_clearance(_: Clearance<Observed, u32>) {}
-//! needs_clearance(Indivisible::new(1u32));
+//! needs_clearance(Unclassified::new(1u32));
 //! ```
 //!
 //! 2. [`Observed`] cannot be promoted to [`Action`] (`E0277`):
 //!
 //! ```compile_fail,E0277
-//! use liminika_liminal::{Action, Clearance, Indivisible, Lacuna, Observed};
-//! let observed: Clearance<Observed, u8> = match Indivisible::new(1u8).imprint(Lacuna::Interior) {
+//! use liminika_liminal::{Action, Clearance, Lacuna, Observed, Unclassified};
+//! let observed: Clearance<Observed, u8> = match Unclassified::new(1u8).classify(Lacuna::Interior) {
 //!     Ok(c) => c,
 //!     Err(_) => return,
 //! };
@@ -75,9 +75,9 @@
 //! let _up: Clearance<Commit, u8> = action.relax();
 //! ```
 //!
-//! 4. A downstream type cannot add a clearance [`Level`]:
+//! 4. A downstream type cannot add a clearance [`Level`] (`E0277`):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use liminika_liminal::Level;
 //! struct Rogue;
 //! impl Level for Rogue {
@@ -87,9 +87,9 @@
 //! }
 //! ```
 //!
-//! 5. A downstream type cannot add a [`Polarity`]:
+//! 5. A downstream type cannot add a [`Polarity`] (`E0277`):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use liminika_liminal::Polarity;
 //! struct Third;
 //! impl Polarity for Third {
@@ -133,25 +133,26 @@
 //! report.status = 1;
 //! ```
 //!
-//! 9. An [`Indivisible`] value cannot be borrowed directly via `as_ref()` (`E0599`):
+//! 9. An [`Unclassified`] value cannot be borrowed directly via `as_ref()` (`E0599`):
 //!
 //! ```compile_fail,E0599
-//! use liminika_liminal::Indivisible;
-//! let raw = Indivisible::new(42u32);
+//! use liminika_liminal::Unclassified;
+//! let raw = Unclassified::new(42u32);
 //! let _ = raw.as_ref();
 //! ```
 //!
-//! 10. An [`Indivisible`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
+//! 10. An [`Unclassified`] value cannot be unwrapped directly via `into_inner()` (`E0599`):
 //!
 //! ```compile_fail,E0599
-//! use liminika_liminal::Indivisible;
-//! let raw = Indivisible::new(42u32);
+//! use liminika_liminal::Unclassified;
+//! let raw = Unclassified::new(42u32);
 //! let _ = raw.into_inner();
 //! ```
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
+use crate::epoch::LogicalEpoch;
 use crate::invariants::{
     CLEARANCE_CODE_ACTION, CLEARANCE_CODE_COMMIT, CLEARANCE_CODE_OBSERVED, LACUNA_CODE_EXTERIOR,
     LACUNA_CODE_INTERIOR, LACUNA_CODE_UNDEFINED, LACUNA_CODE_UNOBSERVED, POD_SIZE_LACUNA,
@@ -248,7 +249,7 @@ pub enum TensionKind {
     TemporalTimeless = TENSION_KIND_TEMPORAL_TIMELESS,
     /// Indirect mismatch between two `Timeless` abstractions co-projected onto one concrete cut.
     InterTimeless = TENSION_KIND_INTER_TIMELESS,
-    /// Non-veto multi-lane divergence (`ensemble_spread_q7 > 0`).
+    /// Non-veto macro branch divergence (`macro_spread_q7 > 0`).
     BranchDivergence = TENSION_KIND_BRANCH_DIVERGENCE,
     /// Observed temporal age gap or parent-clock drift.
     ClockDrift = TENSION_KIND_CLOCK_DRIFT,
@@ -369,20 +370,20 @@ impl Lacuna {
 }
 
 // ===================================================================
-// 3. Unvalidated Raw Carrier (`Indivisible`)
+// 3. Unvalidated Raw Carrier (`Unclassified`)
 // ===================================================================
 
 /// Zero-overhead carrier for an unvalidated value prior to [`Lacuna`] observation.
 ///
 /// The wrapped value cannot be borrowed or unwrapped directly; it can only leave this carrier via
-/// [`Indivisible::imprint`] or [`Indivisible::imprint_with`] with an observed [`Lacuna`] reading.
+/// [`Unclassified::classify`] or [`Unclassified::classify_with`] with an observed [`Lacuna`] reading.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Indivisible<T> {
+pub struct Unclassified<T> {
     value: T,
 }
 
-impl<T> Indivisible<T> {
+impl<T> Unclassified<T> {
     /// Wraps a value prior to [`Lacuna`] observation.
     #[inline(always)]
     #[must_use]
@@ -390,18 +391,18 @@ impl<T> Indivisible<T> {
         Self { value }
     }
 
-    /// Evaluates `classify(&self.value)` and lifts the value into [`Observed`] clearance only when
-    /// the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
+    /// Evaluates `classifier(&self.value)` and lifts the value into [`Observed`] clearance only
+    /// when the returned [`Lacuna`] is observed; otherwise returns the carrier unchanged.
     ///
     /// # Errors
-    /// Returns `Err(self)` when `classify` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
+    /// Returns `Err(self)` when `classifier` yields [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    pub fn imprint_with(
+    pub fn classify_with(
         self,
-        classify: impl FnOnce(&T) -> Lacuna,
+        classifier: impl FnOnce(&T) -> Lacuna,
     ) -> Result<Clearance<Observed, T>, Self> {
-        let lacuna = classify(&self.value);
-        self.imprint(lacuna)
+        let lacuna = classifier(&self.value);
+        self.classify(lacuna)
     }
 
     /// Consumes the carrier and yields [`Observed`] clearance when `lacuna` is observed; otherwise
@@ -410,7 +411,7 @@ impl<T> Indivisible<T> {
     /// # Errors
     /// Returns `Err(self)` when `lacuna` is [`Lacuna::Unobserved`] or [`Lacuna::Undefined`].
     #[inline(always)]
-    pub fn imprint(self, lacuna: Lacuna) -> Result<Clearance<Observed, T>, Self> {
+    pub fn classify(self, lacuna: Lacuna) -> Result<Clearance<Observed, T>, Self> {
         if lacuna.observed() {
             Ok(Clearance::raw(self.value))
         } else {
@@ -478,11 +479,12 @@ impl Covers<Commit> for Commit {}
 ///
 /// Intentionally neither `Copy` nor `Clone` so higher-authority witnesses (such as
 /// `Clearance<Commit, _>`) can be consumed at most once via move semantics while still permitting
-/// shared immutable inspection (`as_ref`) within a turn.
-#[repr(transparent)]
+/// shared immutable inspection (`as_ref`) within a turn. Carries an optional logical epoch binding
+/// (`bound_epoch`) so in-turn witnesses cannot be replayed across turns.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Clearance<L: Level, T> {
     value: T,
+    minted_epoch: Option<LogicalEpoch>,
     _level: PhantomData<L>,
 }
 
@@ -491,6 +493,16 @@ impl<L: Level, T> Clearance<L, T> {
     const fn raw(value: T) -> Self {
         Self {
             value,
+            minted_epoch: None,
+            _level: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    const fn raw_at(value: T, epoch: LogicalEpoch) -> Self {
+        Self {
+            value,
+            minted_epoch: Some(epoch),
             _level: PhantomData,
         }
     }
@@ -500,6 +512,13 @@ impl<L: Level, T> Clearance<L, T> {
     #[must_use]
     pub const fn as_ref(&self) -> &T {
         &self.value
+    }
+
+    /// Returns the logical epoch this clearance witness is bound to, if any.
+    #[inline(always)]
+    #[must_use]
+    pub const fn bound_epoch(&self) -> Option<LogicalEpoch> {
+        self.minted_epoch
     }
 
     /// Consumes the witness and returns the cleared value.
@@ -516,7 +535,11 @@ impl<L: Level, T> Clearance<L, T> {
     where
         L: Covers<W>,
     {
-        Clearance::raw(self.value)
+        Clearance {
+            value: self.value,
+            minted_epoch: self.minted_epoch,
+            _level: PhantomData,
+        }
     }
 }
 
@@ -526,20 +549,43 @@ impl<T> Clearance<Observed, T> {
     #[inline(always)]
     #[must_use]
     pub fn map_observed<U>(self, f: impl FnOnce(T) -> U) -> Clearance<Observed, U> {
-        Clearance::raw(f(self.value))
+        Clearance {
+            value: f(self.value),
+            minted_epoch: self.minted_epoch,
+            _level: PhantomData,
+        }
     }
 }
 
 impl<T> Clearance<Action, T> {
     /// Grants [`Action`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` junction
     /// resolution by an `xtask` gate.
+    #[doc(hidden)]
     #[inline(always)]
     #[must_use]
     pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
         if report.is_clear() && gate_open {
             Some(Self::raw(value))
+        } else {
+            None
+        }
+    }
+
+    /// Grants epoch-bound [`Action`] clearance only when `report.is_clear()` and `gate_open` both
+    /// hold. Confined to `liminika-kernel` junction resolution by an `xtask` gate.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn mint_verified_at(
+        report: &PolicyEvalReport,
+        gate_open: bool,
+        epoch: LogicalEpoch,
+        value: T,
+    ) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw_at(value, epoch))
         } else {
             None
         }
@@ -549,8 +595,9 @@ impl<T> Clearance<Action, T> {
 impl<T> Clearance<Commit, T> {
     /// Grants [`Commit`] clearance only when `report.is_clear()` and `gate_open` both hold.
     ///
-    /// Within this workspace, call sites are additionally confined to `liminika-kernel` seam
+    /// Within this workspace, call sites are additionally confined to `liminika-kernel` junction
     /// resolution by an `xtask` gate.
+    #[doc(hidden)]
     #[inline(always)]
     #[must_use]
     pub fn mint_verified(report: &PolicyEvalReport, gate_open: bool, value: T) -> Option<Self> {
@@ -560,6 +607,47 @@ impl<T> Clearance<Commit, T> {
             None
         }
     }
+
+    /// Grants epoch-bound [`Commit`] clearance only when `report.is_clear()` and `gate_open` both
+    /// hold. Confined to `liminika-kernel` junction resolution by an `xtask` gate.
+    #[doc(hidden)]
+    #[inline(always)]
+    #[must_use]
+    pub fn mint_verified_at(
+        report: &PolicyEvalReport,
+        gate_open: bool,
+        epoch: LogicalEpoch,
+        value: T,
+    ) -> Option<Self> {
+        if report.is_clear() && gate_open {
+            Some(Self::raw_at(value, epoch))
+        } else {
+            None
+        }
+    }
+}
+
+/// Overwrites every byte of `buf` with zero in place (`#![no_std]`, `0 unsafe`, `0 alloc`).
+///
+/// Passes the zeroed slice through [`core::hint::black_box`] to discourage dead-store elimination
+/// in pure safe Rust while remaining strictly sound under Miri Strict Provenance. Because this
+/// primitive intentionally uses zero `unsafe`, inline assembly, or volatile pointers, it provides
+/// best-effort compiler-barrier zeroization rather than a formal hardware/LLVM volatile-store
+/// guarantee (cryptographic key material in `crates/store` additionally uses `zeroize`).
+///
+/// # Examples
+///
+/// ```
+/// use liminika_liminal::scrub_bytes_in_place;
+///
+/// let mut buf = [0x5Au8; 8];
+/// scrub_bytes_in_place(&mut buf);
+/// assert_eq!(buf, [0u8; 8]);
+/// ```
+#[inline]
+pub fn scrub_bytes_in_place(buf: &mut [u8]) {
+    buf.fill(0);
+    let _ = core::hint::black_box(buf);
 }
 
 const _: () = {
@@ -574,8 +662,20 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::epoch::LogicalEpoch;
     use crate::invariants::{MAX_TAG_CLAUSES, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK};
     use crate::policy::{PolicyTag, TagClause, eval_tag_clauses};
+
+    #[test]
+    fn scrub_bytes_in_place_zeroes_non_empty_and_empty_slices() {
+        let mut buf = [0xA5u8; 32];
+        scrub_bytes_in_place(&mut buf);
+        assert_eq!(buf, [0u8; 32]);
+
+        let mut empty: [u8; 0] = [];
+        scrub_bytes_in_place(&mut empty);
+        assert!(empty.is_empty());
+    }
 
     #[test]
     fn lacuna_classification_fault_isolation_and_codes() {
@@ -630,20 +730,20 @@ mod tests {
 
     #[test]
     fn contact_proof_gating_and_downward_relaxation_preserve_invariants() {
-        assert!(Indivisible::new(1u8).imprint(Lacuna::Unobserved).is_err());
-        assert!(Indivisible::new(1u8).imprint(Lacuna::Undefined).is_err());
-        let obs = Indivisible::new(9u8).imprint(Lacuna::Exterior).unwrap();
+        assert!(Unclassified::new(1u8).classify(Lacuna::Unobserved).is_err());
+        assert!(Unclassified::new(1u8).classify(Lacuna::Undefined).is_err());
+        let obs = Unclassified::new(9u8).classify(Lacuna::Exterior).unwrap();
         assert_eq!(*obs.as_ref(), 9);
         assert_eq!(obs.map_observed(|v| u16::from(v) + 1).into_inner(), 10);
 
-        let rejected_unobs = Indivisible::new(11u8)
-            .imprint_with(|_| Lacuna::Unobserved)
+        let rejected_unobs = Unclassified::new(11u8)
+            .classify_with(|_| Lacuna::Unobserved)
             .unwrap_err();
         let rejected_undef = rejected_unobs
-            .imprint_with(|_| Lacuna::Undefined)
+            .classify_with(|_| Lacuna::Undefined)
             .unwrap_err();
         let accepted = rejected_undef
-            .imprint_with(|&v| {
+            .classify_with(|&v| {
                 if v > 10 {
                     Lacuna::Exterior
                 } else {
@@ -672,10 +772,15 @@ mod tests {
         // Clear report mints only when gate_open is true; relaxation is strictly downward.
         let clear = eval_tag_clauses(PolicyTag::NONE, &clauses);
         assert!(clear.is_clear());
-        let commit = Clearance::<Commit, u8>::mint_verified(&clear, true, 5).unwrap();
+        let commit =
+            Clearance::<Commit, u8>::mint_verified_at(&clear, true, LogicalEpoch::new(7), 5)
+                .unwrap();
+        assert_eq!(commit.bound_epoch(), Some(LogicalEpoch::new(7)));
         let action: Clearance<Action, u8> = commit.relax();
+        assert_eq!(action.bound_epoch(), Some(LogicalEpoch::new(7)));
         assert_eq!(*action.as_ref(), 5);
         let seen: Clearance<Observed, u8> = action.relax();
+        assert_eq!(seen.bound_epoch(), Some(LogicalEpoch::new(7)));
         assert_eq!(seen.into_inner(), 5);
         assert!(Clearance::<Commit, u8>::mint_verified(&clear, false, 5).is_none());
         assert_eq!(Commit::code(), CLEARANCE_CODE_COMMIT);

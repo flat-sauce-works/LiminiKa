@@ -5,13 +5,13 @@
 //!
 //! Zero allocation, zero dependency, zero float, zero `unsafe`. Every module forms one linear
 //! boundary-control pipeline shared upward by `liminika-kernel`:
-//! 1. **Unvalidated input** ([`Indivisible`]): holds raw values while blocking direct reads until
+//! 1. **Unvalidated input** ([`Unclassified`]): holds raw values while blocking direct reads until
 //!    classified.
 //! 2. **Boundary classification & provenance** ([`Lacuna`], [`Polarity`]): separates unobserved
 //!    inputs, in-band/out-of-band observations, and faults, and distinguishes [`Actual`] live
 //!    observations from [`Predicted`] hypotheses at the type level.
-//! 3. **Clockless logical epoch** ([`epoch`]): monotonic [`LogicalEpoch`], 16-bit wire tag
-//!    [`EpochLow16`], and saturating [`AgeEpochs`] with zero wall-clock dependency.
+//! 3. **Clockless logical epoch** ([`epoch`]): monotonic [`LogicalEpoch`] and saturating
+//!    [`AgeEpochs`] with zero wall-clock dependency.
 //! 4. **Policy, scope & graded authority** ([`policy`], [`scope`], [`Clearance`]): 8-bit
 //!    [`PolicyTag`], monotonic upward restrictions, directed [`ScopeFrame`], 16-byte
 //!    [`PortObservation`], and downward-only [`Clearance`] witnesses (`Observed` <= `Action` <=
@@ -24,7 +24,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-/// Observation polarity, four-state `Lacuna`, unvalidated `Indivisible`, and graded `Clearance`.
+/// Observation polarity, four-state `Lacuna`, unvalidated `Unclassified`, and graded `Clearance`.
 pub mod axiom;
 /// Clockless zero-overhead logical epoch and saturating age primitives.
 pub mod epoch;

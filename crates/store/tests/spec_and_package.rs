@@ -17,7 +17,7 @@ use liminika_host::{
     AtlasBlueprint, AtlasError, PageLocator, SpaceBlueprint, TopologyAtlas, WallClockSec,
 };
 use liminika_kernel::{
-    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS, PORT_ROLE_SUBSPACE,
+    LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE, PORT_ROLE_TEMPORAL,
     PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{POLICY_TAG_PINNED_GUARD, PolicyTag, RESTRICT_PINNED, TagClause};
@@ -25,9 +25,9 @@ use liminika_spec::{SpecErrorKind, parse_and_validate_lmnk};
 use liminika_store::{
     HashAlgorithm, IntegrityError, IntegrityPolicy, IntegrityTrustLevel, LMNKP_ENTRY_SOURCE,
     LmnkPackageBuilder, LmnkPackageError, LmnkPackageOwned, SigningKeyPair,
-    compile_lmnk_source_to_atlas, compute_digest_bytes, default_host_bounds,
-    default_host_resonance, digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections,
-    seal_container_sections_with_hash, verify_lmnkp,
+    compile_lmnk_source_to_atlas, compute_digest_bytes, default_host_bounds, default_host_residual,
+    digest_to_hex, pack_lmnk_to_lmnkp, seal_container_sections, seal_container_sections_with_hash,
+    verify_lmnkp,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -36,7 +36,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         .unwrap_or_default()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "liminika_phase4b_{label}_{}_{nanos}",
+        "liminika_store_pkg_{label}_{}_{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -74,9 +74,9 @@ resource proj_tbl {{
 space hub_root {{
     role = anchor
     allow_bypass = true
-    allow_zoom = true
+    allow_unfold = true
     state = "state/hub_root.lmnkl"
-    evaporation_unit_sec = 3600
+    decay_unit_sec = 3600
     uses = anchor_tbl
 
     space private_before_portable {{
@@ -93,7 +93,7 @@ space hub_root {{
         role = subspace
         allow_bypass = true
         sig_hint = 0x11223344
-        evaporation_unit_sec = 600
+        decay_unit_sec = 600
         uses = proj_tbl
     }}
 }}
@@ -104,7 +104,7 @@ space hub_root {{
         &src,
         LMNKP_ENTRY_SOURCE,
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile full atlas");
     assert_eq!(atlas_full.len(), 3);
@@ -142,7 +142,7 @@ space hub_root {{
 
         // Rebuilt portable Atlas must match original full Atlas `public_base_crc32()` bit-for-bit.
         let (_bp_portable, atlas_portable) = verified
-            .rebuild_atlas(default_host_bounds(), default_host_resonance())
+            .rebuild_atlas(default_host_bounds(), default_host_residual())
             .expect("rebuild portable atlas");
         assert_eq!(atlas_portable.len(), 2);
         assert_eq!(
@@ -151,9 +151,9 @@ space hub_root {{
             "public_base_crc32 must stay bit-for-bit invariant across --detach-local"
         );
         assert_ne!(
-            atlas_portable.active_map_crc32(),
-            atlas_full.active_map_crc32(),
-            "active_map_crc32 must reflect detached local overlay"
+            atlas_portable.map_crc32(liminika_host::TelemetryScope::LocalInclusive),
+            atlas_full.map_crc32(liminika_host::TelemetryScope::LocalInclusive),
+            "full map_crc32 must reflect detached local overlay"
         );
 
         // Sealed immutable resource payloads match byte-for-byte and are 64B-aligned.
@@ -197,7 +197,7 @@ fn test_portable_under_local_parent_rejected_at_spec_and_atlas_layers() {
     let bad_spec = r#"
 space local_parent {
     local_only = true
-    allow_zoom = true
+    allow_unfold = true
 
     space portable_child {
         parent_port = 1
@@ -216,7 +216,7 @@ space local_parent {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(0b11, 0b01, 64, LANE_FLAG_BYPASS_OK);
@@ -235,7 +235,7 @@ space local_parent {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "local.lmnk".to_string(),
                     state_rel: None,
@@ -254,7 +254,7 @@ space local_parent {
                 domain_tag: 0,
                 topology: topo,
                 bound_specs: default_host_bounds(),
-                resonance: default_host_resonance(),
+                residual: default_host_residual(),
                 page_locator: PageLocator {
                     blueprint_rel: "portable.lmnk".to_string(),
                     state_rel: None,
@@ -275,16 +275,16 @@ space local_parent {
 }
 
 #[test]
-fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
+fn test_lmnkp_three_stage_hard_reject_and_path_guard() {
     let mut builder = LmnkPackageBuilder::new();
 
-    // Wall 1: `.lmnkl` extension hard-rejected (case-insensitive).
+    // Stage 1: `.lmnkl` extension hard-rejected (case-insensitive).
     assert!(matches!(
         builder.add_entry("state/private.LMNKL", b"anything".to_vec(), false),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
+    // Stage 2: `LMNK` container carrying `CONTAINER_FLAG_LOCAL` disguised as `.bin` hard-rejected.
     let sec = SectionInput {
         kind: SECTION_KIND_TRACE_BANK,
         flags: 0,
@@ -304,14 +304,14 @@ fn test_lmnkp_triple_hard_reject_and_path_guard_walls() {
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
+    // Stage 3a: `.lmnk` entry carrying `local_only = true` hard-rejected.
     let local_spec = b"space s { local_only = true }".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", local_spec, false),
         Err(LmnkPackageError::LocalContamination(_))
     ));
 
-    // Wall 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
+    // Stage 3b: `.lmnk` entry carrying `restrict = ephemeral` hard-rejected.
     let ephemeral_spec = b"space s { restrict = ephemeral }".to_vec();
     assert!(matches!(
         builder.add_entry("source.lmnk", ephemeral_spec, false),
@@ -387,7 +387,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             &src,
             LMNKP_ENTRY_SOURCE,
             default_host_bounds(),
-            default_host_resonance(),
+            default_host_residual(),
         )
         .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
 
@@ -397,7 +397,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
             let verified = verify_lmnkp(pkg, &policy)
                 .unwrap_or_else(|e| panic!("failed to verify {} ({algo}): {e}", path.display()));
             let (_bp_p, atlas_p) = verified
-                .rebuild_atlas(default_host_bounds(), default_host_resonance())
+                .rebuild_atlas(default_host_bounds(), default_host_residual())
                 .expect("rebuild example atlas");
             assert_eq!(
                 atlas_p.public_base_crc32(),
@@ -410,7 +410,7 @@ fn test_all_examples_spec_files_parse_compile_pack_and_verify() {
 }
 
 #[test]
-fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
+fn lmnkp_stage2_rejects_portable_container_with_smuggled_trailing_bytes() {
     let portable_container = seal_container_sections(
         CONTAINER_FLAG_PORTABLE_PACKAGE | CONTAINER_FLAG_IMMUTABLE,
         0x1122_3344,
@@ -451,7 +451,7 @@ fn lmnkp_wall2_rejects_portable_container_with_smuggled_trailing_bytes() {
         .unwrap_err();
     assert!(
         matches!(err, LmnkPackageError::MalformedArchive(_)),
-        "expected Wall 2 to reject smuggled trailing bytes, got {err:?}"
+        "expected Stage 2 to reject smuggled trailing bytes, got {err:?}"
     );
 }
 
@@ -544,12 +544,12 @@ fn lmnkp_parser_rejects_disallowed_zip_flags_and_cd_lfh_flag_mismatch() {
 #[test]
 fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_timescale() {
     use liminika_host::{
-        AbsenceClockMode, DomainMapFilter, DomainRuntime, DomainStepRequest, EvaporationUnitSec,
+        AbsenceClockMode, DecayUnitSec, DomainMapFilter, DomainRuntime, DomainStepRequest,
         NoopStateStore, SpaceId, StaticTelemetrySource, WallClockSec,
     };
     use liminika_kernel::{KernelInput, StepBudget};
     use liminika_liminal::{
-        LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_CALM_RETURN,
+        LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, LogicalEpoch, PULSE_FLAG_NOMINAL_RETURN,
         ScopeFrame, TemporalKind,
     };
 
@@ -567,25 +567,21 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
         "examples/spec/hierarchy_timescale.lmnk",
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read example .lmnk");
-        let (_doc, bp, _atlas) = compile_lmnk_source_to_atlas(
-            &src,
-            rel,
-            default_host_bounds(),
-            default_host_resonance(),
-        )
-        .expect("compile example .lmnk");
+        let (_doc, bp, _atlas) =
+            compile_lmnk_source_to_atlas(&src, rel, default_host_bounds(), default_host_residual())
+                .expect("compile example .lmnk");
 
         let mut rt = DomainRuntime::new(
             &bp,
             Box::new(NoopStateStore::new()),
             8,
-            EvaporationUnitSec::DISABLED,
+            DecayUnitSec::DISABLED,
             origin,
         )
         .expect("build DomainRuntime from example .lmnk");
 
         let mut calm_in = KernelInput::empty();
-        calm_in.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        calm_in.scope = ScopeFrame::new(0b01, 0b01, 0);
         calm_in.observations[0].locality_sig = 0x0A0B_0C0D;
         calm_in.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         calm_in.observations[0].confidence_q7 = 100;
@@ -640,13 +636,13 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                     None,
                 )
                 .expect("fast_monitor calm");
-            assert_ne!(fm_calm.pulse.pulse_flags & PULSE_FLAG_CALM_RETURN, 0);
+            assert_ne!(fm_calm.pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN, 0);
             assert_eq!(fm_calm.timeless_links_consulted, 0);
 
             // Problem turn on fast_monitor -> consults stable_baseline once, local_epoch += 1,
             // and stable_baseline stays at epoch 0.
             let mut prob_in = calm_in;
-            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0, 0);
+            prob_in.scope = ScopeFrame::new(0b11, 0b11, 0);
             prob_in.observations[1].locality_sig = 0x3A3B_3C3D;
             prob_in.observations[1].lacuna_code = LACUNA_CODE_EXTERIOR;
             prob_in.observations[1].conflict_q7 = 48;
@@ -667,12 +663,16 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
                 .expect("fast_monitor problem");
             assert_eq!(fm_prob.timeless_links_consulted, 1);
             assert_eq!(fm_prob.pulse.epoch_id, LogicalEpoch::new(2));
+            let local_view = rt.whole_view(liminika_host::TelemetryScope::LocalInclusive);
             assert_eq!(
-                rt.observer_index().local_epoch(SpaceId(3)),
+                local_view
+                    .space_epoch_header(SpaceId(3))
+                    .unwrap()
+                    .local_epoch,
                 LogicalEpoch::ZERO
             );
 
-            let live_mmd = rt.render_live_domain_map_mermaid(DomainMapFilter::All);
+            let live_mmd = local_view.render_live_mermaid(DomainMapFilter::All);
             assert!(live_mmd.contains("-.->"));
             assert!(live_mmd.contains("TIMELESS"));
         }
@@ -684,9 +684,9 @@ fn all_example_lmnk_specs_execute_inside_domain_runtime_and_verify_hierarchy_tim
 }
 
 #[test]
-fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
+fn real_disk_lmnkl_v3_epoch_reload_matches_ram_lru_hit_bit_exact() {
     use liminika_host::{
-        DomainRuntime, DomainStepRequest, EvaporationUnitSec, PersistenceMode, SpaceId,
+        DecayUnitSec, DomainRuntime, DomainStepRequest, PersistenceMode, SpaceId,
         StaticTelemetrySource, WallClockSec,
     };
     use liminika_kernel::{KernelInput, StepBudget};
@@ -697,8 +697,8 @@ fn real_disk_lmnkl_v2_worldline_reload_matches_ram_lru_hit_bit_exact() {
 space root {
     role = anchor
     allow_bypass = true
-    allow_zoom = true
-    evaporation_unit_sec = 60
+    allow_unfold = true
+    decay_unit_sec = 60
     local_only = true
     state = "local/root.lmnkl"
 
@@ -706,16 +706,16 @@ space root {
         parent_port = 1
         role = subspace
         allow_bypass = true
-        allow_zoom = true
-        evaporation_unit_sec = 60
+        allow_unfold = true
+        decay_unit_sec = 60
         local_only = true
         state = "local/branch.lmnkl"
 
         space leaf {
             parent_port = 1
-            role = hypothesis
+            role = temporal
             allow_bypass = true
-            parent_evap_epochs = 2
+            parent_decay_epochs = 2
             local_only = true
             state = "local/leaf.lmnkl"
         }
@@ -726,7 +726,7 @@ space root {
         src,
         "parity.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )
     .expect("compile parity .lmnk");
 
@@ -737,7 +737,7 @@ space root {
 
     let make_in = |sig: u32| {
         let mut inp = KernelInput::empty();
-        inp.scope = ScopeFrame::new(0b01, 0b01, 0, 0);
+        inp.scope = ScopeFrame::new(0b01, 0b01, 0);
         inp.observations[0].locality_sig = sig;
         inp.observations[0].lacuna_code = LACUNA_CODE_INTERIOR;
         inp.observations[0].confidence_q7 = 100;
@@ -750,14 +750,9 @@ space root {
             PersistenceMode::Persistent,
             IntegrityPolicy::RequireContentHash,
         );
-        let mut rt = DomainRuntime::new(
-            &bp,
-            Box::new(store),
-            lru_cap,
-            EvaporationUnitSec::new(60),
-            origin,
-        )
-        .expect("runtime");
+        let mut rt =
+            DomainRuntime::new(&bp, Box::new(store), lru_cap, DecayUnitSec::new(60), origin)
+                .expect("runtime");
 
         // 1. Step branch (epoch 1) and leaf (cold birth at parent_epoch=1 -> delta=0).
         let mut b = StepBudget::new(4);
@@ -808,7 +803,7 @@ space root {
                 .unwrap();
         }
 
-        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v2 reload (lru_cap=1).
+        // 3. Wake leaf: RAM hit (lru_cap=4) vs real SSD `.lmnkl` v3 reload (lru_cap=1).
         let mut b = StepBudget::new(4);
         let out = rt
             .step_domain(
@@ -823,8 +818,14 @@ space root {
                 None,
             )
             .unwrap();
-        let hdr = *rt.observer_index().header(SpaceId(2)).unwrap();
-        let st = rt.resident_state(SpaceId(2)).unwrap().clone();
+        let hdr = rt
+            .whole_view(liminika_host::TelemetryScope::LocalInclusive)
+            .space_epoch_header(SpaceId(2))
+            .unwrap();
+        let st = rt
+            .resident_state(SpaceId(2), liminika_host::TelemetryScope::LocalInclusive)
+            .unwrap()
+            .clone();
         (out, hdr, st)
     };
 
@@ -843,4 +844,364 @@ space root {
 
     let _ = fs::remove_dir_all(&dir_ram);
     let _ = fs::remove_dir_all(&dir_disk);
+}
+
+#[test]
+fn deep_audit_store_zip_framing_detach_crc_security_sections_and_verify_lmnkp() {
+    use liminika_core::{SECTION_KIND_CONTENT_HASH, SECTION_KIND_KERNEL_STATE, encode_container};
+    use liminika_store::{verify_archive_entries_integrity, verify_container_integrity};
+
+    // 1. P1-1: Strict ZIP framing (reject non-empty CD extra, non-0x4C4D LFH extra, non-zero
+    //    0x4C4D padding, non-zero cd_external_attr, and LFH/CD mod_time mismatch).
+    let mut b = LmnkPackageBuilder::new();
+    b.add_entry("payload.bin", b"deterministic".to_vec(), false)
+        .expect("add entry");
+    let valid_zip = b.build().expect("build valid zip");
+    let cd_sig = 0x0201_4B50u32.to_le_bytes();
+    let cd_pos = valid_zip
+        .windows(4)
+        .position(|w| w == cd_sig)
+        .expect("locate CD header");
+
+    // 1a. Non-zero `cd_external_attr` (offset +38..+42 in CD header).
+    let mut bad_attr = valid_zip.clone();
+    bad_attr[cd_pos + 38..cd_pos + 42].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_attr),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+
+    // 1b. LFH/CD `mod_time` mismatch (offset +10..+12 in LFH).
+    let mut bad_time = valid_zip.clone();
+    bad_time[10..12].copy_from_slice(&0x1234u16.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_time),
+        Err(LmnkPackageError::HeaderMismatch(_))
+    ));
+
+    // 1c. Non-empty CD extra field (inject 4 bytes after CD name and update EOCD cd_size).
+    let mut bad_cd_extra = valid_zip.clone();
+    let eocd_sig = 0x0605_4B50u32.to_le_bytes();
+    let eocd_pos = bad_cd_extra
+        .windows(4)
+        .position(|w| w == eocd_sig)
+        .expect("locate EOCD");
+    bad_cd_extra[cd_pos + 30..cd_pos + 32].copy_from_slice(&4u16.to_le_bytes());
+    let old_cd_size = u32::from_le_bytes(
+        bad_cd_extra[eocd_pos + 12..eocd_pos + 16]
+            .try_into()
+            .unwrap(),
+    );
+    bad_cd_extra[eocd_pos + 12..eocd_pos + 16].copy_from_slice(&(old_cd_size + 4).to_le_bytes());
+    bad_cd_extra.splice(eocd_pos..eocd_pos, [0xAA, 0xBB, 0xCC, 0xDD]);
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_cd_extra),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+
+    // 1d. Non-`0x4C4D` LFH extra TLV (aligned entry has a 0x4C4D extra record; mutate its tag).
+    let mut aligned_b = LmnkPackageBuilder::new();
+    aligned_b
+        .add_entry("aligned.bin", b"aligned64".to_vec(), true)
+        .expect("add aligned entry");
+    let aligned_zip = aligned_b.build().expect("build aligned zip");
+    let lfh_name_len = u16::from_le_bytes([aligned_zip[26], aligned_zip[27]]) as usize;
+    let lfh_extra_len = u16::from_le_bytes([aligned_zip[28], aligned_zip[29]]) as usize;
+    assert!(
+        lfh_extra_len >= 4,
+        "aligned entry must carry 0x4C4D extra TLV"
+    );
+    let mut bad_tlv_id = aligned_zip.clone();
+    bad_tlv_id[30 + lfh_name_len..30 + lfh_name_len + 2].copy_from_slice(&0x5555u16.to_le_bytes());
+    assert!(matches!(
+        LmnkPackageOwned::from_bytes(bad_tlv_id),
+        Err(LmnkPackageError::UnsupportedFeature(_))
+    ));
+    if lfh_extra_len > 4 {
+        let mut bad_tlv_pad = aligned_zip.clone();
+        bad_tlv_pad[30 + lfh_name_len + 4] = 0xFF;
+        assert!(matches!(
+            LmnkPackageOwned::from_bytes(bad_tlv_pad),
+            Err(LmnkPackageError::MalformedArchive(_))
+        ));
+    }
+
+    // 2. P1-2: `detach_local()` preserves bit-exact `public_base_crc32()` even when a `local_only`
+    //    child precedes a portable child and when `observes` is declared on a portable space.
+    let spec_local_first = r#"
+space hub {
+    role = anchor
+    port p_anchor { slot = 0 role = anchor }
+    port p_slot1 { slot = 1 role = subspace }
+    port p_slot2 { slot = 2 role = subspace }
+    port p_slot3 { slot = 3 role = subspace }
+
+    space priv_vault {
+        local_only = true
+        tags = local_only | secret
+        restrict = local_only | no_egress
+    }
+
+    space pub_worker {
+        observes = pub_rules
+    }
+
+    space pub_rules {
+        kind = timeless
+        role = timeless
+    }
+}
+"#;
+    let full_doc = parse_and_validate_lmnk(spec_local_first).expect("parse local-first spec");
+    let detached_doc = full_doc.detach_local();
+    let (_, _, full_atlas) = compile_lmnk_source_to_atlas(
+        spec_local_first,
+        "local_first.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect("compile full atlas");
+    let (_, _, det_atlas) = compile_lmnk_source_to_atlas(
+        &detached_doc.render_canonical(),
+        "local_first.lmnk",
+        default_host_bounds(),
+        default_host_residual(),
+    )
+    .expect("compile detached atlas");
+    assert_eq!(
+        full_atlas.public_base_crc32(),
+        det_atlas.public_base_crc32(),
+        "P1-2: public_base_crc32 must be invariant under detach_local regardless of local_only order"
+    );
+
+    // 3. P1-6: Reject security section (`0xFF01`) with `flags != 0` and non-security sections
+    //    placed after security sections.
+    let payload = [0x11u8; 16];
+    let digest = compute_digest_bytes(HashAlgorithm::Sha256, &payload);
+    let mut bad_sec_flags = vec![0u8; 512];
+    let n1 = encode_container(
+        CONTAINER_FLAG_SNAPSHOT,
+        0x1234_5678,
+        1_700_000_000,
+        &[
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &payload,
+            },
+            SectionInput {
+                kind: SECTION_KIND_CONTENT_HASH,
+                flags: 1, // non-zero flags on security section must be rejected
+                payload: &digest,
+            },
+        ],
+        &mut bad_sec_flags,
+    )
+    .expect("write bad-flags container");
+    bad_sec_flags.truncate(n1);
+    assert!(matches!(
+        verify_container_integrity(&bad_sec_flags, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    let mut bad_order = vec![0u8; 512];
+    let n2 = encode_container(
+        CONTAINER_FLAG_SNAPSHOT,
+        0x1234_5678,
+        1_700_000_000,
+        &[
+            SectionInput {
+                kind: SECTION_KIND_CONTENT_HASH,
+                flags: 0,
+                payload: &digest,
+            },
+            SectionInput {
+                kind: SECTION_KIND_KERNEL_STATE,
+                flags: 0,
+                payload: &payload,
+            },
+        ],
+        &mut bad_order,
+    )
+    .expect("write misordered container");
+    bad_order.truncate(n2);
+    assert!(matches!(
+        verify_container_integrity(&bad_order, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    // Non-canonical case variant of reserved integrity entry (`INTEGRITY.SHA256`) rejected.
+    let case_entries: [(&str, &[u8]); 1] = [("INTEGRITY.SHA256", &[0u8; 32])];
+    assert!(matches!(
+        verify_archive_entries_integrity(&case_entries, &IntegrityPolicy::RequireContentHash),
+        Err(IntegrityError::MalformedPayload(_))
+    ));
+
+    // 4. P1-7: `verify_lmnkp` rejects missing/corrupt `manifest.json` even with valid hash/sig.
+    let kp = SigningKeyPair::generate().expect("keygen");
+    let vk = kp.verifying_key();
+    let minimal_spec = "space root { role = anchor }\n";
+    let mut bad_pkg = LmnkPackageBuilder::new();
+    bad_pkg
+        .add_entry(LMNKP_ENTRY_SOURCE, minimal_spec.as_bytes().to_vec(), false)
+        .unwrap();
+    bad_pkg
+        .add_entry("manifest.json", b"not-json".to_vec(), false)
+        .unwrap();
+    let bad_pkg_bytes = bad_pkg
+        .build_sealed(HashAlgorithm::Sha256, Some(&kp))
+        .unwrap();
+    assert!(matches!(
+        verify_lmnkp(bad_pkg_bytes, &IntegrityPolicy::RequireSignature(vk)),
+        Err(LmnkPackageError::MalformedArchive(_))
+    ));
+}
+
+#[test]
+fn lmnk_metamorphic_canonical_and_local_order_invariance() {
+    use liminika_host::TopologyAtlas;
+    use liminika_spec::parse_and_validate_lmnk;
+    use liminika_store::compile_spec_to_blueprint;
+
+    struct SplitMix(u64);
+    impl SplitMix {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 32) as u32
+        }
+    }
+
+    let mut rng = SplitMix(0x14_CAFE_BABE_0001);
+    for seed_idx in 0..48usize {
+        let local_count = ((rng.next_u32() % 3) + 2) as usize; // 2..=4 local_only children
+        let mut local_blocks: Vec<String> = Vec::with_capacity(local_count);
+        for i in 0..local_count {
+            let slot = 3 + i;
+            let sig = 0x4000_0000u32 ^ rng.next_u32();
+            local_blocks.push(format!(
+                "    space local_child_{i} {{\n\
+                 \x20       parent_port = {slot}\n\
+                 \x20       role = subspace | temporal\n\
+                 \x20       local_only = true\n\
+                 \x20       tags = local_only\n\
+                 \x20       restrict = local_only | no_egress\n\
+                 \x20       state = \"state/local_{seed_idx}_{i}.lmnkl\"\n\
+                 \x20       allow_bypass = true\n\
+                 \x20       sig_hint = 0x{sig:08X}\n\
+                 \x20   }}\n"
+            ));
+        }
+
+        let build_doc = |blocks: &[String]| -> String {
+            let mut s = format!(
+                "space root_{seed_idx} {{\n\
+                 \x20   role = anchor\n\
+                 \x20   allow_bypass = true\n\
+                 \x20   allow_unfold = true\n\
+                 \x20   sig_hint = 0x10203040\n\
+                 \x20   port p_anchor {{ slot = 0 role = anchor tags = pinned_guard restrict = pinned }}\n\
+                 \x20   port p_pub {{ slot = 1 role = subspace }}\n\
+                 \x20   port p_sub2 {{ slot = 2 role = subspace }}\n"
+            );
+            for i in 0..blocks.len() {
+                let slot = 3 + i;
+                s.push_str(&format!(
+                    "    port p_loc_{i} {{ slot = {slot} role = subspace }}\n"
+                ));
+            }
+            s.push_str(
+                "    lane main_lane { ports = p_anchor | p_pub required = p_anchor bypass_ok = true }\n\
+                 \x20   space portable_child {\n\
+                 \x20       parent_port = p_pub\n\
+                 \x20       role = subspace\n\
+                 \x20       allow_bypass = true\n\
+                 \x20       sig_hint = 0x20304050\n\
+                 \x20   }\n",
+            );
+            for blk in blocks {
+                s.push_str(blk);
+            }
+            s.push_str("}\n");
+            s
+        };
+
+        let src_a = build_doc(&local_blocks);
+        let doc_a = parse_and_validate_lmnk(&src_a).expect("parse original .lmnk");
+
+        // 1. Canonical round-trip & idempotence.
+        let canon_a = doc_a.render_canonical();
+        let reparsed_a = parse_and_validate_lmnk(&canon_a).expect("reparse canonical");
+        assert_eq!(reparsed_a.render_canonical(), canon_a);
+
+        // 2. Shuffle declaration order of local_only child spaces (metamorphic equivalence).
+        let mut shuffled = local_blocks.clone();
+        shuffled.reverse();
+        if shuffled.len() > 2 {
+            shuffled.swap(0, 1);
+        }
+        let src_b = build_doc(&shuffled);
+        let doc_b = parse_and_validate_lmnk(&src_b).expect("parse shuffled .lmnk");
+
+        let det_a = doc_a.detach_local();
+        let det_b = doc_b.detach_local();
+        assert_eq!(
+            det_a.render_canonical(),
+            det_b.render_canonical(),
+            "seed={seed_idx}: detach_local canonical render must be invariant to local_only order"
+        );
+
+        let bp_a = compile_spec_to_blueprint(
+            &doc_a,
+            "a.lmnk",
+            default_host_bounds(),
+            default_host_residual(),
+        )
+        .expect("compile a");
+        let bp_b = compile_spec_to_blueprint(
+            &doc_b,
+            "b.lmnk",
+            default_host_bounds(),
+            default_host_residual(),
+        )
+        .expect("compile b");
+        let bp_det = compile_spec_to_blueprint(
+            &det_a,
+            "det.lmnk",
+            default_host_bounds(),
+            default_host_residual(),
+        )
+        .expect("compile detached");
+
+        let crc_a = TopologyAtlas::from_blueprint(&bp_a)
+            .unwrap()
+            .public_base_crc32();
+        let crc_b = TopologyAtlas::from_blueprint(&bp_b)
+            .unwrap()
+            .public_base_crc32();
+        let crc_det = TopologyAtlas::from_blueprint(&bp_det)
+            .unwrap()
+            .public_base_crc32();
+        assert_eq!(
+            crc_a, crc_b,
+            "seed={seed_idx}: public_base_crc32 changed under local shuffle"
+        );
+        assert_eq!(
+            crc_a, crc_det,
+            "seed={seed_idx}: public_base_crc32 changed after detach_local"
+        );
+    }
+
+    // 3. Corrupted `.lmnk` truncation / syntax mutations must fail closed cleanly.
+    let corrupted_cases = [
+        "",
+        "space broken {",
+        "space root { role = anchor } trailing_junk",
+        "space root { role = anchor sig_hint = 0xZZZZ }",
+    ];
+    for bad in corrupted_cases {
+        assert!(parse_and_validate_lmnk(bad).is_err());
+    }
 }

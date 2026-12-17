@@ -4,31 +4,28 @@
 //! Bounded CPU-RAM LRU cache ([`LlmSlotCache`]) of [`LlmSlot`] handles backed by confined SSD
 //! `.lmnkc` calibration caches (`0 B` GPU VRAM delta across space scaling).
 
-use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use liminika_core::compute_crc32_ieee;
 use liminika_host::{
-    EXT_CACHE, ExecutorSlotId, ObserverIndex, SpaceId, validate_archive_relative_path,
+    BrokerRecencyView, EXT_CACHE, ExecutorSlotId, SpaceId, validate_archive_relative_path,
 };
-use liminika_liminal::LogicalEpoch;
-use liminika_store::{reject_symlink_or_reparse_at, validate_confined_relative_path};
+use liminika_store::{LocalFileIoError, read_confined_regular_file, write_atomic_confined_file};
 
 use crate::bridge::{DEFAULT_MEMORY_CAPACITY, LlmBridgeConfig, ShortTextMemory};
+use crate::confinement::REDACTED_LABEL;
 use crate::pooling::{BasePriorProfile, NullCalibrationEnvelope};
-use crate::prebake::{PrebakeArtifact, PrebakeError, PrebakeFingerprint};
+use crate::prebake::{PREBAKE_SCHEMA_VERSION, PrebakeArtifact, PrebakeError, PrebakeFingerprint};
 use crate::simhash::{SigMatchPolicy, SimHashEncoder};
 
 use super::{GPU_VRAM_DELTA_BYTES, MAX_FOCUS_FLOOR_SLOTS, MAX_LMNKC_BYTES, RuntimeBridgeError};
 
 /// Explicit candidate-matching configuration for [`LlmSlotCache`].
 ///
-/// Carries strictly the two matching knobs actually consumed by [`LlmSlot`] lookup (avoiding
+/// Carries strictly the two matching parameters actually consumed by [`LlmSlot`] lookup (avoiding
 /// silently ignored members from [`LlmBridgeConfig`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotMatchConfig {
@@ -72,12 +69,16 @@ struct SharedModelEntry {
 /// Shares immutable model calibration data ([`Arc<PrebakeArtifact>`] and [`Arc<SimHashEncoder>`])
 /// across sibling spaces running on the same model and retains strictly presentation-layer
 /// [`ShortTextMemory`]. All authoritative kernel state banks (`KernelState`, `BoundBank`,
-/// `TraceBank`, `HorizonMap`) live exclusively inside [`liminika_host::DomainRuntime`].
-#[derive(Debug, Clone)]
+/// `TraceBank`, `PendingMap`) live exclusively inside [`liminika_host::DomainRuntime`].
+///
+/// Custom [`fmt::Debug`] formatting replaces `cache_rel_path` with `"[REDACTED]"` whenever
+/// [`Self::is_confined`] is `true` so debug output never exposes confidential cache paths.
+#[derive(Clone)]
 pub struct LlmSlot {
     slot_id: ExecutorSlotId,
     space_id: SpaceId,
     cache_rel_path: String,
+    is_confined: bool,
     artifact: Arc<PrebakeArtifact>,
     simhash: Arc<SimHashEncoder>,
     sig_policy: SigMatchPolicy,
@@ -87,12 +88,45 @@ pub struct LlmSlot {
     lru_tick: u64,
 }
 
+impl fmt::Debug for LlmSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown_path: &str = if self.is_confined {
+            REDACTED_LABEL
+        } else {
+            &self.cache_rel_path
+        };
+        write!(
+            f,
+            "LlmSlot {{ slot_id: {:?}, space_id: {:?}, cache_rel_path: {:?}, is_confined: {}, \
+             sig_policy: {:?}, verify_exact: {}, anchor_sig: {:?}, text_memory: {:?}, \
+             lru_tick: {} }}",
+            self.slot_id,
+            self.space_id,
+            shown_path,
+            self.is_confined,
+            self.sig_policy,
+            self.verify_exact,
+            self.anchor_sig,
+            self.text_memory,
+            self.lru_tick
+        )
+    }
+}
+
 impl LlmSlot {
     /// Returns the opaque [`ExecutorSlotId`] owning this slot.
     #[inline]
     #[must_use]
     pub const fn slot_id(&self) -> ExecutorSlotId {
         self.slot_id
+    }
+
+    /// Returns `true` when this slot belongs to the isolated confined (`local_only`/`SECRET`)
+    /// cache partition.
+    #[inline]
+    #[must_use]
+    pub const fn is_confined(&self) -> bool {
+        self.is_confined
     }
 
     /// Returns the [`SpaceId`] currently mapped onto this slot.
@@ -203,6 +237,20 @@ impl LlmSlot {
         core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
     }
 
+    /// Estimates space-private CPU RAM bytes excluding secret text payload lengths so public
+    /// diagnostics cannot measure confidential prompt sizes.
+    pub(crate) fn private_ram_bytes_public(&self) -> usize {
+        let text_bytes: usize = self
+            .text_memory
+            .iter()
+            .map(|e| {
+                let txt = if e.is_secret { 0 } else { e.text.len() };
+                txt + e.residual.len() * core::mem::size_of::<f32>()
+            })
+            .sum();
+        core::mem::size_of::<Self>() + self.cache_rel_path.len() + text_bytes
+    }
+
     /// Estimates the standalone CPU RAM bytes of this slot including its referenced shared model
     /// profile. For deduplicated aggregate cache RAM, use [`LlmSlotCache::resident_ram_bytes`].
     #[must_use]
@@ -235,26 +283,48 @@ pub struct LlmSlotStats {
 ///
 /// Deduplicates identical verified [`PrebakeArtifact`] payloads into a model-level
 /// [`Arc<PrebakeArtifact>`] pool keyed by `(PrebakeFingerprint, payload_crc32)` with exact
-/// structural equality verification, and enforces both slot capacity (`lru_capacity`) and an
-/// optional byte budget (`ram_byte_budget`) while protecting the focused accuracy floor.
-#[derive(Debug)]
+/// structural equality verification, and enforces per-partition (`public` vs `confined`) slot
+/// capacity (`lru_capacity`) and soft byte budgets (`ram_byte_budget`) so confidential space
+/// activity can never evict public slots or perturb public LRU ordering.
 pub struct LlmSlotCache {
     cache_root: PathBuf,
     expected_fingerprint: PrebakeFingerprint,
     match_config: SlotMatchConfig,
     lru_capacity: usize,
     ram_byte_budget: usize,
-    lru_clock: u64,
+    public_lru_clock: u64,
+    confined_lru_clock: u64,
     focus_floor_slots: [Option<ExecutorSlotId>; MAX_FOCUS_FLOOR_SLOTS],
     slot_paths: BTreeMap<ExecutorSlotId, String>,
+    confined_slots: BTreeSet<ExecutorSlotId>,
     shared_models: BTreeMap<(PrebakeFingerprint, u32), SharedModelEntry>,
     resident: BTreeMap<ExecutorSlotId, LlmSlot>,
     stats: LlmSlotStats,
+    public_stats: LlmSlotStats,
+}
+
+impl fmt::Debug for LlmSlotCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "LlmSlotCache {{ expected_fingerprint: {:?}, match_config: {:?}, lru_capacity: {}, \
+             ram_byte_budget: {:?}, registered_slots: {}, shared_models: {}, resident_slots: {}, \
+             public_stats: {:?} }}",
+            self.expected_fingerprint,
+            self.match_config,
+            self.lru_capacity,
+            self.ram_byte_budget,
+            self.slot_paths.len(),
+            self.shared_models.len(),
+            self.resident.len(),
+            self.public_stats
+        )
+    }
 }
 
 impl LlmSlotCache {
-    /// Creates an empty [`LlmSlotCache`] confined under `cache_root` with bounded RAM
-    /// `lru_capacity` (and unlimited soft byte budget until [`Self::with_ram_byte_budget`] is
+    /// Creates an empty [`LlmSlotCache`] confined under `cache_root` with bounded per-partition
+    /// RAM `lru_capacity` (and unlimited soft byte budget until [`Self::with_ram_byte_budget`] is
     /// applied).
     #[must_use]
     pub fn new(
@@ -269,13 +339,35 @@ impl LlmSlotCache {
             match_config,
             lru_capacity: lru_capacity.max(1),
             ram_byte_budget: usize::MAX,
-            lru_clock: 0,
+            public_lru_clock: 0,
+            confined_lru_clock: 0,
             focus_floor_slots: [None; MAX_FOCUS_FLOOR_SLOTS],
             slot_paths: BTreeMap::new(),
+            confined_slots: BTreeSet::new(),
             shared_models: BTreeMap::new(),
             resident: BTreeMap::new(),
             stats: LlmSlotStats::default(),
+            public_stats: LlmSlotStats::default(),
         }
+    }
+
+    /// Creates an empty `.lmnkc`-free sidecar cache with zero registered slots and zero disk I/O.
+    #[must_use]
+    pub fn empty_sidecar() -> Self {
+        Self::new(
+            PathBuf::new(),
+            PrebakeFingerprint {
+                model_hash: 0,
+                probe_set_hash: 0,
+                activation_dim: 0,
+                num_layers: 0,
+                num_q_heads: 0,
+                rotary_dim: 0,
+                schema_version: PREBAKE_SCHEMA_VERSION,
+            },
+            SlotMatchConfig::default(),
+            1,
+        )
     }
 
     /// Configures a soft CPU RAM byte budget for the resident working set.
@@ -384,6 +476,35 @@ impl LlmSlotCache {
         self.shared_model_ram_bytes() + self.private_slots_ram_bytes()
     }
 
+    /// Returns `(public_resident_slot_count, public_resident_ram_bytes, public_shared_models)`
+    /// excluding any slot mapped to a confined (`local_only` / `SECRET`) space and excluding
+    /// secret text lengths.
+    pub(crate) fn public_resident_metrics(
+        &self,
+        is_confined: impl Fn(SpaceId) -> bool,
+    ) -> (usize, usize, usize) {
+        let mut count = 0usize;
+        let mut priv_bytes = 0usize;
+        let mut seen_model_keys = BTreeSet::new();
+        let mut shared_bytes = 0usize;
+        for slot in self.resident.values() {
+            if slot.is_confined || is_confined(slot.space_id) {
+                continue;
+            }
+            count += 1;
+            priv_bytes += slot.private_ram_bytes_public();
+            for (&key, entry) in &self.shared_models {
+                if Arc::ptr_eq(&entry.artifact, &slot.artifact) {
+                    if seen_model_keys.insert(key) {
+                        shared_bytes += entry.ram_bytes;
+                    }
+                    break;
+                }
+            }
+        }
+        (count, shared_bytes + priv_bytes, seen_model_keys.len())
+    }
+
     /// Returns the guaranteed GPU VRAM residency delta across all registered spaces (`0 B`).
     #[inline]
     #[must_use]
@@ -391,11 +512,39 @@ impl LlmSlotCache {
         GPU_VRAM_DELTA_BYTES
     }
 
-    /// Returns cumulative lifecycle counters.
+    /// Returns cumulative lifecycle counters across both partitions.
     #[inline]
     #[must_use]
     pub const fn stats(&self) -> LlmSlotStats {
         self.stats
+    }
+
+    /// Returns strictly public-partition lifecycle counters (0-bit non-interference with confined
+    /// slot loads and evictions).
+    #[inline]
+    #[must_use]
+    pub const fn public_stats(&self) -> LlmSlotStats {
+        self.public_stats
+    }
+
+    /// Marks `slot` as belonging to the confined (`local_only` / `SECRET`) LRU partition.
+    pub fn mark_slot_confined(&mut self, slot: ExecutorSlotId, confined: bool) {
+        if confined {
+            self.confined_slots.insert(slot);
+        } else {
+            self.confined_slots.remove(&slot);
+        }
+        if let Some(entry) = self.resident.get_mut(&slot) {
+            entry.is_confined = confined;
+        }
+    }
+
+    /// Returns `true` when `slot` is assigned to the confined cache partition.
+    #[inline]
+    #[must_use]
+    pub fn is_slot_confined(&self, slot: ExecutorSlotId) -> bool {
+        self.confined_slots.contains(&slot)
+            || self.resident.get(&slot).is_some_and(|s| s.is_confined)
     }
 
     /// Borrows a RAM-resident [`LlmSlot`] without triggering SSD I/O.
@@ -412,11 +561,51 @@ impl LlmSlotCache {
         self.resident.get_mut(&slot)
     }
 
+    fn next_partition_clock(&mut self, is_confined: bool) -> u64 {
+        let clock = if is_confined {
+            &mut self.confined_lru_clock
+        } else {
+            &mut self.public_lru_clock
+        };
+        *clock = clock.saturating_add(1);
+        *clock
+    }
+
+    fn partition_resident_count(&self, is_confined: bool) -> usize {
+        self.resident
+            .values()
+            .filter(|s| s.is_confined == is_confined)
+            .count()
+    }
+
+    fn partition_ram_bytes(&self, is_confined: bool) -> usize {
+        let mut priv_bytes = 0usize;
+        let mut seen_models = BTreeSet::new();
+        let mut shared_bytes = 0usize;
+        for slot in self.resident.values() {
+            if slot.is_confined != is_confined {
+                continue;
+            }
+            priv_bytes += slot.private_ram_bytes();
+            for (&key, entry) in &self.shared_models {
+                if Arc::ptr_eq(&entry.artifact, &slot.artifact) {
+                    if seen_models.insert(key) {
+                        shared_bytes += entry.ram_bytes;
+                    }
+                    break;
+                }
+            }
+        }
+        shared_bytes + priv_bytes
+    }
+
     pub(super) fn touch_lru(&mut self, space_id: SpaceId, slot: ExecutorSlotId) {
-        self.lru_clock = self.lru_clock.saturating_add(1);
+        let is_confined = self.is_slot_confined(slot);
+        let tick = self.next_partition_clock(is_confined);
         if let Some(entry) = self.resident.get_mut(&slot) {
-            entry.lru_tick = self.lru_clock;
+            entry.lru_tick = tick;
             entry.space_id = space_id;
+            entry.is_confined = is_confined;
         }
     }
 
@@ -433,9 +622,24 @@ impl LlmSlotCache {
         validate_archive_relative_path(&rel)?;
         let expected_ext = format!(".{EXT_CACHE}");
         if !rel.to_ascii_lowercase().ends_with(&expected_ext) {
-            return Err(RuntimeBridgeError::InvalidCacheExtension(rel));
+            return Err(RuntimeBridgeError::InvalidCacheExtension);
         }
         self.slot_paths.insert(slot, rel);
+        Ok(())
+    }
+
+    /// Registers a confined (`local_only` / `SECRET`) slot whose LRU residency and byte budget are
+    /// physically partitioned from public slots.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeBridgeError`] if `cache_rel_path` fails `path_guard` or lacks `.lmnkc`.
+    pub fn register_confined_slot(
+        &mut self,
+        slot: ExecutorSlotId,
+        cache_rel_path: impl Into<String>,
+    ) -> Result<(), RuntimeBridgeError> {
+        self.register_slot(slot, cache_rel_path)?;
+        self.confined_slots.insert(slot);
         Ok(())
     }
 
@@ -453,27 +657,13 @@ impl LlmSlotCache {
         validate_archive_relative_path(cache_rel_path)?;
         let expected_ext = format!(".{EXT_CACHE}");
         if !cache_rel_path.to_ascii_lowercase().ends_with(&expected_ext) {
-            return Err(RuntimeBridgeError::InvalidCacheExtension(
-                cache_rel_path.to_string(),
-            ));
-        }
-        fs::create_dir_all(&self.cache_root)
-            .map_err(|e| RuntimeBridgeError::Io(format!("create cache_root failed: {e}")))?;
-        let target = validate_confined_relative_path(&self.cache_root, cache_rel_path)?;
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| RuntimeBridgeError::Io(format!("create cache dir failed: {e}")))?;
+            return Err(RuntimeBridgeError::InvalidCacheExtension);
         }
         let encoded = artifact
             .encode()
-            .map_err(|error| RuntimeBridgeError::SharedPrebake {
-                cache_rel_path: cache_rel_path.to_string(),
-                error,
-            })?;
-        write_cache_file_atomic(&target, &encoded)?;
-        Ok(target)
+            .map_err(|error| RuntimeBridgeError::SharedPrebake { error })?;
+        write_atomic_confined_file(&self.cache_root, cache_rel_path, &encoded)
+            .map_err(|e| map_local_file_err(e, None))
     }
 
     /// Encodes `artifact` and writes it to the confined SSD `.lmnkc` path registered for `slot`.
@@ -492,20 +682,11 @@ impl LlmSlotCache {
                 space: None,
                 slot: Some(slot),
             })?;
-        fs::create_dir_all(&self.cache_root)
-            .map_err(|e| RuntimeBridgeError::Io(format!("create cache_root failed: {e}")))?;
-        let target = validate_confined_relative_path(&self.cache_root, rel)?;
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| RuntimeBridgeError::Io(format!("create cache dir failed: {e}")))?;
-        }
         let encoded = artifact
             .encode()
             .map_err(|error| RuntimeBridgeError::Prebake { slot, error })?;
-        write_cache_file_atomic(&target, &encoded)?;
-        Ok(target)
+        write_atomic_confined_file(&self.cache_root, rel, &encoded)
+            .map_err(|e| map_local_file_err(e, Some(slot)))
     }
 
     fn intern_shared_model(
@@ -551,9 +732,8 @@ impl LlmSlotCache {
         before - self.shared_models.len()
     }
 
-    /// Ensures `slot` is resident in CPU RAM, decoding and verifying its SSD `.lmnkc` artifact on
-    /// miss with strict [`PrebakeFingerprint`] verification, [`Arc<PrebakeArtifact>`] model
-    /// sharing, and bounded slot + byte-budget LRU eviction.
+    /// Ensures `slot` is resident in CPU RAM using its registered partition (`public` vs
+    /// `confined`).
     ///
     /// # Errors
     /// Returns [`RuntimeBridgeError`] if `slot` is unregistered, SSD I/O fails, `.lmnkc` fails
@@ -563,12 +743,40 @@ impl LlmSlotCache {
         space_id: SpaceId,
         slot: ExecutorSlotId,
     ) -> Result<&mut LlmSlot, RuntimeBridgeError> {
-        self.lru_clock = self.lru_clock.saturating_add(1);
+        let is_confined = self.is_slot_confined(slot);
+        self.ensure_loaded_scoped(space_id, slot, is_confined)
+    }
+
+    /// Ensures `slot` is resident in CPU RAM inside its explicit visibility partition
+    /// (`is_confined == false` -> public partition; `is_confined == true` -> confined partition).
+    ///
+    /// Confined loads strictly count and evict within the confined partition and never evict a
+    /// resident public slot or perturb `public_stats()`.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeBridgeError`] (with sanitized path-free I/O diagnostics) if `slot` is
+    /// unregistered, SSD I/O fails, `.lmnkc` fails fingerprint/CRC32 verification, or model-slot
+    /// construction fails.
+    pub fn ensure_loaded_scoped(
+        &mut self,
+        space_id: SpaceId,
+        slot: ExecutorSlotId,
+        is_confined: bool,
+    ) -> Result<&mut LlmSlot, RuntimeBridgeError> {
+        let effective_confined = is_confined || self.confined_slots.contains(&slot);
+        if effective_confined {
+            self.confined_slots.insert(slot);
+        }
+        let lru_tick = self.next_partition_clock(effective_confined);
         if self.resident.contains_key(&slot) {
             self.stats.cache_hits += 1;
+            if !effective_confined {
+                self.public_stats.cache_hits += 1;
+            }
             if let Some(entry) = self.resident.get_mut(&slot) {
-                entry.lru_tick = self.lru_clock;
+                entry.lru_tick = lru_tick;
                 entry.space_id = space_id;
+                entry.is_confined = effective_confined;
                 return Ok(entry);
             }
             return Err(RuntimeBridgeError::SlotConstructionFailed(slot));
@@ -583,19 +791,8 @@ impl LlmSlotCache {
                     slot: Some(slot),
                 })?;
 
-        let disk_path = validate_confined_relative_path(&self.cache_root, &rel)?;
-        let file = File::open(&disk_path)
-            .map_err(|e| RuntimeBridgeError::Io(format!("open '{}': {e}", disk_path.display())))?;
-        let mut raw = Vec::new();
-        file.take((MAX_LMNKC_BYTES as u64) + 1)
-            .read_to_end(&mut raw)
-            .map_err(|e| RuntimeBridgeError::Io(format!("read '{}': {e}", disk_path.display())))?;
-        if raw.len() > MAX_LMNKC_BYTES {
-            return Err(RuntimeBridgeError::Io(format!(
-                "cache '{}' exceeds {MAX_LMNKC_BYTES} B limit",
-                disk_path.display()
-            )));
-        }
+        let raw = read_confined_regular_file(&self.cache_root, &rel, MAX_LMNKC_BYTES as u64)
+            .map_err(|e| map_local_file_err(e, Some(slot)))?;
 
         let payload_crc32 = compute_crc32_ieee(&raw);
         let decoded = match PrebakeArtifact::decode(&raw, &self.expected_fingerprint) {
@@ -603,13 +800,20 @@ impl LlmSlotCache {
             Err(error) => {
                 if error == PrebakeError::FingerprintMismatch {
                     self.stats.fingerprint_rejections += 1;
+                    if !effective_confined {
+                        self.public_stats.fingerprint_rejections += 1;
+                    }
                 }
                 return Err(RuntimeBridgeError::Prebake { slot, error });
             }
         };
 
+        let shared_hits_before = self.stats.shared_model_hits;
         let (shared_artifact, shared_simhash) =
             self.intern_shared_model(slot, payload_crc32, decoded)?;
+        if !effective_confined && self.stats.shared_model_hits > shared_hits_before {
+            self.public_stats.shared_model_hits += 1;
+        }
         let activation_dim = shared_artifact.fingerprint.activation_dim as usize;
         let anchor_sig = if shared_artifact.base_prior.mean.len() == activation_dim {
             shared_simhash.encode(&shared_artifact.base_prior.mean)
@@ -625,30 +829,41 @@ impl LlmSlotCache {
             slot_id: slot,
             space_id,
             cache_rel_path: rel,
+            is_confined: effective_confined,
             artifact: shared_artifact,
             simhash: shared_simhash,
             sig_policy,
             verify_exact: self.match_config.verify_exact,
             anchor_sig,
             text_memory: ShortTextMemory::new(),
-            lru_tick: self.lru_clock,
+            lru_tick,
         };
         let new_private_bytes = new_slot.private_ram_bytes();
 
-        while self.resident.len() >= self.lru_capacity {
+        while self.partition_resident_count(effective_confined) >= self.lru_capacity {
             let victim = self
-                .select_oldest_slot(true, None, LogicalEpoch::ZERO)
-                .or_else(|| self.select_oldest_slot(false, None, LogicalEpoch::ZERO));
+                .select_oldest_slot_in_partition(Some(effective_confined), true, None)
+                .or_else(|| {
+                    self.select_oldest_slot_in_partition(Some(effective_confined), false, None)
+                });
             let Some((_, victim_id)) = victim else {
                 break;
             };
             self.resident.remove(&victim_id);
             let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
+            if !effective_confined {
+                self.public_stats.ram_evictions += 1;
+            }
         }
 
-        while self.resident_ram_bytes().saturating_add(new_private_bytes) > self.ram_byte_budget {
-            let Some((_, victim_id)) = self.select_oldest_slot(true, None, LogicalEpoch::ZERO)
+        while self
+            .partition_ram_bytes(effective_confined)
+            .saturating_add(new_private_bytes)
+            > self.ram_byte_budget
+        {
+            let Some((_, victim_id)) =
+                self.select_oldest_slot_in_partition(Some(effective_confined), true, None)
             else {
                 break;
             };
@@ -656,29 +871,43 @@ impl LlmSlotCache {
             let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
             self.stats.byte_budget_evictions += 1;
+            if !effective_confined {
+                self.public_stats.ram_evictions += 1;
+                self.public_stats.byte_budget_evictions += 1;
+            }
         }
 
         self.stats.disk_loads += 1;
         self.resident.insert(slot, new_slot);
         self.stats.peak_resident_slots = self.stats.peak_resident_slots.max(self.resident.len());
+        if !effective_confined {
+            self.public_stats.disk_loads += 1;
+            let pub_count = self.partition_resident_count(false);
+            self.public_stats.peak_resident_slots =
+                self.public_stats.peak_resident_slots.max(pub_count);
+        }
         self.resident
             .get_mut(&slot)
             .ok_or(RuntimeBridgeError::SlotConstructionFailed(slot))
     }
 
-    fn select_oldest_slot(
+    fn select_oldest_slot_in_partition(
         &self,
+        partition_confined: Option<bool>,
         skip_focused: bool,
-        observer_index: Option<&ObserverIndex>,
-        now_epoch: LogicalEpoch,
+        recency: Option<BrokerRecencyView<'_>>,
     ) -> Option<(SpaceId, ExecutorSlotId)> {
         let mut best: Option<(u32, u64, ExecutorSlotId, SpaceId)> = None;
         for (&slot_id, entry) in &self.resident {
+            if let Some(target_confined) = partition_confined
+                && entry.is_confined != target_confined
+            {
+                continue;
+            }
             if skip_focused && self.is_focus_protected(slot_id) {
                 continue;
             }
-            let elapsed =
-                observer_index.map_or(0, |idx| idx.main_elapsed(entry.space_id, now_epoch));
+            let elapsed = recency.map_or(0, |view| view.main_elapsed(entry.space_id));
             let better = match best {
                 None => true,
                 Some((best_elapsed, best_tick, best_slot, _)) => {
@@ -699,13 +928,17 @@ impl LlmSlotCache {
     /// ever crossing the protected focus accuracy floor.
     pub fn evict_oldest_unfocused(
         &mut self,
-        observer_index: Option<&ObserverIndex>,
-        now_epoch: LogicalEpoch,
+        recency: Option<BrokerRecencyView<'_>>,
     ) -> Option<(SpaceId, ExecutorSlotId)> {
-        let (space_id, victim_id) = self.select_oldest_slot(true, observer_index, now_epoch)?;
-        if self.resident.remove(&victim_id).is_some() {
+        let (space_id, victim_id) = self.select_oldest_slot_in_partition(None, true, recency)?;
+        if let Some(removed) = self.resident.remove(&victim_id) {
+            let is_confined = removed.is_confined;
+            drop(removed);
             let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
+            if !is_confined {
+                self.public_stats.ram_evictions += 1;
+            }
             Some((space_id, victim_id))
         } else {
             None
@@ -714,9 +947,14 @@ impl LlmSlotCache {
 
     /// Immediately evicts `slot` from CPU RAM, releasing its per-space model handle.
     pub fn evict_slot(&mut self, slot: ExecutorSlotId) -> bool {
-        if self.resident.remove(&slot).is_some() {
+        if let Some(removed) = self.resident.remove(&slot) {
+            let is_confined = removed.is_confined;
+            drop(removed);
             let _ = self.purge_unused_shared_models();
             self.stats.ram_evictions += 1;
+            if !is_confined {
+                self.public_stats.ram_evictions += 1;
+            }
             true
         } else {
             false
@@ -724,7 +962,7 @@ impl LlmSlotCache {
     }
 
     /// Evicts all currently resident slots from CPU RAM (used when putting an unfocused domain
-    /// cleanly to dormant sleep), returning evicted `(SpaceId, ExecutorSlotId)` pairs in
+    /// cleanly to dormant suspension), returning evicted `(SpaceId, ExecutorSlotId)` pairs in
     /// oldest-first order.
     pub fn evict_all_resident(&mut self) -> Vec<(SpaceId, ExecutorSlotId)> {
         let mut pairs: Vec<(u64, SpaceId, ExecutorSlotId)> = self
@@ -732,11 +970,13 @@ impl LlmSlotCache {
             .values()
             .map(|e| (e.lru_tick, e.space_id, e.slot_id))
             .collect();
+        let public_count = self.resident.values().filter(|e| !e.is_confined).count() as u64;
         pairs.sort_by_key(|&(tick, _, slot)| (tick, slot));
         let count = pairs.len() as u64;
         self.resident.clear();
         let _ = self.purge_unused_shared_models();
         self.stats.ram_evictions += count;
+        self.public_stats.ram_evictions += public_count;
         pairs
             .into_iter()
             .map(|(_, space_id, slot_id)| (space_id, slot_id))
@@ -744,100 +984,17 @@ impl LlmSlotCache {
     }
 }
 
-struct TempCacheFileGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl TempCacheFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+fn map_local_file_err(err: LocalFileIoError, slot: Option<ExecutorSlotId>) -> RuntimeBridgeError {
+    match err {
+        LocalFileIoError::PathGuard(pg) => RuntimeBridgeError::PathGuard(pg),
+        LocalFileIoError::AlreadyExists => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::AlreadyExists,
+            slot,
+        },
+        LocalFileIoError::LimitExceeded => RuntimeBridgeError::Io {
+            kind: std::io::ErrorKind::InvalidData,
+            slot,
+        },
+        LocalFileIoError::Io { kind, .. } => RuntimeBridgeError::Io { kind, slot },
     }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for TempCacheFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn next_temp_cache_path(parent_dir: &Path, target: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos()) as u64;
-    let stem = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache.lmnkc");
-    let file_name = format!(".{stem}.tmp.{}.{nanos:016x}.{seq}", std::process::id());
-    parent_dir.join(file_name)
-}
-
-fn write_cache_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), RuntimeBridgeError> {
-    const MAX_CREATE_ATTEMPTS: usize = 16;
-
-    let label = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache.lmnkc");
-    reject_symlink_or_reparse_at(target, label)?;
-
-    let parent_dir = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    if parent_dir != Path::new(".") {
-        fs::create_dir_all(parent_dir)
-            .map_err(|e| RuntimeBridgeError::Io(format!("create cache dir failed: {e}")))?;
-    }
-
-    let mut created: Option<(PathBuf, File)> = None;
-    for _ in 0..MAX_CREATE_ATTEMPTS {
-        let candidate = next_temp_cache_path(parent_dir, target);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                created = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(RuntimeBridgeError::Io(format!(
-                    "create temp cache '{}': {e}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    let (tmp_path, file) = created.ok_or_else(|| {
-        RuntimeBridgeError::Io(format!(
-            "failed to allocate unique temp cache next to '{}'",
-            target.display()
-        ))
-    })?;
-    let mut guard = TempCacheFileGuard::new(tmp_path.clone());
-    {
-        let mut file = file;
-        file.write_all(bytes)
-            .map_err(|e| RuntimeBridgeError::Io(format!("write '{}': {e}", tmp_path.display())))?;
-        file.sync_all()
-            .map_err(|e| RuntimeBridgeError::Io(format!("sync '{}': {e}", tmp_path.display())))?;
-    }
-
-    reject_symlink_or_reparse_at(target, label)?;
-    fs::rename(&tmp_path, target)
-        .map_err(|e| RuntimeBridgeError::Io(format!("rename '{}': {e}", target.display())))?;
-    guard.disarm();
-    Ok(())
 }

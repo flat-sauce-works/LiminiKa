@@ -9,7 +9,7 @@
 //!   legacy hashes).
 //! - Hierarchical [`SpaceDecl`] nodes (`parent`, `parent_port`, `kind`, `role`, `tags`,
 //!   `restrict`, `local_only`, optional `state`, optional `sig_hint`, optional discrete
-//!   `evaporation_unit_sec` / `parent_evap_epochs`, optional non-unfolding `observes`).
+//!   `decay_unit_sec` / `parent_decay_epochs`, optional non-unfolding `observes`).
 //! - Explicit [`PortDecl`] and [`LaneDecl`] structural wiring.
 //!
 //! Zero floating-point weights, zero empirical tuning parameters, and zero domain-specific jargon
@@ -100,12 +100,8 @@ impl SpecTemporalKind {
 pub enum SpecPortRole {
     /// Reference anchor (`PORT_ROLE_ANCHOR`).
     Anchor,
-    /// Unverified hypothesis/external input (`PORT_ROLE_HYPOTHESIS`).
-    Hypothesis,
     /// Folded child subspace (`PORT_ROLE_SUBSPACE`).
     Subspace,
-    /// Read-only observation port (`PORT_ROLE_READ_ONLY`).
-    ReadOnly,
     /// Externalized residual energy port (`PORT_ROLE_RESIDUAL`).
     Residual,
     /// Temporal self-history port (`PORT_ROLE_TEMPORAL`).
@@ -122,9 +118,7 @@ impl SpecPortRole {
     pub const fn keyword(self) -> &'static str {
         match self {
             Self::Anchor => "anchor",
-            Self::Hypothesis => "hypothesis",
             Self::Subspace => "subspace",
-            Self::ReadOnly => "read_only",
             Self::Residual => "residual",
             Self::Temporal => "temporal",
             Self::Timeless => "timeless",
@@ -137,13 +131,11 @@ impl SpecPortRole {
     pub const fn bit(self) -> u8 {
         match self {
             Self::Anchor => 1 << 0,
-            Self::Hypothesis => 1 << 1,
-            Self::Subspace => 1 << 2,
-            Self::ReadOnly => 1 << 3,
-            Self::Residual => 1 << 4,
-            Self::Temporal => 1 << 5,
-            Self::Timeless => 1 << 6,
-            Self::TopologyView => 1 << 7,
+            Self::Subspace => 1 << 1,
+            Self::Residual => 1 << 2,
+            Self::Temporal => 1 << 3,
+            Self::Timeless => 1 << 4,
+            Self::TopologyView => 1 << 5,
         }
     }
 }
@@ -202,9 +194,7 @@ pub enum SpecRestrict {
     NoEgress,
     /// Ephemeral non-committing state (`RESTRICT_EPHEMERAL`, bit 2).
     Ephemeral,
-    /// Immutable read-only payload (`RESTRICT_IMMUTABLE`, bit 3).
-    Immutable,
-    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 4).
+    /// Host-pinned immune to decay/eviction (`RESTRICT_PINNED`, bit 4; bit 3 reserved).
     Pinned,
 }
 
@@ -216,7 +206,6 @@ impl SpecRestrict {
             Self::LocalOnly => "local_only",
             Self::NoEgress => "no_egress",
             Self::Ephemeral => "ephemeral",
-            Self::Immutable => "immutable",
             Self::Pinned => "pinned",
         }
     }
@@ -228,7 +217,6 @@ impl SpecRestrict {
             Self::LocalOnly => 1 << 0,
             Self::NoEgress => 1 << 1,
             Self::Ephemeral => 1 << 2,
-            Self::Immutable => 1 << 3,
             Self::Pinned => 1 << 4,
         }
     }
@@ -262,10 +250,8 @@ pub struct LaneDecl {
     pub ports: Vec<String>,
     /// Subset of `ports` strictly required for feasibility (`required_mask`).
     pub required: Vec<String>,
-    /// Whether calm stationary early-return bypass is permitted (`LANE_FLAG_BYPASS_OK`).
+    /// Whether nominal stationary early-return bypass is permitted (`LANE_FLAG_BYPASS_OK`).
     pub bypass_ok: bool,
-    /// Whether this lane is exploratory (`LANE_FLAG_SPECULATIVE`).
-    pub speculative: bool,
     /// Whether this lane targets an external egress path (`LANE_FLAG_EGRESS_PATH`).
     pub egress_path: bool,
     /// Source span of the `lane` keyword.
@@ -300,20 +286,21 @@ pub struct SpaceDecl {
     pub restricts: Vec<SpecRestrict>,
     /// `true` when confined strictly to local execution (hard-rejected in `.lmnkp` unless detached).
     pub local_only: bool,
-    /// Enables calm stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
+    /// Enables nominal stationary early return (`TOPOLOGY_FLAG_ALLOW_BYPASS`).
     pub allow_bypass: bool,
-    /// Enables lazy fractal subspace unfolding (`TOPOLOGY_FLAG_ALLOW_ZOOM`).
-    pub allow_zoom: bool,
+    /// Enables lazy fractal subspace unfolding (synthesizes a 16-port canonical hub when ports are
+    /// omitted).
+    pub allow_unfold: bool,
     /// Optional local-only `.lmnkl` dormant state relative path.
     pub state_path: Option<String>,
-    /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant resonance matching.
+    /// Optional static 32-bit `locality_sig` hint for zero-unfold dormant locality matching.
     pub sig_hint: u32,
-    /// Optional discrete space-local time granularity in seconds (`0` disables absence evaporation;
+    /// Optional discrete space-local time granularity in seconds (`0` disables absence decay;
     /// permitted strictly at `depth <= 1`).
-    pub evaporation_unit_sec: Option<u32>,
-    /// Optional discrete parent cut-turn interval for absence evaporation (`0` disables; required
-    /// for absence evaporation at `depth >= 2`).
-    pub parent_evap_epochs: Option<u32>,
+    pub decay_unit_sec: Option<u32>,
+    /// Optional discrete parent step-turn interval for absence decay (`0` disables; required
+    /// for absence decay at `depth >= 2`).
+    pub parent_decay_epochs: Option<u32>,
     /// Declared space-level non-unfolding cross-boundary observation targets.
     pub observes: Vec<String>,
     /// Declared top-level resource names referenced by this space.
@@ -407,7 +394,7 @@ impl SpecDocument {
         let mut out = String::new();
         for res in &self.resources {
             out.push_str(&format!("resource {} {{\n", res.name));
-            out.push_str(&format!("    path = \"{}\"\n", res.path));
+            out.push_str(&format!("    path = \"{}\"\n", escape_lmnk_str(&res.path)));
             out.push_str(&format!(
                 "    {} = \"{}\"\n",
                 res.digest.keyword(),
@@ -447,26 +434,33 @@ impl SpecDocument {
             if sp.allow_bypass {
                 out.push_str("    allow_bypass = true\n");
             }
-            if sp.allow_zoom {
-                out.push_str("    allow_zoom = true\n");
+            if sp.allow_unfold {
+                out.push_str("    allow_unfold = true\n");
             }
             if let Some(ref st) = sp.state_path {
-                out.push_str(&format!("    state = \"{st}\"\n"));
+                out.push_str(&format!("    state = \"{}\"\n", escape_lmnk_str(st)));
             }
             if sp.sig_hint != 0 {
                 out.push_str(&format!("    sig_hint = 0x{:08X}\n", sp.sig_hint));
             }
-            if let Some(unit) = sp.evaporation_unit_sec {
-                out.push_str(&format!("    evaporation_unit_sec = {unit}\n"));
+            if let Some(unit) = sp.decay_unit_sec {
+                out.push_str(&format!("    decay_unit_sec = {unit}\n"));
             }
-            if let Some(epochs) = sp.parent_evap_epochs {
-                out.push_str(&format!("    parent_evap_epochs = {epochs}\n"));
+            if let Some(epochs) = sp.parent_decay_epochs {
+                out.push_str(&format!("    parent_decay_epochs = {epochs}\n"));
             }
             if !sp.observes.is_empty() {
                 out.push_str(&format!("    observes = {}\n", sp.observes.join(" | ")));
             }
-            for u in &sp.uses {
-                out.push_str(&format!("    uses = {u}\n"));
+            if !sp.uses.is_empty() {
+                let mut seen_uses = BTreeSet::new();
+                let mut deduped = Vec::new();
+                for u in &sp.uses {
+                    if seen_uses.insert(u.as_str()) {
+                        deduped.push(u.as_str());
+                    }
+                }
+                out.push_str(&format!("    uses = {}\n", deduped.join(" | ")));
             }
             for p in &sp.ports {
                 out.push_str(&format!("    port {} {{\n", p.name));
@@ -501,9 +495,6 @@ impl SpecDocument {
                 if l.bypass_ok {
                     out.push_str("        bypass_ok = true\n");
                 }
-                if l.speculative {
-                    out.push_str("        speculative = true\n");
-                }
                 if l.egress_path {
                     out.push_str("        egress_path = true\n");
                 }
@@ -515,17 +506,37 @@ impl SpecDocument {
     }
 }
 
+fn escape_lmnk_str(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 impl SpaceDecl {
     /// Returns `true` when this space is structurally local-only (via `local_only = true`,
-    /// `tags = local_only`, or `restrict = local_only` on the space or any of its ports).
+    /// `tags = local_only | secret`, or `restrict = local_only | no_egress` on the space or any
+    /// of its ports).
     #[must_use]
     pub fn is_local_only_effective(&self) -> bool {
         self.local_only
             || self.tags.contains(&SpecPolicyTag::LocalOnly)
+            || self.tags.contains(&SpecPolicyTag::Secret)
             || self.restricts.contains(&SpecRestrict::LocalOnly)
+            || self.restricts.contains(&SpecRestrict::NoEgress)
             || self.ports.iter().any(|p| {
                 p.tags.contains(&SpecPolicyTag::LocalOnly)
+                    || p.tags.contains(&SpecPolicyTag::Secret)
                     || p.restricts.contains(&SpecRestrict::LocalOnly)
+                    || p.restricts.contains(&SpecRestrict::NoEgress)
             })
     }
 }

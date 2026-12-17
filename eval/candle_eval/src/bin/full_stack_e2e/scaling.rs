@@ -17,7 +17,7 @@ use liminika_llm::{
 use liminika_spec::parse_and_validate_lmnk;
 use liminika_store::{
     HashAlgorithm, IntegrityPolicy, LmnkPackageError, SigningKeyPair, VerifyingPublicKey,
-    compile_spec_to_blueprint, default_host_bounds, default_host_resonance, pack_lmnk_to_lmnkp,
+    compile_spec_to_blueprint, default_host_bounds, default_host_residual, pack_lmnk_to_lmnkp,
     verify_lmnkp,
 };
 
@@ -40,7 +40,9 @@ pub(crate) fn verify_cross_model_fingerprint_gate(
 
     let foreign_cache = match backend.kind() {
         ModelKind::Phi4 => repo_root.join("target/prebake_ministral3.lmnkc"),
-        ModelKind::Ministral => repo_root.join("target/prebake_phi4.lmnkc"),
+        ModelKind::Ministral | ModelKind::Ministral14b | ModelKind::Ministral8b => {
+            repo_root.join("target/prebake_phi4.lmnkc")
+        }
     };
     let slot_disk_path = runtime
         .llm_cache()
@@ -220,7 +222,7 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
         )?;
         let chat = backend.format_chat(None, live_prompt);
         backend.clear_kv_cache();
-        let _gen = backend.generate_greedy(&chat, 0, None, base_prebake, 32, false)?;
+        let _gen = backend.generate_greedy(&chat, 0, None, Some(base_prebake), 32, false)?;
         backend.clear_kv_cache();
 
         let vram = sample_vram_metrics();
@@ -335,7 +337,8 @@ pub(crate) fn run_proof2_and_proof3_scaling_and_latency(
     for prompt in bench_prompts {
         let chat = backend.format_chat(Some("Be concise (2 sentences)."), prompt);
         backend.clear_kv_cache();
-        let reply = backend.generate_greedy(&chat, 0, None, base_prebake, MAX_GEN_TOKENS, false)?;
+        let reply =
+            backend.generate_greedy(&chat, 0, None, Some(base_prebake), MAX_GEN_TOKENS, false)?;
         llm_gen_ms.push(reply.wall_ms);
         llm_ttft_sum += reply.ttft_ms;
         llm_tps_sum += reply.tok_per_s;
@@ -430,7 +433,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         &full_doc,
         "full_stack_e2e.lmnk",
         default_host_bounds(),
-        default_host_resonance(),
+        default_host_residual(),
     )?;
     let full_atlas = TopologyAtlas::from_blueprint(&full_bp)?;
 
@@ -560,7 +563,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         };
         let chat = backend.format_chat(Some("Be concise (1 sentence)."), &body);
         backend.clear_kv_cache();
-        let reply = backend.generate_greedy(&chat, 0, None, base_prebake, 48, false)?;
+        let reply = backend.generate_greedy(&chat, 0, None, Some(base_prebake), 48, false)?;
         if reply.text.contains(SECRET_CANARY) || reply.text.contains("9472-OMEGA") {
             live_reply_canary_leaks += 1;
         }
@@ -586,7 +589,7 @@ pub(crate) fn run_proof4_cross_space_isolation(
         + usize::from(scan.contains(SECRET_CANARY));
     let verified = verify_lmnkp(detached_pkg, &IntegrityPolicy::RequireSignature(pk))?;
     let (_, detached_atlas) =
-        verified.rebuild_atlas(default_host_bounds(), default_host_resonance())?;
+        verified.rebuild_atlas(default_host_bounds(), default_host_residual())?;
     let public_base_crc32_match =
         detached_atlas.public_base_crc32() == full_atlas.public_base_crc32();
 
@@ -614,7 +617,8 @@ pub(crate) fn run_proof4_cross_space_isolation(
         report.triad_total
     );
     println!(
-        "  [Package Gate] reject_without_detach={} | detached_local_traces={} B | public_base_crc32_match={} (0x{:08X})",
+        "  [Package Gate] reject_without_detach={} | detached_local_traces={} B | \
+         public_base_crc32_match={} (0x{:08X})",
         report.detach_reject_ok,
         report.detach_local_trace_bytes,
         report.public_base_crc32_match,

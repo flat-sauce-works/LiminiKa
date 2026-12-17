@@ -1,117 +1,93 @@
 // name: xtask/src/gates/mod.rs
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Workspace 3-tier architecture, unidirectional 10-crate DAG, zero-float,
-//! zero-`std::fs` (`crates/spec`, `crates/host`), domain-agnostic vocabulary across all
-//! `crates/*`, single-ledger `invariants.rs` magic-number prohibition, pure LUT isolation,
-//! unconditional `#![forbid(unsafe_code)]` across all 9 non-FFI crates, audited FFI boundary gate
-//! on `crates/ffi`, clearance grant confinement, and file-hygiene gates.
+//! Read-only Static Verification Envelope gates driven exclusively by [`crate::envelope`].
+//!
+//! Enforces the unidirectional workspace DAG, lockfile policy, zero-`std::fs`, `#![no_std]`,
+//! zero-float, single-ledger `invariants.rs`, pure LUT isolation, `#![forbid(unsafe_code)]`,
+//! audited FFI boundary, clearance confinement, multi-domain vocabulary isolation, copyleft
+//! prohibition, global `#[ignore]` allowlist, external-tool CI contracts, and invariant anchor
+//! integrity. Strictly independent of [`crate::render`].
 
+mod axioms;
+mod boundary_coverage;
+mod c_header_parity;
+mod code_corrosion;
+mod confinement_constitution;
 mod dag;
-mod mermaid;
+mod dead_audit;
+mod doc_tone;
+mod excisions;
+mod passport;
 mod purity;
+mod tree_audit;
+mod unsafe_constitution;
+mod verification;
+mod wire_audit;
 
 use std::path::Path;
 
-use self::dag::{check_dependency_dag, check_lockfile_per_crate_dep_policy, check_zero_fs_crates};
-use self::mermaid::check_architecture_map_freshness;
-pub use self::mermaid::{format_hotspots, render_architecture_map_md, render_mermaid_workspace};
+use self::axioms::check_envelope_axioms;
+use self::boundary_coverage::check_external_boundary_coverage;
+pub use self::c_header_parity::check_c_header_constant_parity;
+use self::code_corrosion::{
+    check_frozen_archive_integrity, check_isolated_crate_hygiene, check_long_term_corrosion,
+};
+use self::confinement_constitution::check_confinement_constitution;
+use self::dag::{
+    check_boundary_role_topology, check_default_deny_capability_matrix, check_dependency_dag,
+    check_lockfile_per_crate_dep_policy, check_relative_topology_laws, check_zero_fs_crates,
+};
+pub use self::dead_audit::run_dead_audit;
+use self::doc_tone::check_public_docs_terminology_and_tone;
+use self::excisions::check_excision_tombstones;
+pub use self::excisions::query_why_locus;
+pub use self::passport::check_single_crate;
+use self::passport::check_workspace_passports;
 use self::purity::{check_active_sources, check_pure_crate_attributes_and_ledgers};
+use self::tree_audit::{
+    check_bidirectional_tree_envelope_parity, check_workspace_metadata_and_ci_parity,
+};
+use self::unsafe_constitution::check_unsafe_constitution;
+pub use self::verification::check_copyleft_keywords;
+use self::verification::run_verification_envelope_checks;
+use self::wire_audit::check_wire_and_c_abi_bulwarks;
+use crate::scanner::RepoTree;
 
-/// Active workspace crate directories subject to `xtask --check` (10 crates).
-pub const ACTIVE_CRATES: &[&str] = &[
-    "crates/liminal",
-    "crates/kernel",
-    "crates/core",
-    "crates/spec",
-    "crates/host",
-    "crates/store",
-    "crates/cli",
-    "crates/ffi",
-    "adapters/llm",
-    "xtask",
-];
-
-/// Pure `#![no_std]` / zero-float / domain-agnostic / single-ledger crates (`Lv.0`..`Lv.2`).
-pub const PURE_NO_STD_CRATES: &[&str] = &["crates/liminal", "crates/kernel", "crates/core"];
-
-/// Structure-only declarative `.lmnk` specification parser crates (`std`, zero `unsafe`, zero float,
-/// zero external deps, zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
-pub const SPEC_CRATES: &[&str] = &["crates/spec"];
-
-/// Pure in-memory domain-agnostic host runtime crates (`std`, zero `unsafe`, zero external deps,
-/// zero `std::fs`, WASM-compatible, domain-agnostic vocabulary).
-pub const HOST_CRATES: &[&str] = &["crates/host"];
-
-/// Cold-path persistence & cryptography crates (`std`, zero `unsafe`, audited crypto allowlist
-/// only, domain-agnostic vocabulary).
-pub const STORE_CRATES: &[&str] = &["crates/store"];
-
-/// Thin core-runtime CLI dispatcher crates (`std`, zero `unsafe`, zero direct ext deps, zero adapter
-/// deps, domain-agnostic vocabulary).
-pub const CLI_CRATES: &[&str] = &["crates/cli"];
-
-/// Isolated pure-kernel C-ABI boundary crates (`std`, `#![deny(unsafe_code)]`,
-/// `#![deny(unsafe_op_in_unsafe_fn)]`, mandatory `// SAFETY:` comments, `0 c_void`, `0 float`,
-/// `0 ext deps`, domain-agnostic vocabulary).
-pub const FFI_BOUNDARY_CRATES: &[&str] = &["crates/ffi"];
-
-/// Official upper-tier domain adapter crates (`std`, zero `unsafe`, zero direct external deps).
-pub const ADAPTER_CRATES: &[&str] = &["adapters/llm"];
-
-/// `std` crates forbidden from importing or calling `std::fs` anywhere (including tests).
-pub const ZERO_FS_CRATES: &[&str] = &["crates/spec", "crates/host"];
-
-/// Crates requiring `#![forbid(unsafe_code)]` unconditionally.
-pub const FORBID_UNSAFE_CRATES: &[&str] = &[
-    "crates/liminal",
-    "crates/kernel",
-    "crates/core",
-    "crates/spec",
-    "crates/host",
-    "crates/store",
-    "crates/cli",
-    "adapters/llm",
-];
-
-/// Workspace crates required to maintain strictly zero external dependencies in `Cargo.lock`.
-pub const ZERO_EXTERNAL_DEP_PACKAGES: &[&str] = &[
-    "liminika-liminal",
-    "liminika-kernel",
-    "liminika-core",
-    "liminika-spec",
-    "liminika-host",
-    "liminika-ffi",
-    "xtask",
-];
-
-/// Audited permissive external cryptographic crates permitted exclusively in `liminika-store`.
-pub const ALLOWED_STORE_EXTERNAL_DEPS: &[&str] =
-    &["blake3", "ed25519-dalek", "getrandom", "sha2", "zeroize"];
-
-/// Canonical path of the auto-generated workspace architecture map checked for staleness.
-pub const ARCHITECTURE_MAP_REL_PATH: &str = "docs/architecture/ARCHITECTURE_MAP.md";
-
-/// Files permitted to define or call `Clearance::mint_verified` in production code (`Lv.0` axiom
-/// definition and `Lv.1` seam resolution gate only).
-pub const ALLOWED_CLEARANCE_GRANT_FILES: &[&str] =
-    &["crates/liminal/src/axiom.rs", "crates/kernel/src/seam.rs"];
-
-/// Pure mathematical lookup-table files allowed to construct numeric tables while strictly
-/// forbidding any `fn` definitions, floats, or `unsafe` blocks.
-pub const ALLOWED_PURE_LUT_FILES: &[&str] = &["crates/core/src/crc32_lut.rs"];
-
-/// Runs the full verification suite across all 10 active workspace crates (`crates/{liminal,
-/// kernel,core,spec,host,store,cli,ffi}`, `adapters/llm`, `xtask`) and checks
-/// `docs/architecture/ARCHITECTURE_MAP.md` freshness.
+/// Runs all read-only Static Verification Envelope gates across the workspace using a single
+/// shared `.gitignore`-driven [`RepoTree`] snapshot.
 pub fn run_checks(repo_root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
+    let tree = match RepoTree::scan(repo_root) {
+        Ok(t) => t,
+        Err(e) => {
+            violations.push(format!("Tree scan gate: failed to scan repository: {e}"));
+            return violations;
+        }
+    };
+    violations.extend(check_bidirectional_tree_envelope_parity(repo_root, &tree));
+    violations.extend(check_envelope_axioms(repo_root, &tree));
+    violations.extend(check_workspace_passports(repo_root));
     violations.extend(check_lockfile_per_crate_dep_policy(repo_root));
-    violations.extend(check_dependency_dag(repo_root));
-    violations.extend(check_zero_fs_crates(repo_root));
-    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root));
-    violations.extend(check_active_sources(repo_root));
-    violations.extend(check_architecture_map_freshness(repo_root));
+    violations.extend(check_dependency_dag(repo_root, &tree));
+    violations.extend(check_zero_fs_crates(repo_root, &tree));
+    violations.extend(check_boundary_role_topology(repo_root, &tree));
+    violations.extend(check_default_deny_capability_matrix(repo_root, &tree));
+    violations.extend(check_relative_topology_laws(repo_root, &tree));
+    violations.extend(check_pure_crate_attributes_and_ledgers(repo_root, &tree));
+    violations.extend(check_active_sources(repo_root, &tree));
+    violations.extend(run_verification_envelope_checks(repo_root, &tree));
+    violations.extend(check_frozen_archive_integrity(repo_root));
+    violations.extend(check_unsafe_constitution(repo_root, &tree));
+    violations.extend(check_confinement_constitution(repo_root, &tree));
+    violations.extend(check_isolated_crate_hygiene(repo_root, &tree));
+    violations.extend(check_long_term_corrosion(repo_root, &tree));
+    violations.extend(check_public_docs_terminology_and_tone(repo_root, &tree));
+    violations.extend(check_workspace_metadata_and_ci_parity(repo_root));
+    violations.extend(check_c_header_constant_parity(repo_root));
+    violations.extend(check_external_boundary_coverage(repo_root, &tree));
+    violations.extend(check_wire_and_c_abi_bulwarks(repo_root, &tree));
+    violations.extend(check_excision_tombstones(repo_root, &tree));
     violations
 }
 
@@ -119,10 +95,19 @@ pub fn run_checks(repo_root: &Path) -> Vec<String> {
 mod tests {
     use std::path::Path;
 
-    use crate::scanner::is_test_path;
+    use crate::envelope::{
+        AbstractionDomain, LEGACY_R3_RANK_INVERSION_EXCEPTIONS, LLM_RUNTIME_ISOLATION,
+        WORKSPACE_CRATES, WorkspaceTier,
+    };
+    use crate::render::{check_architecture_map_freshness, check_verification_map_freshness};
+    use crate::scanner::{is_test_path, parse_workspace_version};
 
-    use super::dag::{scan_adapter_lib_feature_gates, scan_disallowed_std_fs_in_source};
-    use super::mermaid::check_architecture_map_freshness;
+    use super::dag::{
+        RelativeTopologyNode, scan_adapter_lib_feature_gates, scan_disallowed_std_clock_in_source,
+        scan_disallowed_std_fs_in_source, scan_disallowed_std_module_in_source,
+        scan_disallowed_std_net_in_source, scan_disallowed_std_process_in_source,
+        scan_rank2_thin_shell_rank0_cut, validate_relative_topology_edges,
+    };
     use super::purity::{
         has_non_test_code_compact, scan_adapter_vocabulary_in_source,
         scan_disallowed_clearance_grant_in_source, scan_disallowed_clippy_allow_in_source,
@@ -131,6 +116,44 @@ mod tests {
         scan_magic_numbers_in_source, scan_pure_lut_source, scan_pure_vocabulary_in_source,
         scan_raw_cjk_in_source,
     };
+
+    #[test]
+    fn workspace_crate_specs_have_unique_ids_and_valid_dag_references() {
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut pkgs = std::collections::BTreeSet::new();
+        let mut nodes = std::collections::BTreeSet::new();
+        for spec in WORKSPACE_CRATES {
+            assert!(dirs.insert(spec.dir), "duplicate dir {}", spec.dir);
+            assert!(
+                pkgs.insert(spec.pkg_name),
+                "duplicate pkg {}",
+                spec.pkg_name
+            );
+            assert!(
+                nodes.insert(spec.node_id),
+                "duplicate node {}",
+                spec.node_id
+            );
+            assert!(spec.has_lib || spec.has_bin, "{} needs target", spec.dir);
+        }
+        for spec in WORKSPACE_CRATES {
+            for &dep in spec.allowed_internal_deps {
+                let target = WORKSPACE_CRATES
+                    .iter()
+                    .find(|c| c.pkg_name == dep)
+                    .unwrap_or_else(|| panic!("unknown internal dep `{dep}` in {}", spec.dir));
+                if spec.tier == WorkspaceTier::CoreRuntime {
+                    assert_eq!(
+                        target.tier,
+                        WorkspaceTier::CoreRuntime,
+                        "core crate {} must never depend on non-core crate {}",
+                        spec.dir,
+                        target.dir
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn magic_number_gate_rejects_raw_literals_numeric_consts_and_floats() {
@@ -212,9 +235,19 @@ mod tests {
         let hits = scan_disallowed_unsafe_in_source(bad_block, "crates/core/src/container.rs");
         assert!(hits.iter().any(|h| h.contains("Unsafe prohibition gate")));
 
-        let bad_allow = "#![allow(unsafe_code)]\npub fn f() {}\n";
-        let ahits = scan_disallowed_unsafe_in_source(bad_allow, "crates/core/src/container.rs");
-        assert!(ahits.iter().any(|h| h.contains("allow(unsafe_code)")));
+        for bad_attr in [
+            "#![allow(unsafe_code)]\npub fn f() {}\n",
+            "#[allow(dead_code, unsafe_code)]\npub fn f() {}\n",
+            "#[expect(unsafe_code)]\npub fn f() {}\n",
+            "#[expect(dead_code, rustc::unsafe_code)]\npub fn f() {}\n",
+            "#[cfg_attr(all(), allow(dead_code, unsafe_code))]\npub fn f() {}\n",
+        ] {
+            let ahits = scan_disallowed_unsafe_in_source(bad_attr, "crates/core/src/container.rs");
+            assert!(
+                ahits.iter().any(|h| h.contains("unsafe_code")),
+                "expected unsafe_code override violation for `{bad_attr}`, got: {ahits:?}"
+            );
+        }
 
         let good_forbid = "#![forbid(unsafe_code)]\npub fn f() {}\n";
         assert!(scan_disallowed_unsafe_in_source(good_forbid, "crates/core/src/lib.rs").is_empty());
@@ -260,12 +293,17 @@ mod tests {
     }
 
     #[test]
-    fn vocabulary_gate_blocks_llm_head_dim_and_forbidden_terms() {
+    fn vocabulary_gate_blocks_multi_domain_terms_and_allows_os_core_terms() {
         let bad = concat!(
             "// Computes next token probability for persona prompt with head_dim.\n",
             "pub struct ActionToken;\n",
             "pub fn apply_rope(logits: &[u8]) {}\n",
             "// Avoid gold pheromone hallucination in Meta-OS kv_cache.\n",
+            "// Reject cuda vram tensor onnx lora finetune perplexity chatml.\n",
+            "// Reject websocket grpc graphql tcp udp tls dns oauth jwt socket rest_api.\n",
+            "// Reject sqlite postgres mysql redis mongodb rocksdb lmdb duckdb parquet.\n",
+            "// Reject tauri electron webview webgl wgpu vulkan opengl vrm gltf sprite shader mascot.\n",
+            "// Reject docker kubernetes kafka rabbitmq tokio async_std reqwest.\n",
         );
         let hits = scan_pure_vocabulary_in_source(bad, "crates/core/src/bad.rs");
         for expected in [
@@ -280,6 +318,53 @@ mod tests {
             "hallucination",
             "meta-os",
             "kv_cache",
+            "cuda",
+            "vram",
+            "tensor",
+            "onnx",
+            "lora",
+            "finetune",
+            "perplexity",
+            "chatml",
+            "websocket",
+            "grpc",
+            "graphql",
+            "tcp",
+            "udp",
+            "tls",
+            "dns",
+            "oauth",
+            "jwt",
+            "socket",
+            "rest_api",
+            "sqlite",
+            "postgres",
+            "mysql",
+            "redis",
+            "mongodb",
+            "rocksdb",
+            "lmdb",
+            "duckdb",
+            "parquet",
+            "tauri",
+            "electron",
+            "webview",
+            "webgl",
+            "wgpu",
+            "vulkan",
+            "opengl",
+            "vrm",
+            "gltf",
+            "sprite",
+            "shader",
+            "mascot",
+            "docker",
+            "kubernetes",
+            "kafka",
+            "rabbitmq",
+            "tokio",
+            "async_std",
+            "reqwest",
         ] {
             assert!(
                 hits.iter().any(|h| h.contains(expected)),
@@ -287,9 +372,38 @@ mod tests {
             );
         }
 
-        let clean = "// Pure domain-agnostic boundary witness and vector composer.\n\
-                     pub fn compose_slots(sig: u32) -> u32 { sig }\n";
-        assert!(scan_pure_vocabulary_in_source(clean, "crates/core/src/ok.rs").is_empty());
+        // Legitimate OS/core/stdlib terms must never trigger false positives.
+        let clean = concat!(
+            "// Pure domain-agnostic host port channel table index store frame window.\n",
+            "// Handles manifest.json, Mermaid/HTML escaping, category, liminal, heartbeat, ",
+            "synchronize, chr, and BTreeSet stream reaction with unity gain.\n",
+            "pub fn compose_slots(sig: u32) -> u32 { sig }\n",
+        );
+        assert!(
+            scan_pure_vocabulary_in_source(clean, "crates/core/src/ok.rs").is_empty(),
+            "unexpected false positive on clean OS core vocabulary"
+        );
+
+        // Two-stage normalized forbidden variants must be blocked in both core and adapter source.
+        for bad_var in [
+            concat!("// ", "ev", "er_gr", "een"),
+            concat!("// ", "ev", "er-gr", "een"),
+            concat!("// ", "EV", "ER GR", "EEN"),
+            concat!("pub struct ", "Eg", "oNet;"),
+            concat!("pub fn ", "eg", "o_state() {}"),
+            concat!("// ", "E.G", ".O"),
+            concat!("// ", "Presence_", "Anchor"),
+            concat!("// load avatar", ".chr"),
+        ] {
+            assert!(
+                !scan_pure_vocabulary_in_source(bad_var, "crates/core/src/v.rs").is_empty(),
+                "expected core normalized vocab violation for `{bad_var}`"
+            );
+            assert!(
+                !scan_adapter_vocabulary_in_source(bad_var, "adapters/llm/src/v.rs").is_empty(),
+                "expected adapter normalized vocab violation for `{bad_var}`"
+            );
+        }
     }
 
     #[test]
@@ -327,9 +441,12 @@ mod tests {
         let hits = scan_ffi_boundary_source(bad, "crates/ffi/src/bad.rs");
         assert!(hits.iter().any(|h| h.contains("c_void")));
         assert!(hits.iter().any(|h| h.contains("#![allow(unsafe_code)]")));
-        assert!(hits.iter().any(|h| h.contains("allow(clippy::")));
         assert!(hits.iter().any(|h| h.contains("SAFETY:")));
         assert!(hits.iter().any(|h| h.contains("Zero-float gate")));
+
+        // Clippy allow/expect gate applies uniformly to crates/ffi as well.
+        let clippy_hits = scan_disallowed_clippy_allow_in_source(bad, "crates/ffi/src/bad.rs");
+        assert!(clippy_hits.iter().any(|h| h.contains("allow(clippy::")));
     }
 
     #[test]
@@ -367,7 +484,6 @@ mod tests {
 
     #[test]
     fn lexical_hardening_catches_clippy_allow_comment_spoof_multiline_unsafe_and_block_comments() {
-        // 1. Workspace-wide clippy allow prohibition (single-line, multiline, cfg_attr, inner).
         for bad in [
             "#[allow(clippy::too_many_arguments)]\npub fn f() {}\n",
             "#![allow(clippy::all)]\npub fn f() {}\n",
@@ -380,7 +496,6 @@ mod tests {
                 "expected clippy allow violation for `{bad}`"
             );
         }
-        // Comments, string literals, #[deny(clippy::...)], and #[cfg(test)] stay allowed.
         let ok_clippy = concat!(
             "// #[allow(clippy::all)]\n",
             "#[deny(clippy::all)]\n",
@@ -391,7 +506,6 @@ mod tests {
             scan_disallowed_clippy_allow_in_source(ok_clippy, "crates/host/src/ok.rs").is_empty()
         );
 
-        // 2. Comment-spoofed `#![no_std]` must NOT pass.
         assert!(!has_non_test_code_compact(
             "// #![no_std]\npub fn f() {}\n",
             "#![no_std]"
@@ -405,7 +519,6 @@ mod tests {
             "#![no_std]"
         ));
 
-        // 3. Multiline `unsafe\n{` without `// SAFETY:` must be caught in FFI boundary gate.
         let multiline_unsafe = concat!(
             "#[allow(unsafe_code)]\n",
             "pub unsafe fn bad(p: *const u32) -> u32 {\n",
@@ -418,7 +531,6 @@ mod tests {
         let uhits = scan_ffi_boundary_source(multiline_unsafe, "crates/ffi/src/bad.rs");
         assert!(uhits.iter().any(|h| h.contains("SAFETY:")));
 
-        // 4. Block-comment `/* */ pub const` and `/* doc */` must NOT satisfy `///` ledger rule.
         let block_spoof = concat!(
             "/* sneaky */ pub const HIDDEN: u8 = 5;\n",
             "/* block doc */\n",
@@ -431,7 +543,6 @@ mod tests {
 
     #[test]
     fn lexical_hardening_narrows_phase_field_catches_braced_fs_and_fails_closed_on_missing_map() {
-        // 1. `"phase field"` allows only that phrase, not a second spatial `field` on the same line.
         let ok_phase = "// Computes phase field delta cleanly.\npub fn f() {}\n";
         assert!(scan_pure_vocabulary_in_source(ok_phase, "crates/core/src/ok.rs").is_empty());
         assert!(scan_adapter_vocabulary_in_source(ok_phase, "adapters/llm/src/ok.rs").is_empty());
@@ -447,7 +558,6 @@ mod tests {
             1
         );
 
-        // 2. Braced `use std::{fs};` and multiline `std::{io, fs::File}` caught by zero-fs gate.
         for bad_fs in [
             "use std::{fs};\n",
             "use std::{io, fs::File};\n",
@@ -470,8 +580,6 @@ mod tests {
             .is_empty()
         );
 
-        // 3. `src/tests.rs` is not a test path, and external ancestor `.../tests/LiminiKa/` must
-        //    never cause repo production files to be skipped as test paths.
         let fake_root = Path::new("/tmp/tests/LiminiKa");
         assert!(!is_test_path(
             fake_root,
@@ -486,18 +594,28 @@ mod tests {
             &fake_root.join("crates/kernel/tests/unit.rs")
         ));
 
-        // 4. `adapters/llm/src/lib.rs` runtime feature gate normalization (`feature="runtime"`)
-        //    must not cross a completed prior statement (`;`).
         let ok_lib = concat!(
             "#[cfg(feature=\"runtime\")]\n",
             "pub mod runtime_bridge;\n",
             "#[cfg(feature = \"runtime\")]\n",
             "pub use liminika_host as host;\n",
         );
-        assert!(scan_adapter_lib_feature_gates(ok_lib, "adapters/llm/src/lib.rs").is_empty());
+        assert!(
+            scan_adapter_lib_feature_gates(
+                ok_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .is_empty()
+        );
         let bad_lib = "pub mod runtime_bridge;\npub use liminika_host as host;\n";
         assert_eq!(
-            scan_adapter_lib_feature_gates(bad_lib, "adapters/llm/src/lib.rs").len(),
+            scan_adapter_lib_feature_gates(
+                bad_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .len(),
             2
         );
         let crossed_lib = concat!(
@@ -506,19 +624,26 @@ mod tests {
             "pub use liminika_host as host;\n",
         );
         assert_eq!(
-            scan_adapter_lib_feature_gates(crossed_lib, "adapters/llm/src/lib.rs").len(),
+            scan_adapter_lib_feature_gates(
+                crossed_lib,
+                "adapters/llm/src/lib.rs",
+                &LLM_RUNTIME_ISOLATION
+            )
+            .len(),
             1
         );
 
-        // 5. Missing `docs/architecture/ARCHITECTURE_MAP.md` fails closed.
         let missing_hits = check_architecture_map_freshness(Path::new(
             "nonexistent_dir_for_missing_arch_map_test",
         ));
         assert_eq!(missing_hits.len(), 1);
         assert!(missing_hits[0].contains("missing"));
 
-        // 6. `#[expect(clippy::...)]`, multi-item `#![allow(..., unsafe_code)]`, and multiline
-        //    attributes in `invariants.rs` are properly handled.
+        let missing_ver =
+            check_verification_map_freshness(Path::new("nonexistent_dir_for_missing_ver_map_test"));
+        assert_eq!(missing_ver.len(), 1);
+        assert!(missing_ver[0].contains("missing"));
+
         let expect_clippy = "#[expect(clippy::too_many_arguments)]\npub fn f() {}\n";
         assert_eq!(
             scan_disallowed_clippy_allow_in_source(expect_clippy, "crates/core/src/bad.rs").len(),
@@ -541,6 +666,332 @@ mod tests {
         assert!(
             scan_invariants_ledger_source(multiline_attr_const, "crates/kernel/src/invariants.rs")
                 .is_empty()
+        );
+
+        // Workspace version extraction reads [workspace.package] without hardcoding releases.
+        let sample_toml = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.9.0\"\n";
+        assert_eq!(
+            parse_workspace_version(sample_toml).as_deref(),
+            Some("0.9.0")
+        );
+    }
+
+    #[test]
+    fn positive_control_dag_manifest_parser_catches_disallowed_reverse_edge() {
+        let bad_core_toml = r#"
+[package]
+name = "liminika-host"
+version = "0.8.0"
+
+[dependencies]
+liminika-liminal = { path = "../liminal", version = "0.8.0" }
+liminika-kernel = { path = "../kernel", version = "0.8.0" }
+liminika-core = { path = "../core", version = "0.8.0" }
+liminika-llm = { path = "../../adapters/llm", version = "0.8.0" }
+"#;
+        let host_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.pkg_name == "liminika-host")
+            .expect("host spec");
+        let deps = crate::scanner::parse_manifest_deps(bad_core_toml);
+        let disallowed: Vec<String> = deps
+            .into_iter()
+            .filter(|(_, name, _)| {
+                !host_spec.allowed_internal_deps.contains(&name.as_str())
+                    && !host_spec.allowed_external_deps.contains(&name.as_str())
+            })
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(disallowed, vec!["liminika-llm".to_string()]);
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_boundary_role_topology_and_std_net_air_gap() {
+        // 1. crates/host (Interpretation) injecting `use std::net::TcpStream;` MUST FAIL.
+        let host_net = "use std::net::TcpStream;\npub fn leak() {}\n";
+        let host_hits =
+            scan_disallowed_std_net_in_source(host_net, "crates/host/src/leak.rs", "crates/host");
+        assert!(
+            host_hits.iter().any(|v| v.contains("std::net")),
+            "expected std::net violation in crates/host, got: {host_hits:?}"
+        );
+        let host_braced = "use std::{io, net::SocketAddr};\npub fn leak() {}\n";
+        assert!(
+            !scan_disallowed_std_net_in_source(
+                host_braced,
+                "crates/host/src/leak.rs",
+                "crates/host"
+            )
+            .is_empty()
+        );
+
+        // 2. Non-transport interpretation module inside bridges/llama/src/ injecting std::net MUST FAIL.
+        let bridge_parser_net = "use std::net::TcpStream;\npub fn parse() {}\n";
+        let bridge_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.dir == "bridges/llama")
+            .expect("bridges/llama spec");
+        assert!(
+            !bridge_spec
+                .allowed_std_net_src_files
+                .contains(&"bridges/llama/src/parser.rs")
+        );
+        assert!(
+            bridge_spec
+                .allowed_std_net_src_files
+                .contains(&"bridges/llama/src/transport.rs")
+        );
+        let parser_hits = scan_disallowed_std_net_in_source(
+            bridge_parser_net,
+            "bridges/llama/src/parser.rs",
+            "bridges/llama",
+        );
+        assert!(
+            parser_hits.iter().any(|v| v.contains("std::net")),
+            "expected std::net air-gap violation in non-transport bridge file, got: {parser_hits:?}"
+        );
+
+        // 3. Interpretation crate adapters/llm has 0 allowed std::fs files; injecting `use std::fs;` MUST FAIL.
+        let llm_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.dir == "adapters/llm")
+            .expect("adapters/llm spec");
+        assert!(llm_spec.allowed_std_fs_src_files.is_empty());
+        assert!(
+            !llm_spec
+                .allowed_std_fs_src_files
+                .contains(&"adapters/llm/src/packer.rs")
+        );
+        let packer_fs = "use std::fs;\npub fn sneak() { let _ = fs::read(\"x\"); }\n";
+        let packer_hits = scan_disallowed_std_module_in_source(
+            packer_fs,
+            "adapters/llm/src/packer.rs",
+            "adapters/llm",
+            "fs",
+            "Boundary-role Interpretation std::fs gate",
+        );
+        assert!(
+            packer_hits.iter().any(|v| v.contains("std::fs")),
+            "expected Interpretation std::fs violation in packer.rs, got: {packer_hits:?}"
+        );
+
+        // 4. Reverse dependency from crates/* (Abstraction/Interpretation) -> bridges/llama MUST FAIL.
+        let bad_core_to_bridge = r#"
+[package]
+name = "liminika-kernel"
+version = "0.8.0"
+
+[dependencies]
+liminika-liminal = { path = "../liminal", version = "0.8.0" }
+liminika-bridge-llama = { path = "../../bridges/llama", version = "0.8.0" }
+"#;
+        let kernel_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.pkg_name == "liminika-kernel")
+            .expect("kernel spec");
+        let deps = crate::scanner::parse_manifest_deps(bad_core_to_bridge);
+        let disallowed: Vec<String> = deps
+            .into_iter()
+            .filter(|(_, name, _)| !kernel_spec.allowed_internal_deps.contains(&name.as_str()))
+            .map(|(_, name, _)| name)
+            .collect();
+        assert_eq!(disallowed, vec!["liminika-bridge-llama".to_string()]);
+    }
+
+    #[test]
+    fn positive_and_negative_controls_for_default_deny_capabilities_and_relative_topology() {
+        // 1. Default-Deny std::time gate catches Instant/SystemTime/UNIX_EPOCH/wildcard/bare
+        //    imports while allowing pure value-type std::time::Duration and #[cfg(test)] clocks.
+        for bad_clock in [
+            "use std::time::{Duration, Instant};\npub fn f() {}\n",
+            "use std::{io, time::Instant};\npub fn f() {}\n",
+            "use std::time::SystemTime;\npub fn f() {}\n",
+            "use std::time::UNIX_EPOCH;\npub fn f() {}\n",
+            "use std::time::*;\npub fn f() {}\n",
+            "use std::time;\npub fn f() {}\n",
+            "pub fn now() { let _ = std::time::Instant::now(); }\n",
+        ] {
+            let hits = scan_disallowed_std_clock_in_source(
+                bad_clock,
+                "bridges/llama/src/client.rs",
+                "bridges/llama",
+            );
+            assert!(
+                hits.iter()
+                    .any(|v| v.contains("Default-Deny std::time gate")),
+                "expected std::time clock violation for `{bad_clock}`, got: {hits:?}"
+            );
+        }
+
+        let clean_clock = concat!(
+            "use std::time::Duration;\n",
+            "use std::{io, time::Duration as Dur};\n",
+            "use std::time::{Duration as Timeout};\n",
+            "pub fn wait() -> Duration { Duration::from_millis(1) }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use std::time::Instant;\n",
+            "    fn t() { let _ = Instant::now(); }\n",
+            "}\n",
+        );
+        let clean_clock_hits = scan_disallowed_std_clock_in_source(
+            clean_clock,
+            "bridges/llama/src/client.rs",
+            "bridges/llama",
+        );
+        assert!(
+            clean_clock_hits.is_empty(),
+            "unexpected std::time false positive: {clean_clock_hits:?}"
+        );
+
+        // 2. Default-Deny std::process gate catches Command/exit/braced imports in prod code
+        //    while ignoring #[cfg(test)] blocks.
+        for bad_proc in [
+            "use std::process::Command;\npub fn f() { let _ = Command::new(\"sh\"); }\n",
+            "use std::{io, process::exit};\npub fn f() { exit(1); }\n",
+            "pub fn pid() -> u32 { std::process::id() }\n",
+        ] {
+            let hits = scan_disallowed_std_process_in_source(
+                bad_proc,
+                "bridges/llama/src/transport.rs",
+                "bridges/llama",
+            );
+            assert!(
+                hits.iter()
+                    .any(|v| v.contains("Default-Deny std::process gate")),
+                "expected std::process violation for `{bad_proc}`, got: {hits:?}"
+            );
+        }
+        let clean_proc = concat!(
+            "pub fn pure() -> u32 { 0 }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use std::process::Command;\n",
+            "    fn t() { let _ = Command::new(\"true\"); }\n",
+            "}\n",
+        );
+        assert!(
+            scan_disallowed_std_process_in_source(
+                clean_proc,
+                "bridges/llama/src/transport.rs",
+                "bridges/llama",
+            )
+            .is_empty()
+        );
+
+        // 3. Relative Topology Law R1: orthogonal Rank 0 domains cannot depend directly on each
+        //    other without a Rank 1 Interpretation gateway; same-domain Rank 0 edges PASS.
+        let nodes = [
+            RelativeTopologyNode {
+                pkg_name: "liminika-liminal",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-kernel",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::CoreBoundary),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-projection",
+                rank: 0,
+                abstraction_domain: Some(AbstractionDomain::ProjectionMath),
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-host",
+                rank: 1,
+                abstraction_domain: None,
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-llm",
+                rank: 1,
+                abstraction_domain: None,
+            },
+            RelativeTopologyNode {
+                pkg_name: "liminika-store",
+                rank: 2,
+                abstraction_domain: None,
+            },
+        ];
+        assert!(
+            validate_relative_topology_edges(
+                &nodes,
+                &[
+                    ("liminika-kernel", "liminika-liminal"),
+                    ("liminika-llm", "liminika-kernel"),
+                    ("liminika-llm", "liminika-projection"),
+                    ("liminika-llm", "liminika-store"),
+                ],
+                LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+            )
+            .is_empty()
+        );
+
+        let r1_hits = validate_relative_topology_edges(
+            &nodes,
+            &[("liminika-projection", "liminika-kernel")],
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+        );
+        assert!(
+            r1_hits.iter().any(|v| v.contains("Law R1")),
+            "expected Law R1 orthogonal Rank 0 violation, got: {r1_hits:?}"
+        );
+
+        // 4. Relative Topology Law R2: Rank 2 thin-shell cannot cut directly into Rank 0 crates.
+        let rank0_idents = [
+            "liminika_liminal",
+            "liminika_kernel",
+            "liminika_core",
+            "liminika_projection",
+        ];
+        let bad_r2 = "use liminika_kernel::step_kernel;\npub fn send() {}\n";
+        let r2_hits = scan_rank2_thin_shell_rank0_cut(
+            bad_r2,
+            "bridges/llama/src/transport.rs",
+            &rank0_idents,
+        );
+        assert!(
+            r2_hits
+                .iter()
+                .any(|v| v.contains("Law R2") && v.contains("liminika_kernel")),
+            "expected Law R2 thin-shell violation, got: {r2_hits:?}"
+        );
+        let clean_r2 = "use crate::client::LoopbackTransport;\npub fn send() {}\n";
+        assert!(
+            scan_rank2_thin_shell_rank0_cut(
+                clean_r2,
+                "bridges/llama/src/transport.rs",
+                &rank0_idents,
+            )
+            .is_empty()
+        );
+
+        // 5. Relative Topology Law R3: unratcheted Rank 1 -> Rank 2 upward inversion MUST FAIL.
+        let r3_hits = validate_relative_topology_edges(
+            &nodes,
+            &[("liminika-host", "liminika-store")],
+            LEGACY_R3_RANK_INVERSION_EXCEPTIONS,
+        );
+        assert!(
+            r3_hits
+                .iter()
+                .any(|v| v.contains("Law R3") && v.contains("liminika-host")),
+            "expected Law R3 upward rank inversion violation, got: {r3_hits:?}"
+        );
+
+        // 6. Module-level fractal rank split inside Realization crates (thin-shell R2 vs logic R1).
+        let llama_spec = WORKSPACE_CRATES
+            .iter()
+            .find(|c| c.pkg_name == "liminika-bridge-llama")
+            .expect("bridges/llama spec");
+        assert_eq!(llama_spec.crate_rank(), Some(2));
+        assert_eq!(
+            llama_spec.module_rank("bridges/llama/src/transport.rs"),
+            Some(2)
+        );
+        assert_eq!(
+            llama_spec.module_rank("bridges/llama/src/client.rs"),
+            Some(1)
         );
     }
 }

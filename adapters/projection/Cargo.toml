@@ -1,0 +1,27 @@
+# name: adapters/projection/Cargo.toml
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "liminika-projection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Domain-agnostic continuous vector projection, covariance PCA, stratified OOD null calibration, SimHash, and Gram alignment math"
+
+[lib]
+name = "liminika_projection"
+crate-type = ["rlib"]
+
+[dependencies]
+
+[package.metadata.liminika]
+role = "portable_adapter"
+envelope_profile = "portable_adapter"
+unsafe_policy = "forbid"
+
+[lints]
+workspace = true

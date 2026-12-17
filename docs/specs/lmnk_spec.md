@@ -4,7 +4,7 @@
 
 `liminika-spec` (`crates/spec`) is a zero-dependency (`0` internal deps, `0` external deps), `#![forbid(unsafe_code)]`, zero-float, zero-`std::fs`, `wasm32-unknown-unknown`-compatible recursive-descent lexer, parser, structural validator, local-subtree detacher, and canonical renderer for `.lmnk` boundary blueprints (`parse_and_validate_lmnk`).
 
-- **Structure-Only Design**: `.lmnk` files declare strictly structural topology, temporal ontology (`kind = temporal | timeless`), non-unfolding cross-boundary links (`observes`), roles, policy tags, confinement restrictions, content-addressed resources, and discrete absence-evaporation clocks (`evaporation_unit_sec` at `depth <= 1`, `parent_evap_epochs` at `depth >= 2`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
+- **Structure-Only Design**: `.lmnk` files declare strictly structural topology, temporal ontology (`kind = temporal | timeless`), non-unfolding cross-boundary links (`observes`), roles, policy tags, confinement restrictions, content-addressed resources, and discrete absence-decay clocks (`decay_unit_sec` at `depth <= 1`, `parent_decay_epochs` at `depth >= 2`). Floating-point tuning weights and empirical thresholds are lexically rejected (`SpecErrorKind::LexError`).
 - **Compilation Bridge**: `crates/store/src/spec_bridge.rs` (`compile_spec_to_blueprint`, `compile_lmnk_source_to_atlas`) compiles a validated `SpecDocument` into a `liminika-host::TopologyAtlas` (Kahn DAG ordering, indirect egress audit, `SpaceTopology` template interning, and sibling-order-invariant `public_base_crc32`).
 
 ---
@@ -57,11 +57,11 @@ space_item    := "parent" "=" IDENT
                | "restrict" "=" restrict_flag ( "|" restrict_flag )*
                | "local_only" "=" BOOL
                | "allow_bypass" "=" BOOL
-               | "allow_zoom" "=" BOOL
+               | "allow_unfold" "=" BOOL
                | "state" "=" STRING
                | "sig_hint" "=" UINT
-               | "evaporation_unit_sec" "=" UINT
-               | "parent_evap_epochs" "=" UINT
+               | "decay_unit_sec" "=" UINT
+               | "parent_decay_epochs" "=" UINT
                | "observes" "=" IDENT ( "|" IDENT )*
                | "uses" "=" IDENT ( "|" IDENT )*
                | port_decl
@@ -79,7 +79,6 @@ lane_decl     := "lane" IDENT "{" lane_item* "}" ;
 lane_item     := "ports" "=" IDENT ( "|" IDENT )*
                | "required" "=" IDENT ( "|" IDENT )*
                | "bypass_ok" "=" BOOL
-               | "speculative" "=" BOOL
                | "egress_path" "=" BOOL ;
 ```
 
@@ -88,9 +87,9 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 | Category | Keywords | Corresponding `Lv.0` / `Lv.1` Bit |
 | :--- | :--- | :--- |
 | **`kind`** (`SpecTemporalKind`) | `temporal` (default), `timeless` | `TemporalKind::{Temporal, Timeless}` / `TOPOLOGY_FLAG_TIMELESS` |
-| **`role`** (`SpecPortRole`) | `anchor`, `hypothesis`, `subspace`, `read_only`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`1<<0`..`1<<7`) |
-| **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`1<<0..3`, `1<<6..7`) |
-| **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `immutable`, `pinned` | `RESTRICT_*` (`1<<0`..`1<<4`) |
+| **`role`** (`SpecPortRole`) | `anchor`, `subspace`, `residual`, `temporal`, `timeless`, `topology_view` | `PORT_ROLE_*` (`0x3F`) |
+| **`tags`** (`SpecPolicyTag`) | `secret`, `untrusted_in`, `egress_sink`, `destructive`, `pinned_guard`, `local_only` | `POLICY_TAG_*` (`0xCF`; bits `4..=5` reserved) |
+| **`restrict`** (`SpecRestrict`) | `local_only`, `no_egress`, `ephemeral`, `pinned` | `RESTRICT_*` (`0x17`; bit `3` reserved) |
 | **Resource digest** (`SpecHash`) | `blake3` (64 hex chars, normalized to lowercase; default), `sha256` (64 hex chars, normalized to lowercase; compat) | `0xFF03` / `0xFF01` |
 
 ---
@@ -103,7 +102,7 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 2. **Valid references**: Every `parent`, `parent_port`, lane `ports`/`required` entry, and `uses` resource reference must resolve (`SpecErrorKind::UnknownReference`). Explicit port `slot` indices must lie in `0..16` with no collisions.
 3. **Content-addressed digests & paths**: Every `resource` must specify a non-empty `path` (control bytes are rejected by the lexer; POSIX relative path confinement such as `..` and reserved Win32 names is enforced downstream by `liminika-host::path_policy` and `liminika-store`) and exactly one valid 64-character ASCII hexadecimal `blake3` or `sha256` digest, normalized to lowercase on parse (`SpecErrorKind::InvalidDigest`).
 4. **No portable child beneath a `local_only` ancestor**: A portable child space placed under a `local_only` parent is unconditionally rejected (`SpecErrorKind::PortableUnderLocalParent`) so stripping local subtrees can never orphan a portable space. Similarly, a portable space cannot `observes` a `local_only` target (`SpecErrorKind::InvalidStructure`).
-5. **Two-axis depth-bounded absence clocks & `Timeless` freeze**: Physical wall-clock absence evaporation (`evaporation_unit_sec > 0`) is permitted strictly at `depth <= 1` (root and direct depth-1 children). Spaces at `depth >= 2` must use discrete parent cut-turn evaporation (`parent_evap_epochs`). Passive `kind = timeless` spaces cannot declare non-zero `evaporation_unit_sec` or `parent_evap_epochs`, and `evaporation_unit_sec > 0` cannot be combined with `parent_evap_epochs > 0` on the same space.
+5. **Two-axis depth-bounded absence clocks & `Timeless` freeze**: Physical wall-clock absence decay (`decay_unit_sec > 0`) is permitted strictly at `depth <= 1` (root and direct depth-1 children). Spaces at `depth >= 2` must use discrete parent step-turn decay (`parent_decay_epochs`). Passive `kind = timeless` spaces cannot declare non-zero `decay_unit_sec` or `parent_decay_epochs`, and `decay_unit_sec > 0` cannot be combined with `parent_decay_epochs > 0` on the same space.
 6. **Non-unfolding `observes` links**: Space-level (`observes = a | b`) and port-level (`port p { observes = a }`) cross-boundary links must reference existing distinct spaces (self-observation is rejected) without exceeding `16` ports per space.
 7. **Idempotent `detach_local()` & `render_canonical()`**: Calling `SpecDocument::detach_local()` removes every `local_only` subtree, `.lmnkl` `state` binding, and unreferenced resource while preserving the portable graph's `TopologyAtlas::public_base_crc32()` bit-for-bit. `render_canonical()` emits normalized `.lmnk` text that reparses idempotently.
 
@@ -113,27 +112,31 @@ lane_item     := "ports" "=" IDENT ( "|" IDENT )*
 
 Three canonical specifications live in [`examples/spec/`](../../examples/spec/):
 
-- [`examples/spec/composite_demo.lmnk`](../../examples/spec/composite_demo.lmnk): Multi-port, multi-lane hub with `fact_archive` (`immutable`), `egress_gateway` (`egress_sink`), and `history_local` (`local_only`, `.lmnkl` state).
+- [`examples/spec/composite_demo.lmnk`](../../examples/spec/composite_demo.lmnk): Multi-port, multi-lane hub with `fact_archive` (`pinned`), `egress_gateway` (`egress_sink`), and `history_local` (`local_only`, `.lmnkl` state).
 - [`examples/spec/limina_poc.lmnk`](../../examples/spec/limina_poc.lmnk): Dialogue blueprint combining `core_dialogue`, `shared_reference`, and `private_journal` (`local_only`).
-- [`examples/spec/hierarchy_timescale.lmnk`](../../examples/spec/hierarchy_timescale.lmnk): Multi-timescale nested hierarchy combining depth `<= 1` physical clocks (`86400s -> 3600s` `evaporation_unit_sec`), depth `2` parent-turn evaporation (`parent_evap_epochs = 4`), a passive `kind = timeless` baseline, and a non-unfolding `observes` cross-boundary link (100% portable).
+- [`examples/spec/hierarchy_timescale.lmnk`](../../examples/spec/hierarchy_timescale.lmnk): Multi-timescale nested hierarchy combining depth `<= 1` physical clocks (`86400s -> 3600s` `decay_unit_sec`), depth `2` parent-turn decay (`parent_decay_epochs = 4`), a passive `kind = timeless` baseline, and a non-unfolding `observes` cross-boundary link (100% portable).
 
 ### CLI Workflow (`liminika-cli`)
 
-`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control:
+`*.lmnkp` and `*.key` outputs are `.gitignore`-protected so local artifacts stay out of version control. Every subcommand (`init`, `check`, `inspect`, `keygen`, `pack`, `verify`) supports host-path-free `--json` output and deterministic exit codes (`0` success, `1` runtime/IO/parse, `2` usage, `3` policy/confinement/integrity/simulation):
 
 ```bash
-# 1. Validate and statically audit a .lmnk specification through TopologyAtlas
+# 0. Scaffold a starter public + local_only blueprint (requires --force to overwrite)
+cargo run --locked -p liminika-cli -- init my_domain.lmnk
+
+# 1. Validate and statically audit a .lmnk specification through TopologyAtlas (or dry-run --simulate)
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk
 cargo run --locked -p liminika-cli -- check examples/spec/composite_demo.lmnk --detach-local
+cargo run --locked -p liminika-cli -- verify examples/spec/composite_demo.lmnk --simulate --steps 16
 
-# 2. Emit SSOT Mermaid diagram or space summary
+# 2. Emit write-only Mermaid diagram from TopologyAtlas or space summary
 cargo run --locked -p liminika-cli -- inspect examples/spec/composite_demo.lmnk --mermaid
 
-# 3. Generate Ed25519 keys, pack (BLAKE3 default, or --hash sha256), and verify
+# 3. Generate Ed25519 keys (--force required to overwrite), pack (BLAKE3 default, or --hash sha256), and verify
 cargo run --locked -p liminika-cli -- keygen --secret dev.key --public dev.pub
 cargo run --locked -p liminika-cli -- pack examples/spec/composite_demo.lmnk \
   --out composite_demo.lmnkp --detach-local --sign-key dev.key
-cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub
+cargo run --locked -p liminika-cli -- verify composite_demo.lmnkp --pubkey dev.pub --simulate
 
 # 4. Pack a 100% portable blueprint with explicit SHA-256 compatibility option
 cargo run --locked -p liminika-cli -- pack examples/spec/hierarchy_timescale.lmnk \

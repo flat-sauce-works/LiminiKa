@@ -16,22 +16,22 @@
 
 use liminika_kernel::{CrossKindTension, KernelDecision};
 use liminika_liminal::{
-    BoundaryPulse, Lacuna, PULSE_FLAG_BOUND_WALL, PULSE_FLAG_CALM_RETURN, PULSE_FLAG_CLOCK_DRIFT,
-    PULSE_FLAG_POLICY_VETO, Q7_UNIT, TensionKind,
+    BoundaryPulse, Lacuna, PULSE_FLAG_BOUND_CEILING, PULSE_FLAG_CLOCK_DRIFT,
+    PULSE_FLAG_NOMINAL_RETURN, PULSE_FLAG_POLICY_VETO, Q7_UNIT, TensionKind,
 };
 
 /// Pure deterministic boundary contour directive consumed by external LLM sidecar runtimes
 /// without requiring `.lmnkc` calibration caches or weight-level hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmContourDirective {
-    /// `true` when `Lv.1` minted a live `Clearance<Action, SeamMatchInfo>` witness for this turn.
+    /// `true` when `Lv.1` minted a live `Clearance<Action, JunctionMatchInfo>` witness for this turn.
     pub action_authorized: bool,
-    /// `true` when `Lv.1` minted a live `Clearance<Commit, SeamMatchInfo>` witness for this turn.
+    /// `true` when `Lv.1` minted a live `Clearance<Commit, JunctionMatchInfo>` witness for this turn.
     pub commit_authorized: bool,
     /// Dominant epistemic [`Lacuna`] decoded from [`BoundaryPulse`].
     pub lacuna: Lacuna,
-    /// `true` when the kernel exited on the O(1) calm stationary early-return path.
-    pub calm_bypass: bool,
+    /// `true` when the kernel exited on the O(1) nominal stationary early-return path.
+    pub nominal_bypass: bool,
     /// `true` when a fail-closed fault latched during this step.
     pub faulted: bool,
     /// `true` when 3-Way Turn-Taint or clause evaluation vetoed this step.
@@ -54,29 +54,29 @@ pub struct LlmContourDirective {
     pub tension_q7: u8,
     /// Bitmask of ports participating in active non-veto tension.
     pub tension_port_mask: u16,
-    /// Folded micro/macro ensemble spread in Q0.7 (`0..=127`).
-    pub ensemble_spread_q7: u8,
+    /// Folded macro multi-space spread in Q0.7 (`0..=127`).
+    pub macro_spread_q7: u8,
     /// Saturating parent-epoch delta since this space's prior active turn.
     pub parent_delta_epochs: u32,
-    /// Number of absence evaporation ticks applied before this step (`0` for standalone kernel).
+    /// Number of absence decay ticks applied before this step (`0` for standalone kernel).
     pub absence_ticks: u32,
-    /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on calm).
+    /// Count of passive `Timeless` cross-boundary links consulted on demand (`0` on nominal).
     pub timeless_links_consulted: u16,
     /// Structural domain classification tag carried on [`BoundaryPulse`].
     pub domain_tag: u16,
     /// Structured guide: external caller should confirm intent before acting because authorization
-    /// is absent on a non-calm exterior, gap, divergence, or containment boundary.
+    /// is absent on a non-nominal exterior, gap, divergence, or containment boundary.
     pub requires_confirmation: bool,
     /// Structured guide: external caller should surface active non-veto tension rather than
     /// flattening competing constraints into a single silent guess.
     pub surface_tension: bool,
     /// Structured guide: external caller should acknowledge elapsed time / drift across turns.
     pub acknowledge_time_gap: bool,
-    /// Structured guide: external caller should keep prompt context minimal due to calm bypass,
+    /// Structured guide: external caller should keep prompt context minimal due to nominal bypass,
     /// containment, or contracted physical headroom.
     pub prefer_minimal_context: bool,
     /// Structured guide: deep weight/RoPE steering is structurally permitted when a `.lmnkc` slot
-    /// is attached (`action_authorized && !calm_bypass && !containment_required`).
+    /// is attached (`action_authorized && !nominal_bypass && !containment_required`).
     pub permit_deep_steering: bool,
 }
 
@@ -100,7 +100,7 @@ impl LlmContourProjector {
             tension,
             action_authorized,
             commit_authorized,
-            decision_calm: false,
+            decision_nominal: false,
             decision_vetoed: false,
             extra_spread_q7: 0,
             absence_ticks: 0,
@@ -117,39 +117,34 @@ impl LlmContourProjector {
             tension: decision.tension(),
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_calm_return,
+            decision_nominal: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
-            extra_spread_q7: decision.ensemble_spread_q7(),
+            extra_spread_q7: 0,
             absence_ticks: 0,
             timeless_links_consulted: 0,
         })
     }
 
     /// Projects a [`LlmContourDirective`] from a [`KernelDecision`] enriched with macro-level
-    /// host context (stamped pulse, resolved tension, macro ensemble spread, absence ticks, and
+    /// host context (stamped pulse, resolved tension, macro spread, absence ticks, and
     /// consulted `Timeless` link count).
     #[must_use]
     pub fn project_from_decision_with_context(
         decision: &KernelDecision,
         pulse: &BoundaryPulse,
         tension: CrossKindTension,
-        macro_ensemble_spread_q7: u8,
+        macro_spread_q7: u8,
         absence_ticks: u32,
         timeless_links_consulted: u16,
     ) -> LlmContourDirective {
-        let spread = if macro_ensemble_spread_q7 > decision.ensemble_spread_q7() {
-            macro_ensemble_spread_q7
-        } else {
-            decision.ensemble_spread_q7()
-        };
         Self::build_directive(DirectiveInputs {
             pulse,
             tension,
             action_authorized: decision.action_clearance().is_some(),
             commit_authorized: decision.commit_clearance().is_some(),
-            decision_calm: decision.early_calm_return,
+            decision_nominal: decision.early_nominal_return,
             decision_vetoed: decision.turn_taint_vetoed,
-            extra_spread_q7: spread,
+            extra_spread_q7: macro_spread_q7,
             absence_ticks,
             timeless_links_consulted,
         })
@@ -161,11 +156,12 @@ impl LlmContourProjector {
         let tension = inp.tension;
         let lacuna = pulse.lacuna();
         let faulted = pulse.is_fault();
-        let calm_bypass = inp.decision_calm || (pulse.pulse_flags & PULSE_FLAG_CALM_RETURN) != 0;
+        let nominal_bypass =
+            inp.decision_nominal || (pulse.pulse_flags & PULSE_FLAG_NOMINAL_RETURN) != 0;
         let policy_vetoed =
             inp.decision_vetoed || (pulse.pulse_flags & PULSE_FLAG_POLICY_VETO) != 0;
         let bound_contracted =
-            (pulse.pulse_flags & PULSE_FLAG_BOUND_WALL) != 0 || pulse.headroom_q7 < Q7_UNIT;
+            (pulse.pulse_flags & PULSE_FLAG_BOUND_CEILING) != 0 || pulse.headroom_q7 < Q7_UNIT;
         let egress_blocked_mask = pulse.egress_blocked_mask;
         let containment_required = policy_vetoed || faulted || egress_blocked_mask != 0;
 
@@ -184,18 +180,9 @@ impl LlmContourProjector {
             pulse.tension_q7
         };
         let tension_port_mask = tension.port_mask | pulse.tension_port_mask;
-        let base_spread = if pulse.ensemble_spread_q7 >= tension.ensemble_spread_q7 {
-            pulse.ensemble_spread_q7
-        } else {
-            tension.ensemble_spread_q7
-        };
-        let ensemble_spread_q7 = if inp.extra_spread_q7 >= base_spread {
-            inp.extra_spread_q7
-        } else {
-            base_spread
-        };
+        let macro_spread_q7 = inp.extra_spread_q7;
 
-        let effective_action = inp.action_authorized && !containment_required && !calm_bypass;
+        let effective_action = inp.action_authorized && !containment_required && !nominal_bypass;
         let effective_commit = inp.commit_authorized && effective_action;
 
         let tension_needs_confirm = matches!(
@@ -204,21 +191,21 @@ impl LlmContourProjector {
         );
         let lacuna_needs_confirm = matches!(lacuna, Lacuna::Exterior | Lacuna::Undefined);
         let requires_confirmation = !effective_action
-            && !calm_bypass
+            && !nominal_bypass
             && (containment_required || lacuna_needs_confirm || tension_needs_confirm);
         let surface_tension = !containment_required && tension_kind.is_active();
         let acknowledge_time_gap = !containment_required
             && (matches!(tension_kind, TensionKind::ClockDrift)
                 || (pulse.pulse_flags & PULSE_FLAG_CLOCK_DRIFT) != 0
                 || inp.absence_ticks > 0);
-        let prefer_minimal_context = calm_bypass || containment_required || bound_contracted;
+        let prefer_minimal_context = nominal_bypass || containment_required || bound_contracted;
         let permit_deep_steering = effective_action;
 
         LlmContourDirective {
             action_authorized: effective_action,
             commit_authorized: effective_commit,
             lacuna,
-            calm_bypass,
+            nominal_bypass,
             faulted,
             policy_vetoed,
             bound_contracted,
@@ -230,7 +217,7 @@ impl LlmContourProjector {
             tension_kind,
             tension_q7,
             tension_port_mask,
-            ensemble_spread_q7,
+            macro_spread_q7,
             parent_delta_epochs: pulse.parent_delta_epochs,
             absence_ticks: inp.absence_ticks,
             timeless_links_consulted: inp.timeless_links_consulted,
@@ -249,7 +236,7 @@ struct DirectiveInputs<'a> {
     tension: CrossKindTension,
     action_authorized: bool,
     commit_authorized: bool,
-    decision_calm: bool,
+    decision_nominal: bool,
     decision_vetoed: bool,
     extra_spread_q7: u8,
     absence_ticks: u32,
@@ -260,13 +247,13 @@ struct DirectiveInputs<'a> {
 mod tests {
     use super::*;
     use liminika_kernel::{
-        ContactLens, KernelInput, KernelMode, KernelPolicy, KernelState, LANE_FLAG_BYPASS_OK,
-        LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec, PORT_ROLE_ANCHOR,
-        PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec, ResonancePolicy,
-        SeamPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
+        ContactLens, JunctionPolicy, KernelInput, KernelMode, KernelPolicy, KernelState,
+        LANE_FLAG_BYPASS_OK, LANE_FLAG_EGRESS_PATH, LENS_FLAG_EXTERIOR_AS_PREDICTED, LaneSpec,
+        PORT_ROLE_ANCHOR, PORT_ROLE_TEMPORAL, PORT_ROLE_TIMELESS, PhysicalBoundSpec, PortSpec,
+        ResidualPolicy, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS, step_kernel,
     };
     use liminika_liminal::{
-        AgeEpochs, EpochLow16, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
+        AgeEpochs, LACUNA_CODE_EXTERIOR, LACUNA_CODE_INTERIOR, POLICY_TAG_EGRESS_SINK,
         POLICY_TAG_LOCAL_ONLY, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN,
         PORT_OBS_FLAG_TIMELESS_SOURCE, PolicyTag, PortObservation, Q7_MAX, RESTRICT_LOCAL_ONLY,
         RESTRICT_NO_EGRESS, RESTRICT_PINNED, ScopeFrame, TagClause,
@@ -308,11 +295,10 @@ mod tests {
     fn sidecar_policy(ref_sig: u32, lens_flags: u8) -> KernelPolicy {
         KernelPolicy {
             bound_spec: PhysicalBoundSpec::new(26_000, 2_000, 2, 16, 40),
-            resonance: ResonancePolicy::new(KernelMode::Strict, 2, 8, 0),
+            residual: ResidualPolicy::new(KernelMode::Strict, 2, 8, 0),
             contact_lens: ContactLens::open(ref_sig, lens_flags),
-            seam_policy: SeamPolicy::with_egress_triad(),
+            junction_policy: JunctionPolicy::with_egress_triad(),
             step_budget_limit: 16,
-            max_k: 2,
         }
     }
 
@@ -328,46 +314,45 @@ mod tests {
             confidence_q7: conf,
             obs_flags: 0,
             age_epochs: AgeEpochs::ZERO,
-            source_epoch_low16: EpochLow16::ZERO,
+            reserved: 0,
         }
     }
 
     #[test]
-    fn projects_calm_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake() {
+    fn projects_nominal_unobserved_gap_clock_drift_tensions_veto_and_egress_without_prebake() {
         let topo = sidecar_topology();
         let sig = 0x1122_3344;
 
-        // 1. Calm stationary turn -> calm_bypass = true, minimal context, no deep steering.
-        let mut st_calm = KernelState::new(4_000, 0);
-        let mut in_calm = KernelInput::empty();
-        in_calm.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
-        in_calm.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        in_calm.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
-        let dec_calm = step_kernel(
+        // 1. Nominal stationary turn -> nominal_bypass = true, minimal context, no deep steering.
+        let mut st_nom = KernelState::new(4_000, 0);
+        let mut in_nom = KernelInput::empty();
+        in_nom.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
+        in_nom.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
+        in_nom.observations[1] = obs(LACUNA_CODE_INTERIOR, sig, 64, 0);
+        let dec_nom = step_kernel(
             &topo,
             &sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED),
-            &mut st_calm,
-            &in_calm,
+            &mut st_nom,
+            &in_nom,
         );
-        let dir_calm = LlmContourProjector::project_from_decision(&dec_calm);
-        assert!(dir_calm.calm_bypass);
-        assert!(!dir_calm.action_authorized);
-        assert!(!dir_calm.permit_deep_steering);
-        assert!(!dir_calm.containment_required);
-        assert!(dir_calm.prefer_minimal_context);
-        assert_eq!(dir_calm.tension_kind, TensionKind::None);
-        assert!(!dir_calm.surface_tension);
+        let dir_nom = LlmContourProjector::project_from_decision(&dec_nom);
+        assert!(dir_nom.nominal_bypass);
+        assert!(!dir_nom.action_authorized);
+        assert!(!dir_nom.permit_deep_steering);
+        assert!(!dir_nom.containment_required);
+        assert!(dir_nom.prefer_minimal_context);
+        assert_eq!(dir_nom.tension_kind, TensionKind::None);
+        assert!(!dir_nom.surface_tension);
 
-        // 2. UnobservedGap -> focal temporal port unobserved -> non-calm + UnobservedGap tension.
+        // 2. UnobservedGap -> focal temporal port unobserved -> non-nominal + UnobservedGap.
         let mut st_gap = KernelState::new(4_000, 0);
         let mut in_gap = KernelInput::empty();
-        in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0, 0);
+        in_gap.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1), 0);
         in_gap.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
-        let mut single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
-        single_lane_policy.max_k = 1;
+        let single_lane_policy = sidecar_policy(sig, LENS_FLAG_EXTERIOR_AS_PREDICTED);
         let dec_gap = step_kernel(&topo, &single_lane_policy, &mut st_gap, &in_gap);
         let dir_gap = LlmContourProjector::project_from_decision(&dec_gap);
-        assert!(!dir_gap.calm_bypass);
+        assert!(!dir_gap.nominal_bypass);
         assert_eq!(dir_gap.tension_kind, TensionKind::UnobservedGap);
         assert!(dir_gap.surface_tension);
         assert!(dir_gap.requires_confirmation);
@@ -375,11 +360,11 @@ mod tests {
 
         // 3. ClockDrift -> stale age_epochs on temporal port -> acknowledge_time_gap = true.
         let mut st_drift = KernelState::new(4_000, 0);
-        let mut in_drift = in_calm;
+        let mut in_drift = in_nom;
         in_drift.observations[1].age_epochs = AgeEpochs::new(12);
         let dec_drift = step_kernel(&topo, &single_lane_policy, &mut st_drift, &in_drift);
         let dir_drift = LlmContourProjector::project_from_decision(&dec_drift);
-        assert!(!dir_drift.calm_bypass);
+        assert!(!dir_drift.nominal_bypass);
         assert_eq!(dir_drift.tension_kind, TensionKind::ClockDrift);
         assert!(dir_drift.acknowledge_time_gap);
         assert!(dir_drift.surface_tension);
@@ -387,7 +372,7 @@ mod tests {
         // 4. TemporalTimeless tension -> temporal exterior conflicts with timeless anchor.
         let mut st_tt = KernelState::new(4_000, 0);
         let mut in_tt = KernelInput::empty();
-        in_tt.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0, 0);
+        in_tt.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4), 0);
         in_tt.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_tt.observations[1] = obs(LACUNA_CODE_EXTERIOR, 0xAAAA_BBBB, 90, 48);
         let mut tl4 = obs(LACUNA_CODE_INTERIOR, 0x5555_CCCC, Q7_MAX, 0);
@@ -402,12 +387,11 @@ mod tests {
         // 5. InterTimeless tension -> two opposing timeless anchors mismatch.
         let mut st_it = KernelState::new(4_000, 0);
         let mut in_it = in_tt;
-        in_it.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), 0, 0);
+        in_it.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), 0);
         let mut tl5 = obs(LACUNA_CODE_EXTERIOR, 0x9999_DDDD, Q7_MAX, 64);
         tl5.obs_flags = PORT_OBS_FLAG_TIMELESS_SOURCE;
         in_it.observations[5] = tl5;
-        let mut inter_policy = sidecar_policy(sig, 0);
-        inter_policy.max_k = 3;
+        let inter_policy = sidecar_policy(sig, 0);
         let dec_it = step_kernel(&topo, &inter_policy, &mut st_it, &in_it);
         let dir_it = LlmContourProjector::project_from_decision(&dec_it);
         assert_eq!(dir_it.tension_kind, TensionKind::InterTimeless);
@@ -417,7 +401,7 @@ mod tests {
         // 6. PolicyVeto (TAINTED_EGRESS_TRIAD) -> containment_required = true, steering forbidden.
         let mut st_veto = KernelState::new(4_000, 0);
         let mut in_veto = KernelInput::empty();
-        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3, 0);
+        in_veto.scope = ScopeFrame::new(1 << 1, (1 << 0) | (1 << 1) | (1 << 2), 1 << 3);
         in_veto.observations[0] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);
         in_veto.observations[1] = obs(LACUNA_CODE_EXTERIOR, sig, 90, 20);
         in_veto.observations[2] = obs(LACUNA_CODE_INTERIOR, sig, Q7_MAX, 0);

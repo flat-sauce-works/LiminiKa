@@ -393,8 +393,17 @@ fn run_wsl_cpp_checks(_root: &Path) -> Result<(), String> {
     Err("`--check-cpp=wsl` is only supported on Windows; use `--check-cpp` on Unix.".to_string())
 }
 
-/// Runs optional C/C++ cross-compiler syntax and formatting verification.
+/// Runs optional C/C++ cross-compiler syntax, formatting, and Rust <-> C header constant parity
+/// verification.
 pub fn run_cpp_checks(root: &Path, mode: CppCheckMode) -> Result<(), String> {
+    let parity_hits = crate::gates::check_c_header_constant_parity(root);
+    if !parity_hits.is_empty() {
+        return Err(format!(
+            "Rust <-> C header constant parity failed ({} issue(s)):\n  {}",
+            parity_hits.len(),
+            parity_hits.join("\n  ")
+        ));
+    }
     match mode {
         CppCheckMode::Native => run_native_cpp_checks(root),
         CppCheckMode::Wsl => run_wsl_cpp_checks(root),

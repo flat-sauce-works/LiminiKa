@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Pure-Rust RoPE geometry descriptors and in-place phase steering kernels bridging
-//! `Lv.2 ComposedVector64` Q0.15 steering angles onto pre-RoPE query activations (`0` `unsafe`).
+//! `Lv.2 ScaledVector64` Q0.15 steering angles onto pre-RoPE query activations (`0` `unsafe`).
 
-use liminika_core::ComposedVector64;
+use liminika_core::ScaledVector64;
 
 /// Pairing convention for Rotary Position Embeddings (RoPE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,39 +125,39 @@ pub fn apply_rope_phase_deltas_f32(
     }
 }
 
-/// Converts a `Lv.2 ComposedVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
+/// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad`.
 ///
-/// Returns an all-zero vector (length `num_q_heads`) when `composed` is zero or `max_rad` is
+/// Returns an all-zero vector (length `num_q_heads`) when `scaled` is zero or `max_rad` is
 /// degenerate. This is the single source of truth shared by the CPU reference kernel and any GPU
 /// implementation (the GPU path uploads exactly these angles once per turn).
 #[must_use]
-pub fn composed_vector_phase_deltas_rad(
+pub fn scaled_vector_phase_deltas_rad(
     geom: RopeGeometry,
-    composed: &ComposedVector64,
+    scaled: &ScaledVector64,
     max_rad: f32,
 ) -> Vec<f32> {
     let heads = geom.num_q_heads.min(64);
     let mut deltas = vec![0.0_f32; heads];
-    if !max_rad.is_finite() || max_rad <= 1e-7 || composed.is_zero() {
+    if !max_rad.is_finite() || max_rad <= 1e-7 || scaled.is_zero() {
         return deltas;
     }
     let scale = max_rad / 32_512.0_f32;
-    for (dst, &q15) in deltas.iter_mut().zip(composed.q15.iter()) {
+    for (dst, &q15) in deltas.iter_mut().zip(scaled.q15.iter()) {
         *dst = f32::from(q15) * scale;
     }
     deltas
 }
 
-/// Converts a `Lv.2 ComposedVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
+/// Converts a `Lv.2 ScaledVector64` (sub-LSB Q0.15 `[-32512, 32512]`) into per-head radian
 /// angles bounded by `max_rad` and applies them in-place onto `q_rot_inout`.
-pub fn apply_composed_vector_rope_steering(
+pub fn apply_scaled_vector_rope_steering(
     geom: RopeGeometry,
     q_rot_inout: &mut [f32],
-    composed: &ComposedVector64,
+    scaled: &ScaledVector64,
     max_rad: f32,
 ) {
-    let deltas = composed_vector_phase_deltas_rad(geom, composed, max_rad);
+    let deltas = scaled_vector_phase_deltas_rad(geom, scaled, max_rad);
     if deltas.iter().all(|&d| d == 0.0) {
         return;
     }
@@ -183,10 +183,10 @@ mod tests {
             assert!(geom.validate().is_ok());
             let mut q: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 1.5).collect();
             let before = l2_norm(&q);
-            let mut composed = ComposedVector64::zeroed();
-            composed.q15[0] = 16_256;
-            composed.q15[1] = -24_000;
-            apply_composed_vector_rope_steering(geom, &mut q, &composed, 0.25);
+            let mut scaled = ScaledVector64::zeroed();
+            scaled.q15[0] = 16_256;
+            scaled.q15[1] = -24_000;
+            apply_scaled_vector_rope_steering(geom, &mut q, &scaled, 0.25);
             let after = l2_norm(&q);
             assert!(
                 (before - after).abs() < 1e-5,

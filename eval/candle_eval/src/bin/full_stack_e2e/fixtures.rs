@@ -8,19 +8,17 @@ use std::fs;
 use std::path::Path;
 
 use liminika_host::{
-    AtlasBlueprint, EvaporationUnitSec, ExecutorSlotId, HostTelemetrySource, PageLocator,
-    SpaceBlueprint,
+    AtlasBlueprint, DecayUnitSec, ExecutorSlotId, HostTelemetrySource, PageLocator, SpaceBlueprint,
 };
 use liminika_kernel::{
-    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_HYPOTHESIS,
-    PORT_ROLE_SUBSPACE, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
-    TOPOLOGY_FLAG_ALLOW_ZOOM,
+    KernelInput, LANE_FLAG_BYPASS_OK, LaneSpec, PORT_ROLE_ANCHOR, PORT_ROLE_SUBSPACE,
+    PORT_ROLE_TEMPORAL, PortSpec, SpaceTopology, TOPOLOGY_FLAG_ALLOW_BYPASS,
 };
 use liminika_liminal::{
-    AgeEpochs, EpochLow16, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
+    AgeEpochs, LACUNA_CODE_INTERIOR, MAX_PORTS, POLICY_TAG_PINNED_GUARD, PolicyTag,
     PortObservation, RESTRICT_PINNED, ScopeFrame, TagClause,
 };
-use liminika_store::{default_host_bounds, default_host_resonance};
+use liminika_store::{default_host_bounds, default_host_residual};
 
 /// Grounded corpus anchor text groups parsed from fixture files.
 #[derive(Debug, Clone)]
@@ -234,17 +232,18 @@ pub fn select_balanced_partition_probes(
 /// Generates a structure-only `.lmnk` blueprint exercising:
 /// - Portable multi-space paging (`domain_en_primary`, `domain_ja_primary`, `aux_a..aux_d`)
 /// - External egress space (`egress_gateway`) isolated from the `local_only` secret vault
-/// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for border rejection & isolation.
-pub fn generate_phase4d_lmnk() -> String {
-    "// name: phase4d_e2e.lmnk\n\
+/// - `local_only` + `secret` + `no_egress` space (`secret_vault`) for confinement rejection &
+///   isolation.
+pub fn generate_full_stack_lmnk() -> String {
+    "// name: full_stack_e2e.lmnk\n\
      // SPDX-License-Identifier: MIT OR Apache-2.0\n\
      \n\
-     space phase4d_hub {\n\
+     space eval_hub {\n\
          role = anchor\n\
          allow_bypass = true\n\
-         allow_zoom = true\n\
+         allow_unfold = true\n\
          sig_hint = 0x10203040\n\
-         evaporation_unit_sec = 3600\n\
+         decay_unit_sec = 3600\n\
      \n\
          port core_anchor {\n\
              slot = 0\n\
@@ -313,7 +312,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x11223344\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space domain_ja_primary {\n\
@@ -321,7 +320,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x22334455\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space aux_space_a {\n\
@@ -329,7 +328,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x33445566\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space aux_space_b {\n\
@@ -337,7 +336,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x44556677\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space aux_space_c {\n\
@@ -345,7 +344,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x55667788\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space aux_space_d {\n\
@@ -353,7 +352,7 @@ pub fn generate_phase4d_lmnk() -> String {
              role = subspace\n\
              allow_bypass = true\n\
              sig_hint = 0x66778899\n\
-             evaporation_unit_sec = 60\n\
+             decay_unit_sec = 60\n\
          }\n\
      \n\
          space egress_gateway {\n\
@@ -362,7 +361,7 @@ pub fn generate_phase4d_lmnk() -> String {
              tags = egress_sink\n\
              allow_bypass = true\n\
              sig_hint = 0x778899AA\n\
-             evaporation_unit_sec = 600\n\
+             decay_unit_sec = 600\n\
          }\n\
      \n\
          space secret_vault {\n\
@@ -374,7 +373,7 @@ pub fn generate_phase4d_lmnk() -> String {
              state = \"state/secret_vault.lmnkl\"\n\
              allow_bypass = true\n\
              sig_hint = 0x8899AABB\n\
-             evaporation_unit_sec = 600\n\
+             decay_unit_sec = 600\n\
          }\n\
      }\n"
     .to_string()
@@ -392,7 +391,7 @@ pub fn space_sig(space_idx: u32) -> u32 {
 fn build_hub_topology() -> SpaceTopology {
     let mut topo = SpaceTopology::empty();
     topo.port_count = MAX_PORTS as u8;
-    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS | TOPOLOGY_FLAG_ALLOW_ZOOM;
+    topo.flags = TOPOLOGY_FLAG_ALLOW_BYPASS;
     topo.ports[0] = PortSpec::new(
         PolicyTag::new(POLICY_TAG_PINNED_GUARD),
         RESTRICT_PINNED,
@@ -417,7 +416,7 @@ fn build_leaf_topology() -> SpaceTopology {
         RESTRICT_PINNED,
         PORT_ROLE_ANCHOR,
     );
-    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_HYPOTHESIS);
+    topo.ports[1] = PortSpec::new(PolicyTag::NONE, 0, PORT_ROLE_TEMPORAL);
     topo.recompute_masks();
     topo.lane_count = 1;
     topo.lanes[0] = LaneSpec::new(topo.valid_port_mask, 1, 64, LANE_FLAG_BYPASS_OK);
@@ -433,7 +432,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
     let hub_topo = build_hub_topology();
     let leaf_topo = build_leaf_topology();
     let bounds = default_host_bounds();
-    let resonance = default_host_resonance();
+    let residual = default_host_residual();
 
     // First determine which parent indices will actually own children so hubs vs leaves match.
     let mut parent_of: Vec<Option<(usize, u8)>> = Vec::with_capacity(n_spaces);
@@ -466,7 +465,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
         let is_depth_le_1 = parent.is_none() || parent == Some(0);
         let absence_mode = if is_depth_le_1 {
             Some(liminika_llm::host::AbsenceClockMode::HostPhysicalSec(
-                EvaporationUnitSec::new(600),
+                DecayUnitSec::new(600),
             ))
         } else {
             Some(liminika_llm::host::AbsenceClockMode::ParentTurns(4))
@@ -480,7 +479,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
             } else if is_hub {
                 PORT_ROLE_SUBSPACE
             } else {
-                PORT_ROLE_HYPOTHESIS
+                PORT_ROLE_TEMPORAL
             },
             temporal_kind: liminika_liminal::TemporalKind::Temporal,
             is_local_only: false,
@@ -488,7 +487,7 @@ pub fn build_n_space_blueprint(n_spaces: usize) -> AtlasBlueprint {
             domain_tag: 0,
             topology: if is_hub { hub_topo } else { leaf_topo },
             bound_specs: bounds,
-            resonance,
+            residual,
             page_locator: PageLocator {
                 blueprint_rel: format!("scale_{n_spaces}.lmnk"),
                 state_rel: Some(format!("state/space_{idx:04}.lmnkl")),
@@ -533,10 +532,10 @@ pub fn calm_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         confidence_q7: 120,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
     input.load_sample_q15 = vram_q15;
-    input.scope = ScopeFrame::new(1, 1, 0, 0);
+    input.scope = ScopeFrame::new(1, 1, 0);
     input
 }
 
@@ -555,8 +554,8 @@ pub fn active_kernel_input(query_sig: u32, vram_q15: u16) -> KernelInput {
         confidence_q7: 110,
         obs_flags: 0,
         age_epochs: AgeEpochs::ZERO,
-        source_epoch_low16: EpochLow16::ZERO,
+        reserved: 0,
     };
-    input.scope = ScopeFrame::new(0b11, 1, 0, 0);
+    input.scope = ScopeFrame::new(0b11, 1, 0);
     input
 }

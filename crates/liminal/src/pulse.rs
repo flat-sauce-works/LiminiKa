@@ -9,8 +9,8 @@ use core::mem::{align_of, size_of};
 use crate::axiom::{Lacuna, TensionKind};
 use crate::epoch::LogicalEpoch;
 use crate::invariants::{
-    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, PULSE_FLAG_EXTERIOR_ALERT, PULSE_FLAG_FAULT,
-    PULSE_FLAG_OBSERVED, PULSE_FLAG_SEAM_ACTIVE, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
+    ATOMIC_FRAME_BYTES, LACUNA_CODE_UNDEFINED, MAX_LANES, NO_LANE_SELECTED, PULSE_FLAG_FAULT,
+    PULSE_FLAG_JUNCTION_ACTIVE, PULSE_FLAG_OBSERVED, PULSE_FLAGS_RESERVED_MASK, PULSE_RESERVED_LEN,
     PULSE_STATE_CLEARANCE_SHIFT, PULSE_STATE_LACUNA_MASK, PULSE_STATE_MASK, PULSE_TRIGGER_FAULT,
     PULSE_TRIGGER_NONE, Q7_MAX, Q7_UNIT, Q15_UNIT, RESTRICT_UPWARD_TAINT_MASK, TENSION_KIND_MAX,
     TENSION_KIND_NONE,
@@ -30,8 +30,8 @@ pub const fn pack_pulse_state(lacuna_code: u8, clearance_code: u8) -> u8 {
 ///
 /// All-zero memory represents an inert, unobserved, zero-force pulse. Members are laid out in
 /// strictly descending alignment order (`u32` -> `u16`/`i16` -> `u8`) with zero implicit padding.
-/// The final `12` bytes (starting at 4-byte aligned offset `52`, with an 8-byte aligned tail at
-/// `56..64`) are reserved and must remain zero.
+/// The final `14` bytes (starting at offset `50`, with a 4-byte aligned sub-tail at `52..64` and
+/// an 8-byte aligned tail at `56..64`) are reserved and must remain zero.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoundaryPulse {
@@ -61,47 +61,43 @@ pub struct BoundaryPulse {
     pub tension_port_mask: u16,
     /// Optional domain classification tag attached by higher layers (`0` = unset, offset `30`).
     pub domain_tag: u16,
-    /// Bitmask of adopted routing lanes (offset `32`).
+    /// One-hot bitmask of the single adopted routing lane (`0` or `1 << primary_lane`, offset `32`).
     pub active_lane_mask: u8,
-    /// Primary winning lane index (`0..8`, or sentinel `0xFF` when none, offset `33`).
+    /// Winning lane index (`0..8`, or sentinel `0xFF` when none, offset `33`).
     pub primary_lane: u8,
-    /// Adopted ensemble width (`0..=4`, offset `34`).
-    pub ensemble_k: u8,
-    /// Bitmask of fired `TagClause` entries (offset `35`).
+    /// Bitmask of fired `TagClause` entries (offset `34`).
     pub tag_violation_mask: u8,
-    /// Collapsed active `PolicyTag` union across the step (offset `36`).
+    /// Collapsed active `PolicyTag` union across the step (offset `35`).
     pub active_tag_mask: u8,
-    /// Propagated upward-restriction bits (`LOCAL_ONLY | NO_EGRESS | EPHEMERAL`, offset `37`).
+    /// Propagated upward-restriction bits (`LOCAL_ONLY | NO_EGRESS | EPHEMERAL`, offset `36`).
     pub taint_restrict_mask: u8,
-    /// Packed 4-bit state: dominant `Lacuna` code plus highest granted clearance code (offset `38`).
+    /// Packed 4-bit state: dominant `Lacuna` code plus highest granted clearance code (offset `37`).
     pub state_code: u8,
-    /// Active `PULSE_TRIGGER_*` reaction code (offset `39`).
+    /// Active `PULSE_TRIGGER_*` reaction code (offset `38`).
     pub trigger_code: u8,
-    /// Effective physical headroom in Q0.7 (`0..=128`, offset `40`).
+    /// Effective physical headroom in Q0.7 (`0..=128`, offset `39`).
     pub headroom_q7: u8,
-    /// Effective scarcity in Q0.7 (`0..=128`, offset `41`).
+    /// Effective scarcity in Q0.7 (`0..=128`, offset `40`).
     pub deficit_q7: u8,
-    /// Peak observed conflict excess in Q0.7 (`0..=127`, offset `42`).
+    /// Peak observed conflict excess in Q0.7 (`0..=127`, offset `41`).
     pub conflict_q7: u8,
-    /// Emitted consumptive residual energy in Q0.7 (`0..=127`, offset `43`).
+    /// Emitted consumptive residual energy in Q0.7 (`0..=127`, offset `42`).
     pub residual_q7: u8,
-    /// Count of `Actual x Actual` verified seam links (offset `44`).
+    /// Count of `Actual x Actual` verified junction links (offset `43`).
     pub verified_link_count: u8,
-    /// Count of `Actual x Predicted` bridged seam links (offset `45`).
-    pub bridged_link_count: u8,
-    /// Count of `Predicted x Predicted` latent echo couplings (offset `46`).
-    pub latent_echo_count: u8,
-    /// Remaining discrete exploration budget units at step end (offset `47`).
+    /// Count of `Actual x Predicted` provisional junction links (offset `44`).
+    pub provisional_link_count: u8,
+    /// Count of `Predicted x Predicted` synthetic pair couplings (offset `45`).
+    pub synthetic_pair_count: u8,
+    /// Remaining discrete exploration budget units at step end (offset `46`).
     pub budget_remaining: u8,
-    /// Effective output confidence in Q0.7 (`0..=128`, offset `48`).
+    /// Effective output confidence in Q0.7 (`0..=128`, offset `47`).
     pub confidence_q7: u8,
-    /// Non-veto boundary tension magnitude in Q0.7 (`0..=127`, offset `49`).
+    /// Non-veto boundary tension magnitude in Q0.7 (`0..=127`, offset `48`).
     pub tension_q7: u8,
-    /// Active `TENSION_KIND_*` discriminant (`0..=5`, offset `50`).
+    /// Active `TENSION_KIND_*` discriminant (`0..=5`, offset `49`).
     pub tension_kind: u8,
-    /// Multi-lane ensemble spread in Q0.7 (`0..=127`, offset `51`).
-    pub ensemble_spread_q7: u8,
-    /// Zero-initialized reserved tail bytes (offset `52..64`).
+    /// Zero-initialized reserved tail bytes (offset `50..64`).
     pub reserved: [u8; PULSE_RESERVED_LEN],
 }
 
@@ -133,7 +129,6 @@ impl BoundaryPulse {
             domain_tag: 0,
             active_lane_mask: 0,
             primary_lane: 0,
-            ensemble_k: 0,
             tag_violation_mask: 0,
             active_tag_mask: 0,
             taint_restrict_mask: 0,
@@ -144,13 +139,12 @@ impl BoundaryPulse {
             conflict_q7: 0,
             residual_q7: 0,
             verified_link_count: 0,
-            bridged_link_count: 0,
-            latent_echo_count: 0,
+            provisional_link_count: 0,
+            synthetic_pair_count: 0,
             budget_remaining: 0,
             confidence_q7: 0,
             tension_q7: 0,
             tension_kind: TENSION_KIND_NONE,
-            ensemble_spread_q7: 0,
             reserved: [0; PULSE_RESERVED_LEN],
         }
     }
@@ -176,11 +170,12 @@ impl BoundaryPulse {
         (self.state_code >> PULSE_STATE_CLEARANCE_SHIFT) & PULSE_STATE_LACUNA_MASK
     }
 
-    /// Returns `true` when this pulse is inert (unobserved, zero seam and residual force).
+    /// Returns `true` when this pulse is inert (unobserved, zero junction and residual force).
     #[inline(always)]
     #[must_use]
     pub const fn is_inert(&self) -> bool {
-        (self.pulse_flags & (PULSE_FLAG_OBSERVED | PULSE_FLAG_SEAM_ACTIVE | PULSE_FLAG_FAULT)) == 0
+        (self.pulse_flags & (PULSE_FLAG_OBSERVED | PULSE_FLAG_JUNCTION_ACTIVE | PULSE_FLAG_FAULT))
+            == 0
             && !self.lacuna().observed()
             && self.residual_q7 == 0
             && self.confidence_q7 == 0
@@ -194,15 +189,7 @@ impl BoundaryPulse {
             | ((self.state_code & PULSE_STATE_LACUNA_MASK) == LACUNA_CODE_UNDEFINED)
     }
 
-    /// Returns `true` when exterior excursion or an exterior reading is signaled.
-    #[inline(always)]
-    #[must_use]
-    pub const fn has_exterior_alert(&self) -> bool {
-        ((self.pulse_flags & PULSE_FLAG_EXTERIOR_ALERT) != 0)
-            | matches!(self.lacuna(), Lacuna::Exterior)
-    }
-
-    /// Validates numeric ranges, known flag masks, and zeroed reserved bytes.
+    /// Validates numeric ranges, lane consistency, known flag masks, and zeroed reserved bytes.
     #[inline(always)]
     #[must_use]
     pub const fn validate_invariants(&self) -> bool {
@@ -219,12 +206,17 @@ impl BoundaryPulse {
             & (self.confidence_q7 <= Q7_UNIT);
         let q7_max_ok = (self.conflict_q7 <= Q7_MAX)
             & (self.residual_q7 <= Q7_MAX)
-            & (self.tension_q7 <= Q7_MAX)
-            & (self.ensemble_spread_q7 <= Q7_MAX);
+            & (self.tension_q7 <= Q7_MAX);
         let tension_ok = self.tension_kind <= TENSION_KIND_MAX;
         let taint_ok = (self.taint_restrict_mask & !RESTRICT_UPWARD_TAINT_MASK) == 0;
         let state_ok = (self.state_code & !PULSE_STATE_MASK) == 0;
         let trigger_ok = self.trigger_code <= PULSE_TRIGGER_FAULT;
+        let primary_ok =
+            ((self.primary_lane as usize) < MAX_LANES) || (self.primary_lane == NO_LANE_SELECTED);
+        let lane_count_ok = (self.active_lane_mask.count_ones() <= 1)
+            && (self.active_lane_mask == 0
+                || (((self.primary_lane as usize) < MAX_LANES)
+                    && (self.active_lane_mask == (1u8 << self.primary_lane))));
         reserved_zero
             & flags_ok
             & pressure_ok
@@ -234,6 +226,8 @@ impl BoundaryPulse {
             & taint_ok
             & state_ok
             & trigger_ok
+            & primary_ok
+            & lane_count_ok
     }
 }
 
@@ -265,14 +259,15 @@ mod tests {
         assert_eq!(offset_of!(BoundaryPulse, tension_port_mask), 28);
         assert_eq!(offset_of!(BoundaryPulse, domain_tag), 30);
         assert_eq!(offset_of!(BoundaryPulse, active_lane_mask), 32);
-        assert_eq!(offset_of!(BoundaryPulse, state_code), 38);
-        assert_eq!(offset_of!(BoundaryPulse, headroom_q7), 40);
-        assert_eq!(offset_of!(BoundaryPulse, verified_link_count), 44);
-        assert_eq!(offset_of!(BoundaryPulse, confidence_q7), 48);
-        assert_eq!(offset_of!(BoundaryPulse, tension_q7), 49);
-        assert_eq!(offset_of!(BoundaryPulse, tension_kind), 50);
-        assert_eq!(offset_of!(BoundaryPulse, ensemble_spread_q7), 51);
-        assert_eq!(offset_of!(BoundaryPulse, reserved), 52);
+        assert_eq!(offset_of!(BoundaryPulse, primary_lane), 33);
+        assert_eq!(offset_of!(BoundaryPulse, tag_violation_mask), 34);
+        assert_eq!(offset_of!(BoundaryPulse, state_code), 37);
+        assert_eq!(offset_of!(BoundaryPulse, headroom_q7), 39);
+        assert_eq!(offset_of!(BoundaryPulse, verified_link_count), 43);
+        assert_eq!(offset_of!(BoundaryPulse, confidence_q7), 47);
+        assert_eq!(offset_of!(BoundaryPulse, tension_q7), 48);
+        assert_eq!(offset_of!(BoundaryPulse, tension_kind), 49);
+        assert_eq!(offset_of!(BoundaryPulse, reserved), 50);
         assert_eq!(
             offset_of!(BoundaryPulse, reserved) + PULSE_RESERVED_LEN,
             ATOMIC_FRAME_BYTES
@@ -290,18 +285,32 @@ mod tests {
         p.state_code = pack_pulse_state(LACUNA_CODE_UNDEFINED, 0);
         assert!(p.is_fault());
 
-        // Reserved upper pulse_flags bits (0xE000) and non-zero reserved tail fail closed.
+        // Reserved upper pulse_flags bits (0xF000) and non-zero reserved tail fail closed.
         let mut bad_flags = BoundaryPulse::zeroed();
-        bad_flags.pulse_flags = 1u16 << 13;
+        bad_flags.pulse_flags = 1u16 << 12;
         assert!(!bad_flags.validate_invariants());
         let mut bad_tension = BoundaryPulse::zeroed();
         bad_tension.tension_kind = TENSION_KIND_MAX + 1;
         assert!(!bad_tension.validate_invariants());
-        let mut bad_spread = BoundaryPulse::zeroed();
-        bad_spread.ensemble_spread_q7 = Q7_MAX + 1;
-        assert!(!bad_spread.validate_invariants());
+        let mut bad_lane = BoundaryPulse::zeroed();
+        bad_lane.primary_lane = MAX_LANES as u8;
+        assert!(!bad_lane.validate_invariants());
+        let mut bad_lane_mask = BoundaryPulse::zeroed();
+        bad_lane_mask.primary_lane = 0;
+        bad_lane_mask.active_lane_mask = 1 << 1;
+        assert!(!bad_lane_mask.validate_invariants());
+        let mut bad_multi_lane = BoundaryPulse::zeroed();
+        bad_multi_lane.primary_lane = 0;
+        bad_multi_lane.active_lane_mask = 0b11;
+        assert!(!bad_multi_lane.validate_invariants());
 
-        p.reserved[0] = 1;
-        assert!(!p.validate_invariants());
+        for idx in 0..PULSE_RESERVED_LEN {
+            let mut bad_res = BoundaryPulse::zeroed();
+            bad_res.reserved[idx] = 1;
+            assert!(
+                !bad_res.validate_invariants(),
+                "non-zero BoundaryPulse::reserved[{idx}] must fail closed"
+            );
+        }
     }
 }

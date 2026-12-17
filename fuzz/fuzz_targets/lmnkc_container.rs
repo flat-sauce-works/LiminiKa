@@ -6,16 +6,77 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use liminika_core::ContainerView;
-use liminika_llm::{PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout};
+use liminika_core::{
+    CONTAINER_FLAG_COMPILED_CACHE, CONTAINER_FLAG_LOCAL, ContainerView, SectionInput,
+    encode_container, required_container_len,
+};
+use liminika_host::WallClockSec;
+use liminika_llm::{
+    PrebakeArtifact, PrebakeFingerprint, RopeGeometry, RopeLayout, SECTION_PREBAKE_ENVELOPE,
+    SECTION_PREBAKE_META, SECTION_PREBAKE_PRIOR, SECTION_PREBAKE_REFS, SECTION_PREBAKE_SIMHASH,
+    SECTION_PREBAKE_STEER,
+};
+use liminika_projection::{
+    DEFAULT_SIMHASH_SEED, PairLayout, RademacherSimHash, RobustScalarSummary,
+    build_orthonormal_basis, compute_2d_procrustes_phase_deltas_rad, cosine_similarity,
+    extract_principal_components, linear_gram_alignment, normalize_in_place,
+};
 use liminika_store::{
-    IntegrityPolicy, SigningKeyPair, VerifyingPublicKey, verify_container_integrity,
+    HashAlgorithm, IntegrityPolicy, SigningKeyPair, VerifyingPublicKey,
+    seal_container_sections_with_hash, verify_container_integrity,
 };
 
+static TEST_SIGNING_KEY: LazyLock<SigningKeyPair> =
+    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]));
 static TEST_VERIFYING_KEY: LazyLock<VerifyingPublicKey> =
-    LazyLock::new(|| SigningKeyPair::from_seed([0x42u8; 32]).verifying_key());
+    LazyLock::new(|| TEST_SIGNING_KEY.verifying_key());
+
+const PREBAKE_SECTION_KINDS: [u16; 6] = [
+    SECTION_PREBAKE_META,
+    SECTION_PREBAKE_PRIOR,
+    SECTION_PREBAKE_ENVELOPE,
+    SECTION_PREBAKE_REFS,
+    SECTION_PREBAKE_STEER,
+    SECTION_PREBAKE_SIMHASH,
+];
+
+fn write_fingerprint_prefix(fp: &PrebakeFingerprint, out: &mut Vec<u8>) {
+    out.extend_from_slice(&fp.model_hash.to_le_bytes());
+    out.extend_from_slice(&fp.probe_set_hash.to_le_bytes());
+    out.extend_from_slice(&fp.activation_dim.to_le_bytes());
+    out.extend_from_slice(&fp.num_layers.to_le_bytes());
+    out.extend_from_slice(&fp.num_q_heads.to_le_bytes());
+    out.extend_from_slice(&fp.rotary_dim.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&fp.schema_version.to_le_bytes());
+}
+
+const PREBAKE_META_TAIL_BYTES: usize = 28;
+const PREBAKE_ENVELOPE_BYTES: usize = 40;
+const PREBAKE_STEER_BYTES: usize = 512;
+
+fn take_fixed<const N: usize>(src: &[u8], cursor: &mut usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    if *cursor < src.len() {
+        let take = (src.len() - *cursor).min(N);
+        out[..take].copy_from_slice(&src[*cursor..*cursor + take]);
+        *cursor += take;
+    }
+    out
+}
+
+fn take_slice<'a>(src: &'a [u8], cursor: &mut usize, max_len: usize) -> &'a [u8] {
+    if *cursor >= src.len() {
+        return &[0u8; 4];
+    }
+    let take = (src.len() - *cursor).min(max_len).max(1);
+    let out = &src[*cursor..*cursor + take];
+    *cursor += take;
+    out
+}
 
 fuzz_target!(|data: &[u8]| {
+    // 1. Raw byte path (tests signature, version, alignment, span, and CRC32 rejection).
     let _ = ContainerView::parse(data);
     let _ = verify_container_integrity(data, &IntegrityPolicy::AllowUnsigned);
     let _ = verify_container_integrity(data, &IntegrityPolicy::RequireContentHash);
@@ -23,6 +84,7 @@ fuzz_target!(|data: &[u8]| {
         data,
         &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
     );
+
     let geom = RopeGeometry {
         layout: RopeLayout::HalfSplit,
         head_dim: 32,
@@ -33,4 +95,146 @@ fuzz_target!(|data: &[u8]| {
     };
     let fp = PrebakeFingerprint::new(0x4C4D_4E4B_4655_5A5A, &["probe"], geom);
     let _ = PrebakeArtifact::decode(data, &fp);
+
+    // 2. Structure-aware CRC32 + BLAKE3/SHA-256 + Ed25519 re-sealing path carving exact-length
+    //    section payloads (META 60B, ENVELOPE 40B, STEER 512B, plus variable PRIOR/REFS/SIMHASH).
+    let Some((&mode, body)) = data.split_first() else {
+        return;
+    };
+    if body.len() < 6 {
+        return;
+    }
+
+    let mut cursor = 0usize;
+    let meta_tail = take_fixed::<PREBAKE_META_TAIL_BYTES>(body, &mut cursor);
+    let envelope_buf = take_fixed::<PREBAKE_ENVELOPE_BYTES>(body, &mut cursor);
+    let steer_buf = take_fixed::<PREBAKE_STEER_BYTES>(body, &mut cursor);
+    let rem = body.len().saturating_sub(cursor);
+    let prior_slice = take_slice(body, &mut cursor, (rem / 2).max(264));
+    let refs_slice = take_slice(body, &mut cursor, (rem / 4).max(260));
+    let simhash_slice = if cursor < body.len() {
+        &body[cursor..]
+    } else {
+        &[0u8; 4]
+    };
+
+    let mut meta_buf = Vec::with_capacity(32 + PREBAKE_META_TAIL_BYTES);
+    let meta_payload: &[u8] = if (mode & 0x01) != 0 {
+        write_fingerprint_prefix(&fp, &mut meta_buf);
+        meta_buf.extend_from_slice(&meta_tail);
+        &meta_buf
+    } else {
+        &meta_tail
+    };
+
+    let sections = [
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[0],
+            flags: 0,
+            payload: meta_payload,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[1],
+            flags: 0,
+            payload: prior_slice,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[2],
+            flags: 0,
+            payload: &envelope_buf,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[3],
+            flags: 0,
+            payload: refs_slice,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[4],
+            flags: 0,
+            payload: &steer_buf,
+        },
+        SectionInput {
+            kind: PREBAKE_SECTION_KINDS[5],
+            flags: 0,
+            payload: simhash_slice,
+        },
+    ];
+
+    let cache_flags = CONTAINER_FLAG_COMPILED_CACHE | CONTAINER_FLAG_LOCAL;
+    if let Ok(req_len) = required_container_len(&sections) {
+        let mut raw_container = vec![0u8; req_len];
+        if let Ok(written) = encode_container(cache_flags, 0, 0, &sections, &mut raw_container) {
+            raw_container.truncate(written);
+            let _ = ContainerView::parse(&raw_container);
+            let _ = PrebakeArtifact::decode(&raw_container, &fp);
+        }
+    }
+
+    let algo = if (mode & 0x02) != 0 {
+        HashAlgorithm::Sha256
+    } else {
+        HashAlgorithm::Blake3
+    };
+    let signer = if (mode & 0x04) != 0 {
+        Some(&*TEST_SIGNING_KEY)
+    } else {
+        None
+    };
+    if let Ok(sealed) = seal_container_sections_with_hash(
+        algo,
+        cache_flags,
+        0,
+        WallClockSec::ZERO,
+        &sections,
+        signer,
+    ) {
+        let _ = ContainerView::parse(&sealed);
+        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::AllowUnsigned);
+        let _ = verify_container_integrity(&sealed, &IntegrityPolicy::RequireContentHash);
+        let _ = verify_container_integrity(
+            &sealed,
+            &IntegrityPolicy::RequireSignature(*TEST_VERIFYING_KEY),
+        );
+        let _ = PrebakeArtifact::decode(&sealed, &fp);
+    }
+
+    // 3. Projection finite-float bulwark fuzzing over raw f32 bit patterns (NaN / Inf / f32::MAX).
+    let floats: Vec<f32> = data
+        .chunks_exact(4)
+        .take(64)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if floats.len() >= 8 {
+        let mid = floats.len() / 2;
+        let sim = cosine_similarity(&floats[..mid], &floats[mid..]);
+        assert!(sim.is_finite());
+
+        let mut norm_vec = floats[..8].to_vec();
+        assert!(normalize_in_place(&mut norm_vec).is_finite());
+        assert!(norm_vec.iter().all(|v| v.is_finite()));
+
+        let rows: Vec<Vec<f32>> = floats.chunks_exact(4).map(|c| c.to_vec()).collect();
+        if rows.len() >= 2 {
+            let basis = build_orthonormal_basis(&rows, 2);
+            assert!(basis.iter().flatten().all(|v| v.is_finite()));
+            let pcs = extract_principal_components(&rows, 2);
+            assert!(pcs.iter().flatten().all(|v| v.is_finite()));
+            assert!(linear_gram_alignment(&rows, &rows).is_finite());
+        }
+        let deltas = compute_2d_procrustes_phase_deltas_rad(
+            PairLayout::HalfSplit,
+            1,
+            4,
+            &floats[..4],
+            &floats[4..8],
+        );
+        assert!(deltas.iter().all(|v| v.is_finite()));
+        if let Some(summary) = RobustScalarSummary::from_values(&floats) {
+            assert!(summary.mean.is_finite() && summary.std.is_finite() && summary.mad.is_finite());
+            assert!(summary.high_bound().is_finite());
+        }
+        if let Some(hasher) = RademacherSimHash::new(8, DEFAULT_SIMHASH_SEED) {
+            let _ = hasher.encode(&floats[..8]);
+        }
+    }
 });

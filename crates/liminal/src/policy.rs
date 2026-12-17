@@ -9,8 +9,9 @@ use core::mem::size_of;
 use crate::invariants::{
     MAX_POLICY_CLAUSES, MAX_PORTS, MAX_TAG_CLAUSES, POD_SIZE_POLICY_CLAUSE,
     POD_SIZE_POLICY_EVAL_REPORT, POD_SIZE_TAG_CLAUSE, POLICY_STATUS_CLEAR,
-    POLICY_STATUS_UNVERIFIED, POLICY_STATUS_VETOED, POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK,
-    RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS, RESTRICT_UPWARD_TAINT_MASK,
+    POLICY_STATUS_UNVERIFIED, POLICY_STATUS_VETOED, POLICY_TAG_KNOWN_MASK,
+    POLICY_TAG_TAINTED_EGRESS_TRIAD_MASK, RESTRICT_LOCAL_ONLY, RESTRICT_NO_EGRESS,
+    RESTRICT_UPWARD_TAINT_MASK,
 };
 
 /// Monotonically unions `child_restrict` into `parent_restrict`, retaining only upward-taintable
@@ -31,8 +32,8 @@ pub const fn restrict_blocks_egress(restrict_mask: u8) -> bool {
 /// Compact 1-byte (`#[repr(transparent)]`) policy tag bitset attached to each port.
 ///
 /// Bits `0..4` classify dataflow and mutation hazards (`SECRET`, `UNTRUSTED_IN`, `EGRESS_SINK`,
-/// `DESTRUCTIVE`); bits `4..8` classify protective qualifiers (`APPROVAL_GATE`,
-/// `SANDBOX_ISOLATED`, `PINNED_GUARD`, `LOCAL_ONLY`).
+/// `DESTRUCTIVE`); bits `6, 7` classify protective qualifiers (`PINNED_GUARD`, `LOCAL_ONLY`), and
+/// bits `4..=5` are reserved.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PolicyTag(u8);
@@ -167,11 +168,13 @@ impl TagClause {
         }
     }
 
-    /// Returns `true` when `bad_pattern` has no stray `1` bits outside `watch_mask`.
+    /// Returns `true` when `bad_pattern` has no stray `1` bits outside `watch_mask` and
+    /// `watch_mask` uses only defined `POLICY_TAG_KNOWN_MASK` bits.
     #[inline(always)]
     #[must_use]
     pub const fn is_valid(self) -> bool {
         (self.bad_pattern & !self.watch_mask) == 0
+            && (self.watch_mask & !POLICY_TAG_KNOWN_MASK) == 0
     }
 
     /// Evaluates this clause against a collapsed 8-bit `active_tags` mask.
@@ -375,8 +378,8 @@ mod tests {
 
     use super::*;
     use crate::invariants::{
-        POLICY_TAG_APPROVAL_GATE, POLICY_TAG_DESTRUCTIVE, POLICY_TAG_EGRESS_SINK,
-        POLICY_TAG_SECRET, POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL, RESTRICT_PINNED,
+        POLICY_TAG_DESTRUCTIVE, POLICY_TAG_EGRESS_SINK, POLICY_TAG_PINNED_GUARD, POLICY_TAG_SECRET,
+        POLICY_TAG_UNTRUSTED_IN, RESTRICT_EPHEMERAL, RESTRICT_PINNED,
     };
 
     #[test]
@@ -404,7 +407,7 @@ mod tests {
 
         let mut clauses = [TagClause::disabled(); MAX_TAG_CLAUSES];
         clauses[0] = TagClause::TAINTED_EGRESS_TRIAD;
-        clauses[1] = TagClause::require_any_of(POLICY_TAG_DESTRUCTIVE, POLICY_TAG_APPROVAL_GATE);
+        clauses[1] = TagClause::require_any_of(POLICY_TAG_DESTRUCTIVE, POLICY_TAG_PINNED_GUARD);
         let ok = PolicyTag::new(POLICY_TAG_SECRET | POLICY_TAG_UNTRUSTED_IN);
         let rep_ok = eval_tag_clauses(ok, &clauses);
         assert!(rep_ok.is_clear() && !rep_ok.is_vetoed() && rep_ok.tag_violation_mask() == 0);
@@ -415,8 +418,11 @@ mod tests {
         let destructive = PolicyTag::new(POLICY_TAG_DESTRUCTIVE);
         let rep_dest = eval_tag_clauses(destructive, &clauses);
         assert!(rep_dest.is_vetoed() && rep_dest.tag_violation_mask() == 2);
-        let approved = destructive.union(PolicyTag::new(POLICY_TAG_APPROVAL_GATE));
-        assert!(eval_tag_clauses(approved, &clauses).is_clear());
+        let guarded = destructive.union(PolicyTag::new(POLICY_TAG_PINNED_GUARD));
+        assert!(eval_tag_clauses(guarded, &clauses).is_clear());
+        // Reserved PolicyTag bits (4..=5) fail TagClause::is_valid().
+        assert!(!TagClause::forbid_all(1 << 4).is_valid());
+        assert!(!TagClause::forbid_all(1 << 5).is_valid());
         assert!(PolicyClause::forbid_all(0b101).matches(0b111));
         assert!(!PolicyClause::disabled().matches(u16::MAX));
         assert!(PolicyClause::forbid_all(0b101).is_valid());

@@ -4,6 +4,8 @@
 //! Zero-dependency deterministic recursive-descent lexer and parser for universal structure-only
 //! `.lmnk` boundary blueprints (`#![forbid(unsafe_code)]`, hard DoS caps, line/col spans).
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::ast::{
@@ -83,7 +85,7 @@ impl std::error::Error for SpecError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LexemeKind<'a> {
     Ident(&'a str),
-    Str(&'a str),
+    Str(Cow<'a, str>),
     Int(u32),
     LBrace,
     RBrace,
@@ -109,6 +111,40 @@ fn push_lexeme<'a>(out: &mut Vec<Lexeme<'a>>, lex: Lexeme<'a>) -> Result<(), Spe
     Ok(())
 }
 
+fn is_disallowed_spec_scalar(ch: char) -> bool {
+    let is_disallowed_ctrl = ch.is_control() && ch != '\t' && ch != '\n' && ch != '\r';
+    let is_bidi = matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    );
+    let is_zero_width_or_bom = matches!(ch, '\u{200B}'..='\u{200D}' | '\u{FEFF}');
+    is_disallowed_ctrl || is_bidi || is_zero_width_or_bom
+}
+
+fn reject_disallowed_scalars(src: &str) -> Result<(), SpecError> {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for ch in src.chars() {
+        if is_disallowed_spec_scalar(ch) {
+            return Err(SpecError::new(
+                SpecErrorKind::LexError,
+                Span { line, col },
+                format!(
+                    "disallowed invisible, BiDi, BOM, or control scalar U+{:04X} in .lmnk input",
+                    ch as u32
+                ),
+            ));
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    Ok(())
+}
+
 fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
     if src.len() > LMNK_SPEC_MAX_INPUT_BYTES {
         return Err(SpecError::new(
@@ -120,6 +156,7 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
             ),
         ));
     }
+    reject_disallowed_scalars(src)?;
 
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -199,6 +236,8 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                 i += 1;
                 col += 1;
                 let start = i;
+                let mut seg_start = i;
+                let mut unescaped: Option<String> = None;
                 while i < bytes.len() && bytes[i] != b'"' {
                     let ch = bytes[i];
                     if ch == b'\n' {
@@ -215,6 +254,44 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                             format!("disallowed control byte 0x{ch:02X} in string literal"),
                         ));
                     }
+                    if ch == b'\\' {
+                        let esc_span = Span { line, col };
+                        let buf = unescaped.get_or_insert_with(|| src[start..i].to_string());
+                        if seg_start != start && i > seg_start {
+                            buf.push_str(&src[seg_start..i]);
+                        }
+                        i += 1;
+                        col += 1;
+                        if i >= bytes.len() {
+                            return Err(SpecError::new(
+                                SpecErrorKind::LexError,
+                                esc_span,
+                                "unterminated escape sequence in string literal",
+                            ));
+                        }
+                        let decoded = match bytes[i] {
+                            b'"' => '"',
+                            b'\\' => '\\',
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            other => {
+                                return Err(SpecError::new(
+                                    SpecErrorKind::LexError,
+                                    esc_span,
+                                    format!(
+                                        "unsupported escape sequence `\\{}` in string literal",
+                                        other as char
+                                    ),
+                                ));
+                            }
+                        };
+                        buf.push(decoded);
+                        i += 1;
+                        col += 1;
+                        seg_start = i;
+                        continue;
+                    }
                     i += 1;
                     col += 1;
                 }
@@ -225,7 +302,15 @@ fn lex(src: &str) -> Result<Vec<Lexeme<'_>>, SpecError> {
                         "unterminated string literal at EOF",
                     ));
                 }
-                let text = &src[start..i];
+                let text = match unescaped {
+                    Some(mut buf) => {
+                        if i > seg_start {
+                            buf.push_str(&src[seg_start..i]);
+                        }
+                        Cow::Owned(buf)
+                    }
+                    None => Cow::Borrowed(&src[start..i]),
+                };
                 i += 1;
                 col += 1;
                 push_lexeme(
@@ -358,7 +443,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_str(&mut self) -> Result<(&'a str, Span), SpecError> {
+    fn expect_str(&mut self) -> Result<(Cow<'a, str>, Span), SpecError> {
         let lex = self.next()?;
         match lex.kind {
             LexemeKind::Str(s) => Ok((s, lex.span)),
@@ -574,6 +659,7 @@ impl<'a> Parser<'a> {
         self.expect_lbrace()?;
 
         let my_idx = out_spaces.len();
+        let mut seen_scalar_keys: BTreeSet<&'a str> = BTreeSet::new();
         out_spaces.push(SpaceDecl {
             name: name.to_string(),
             parent: enclosing_parent.map(str::to_string),
@@ -584,11 +670,11 @@ impl<'a> Parser<'a> {
             restricts: Vec::new(),
             local_only: false,
             allow_bypass: false,
-            allow_zoom: false,
+            allow_unfold: false,
             state_path: None,
             sig_hint: 0,
-            evaporation_unit_sec: None,
-            parent_evap_epochs: None,
+            decay_unit_sec: None,
+            parent_decay_epochs: None,
             observes: Vec::new(),
             uses: Vec::new(),
             ports: Vec::new(),
@@ -641,7 +727,13 @@ impl<'a> Parser<'a> {
                 _ => {
                     let (key, kspan) = self.expect_ident()?;
                     self.expect_eq()?;
-                    self.apply_space_property(&mut out_spaces[my_idx], key, kspan)?;
+                    self.apply_space_property(
+                        &mut out_spaces[my_idx],
+                        key,
+                        kspan,
+                        enclosing_parent.is_some(),
+                        &mut seen_scalar_keys,
+                    )?;
                 }
             }
         }
@@ -651,11 +743,39 @@ impl<'a> Parser<'a> {
     fn apply_space_property(
         &mut self,
         sp: &mut SpaceDecl,
-        key: &str,
+        key: &'a str,
         kspan: Span,
+        has_enclosing_parent: bool,
+        seen_scalar_keys: &mut BTreeSet<&'a str>,
     ) -> Result<(), SpecError> {
+        const SCALAR_KEYS: &[&str] = &[
+            "parent",
+            "parent_port",
+            "kind",
+            "local_only",
+            "allow_bypass",
+            "allow_unfold",
+            "state",
+            "sig_hint",
+            "decay_unit_sec",
+            "parent_decay_epochs",
+        ];
+        if SCALAR_KEYS.contains(&key) && !seen_scalar_keys.insert(key) {
+            return Err(SpecError::new(
+                SpecErrorKind::SyntaxError,
+                kspan,
+                format!("duplicate `{key}` entry in space block"),
+            ));
+        }
         match key {
             "parent" => {
+                if has_enclosing_parent {
+                    return Err(SpecError::new(
+                        SpecErrorKind::SyntaxError,
+                        kspan,
+                        "explicit `parent` property is forbidden inside nested space block",
+                    ));
+                }
                 let (p, _) = self.expect_ident()?;
                 sp.parent = Some(p.to_string());
             }
@@ -709,8 +829,8 @@ impl<'a> Parser<'a> {
             "allow_bypass" => {
                 sp.allow_bypass = self.expect_bool()?;
             }
-            "allow_zoom" => {
-                sp.allow_zoom = self.expect_bool()?;
+            "allow_unfold" => {
+                sp.allow_unfold = self.expect_bool()?;
             }
             "state" => {
                 let (s, _) = self.expect_str()?;
@@ -720,13 +840,13 @@ impl<'a> Parser<'a> {
                 let (v, _) = self.expect_int()?;
                 sp.sig_hint = v;
             }
-            "evaporation_unit_sec" => {
+            "decay_unit_sec" => {
                 let (v, _) = self.expect_int()?;
-                sp.evaporation_unit_sec = Some(v);
+                sp.decay_unit_sec = Some(v);
             }
-            "parent_evap_epochs" => {
+            "parent_decay_epochs" => {
                 let (v, _) = self.expect_int()?;
-                sp.parent_evap_epochs = Some(v);
+                sp.parent_decay_epochs = Some(v);
             }
             "observes" => {
                 for (target, _) in self.parse_pipe_idents()? {
@@ -764,6 +884,7 @@ impl<'a> Parser<'a> {
             observes: None,
             span: kw_span,
         };
+        let mut seen_scalar_keys: BTreeSet<&'a str> = BTreeSet::new();
         loop {
             let Some(peek) = self.peek().cloned() else {
                 return Err(SpecError::new(
@@ -778,6 +899,13 @@ impl<'a> Parser<'a> {
             }
             let (key, kspan) = self.expect_ident()?;
             self.expect_eq()?;
+            if matches!(key, "slot" | "observes") && !seen_scalar_keys.insert(key) {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kspan,
+                    format!("duplicate `{key}` entry in port block"),
+                ));
+            }
             match key {
                 "slot" => {
                     let (v, span) = self.expect_int()?;
@@ -826,10 +954,10 @@ impl<'a> Parser<'a> {
             ports: Vec::new(),
             required: Vec::new(),
             bypass_ok: false,
-            speculative: false,
             egress_path: false,
             span: kw_span,
         };
+        let mut seen_scalar_keys: BTreeSet<&'a str> = BTreeSet::new();
         loop {
             let Some(peek) = self.peek().cloned() else {
                 return Err(SpecError::new(
@@ -844,6 +972,13 @@ impl<'a> Parser<'a> {
             }
             let (key, kspan) = self.expect_ident()?;
             self.expect_eq()?;
+            if matches!(key, "bypass_ok" | "egress_path") && !seen_scalar_keys.insert(key) {
+                return Err(SpecError::new(
+                    SpecErrorKind::SyntaxError,
+                    kspan,
+                    format!("duplicate `{key}` entry in lane block"),
+                ));
+            }
             match key {
                 "ports" => {
                     for (p, _) in self.parse_pipe_idents()? {
@@ -856,7 +991,6 @@ impl<'a> Parser<'a> {
                     }
                 }
                 "bypass_ok" => decl.bypass_ok = self.expect_bool()?,
-                "speculative" => decl.speculative = self.expect_bool()?,
                 "egress_path" => decl.egress_path = self.expect_bool()?,
                 other => {
                     return Err(SpecError::new(
@@ -886,9 +1020,7 @@ fn parse_temporal_kind(ident: &str, span: Span) -> Result<SpecTemporalKind, Spec
 fn parse_role(ident: &str, span: Span) -> Result<SpecPortRole, SpecError> {
     match ident {
         "anchor" => Ok(SpecPortRole::Anchor),
-        "hypothesis" => Ok(SpecPortRole::Hypothesis),
         "subspace" => Ok(SpecPortRole::Subspace),
-        "read_only" => Ok(SpecPortRole::ReadOnly),
         "residual" => Ok(SpecPortRole::Residual),
         "temporal" => Ok(SpecPortRole::Temporal),
         "timeless" => Ok(SpecPortRole::Timeless),
@@ -922,7 +1054,6 @@ fn parse_restrict(ident: &str, span: Span) -> Result<SpecRestrict, SpecError> {
         "local_only" => Ok(SpecRestrict::LocalOnly),
         "no_egress" => Ok(SpecRestrict::NoEgress),
         "ephemeral" => Ok(SpecRestrict::Ephemeral),
-        "immutable" => Ok(SpecRestrict::Immutable),
         "pinned" => Ok(SpecRestrict::Pinned),
         other => Err(SpecError::new(
             SpecErrorKind::SyntaxError,
